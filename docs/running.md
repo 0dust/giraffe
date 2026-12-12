@@ -105,6 +105,10 @@ sent, server stop is **inconclusive** with the reason, and so is the Cancellatio
 with the default `--fail-on inconclusive` a CI run then exits non-zero. A reply that
 finishes before the cancellation trigger (`cancel_after_chunks`, default 5 generated
 chunks) is also inconclusive: "Reply finished before cancellation could be exercised."
+The request plan counts server-stop requests only for targets that meet these settings, and
+that count is an upper bound: it drops to 0 when the trace file or Ollama log cannot be read
+at run time, which the plan does not check because it is often previewed before the server
+starts.
 
 ### Reasoning models
 

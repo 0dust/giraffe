@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 from urllib.parse import urlsplit
 
+import math
 from giraffe import clock
 from giraffe.models import RequestRecord
 from giraffe.ollama_cancellation import ISOLATION_PREREQUISITE, isolation_declared
+from giraffe.request_outcome import request_outcome
 from giraffe.sglang_traces import TraceTail
+from giraffe.states import REQUEST_OUTCOME_ERRORS
 
 CHECK = "cancellation"
 SUPPORTED_RUNTIMES = {"sglang", "vllm", "ollama"}
@@ -40,25 +43,22 @@ SUMMARIES = {
 def reply_finished(record, chunks: int) -> str:
     """Why a reply ended on its own before the cancellation trigger.
 
-    At the output cap; unstreamed only from stream evidence: the trigger count of chunks arrived
-    but the reply ended before the client could cut it (a buffering proxy). Token usage is no
-    evidence, since one streamed event may carry several tokens. Otherwise the reply was short.
+    At the output cap; unstreamed only from recorded per-read evidence: the client checks the
+    trigger only at read ends, so a completed reply that reached the trigger count crossed it in
+    its finishing read, and that read carrying two or more generation chunks shows they were
+    coalesced (a buffering proxy). Token usage is no evidence, since one streamed event may carry
+    several tokens. Otherwise, or without the per-read count, the reply finished early.
     """
     if record.finish_reason == "length":
         return "reply_finished_at_cap"
     seen = record.generation_chunks or record.answer_chunks or 0
-    if seen >= chunks:
+    if seen >= chunks and (record.final_read_generation_chunks or 0) >= 2:
         return "reply_finished_unstreamed"
     return "reply_finished_early"
 
 
 def _summary(reason: str, evidence: dict) -> str:
     runtime = evidence.get("runtime")
-    if reason == "no_matching_trace":
-        if evidence.get("trace_wait_cut_seconds") is not None:  # The observed wait, not the configured one.
-            return (f"The run's time limit or stop ended the wait for a matching server trace after "
-                    f"{evidence['trace_wait_cut_seconds']:.1f} s of the configured {evidence.get('trace_wait_seconds', 0):g} s.")
-        return f"No matching server trace arrived within {evidence.get('trace_wait_seconds', 0):g} s."
     if reason == "runtime_unsupported":
         return f"Server stop cannot be confirmed for {runtime}: it reports no per-request termination."
     if reason == "no_trace_configured":
@@ -93,7 +93,9 @@ def server_stop_result(backend: dict) -> dict:
                          "summary": "Every cancelled request has a matching native terminal abort within the cleanup deadline."}
     codes = {item["reason"] for item in verdicts if item["status"] != "pass"} | {backend.get("interrupted")}
     reason = next((code for code in PROBE_PRECEDENCE if code in codes), "incomplete")
-    return result | {"reason": reason, "summary": _summary(reason, backend)}
+    # The first probe carrying the reason says what it observed (e.g. how long its trace wait ran).
+    summary = next((item["summary"] for item in verdicts if item["status"] != "pass" and item["reason"] == reason), None)
+    return result | {"reason": reason, "summary": summary or _summary(reason, backend)}
 
 
 def evaluate(record: RequestRecord, trace: dict, started_at_ns: int, cleanup_seconds: float, runtime: str = "sglang") -> dict | None:
@@ -201,6 +203,8 @@ def server_stop_blocker(config, target) -> tuple[str | None, str | None]:
 
 def _probe_stop(record: RequestRecord, chunks: int) -> dict:
     """Server stop of a probe that never reached a matching trace, from how its stream ended."""
+    if _health(record) == "interrupted":
+        return {"status": "inconclusive", "reason": "incomplete", "summary": "The run ended before this probe's generation completed."}
     if record.status in {"failed", "timeout"}:
         return {"status": "inconclusive", "reason": "incomplete", "summary": "Generation failed before cancellation could be verified."}
     if record.status == "completed" and record.finish_reason:
@@ -213,14 +217,45 @@ def _probe_stop(record: RequestRecord, chunks: int) -> dict:
     return {"status": "inconclusive", "reason": "incomplete", "summary": "Generation was not observably cancelled after answer chunks."}
 
 
+def _health(record: RequestRecord | None) -> str:
+    """Inference health of a reference, probe generation or follow-up request, from ``request_outcome``.
+
+    ``failure`` only for a genuine error; ``budget`` when reasoning spent the output budget;
+    ``interrupted`` when the run ended it or never sent it (None); ``ok`` otherwise, including a
+    probe's own intentional cancellation.
+    """
+    if record is None:
+        return "interrupted"
+    outcome = request_outcome(record)
+    if outcome in REQUEST_OUTCOME_ERRORS:
+        return "failure"
+    if outcome == "budget_exhausted":
+        return "budget"
+    if outcome == "not_dispatched" or (outcome in {"cancelled", "intentional_stop"} and not record.client_cancelled_at_ns):
+        return "interrupted"  # Only a probe's own cut after the trigger chunks records a client cancel time.
+    return "ok"
+
+
+def _wait_text(wait: dict, configured: float, cause: str | None) -> str:
+    """What a trace wait without a match observed; never more than the time it ran."""
+    seconds = math.floor(wait["seconds"] * 10) / 10
+    if wait["ended"] == "expired":
+        return f"No matching server trace arrived within the {configured:g} s trace wait."
+    ended = "The run's time limit" if wait["ended"] == "run_deadline" else "The run's stop" + (f" ({cause.rstrip('.')})" if cause else "")
+    return f"{ended} ended the wait for a matching server trace after {seconds:.1f} s of the configured {configured:g} s."
+
+
 async def exercise(run, target, client, fixtures) -> None:
     """Probe server stop with the configured trace or log; record why when it cannot run.
 
     Early exits send no request. Probes run only with a supported same-host runtime and its
-    evidence source (``trace_file`` for SGLang/vLLM, ``server_log`` for Ollama).
+    evidence source (``trace_file`` for SGLang/vLLM, ``server_log`` for Ollama). Only evidence
+    is recorded here; ``backend_summary`` derives every aggregate from it, also for a run cut short.
+    A run that ends a request (a cancelled or unsent record, or this task cancelled) is never a
+    failure: the probe records the interruption and a cancelled task still re-raises.
     """
     options = run.config.effective_check(CHECK)
-    evidence = {"status": "inconclusive", "attempted": 0, "completed": 0, "planned": options["samples"],
+    evidence = {"attempted": 0, "completed": 0, "planned": options["samples"],
                 "cleanup_seconds": options["cleanup_seconds"], "trace_wait_seconds": options["trace_wait_seconds"],
                 "probes": []}
     run.observations[target.name]["backend_cancellation"] = evidence
@@ -241,7 +276,7 @@ async def exercise(run, target, client, fixtures) -> None:
         except ValueError as exc:
             reason, evidence["prerequisite"] = "trace_prerequisite", str(exc)
     if reason is not None:
-        evidence.update(reason=reason, summary=_summary(reason, evidence))
+        evidence["reason"] = reason
         return
     spec, followup_spec = fixtures["backend_cancellation"]
     run.emit("scenario_started", target.name, "backend_cancel", planned_requests=options["samples"] * (3 if runtime == "ollama" else 2))
@@ -251,15 +286,20 @@ async def exercise(run, target, client, fixtures) -> None:
             control_spec = spec.model_copy(update={"cancel_after_chunks": None,
                 "fixture_id": "limits.backend_cancel.control.v1", "scenario": "backend_cancel_control"})
             control = await run.request(target, client, control_spec)
-            if control is None:
+            health = _health(control)
+            if health == "interrupted":  # No probe ran; server stop is incomplete against planned.
                 break
-            if not control.valid:
+            if health != "ok":
                 evidence["attempted"] += 1
+                spent = health == "budget"
+                summary = ("The uncancelled reference exhausted its output budget, so no cancellation probe ran."
+                           if spent else "The uncancelled reference failed, so no cancellation probe ran.")
                 evidence["probes"].append({"request_id": control.id, "control_id": control.id,
-                    "stage": "reference", "status": "inconclusive", "failure": "reference",
-                    "reason": "Uncancelled reference inference failed before the cancellation probe.",
-                    "server_stop": {"status": "inconclusive", "reason": "incomplete",
-                                    "summary": "The uncancelled reference failed, so no cancellation probe ran."}})
+                    "stage": "reference", "status": "inconclusive", "followup_valid": False,
+                    **({"budget": "reference"} if spent else {"failure": "reference"}),
+                    "reason": ("Uncancelled reference exhausted its output budget before the cancellation probe." if spent else
+                               "Uncancelled reference inference failed before the cancellation probe."),
+                    "server_stop": {"status": "inconclusive", "reason": "incomplete", "summary": summary}})
                 break
             try:
                 tail.read()  # Discard completed reference admissions before this probe.
@@ -273,102 +313,181 @@ async def exercise(run, target, client, fixtures) -> None:
         evidence["attempted"] += 1
         stop = _probe_stop(record, options["cancel_after_chunks"])
         probe = {"request_id": record.id, "server_request_id": record.server_request_id,
-                 "status": "inconclusive", "reason": stop["summary"], "server_stop": stop}
-        if record.status in {"failed", "timeout"}:
+                 "status": "inconclusive", "reason": stop["summary"], "server_stop": stop,
+                 "followup_id": None, "followup_valid": False}
+        health = _health(record)
+        if health == "failure":
             probe["failure"] = "generation"
+        elif health == "budget":
+            probe["budget"] = "generation"
         evidence["probes"].append(probe)
-        followup = None
         if control:
             probe["control_id"] = control.id
+        if health == "interrupted":
+            probe["interrupted_by"] = run.stop_reason(target.name)
+            break
+
+        async def follow() -> bool:
+            """Send the probe's follow-up; False when the run ended it."""
+            try:
+                followup = await run.request(target, client, followup_spec)
+            except asyncio.CancelledError:  # The run ended this task: say why, then let the cancel propagate.
+                probe["interrupted_by"] = run.stop_reason(target.name)
+                raise
+            probe["followup_id"] = followup.id if followup else None
+            followup_health = _health(followup)
+            probe["followup_valid"] = followup_health == "ok"
+            if followup_health == "failure":
+                probe["failure"] = probe.get("failure", "followup")
+            elif followup_health == "budget":
+                probe["budget"] = probe.get("budget", "followup")
+            elif followup_health == "interrupted":
+                probe["interrupted_by"] = run.stop_reason(target.name)
+                return False
+            return True
+
+        traced = record.status == "cancelled" and record.client_cancelled_at_ns and record.server_request_id
         if runtime == "ollama":
             # Admission into the only slot proves the previous request released
             # capacity; a fast HTTP response by itself is never evidence.
-            followup = await run.request(target, client, followup_spec)
-        if record.status == "cancelled" and record.client_cancelled_at_ns and record.server_request_id:
+            def unproven() -> None:
+                """The run ended the follow-up, so the evidence this probe needs never existed: no trace wait."""
+                if traced:
+                    probe["reason"] = "The run ended before this probe's follow-up could show capacity release."
+                    probe["server_stop"] = {"status": "inconclusive", "reason": "incomplete", "summary": probe["reason"]}
+            try:
+                followed = await follow()
+            except asyncio.CancelledError:
+                unproven()
+                raise
+            if not followed:
+                unproven()
+                break
+        if traced:
             probe["client_cancelled_at_ns"] = record.client_cancelled_at_ns
             waiting = clock.monotonic()
+            # Which bound ends the wait is decided here, where it is computed.
+            run_bound = run.deadline < waiting + options["trace_wait_seconds"]
             deadline = min(run.deadline, waiting + options["trace_wait_seconds"])
-            native_rows, polled = [], False
-            while clock.monotonic() < deadline and not run.stop.is_set():
-                polled = True
-                try:
-                    rows = tail.read()
-                except (OSError, ValueError):
-                    probe["reason"] = "Trace evidence became unavailable or invalid."
-                    probe["server_stop"] = {"status": "inconclusive", "reason": "trace_unavailable", "summary": probe["reason"]}
-                    break
-                match = None
-                if runtime == "ollama":
-                    from giraffe.ollama_cancellation import evaluate_slot_reuse
-                    native_rows.extend(rows)
-                    if len(native_rows) > 2:
-                        probe["reason"] = "Interleaved Ollama runner admissions make correlation ambiguous."
-                        probe["server_stop"] = {"status": "inconclusive", "reason": "no_matching_trace", "summary": probe["reason"]}
+            ended, polled = None, False
+            native_rows = []
+            try:
+                while True:
+                    if run.stop.is_set():
+                        ended = "stopped"
                         break
-                    if (control and control.observed_model == record.observed_model
-                            and control.output.startswith(record.output)):
-                        match = evaluate_slot_reuse(native_rows, started, record.client_cancelled_at_ns, options["cleanup_seconds"], control)
-                    else:
-                        probe["reason"] = "Cancelled output did not match the deterministic reference prefix."
-                        probe["server_stop"] = {"status": "inconclusive", "reason": "no_matching_trace", "summary": probe["reason"]}
+                    if clock.monotonic() >= deadline:
+                        ended = "run_deadline" if run_bound else "expired"
                         break
-                else:
-                    for row in rows:
-                        match = evaluate(record, row, started, options["cleanup_seconds"], runtime)
-                        if match:
-                            break
-                if match:
-                    probe.update(match)
-                    # Follow-up failure must not overwrite a proven termination.
+                    polled = True
+                    try:
+                        rows = tail.read()
+                    except (OSError, ValueError):
+                        ended = "read_error"
+                        probe["reason"] = "Trace evidence became unavailable or invalid."
+                        probe["server_stop"] = {"status": "inconclusive", "reason": "trace_unavailable", "summary": probe["reason"]}
+                        break
+                    match = None
                     if runtime == "ollama":
-                        probe["server_stop"] = ({"status": "fail", "reason": "kept_running", "summary": match["reason"]}
-                                                if match["status"] == "fail" else
-                                                {"status": "inconclusive", "reason": "capacity_only",
-                                                 "summary": "Runner capacity was released; native abort reason is unavailable."})
+                        from giraffe.ollama_cancellation import evaluate_slot_reuse
+                        native_rows.extend(rows)
+                        if len(native_rows) > 2:
+                            ended = "ambiguous"
+                            probe["reason"] = "Interleaved Ollama runner admissions make correlation ambiguous."
+                            probe["server_stop"] = {"status": "inconclusive", "reason": "no_matching_trace", "summary": probe["reason"]}
+                            break
+                        if (control and control.observed_model == record.observed_model
+                                and control.output.startswith(record.output)):
+                            match = evaluate_slot_reuse(native_rows, started, record.client_cancelled_at_ns, options["cleanup_seconds"], control)
+                        else:
+                            ended = "ambiguous"
+                            probe["reason"] = "Cancelled output did not match the deterministic reference prefix."
+                            probe["server_stop"] = {"status": "inconclusive", "reason": "no_matching_trace", "summary": probe["reason"]}
+                            break
                     else:
-                        probe["server_stop"] = {"status": match["status"], "reason": match["code"], "summary": match["reason"]}
-                    evidence["completed"] += 1
-                    break
-                await asyncio.sleep(min(.1, max(0, deadline - clock.monotonic())))
-            else:  # No match and no break: the wait ran out, or the run's deadline or stop ended it.
-                waited = clock.monotonic() - waiting
-                if polled and waited < options["trace_wait_seconds"]:
-                    evidence["trace_wait_cut_seconds"] = waited
-                    probe["reason"] = _summary("no_matching_trace", evidence)
-                    probe["server_stop"] = {"status": "inconclusive", "reason": "no_matching_trace", "summary": probe["reason"]}
-            if not polled:  # The run stopped before any read: no trace wait to report.
-                probe["reason"] = "The run stopped before the server trace could be read."
-                probe["server_stop"] = {"status": "inconclusive", "reason": "incomplete", "summary": probe["reason"]}
+                        for row in rows:
+                            match = evaluate(record, row, started, options["cleanup_seconds"], runtime)
+                            if match:
+                                break
+                    if match:
+                        ended = "matched"
+                        probe.update(match)
+                        # Follow-up failure must not overwrite a proven termination.
+                        if runtime == "ollama":
+                            probe["server_stop"] = ({"status": "fail", "reason": "kept_running", "summary": match["reason"]}
+                                                    if match["status"] == "fail" else
+                                                    {"status": "inconclusive", "reason": "capacity_only",
+                                                     "summary": "Runner capacity was released; native abort reason is unavailable."})
+                        else:
+                            probe["server_stop"] = {"status": match["status"], "reason": match["code"], "summary": match["reason"]}
+                        evidence["completed"] += 1
+                        break
+                    await asyncio.sleep(min(.1, max(0, deadline - clock.monotonic())))
+            finally:  # Also when this task is cancelled: the wait records how it ended, then the cancel propagates.
+                if ended is None:  # Cancelled: the follow-up after this wait will not run either.
+                    ended = "run_deadline" if clock.monotonic() >= run.deadline else "stopped"
+                    probe.setdefault("interrupted_by", run.stop_reason(target.name))
+                wait = probe["trace_wait"] = {"ended": ended, "seconds": clock.monotonic() - waiting}
+                if ended in {"expired", "run_deadline", "stopped"}:
+                    if polled:
+                        cause = run.stop_reason(target.name) if ended == "stopped" else None
+                        probe["reason"] = _wait_text(wait, options["trace_wait_seconds"], cause)
+                        probe["server_stop"] = {"status": "inconclusive", "reason": "no_matching_trace", "summary": probe["reason"]}
+                    else:  # The run stopped before any read: no trace wait to report.
+                        probe["reason"] = "The run stopped before the server trace could be read."
+                        probe["server_stop"] = {"status": "inconclusive", "reason": "incomplete", "summary": probe["reason"]}
         if runtime != "ollama":
-            followup = await run.request(target, client, followup_spec)
-        probe["followup_id"] = followup.id if followup else None
-        probe["followup_valid"] = bool(followup and followup.valid)
-        if followup and not probe["followup_valid"]:
-            probe["failure"] = probe.get("failure", "followup")
-        if followup is None:
+            followed = await follow()
+        if not followed:
             break
-    # A probe's status is its native server evidence only; its reference, generation and follow-up
-    # requests are inference health (``failure``, follow-up fields), described in ``followup_summary``.
-    statuses = [probe["status"] for probe in evidence["probes"]]
-    evidence["verified"] = statuses.count("pass")
-    if "fail" in statuses:
-        evidence.update(status="fail", summary="A cancelled request kept running on the server; inspect probe evidence.")
-    elif len(statuses) == options["samples"] and all(status == "pass" for status in statuses):
-        summary = ("Every probe reused the exclusive Ollama runner slot within the deadline with less cache growth than its capped reference; native abort reason is unavailable."
-                   if runtime == "ollama" else
-                   "Every probe has a matching terminal abort within the cleanup deadline.")
-        evidence.update(status="pass", summary=summary)
-    else:
-        evidence["summary"] = "Server stop is inconclusive for one or more probes; inspect runtime evidence."
-    if evidence["probes"]:
-        evidence["followup_summary"] = (
-            "A server-stop probe's reference, generation or follow-up request failed." if followup_failures(evidence) else
-            "A server-stop probe's follow-up did not fit within the run budget, so inference after it is unverified."
-            if any(not probe.get("followup_id") for probe in evidence["probes"]) else
-            "Every server-stop probe's follow-up request succeeded.")
-    run.emit("scenario_completed", target.name, "backend_cancel", status=evidence["status"])
+    run.emit("scenario_completed", target.name, "backend_cancel", status=backend_summary(evidence)["status"])
+
+
+def followup_state(probe: dict) -> str:
+    """``failure``, ``budget``, ``not_run`` or ``ok``: the inference health after one server-stop probe."""
+    if probe.get("failure"):
+        return "failure"
+    if probe.get("budget"):
+        return "budget"
+    return "ok" if probe.get("followup_valid") else "not_run"
 
 
 def followup_failures(backend: dict) -> list[dict]:
     """Server-stop probes whose reference, generation or follow-up request failed (not server stop itself)."""
-    return [probe for probe in backend.get("probes", []) if probe.get("failure")]
+    return [probe for probe in backend.get("probes", []) if followup_state(probe) == "failure"]
+
+
+def backend_summary(backend: dict) -> dict:
+    """Every aggregate of the server-stop evidence: status, summary, verified count and follow-up summary.
+
+    Pure, so a report cut short gets the same values as a finished one. A probe's status is its
+    native server evidence (for Ollama, capacity release); its reference, generation and follow-up
+    requests are inference health, described in ``followup_summary``.
+    """
+    if backend.get("reason"):  # Stopped before any probe: nothing sent.
+        return {"status": "inconclusive", "verified": 0, "summary": _summary(backend["reason"], backend)}
+    probes = backend.get("probes", [])
+    statuses = [probe["status"] for probe in probes]
+    result = {"status": "inconclusive", "verified": statuses.count("pass"),
+              "summary": "Server stop is inconclusive for one or more probes; inspect runtime evidence."}
+    if "fail" in statuses:
+        result.update(status="fail", summary="A cancelled request kept running on the server; inspect probe evidence.")
+    elif statuses and len(statuses) == backend.get("planned") and all(status == "pass" for status in statuses):
+        result.update(status="pass", summary=(
+            "Every probe reused the exclusive Ollama runner slot within the deadline with less cache growth than its capped reference; native abort reason is unavailable."
+            if backend.get("runtime") == "ollama" else
+            "Every probe has a matching terminal abort within the cleanup deadline."))
+    states_ = [followup_state(probe) for probe in probes]
+    if "failure" in states_:
+        result["followup_summary"] = "A server-stop probe's reference, generation or follow-up request failed."
+    elif "budget" in states_:
+        result["followup_summary"] = ("Reasoning exhausted a server-stop probe's output budget before an answer, "
+                                      "so inference after it is unverified.")
+    elif "not_run" in states_:
+        cause = next((probe["interrupted_by"] for probe in probes if probe.get("interrupted_by")), None)
+        result["followup_summary"] = ("A server-stop probe's follow-up did not complete before the run ended"
+                                      + (f" ({cause.rstrip('.')})" if cause else "")
+                                      + ", so inference after it is unverified.")
+    elif probes:
+        result["followup_summary"] = "Every server-stop probe's follow-up request succeeded."
+    return result

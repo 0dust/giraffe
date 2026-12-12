@@ -1,10 +1,11 @@
 """Issue #222: selecting Cancellation always checks server stop, and never passes without it."""
+import asyncio
 import itertools
 
 import pytest
 from pydantic import ValidationError
 
-from giraffe import runner
+from giraffe import clock, runner
 from giraffe.backend_cancellation import exercise
 from giraffe.check_verdicts import _CAUSE_STEPS, mechanism_remedy
 from giraffe.models import CheckOptions, CheckResult, RunConfig, Target
@@ -73,6 +74,7 @@ def _client(kind):
             record.finish_reason = "length" if kind == "reply_finished_at_cap" else "stop"
             # Coalescing evidence: every chunk arrived in one read, past the trigger, before the client could cut.
             record.answer_chunks = record.generation_chunks = 100 if kind == "reply_finished_unstreamed" else 3
+            record.final_read_generation_chunks = 100 if kind == "reply_finished_unstreamed" else 1
             # Multi-token events (8 tokens in 3 chunks) are normal streaming: usage is no buffering evidence.
             record.completion_tokens = 100 if kind == "reply_finished_unstreamed" else 8
     return change
@@ -178,7 +180,7 @@ REMEDIES = {
     "server_no_stream": "enable streaming",
     "server_runtime_unsupported": "accept server stop as unconfirmed: this engine writes no per-request termination trace",
     "server_runtime_undeclared": "declare the engine (metrics_profile or deployment runtime)",
-    "server_remote_target": "run Giraffe on the server's machine against a localhost URL",
+    "server_remote_target": "rerun Giraffe on the server's machine against a localhost URL",
     "server_trace_unavailable": "check that the trace or log path exists and Giraffe can read it",
     "server_trace_prerequisite": "fix the reported prerequisite: Ollama must run with OLLAMA_NUM_PARALLEL=1",
     "server_reply_finished_at_cap": "raise test_options.cancellation.max_output_tokens so the reply is still streaming",
@@ -220,7 +222,8 @@ def _concluded(cause, runtime=None):
 def test_inconclusive_cancellation_names_the_step_for_its_reason(cause):
     summary = _concluded(cause)
     assert "To conclude, " + REMEDIES[cause] in summary
-    rerun = cause not in {"server_runtime_unsupported", "server_capacity_only", "server_natural_completion_race"}
+    rerun = cause not in {"server_runtime_unsupported", "server_capacity_only", "server_natural_completion_race",
+                          "server_remote_target"}
     assert summary.endswith(", then rerun.") == rerun
 
 
@@ -285,9 +288,10 @@ async def test_server_stop_early_exits_send_no_requests(target, options, stream,
                          checks=["cancellation"], stream=stream, test_options={"cancellation": options})
     run = _NoRequests(settings)
     run.observations = {"local": {}}
+    from giraffe.backend_cancellation import backend_summary
     await exercise(run, settings.targets[0], None, {})
     evidence = run.observations["local"]["backend_cancellation"]
-    assert (evidence["status"], evidence["reason"], evidence["attempted"]) == ("inconclusive", reason, 0)
+    assert (backend_summary(evidence)["status"], evidence["reason"], evidence["attempted"]) == ("inconclusive", reason, 0)
 
 
 async def test_unmet_ollama_prerequisite_is_named_and_sends_no_requests(tmp_path):
@@ -301,7 +305,8 @@ async def test_unmet_ollama_prerequisite_is_named_and_sends_no_requests(tmp_path
     await exercise(run, settings.targets[0], None, {})
     evidence = run.observations["local"]["backend_cancellation"]
     assert (evidence["reason"], evidence["attempted"]) == ("trace_prerequisite", 0)
-    assert evidence["prerequisite"] and evidence["prerequisite"].rstrip(".") in evidence["summary"]
+    from giraffe.backend_cancellation import backend_summary
+    assert evidence["prerequisite"] and evidence["prerequisite"].rstrip(".") in backend_summary(evidence)["summary"]
 
 
 # PR 332 review round 2: a valid native log cannot stand in for the config's isolation declarations;
@@ -457,20 +462,20 @@ def test_one_request_budget_leaves_output_limits_unverified(monkeypatch):
 
 
 # Issue #222 review: buffering advice only with evidence of coalescing.
-@pytest.mark.parametrize("finish,tokens,chunks,reason", [
-    ("length", 3, 3, "reply_finished_at_cap"),
-    ("stop", 100, 100, "reply_finished_unstreamed"),  # A buffering proxy delivered every chunk in one read.
-    ("stop", None, 5, "reply_finished_unstreamed"),   # The trigger count arrived, yet the reply had already ended.
-    ("stop", 4, 4, "reply_finished_early"),         # A short reply streamed in four chunks.
-    ("stop", 8, 4, "reply_finished_early"),         # Four multi-token events are normal streaming, not buffering.
-    ("stop", 40, 1, "reply_finished_early"),        # Usage alone is no stream evidence.
-    ("stop", None, 4, "reply_finished_early"),      # No usage: no evidence of buffering.
+@pytest.mark.parametrize("finish,tokens,chunks,final,reason", [
+    ("length", 3, 3, 3, "reply_finished_at_cap"),
+    ("stop", 100, 100, 100, "reply_finished_unstreamed"),  # A buffering proxy delivered every chunk in one read.
+    ("stop", None, 5, 5, "reply_finished_unstreamed"),     # The finishing read carried the trigger count at once.
+    ("stop", 4, 4, 1, "reply_finished_early"),           # A short reply streamed in four chunks.
+    ("stop", 8, 4, 1, "reply_finished_early"),           # Four multi-token events are normal streaming, not buffering.
+    ("stop", 40, 1, 1, "reply_finished_early"),          # Usage alone is no stream evidence.
+    ("stop", None, 4, 4, "reply_finished_early"),        # Below the trigger: no evidence of buffering.
 ])
-def test_reply_finished_before_the_trigger_names_buffering_only_with_coalescing(finish, tokens, chunks, reason):
+def test_reply_finished_before_the_trigger_names_buffering_only_with_coalescing(finish, tokens, chunks, final, reason):
     from giraffe.backend_cancellation import REPLY_FINISHED, _probe_stop
     from giraffe.cancellation_results import client_cancelled
     finished = _record(status="completed", finish_reason=finish, completion_tokens=tokens, answer_chunks=chunks,
-                       client_cancelled_at_ns=None)
+                       final_read_generation_chunks=final, client_cancelled_at_ns=None)
     section = client_cancelled([finished], 5, True)
     assert (section["status"], section["reason"], section["summary"]) == ("inconclusive", reason, REPLY_FINISHED)
     assert _probe_stop(finished, 5)["reason"] == reason
@@ -534,25 +539,34 @@ def test_plan_probes_only_the_eligible_target():
     assert not any("there:" in warning for warning in tight["warnings"]), tight["warnings"]
 
 
-# PR 332 review round 2: an eligible target's server-stop count is adaptive (None), never zero, in every consumer.
+# PR 332 review rounds 2-3: an eligible target's server-stop count is the recipe's bound ("up to"),
+# an ineligible one an exact zero, in every consumer.
 @pytest.mark.realtime(reason="Renders the plan summary in a Node subprocess")
-def test_mixed_targets_keep_the_eligible_server_stop_count_adaptive():
+def test_mixed_targets_bound_the_eligible_server_stop_count():
     import json
 
     from giraffe import planning
+    from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
     from tests.test_ux_catalogue import browser_logic
     settings = RunConfig(targets=[Target(name="here", model="m", url="http://localhost:8000/v1", metrics_profile="vllm-v1"),
                                   Target(name="there", model="m", url="http://gpu-box:8000/v1", metrics_profile="vllm-v1")],
                          checks=["cancellation"], max_requests=100,
                          test_options={"cancellation": {"samples": 2, "trace_file": "t.jsonl"}})
+    bound, = [step.count for step in cancellation_recipe(settings.effective_check("cancellation"),
+              runner.builtin_fixtures(settings)["limits"], probes_server=True) if step.scenario == BACKEND_STEP]
     plan = planning.request_plan(settings)
     backend, = [row for row in plan["rows"] if row["id"] == "backend_cancellation"]
-    assert backend["target_request_counts"] == {"here": None, "there": 0}
-    assert planning._target_count(backend, "here") is None and planning._target_count(backend, "there") == 0
-    browser_logic('const plan=' + json.dumps(plan) + r''';
+    assert backend["target_request_counts"] == {"here": bound, "there": 0}
+    assert backend["target_kinds"] == {"here": "bounded", "there": "exact"}
+    exact = planning.count_plan(settings)["known_per_target"]
+    assert plan["planned_target_counts"] == {"here": exact + bound, "there": exact}
+    assert planning.count_plan(settings)["planned_total"] == 2 * exact + bound
+    expected = {"group": f"here: up to {exact + bound} requests · there: {exact} requests",
+                "row": f"here: up to {bound} requests · there: 0 requests"}
+    browser_logic('const plan=' + json.dumps(plan) + ',expected=' + json.dumps(expected) + r''';
 const group=selectedCheckPlan(config,plan).find(group=>group.id==='cancellation');
-assert.equal(checkPlanCount(group,config,plan),'Request count is adaptive per endpoint');
-assert.equal(planRowCount(group.rows.find(row=>row.id==='backend_cancellation')),'here: adaptive · there: 0 requests');
+assert.equal(checkPlanCount(group,config,plan),expected.group);
+assert.equal(planRowCount(group.rows.find(row=>row.id==='backend_cancellation')),expected.row);
 ''', settings)
 
 
@@ -565,3 +579,553 @@ def test_without_streaming_a_wrong_answer_leaves_the_verdict_inconclusive_as_doc
     docs = " ".join((Path(__file__).parents[1] / "docs" / "workloads.md").read_text().split())
     assert ("without streaming (`stream: false` or `--no-stream`) nothing can be cancelled, so a failed "
             "answer part leaves the overall verdict inconclusive") in docs
+
+
+# PR 332 round 3, class A: one owner (``server_stop_blocker``) decides where server stop is active, so a
+# setting no target reads changes nothing a user or a later run can see.
+_REMOTE_VLLM = Target(name="remote", model="m", url="http://gpu-box:8000/v1", metrics_profile="vllm-v1")
+_LOCAL_SGLANG = Target(name="local", model="m", url="http://localhost:30000/v1", metrics_profile="sglang")
+_LOCAL_VLLM = Target(name="local", model="m", url="http://localhost:8000/v1", metrics_profile="vllm-v1")
+_ISOLATED = {"deployment": {"serving": {"parallelism": 1, "exclusive": True}}}
+_LOCAL_OLLAMA = Target(name="local", model="m", url="http://localhost:11434/v1", metrics_profile="ollama", **_ISOLATED)
+_OLLAMA_UNDECLARED = Target(name="local", model="m", url="http://localhost:11434/v1", metrics_profile="ollama")
+_OLLAMA_NO_RUNTIME = Target(name="local", model="m", url="http://localhost:11434/v1", **_ISOLATED)
+# (targets, settings X has, stream, unused settings with two values each).
+_UNUSED_CORPUS = {
+    "remote_vllm": ([_REMOTE_VLLM], {}, True, {"trace_file": ("a.jsonl", "b.jsonl"), "server_log": ("a.log", "b.log"),
+                                                "trace_wait_seconds": (3, 7)}),
+    "sglang_server_log": ([_LOCAL_SGLANG], {}, True, {"server_log": ("a.log", "b.log"), "trace_wait_seconds": (3, 7)}),
+    "vllm_server_log": ([_LOCAL_VLLM], {}, True, {"server_log": ("a.log", "b.log"), "trace_wait_seconds": (3, 7)}),
+    "ollama_undeclared": ([_OLLAMA_UNDECLARED], {}, True, {"server_log": ("a.log", "b.log"), "trace_wait_seconds": (3, 7)}),
+    "ollama_no_runtime": ([_OLLAMA_NO_RUNTIME], {}, True, {"server_log": ("a.log", "b.log"), "trace_file": ("a.jsonl", "b.jsonl")}),
+    "ollama_trace_file": ([_LOCAL_OLLAMA], {}, True, {"trace_file": ("a.jsonl", "b.jsonl"), "trace_wait_seconds": (3, 7)}),
+    "no_stream": ([_LOCAL_SGLANG], {}, False, {"trace_file": ("a.jsonl", "b.jsonl"), "trace_wait_seconds": (3, 7)}),
+    "mixed": ([_LOCAL_SGLANG, _REMOTE_VLLM], {"trace_file": "t.jsonl"}, True, {"server_log": ("a.log", "b.log")}),
+}
+
+
+def _settings(targets, options, stream, recovery):
+    return RunConfig(targets=targets, checks=["cancellation"] + (["recovery"] if recovery else []), max_requests=60,
+                     stream=stream, test_options={"cancellation": {"samples": 2} | options})
+
+
+def _visible(settings):
+    """Everything a user or a later run sees that server-stop activity could change."""
+    from giraffe import planning
+    from tests.test_reporting import make_report
+    plan = planning.request_plan(settings)
+    plan.pop("request_settings")  # Echoes the configured values themselves.
+    fixtures = runner.builtin_fixtures(runner._check_config(settings, "cancellation"))
+    report = make_report()
+    report.manifest["config"] = settings.model_dump(mode="json")
+    report.manifest["effective_checks"] = {name: settings.effective_check(name) for name in settings.checks}
+    return {"count_plan": planning.count_plan(settings), "request_plan": plan,
+            "fixtures": {group: [spec.fixture_id for spec in specs] for group, specs in fixtures.items()}}, report
+
+
+def _comparable(first, second):
+    from giraffe.reporting import compare_baseline
+    return all("Recorded effective_checks differs." not in target["reasons"]
+               for target in compare_baseline(first, second).baseline["targets"])
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("case", sorted(_UNUSED_CORPUS))
+def test_unused_evidence_settings_are_invisible(case, recovery):
+    targets, options, stream, unused = _UNUSED_CORPUS[case]
+    base, base_report = _visible(_settings(targets, options, stream, recovery))
+    for name, values in unused.items():
+        for value in values:
+            visible, report = _visible(_settings(targets, options | {name: value}, stream, recovery))
+            assert visible == base, (name, value)
+            assert _comparable(report, base_report), (name, value)
+    if case == "mixed":
+        # The remote target is never probed: every per-target count and kind equals its remote-only plan.
+        from giraffe import planning
+        mixed = planning.request_plan(_settings(targets, options, stream, recovery))
+        alone = planning.request_plan(_settings([_REMOTE_VLLM], options, stream, recovery))
+        alone_rows = {row["id"]: row for row in alone["rows"]}
+        for row in mixed["rows"]:
+            count, kind = planning._target_count(row, "remote"), planning._target_kind(row, "remote")
+            if row["id"] == "backend_cancellation":
+                assert (count, kind) == (0, "exact")
+            else:
+                other = alone_rows[row["id"]]
+                assert (count, kind) == (planning._target_count(other, "remote"), planning._target_kind(other, "remote")), row
+        assert not any(warning.startswith("remote:") for warning in mixed["warnings"]), mixed["warnings"]
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("targets,used", [
+    ([_LOCAL_SGLANG], {"trace_file": "t.jsonl"}), ([_LOCAL_OLLAMA], {"server_log": "o.log"}),
+])
+def test_a_used_evidence_setting_is_visible(targets, used, recovery):
+    base, base_report = _visible(_settings(targets, {}, True, recovery))
+    probed, report = _visible(_settings(targets, used, True, recovery))
+    assert probed["count_plan"]["rows"] != base["count_plan"]["rows"]
+    assert "backend_cancellation" in probed["fixtures"] and "backend_cancellation" not in base["fixtures"]
+    waited, waited_report = _visible(_settings(targets, used | {"trace_wait_seconds": 3}, True, recovery))
+    assert waited["request_plan"]["time_components"] != probed["request_plan"]["time_components"]
+    assert not _comparable(waited_report, report)
+
+
+@pytest.mark.realtime(reason="Renders the plan summary in a Node subprocess")
+@pytest.mark.parametrize("case", sorted(_UNUSED_CORPUS))
+def test_unused_evidence_settings_leave_the_browser_plan_text_unchanged(case):
+    import json
+
+    from giraffe import planning
+    from tests.test_ux_catalogue import browser_logic
+    targets, options, stream, unused = _UNUSED_CORPUS[case]
+    variants = [_settings(targets, options, stream, recovery) for recovery in (False, True)]
+    plans = [[planning.request_plan(settings)] + [
+        planning.request_plan(_settings(targets, options | {name: value}, stream, "recovery" in settings.checks))
+        for name, values in unused.items() for value in values] for settings in variants]
+    configs = [settings.model_dump(mode="json") for settings in variants]
+    rendered = browser_logic('const sets=' + json.dumps(plans) + ',configs=' + json.dumps(configs) + r''';
+const text=(plan,config)=>selectedCheckPlan(config,plan).map(group=>checkPlanCount(group,config,plan)+' | '+group.rows.map(planRowCount).join(' / ')).join('\n');
+sets.forEach((plans,index)=>{const base=text(plans[0],configs[index]);plans.forEach(plan=>assert.equal(text(plan,configs[index]),base));});
+console.log(JSON.stringify(text(sets[1][0],configs[1])));
+''', variants[1])
+    if case == "mixed":  # The remote target is not probed, so its warm-up count is exact.
+        assert "local: up to 1 request · remote: 1 request" in rendered, rendered
+
+
+# PR 332 round 3, class B: a run that ends a server-stop request (signal × stage × how it ends) never becomes
+# a Fail or a Pass; genuine failures still Fail. ``exercise`` runs against a scripted run and trace.
+_SIGNALS = {  # How each run-end signal shows in run state; the text is what ``run.stop_reason`` returns.
+    "user_stop": "Stopped by user.", "run_deadline": "maximum duration reached",
+    "endpoint_abort": "Endpoint local unresponsive", "memory_limit": "memory limit reached",
+}
+
+
+def _scripted(kind, scenario, **changes):
+    from giraffe import reason_codes as rc
+    from giraffe.models import RequestRecord
+    values = {"id": scenario, "target": "local", "fixture_id": scenario, "scenario": scenario,
+              "check_ids": ["cancellation"], "started_at": "now", "observed_model": "m"}
+    if kind == "ok":
+        values |= ({"status": "cancelled", "intentional": True, "client_cancelled_at_ns": 10, "server_request_id": "rid",
+                    "output": "1 2", "generation_chunks": 5} if scenario == "backend_cancel" else
+                   {"status": "completed", "valid": True, "output": "1 2 3", "finish_reason": "length",
+                    "completion_tokens": 3, "requested_max_tokens": 3})
+    elif kind == "interrupted":  # The run's own cancel, not the probe's client cut.
+        values |= {"status": "cancelled"}
+    elif kind == "budget_exhausted":
+        values |= {"status": "completed", "finish_reason": "length", "error_code": rc.REASONING_BUDGET_EXHAUSTED}
+    elif kind == "intentional_stop":
+        values |= {"status": "cancelled", "intentional": True}
+    else:
+        values |= {"status": kind}
+    return RequestRecord(**(values | changes))
+
+
+class _ScriptedRun:
+    def __init__(self, settings, signal=None, stage=None, variant=None, outcomes=None, budget_at=None):
+        self.config, self.observations, self.stop = settings, {"local": {}}, asyncio.Event()
+        self.deadline = clock.monotonic() + 1000
+        self.signal, self.stage, self.variant = signal, stage, variant
+        self.outcomes, self.budget_at = outcomes or {}, budget_at
+        self.ended, self.reason, self.wait_reads = False, None, 0
+        self.before_wait = "probe"  # The last request before the trace wait; Ollama's is the follow-up.
+
+    def emit(self, *args, **kwargs):
+        pass
+
+    def stop_reason(self, target=None):
+        return self.reason
+
+    def end(self):
+        """Apply the run-end signal to run state; a raised variant is the monitor cancelling the task."""
+        self.ended, self.reason = True, _SIGNALS.get(self.signal, "maximum request budget reached")
+        if self.signal == "user_stop":
+            self.stop.set()
+        elif self.signal == "run_deadline":
+            self.deadline = clock.monotonic()
+        if self.variant == "raised":
+            raise asyncio.CancelledError
+
+    async def request(self, target, client, spec):
+        step = {"backend_cancel_control": "control", "backend_cancel": "probe", "backend_cancel_followup": "followup"}[spec.scenario]
+        if self.ended or clock.monotonic() >= self.deadline or self.budget_at == step:
+            self.reason = self.reason or "maximum request budget reached"
+            return None
+        if self.stage == step:
+            self.end()
+            return _scripted("interrupted", spec.scenario)
+        record = _scripted(self.outcomes.get(step, "ok"), spec.scenario)
+        if step == self.before_wait and self.stage == "wait_before_read":
+            self.end()
+        if step == self.before_wait and self.stage == "wait_after_read" and self.signal == "run_deadline" and self.variant == "returned":
+            # The run's fixed deadline falls inside the trace wait, after its first read.
+            self.deadline, self.reason = clock.monotonic() + .15, _SIGNALS["run_deadline"]
+        return record
+
+    def read(self):
+        self.wait_reads += 1
+        if self.stage == "wait_after_read" and self.wait_reads == 1 and not (
+                self.signal == "run_deadline" and self.variant == "returned"):
+            self.end()
+        return []
+
+
+def _scripted_exercise(monkeypatch, runtime, *, trace_wait=0.5, **script):
+    import giraffe.backend_cancellation as backend
+    import giraffe.ollama_cancellation as ollama
+    from giraffe.fixtures import builtin_fixtures
+    target = {"sglang": _LOCAL_SGLANG, "ollama": _LOCAL_OLLAMA}[runtime]
+    settings = RunConfig(targets=[target], checks=["cancellation"], test_options={"cancellation": {
+        "samples": 1, "trace_wait_seconds": trace_wait, "trace_file": "t.jsonl", "server_log": "o.log"}})
+    run = _ScriptedRun(settings, **script)
+    run.before_wait = "followup" if runtime == "ollama" else "probe"
+
+    class Tail:  # Ollama's first read discards the reference's admission; only probe-wait reads count.
+        def __init__(self, *args):
+            self.reads = 0
+
+        def read(self):
+            self.reads += 1
+            return [] if runtime == "ollama" and self.reads == 1 else run.read()
+
+    monkeypatch.setattr(backend, "TraceTail", Tail)
+    monkeypatch.setattr(ollama, "OllamaLogTail", Tail)
+
+    async def scenario():
+        try:
+            await exercise(run, target, None, builtin_fixtures(settings))
+        except asyncio.CancelledError:
+            return "raised"
+        return "returned"
+    ended = run_virtual(monkeypatch, scenario())
+    return run, ended, run.observations["local"]["backend_cancellation"]
+
+
+def _check_cell(evidence, genuine):
+    """Every cell: sections and aggregates agree with what the evidence shows."""
+    import re
+
+    from giraffe.backend_cancellation import backend_summary, server_stop_result
+    from giraffe.cancellation_results import followup
+    regular = _scripted("ok", "cancellation_probe")
+    stopped = server_stop_result(evidence)
+    after = followup(probes=[regular], budget=set(), baseline=None, delayed=False, compared=True, backend=evidence)
+    summary = backend_summary(evidence)
+    assert (after["status"] == "fail") == genuine, after
+    assert stopped["status"] != "fail" and summary["status"] != "fail"
+    assert stopped["status"] != "pass" and summary["status"] != "pass"  # No probe matched a trace.
+    assert summary["verified"] == stopped["verified"] == 0
+    assert after["status"] != "pass" or all(probe.get("followup_valid") for probe in evidence["probes"])
+    if not genuine:
+        remedy = mechanism_remedy("cancellation", after["reason"], [])
+        assert "server error" not in remedy and "failed" not in after["summary"], after
+    for probe in evidence["probes"]:
+        if "trace_wait" in probe and (cut := re.search(r"after ([\d.]+) s", probe["server_stop"]["summary"])):
+            assert float(cut[1]) <= probe["trace_wait"]["seconds"]
+    return stopped, after, summary
+
+
+_STAGES = {"sglang": ("probe", "wait_before_read", "wait_after_read", "followup"),
+           "ollama": ("control", "probe", "followup", "wait_before_read", "wait_after_read")}
+
+
+@pytest.mark.parametrize("variant", ["returned", "raised"])
+@pytest.mark.parametrize("signal", sorted(_SIGNALS))
+@pytest.mark.parametrize("runtime,stage", [(runtime, stage) for runtime, stages in _STAGES.items() for stage in stages])
+def test_a_run_end_at_any_server_stop_stage_is_never_fail_or_pass(monkeypatch, runtime, stage, signal, variant):
+    if stage == "wait_before_read" and variant == "raised":
+        pytest.skip("No await precedes the first trace read, so the task cannot be cancelled there")
+    run, ended, evidence = _scripted_exercise(monkeypatch, runtime, signal=signal, stage=stage, variant=variant)
+    assert ended == variant  # A cancelled task still re-raises after recording its evidence.
+    stopped, after, summary = _check_cell(evidence, genuine=False)
+    if stage == "control" or stage == "probe" and variant == "raised":
+        # No probe record exists: server stop is incomplete against planned.
+        assert evidence["probes"] == [] and stopped["reason"] == "incomplete"
+        return
+    probe, = evidence["probes"]
+    if stage in {"probe", "followup"} or runtime == "sglang" and stage.startswith("wait"):
+        # The follow-up never completed: inconclusive, naming why the run ended.
+        assert (after["status"], after["reason"]) == ("inconclusive", "followup_not_run"), after
+        assert mechanism_remedy("cancellation", after["reason"], []).startswith("give the run enough request budget")
+        assert _SIGNALS[signal].rstrip(".") in after["summary"] and _SIGNALS[signal].rstrip(".") in summary["followup_summary"]
+    if stage.startswith("wait"):
+        wait = probe["trace_wait"]
+        # Memory limit and endpoint abort end a wait only through the monitor's cancel (the raised variant).
+        expected = {"user_stop": "stopped", "run_deadline": "run_deadline", "memory_limit": "expired",
+                    "endpoint_abort": "expired"}[signal]
+        if variant == "raised":  # The monitor's cancel: the clock says whether the deadline had passed.
+            expected = "run_deadline" if signal == "run_deadline" else "stopped"
+        assert wait["ended"] == expected and wait["seconds"] <= 0.5 + 1e-9
+        assert probe["server_stop"]["reason"] == ("incomplete" if stage == "wait_before_read" and expected != "expired"
+                                                  else "no_matching_trace")
+        assert "within" not in probe["server_stop"]["summary"] or expected == "expired"
+    elif stage == "probe":  # The run ended the probe's generation: nothing was waited for.
+        assert "trace_wait" not in probe and probe["server_stop"]["reason"] == "incomplete"
+        assert probe["server_stop"]["summary"] == "The run ended before this probe's generation completed."
+    elif runtime == "ollama":  # The follow-up's admission is the evidence: without it, no trace wait.
+        assert "trace_wait" not in probe and probe["server_stop"]["reason"] == "incomplete"
+        assert probe["server_stop"]["summary"] == "The run ended before this probe's follow-up could show capacity release."
+    else:  # SGLang waits before its follow-up: that wait really ran to its end.
+        assert probe["trace_wait"]["ended"] == "expired" and probe["trace_wait"]["seconds"] >= 0.5
+        assert probe["server_stop"]["reason"] == "no_matching_trace"
+    # The verdict's server-stop text is the probe's own, in every cell.
+    assert (stopped["reason"], stopped["summary"]) == (probe["server_stop"]["reason"], probe["server_stop"]["summary"])
+
+
+@pytest.mark.parametrize("runtime", ["sglang", "ollama"])
+@pytest.mark.parametrize("step", ["control", "probe", "followup"])
+def test_an_exhausted_request_budget_at_a_dispatch_point_is_never_fail_or_pass(monkeypatch, runtime, step):
+    if step == "control" and runtime != "ollama":
+        pytest.skip("Only Ollama sends an uncancelled reference")
+    run, ended, evidence = _scripted_exercise(monkeypatch, runtime, budget_at=step)
+    stopped, after, summary = _check_cell(evidence, genuine=False)
+    if step == "followup":
+        assert (after["reason"], evidence["probes"][0]["interrupted_by"]) == ("followup_not_run", "maximum request budget reached")
+        if runtime == "ollama":  # The follow-up's admission is the evidence: without it, no trace wait.
+            assert "trace_wait" not in evidence["probes"][0]
+            assert (stopped["reason"], stopped["summary"]) == (
+                "incomplete", "The run ended before this probe's follow-up could show capacity release.")
+        assert "maximum request budget reached" in summary["followup_summary"]
+    else:
+        assert evidence["probes"] == [] and stopped["reason"] == "incomplete"
+
+
+@pytest.mark.parametrize("runtime", ["sglang", "ollama"])
+@pytest.mark.parametrize("step", ["control", "probe", "followup"])
+@pytest.mark.parametrize("outcome", ["budget_exhausted", "failed", "timeout", "intentional_stop"])
+def test_each_request_outcome_keeps_its_own_meaning(monkeypatch, runtime, step, outcome):
+    if step == "control" and runtime != "ollama":
+        pytest.skip("Only Ollama sends an uncancelled reference")
+    run, ended, evidence = _scripted_exercise(monkeypatch, runtime, outcomes={step: outcome})
+    genuine = outcome in {"failed", "timeout"}
+    stopped, after, summary = _check_cell(evidence, genuine=genuine)
+    if genuine:  # Controls: a genuine failure still fails the follow-up section.
+        assert after["reason"] == "followup_failed" and "failed" in summary["followup_summary"]
+    elif outcome == "budget_exhausted":
+        assert after["reason"] == "reasoning_budget" and "budget" in summary["followup_summary"]
+    elif step == "control":  # Not the reference's own end: no probe runs, nothing failed.
+        assert evidence["probes"] == [] and stopped["reason"] == "incomplete"
+    else:  # Stopped without the probe's own client cut: the run ended it, so what follows is unverified.
+        assert after["reason"] == "followup_not_run"
+
+
+@pytest.mark.parametrize("runtime", ["sglang", "ollama"])
+def test_a_natural_trace_wait_expiry_is_labelled_expired(monkeypatch, runtime):
+    run, ended, evidence = _scripted_exercise(monkeypatch, runtime, trace_wait=1)
+    probe, = evidence["probes"]
+    assert probe["trace_wait"]["ended"] == "expired" and probe["trace_wait"]["seconds"] >= 1
+    stopped, after, summary = _check_cell(evidence, genuine=False)
+    assert stopped["summary"] == "No matching server trace arrived within the 1 s trace wait."
+    assert after["status"] == "pass"
+
+
+def _sweep_run(monkeypatch, tmp_path, *, max_requests=None, stop_at=None, deadline_at=None):
+    """The whole cancellation recipe on a fake same-host SGLang that writes matching aborts."""
+    import re
+
+    from tests.test_sglang_cancellation import trace_client
+    path = tmp_path / f"traces-{max_requests}-{stop_at}-{deadline_at}.jsonl"
+    path.touch()
+    Client = trace_client(path, "abort")
+    stop = asyncio.Event()
+    sent = []
+    original = Client.execute
+
+    async def execute(self, spec, **kwargs):
+        sent.append(spec.scenario)
+        if deadline_at is not None:
+            await asyncio.sleep(1)  # One virtual second per request: the deadline falls at a request index.
+        record = await original(self, spec, **kwargs)
+        if stop_at is not None and len(sent) == stop_at:
+            stop.set()
+        return record
+
+    Client.execute = execute
+    monkeypatch.setattr(runner, "LLMClient", Client)
+    settings = RunConfig(targets=[Target(name="local", url="http://localhost:30000/v1", model="tiny", metrics_profile="sglang")],
+                         checks=["cancellation"], max_requests=max_requests,
+                         max_duration_seconds=deadline_at + .5 if deadline_at is not None else 60,
+                         test_options={"cancellation": {"samples": 1, "trace_file": str(path), "trace_wait_seconds": 2}})
+    report = run_virtual(monkeypatch, runner.run_suite(settings, stop_event=stop))
+    result = check(report, "cancellation", "local")
+    sections = result.metrics.get("cancellation_results")
+    if sections is None:  # Nothing of the check ran.
+        assert result.status != "pass"
+        return result, sent
+    statuses = {key: sections[key]["status"] for key in SECTIONS}
+    backend = result.metrics["backend_cancellation"]
+    # Nothing genuinely fails on this endpoint: no section and no verdict may say Fail.
+    assert "fail" not in statuses.values() and result.status != "fail", (statuses, result.summary)
+    assert (result.status != "pass") == any(value != "pass" for value in statuses.values()), (statuses, result.summary)
+    # No section passes without positive evidence.
+    if statuses["server_stopped"] == "pass":
+        assert sections["server_stopped"]["verified"] == backend["planned"] == len(backend["probes"])
+    if statuses["followup"] == "pass":
+        assert all(probe.get("followup_valid") for probe in backend.get("probes", []))
+    if statuses["client_cancelled"] == "pass":
+        assert sections["client_cancelled"]["cancelled"] == sections["client_cancelled"]["attempted"] > 0
+    if statuses["output_limits"] == "pass":
+        assert sections["output_limits"]["output_cap"] == "pass"
+    assert backend["verified"] == sections["server_stopped"]["verified"]
+    assert "server error" not in result.summary
+    for probe in backend.get("probes", []):
+        if "trace_wait" in probe and (cut := re.search(r"after ([\d.]+) s", probe["server_stop"]["summary"])):
+            assert float(cut[1]) <= probe["trace_wait"]["seconds"]
+    return result, sent
+
+
+def _panel_agrees(results):
+    """The run view's backend panel shows the same verified count and summary as the report (partial ones too)."""
+    import json
+    import shutil
+    import subprocess
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("Node is needed to render the run view")
+    checks = [item.model_dump(mode="json") for item in results if "cancellation_results" in item.metrics]
+    script = r"""
+import assert from 'node:assert/strict';
+const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
+const context={assert,structuredClone,document:{addEventListener(){}},window:{addEventListener(){}}};
+(await loadApp(context)).run(`
+const checks=CHECKS;
+for(const check of checks){
+  const backend=check.metrics.backend_cancellation,stopped=check.metrics.cancellation_results.server_stopped;
+  const markup=renderCheck(check,{manifest:{config:{}},requests:[]});
+  assert.ok(markup.includes(stopped.verified+' / '),check.summary);
+  if(backend.attempted>0){
+    assert.ok(markup.includes((backend.verified??0)+' / '+backend.attempted+' probes verified'),check.summary);
+    assert.ok(markup.includes(backend.summary.replace(/&/g,'&amp;').replace(/'/g,'&#39;')),backend.summary);
+  }
+}
+`);
+""".replace("CHECKS", json.dumps(checks).replace("\\", "\\\\").replace("`", "\\`").replace("${", "\\${"))
+    result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.realtime(reason="Renders the run view in a Node subprocess")
+def test_every_request_budget_and_run_end_index_keeps_the_sections_consistent(monkeypatch, tmp_path):
+    full, sent = _sweep_run(monkeypatch, tmp_path)
+    assert full.status == "pass", full.summary
+    total = len(sent)
+    results = [full]
+    for index in range(1, total + 1):
+        results.append(_sweep_run(monkeypatch, tmp_path, max_requests=index)[0])
+        results.append(_sweep_run(monkeypatch, tmp_path, stop_at=index)[0])
+        results.append(_sweep_run(monkeypatch, tmp_path, deadline_at=index)[0])
+    # A cut-short run whose server-stop follow-up never ran names it (not a failure, not a pass).
+    followups = [item.metrics["cancellation_results"]["followup"] for item in results if "cancellation_results" in item.metrics]
+    assert any(section["reason"] == "followup_not_run" for section in followups)
+    _panel_agrees(results)
+
+
+# PR 332 round 3, class A: probing server stop plans its known bound, so a user stop keeps main's
+# "of N planned requests" text instead of calling the recipe duration-based.
+def test_a_user_stop_counts_the_server_stop_bound_as_planned(monkeypatch, tmp_path):
+    from giraffe import planning
+    result, sent = _sweep_run(monkeypatch, tmp_path, stop_at=6)
+    settings = RunConfig(targets=[_LOCAL_SGLANG], checks=["cancellation"],
+                         test_options={"cancellation": {"samples": 1, "trace_file": "t.jsonl"}})
+    planned = planning.count_plan(settings)["planned_total"]
+    assert planned is not None and planned > len(sent)
+    assert result.summary.startswith(f"Stopped by you after 6 of {planned} planned requests."), result.summary
+    assert "duration-based" not in result.summary
+
+
+# PR 332 round 3, class C: buffering is diagnosed only from the recorded per-read count of the read that
+# carried finish_reason (the client checks the cancellation trigger only at read ends).
+_DONE = b"data: [DONE]\n\n"
+
+
+def _reads(*groups, finish_alone=False):
+    """One transport read per group of answer chunks; the last group carries finish_reason."""
+    from tests.test_client import event
+    reads = [b"".join(event(f"{index}{part} ") for part in range(size)) for index, size in enumerate(groups)]
+    if finish_alone:  # finish_reason in its own read, after every chunk.
+        return [*reads, event(finish="stop"), _DONE]
+    reads[-1] += event(finish="stop")
+    return [*reads, _DONE]  # [DONE] in a later, empty read.
+
+
+@pytest.mark.parametrize("reads,final,reason", [
+    (_reads(1, 1, 1, 1, 1), 1, "reply_finished_early"),           # Five reads of one chunk, finishing in the fifth.
+    (_reads(100), 100, "reply_finished_unstreamed"),              # Every chunk coalesced into one read.
+    (_reads(1, 1, 3), 3, "reply_finished_unstreamed"),            # The finishing read crossed the trigger with 3.
+    (_reads(1, 1, 1), 1, "reply_finished_early"),                 # Below the trigger.
+    (_reads(1, 1, 1, 1, finish_alone=True), 0, "reply_finished_early"),  # The finish read carried no chunk.
+])
+def test_buffering_needs_the_finishing_read_to_carry_several_chunks(monkeypatch, reads, final, reason):
+    from giraffe.backend_cancellation import reply_finished
+    from tests.test_client import setup_client, spec
+    client, _, _ = setup_client(monkeypatch, reads)
+
+    async def scenario():
+        async with client:
+            return await client.execute(spec(cancel_after_chunks=5))
+    record = run_virtual(monkeypatch, scenario())
+    assert (record.status, record.finish_reason, record.final_read_generation_chunks) == ("completed", "stop", final)
+    assert reply_finished(record, 5) == reason
+
+
+def test_without_a_per_read_count_a_finished_reply_is_early():
+    from giraffe.backend_cancellation import reply_finished
+    assert _record(status="completed", finish_reason="stop", answer_chunks=100, generation_chunks=100,
+                   final_read_generation_chunks=None).final_read_generation_chunks is None
+    assert reply_finished(_record(status="completed", finish_reason="stop", generation_chunks=100,
+                                  final_read_generation_chunks=None), 5) == "reply_finished_early"
+
+
+def test_reasoning_chunks_count_in_the_finishing_read(monkeypatch):
+    from tests.test_client import event, setup_client, spec
+    client, _, _ = setup_client(monkeypatch, [event(reasoning="think "), event(reasoning="a ") + event("b ") + event("c ", finish="stop"), _DONE])
+
+    async def scenario():
+        async with client:
+            return await client.execute(spec(cancel_after_chunks=5))
+    record = run_virtual(monkeypatch, scenario())
+    assert record.final_read_generation_chunks == 3
+
+
+# PR 332 round 3, class D: verdict, summary and remedy text agree with the sections and the runtime.
+def _all_causes():
+    from giraffe.backend_cancellation import PROBE_PRECEDENCE, SUMMARIES
+    server = {"server_" + reason for reason in set(PROBE_PRECEDENCE) | set(SUMMARIES)
+              | {"runtime_unsupported", "no_trace_configured", "trace_prerequisite", "no_matching_trace"}}
+    return sorted(set(_CAUSE_STEPS["cancellation"]) | server)
+
+
+# Settings only some engines read: a remedy may name one only for those engines.
+_ENGINE_SETTINGS = {"trace_file": {"sglang", "vllm"}, "server_log": {"ollama"}, "GIRAFFE_TRACE_MODEL": {"vllm"},
+                    "with a SGLang or vLLM trace": {"sglang", "vllm"}, "server's SGLang or vLLM trace": {"sglang", "vllm"}}
+_PREFIX = ("Client cancelled: pass; follow-up: pass; output limits: pass; server stopped: inconclusive; "
+           "answer check: pass. ")
+
+
+@pytest.mark.parametrize("variant", ["plain", "answers_wrong", "unfinished", "no_stream"])
+@pytest.mark.parametrize("runtime", ["sglang", "vllm", "ollama", None])
+@pytest.mark.parametrize("cause", _all_causes())
+def test_verdict_text_matches_its_sections_and_runtime(cause, runtime, variant):
+    sections = {key: {"status": "pass", "reason": "ok", "summary": "ok."} for key in SECTIONS}
+    section = "server_stopped" if cause.startswith("server_") else "followup"
+    sections[section] = {"status": "inconclusive", "reason": cause.removeprefix("server_"), "runtime": runtime,
+                         "summary": "Not confirmed.", "prerequisite": "Declare the isolation."}
+    metrics = {"mechanism_cause": cause, "cancellation_results": sections}
+    status = "inconclusive"
+    if variant == "unfinished":
+        metrics["reason_code"] = "unfinished"
+    if variant == "answers_wrong":
+        status = "fail"
+        metrics["answer_verdict"] = {"kind": "mechanism", "problems": [],
+                                     "mechanism": {"status": "inconclusive", "summary": "Not confirmed.", "cause": cause}}
+    result = CheckResult(id="cancellation", title="Cancellation", target="service", status=status,
+                         summary=_PREFIX + "Measured.", metrics=metrics)
+    summary = runner._verdict_summary(result, config(checks=["cancellation"], stream=variant != "no_stream"), [], "", None)
+    # Every part stays in front, and nothing says the mechanism worked while a section is open.
+    assert summary.startswith(_PREFIX)
+    assert not any(word in summary.removeprefix(_PREFIX).lower() for word in ("worked", "passed", "checks passed"))
+    remedy = mechanism_remedy("cancellation", cause, [], sections["server_stopped"])
+    for setting, engines in _ENGINE_SETTINGS.items():
+        assert setting not in remedy or runtime in engines, (setting, remedy)
+    if cause in {"server_remote_target", "server_runtime_unsupported", "server_capacity_only"}:
+        # Server stop cannot be confirmed there, so the step says how to accept that in CI.
+        assert "in CI, run with `--fail-on fail`" in remedy

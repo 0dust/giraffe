@@ -355,8 +355,12 @@ def answer_remedy(check_id: str, kind: str, rows: list[dict], failures: list[dic
 _AT_CAP = "raise test_options.cancellation.max_output_tokens so the reply is still streaming after the cancellation trigger"
 _UNSTREAMED = "disable response buffering or event coalescing between Giraffe and the server so output streams as it is generated"
 _EARLY = "lower test_options.cancellation.cancel_after_chunks so the reply is still streaming when the client cancels"
+# Server stop cannot be confirmed here: how to accept the inconclusive result in CI.
+_ACCEPT_IN_CI = "; in CI, run with `--fail-on fail` to accept an inconclusive server stop"
 _OLLAMA_CAPACITY = ("accept server stop as unconfirmed on Ollama, which reports only capacity release, not a native abort; "
-                    "only SGLang or vLLM traces can confirm it")
+                    "only SGLang or vLLM traces can confirm it" + _ACCEPT_IN_CI)
+_DECLARE_ENGINE = ("declare the engine (metrics_profile or deployment runtime) so Giraffe knows which server evidence "
+                   "to read")
 # What to configure so a same-host engine's trace reaches Giraffe.
 _TRACE_SETUP = {
     "vllm": ("start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler, with Giraffe installed in "
@@ -375,8 +379,9 @@ _NO_MATCH = {
     "ollama": "check server_log is the log this Ollama server writes now and that no other client uses the server during the run",
 }
 
-# Steps that are not "change something, then rerun": the engine cannot show a native abort, or the step is the rerun.
-_NO_RERUN = {"server_runtime_unsupported", "server_capacity_only", "server_natural_completion_race"}
+# Steps that are not "change something, then rerun": the engine cannot show a native abort, or the step is the rerun
+# (or names it before how to accept the result in CI).
+_NO_RERUN = {"server_runtime_unsupported", "server_capacity_only", "server_natural_completion_race", "server_remote_target"}
 
 _CAUSE_STEPS = {
     "cancellation": {
@@ -400,10 +405,12 @@ _CAUSE_STEPS = {
         # Server stop not confirmed: one step per reason (see backend_cancellation.server_stop_result).
         "server_no_stream": "enable streaming (stream: true, omit --no-stream) so the client can interrupt a request",
         "server_runtime_unsupported": ("accept server stop as unconfirmed: this engine writes no per-request termination trace "
-                                       "Giraffe can read (only SGLang and vLLM can confirm it)"),
-        "server_runtime_undeclared": "declare the engine (metrics_profile or deployment runtime) and run Giraffe on the server's machine with a SGLang or vLLM trace",
-        "server_remote_target": "run Giraffe on the server's machine against a localhost URL; server traces need a shared clock",
-        "server_no_trace_configured": "set test_options.cancellation.trace_file to the server's SGLang or vLLM trace",
+                                       "Giraffe can read (only SGLang and vLLM can confirm it)" + _ACCEPT_IN_CI),
+        "server_runtime_undeclared": _DECLARE_ENGINE,
+        "server_remote_target": ("rerun Giraffe on the server's machine against a localhost URL, since server traces need a "
+                                 "shared clock" + _ACCEPT_IN_CI),
+        # Only reached without a declared engine; a declared one gets its own setup (_TRACE_SETUP).
+        "server_no_trace_configured": _DECLARE_ENGINE,
         "server_trace_unavailable": "check that the trace or log path exists and Giraffe can read it",
         "server_trace_prerequisite": "fix the reported prerequisite: {prerequisite}",
         "server_reply_finished_at_cap": _AT_CAP,

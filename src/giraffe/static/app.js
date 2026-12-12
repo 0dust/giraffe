@@ -2733,9 +2733,16 @@ function renderPlanBounds(config,className='workload-bounds') {
 function planTargetCounts(counts) {
   return Object.entries(counts).map(([target,count])=>`${target}: ${number(count)}`).join(' · ');
 }
+// Per-target count and kind, as planning's _target_count and _target_kind read them.
+function planTargetCount(row,target) {
+  return row.target_request_counts&&Object.hasOwn(row.target_request_counts,target)?row.target_request_counts[target]:row.requests_per_target;
+}
+function planTargetKind(row,target) {
+  return row.target_kinds&&Object.hasOwn(row.target_kinds,target)?row.target_kinds[target]:row.kind;
+}
 function planRowCount(row) {
   if(row.users!=null&&row.configured_seconds!=null)return `${counted(row.users,'user')} for ${number(row.configured_seconds)} seconds per endpoint`;
-  if(row.target_request_counts)return Object.entries(row.target_request_counts).map(([target,count])=>`${target}: ${count==null?'adaptive':counted(count,'request')}`).join(' · ');
+  if(row.target_request_counts||row.target_kinds)return Object.keys({...row.target_request_counts,...row.target_kinds}).map(target=>{const count=planTargetCount(row,target);return `${target}: ${count==null?'adaptive':`${count&&planTargetKind(row,target)==='bounded'?'up to ':''}${counted(count,'request')}`}`;}).join(' · ');
   if(row.id==='scale_down')return `Up to ${counted(row.effective_request_upper_bound??row.max_requests,'request')} on ${row.target}`;
   return row.requests_per_target==null?`Request count is adaptive per endpoint${row.estimated_requests_per_target!=null?` · about ${counted(row.estimated_requests_per_target,'request')} (estimate, ${row.estimate_source||'from your last run'})`:''}`:`${row.kind==='estimate'?'About ':row.kind==='bounded'?'Up to ':''}${counted(row.requests_per_target,'request')} per endpoint`;
 }
@@ -2775,11 +2782,12 @@ function checkPlanCount(group,config,plan) {
   // A target missing from target_request_counts, or null there, is adaptive: never counted as zero.
   if(group.rows.some(row=>row.requests_per_target==null&&(!row.target_request_counts||(config.targets||[]).some((target,index)=>row.target_request_counts[target.name||`Endpoint ${index+1}`]==null))))return 'Request count is adaptive per endpoint';
   const targets=[...new Set([...(config.targets||[]).map((target,index)=>target.name||`Endpoint ${index+1}`),...group.rows.flatMap(row=>Object.keys(row.target_request_counts||{}))])];
-  const counts=targets.map(target=>[target,group.rows.reduce((sum,row)=>sum+(row.target_request_counts?row.target_request_counts[target]||0:row.requests_per_target||0),0)]);
+  const counts=targets.map(target=>[target,group.rows.reduce((sum,row)=>sum+(planTargetCount(row,target)||0),0)]);
   if(!counts.some(([,count])=>count))return group.id==='gpu'?'No inference requests · observes metrics':group.shared.length?'Shared requests · no additional requests':'No planned inference requests';
-  const prefix=group.rows.some(row=>row.kind==='bounded')?'Up to ':group.rows.some(row=>row.kind==='estimate')?'About ':'';
-  if(new Set(counts.map(([,count])=>count)).size>1)return prefix+counts.map(([target,count])=>`${target}: ${counted(count,'request')}`).join(' · ');
-  return `${prefix}${number(counts[0]?.[1]||0)} ${group.shared.length?'additional ':''}request${counts[0]?.[1]===1?'':'s'} per endpoint`;
+  // Only rows that send a target requests set that target's bound.
+  const prefixes=counts.map(([target])=>{const rows=group.rows.filter(row=>planTargetCount(row,target)!==0);return rows.some(row=>planTargetKind(row,target)==='bounded')?'Up to ':rows.some(row=>row.kind==='estimate')?'About ':'';});
+  if(new Set(counts.map(([,count])=>count)).size>1||new Set(prefixes).size>1)return counts.map(([target,count],index)=>`${target}: ${prefixes[index].toLowerCase()}${counted(count,'request')}`).join(' · ');
+  return `${prefixes[0]||''}${number(counts[0]?.[1]||0)} ${group.shared.length?'additional ':''}request${counts[0]?.[1]===1?'':'s'} per endpoint`;
 }
 function renderCheckTimeSummaries(groups) {
   const seconds=value=>new Intl.NumberFormat('en',{maximumSignificantDigits:6}).format(value);

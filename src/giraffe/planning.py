@@ -12,7 +12,7 @@ import heapq
 import random
 from typing import Any
 
-from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe, server_probes
+from giraffe.cancellation_recipe import BACKEND_STEP, any_server_probes, cancellation_recipe, server_probes
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
 from giraffe.gateway_access import (configured_probe_count as configured_access_probe_count,
@@ -33,6 +33,10 @@ from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
 def _target_count(row, target):
     return row.get("target_request_counts", {}).get(target, row["requests_per_target"])
+
+
+def _target_kind(row, target):
+    return row.get("target_kinds", {}).get(target, row["kind"])
 
 
 def _request_quotas(config):
@@ -862,8 +866,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 if name == "context":
                     specs = []
                     count = 1 + 2 * next(item["requests_per_target"] for item in rows if item["id"] == "context_first_batch")
-                elif name == "backend_cancellation":
-                    count = 3 * config.effective_check("cancellation")["samples"]
                 else:
                     unknown(target.name, row, None, options.request_timeout_seconds, None)
                     continue
@@ -1333,33 +1335,43 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if "cancellation" in selected:
         recipe = {step.scenario: step for step in cancellation_recipe(
             config.effective_check("cancellation"), fixtures["limits"],
-            probes_server=any(server_probes(config, target) for target in config.targets))}
+            probes_server=any_server_probes(config))}
         add("limits.stop_control", recipe["stop_control"].count, "One full-output control for stop-sequence enforcement.")
         count = sum(step.count for step in recipe.values()
                     if step.kind == "exact" and step.scenario != "stop_control")
         add("cancellation", count, "Output/stop controls, a pre-cancellation baseline, a client cancellation, a client deadline self-test and follow-up health requests.")
         if BACKEND_STEP in recipe:
-            add("backend_cancellation", None,
-                f"Runtime and local evidence availability determine whether up to {recipe[BACKEND_STEP].count} additional verification requests run.",
+            bound = recipe[BACKEND_STEP].count
+            add("backend_cancellation", bound,
+                f"Runtime and local evidence availability determine whether up to {bound} additional verification requests run.",
                 kind="bounded", title="Backend cancellation verification")
-            # Per target, the run's own eligibility: an ineligible target is sent no server-stop probe;
-            # an eligible one stays adaptive (None), never zero.
-            counts = {target.name: None if server_probes(config, target) else 0 for target in config.targets}
+            # Per target, the run's own eligibility: an eligible target is sent up to the recipe's
+            # bound; an ineligible one is sent no server-stop probe, an exact zero.
+            counts = {target.name: bound if server_probes(config, target) else 0 for target in config.targets}
             if 0 in counts.values():
-                rows[-1]["target_request_counts"] = counts
+                rows[-1].update(target_request_counts=counts,
+                                target_kinds={name: "bounded" if count else "exact" for name, count in counts.items()})
     if "recovery" in selected:
         options = config.effective_check("recovery")
         later_reserves = recovery_later_reserves(config)
         minimum_recovery = 2 * options["samples"] + max(options["limits"]["min_samples"], options["concurrency"] * 2)
-        eligible = {target: int(quota is None or quota - sum(_target_count(row, target) or 0 for row in rows)
+        # The server-stop row is an upper bound decided at run time; like main's unplanned row it does not
+        # reduce warm-up eligibility, only makes the warm-up kind uncertain for targets it may reach.
+        eligible = {target: int(quota is None or quota - sum(_target_count(row, target) or 0 for row in rows
+                                                             if row["id"] != BACKEND_STEP)
                                 > later_reserves[target][0] + minimum_recovery)
                     for target, quota in quotas.items()}
         different_eligibility = len(set(eligible.values())) > 1
-        uncertain = config.max_requests is not None and (any(row["kind"] != "exact" for row in rows) or different_eligibility)
+        # Per target: only earlier rows that may send it an unknown number of requests make its warm-up uncertain.
+        kinds = {target: "bounded" if any(eligible.values()) and config.max_requests is not None and (different_eligibility or any(
+                     _target_kind(row, target) != "exact" and _target_count(row, target) != 0 for row in rows)) else "exact"
+                 for target in quotas}
         add("recovery_prime", max(eligible.values()), "One baseline warm-up when remaining target/run budget exceeds later fixed work, both probe batches and the minimum load batch.",
-            kind="bounded" if any(eligible.values()) and uncertain else "exact", title="Recovery baseline warm-up")
+            kind="bounded" if "bounded" in kinds.values() else "exact", title="Recovery baseline warm-up")
         if different_eligibility:
             rows[-1]["target_request_counts"] = eligible
+        if len(set(kinds.values())) > 1:
+            rows[-1]["target_kinds"] = kinds
         add("recovery_baseline", options["samples"], "Matched quiet controls before sustained load.")
         add("recovery", options["samples"], "Fixed follow-up health requests after sustained load.")
         if options["sustained_seconds"] > 0:
@@ -1581,7 +1593,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     for target in quotas:
         counts = [_target_count(row, target) for row in rows]
         known_counts[target] = sum(row.get("known_scheduled_requests", count or 0
-                                           if row["kind"] == "exact" else 0)
+                                           if _target_kind(row, target) == "exact" else 0)
                                    for row, count in zip(rows, counts))
         if not unknown:
             planned_counts[target] = sum(counts)
@@ -1594,7 +1606,8 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     planned = next(iter(planned_counts.values())) if len(set(planned_counts.values())) == 1 else None
     planned_total = sum(planned_counts.values()) if planned_counts else None
     estimated = any(row["kind"] == "estimate" for row in rows)
-    kind = "bounded" if unknown or any(row["kind"] == "bounded" for row in rows) else "estimate" if estimated else "exact"
+    kind = ("bounded" if unknown or any(_target_kind(row, target) == "bounded" for row in rows for target in quotas)
+            else "estimate" if estimated else "exact")
     adaptive_estimates = {}
     if config.max_requests is not None and "recovery" in selected and config.effective_check("recovery")["sustained_seconds"] > 0:
         adaptive_estimates["sustained"] = max(config.effective_check("recovery")["limits"]["min_samples"],
@@ -1710,7 +1723,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                             *edits]})
             warnings.append(message)
         # Only rows this target sends requests for make its budget open-ended.
-        target_open = any(_target_count(row, target) != 0 and (_target_count(row, target) is None or row["kind"] != "exact")
+        target_open = any(_target_count(row, target) != 0 and (_target_count(row, target) is None or _target_kind(row, target) != "exact")
                           for row in rows)
         if target_open and config.max_requests < 20 * estimated_total:
             message = f"{target}: duration-based or adaptive traffic can exhaust the request budget and leave checks unfinished."

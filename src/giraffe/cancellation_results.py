@@ -6,7 +6,7 @@ section can never contradict the overall verdict.
 """
 from __future__ import annotations
 
-from .backend_cancellation import PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, reply_finished
+from .backend_cancellation import PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, followup_state, reply_finished
 from .check_verdicts import cancellation_pass
 from .request_outcome import request_outcome
 from . import states
@@ -83,13 +83,14 @@ def followup(*, probes: list, budget: set, baseline, delayed: bool, compared: bo
     """Requests after cancellation completed, on time against the pre-cancellation baseline.
 
     Server-stop probes count here too: their uncancelled reference, their own generation and
-    their follow-up are inference health, not server stop. A probe whose follow-up never ran
-    leaves follow-up inference after it unverified.
+    their follow-up are inference health, not server stop. A probe whose follow-up the run ended
+    or never sent leaves follow-up inference after it unverified (``followup_state``).
     """
     probe_errors = [r for r in probes if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
     backend_failed = followup_failures(backend)
     backend_followups = [probe for probe in backend.get("probes", []) if probe.get("followup_id")]
-    unfollowed = [probe for probe in backend.get("probes", []) if not probe.get("followup_id") and not probe.get("failure")]
+    unfollowed = [probe for probe in backend.get("probes", []) if followup_state(probe) == "not_run"]
+    spent = any(followup_state(probe) == "budget" for probe in backend.get("probes", []))
     result = {"title": "Cancellation — verify follow-up",
               "completed": sum(request_outcome(r) == "ok" for r in probes) + sum(bool(p.get("followup_valid")) for p in backend_followups),
               "attempted": len(probes) + len(backend_followups), "not_run": len(unfollowed)}
@@ -101,9 +102,12 @@ def followup(*, probes: list, budget: set, baseline, delayed: bool, compared: bo
     if not probes:
         return result | {"status": "inconclusive", "reason": "not_run", "summary": "No follow-up request ran after cancellation."}
     if unfollowed:
+        cause = next((probe["interrupted_by"] for probe in unfollowed if probe.get("interrupted_by")), None)
         return result | {"status": "inconclusive", "reason": "followup_not_run",
-                         "summary": "A server-stop probe's follow-up request did not run, so inference after that cancellation is unverified."}
-    if any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
+                         "summary": "A server-stop probe's follow-up did not complete before the run ended"
+                                    + (f" ({cause.rstrip('.')})" if cause else "")
+                                    + ", so inference after that cancellation is unverified."}
+    if spent or any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
         return result | {"status": "inconclusive", "reason": "reasoning_budget",
                          "summary": "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."}
     if delayed:

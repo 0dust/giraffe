@@ -15,18 +15,15 @@ from typing import Any, Literal
 BACKEND_STEP = "backend_cancellation"
 
 
-def server_evidence_configured(options: Mapping[str, Any]) -> bool:
-    """Whether a server trace or log is configured, so the server-stop probe fixtures are built.
-
-    Whether probes are sent to a target is ``server_probes``; this only gates fixture building.
-    """
-    return bool(options["trace_file"] or options["server_log"])
-
-
 def server_probes(config: Any, target: Any) -> bool:
     """Whether server-stop probes are sent to ``target``: the run's own eligibility rule, shared by the plan."""
     from .backend_cancellation import server_stop_blocker
     return server_stop_blocker(config, target)[0] is None
+
+
+def any_server_probes(config: Any) -> bool:
+    """Whether any target is sent server-stop probes, so their fixtures are built."""
+    return any(server_probes(config, target) for target in config.targets)
 
 
 @dataclass(frozen=True)

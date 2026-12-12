@@ -34,7 +34,7 @@ def cancelled(**changes):
 
 @pytest.mark.parametrize("suite_cap,check_cap", [(2, None), (16, None), (2048, None), (16, 96), (16, 2048)])
 def test_sglang_fixtures_are_opt_in_versioned_and_respect_resolved_output_budget(suite_cap, check_cap):
-    target = Target(name="local", url="http://localhost", model="tiny")
+    target = Target(name="local", url="http://localhost", model="tiny", metrics_profile="sglang")
     assert "backend_cancellation" not in builtin_fixtures(RunConfig(targets=[target]))
     # Server stop is always checked, but probes are built only when a trace or log can show it.
     assert "backend_cancellation" not in builtin_fixtures(RunConfig(targets=[target], checks=["cancellation"]))
@@ -306,7 +306,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert (backend["status"], backend["verified"]) == (
             ("pass", 1) if mode == "budget" else ("inconclusive", 0)), backend
         assert (stopped["status"], stopped["verified"]) == (("pass", 1) if mode == "budget" else ("inconclusive", 0))
-        assert "did not fit within the run budget" in backend["followup_summary"]
+        assert "did not complete before the run ended" in backend["followup_summary"]
         assert "follow-up" not in backend["summary"].lower()
     elif expected == "inconclusive" and server != "stopped":
         assert check.metrics["mechanism_cause"] == "server_" + server
@@ -429,6 +429,6 @@ def test_trace_wait_cut_by_the_run_deadline_reports_the_observed_wait(monkeypatc
     stopped = check.metrics["cancellation_results"]["server_stopped"]
     assert (stopped["status"], stopped["reason"]) == ("inconclusive", "no_matching_trace")
     assert "within 10 s" not in stopped["summary"] and "within 10 s" not in check.summary
-    assert "time limit or stop ended the wait" in stopped["summary"] and "of the configured 10 s" in stopped["summary"]
-    waited = check.metrics["backend_cancellation"]["trace_wait_cut_seconds"]
-    assert 0 < waited < 2
+    assert "The run's time limit ended the wait" in stopped["summary"] and "of the configured 10 s" in stopped["summary"]
+    wait = check.metrics["backend_cancellation"]["probes"][0]["trace_wait"]
+    assert wait["ended"] == "run_deadline" and 0 < wait["seconds"] < 2

@@ -223,7 +223,7 @@ async def test_optional_discovery_http_failure_keeps_configured_evidence(monkeyp
 
 
 async def test_mlx_lm_profile_keeps_unmapped_metrics_and_cancellation_inconclusive():
-    from giraffe.backend_cancellation import exercise, server_stop_result
+    from giraffe.backend_cancellation import backend_summary, exercise, server_stop_result
     from giraffe.runner import _Run
 
     target = Target(name="mlx-lm", url="http://localhost:8080/v1", model="mlx-community/Qwen1.5-0.5B-Chat-4bit",
@@ -238,14 +238,15 @@ async def test_mlx_lm_profile_keeps_unmapped_metrics_and_cancellation_inconclusi
     run = _Run(config, asyncio.Event(), None)
     await exercise(run, target, None, {})
     evidence = run.observations["mlx-lm"]["backend_cancellation"]
-    assert evidence["status"] == "inconclusive" and evidence["attempted"] == 0
-    assert evidence["reason"] == "runtime_unsupported" and "cannot be confirmed" in evidence["summary"]
+    summary = backend_summary(evidence)
+    assert summary["status"] == "inconclusive" and evidence["attempted"] == 0
+    assert evidence["reason"] == "runtime_unsupported" and "cannot be confirmed" in summary["summary"]
     assert server_stop_result(evidence)["status"] == "inconclusive"
 
 
 @pytest.mark.parametrize("engine", [item[0] for item in DISCOVERY])
 async def test_native_cancellation_without_an_adapter_remains_inconclusive(engine):
-    from giraffe.backend_cancellation import exercise, server_stop_result
+    from giraffe.backend_cancellation import backend_summary, exercise, server_stop_result
     from giraffe.runner import _Run
 
     target = Target(name=engine, url="http://localhost:8000/v1", model="test-model",
@@ -255,6 +256,7 @@ async def test_native_cancellation_without_an_adapter_remains_inconclusive(engin
     run = _Run(config, asyncio.Event(), None)
     await exercise(run, target, None, {})
     evidence = run.observations[engine]["backend_cancellation"]
-    assert evidence["status"] == "inconclusive" and evidence["attempted"] == 0
-    assert evidence["reason"] == "runtime_unsupported" and "cannot be confirmed" in evidence["summary"]
+    summary = backend_summary(evidence)
+    assert summary["status"] == "inconclusive" and evidence["attempted"] == 0
+    assert evidence["reason"] == "runtime_unsupported" and "cannot be confirmed" in summary["summary"]
     assert server_stop_result(evidence)["status"] == "inconclusive"

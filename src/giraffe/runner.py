@@ -2901,8 +2901,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             metrics.update({"intentional_cancellations": len(cancelled),
                             "client_disconnect_observed": sum(r.status == "cancelled" for r in cancelled),
                             "backend_cancellation": observations.get("backend_cancellation", {
-                                "status": "inconclusive", "reason": "not_run", "attempted": 0, "probes": [],
-                                "summary": "Server stop verification did not run before the run stopped."}),
+                                "reason": "not_run", "attempted": 0, "probes": []}),
                             "probes": _stats(probes),
                             "reasoning_budget_request_ids": sorted(budget),
                             "client_deadline_self_test": {
@@ -2943,7 +2942,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             # Judge the cancellation mechanism without the answers; wrong answers are attributed separately.
             # Every verdict reads the five sections, so no section contradicts it.
             from . import cancellation_results as sections_of
-            from giraffe.backend_cancellation import server_stop_result
+            from giraffe.backend_cancellation import backend_summary, server_stop_result
+            # Aggregates come from the evidence here, so a report cut short carries them too.
+            metrics["backend_cancellation"] = metrics["backend_cancellation"] | backend_summary(metrics["backend_cancellation"])
             sections = {
                 "client_cancelled": sections_of.client_cancelled(
                     cancelled, run.config.effective_check("cancellation")["cancel_after_chunks"], config.stream),

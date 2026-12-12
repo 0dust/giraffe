@@ -2416,6 +2416,8 @@ class RequestRecord(PersistedModel):
     last_output_ms: float | None = None
     answer_chunks: int = 0
     generation_chunks: int = 0
+    # Generation chunks of the stream read that carried finish_reason; None when read ends are unknown.
+    final_read_generation_chunks: int | None = Field(default=None, ge=0)
     answer_reads: int = 0
     answer_chars: int = 0
     first_read_answer_chars: int = 0

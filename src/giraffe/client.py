@@ -806,6 +806,8 @@ class LLMClient:
         previous_completion = previous_reasoning = previous_output = None
         reads_truncated = False
         read_id = 0
+        read_start_chunks = 0
+        finish_read_id = None
         reasoning_read_ids: set[int] = set()
         content_event_spans: list[tuple[dict[str, Any], int, int]] = []
         response_sequence = -1
@@ -875,10 +877,17 @@ class LLMClient:
                 answer_observed = True
                 observe("answer")
 
+        def settle_finish_read():
+            # The read that carried finish_reason is complete: record how many generation chunks it held.
+            if finish_read_id == read_id and record.final_read_generation_chunks is None:
+                record.final_read_generation_chunks = record.generation_chunks - read_start_chunks
+
         def stream_body_received(size):
-            nonlocal read_id
+            nonlocal read_id, read_start_chunks
             if not record.stream_terminated:
+                settle_finish_read()
                 read_id += 1
+                read_start_chunks = record.generation_chunks
                 body_received(size)
 
         def first_token(at: float, *, notify=True):
@@ -955,7 +964,7 @@ class LLMClient:
 
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
-            nonlocal pending_live_first
+            nonlocal pending_live_first, finish_read_id
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
@@ -1195,6 +1204,7 @@ class LLMClient:
                     raise _ProtocolError(rc.INVALID_FINISH_REASON, "repeated completion finish reason")
                 record.finish_reason = finish
                 if streaming:
+                    finish_read_id = read_id
                     finish_progress(now)
 
         request_timeout = (spec.request_timeout_seconds if spec.request_timeout_seconds is not None
@@ -1400,6 +1410,7 @@ class LLMClient:
                                 record._gateway_terminal_usage = None not in counts[:2]
                         if not record.stream_terminated:
                             raise _ProtocolError(rc.MALFORMED_STREAM, "SSE stream ended without [DONE]")
+                        settle_finish_read()
                     else:
                         def body_read(at):
                             record.stream_end_ms = (at - start) * 1000

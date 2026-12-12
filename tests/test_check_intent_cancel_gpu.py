@@ -10,7 +10,7 @@ import types
 import pytest
 
 from giraffe import runner, telemetry
-from giraffe.backend_cancellation import evaluate, exercise, server_stop_result
+from giraffe.backend_cancellation import backend_summary, evaluate, exercise, server_stop_result
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import RequestRecord, Target
 from giraffe.ollama_cancellation import evaluate_slot_reuse
@@ -317,7 +317,7 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     run = Run()
     await exercise(run, target, None, builtin_fixtures(cfg))
     backend = run.observations["local"]["backend_cancellation"]
-    assert backend["status"] == "fail"
+    assert backend_summary(backend)["status"] == "fail"
     assert backend["probes"][0]["server_stop"]["status"] == "fail"
     assert server_stop_result(backend)["status"] == "fail"
 

@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from giraffe.backend_cancellation import evaluate, server_stop_result
+from giraffe.backend_cancellation import backend_summary, evaluate, server_stop_result
 from giraffe.models import CHECK_NAMES, RequestRecord, Target
 from giraffe.ollama_cancellation import OllamaLogTail, evaluate_slot_reuse
 
@@ -48,7 +48,9 @@ def test_cancellation_catalog_has_one_runtime_independent_check():
 def test_server_stop_is_pass_fail_or_inconclusive_with_the_most_specific_probe_reason(runtime, verdicts, expected, reason):
     evidence = {"runtime": runtime, "status": "inconclusive", "planned": 3, "attempted": len(verdicts),
                 "trace_wait_seconds": 10,
-                "probes": [{"server_stop": {"status": status, "reason": code, "summary": "probe"}} for status, code in verdicts]}
+                "probes": [{"server_stop": {"status": status, "reason": code, "summary": (
+                    "Reply finished before cancellation could be exercised." if code.startswith("reply_finished_") else "probe.")}}
+                           for status, code in verdicts]}
     result = server_stop_result(evidence)
     assert (result["status"], result["reason"]) == (expected, reason)
     assert result["verified"] == sum(status == "pass" for status, _ in verdicts)
@@ -189,6 +191,7 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
     assert len(run.calls) == 1 and run.calls[0].cancel_after_chunks is None
     evidence = run.observations["local"]["backend_cancellation"]
     # The failed reference is inference health (the follow-up section fails on it), not server-stop evidence.
-    assert evidence["status"] == "inconclusive" and evidence["probes"][0]["stage"] == "reference"
-    assert evidence["probes"][0]["failure"] == "reference" and "failed" in evidence["followup_summary"]
+    summary = backend_summary(evidence)
+    assert summary["status"] == "inconclusive" and evidence["probes"][0]["stage"] == "reference"
+    assert evidence["probes"][0]["failure"] == "reference" and "failed" in summary["followup_summary"]
     assert server_stop_result(evidence)["status"] == "inconclusive"
