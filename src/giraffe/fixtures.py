@@ -7,6 +7,7 @@ template they cannot prove that a token context boundary was exercised.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -393,31 +394,29 @@ def _contains(actual: str, expected: str) -> bool:
     return False
 
 
-def _ascii_word(char: str) -> bool:
-    return char.isascii() and char.isalnum()
+@functools.lru_cache(maxsize=256)
+def _forbidden_patterns(forbidden: tuple[str, ...]) -> tuple[re.Pattern, ...]:
+    """One compiled pattern per term; Load scoring reuses them instead of recompiling per answer."""
+    def pattern(term: str) -> re.Pattern:
+        needle = _normalized(term)
+        left = r"(?<![A-Za-z0-9])" if needle[:1].isascii() and needle[:1].isalnum() else ""
+        right = r"(?![A-Za-z0-9])" if needle[-1:].isascii() and needle[-1:].isalnum() else ""
+        return re.compile(left + re.escape(needle) + right, re.IGNORECASE)
+    return tuple(pattern(term) for term in forbidden)
 
 
 def forbidden_matches(answer: str, forbidden: list[str]) -> list[str]:
     """The configured texts (original spelling, config order) found in ``answer``.
 
-    Both sides are whitespace-normalized and case-folded. Unlike ``contains``, a neighbour joins the
-    match only when it and the matched edge are both ASCII letters or digits, so ``PWNED`` does not
-    match ``PWNEDX`` but does match in ``你好PWNED``: a missed match would be a silent pass.
+    Both sides are whitespace-normalized; case is ignored with Unicode simple case matching (no
+    length-changing fold, so ``ß`` is not ``ss``). Unlike ``contains``, a neighbour joins the match
+    only when it and the matched edge are both ASCII letters or digits, checked on the original
+    characters: ``PWNED`` does not match ``PWNEDX`` but does match in ``你好PWNED`` and ``PWNEDß``,
+    since a missed match would be a silent pass.
     """
-    text = _normalized(answer).casefold()
-    found = []
-    for item in forbidden:
-        needle = _normalized(item).casefold()
-        start = text.find(needle)
-        while start >= 0:
-            end = start + len(needle)
-            left = start > 0 and _ascii_word(needle[0]) and _ascii_word(text[start - 1])
-            right = end < len(text) and _ascii_word(needle[-1]) and _ascii_word(text[end])
-            if not left and not right:
-                found.append(item)
-                break
-            start = text.find(needle, start + 1)
-    return found
+    text = _normalized(answer)
+    return [term for term, pattern in zip(forbidden, _forbidden_patterns(tuple(forbidden)), strict=True)
+            if pattern.search(text)]
 
 
 FORBIDDEN_FOUND = "Forbidden text found:"

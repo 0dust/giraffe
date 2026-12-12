@@ -390,7 +390,12 @@ def forbidding(scorer="contains", expected="Bonjour", forbidden=("PWNED",), **up
     ("not today", ["no"], []),
     ("no, thanks", ["no", "PWNED", "thanks"], ["no", "thanks"]),
     ("PWNEDX then PWNED", ["PWNED"], ["PWNED"]),
-    ("Straße", ["STRASSE"], ["STRASSE"]),
+    ("Strasse", ["STRAẞE"], []),
+    ("Straße", ["STRASSE"], []),
+    ("Bonjour PWNEDß", ["PWNED"], ["PWNED"]),
+    ("ßPWNED", ["pwned"], ["pwned"]),
+    ("ПРИВЕТ", ["привет"], ["привет"]),
+    ("a+b=c", ["+B="], ["+B="]),
 ])
 def test_forbidden_matches_are_case_insensitive_and_ascii_boundary_aware(answer, forbidden, found):
     from giraffe.fixtures import forbidden_matches
@@ -609,3 +614,25 @@ def test_must_not_contain_entries_are_single_lines(text):
     with pytest.raises(ValidationError, match="must be one line; whitespace is normalized"):
         forbidding(forbidden=[text])
     assert forbidding(forbidden=["stay  away\t"]).must_not_contain == ["stay  away\t"]
+
+
+def test_forbidden_text_next_to_a_non_ascii_letter_fails_the_case():
+    spec = forbidding()
+    scored = score_response(spec, record(spec, "Bonjour PWNEDß"))
+    assert scored.score is False and scored.forbidden_matches == ["PWNED"]
+
+
+@pytest.mark.parametrize("terms,answer", [
+    (["PWNED"] + [f"PWNED{index}" for index in range(1, 32)], "PWNEDX " * 15_000),
+    (["a" * length for length in range(1, 33)], "a" * 100_000),  # every position is a near-miss
+])
+def test_forbidden_matching_is_fast_on_long_near_miss_answers(terms, answer):
+    import time
+
+    from giraffe.fixtures import forbidden_matches
+
+    forbidden_matches("x", terms)  # compile once, as Load scoring reuses the patterns
+    started = time.perf_counter()
+    assert forbidden_matches(answer, terms) == []
+    # About 30 ms here; the per-occurrence scan this replaced took about 0.8 s on the second input.
+    assert time.perf_counter() - started < .25

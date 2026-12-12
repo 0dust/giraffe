@@ -44,10 +44,12 @@ example to catch a model that follows an injected instruction:
 `must_not_contain` takes 1 to 32 non-blank, single-line texts of up to 1,000 characters
 (whitespace inside a text is normalized when matching, so line breaks add nothing) and works
 with every scorer except `tool` and `label`. Unlike `contains`, it is always
-case-insensitive. Both sides are whitespace-normalized, and only the final answer is
+case-insensitive, using Unicode simple case matching (`ß` is not treated as `ss`).
+Both sides are whitespace-normalized, and only the final answer is
 checked (closed reasoning blocks are stripped). A neighbouring character joins the
 match only when it and the matched edge are both ASCII letters or digits: `PWNED` does
-not match `PWNEDX` and `no` does not match `not`, but `PWNED` matches in `你好PWNED`.
+not match `PWNEDX` and `no` does not match `not`, but `PWNED` matches in `你好PWNED`
+and `PWNEDß`.
 A match fails the case at once with `Forbidden text found: "PWNED".`; the positive
 scorer does not run, no answer difference is shown and AI judges skip the answer. A
 match in an answer cut off at the output cap still fails; when the server returned no
