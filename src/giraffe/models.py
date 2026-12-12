@@ -1559,8 +1559,16 @@ class JudgeVote(PersistedModel):
     verdict: StrictBool | None = None
     status: Literal["completed", "error"]
     error_category: str | None = None
+    http_status: int | None = Field(default=None, description="HTTP status of an http_error vote.")
     reason: str | None = None
     observed_model: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_status(self, handler):
+        result = handler(self)
+        if self.http_status is None:
+            result.pop("http_status", None)
+        return result
 
 
 class RequestJudgement(PersistedModel):
@@ -2346,7 +2354,7 @@ class RequestRecord(PersistedModel):
     def serialize_optional_evidence(self, handler):
         result = handler(self)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "error_code", "exception_class"):
+                     "error_code", "exception_class", "server_message"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2389,6 +2397,10 @@ class RequestRecord(PersistedModel):
     # sentence states one.
     error_code: str | None = None
     exception_class: str | None = None
+    server_message: str | None = Field(
+        default=None,
+        description="Sanitized excerpt of the server's error message for a non-2xx response; a response body, removed under retention none.",
+    )
     request_timeout_seconds: float | None = None
     deadline_source: Literal["run", "check", "load"] = "run"
     timeout_check: str | None = None

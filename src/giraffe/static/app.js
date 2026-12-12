@@ -179,7 +179,7 @@ async function api(path, options={}) {
       const location=(e.loc || []).filter((part,i)=>i!==0||part!=='body').join('.');
       return `${location?location+': ':''}${clean(e.msg || JSON.stringify(e))}`;
     }).join('\n') : clean(typeof detail === 'string' ? detail : JSON.stringify(detail));
-    const error = new Error(message);error.status=response.status;error.errors=Array.isArray(detail)?detail.filter(item=>item&&typeof item==='object').map(item=>({...item,field:item.field||(item.loc||[]).filter(part=>!['body','config'].includes(part)).join('.')||'config'})):[];throw error;
+    const error = new Error(message);error.status=response.status;if(typeof body.server_message==='string')error.serverMessage=body.server_message;error.errors=Array.isArray(detail)?detail.filter(item=>item&&typeof item==='object').map(item=>({...item,field:item.field||(item.loc||[]).filter(part=>!['body','config'].includes(part)).join('.')||'config'})):[];throw error;
   }
   return body;
 }
@@ -2724,7 +2724,7 @@ async function testConnection() {
     if(result.status===DISCOVERY.NEEDS_MODEL)(result.models?.length>1?$('#connection-model-choice'):form.elements.model)?.focus();
   }catch(error){
     if(sequence!==state.modelDiscoverySequence||route!==state.routeVersion||key!==modelDiscoveryKey())return;
-    state.modelDiscovery={key,route,status:DISCOVERY.ERROR,models:[],message:error.message};renderModelDiscovery();
+    state.modelDiscovery={key,route,status:DISCOVERY.ERROR,models:[],message:error.serverMessage?`${error.message} Server said: ${error.serverMessage}`:error.message};renderModelDiscovery();
   }finally{
     state.connectionTestsInFlight--;syncSetupStep();
   }

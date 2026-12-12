@@ -28,7 +28,7 @@ async def test_paste_discovers_and_connects_without_environment_or_restart(tmp_p
 
     def respond(request):
         if request.headers.get("Authorization") != f"Bearer {KEY}":
-            return httpx.Response(401, text=KEY)
+            return httpx.Response(401, text="credential missing or not recognised")
         return httpx.Response(200, json={"data": [{"id": "only-model"}]}
                               if request.method == "GET" else answer())
 

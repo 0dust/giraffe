@@ -6,6 +6,7 @@ import asyncio
 import logging
 import math
 import codecs
+import html
 import json
 import hashlib
 from contextlib import aclosing
@@ -18,12 +19,14 @@ import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+import unicodedata
 
 import httpx
 
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
+from .deployment import REDACTED, sanitize
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
@@ -51,6 +54,14 @@ _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
+MAX_SERVER_MESSAGE_CHARS = 240
+_SERVER_MESSAGE_SCAN_CHARS = 8192
+_SERVER_MESSAGE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
+# Masked or labelled keys that gateways echo (LiteLLM "API Key = sk-...wxyz, Key Hash (Token)=<hex>").
+# A value of 8+ characters: "Invalid api key: please check" and "Token: expired" stay readable.
+_LABELLED_KEY = re.compile(r"(?i)(?:api[-_ ]?key|key[-_ ]?hash|token)(?:\s*\(token\))?\s*[=:]\s*[^\s,;]{8,}")
+_SSE_LINE = re.compile(r"(?:event|data|id|retry)\s*:")
 
 
 @dataclass(frozen=True)
@@ -132,6 +143,81 @@ def _headers(target: Target) -> dict[str, str]:
             raise error
         headers[header] = value
     return headers
+
+
+def _credential_values(target: Target, headers: httpx.Headers) -> list[str]:
+    """Credential values Giraffe itself sent (Authorization, api_key_env, headers_env), bare and percent-encoded."""
+    raw = [headers.get("Authorization", ""), os.environ.get(target.api_key_env, "") if target.api_key_env else "",
+           *(headers.get(header, "") for header in target.headers_env)]
+    # Also the token after any auth scheme (Bearer, Basic, Api-Key ...).
+    values = {form for value in raw for form in (value, re.sub(r"^\S+\s+", "", value))}
+    values |= {quote(value, safe="") for value in values}
+    return [value for value in values if len(value) >= 8]
+
+
+def _json_error_message(value: Any) -> str | None:
+    """Only documented message fields; never request echoes such as FastAPI ``input``/``ctx``/``loc``."""
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        value = value[0]  # Gemini wraps its error object in a list
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return None
+    error, detail, message = value.get("error"), value.get("detail"), value.get("message")
+    candidates = [error.get("message") if isinstance(error, dict) else None,
+                  # NestJS/Spring: "error" is the status phrase, "message" the reason.
+                  message if isinstance(error, str) else None, error, detail,
+                  "; ".join(item["msg"] for item in detail if isinstance(item, dict) and isinstance(item.get("msg"), str))
+                  if isinstance(detail, list) else None, message]
+    return next((item for item in candidates if isinstance(item, str) and item.strip()), None)
+
+
+def _json_message(text: str) -> str | None:
+    try:
+        return _json_error_message(json.loads(text))
+    except (ValueError, RecursionError):
+        return None
+
+
+def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = ()) -> str | None:
+    """A one-line, credential-redacted excerpt of a non-2xx response's own error message, or None."""
+    text = body.decode("utf-8-sig", errors="replace").strip()
+    if _SSE_LINE.match(text):
+        # Server-sent events: only the first data payload, read as JSON, never shown as plain text.
+        data = next((line.partition(":")[2].strip() for line in text.splitlines()
+                     if line.split(":", 1)[0].strip() == "data"), "")
+        message = _json_message(data)
+    elif text[:1] in {"{", "[", '"'}:
+        # A JSON-looking body is never shown as plain text, even when it does not parse.
+        message = _json_message(text)
+    else:
+        text = text[:_SERVER_MESSAGE_SCAN_CHARS]
+        unreadable = sum(char == "\ufffd" or (char < " " and char not in "\t\n\r") for char in text)
+        if "\x00" in text or unreadable * 10 > len(text):
+            return None
+        if "text/html" in (content_type or "").lower() or text.startswith("<"):
+            title = _HTML_TITLE.search(text)
+            message = html.unescape(title[1]) if title else None
+        else:
+            message = text
+    if message is None:
+        return None
+    if len(message) > _SERVER_MESSAGE_SCAN_CHARS:
+        # Bound the work; drop the word cut at the bound so no partial credential escapes redaction.
+        head = message[:_SERVER_MESSAGE_SCAN_CHARS]
+        message = head.rsplit(None, 1)[0] if head.split(None, 1)[1:] else head
+    message = _SERVER_MESSAGE_CONTROL.sub(" ", _SURROGATE.sub("\ufffd", message))
+    message = " ".join("".join(char for char in message if unicodedata.category(char) != "Cf").split())
+    for secret in sorted(set(secrets), key=len, reverse=True):
+        message = message.replace(secret, REDACTED)
+    message = sanitize(_LABELLED_KEY.sub(REDACTED, message))
+    if len(message) > MAX_SERVER_MESSAGE_CHARS:
+        cut = MAX_SERVER_MESSAGE_CHARS - 1
+        # Never leave a partial marker that reads like server text.
+        cut = next((match.start() for match in re.finditer(re.escape(REDACTED), message)
+                    if match.start() < cut < match.end()), cut)
+        message = message[:cut].rstrip() + "…"
+    return message or None
 
 
 async def _limited_body(response: httpx.Response, *, on_read=None, on_body=None) -> bytes:
@@ -1290,6 +1376,11 @@ class LLMClient:
                     observe_attribution()
                     if not 200 <= response.status_code < 300:
                         error_body = await _limited_body(response, on_body=body_received)
+                        if spec.identity is None:
+                            # Identity probes keep status and classification only: gateways echo their keys.
+                            record.server_message = server_error_message(
+                                error_body, response.headers.get("content-type"),
+                                secrets=_credential_values(self.target, request.headers))
                         if access_probe and response.status_code in (401, 403):
                             custom_header = self.config.gateway_access.auth_header
                             anonymous = (selected_headers.keys() == {"Accept"}

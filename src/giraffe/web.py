@@ -813,11 +813,24 @@ async def discover_models(body: ModelDiscovery, *, allow_manual: bool = False) -
         raise HTTPException(422, str(error)) from None
 
 
+class ConnectionTestFailed(HTTPException):
+    """A failed connection test. ``detail`` names the problem; ``server_message`` is the server's own
+    sanitized words, a separate response field so the detail never carries them."""
+
+    def __init__(self, error: PreflightError):
+        super().__init__(422, str(error))
+        self.server_message = error.server_message
+
+    def response(self) -> JSONResponse:
+        return JSONResponse(status_code=self.status_code, content={
+            "detail": self.detail, **({"server_message": self.server_message} if self.server_message else {})})
+
+
 async def check_connection(body: ConnectionTest) -> dict:
     try:
         return await _check_connection(body)
     except PreflightError as error:
-        raise HTTPException(422, str(error)) from None
+        raise ConnectionTestFailed(error) from None
 
 
 def _now() -> str:
@@ -2782,7 +2795,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # No await between checking and reserving: probes and runs share the event loop.
         connection_pending = True
         try:
-            result = await check_connection(body)
+            try:
+                result = await check_connection(body)
+            except ConnectionTestFailed as error:
+                return error.response()
             if result.get("status") in states.CONNECTION_USABLE_STATUSES:
                 from giraffe.client import models_url
                 try:
