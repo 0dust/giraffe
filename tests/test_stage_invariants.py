@@ -595,9 +595,16 @@ def test_capacity_excludes_pooled_legacy_snapshots(monkeypatch, pooled_close_rat
     for point in points:
         assert point[pooled_side]["dispatched"] > point[pooled_side]["scheduled"]
         point["acceptance_change"] = "unchanged_not_accepted"
-    compared.performance["performance_schema"] = 2
+    # Schema 4 also cached those rows in the default full-window summary.
+    compared.performance["performance_schema"] = 4
+    target = compared.performance["targets"][0]
+    cached = target["summaries"][target["default_window"]]["metrics"]["baseline_capacity"]
+    cached.update(value=points, state="measured")
     saved = RunReport.model_validate_json(compared.model_dump_json())
-    for window in build_performance(saved)["targets"][0]["windows"]:
+    target = build_performance(saved)["targets"][0]
+    assert _value(target["summaries"][target["default_window"]], "baseline_capacity")[0] is None
+    assert [window["kind"] for window in target["windows"]] == ["full", "stage", "stage"]
+    for window in target["windows"]:
         assert _value(_summary(saved, window["id"]), "baseline_capacity")[0] is None
 
 
