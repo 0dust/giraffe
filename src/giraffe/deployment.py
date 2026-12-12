@@ -292,14 +292,20 @@ def load_metadata(path):
         raise ValueError("deployment metadata file is not valid bounded JSON") from exc
 
 
+def collection_age_seconds(stamp: str | None) -> float | None:
+    """Age of a timestamp with a known UTC offset, or None when time is unverified."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        collected = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        return (datetime.now(timezone.utc) - collected).total_seconds()
+    except (ValueError, TypeError):
+        return None
+
+
 def _fact(value, source, scope, stamp, status=None):
     stamp = sanitize(stamp) if isinstance(stamp, str) else None
-    try:
-        age = (
-            datetime.now(timezone.utc) - datetime.fromisoformat(stamp.replace("Z", "+00:00"))
-        ).total_seconds()
-    except (ValueError, TypeError, AttributeError):
-        age = None
+    age = collection_age_seconds(stamp)
     return {
         "value": sanitize(value),
         "provenance": source,
@@ -1044,12 +1050,16 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
                     scope = export.get("scope", "configured collector; replica coverage unverified")
                     for category, values in safe.items():
                         for key, value in values.items():
-                            result["fields"].setdefault(f"{category}.{key}", {})["reported"] = (
+                            path = f"{category}.{key}"
+                            # A collector's receipt time cannot establish when it measured the
+                            # window used for a prefill baseline verdict.
+                            needs_stamp = path == "serving.context_limit" and "prefill" in config.checks
+                            result["fields"].setdefault(path, {})["reported"] = (
                                 _fact(
                                     value,
                                     "configured-collector",
                                     scope,
-                                    export.get("collected_at", now()),
+                                    export.get("collected_at", None if needs_stamp else now()),
                                 )
                             )
                     result["discovery"].append(

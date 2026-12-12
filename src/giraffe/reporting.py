@@ -1890,18 +1890,33 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
         def coverage_row():
             """The baseline measured this length and this run did not. Only direct server evidence fails it: this run
             skipped the length because prompt plus output cap exceed its window, and both runs carry a fresh reported
-            context window, the current one smaller, for the same output cap."""
+            context window, the current one smaller, for the same prepared prompt and output cap."""
             (window, source), (old_window, old_source) = [(entry.get("window"), entry.get("window_source")) for entry in entries]
             values = [condition.get("state") for condition in conditions]
             size, cap = entries[0].get("local_input_tokens"), max_tokens[0]
             skipped = (conditions[0].get("excluded", {}).get("window_exceeded") and isinstance(size, int)
                        and isinstance(cap, int) and window and size + cap > window)
+            reason = f"Measured in the baseline, not in this run: {conditions[0].get('reason')}"
             if (skipped and source == old_source == "reported" and old_window and window < old_window
                     and cap == max_tokens[1]):
-                return outcome_row("prefill_length_supported", "fail", (
-                    f"The server now reports a {window:,}-token context window, smaller than the baseline's "
-                    f"{old_window:,}; {length:,}-token prompts no longer fit."), cohorts[0], values)
-            reason = f"Measured in the baseline, not in this run: {conditions[0].get('reason')}"
+                # No current request was sent. Compare its prepared shape to the actual baseline
+                # requests, then check the server's count in case local sizing overestimated it.
+                chars = entries[0].get("input_chars")
+                same_prompt = (chars is not None and {r.input_chars for r in cohorts[1]} == {chars}
+                               and all(entries[0].get(key) is not None and entries[0][key] == entries[1].get(key)
+                                       for key in ("tokenizer", "token_count_scope", "local_input_tokens")))
+                measured_size = conditions[1].get("input_tokens_median")
+                if not same_prompt:
+                    reason += " Prompt size or tokenizer evidence differs or is missing."
+                elif measured_size is None:
+                    reason += " The baseline has no engine input count."
+                elif measured_size + cap <= window:
+                    reason += (f" The baseline's median of {measured_size:,} input tokens plus the "
+                               f"{cap}-token output cap still fits the reported window.")
+                else:
+                    return outcome_row("prefill_length_supported", "fail", (
+                        f"The server now reports a {window:,}-token context window, smaller than the baseline's "
+                        f"{old_window:,}; {length:,}-token prompts no longer fit."), cohorts[0], values)
             if window or old_window:
                 reason += (f" Context window: current {window_text(window, source)}, "
                            f"baseline {window_text(old_window, old_source)}.")

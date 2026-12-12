@@ -638,11 +638,18 @@ the error rate, which is compared at every length both runs sent. HTTP 429 is ne
 failure or an error, and it cannot hide one: a fail must hold even if every baseline 429
 had been a failure and every current 429 had been answered; otherwise the row is
 inconclusive. With a shorter current request timeout, timeouts are left out of both
-runs' error rates. When the baseline measured a length and this run did not, a "Prompt
-length supported" row replaces the rate and first-answer rows: it fails only when both
-runs carry a fresh context window reported by the server, the current one smaller, for
-the same output cap, and this run skipped the length because the prompt plus output cap
-exceed that window, and is otherwise inconclusive, naming both windows and their sources. Cache-hit, server-wide and latest-request rows are never
+runs' error rates.
+
+When the baseline measured a length and this run did not, a "Prompt length supported"
+row replaces the rate and first-answer rows. A local window skip fails this row only
+if both windows were fresh when checked and the smaller current window cannot hold
+the baseline's median engine input plus the same output cap. The prepared character
+count, local token count, tokenizer and counting scope must also match. Otherwise the
+row is inconclusive. A collector must supply a timezone-aware `collected_at` timestamp
+less than an hour old for its window to count as fresh. The saved comparison uses
+freshness at run time, so opening a report later preserves the result.
+
+Cache-hit, server-wide and latest-request rows are never
 compared. Adding or changing the `prefill` block changes the run settings, so record a
 new baseline first. To compare a server flag such as llama-server `--batch-size` or
 `--ubatch-size`, keep the Giraffe configuration identical and change only the server.

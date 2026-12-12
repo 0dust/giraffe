@@ -670,6 +670,71 @@ def test_a_reported_window_fails_only_the_length_it_really_skipped_end_to_end(mo
         assert (result.baseline["status"] == "fail") == (expected == "fail")
 
 
+@pytest.mark.parametrize("case", [
+    "shrink", "changed_tokenizer", "changed_sizing", "still_fits", "missing", "invalid", "future", "stale",
+])
+def test_skipped_length_needs_matching_preparation_and_fresh_collector(monkeypatch, case):
+    from datetime import datetime, timedelta, timezone
+
+    from giraffe import local_tokenizer as sizing
+
+    async def scenario():
+        reports = []
+        # At five characters per token the engine can still serve the baseline prompt in 900 tokens.
+        width = 5 if case == "still_fits" else 4
+        now = datetime.now(timezone.utc)
+        timestamps = {"invalid": "unknown", "future": (now + timedelta(days=1)).isoformat(),
+                      "stale": (now - timedelta(days=1)).isoformat()}
+        for index, window in enumerate((8192, 900)):
+            with SimEndpoint(timings={**LLAMACPP, "context": window, "chars_per_token": width}) as endpoint:
+                endpoint.discovery_export = {"serving": {"context_limit": window}}
+                if not index or case != "missing":
+                    stamp = timestamps.get(case, now.isoformat()) if index else now.isoformat()
+                    endpoint.discovery_export["collected_at"] = stamp
+                target = {"name": "local", "url": endpoint.url, "model": "fake-model",
+                          "deployment": {"collector_url": endpoint.url.removesuffix("/v1") + "/configuration"}}
+                if index and case == "changed_tokenizer":
+                    target["tokenizer"] = "explicit/model"
+                if index and case == "changed_sizing":
+                    monkeypatch.setattr(sizing, "_start_worker", chars_per_token_worker(8))
+                report = await run_suite(config(endpoint, checks=["prefill"], targets=[target],
+                                                prefill={"input_tokens": [1024]}))
+                reports.append(type(report).model_validate_json(report.model_dump_json()))
+        return reports
+
+    baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
+    assert lengths(current)[1024]["conditions"]["cold"]["excluded"] == {"window_exceeded": 5}
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result)[("prefill_cold_1024", "prefill_length_supported")]
+    expected = "fail" if case == "shrink" else "inconclusive"
+    assert row["status"] == expected, row["reason"]
+    assert result.baseline["status"] == expected
+    if case in {"changed_tokenizer", "changed_sizing"}:
+        assert "Prompt size or tokenizer" in row["reason"]
+    elif case == "still_fits":
+        assert "still fits" in row["reason"]
+    elif case != "shrink":
+        assert lengths(current)[1024]["window_source"] == ("stale" if case == "stale" else "unverified")
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("input_chars", None), ("input_chars", 8192), ("token_count_scope", "message_content"),
+    ("tokenizer", None), ("local_input_tokens", 1050),
+])
+def test_each_part_of_skipped_prompt_preparation_must_match(monkeypatch, field, value):
+    baseline, current = runs(monkeypatch, plan(), plan())
+    drop_length(current, 1024, "window_exceeded", "Too long.", "reported")
+    lengths(current)[1024].update(window=900)
+    lengths(baseline)[1024].update(window_source="reported", window=8192)
+    # Earlier measured reports have no summary character count, but their requests record it.
+    lengths(baseline)[1024].pop("input_chars")
+    entry = lengths(current)[1024]
+    assert entry[field] != value
+    entry[field] = value
+    row = prefill_rows(compare_baseline(current, baseline))[("prefill_cold_1024", "prefill_length_supported")]
+    assert row["status"] == "inconclusive" and "Prompt size or tokenizer" in row["reason"]
+
+
 @pytest.mark.parametrize("count", [1, 5])
 def test_timeouts_at_the_longest_length_fail_the_baseline(monkeypatch, count):
     # Defaults: five cold prompts and min_samples 5; one timeout already leaves the rate short of samples.
@@ -960,12 +1025,14 @@ def test_new_tokens_reads_timings_exactly_when_the_cache_state_does(monkeypatch)
 @pytest.mark.parametrize(("fact", "expected"), [
     (None, "declared"),
     ({"kind": "configured", "status": "unverified"}, "configured"),
-    ({"kind": "reported", "status": "runtime_reported", "provenance": "configured-collector"}, "reported"),
+    ({"kind": "reported", "status": "runtime_reported", "provenance": "configured-collector"}, "unverified"),
+    ({"kind": "reported", "status": "runtime_reported", "collected_at": "now"}, "reported"),
+    ({"kind": "reported", "status": "runtime_reported", "collected_at": "2026-01-01T00:00:00"}, "unverified"),
     ({"kind": "reported", "status": "stale", "provenance": "configured-collector"}, "stale"),
     ({"kind": "reported", "status": "unverified", "provenance": "llamacpp /props"}, "unverified"),
     ({"kind": "reported", "status": "unverified", "provenance": "preflight llamacpp /props", "collected_at": "now"}, "reported"),
     ({"kind": "reported", "status": "unverified", "provenance": "preflight llamacpp /props",
-      "collected_at": "2026-01-01T00:00:00Z"}, "unverified"),
+      "collected_at": "2026-01-01T00:00:00Z"}, "stale"),
 ])
 def test_only_a_fresh_server_report_is_a_trusted_window(fact, expected):
     from datetime import datetime, timezone

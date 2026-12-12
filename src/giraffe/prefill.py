@@ -256,7 +256,6 @@ async def execute(run, target, client):
     observation = run.observations[target.name]
     data = observation["prefill"] = {"lengths": [], "latest_receipt": None}
     window, source, fact = context_window_fact(target, observation)
-    window_source = trusted_window_source(fact) if source else None
     profile = _telemetry_profile(run, target)
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
@@ -274,25 +273,26 @@ async def execute(run, target, client):
         for length in settings.input_tokens:
             entry = {"requested_input_tokens": length, "local_input_tokens": None, "tokenizer": None,
                      "token_count_scope": None, "exclusion": None, "reason": None, "aggregate": None,
-                     "window": window, "window_source": window_source}
+                     "window": window, "window_source": None}
             data["lengths"].append(entry)
-            if stopped:
-                entry.update(exclusion="not_sent", reason=stopped)
-                continue
-            if not run.allowed(target.name):
+            if not stopped and not run.allowed(target.name):
                 run.unfinished[target.name].add("prefill")
                 stopped = "The run stopped before this length."
-                entry.update(exclusion="not_sent", reason=stopped)
-                continue
-            preparation = await prepare_messages(
+            preparation = None if stopped else await prepare_messages(
                 run, target, f"prefill_preparation_{length}",
                 lambda chars: prompt_messages(chars, PLACEHOLDER_NONCE), length, tolerance=INPUT_TOKEN_TOLERANCE,
                 allowance="prefill")
+            entry["window_source"] = trusted_window_source(fact) if source else None
+            if preparation is None:
+                entry.update(exclusion="not_sent", reason=stopped)
+                continue
             entry.update(local_input_tokens=preparation.get("input_tokens"), tokenizer=preparation.get("tokenizer"),
                          token_count_scope=preparation.get("token_count_scope"))
             if preparation["status"] != "calibrated":
                 entry.update(exclusion="not_sent", reason=preparation.get("reason") or "Local prompt preparation was unavailable.")
                 continue
+            # A skipped length has no request record. Keep its prepared shape for saved comparisons.
+            entry["input_chars"] = sum(len(m["content"]) for m in preparation["messages"])
             if window is not None and preparation["input_tokens"] + settings.max_tokens > window:
                 entry.update(exclusion="window_exceeded", reason=(
                     f"{preparation['input_tokens']:,} input tokens plus the {settings.max_tokens}-token output cap "
@@ -380,21 +380,21 @@ def trusted_window_source(fact) -> str:
     report from the running server (``runtime_reported``, or this run's own preflight probe from under an hour ago),
     ``stale`` or ``unverified`` for other reports, ``configured`` for user-supplied metadata, ``declared`` for the
     target's own ``deployment.serving.context_limit``."""
-    from datetime import datetime, timezone
+    from giraffe.deployment import collection_age_seconds
 
     if fact is None:
         return "declared"
     if fact["kind"] != "reported":
         return "configured"
     status = fact.get("status")
-    try:
-        age = (datetime.now(timezone.utc) - datetime.fromisoformat(fact["collected_at"].replace("Z", "+00:00"))).total_seconds()
-    except (KeyError, AttributeError, TypeError, ValueError):
-        age = None
-    fresh_probe = str(fact.get("provenance", "")).startswith("preflight ") and age is not None and age < 3600
-    if status == "runtime_reported" or (fresh_probe and status != "stale"):
+    age = collection_age_seconds(fact.get("collected_at"))
+    if status == "stale" or (age is not None and age >= 3600):
+        return "stale"
+    if age is None or age < 0:
+        return "unverified"
+    if status == "runtime_reported" or str(fact.get("provenance", "")).startswith("preflight "):
         return "reported"
-    return "stale" if status == "stale" else "unverified"
+    return "unverified"
 
 
 def rate_limited(record) -> bool:
@@ -542,6 +542,7 @@ def result(run, target):
         rows = [r for r in records if r.workload.get("prefill_length") == length]
         lengths.append({
             "requested_input_tokens": length, "local_input_tokens": entry["local_input_tokens"],
+            "input_chars": entry.get("input_chars"),
             "tokenizer": entry["tokenizer"], "token_count_scope": entry["token_count_scope"],
             "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry),
                            CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry)},

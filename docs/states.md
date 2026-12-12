@@ -508,14 +508,14 @@ Each length records the context window that can skip it (`window`, in tokens) an
 
 | Value | Meaning |
 | --- | --- |
-| `reported` | A fresh report from the running server: deployment evidence with status `runtime_reported`, or this run's own preflight probe from under an hour ago. |
-| `stale` | A server report older than an hour. |
-| `unverified` | Any other server report. |
+| `reported` | Runtime discovery, a configured collector or this run's preflight probe supplied a window collected less than an hour before the length was checked. |
+| `stale` | A server report at least an hour old or already marked stale. |
+| `unverified` | Other reports, including those with missing, invalid, timezone-free or future collection times. |
 | `configured` | User-supplied deployment metadata, including the target's `deployment.serving.context_limit`, as recorded by deployment discovery. |
 | `declared` | The target's `deployment.serving.context_limit` read directly, when no deployment discovery was recorded. |
 | `null` | No window is known. |
 
-Any known window skips a length that does not fit. A length the baseline measured fails only when both runs have a `reported` window, the current one smaller, for the same output cap.
+Any known window skips a length that does not fit. A skipped length can fail the baseline only if both windows are `reported` and the smaller current window excludes the baseline's median engine input plus the same output cap. Prompt characters, local token count, tokenizer and counting scope must match. Missing evidence makes this comparison inconclusive.
 
 A request that is not a cold or cache-hit sample records one exclusion in `workload.prefill_exclusion`:
 
