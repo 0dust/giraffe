@@ -36,8 +36,10 @@ def fixture_keys(config):
         "messages": spec.messages, "scorer": spec.scorer, "expected": spec.expected,
         "expected_provided": spec.expected_provided, "schema": spec.schema_, "rubric": spec.rubric,
         "max_tokens": spec.max_tokens, "timeout": float(spec.request_timeout_seconds or config.request_timeout_seconds),
-        "options": spec.options}), "scorer": spec.scorer,
-        "case_id": spec.workload.get("case_id")} for spec in specs if spec.scorer != "none"}
+        "options": spec.options,
+        # Present only when set, so existing keys stay unchanged.
+        **({"must_not_contain": spec.must_not_contain} if spec.must_not_contain is not None else {})}),
+        "scorer": spec.scorer, "case_id": spec.workload.get("case_id")} for spec in specs if spec.answer_checked}
 
 
 def measurements(report, target_name):

@@ -654,6 +654,10 @@ def _main(argv: list[str] | None = None) -> int:
             if args.request_pack_file is not None:
                 embed_request_pack_file(validation_input, args.request_pack_file)
             config = RunConfig.model_validate(validation_input)
+            if config.custom_fixtures and set(config.checks) & {"correctness", "scale_down"}:
+                # The file run would load: its errors surface here with run's message.
+                from giraffe.fixtures import load_custom_fixtures
+                load_custom_fixtures(config.custom_fixtures)
             from giraffe.planning import request_plan
             from giraffe.latency import load_observations
 

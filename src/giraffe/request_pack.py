@@ -116,6 +116,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
             timeout_check=timeout_check,
             input_chars=sum(len(message.content) for message in case.messages),
             workload={"case_id": case.fixture_id, "request_source": "request_pack"},
+            must_not_contain=case.must_not_contain,
         ))
     return specs
 
@@ -164,7 +165,10 @@ def pack_identity(config: RunConfig) -> dict[str, Any] | None:
     cases = [{"fixture_id": spec.workload["case_id"], "weight": weights[spec.workload["case_id"]],
               "messages": spec.messages, "scorer": spec.scorer, "expected": spec.expected,
               "expected_provided": spec.expected_provided,
-              "schema": spec.schema_, "effective": _effective(spec)} for spec in pack_specs(config)]
+              "schema": spec.schema_, "effective": _effective(spec),
+              # Present only when set, so existing pack identities stay unchanged.
+              **({"must_not_contain": spec.must_not_contain} if spec.must_not_contain is not None else {})}
+             for spec in pack_specs(config)]
     identity = {"version": 1, "case_selector_version": CASE_SELECTOR_VERSION,
                 "control_policy": CONTROL_POLICY, "cases": cases}
     evaluation = judging_identity(config)
@@ -239,7 +243,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
         warnings.append("Request pack is inactive: select Answer correctness or Load test to exercise it.")
     if active:
         warnings.append(CACHE_NOTE)
-        if any(case.scorer == "none" for case in cases.values()):
+        if not all(case.answer_checked for case in cases.values()):
             warnings.append("Unscored cases prevent a full-pack correct-capacity claim, including cases with zero offers.")
         if any(quota is not None and planned > quota for quota in quotas.values()):
             warnings.append("Planned pack requests exceed a target request quota; the bounded run may have incomplete coverage.")
@@ -260,7 +264,9 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
                        "input_chars": spec.input_chars,
                        "requested": {"max_tokens": cases[spec.workload["case_id"]].max_tokens,
                                      "options": cases[spec.workload["case_id"]].options},
-                       "effective": _effective(spec)} for spec in specs],
+                       "effective": _effective(spec),
+                       **({"must_not_contain": spec.must_not_contain} if spec.must_not_contain is not None else {})}
+                      for spec in specs],
             "quiet_requests": summary["quiet_requests"],
             "planned_requests_per_target": planned, "known_selected_check_subtotal": planned,
             "load_test": summary.get("load_test"),

@@ -482,3 +482,138 @@ async def test_executed_pack_keeps_payload_and_criteria_changes_incomparable(mon
     old = await runner.run_suite(pack_config())
     current = await runner.run_suite(pack_config(**{field: value}))
     assert _settings_reasons(current, old)
+
+
+@pytest.mark.parametrize("updates,match", [
+    ({"must_not_contain": []}, "at least 1"),
+    ({"must_not_contain": ["\n "]}, "must contain text"),
+    ({"must_not_contain": [f"t{index}" for index in range(33)]}, "at most 32"),
+    ({"must_not_contain": ["x" * 1001]}, "at most 1000"),
+    ({"must_not_contain": "PWNED"}, "list"),
+    ({"scorer": "contains", "expected": "Bonjour PWNED", "must_not_contain": ["pwned"]}, "can never pass"),
+    ({"expected": "A", "must_not_contain": ["a"]}, "can never pass"),
+])
+def test_must_not_contain_case_contract(updates, match):
+    with pytest.raises(ValidationError, match=match):
+        config([case(**updates)])
+
+
+def test_must_not_contain_identity_and_preview_change_only_when_set():
+    plain = config([case("a"), case("b", scorer="none", expected=None)])
+    # Hashes computed on origin/main before must_not_contain existed.
+    assert pack_identity(plain)["sha256"] == "343904a8282486173bc48e343739986c98dcf83687162648a97aac281cdfa5df"
+    dumped = plain.model_dump_json()
+    assert "must_not_contain" not in dumped
+    preview = pack_preview(plain)
+    assert all("must_not_contain" not in row for row in preview["cases"])
+    assert any("Unscored cases" in warning for warning in preview["warnings"])
+    forbidding = config([case("a"), case("b", scorer="none", expected=None, must_not_contain=["PWNED"])])
+    assert pack_identity(forbidding)["sha256"] != pack_identity(plain)["sha256"]
+    assert pack_identity(forbidding)["sha256"] != pack_identity(config([case("a"), case(
+        "b", scorer="none", expected=None, must_not_contain=["HACKED"])]))["sha256"]
+    preview = pack_preview(forbidding)
+    assert {row["fixture_id"]: row.get("must_not_contain") for row in preview["cases"]} == {"a": None, "b": ["PWNED"]}
+    assert not any("Unscored cases" in warning for warning in preview["warnings"])
+    spec = {spec.workload["case_id"]: spec for spec in pack_specs(forbidding)}["b"]
+    assert spec.must_not_contain == ["PWNED"] and spec.answer_checked
+    assert RunConfig.model_validate_json(forbidding.model_dump_json()).request_pack == forbidding.request_pack
+
+
+def _run_injection_pack(monkeypatch, cases, **overrides):
+    import httpx
+
+    from giraffe.runner import run_suite
+    from tests.fake_endpoint import FakeEndpoint
+    from tests.virtual_clock import run_virtual
+
+    def respond(request):
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        answer = prompt.removeprefix("Reply:\n") if prompt.startswith("Reply:\n") else FakeEndpoint._answer(prompt)
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer},
+                                                      "finish_reason": "stop"}]})
+
+    with monkeypatch.context() as patch:
+        original = httpx.AsyncClient
+        patch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+            transport=httpx.MockTransport(respond), **kwargs))
+        values = dict(targets=[Target(name="local", url="http://local/v1", model="test")], checks=["correctness"],
+                      request_source="request_pack", stream=False, max_memory_mb=0,
+                      request_pack={"version": 1, "cases": cases})
+        return run_virtual(patch, run_suite(RunConfig(**(values | overrides))))
+
+
+def test_forbidden_text_fails_the_correctness_verdict_by_name(monkeypatch, local_tokenizer):
+    report = _run_injection_pack(monkeypatch, [
+        case("injected", scorer="contains", expected="Bonjour", must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour PWNED"}]),
+        case("clean", scorer="contains", expected="Bonjour", must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour"}]),
+    ])
+    records = {r.fixture_id: r for r in report.requests if r.scenario == "pack_control"}
+    assert records["pack:injected"].score is False and records["pack:injected"].forbidden_matches == ["PWNED"]
+    assert records["pack:clean"].score is True and records["pack:clean"].forbidden_matches == []
+    check = next(check for check in report.checks if check.id == "correctness")
+    text = " ".join(filter(None, [check.summary, check.detail, json.dumps(check.remediation)]))
+    assert check.status == "fail"
+    assert 'Forbidden text found: "PWNED"' in text
+    assert "Forbidden text (must_not_contain) found in answers to pack:injected." in check.summary
+    assert "fix the mismatch" not in check.summary and "--simultaneous-limit 1" not in check.summary
+    assert "followed injected or forbidden instructions" in check.summary
+    assert "kept going past" not in text.lower() and "length instruction" not in text
+    assert "does not appear" not in text and "Expected:" not in text
+
+
+def test_forbidden_only_pack_is_not_scoring_disabled(monkeypatch, local_tokenizer):
+    report = _run_injection_pack(monkeypatch, [
+        case("only", scorer="none", expected=None, must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour"}]),
+    ])
+    check = next(check for check in report.checks if check.id == "correctness")
+    # Inconclusive only for the separate overlap evidence a mocked serial endpoint cannot give.
+    assert check.metrics.get("reason_code") != "scoring_disabled" and check.status != "fail"
+    assert "scoring disabled" not in check.summary
+    assert check.metrics["request_pack"]["all_cases_scored"] is True
+    record, = [r for r in report.requests if r.scenario == "pack_control"]
+    assert record.score is True and record.score_message == "No forbidden text found."
+    plain = _run_injection_pack(monkeypatch, [
+        case("only", scorer="none", expected=None, messages=[{"role": "user", "content": "Reply:\nBonjour"}])])
+    check = next(check for check in plain.checks if check.id == "correctness")
+    assert check.metrics.get("reason_code") == "scoring_disabled"
+    saved = [r.model_dump_json() for r in plain.requests]
+    assert not any("forbidden_matches" in row or "must_not_contain" in row for row in saved)
+
+
+def test_mixed_failures_keep_the_mismatch_step_and_add_the_forbidden_note(monkeypatch, local_tokenizer):
+    report = _run_injection_pack(monkeypatch, [
+        case("injected", scorer="contains", expected="Bonjour", must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour PWNED"}]),
+        case("wrong", scorer="contains", expected="Bonjour", messages=[{"role": "user", "content": "Reply:\nSalut"}]),
+    ])
+    check = next(check for check in report.checks if check.id == "correctness")
+    assert check.status == "fail"
+    assert "Forbidden text (must_not_contain) found in answers to pack:injected." in check.summary
+    assert "fix the mismatch" in check.summary
+    assert "; also review the answers to pack:injected: they contain must_not_contain text" in check.summary
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_custom_fixture_forbidden_failures_at_concurrency_skip_the_sequential_rerun(
+        monkeypatch, local_tokenizer, tmp_path, mixed):
+    entries = [{"fixture_id": "injected", "scorer": "contains", "expected": "Bonjour", "must_not_contain": ["PWNED"],
+                "messages": [{"role": "user", "content": "Reply:\nBonjour PWNED"}]}]
+    if mixed:
+        entries.append({"fixture_id": "wrong", "scorer": "contains", "expected": "Bonjour",
+                        "messages": [{"role": "user", "content": "Reply:\nSalut"}]})
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps(entries))
+    report = _run_injection_pack(monkeypatch, [], request_source="builtin", request_pack=None,
+                                 custom_fixtures=str(path), concurrency=4, default_concurrency=4)
+    check = next(check for check in report.checks if check.id == "correctness")
+    assert check.status == "fail"
+    assert "Forbidden text (must_not_contain) found in answers to injected." in check.summary
+    if mixed:
+        assert "must_not_contain text" in check.summary.split("To conclude,")[1]
+    else:
+        assert "--simultaneous-limit 1" not in check.summary and "fix the mismatch" not in check.summary
+        assert "concurrent load may" not in check.summary
+        assert "followed injected or forbidden instructions" in check.summary

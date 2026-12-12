@@ -22,6 +22,7 @@ def _bounded(facts):
     votes = facts.get("judge_votes")
     return {"scorer": facts.get("scorer") if facts.get("scorer") in SCORERS else None,
             "expected": bool(facts.get("expected")),
+            "forbidden": facts.get("forbidden") is True,
             "judgement": facts.get("judgement") if facts.get("judgement") in {"pass", "fail", "inconclusive"} else None,
             "judge_errors": sorted({error if error in JUDGE_ERRORS else "other" for error in errors if isinstance(error, str)}),
             "judge_votes": max(0, min(votes, 8)) if isinstance(votes, int) else 0,
@@ -40,6 +41,7 @@ def scoring_facts(record) -> dict:
     scorer = evaluation.scorer if evaluation else None
     return {"scorer": scorer if scorer in SCORERS else None,
             "expected": bool(evaluation and evaluation.expected_provided),
+            "forbidden": bool(evaluation and evaluation.must_not_contain is not None),
             "judgement": judgement.status if judgement else None,
             "judge_errors": sorted({vote.error_category if vote.error_category in JUDGE_ERRORS else "other"
                                     for vote in judgement.votes if vote.status == "error"}) if judgement else [],
@@ -56,7 +58,9 @@ def _cause(record, facts, config):
     if facts["evaluation_error"]:
         return "evaluation_error", facts["evaluation_error"]
     scorer, message = facts["scorer"], facts["score_message_code"]
-    if scorer in (None, "none") or (not facts["expected"] and scorer in {"exact", "contains", "judge", "label"}):
+    # A must_not_contain list is an answer check of its own, even without a positive scorer.
+    if (scorer is None or (scorer == "none" and not facts["forbidden"])
+            or (not facts["expected"] and scorer in {"exact", "contains", "judge", "label"})):
         return "no_expected", None
     if message in {"truncated", "reasoning_only"}:
         return message, None

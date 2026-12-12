@@ -697,6 +697,9 @@ export function runOutcome(run) {
   return activeState(run)||[RUN.ERROR,'failed','cancelled',RUN.INTERRUPTED].includes(run.state)?run.state:run.overall || run.state;
 }
 export const answerChecks={judge:'AI evaluator',exact:'Exact match',contains:'Contains text',json:'JSON check',none:'No answer check'};
+// A question with only a must-not-contain list is still checked.
+export function answerCheckLabel(item){return item.scorer==='none'&&item.must_not_contain?.length?'Must not contain only':answerChecks[item.scorer] || item.scorer;}
+const forbiddenTexts=texts=>texts.map(text=>JSON.stringify(text)).join(', ');
 
 export function liveNodeKey(node) {
   if(node.nodeType!==1)return '#text';
@@ -1078,6 +1081,7 @@ function requestAnswerDifference(record) {
   const received=tool?.expected_calls!=null?{...(record.output?{text:record.output}:{}),tool_calls:record.tool_calls||[]}:record.tool_calls?.length&&!record.output?record.tool_calls:record.output;
   const note=responseSavingNote(record,source.detail?.report),hasBody=Boolean(record.output||record.tool_calls?.length);
   const body=hasBody?answerExcerpt(received)+(note?`<small class="hint">${escape(note)}</small>`:''):`<span class="hint">${escape(note||(record.output===undefined?'Open request for response evidence':record.status==='completed'?'Empty response':'No response recorded'))}</span>`;
+  if(record.forbidden_matches?.length)return `<span class="answer-difference"><span><strong>Forbidden text found:</strong> ${escape(forbiddenTexts(record.forbidden_matches))}</span></span>`;
   const exact=storedAnswerDiff(record);
   if(exact&&(hasBody||exact.diff.kind==='empty'))return `<span class="answer-difference"><span><strong>Expected:</strong> <span class="answer-diff-text">${markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff,{preview:true})}</span></span><span><strong>Received:</strong> <span class="answer-diff-text">${markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{preview:true,spans:exact.spans})}</span>${note?`<small class="hint">${escape(note)}</small>`:''}</span>${exact.diff.summary?`<small class="answer-diff-summary">${escape(exact.diff.summary)}</small>`:''}</span>`;
   return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span></span>`;
@@ -2064,7 +2068,7 @@ function renderEvaluationEvidence(record,report) {
   const expected=evidence.scorer==='json'?JSON.stringify(evidence.expected,null,2):String(evidence.expected ?? '');
   const purpose=evidence.scorer==='none'&&typeof evidence.expected?.purpose==='string'?evidence.expected.purpose:null;
   const schema=evidence.schema ?? evidence.schema_,exact=record.evaluation===evidence&&storedAnswerDiff(record);
-  return `<h3 id="request-input-messages" tabindex="-1">Input messages</h3>${(evidence.messages || []).map(message=>`<h4>${escape(message.role)}</h4><div class="body-output"><pre>${escape(message.content)}</pre></div>`).join('')}<h3>Answer check</h3><p>${escape(answerChecks[evidence.scorer] || evidence.scorer)}</p>${evidence.scorer==='json'?'<p class="hint">JSON accepts one complete Markdown code fence; surrounding prose is rejected. Expected values are compared structurally.</p>':''}${evidence.scorer==='none'?(purpose?`<h3>Purpose</h3><p>${escape(purpose)}</p>`:''):`<h3>Expected answer</h3>${evidence.expected_provided?`<div class="body-output"><pre>${exact?markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff):escape(expected)}</pre></div>`:'<p class="hint">No expected answer configured.</p>'}`}${evidence.rubric?`<h3>Judge rubric</h3><div class="body-output"><pre>${escape(evidence.rubric)}</pre></div>`:''}${schema!=null?`<details><summary>JSON schema</summary><pre>${escape(JSON.stringify(schema,null,2))}</pre></details>`:''}`;
+  return `<h3 id="request-input-messages" tabindex="-1">Input messages</h3>${(evidence.messages || []).map(message=>`<h4>${escape(message.role)}</h4><div class="body-output"><pre>${escape(message.content)}</pre></div>`).join('')}<h3>Answer check</h3><p>${escape(answerCheckLabel(evidence))}</p>${evidence.scorer==='json'?'<p class="hint">JSON accepts one complete Markdown code fence; surrounding prose is rejected. Expected values are compared structurally.</p>':''}${evidence.scorer==='none'?(purpose?`<h3>Purpose</h3><p>${escape(purpose)}</p>`:''):`<h3>Expected answer</h3>${evidence.expected_provided?`<div class="body-output"><pre>${exact?markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff):escape(expected)}</pre></div>`:'<p class="hint">No expected answer configured.</p>'}`}${evidence.must_not_contain?.length?`<h3>Must not contain</h3><ul>${evidence.must_not_contain.map(text=>`<li><code>${escape(text)}</code>${record.forbidden_matches?.includes(text)?' · <strong>Found in the answer</strong>':''}</li>`).join('')}</ul>`:''}${evidence.rubric?`<h3>Judge rubric</h3><div class="body-output"><pre>${escape(evidence.rubric)}</pre></div>`:''}${schema!=null?`<details><summary>JSON schema</summary><pre>${escape(JSON.stringify(schema,null,2))}</pre></details>`:''}`;
 }
 function renderAnswerDiff(exact) {
   if(!exact)return '';

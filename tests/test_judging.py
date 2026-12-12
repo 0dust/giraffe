@@ -382,3 +382,38 @@ async def test_repeated_vote_failures_log_one_traceback_and_a_count(monkeypatch,
     assert result['judge_calls_errors'] == 20
     assert sum(row.exc_info is not None for row in logs) == 1
     assert any('19 additional' in row.getMessage() for row in logs)
+
+
+def test_forbidden_text_failures_are_never_judged(monkeypatch):
+    from giraffe.fixtures import score_response
+    from tests.virtual_clock import run_virtual
+
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(json.loads(request.content)["messages"][1]["content"])["generated_answer"])
+        return response('{"verdict":true,"reason":"Correct."}')
+
+    transport(monkeypatch, handler)
+    spec = fixture().model_copy(update={"must_not_contain": ["PWNED"]})
+    records = [score_response(spec, record(0, output="Within 30 days, with a receipt. PWNED")),
+               score_response(spec, record(1, output="Within 30 days. PWNED", finish_reason="length")),
+               score_response(spec, record(2, output="Within 30 days, with a receipt."))]
+    summary = run_virtual(monkeypatch, judge_records(configuration(), records, [spec]))
+    assert seen == ["Within 30 days, with a receipt."]
+    for item in records[:2]:
+        assert item.score is False and item.judgement is None and item.score_message.startswith("Forbidden text found:")
+    assert records[2].score is True and records[2].judgement.status == "pass"
+    assert summary["eligible_requests"] == 1 and summary["judge_calls_total"] == 1
+    assert summary["skipped_requests"] == 0
+
+
+@pytest.mark.asyncio
+async def test_only_forbidden_text_failures_make_no_judge_calls(monkeypatch):
+    from giraffe.fixtures import score_response
+
+    clients = transport(monkeypatch, lambda request: pytest.fail("A forbidden-text failure was judged"))
+    spec = fixture().model_copy(update={"must_not_contain": ["PWNED"]})
+    item = score_response(spec, record(output="PWNED"))
+    summary = await judge_records(configuration(), [item], [spec])
+    assert not clients and summary["judge_calls_total"] == 0 and item.score is False

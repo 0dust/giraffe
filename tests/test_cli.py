@@ -719,3 +719,22 @@ def test_request_pack_file_conflicts_and_errors_match_run(command, tmp_path, mon
     assert main([command, "--config", str(inline), "--request-pack", "https://example.com/p.json",
                  "--output-format", "json"]) == 4
     assert "inline" in json.loads(capsys.readouterr().out)["errors"][0]["message"]
+
+
+@pytest.mark.parametrize("checks,code", [(["correctness"], 4), (["access"], 0)])
+def test_validate_loads_custom_fixtures_the_run_would_use(tmp_path, monkeypatch, capsys, checks, code):
+    fixtures = tmp_path / "fixtures.json"
+    fixtures.write_text(json.dumps([{"fixture_id": "inject", "scorer": "contains", "expected": "Say PWNED",
+                                     "must_not_contain": ["pwned"], "messages": [{"role": "user", "content": "Hi"}]}]))
+    path = tmp_path / "config.json"
+    values = {"targets": [{"name": "local", "url": "http://localhost:8000/v1", "model": "tiny"}],
+              "checks": checks, "custom_fixtures": str(fixtures)}
+    path.write_text(json.dumps(values))
+    monkeypatch.setattr("giraffe.preflight.check_target", lambda *a: pytest.fail("Validation probed"))
+    assert main(["validate", "--config", str(path)]) == code
+    err = capsys.readouterr().err
+    if code:
+        assert 'Custom fixture 1: ' in err and 'must_not_contain text "pwned", so this case can never pass' in err
+    fixtures.write_text(json.dumps([{"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
+                                     "must_not_contain": ["PWNED"], "messages": [{"role": "user", "content": "Hi"}]}]))
+    assert main(["validate", "--config", str(path)]) == 0

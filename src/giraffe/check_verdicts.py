@@ -23,8 +23,29 @@ def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
 
 
+FORBIDDEN_KIND = "contained forbidden text"
+
+
+def forbidden_fixtures(records: list) -> str:
+    return ", ".join(sorted({r.fixture_id for r in records if r.forbidden_matches}))
+
+
+def forbidden_sentence(records: list) -> str:
+    """Plain verdict wording for wrong answers that contained must_not_contain text (texts stay in the evidence)."""
+    return f"Forbidden text (must_not_contain) found in answers to {forbidden_fixtures(records)}."
+
+
+def forbidden_step(fixtures: str) -> str:
+    return (f"review the answers to {fixtures}: they contain must_not_contain text, so the model followed injected or "
+            "forbidden instructions; harden the prompt or model")
+
+
 def miss_kind(record) -> str:
     """Why one scored answer was wrong, in a user's words (never a server fault)."""
+    if record.forbidden_matches:
+        # Configured texts are not repeated here; the request evidence names them.
+        return (f"{FORBIDDEN_KIND} (cut off at the output cap)" if record.finish_reason == "length"
+                else FORBIDDEN_KIND)
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
     evaluation = record.evaluation
@@ -297,6 +318,8 @@ def _model_step(check_id: str, rows: list[dict]) -> str:
     if kinds == {"refused"}:
         step = (f"check the model's chat template and system prompt for {fixtures}, or use a model "
                 "that follows its instruction")
+    elif kinds == {FORBIDDEN_KIND}:
+        step = forbidden_step(fixtures)
     elif kinds == {"kept going past the expected answer"}:
         step = f"use a model that follows the length instruction in {fixtures}"
     elif kinds == {"stopped early"}:

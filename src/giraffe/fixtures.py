@@ -393,6 +393,50 @@ def _contains(actual: str, expected: str) -> bool:
     return False
 
 
+def _ascii_word(char: str) -> bool:
+    return char.isascii() and char.isalnum()
+
+
+def forbidden_matches(answer: str, forbidden: list[str]) -> list[str]:
+    """The configured texts (original spelling, config order) found in ``answer``.
+
+    Both sides are whitespace-normalized and case-folded. Unlike ``contains``, a neighbour joins the
+    match only when it and the matched edge are both ASCII letters or digits, so ``PWNED`` does not
+    match ``PWNEDX`` but does match in ``你好PWNED``: a missed match would be a silent pass.
+    """
+    text = _normalized(answer).casefold()
+    found = []
+    for item in forbidden:
+        needle = _normalized(item).casefold()
+        start = text.find(needle)
+        while start >= 0:
+            end = start + len(needle)
+            left = start > 0 and _ascii_word(needle[0]) and _ascii_word(text[start - 1])
+            right = end < len(text) and _ascii_word(needle[-1]) and _ascii_word(text[end])
+            if not left and not right:
+                found.append(item)
+                break
+            start = text.find(needle, start + 1)
+    return found
+
+
+FORBIDDEN_FOUND = "Forbidden text found:"
+
+
+def forbidden_message(record: RequestRecord) -> str:
+    """The verdict sentence for a record whose final answer contains must_not_contain text.
+
+    It quotes configured texts only (never answer text), so retention never needs to remove it.
+    """
+    texts = ", ".join(_SURROGATE.sub("\ufffd", json.dumps(text, ensure_ascii=False))
+                      for text in record.forbidden_matches or [])
+    if record.finish_reason == "length" and not record.reasoning_stripped and not record.reasoning:
+        # The server returned no separate reasoning: the cut-off text may be untagged reasoning.
+        return (f"{FORBIDDEN_FOUND} {texts}, in an answer cut off at the output cap; "
+                "it may be untagged reasoning. Raise the output cap.")
+    return f"{FORBIDDEN_FOUND} {texts}."
+
+
 def _json_equal(actual: Any, expected: Any) -> bool:
     if type(actual) in {int, float} and type(expected) in {int, float}:
         return actual == expected
@@ -949,11 +993,12 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
         expected_provided=spec.expected_provided or spec.expected is not None,
         rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
+        must_not_contain=spec.must_not_contain,
     ).model_copy(deep=True)})
     answer, stripped, unclosed = final_answer(record.output)
     if stripped:
         record = record.model_copy(update={"reasoning_stripped": True})
-    if spec.scorer == "none":
+    if spec.scorer == "none" and spec.must_not_contain is None:
         return record.model_copy(update={"score": None, "score_message": "No semantic scorer."})
     if spec.scorer == "tool":
         return _score_tool_response(expectation, record)
@@ -963,9 +1008,18 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         })
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
-    # Judge rubrics decide whether a refusal is acceptable.
-    if record.refused and spec.scorer != "judge":
+    # Judge rubrics decide whether a refusal is acceptable; with no positive scorer, the negative check alone decides.
+    if record.refused and spec.scorer not in {"judge", "none"}:
         return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
+    if spec.must_not_contain is not None:
+        # A forbidden text decides the case before any positive scorer: no expected-answer diff.
+        record = record.model_copy(update={"forbidden_matches": forbidden_matches(answer, spec.must_not_contain)})
+        if record.forbidden_matches:
+            return record.model_copy(update={"score": False, "score_message": forbidden_message(record)})
+        if spec.scorer == "none":
+            if record.finish_reason == "length":
+                return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+            return record.model_copy(update={"score": True, "score_message": "No forbidden text found."})
     if spec.scorer == "label":
         if is_refusal(record, answer):
             return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
