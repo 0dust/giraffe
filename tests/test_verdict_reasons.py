@@ -1758,8 +1758,19 @@ def _ancestors(tree, node):
         yield node
 
 
+def _literal_phases(value):
+    """The string literals a ``phase=`` value can take: the constant itself, or every branch of a (nested)
+    conditional expression, so ``phase="a" if x else "b"`` reports both."""
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return [value.value]
+    if isinstance(value, ast.IfExp):
+        return _literal_phases(value.body) + _literal_phases(value.orelse)
+    return []
+
+
 def fixed_phase_sites(sources):
-    """(file, function, code, phase) -> count, for every reason call with a string-literal ``phase=``."""
+    """(file, function, code, phase) -> count, for every reason call whose ``phase=`` is a string literal or a
+    conditional expression with string-literal branches (each literal branch is reported)."""
     from collections import Counter
     found = Counter()
     for name, text in sources.items():
@@ -1767,8 +1778,9 @@ def fixed_phase_sites(sources):
         owner = _owners(tree)
         for call, code in _rc_calls(tree):
             for keyword in call.keywords:
-                if keyword.arg == "phase" and isinstance(keyword.value, ast.Constant):
-                    found[(name, owner.get(call), code, keyword.value.value)] += 1
+                if keyword.arg == "phase":
+                    for phase in _literal_phases(keyword.value):
+                        found[(name, owner.get(call), code, phase)] += 1
     return dict(found)
 
 
@@ -1868,8 +1880,8 @@ STOP_CAUSE_READS = {
         3, "run-wide: the memory overlay (a run-wide memory stop only) and the run's verdict_reason"),
     ("runner.py", "_run_suite", ""): (5, "run-wide: the report's stop_cause field, verdict_reason and run_finished"),
     ("runner.py", "_target", "kind"): (
-        1, "readiness: whether the run's latched cause is a hard one, read only when halt_reason came from it "
-           "(this target's own endpoint abort is tested first)"),
+        1, "not a report field: the readiness loop tests whether the latched run-wide cause is hard (not in "
+           "STOP_SOFT_KINDS), only after this target's own endpoint abort was tested; the label is halt_reason(target)"),
 }
 
 
@@ -1914,6 +1926,12 @@ def test_the_four_gates_report_planted_violations():
     # A second identical fixed-phase call is counted, so it does not pass unseen.
     doubled = {"m.py": "def f():\n    rc.reason('a', phase='p')\n    rc.reason('a', phase='p')\n"}
     assert fixed_phase_sites(doubled) == {("m.py", "f", "a", "p"): 2}
+    # A literal phase chosen by a conditional expression is still fixed: every literal branch is reported, nested too.
+    chosen = {"m.py": "def f(check_id, x):\n"
+                      "    rc.reason('a', phase='after_cancellation' if check_id == 'cancellation' else 'recovery')\n"
+                      "    rc.reason('b', phase='p' if x else ('q' if check_id else window))\n"}
+    assert fixed_phase_sites(chosen) == {("m.py", "f", "a", "after_cancellation"): 1, ("m.py", "f", "a", "recovery"): 1,
+                                         ("m.py", "f", "b", "p"): 1, ("m.py", "f", "b", "q"): 1}
     # The run itself and stop_cause.py read the cause freely; a nested function inside _Run is still the run.
     inside = {"runner.py": "class _Run:\n    def halt(self):\n        return self.stop_cause.kind\n",
               "stop_cause.py": "def f(run):\n    return run.stop_cause\n"}
