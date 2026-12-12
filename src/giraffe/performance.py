@@ -686,9 +686,13 @@ def _window_summary(report, target, window, records, series, observation):
     put("offered_rate", rates or None, "Scheduled steady arrival rate" if with_bursts else "Offered / scheduled arrival rate",
         "req/s", "Burst offers are counted separately in the Multi-user results" if with_bursts else
         "Recorded arrival scheduler transitions; distinct from intended concurrency", state="measured" if rates else "not_applicable")
-    _bind_existing(report, target, window, population, observation, put)
+    by_id = {check.id: check.metrics for check in report.checks if check.target == target}
+    load_points = by_id.get("load", observation.get("load_test", {})).get("points", [])
+    point_rates = _load_point_rates(population, load_points)
+    points = [p for p in load_points if _matches_load_point(p, point_rates)]
+    _bind_existing(report, by_id, window, population, observation, points, put)
     _server_rows(report, target, window, observation, put, metrics)
-    _baseline_rows(report, target, window, population, put)
+    _baseline_rows(report, target, window, population, point_rates, put)
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
         "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
@@ -731,11 +735,26 @@ def _window_summary(report, target, window, records, series, observation):
             "timing_quality": quality}
 
 
-def _load_point_rates(load_points):
+def _load_point_rates(records, points):
+    """Select this window's rates for both Load aggregates and capacity comparisons.
+
+    Old Load summaries could count the same requests at two rounded rates.
+    Neither point's aggregates then describe its own stage. Request-derived
+    measurements remain available.
+    """
     rates = defaultdict(set)
-    for point in load_points:
-        if point.get("point_id"):
-            rates[point["point_id"]].add(point.get("rate"))
+    for row in records:
+        if row.load_point and row.load_point.get("point_id"):
+            rates[row.load_point["point_id"]].add(row.load_point.get("rate"))
+    counts = Counter(p.get("id") for p in points)
+    seen = defaultdict(set)
+    for point in points:
+        key = point.get("id")
+        if key in rates and counts[key] > 1:
+            ids = point.get("request_ids") or []
+            if not seen[key].isdisjoint(ids):
+                rates.pop(key)
+            seen[key].update(ids)
     return rates
 
 
@@ -743,36 +762,12 @@ def _matches_load_point(point, rates):
     return any(_rates_match(point.get("rate"), rate) for rate in rates.get(point.get("id"), ()))
 
 
-def _unpooled_points(points):
-    """Old Load summaries could count the same requests at two rounded rates.
-
-    When the same ID's ledgers share requests, neither point's aggregates
-    describe its own stage. Request-derived measurements remain available.
-    """
-    counts = Counter(p.get("id") for p in points)
-    seen = defaultdict(set)
-    pooled = set()
-    for point in points:
-        key = point.get("id")
-        if counts[key] > 1:
-            ids = point.get("request_ids") or []
-            if not seen[key].isdisjoint(ids):
-                pooled.add(key)
-            seen[key].update(ids)
-    return [p for p in points if p.get("id") not in pooled]
-
-
-def _bind_existing(report, target, window, records, observation, put):
+def _bind_existing(report, by_id, window, records, observation, points, put):
     """Expose existing qualification, never infer capacity from observed rates."""
-    checks = [c for c in report.checks if c.target == target]
-    by_id = {c.id: c.metrics for c in checks}
     cohort = window["cohort_id"]
     user_summary = by_id.get("multi_user", {}).get("multi_user", observation.get("multi_user", {}).get("summary", {}))
     user_window = next((value for value in user_summary.get("windows", [])
                         if value.get("phase") == "measurement" and value.get("id") == cohort), {})
-    load = by_id.get("load", observation.get("load_test", {}))
-    rates = _load_point_rates(row.load_point for row in records if row.load_point)
-    points = [p for p in _unpooled_points(load.get("points", [])) if _matches_load_point(p, rates)]
     if points:
         delivery = [{key: p.get(key) for key in ("id", "scheduled", "dispatched", "not_sent", "local_drops", "late_drops", "not_offered", "window_reason", "reason", "reason_code")}
                     for p in points]
@@ -1006,7 +1001,13 @@ def _server_rows(report, target, window, observation, put, metrics):
         reason="HTTP/SSE requests have no WebSocket round trip.", action="An actual WebSocket transport and request/response timing would be required.")
 
 
-def _baseline_rows(report, target, window, records, put):
+def _excess_dispatches(snapshot):
+    """Capacity snapshots omit request IDs, but impossible counts still expose pooling."""
+    scheduled, dispatched = snapshot.get("scheduled"), snapshot.get("dispatched")
+    return _number(scheduled) and _number(dispatched) and dispatched > scheduled
+
+
+def _baseline_rows(report, target, window, records, point_rates, put):
     baseline = report.baseline
     entry = next((t for t in (baseline or {}).get("targets", []) if t.get("target") == target), {})
     cohort = window["cohort_id"]
@@ -1060,9 +1061,10 @@ def _baseline_rows(report, target, window, records, put):
             samples=len(qualified), state="measured" if qualified else ("no_baseline" if baseline is None else "insufficient_evidence"),
             reason=None if qualified else ("No baseline attached." if baseline is None else "No comparable qualified baseline population for this scope."),
             evidence=rows, comparable=bool(qualified), qualification=qualification)
-    rates = _load_point_rates(load_points)
     capacity = [r for r in entry.get("load_test", {}).get("points", [])
-                if _matches_load_point(r.get("current") or {}, rates)
+                if _matches_load_point(r.get("current") or {}, point_rates)
+                and not _excess_dispatches(r.get("current") or {})
+                and not _excess_dispatches(r.get("baseline") or {})
                 and (r.get("acceptance_change") in {"gained", "lost", "unchanged_accepted", "unchanged_not_accepted"}
                      or ("acceptance_change" not in r and r.get("status") in {"pass", "fail"}))]
     put("baseline_capacity", capacity or None, "Accepted capacity change", "tested load", "Existing qualified tested-load baseline; not inferred saturation",

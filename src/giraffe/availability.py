@@ -539,7 +539,7 @@ def load_owned(key, row, f):
         return Explanation("data_missing", "No intended-concurrency transitions were recorded for this Load test window.",
                            "Rerun with the current Giraffe to record the concurrency schedule.")
     if key == "workload_occupancy":
-        return Explanation("data_missing", "Per-workload occupancy and share accounting was not recorded for this Load test window.",
+        return Explanation("data_missing", "No reliable per-workload occupancy and share accounting is available for this Load test window.",
                            "Open the load-point results and check workload delivery and occupancy accounting.")
     if key == "highest_acceptable_rate":
         if not f.latency_limits:
@@ -548,10 +548,10 @@ def load_owned(key, row, f):
             gap = scoring_gap(f, "load")
             if gap:
                 return gap
-        return Explanation("data_missing", "No tested arrival rate met the recorded acceptance criteria in this window.",
-                           "Open the arrival-rate load-point results and resolve their failed acceptance criteria.")
+        return Explanation("data_missing", "The available evidence does not establish an accepted arrival rate in this window.",
+                           "Check the arrival-rate results for delivery gaps and failed acceptance criteria.")
     if key == "drops":
-        return Explanation("data_missing", "The scheduled-arrival ledger was not recorded for this Load test window; local drops cannot be distinguished from unsent work.",
+        return Explanation("data_missing", "No reliable scheduled-arrival ledger is available for this Load test window. Local drops cannot be distinguished from unsent work.",
                            "Rerun with the current Giraffe to record scheduled, dispatched and unsent requests.")
     return Explanation("data_missing", "No intended arrival-rate transitions were recorded for this Load test window.",
                        "Rerun with the current Giraffe to record the arrival schedule.")

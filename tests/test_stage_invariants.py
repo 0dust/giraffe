@@ -514,8 +514,9 @@ def _summary(value, window_id):
     return build_performance(value, window=window_id)["targets"][0]["summaries"][window_id]
 
 
-def _close_rates(monkeypatch):
+def _close_rates(monkeypatch, *, max_completion_ms=1000):
     config = _load_config({"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [5, 5.000001]})
+    config.load_test.pass_criteria.max_completion_ms = max_completion_ms
     return _suite(monkeypatch, config, load=True)
 
 
@@ -552,7 +553,8 @@ def test_saved_rounded_stage_ids_use_the_recorded_arrival_rate(monkeypatch):
         assert capacity["current"]["rate"] == saved.requests[indices.start].load_point["rate"]
 
 
-def test_pooled_legacy_load_evidence_is_not_attributed_to_either_stage(monkeypatch):
+@pytest.fixture
+def pooled_close_rates(monkeypatch):
     # Reproduce the old writer before the Load check recomputes its results.
     test_points = load_test.test_points
 
@@ -561,15 +563,42 @@ def test_pooled_legacy_load_evidence_is_not_attributed_to_either_stage(monkeypat
         points[1]["id"] = points[0]["id"]
         return points
 
-    monkeypatch.setattr(load_test, "test_points", rounded_points)
-    value = _close_rates(monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(load_test, "test_points", rounded_points)
+        value = _close_rates(patch, max_completion_ms=50)
     points = next(check.metrics["points"] for check in value.checks if check.id == "load")
     assert points[0]["request_ids"] == points[1]["request_ids"]
-    for stage, count in zip(_stages(value), (5, 6), strict=True):
-        summary = _summary(value, stage["id"])
+    return value
+
+
+def test_pooled_legacy_load_evidence_is_not_attributed_to_either_stage(pooled_close_rates):
+    for stage, count in zip(_stages(pooled_close_rates), (5, 6), strict=True):
+        summary = _summary(pooled_close_rates, stage["id"])
         assert _value(summary, "attempted")[0] == count
-        assert _value(summary, "drops")[0] is None
+        drops = summary["metrics"]["drops"]
+        assert drops["value"] is None and drops["cause"] == "data_missing"
+        assert "No reliable scheduled-arrival ledger" in drops["reason"]
         assert _value(summary, "latency_attainment")[0] is None
+
+
+@pytest.mark.parametrize("pooled_side", ["current", "baseline"])
+def test_capacity_excludes_pooled_legacy_snapshots(monkeypatch, pooled_close_rates, pooled_side):
+    from giraffe.reporting import compare_baseline
+
+    clean = _close_rates(monkeypatch, max_completion_ms=50)
+    compared = (compare_baseline(pooled_close_rates, clean) if pooled_side == "current"
+                else compare_baseline(clean, pooled_close_rates))
+    # Older comparisons classified two failed points as unchanged even when
+    # more requests were counted than scheduled. Replay that persisted result.
+    points = compared.baseline["targets"][0]["load_test"]["points"]
+    assert len(points) == 2
+    for point in points:
+        assert point[pooled_side]["dispatched"] > point[pooled_side]["scheduled"]
+        point["acceptance_change"] = "unchanged_not_accepted"
+    compared.performance["performance_schema"] = 2
+    saved = RunReport.model_validate_json(compared.model_dump_json())
+    for window in build_performance(saved)["targets"][0]["windows"]:
+        assert _value(_summary(saved, window["id"]), "baseline_capacity")[0] is None
 
 
 def test_row_16_zero_width_rows_draw_no_band_but_still_pair(monkeypatch):
