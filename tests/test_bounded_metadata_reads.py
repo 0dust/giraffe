@@ -31,7 +31,7 @@ def test_journal_intact_holds_only_a_bounded_prefix(tmp_path):
 
 @pytest.mark.parametrize("terminated", [True, False])
 def test_journal_intact_accepts_an_oversized_complete_header_only(tmp_path, terminated):
-    header = '{"type":"header","schema_version":"7","run_id":"r","manifest":{"pad":"' + "p" * BIG + '"}}'
+    header = '{"type":"header","schema_version":"8","run_id":"r","manifest":{"pad":"' + "p" * BIG + '"}}'
     (tmp_path / "evidence.jsonl").write_text(header + ("\n" if terminated else ""))
     intact, peak = peak_bytes(lambda: storage.journal_intact(tmp_path))
     assert intact is terminated

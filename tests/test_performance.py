@@ -5,7 +5,7 @@ import json
 import pytest
 
 from giraffe.models import RequestRecord, RunReport
-from giraffe.performance import build_performance, completion_buckets, concurrency_series
+from giraffe.performance import PERFORMANCE_SCHEMA, build_performance, completion_buckets, concurrency_series
 from tests.performance_fixture import synthetic_report_1000
 
 
@@ -28,7 +28,7 @@ def summary(value, target=0, window=None):
 
 def test_new_and_legacy_reports_expose_versioned_contract():
     value = report([record()])
-    assert value.performance["performance_schema"] == 1
+    assert value.performance["performance_schema"] == PERFORMANCE_SCHEMA
     old = value.model_dump()
     old.pop("performance")
     hydrated = RunReport.model_validate(old)
@@ -293,18 +293,63 @@ def test_partial_stage_counts_boundary_completion_once_and_carry_in_occupancy():
                for b in summary(value, window=w["id"])["completion_buckets"]["buckets"]) == 2
 
 
-def test_direct_tpot_and_read_gaps_do_not_imply_token_itl_for_multitoken_events():
+def answer_events(*arrivals):
+    """One answer event per (receipt ms, read id, token count)."""
+    return [{"kind": "answer", "at_ms": at, "read_id": read, "token_count": tokens} for at, read, tokens in arrivals]
+
+
+def test_multitoken_arrivals_keep_direct_tpot_and_itl_with_grouping_detail():
     r=record(timing_schema=1, input_tokens=10,output_tokens=4,completion_tokens=4,
         first_output_ms=100,last_output_ms=400,answer_reads=2,answer_chars=16,first_read_answer_chars=4,
-        answer_read_timestamps_ms=[100,400],output_events=[
-            {"kind":"answer","at_ms":100,"read_id":1,"token_count":1},
-            {"kind":"answer","at_ms":400,"read_id":2,"token_count":3}])
+        answer_read_timestamps_ms=[100,400],output_events=answer_events((100,1,1),(400,2,3)))
     data=summary(report([r]))
     assert data["metrics"]["tpot_direct"]["value"] == 100
     assert data["metrics"]["tpot"]["state"] == "measured"
-    assert data["metrics"]["itl"]["value"] is None
+    itl=data["metrics"]["itl"]
+    assert itl["value"] == 300 and itl["unit"] == "ms" and itl["exclusion_reasons"] == {}
+    assert itl["sample_unit"] == data["distributions"]["itl"]["sample_unit"] == "arrival gaps"
+    assert itl["grouping"] == {"arrivals": 2, "multi_token_arrivals": 1, "tokens_per_arrival_mean": 2}
+    assert itl["detail"] == ("Tokens arrived together: about 2.0 tokens per arrival (1/2 arrivals held more than one token). "
+                             "ITL is the gap between arrivals.")
+    assert data["distributions"]["itl"]["detail"] is None
     assert data["distributions"]["answer_read_gap"]["value"]["median"] == 300
-    assert data["metrics"]["itl"]["exclusion_reasons"]
+
+
+@pytest.mark.parametrize("schema", [PERFORMANCE_SCHEMA - 1, PERFORMANCE_SCHEMA])
+def test_stored_performance_is_reused_only_at_the_current_schema(schema):
+    r=record(timing_schema=1, output_tokens=4, completion_tokens=4,
+        output_events=answer_events((100,1,1),(400,2,3)))
+    raw=report([r]).model_dump(mode="json")
+    target=raw["performance"]["targets"][0]
+    window=target["default_window"]
+    raw["performance"]["performance_schema"]=schema
+    target["summaries"][window]["metrics"]["itl"]["value"]=987
+    loaded=RunReport.model_validate(raw)
+    default=build_performance(loaded)["targets"][0]["summaries"][window]["metrics"]["itl"]["value"]
+    explicit=build_performance(loaded, target="t", window=window)["targets"][0]["summaries"][window]["metrics"]["itl"]["value"]
+    assert explicit == 300
+    assert loaded._stored_derived is (schema == PERFORMANCE_SCHEMA)
+    assert default == (987 if schema == PERFORMANCE_SCHEMA else explicit)
+    assert loaded.performance["performance_schema"] == PERFORMANCE_SCHEMA
+
+
+def test_single_token_arrivals_have_no_grouping_detail_and_exclusions_name_reasons():
+    one=record("one", timing_schema=1, output_tokens=3, completion_tokens=3,
+        output_events=answer_events((100,1,1),(200,2,1),(400,3,1)))
+    buffered=record("buffered", timing_schema=1, output_tokens=2, completion_tokens=2,
+        output_events=answer_events((100,1,1),(100,1,1)))
+    itl=summary(report([one, buffered]))["metrics"]["itl"]
+    assert itl["value"] == 150 and itl["detail"] is None
+    assert itl["grouping"] == {"arrivals": 3, "multi_token_arrivals": 0, "tokens_per_arrival_mean": 1}
+    assert itl["exclusion_reasons"] == {"Every answer token arrived in one network read.": 1}
+
+
+def test_cli_kpi_line_reports_tokens_per_arrival_for_grouped_itl():
+    from giraffe.performance import default_window_summaries
+    r=record(timing_schema=1, output_tokens=6, completion_tokens=6,
+        output_events=answer_events((100,1,1),(300,2,3),(500,3,2)))
+    rows=dict(default_window_summaries(report([r]))[0].rows)
+    assert rows["Inter-token latency (ITL)"] == "200 ms (about 2.0 tokens/arrival)"
 
 
 def test_sessions_and_qualified_load_evidence_are_bound_instead_of_placeholder_rows():

@@ -79,7 +79,7 @@ def test_older_counting_pair_with_different_retention_is_not_comparable():
             item.pop("outcome", None)
         return RunReport.model_validate(data)
 
-    assert saved("x", True).schema_version == "7"
+    assert saved("x", True).schema_version == "8"
     assert saved("x", True).manifest["outcome_counting_version"] == 1
     result = compare_baseline(saved("current", False), saved("baseline", True))
     target = result.baseline["targets"][0]
