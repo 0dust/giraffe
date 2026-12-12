@@ -22,6 +22,7 @@ from giraffe.conditions import condition_aggregate
 from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.scale_down_control import read_status
+from giraffe.server_errors import server_error_lines, server_error_text
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnreadableError, is_link,
                              journal_intact, open_run_file, read_metadata, report_facts,
@@ -164,6 +165,9 @@ def api_report(report: RunReport) -> dict:
         result["observations"].pop("request_counts", None)
     else:
         result["observations"]["request_counts"] = counts
+    # The same derivation and lines as the terminal summary (server_errors.py); absent when there are none.
+    if groups := server_error_lines(report):
+        result["server_errors"] = {target: {**group, "lines": server_error_text(group)} for target, group in groups.items()}
     result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True),
                              "valid": row.valid, **({"sent": False} if row.sent is False else {}),

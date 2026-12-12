@@ -19,6 +19,7 @@ from .check_verdicts import caveat_text
 from .models import CHECK_NAMES, CheckResult, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
+from .server_errors import server_error_lines
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
     states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE, states.CHECK_SKIPPED, states.CHECK_PASS))}
@@ -94,6 +95,8 @@ class RunSummary:
     sections: list[ExtraSection] = field(default_factory=list)
     telemetry: dict[str, list[str]] = field(default_factory=dict)  # target -> snapshot statuses
     placement: dict[str, dict] = field(default_factory=dict)  # target -> model_placement record, when shown
+    # target -> server_errors.server_error_lines group; terminal only, never CI output (not check text).
+    server_errors: dict[str, dict] = field(default_factory=dict)
     unselected: list[tuple[str, str]] = field(default_factory=list)  # (id, name)
     selected_ids: list[str] = field(default_factory=list)
     # Where the report was actually saved or opened from, as the caller knows it; never derived from a name.
@@ -469,6 +472,6 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         optional=[OptionalItem(target_name, name, reason) for target_name in targets
                   for name, reason in _optional_measurements(report, target_name)],
         performance=_performance(report), sections=_sections(report), telemetry=_telemetry(report, targets),
-        placement=_placement(report, targets),
+        placement=_placement(report, targets), server_errors=server_error_lines(report),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
         directory=directory)

@@ -22,6 +22,7 @@ from .deployment import redact_url
 from .display_format import display_width, elapsed, number, pad
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
+from .server_errors import server_error_text
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary, detail_lines
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
                            Hint, check_status_label, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
@@ -29,7 +30,7 @@ from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity,
                            unselected_hint)
 
 # Composed with these glyphs; Terminal.render maps them for streams whose encoding cannot represent them.
-_ASCII_GLYPHS = str.maketrans({"✓": "+", "✗": "x", "–": "-", "—": "-", "·": ".", "→": "->"})
+_ASCII_GLYPHS = str.maketrans({"✓": "+", "✗": "x", "–": "-", "—": "-", "·": ".", "→": "->", "×": "x", "…": "..."})
 _NEEDS_ENCODING = "✓✗–·→"
 _STATUS_GLYPH = {states.CHECK_PASS: "✓", states.CHECK_FAIL: "✗", states.CHECK_BLOCKED: "!",
                  states.CHECK_INCONCLUSIVE: "!", states.CHECK_SKIPPED: "–"}
@@ -233,6 +234,9 @@ def _checks_block(term: Terminal, summary: RunSummary, target: str, *, verbose: 
                              else wrap(text, term.width, indent))
         if check.caveat:
             lines.extend(wrap(check.caveat, term.width, indent))
+    # The servers' own words behind these verdicts: the actionable fact, so shown without --verbose.
+    for text in server_error_text(summary.server_errors[target]) if target in summary.server_errors else ():
+        lines.extend(wrap(text, term.width, "  ", "    "))
     # One hint for the whole detail layer: check evidence and what the headline keeps behind Details.
     if not verbose and (any(check.detail for check in selected)
                         or (summary.headline_more and target == summary.targets[0])):

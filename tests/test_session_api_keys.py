@@ -48,7 +48,8 @@ async def test_paste_discovers_and_connects_without_environment_or_restart(tmp_p
         unauthenticated = await ui.post("/api/targets/test-connection", json={
             "url": "http://server/v1", "model": "only-model"})
         assert unauthenticated.status_code == 422
-        assert KEY not in response.text + unauthenticated.text
+        # The 401 body is the server's own text, shown only as its server message (issue 337).
+        assert KEY not in response.text + unauthenticated.json()["detail"]
         assert (await ui.get("/api/runs")).json()["runs"] == []
     assert "GIRAFFE_API_KEY" not in os.environ
     assert not any(p.is_file() for p in tmp_path.rglob("*"))

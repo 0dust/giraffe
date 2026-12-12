@@ -25,9 +25,12 @@ logger = logging.getLogger(__name__)
 
 class PreflightError(Exception):
     def __init__(self, message: str, *, blocking: bool = True, no_answer: bool = False,
-                 code: str | None = None):
+                 code: str | None = None, server_message: str | None = None):
         super().__init__(message)
         self.blocking = blocking
+        # The server's sanitized error message, kept apart from the message: it is shown beside it (stderr,
+        # setup form) but never enters check summaries, abort reasons, CI files or --json.
+        self.server_message = server_message
         # Client-setup code of the wrapped error (reason_codes.CLIENT_SETUP_ERROR_CODES), if any.
         self.code = code
         self.inference_requests_sent = 0
@@ -314,9 +317,11 @@ async def _check_target(target: Target, config: RunConfig, *,
     if record.status == "timeout":
         raise PreflightError("Connection test timed out after 15 seconds. "
                             "Check that the model is loaded, then try again.", blocking=False)
+    # A response body like any other, so it follows the run's retention setting.
+    server_message = record.server_message if config.retention != "none" else None
     if record.http_status in {401, 403}:
         raise PreflightError("Server denied access. Check your authentication: the API key, "
-                            "environment variable and header settings.")
+                            "environment variable and header settings.", server_message=server_message)
     if not record.valid:
         if record.http_status in {400, 404, 422} and record.workload.get("model_not_served"):
             discovery = ModelDiscovery(url=target.url, api_key_env=target.api_key_env,
@@ -330,7 +335,7 @@ async def _check_target(target: Target, config: RunConfig, *,
             if target.model not in available:
                 if available:
                     message += " Available: " + ", ".join(available) + "."
-                raise PreflightError(message)
+                raise PreflightError(message, server_message=server_message)
         blocking = record.http_status == 404 and not record.workload.get("model_not_served")
         if record.http_status is None:
             error = record.exception_class or ""
@@ -363,7 +368,7 @@ async def _check_target(target: Target, config: RunConfig, *,
         else:
             message = ("The server responded but did not return a usable answer within the "
                        "32-token test. Check the model's settings or continue with its name.")
-        raise PreflightError(message, blocking=blocking,
+        raise PreflightError(message, blocking=blocking, server_message=server_message,
                              no_answer=record.http_status is not None and 200 <= record.http_status < 300
                              and record.error_code in {rc.REASONING_BUDGET_EXHAUSTED, rc.NO_ANSWER_OUTPUT})
     return {"status": states.CONNECTION_CONNECTED, "model": target.model, "latency_ms": round(record.elapsed_ms, 1),

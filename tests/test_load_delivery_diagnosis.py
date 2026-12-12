@@ -316,7 +316,7 @@ def test_terminal_shows_detail_only_with_verbose():
     import io
     term = terminal_summary.Terminal(io.StringIO(), {"NO_COLOR": "1"})
     term.width = 100
-    summary_obj = SimpleNamespace(checks=[line], targets=["local"], multi=False)
+    summary_obj = SimpleNamespace(checks=[line], targets=["local"], multi=False, server_errors={})
     terse = "\n".join(terminal_summary._checks_block(term, summary_obj, "local"))
     verbose = "\n".join(terminal_summary._checks_block(term, summary_obj, "local", verbose=True))
     assert "Response timing limit exceeded:" not in terse and "--verbose" in terse

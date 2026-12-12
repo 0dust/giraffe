@@ -71,7 +71,10 @@ async def test_rejected_logprobs_are_removed_in_setup_and_never_retried_in_workl
         while (probe := client.token_evidence_probe()) is not None:
             result = await client.execute(probe)
             evidence = client.observe_token_evidence_probe(result)
-            assert "SECRET" not in json.dumps(result.model_dump())
+            dumped = result.model_dump()
+            # The server's own message is kept only as the retention-governed server_message (issue 337).
+            assert dumped.pop("server_message", None) == ("SECRET" if result.http_status == 400 else None)
+            assert "SECRET" not in json.dumps(dumped)
         assert evidence["logprobs"] == "rejected" and evidence["usage"] == "supported"
         assert (await client.execute(workload())).valid
     assert len(calls) == 3

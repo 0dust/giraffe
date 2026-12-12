@@ -1027,17 +1027,20 @@ def _main(argv: list[str] | None = None) -> int:
                     except PreflightError as error:
                         preflight_counts[target.name] = error.inference_requests_sent
                         if error.blocking:
-                            return target.name, str(error).rstrip(". ") + ". Use --skip-preflight to run anyway."
+                            return (target.name, str(error).rstrip(". ") + ". Use --skip-preflight to run anyway.",
+                                    error.server_message)
                         warning = f"preflight for {target.name}: {str(error).rstrip('. ')}; continuing."
                         warnings.append(warning)
                         _warn(warning)
+                        _server_said(error.server_message)
                 return None
 
             blocked = asyncio.run(preflight())
             if blocked:
-                target, message = blocked
+                target, message, server_message = blocked
                 return _blocked_before_start(config, args, directory, emit if json_output else None,
-                                             "preflight_failed", message, target=target)
+                                             "preflight_failed", message, target=target,
+                                             server_message=server_message)
         if args.command == "run" and not args.skip_preflight and "load" in config.checks:
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
@@ -1314,12 +1317,14 @@ def _main(argv: list[str] | None = None) -> int:
 
 
 def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory: Path, emit, blocker: str,
-                          message: str, *, target: str | None = None, errors: list[dict] | None = None) -> int:
+                          message: str, *, target: str | None = None, errors: list[dict] | None = None,
+                          server_message: str | None = None) -> int:
     """End a valid configuration that a guard blocked before suite traffic; every output carries one reason.
 
     ``blocker`` names the guard (``blocked_before_start.blocker``). The stderr line, the CI files
     (``--junit``, ``--summary-md``) and the ``--json`` object (``emit``; None without ``--json``)
     all state ``message``; the preflight guard adds its ``target``, the open-file guard its ``errors``.
+    ``server_message`` (the preflight server's own words) goes to stderr alone, under the line.
     """
     from giraffe.models import CheckResult
     reason = rc.reason("blocked_before_start", blocker=blocker)
@@ -1334,6 +1339,7 @@ def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory
         rc.check_reasons(check, labelled=True)
     _say(f"giraffe: preflight failed for {target}: {message}" if blocker == "preflight_failed"
          else f"giraffe: {message}")
+    _server_said(server_message)
     _ci_outputs(report, args, None, None, None)
     if emit is not None:
         emit("blocked", states.EXIT_CODE_BLOCKED, **({"target": target} if target is not None else {}),
@@ -1430,6 +1436,12 @@ def _announce_plan_warnings(plan: dict, *, verbose: bool | None) -> None:
             _console().note(details[warning])
     if verbose is False and any(warning in details for warning in plan["warnings"]):
         _console().write(["Add --verbose to list each check's timing allowance."])
+
+
+def _server_said(message: str | None) -> None:
+    """The server's own error message under the preflight line: stderr only, never warnings, CI files or --json."""
+    if message:
+        _console().note([f"Server said: {message}"])
 
 
 def _say(message: str) -> None:

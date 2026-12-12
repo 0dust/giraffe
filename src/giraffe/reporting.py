@@ -2862,7 +2862,8 @@ def _retained(report: RunReport) -> RunReport:
 
 
 def _without_response(record: RequestRecord) -> RequestRecord:
-    updates: dict[str, Any] = {"output": "", "reasoning": "", "tool_calls": [], "assistant_message": None}
+    updates: dict[str, Any] = {"output": "", "reasoning": "", "tool_calls": [], "assistant_message": None,
+                               "server_message": None}
     if request_outcome(record) == "budget_exhausted":
         # Retain the existence of reasoning after removing its response body.
         updates["reasoning_stripped"] = True
@@ -2885,6 +2886,7 @@ def _without_response(record: RequestRecord) -> RequestRecord:
 
 def _has_response(record: RequestRecord) -> bool:
     return bool(record.output or record.reasoning or record.tool_calls or record.assistant_message
+                or record.server_message
                 or (record.logprob_evidence and record.logprob_evidence.tokens)
                 or (record.judgement and any(v.reason for v in record.judgement.votes))
                 or (record.tool_conversation and (record.tool_conversation.get("final_content")
