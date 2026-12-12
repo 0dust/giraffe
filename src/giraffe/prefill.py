@@ -34,7 +34,6 @@ QUALIFYING_OUTCOMES = {"ok", "invalid", "budget_exhausted"}
 # names no engine; a fingerprint naming a different engine than the target's disqualifies the timings.
 LLAMACPP_BUILD = re.compile(r"^b\d+-[0-9a-f]+$")
 OLLAMA_FINGERPRINT = "fp_ollama"
-TIMINGS_SOURCES = {"llamacpp": "llamacpp.timings", "ollama": "ollama.timings"}
 CACHED_USAGE = "usage.prompt_tokens_details.cached_tokens"
 # Single producer of every source's label, scope, definition and reference; results emit them in
 # metrics.prefill.sources and renderers read them from there. A per-request source with versions qualifies only those.
@@ -75,6 +74,8 @@ PREFILL_SOURCES = {
         "help": "The server's latest completed request, not linked to these requests; never compared.",
     },
 }
+# Per-request source by engine, from the table above.
+TIMINGS_SOURCES = {spec["engine"]: source for source, spec in PREFILL_SOURCES.items() if spec["scope"] == "per_request"}
 SOURCE_FIELDS = ("label", "scope", "definition", "reference", "help", "versions", "verification")
 # Server-wide counter families: tokens and seconds, then (vLLM) each histogram's request count.
 SERVER_COUNTERS = {"llamacpp.metrics": ("prompt_tokens", "prompt_seconds"),
@@ -94,8 +95,8 @@ LATE_SCRAPE_SECONDS = .5
 STOPPING = {
     "context_rejected": ("The server rejected this prompt for context length.",
                          "Not sent: a smaller prompt was rejected for context length."),
-    "context_truncated": ("The server shortened this prompt to fit its context window.",
-                          "Not sent: a smaller prompt was shortened by the server."),
+    "context_truncated": ("The server counted far fewer input tokens than were sent.",
+                          "Not sent: a smaller prompt came back shortened."),
 }
 EXCLUSION_TEXT = {
     "no_engine_timing": "no engine timing",
@@ -105,7 +106,7 @@ EXCLUSION_TEXT = {
     "partial_reuse": "cache reuse outside the condition",
     "failed": "request failed",
     "context_rejected": "rejected for context length",
-    "context_truncated": "prompt shortened by the server",
+    "context_truncated": "input shortened by the server",
     "window_exceeded": "exceeds the context window",
     "not_sent": "not sent",
 }
@@ -148,20 +149,26 @@ def prefill_requests(config, filler_chars_by_length: dict[int, int], *, nonce=la
             for request in length_requests(config, length, filler_chars_by_length[length], nonce=nonce)]
 
 
+def _fingerprint_engine(evidence) -> str | None:
+    """The engine a response's own system_fingerprint names, if it is a known marker."""
+    build = evidence.build or ""
+    return "ollama" if build == OLLAMA_FINGERPRINT else "llamacpp" if LLAMACPP_BUILD.match(build) else None
+
+
 def timings_source(evidence, engine: str | None) -> str | None:
     """The single per-request source resolver: the identified engine, or with none the response's own fingerprint,
     names llama.cpp or Ollama, and no fingerprint names a different engine. Version qualification is separate."""
-    build = evidence.build or ""
-    marker = "ollama" if build == OLLAMA_FINGERPRINT else "llamacpp" if LLAMACPP_BUILD.match(build) else None
+    marker = _fingerprint_engine(evidence)
     if engine is not None and marker not in {None, engine}:
         return None
     return TIMINGS_SOURCES.get(engine or marker)
 
 
 def _unqualified_engine(evidence, engine):
+    """Why timings_source found no source: the facts it read, restated."""
     if engine is None:
         return "Response carried a timings field, but neither the target nor the response identified llama.cpp or Ollama."
-    if evidence.build == OLLAMA_FINGERPRINT or LLAMACPP_BUILD.match(evidence.build or ""):
+    if _fingerprint_engine(evidence) is not None:
         return f"Response system_fingerprint {evidence.build} names a different engine than the identified {engine}."
     return f"Response carried a timings field; engine identified as {engine}."
 
@@ -226,8 +233,8 @@ def classify(record, engine: str | None, engine_version: dict | None = None):
             and record.input_tokens < local * (1 - INPUT_TOKEN_TOLERANCE)):
         # Ollama shifts an over-long prompt to fit its context without an error; needs no timing semantics.
         return None, "context_truncated", (
-            f"Ollama processed {record.input_tokens:,} of ~{local:,} tokens; its context window is smaller than "
-            "this length (num_ctx / OLLAMA_CONTEXT_LENGTH)."), None
+            f"Ollama counted {record.input_tokens:,} input tokens for a prompt prepared as ~{local:,} tokens. Ollama "
+            "shortens prompts longer than its context window (num_ctx / OLLAMA_CONTEXT_LENGTH) without an error."), None
     spec = PREFILL_SOURCES[source]
     if (versions := spec.get("versions")) is not None:
         name, version = ENGINE_NAMES[spec["engine"]], (engine_version or {}).get("version")
@@ -298,7 +305,7 @@ async def _resolve_version(run, target):
     if server_engine(run, target) not in {None, "ollama"}:
         return {"version": None, "provenance": None, "reason": None}
     if version := await read_ollama_version(target, run.config, deadline=run.deadline, stop=run.stop):
-        return {"version": version, "provenance": "reported by /api/version", "reason": None}
+        return {"version": version, "provenance": "reported", "reason": None}
     return {"version": None, "provenance": None, "reason": "/api/version reported no version"}
 
 
@@ -378,11 +385,15 @@ async def execute(run, target, client):
     config = _check_config(run.config, "prefill")
     settings = config.prefill
     observation = run.observations[target.name]
-    data = observation["prefill"] = {"lengths": [], "latest_receipt": None, "engine": None}
+    data = observation["prefill"] = {"lengths": [], "latest_receipt": None, "engine": None, "server_source": None}
     window, _ = context_window(target, observation)
     profile = _telemetry_profile(run, target)
     server = _server_source(profile, server_engine(run, target))
     scraped = server is not None and SERVER_PROFILES.get(profile) == server
+    if not scraped and server != "vllm.metrics":
+        server = None  # Only vLLM, with no per-request timing, shows an unscraped server-wide row.
+    # Resolved once: the server-wide rows and the per-request rows' reasons read this same source.
+    data["server_source"] = server
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
         run.plan_condition(target.name, scenario(CACHE_HIT, length), planned=1)
@@ -475,7 +486,7 @@ def first_answer_rows(rows, condition):
             and r.workload.get("prefill_exclusion") not in {"partial_reuse", "context_truncated"}]
 
 
-def _condition(rows, condition, planned, entry, engine):
+def _condition(rows, condition, planned, entry, server):
     planned_rows = [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]]
     answered = first_answer_rows(rows, condition)
     qualified = [r for r in planned_rows if r.workload.get("prefill_condition") == condition]
@@ -503,8 +514,8 @@ def _condition(rows, condition, planned, entry, engine):
     counts = "; ".join(f"{EXCLUSION_TEXT[code]} in {count} of {planned}" for code, count in excluded.items())
     if not qualified:
         value["reason"] = (entry["reason"] if entry["exclusion"] and not planned_rows else
-                           "vLLM reports no per-request prefill timing; see the server-wide row."
-                           if engine == "vllm" and set(excluded) == {"no_engine_timing"} else counts)
+                           "vLLM reports no per-request prefill timing."
+                           if server == "vllm.metrics" and set(excluded) == {"no_engine_timing"} else counts)
     elif counts:
         value["notes"].append(f"Excluded: {counts}.")
     if (median := value["input_tokens_median"]) is not None:
@@ -541,9 +552,9 @@ def summary_text(lengths) -> str:
         state = cold["state"]
         text = f"{length_label(entry['requested_input_tokens'])}: {state}"
         if state == states.PREFILL_UNAVAILABLE:
-            text += f" ({cold['reason']})" if cold["reason"] else ""
+            text += f" ({cold['reason'].rstrip('.')})" if cold["reason"] else ""
             if aggregate and aggregate["state"] == states.PREFILL_MEASURED:
-                text += f"; server-wide {number(aggregate['tokens_per_second'])} tok/s"
+                text += f" · server-wide {number(aggregate['tokens_per_second'])} tok/s"
         parts.append(text)
     return " · ".join(parts)
 
@@ -566,8 +577,8 @@ def result(run, target):
         lengths.append({
             "requested_input_tokens": length, "local_input_tokens": entry["local_input_tokens"],
             "tokenizer": entry["tokenizer"], "token_count_scope": entry["token_count_scope"],
-            "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry, engine),
-                           CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry, engine)},
+            "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry, data.get("server_source")),
+                           CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry, data.get("server_source"))},
             "aggregate": entry["aggregate"],
         })
     measured = bool(lengths) and all(entry["conditions"][COLD]["state"] == states.PREFILL_MEASURED for entry in lengths)

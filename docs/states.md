@@ -515,7 +515,7 @@ A request that is not a cold or cache-hit sample records one exclusion in `workl
 | `partial_reuse` | Cached tokens were above 10% of a unique prompt or below 50% of an exact repeat. |
 | `failed` | The request did not complete with HTTP 200. |
 | `context_rejected` | The server rejected the prompt for context length. |
-| `context_truncated` | Ollama processed far fewer tokens than were sent: it shortened the prompt to fit its context window. |
+| `context_truncated` | Ollama counted more than 10% fewer input tokens than were sent. Ollama shortens prompts longer than its context window without an error. |
 | `window_exceeded` | The prepared prompt plus output cap exceeded the known context window, so it was not sent. |
 | `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or an earlier rejected or shortened prompt stopped the length. |
 

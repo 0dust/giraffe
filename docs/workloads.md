@@ -609,7 +609,7 @@ they do not. The seconds are summed per-request prefill wall time: overlapping r
 add their time. An MTPLX server shows its latest completed request's prefill rate.
 Server-wide rows include any other traffic, and these rows are shown separately and
 never compared. A vLLM target without a scraped vLLM `/metrics` still shows the row as
-Unavailable.
+Unavailable; other engines show no server-wide row without their scraped `/metrics`.
 
 Known limitations: Ollama `:cloud` models run remotely and are not distinguished from
 local ones. The vLLM legacy (V0) metrics profile has no qualified prefill histograms.
