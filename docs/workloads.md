@@ -1079,14 +1079,17 @@ GPU measurements. It counts increases between observations with the same window.
 Once the whole window falls within the run, the count also sets a lower bound
 on the number of in-run samples. These two sources of evidence can overlap.
 For example, a rise from zero to two in a fully observed window counts as two.
-The window ends at the source timestamp when available, otherwise at scrape
-time. Replaying a timestamped count does not move its window forward. A stale
-or invalid count for one event cannot establish a zero for that event.
+The window ends at scrape time unless the exporter supplies a source timestamp.
+If the source clock runs ahead, Giraffe subtracts the largest observed lead
+for that device and event before deciding whether the whole window fits.
+Repeated readings at the same source time count once. Conflicting readings,
+stale counts and invalid rows cannot establish a zero or a rise. A delayed
+reading can still establish a lower bound if its entire window is in the run.
 
 Two or more in-run samples of the same adverse event (`hw_slowdown`,
 `sw_thermal`, `hw_thermal` or `hw_power_brake`) fail the check. One triggers
-a warning. A positive first count, including after a
-window change, is inconclusive if its window extends before observation and no
+a warning. A positive first count, including after a window change, is
+inconclusive if its window extends before observation and no
 repeated in-run events are established. This holds even if it later drops to
 zero. Untimestamped data may include about one exporter collection interval
 before the first GPU scrape. On runs longer than the window, two single samples about one

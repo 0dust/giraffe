@@ -397,7 +397,8 @@ def _clock_frame(row, snap, first):
     """Place a rolling window relative to the first fresh measurement of this device."""
     window = _clock_window(row["labels"].get("window_size_in_ms"))
     timestamp = row.get("sample_timestamp_ms")
-    elapsed = snap.get("elapsed_seconds", 0) - first.get("elapsed_seconds", 0)
+    scraped = snap.get("elapsed_seconds", 0) - first.get("elapsed_seconds", 0)
+    elapsed = scraped
     if timestamp is not None:
         if first.get("collected_at"):
             elapsed = timestamp / 1000 - datetime.fromisoformat(first["collected_at"]).timestamp()
@@ -407,7 +408,7 @@ def _clock_frame(row, snap, first):
             return None
     if window is None or not math.isfinite(elapsed):
         return None
-    return window, elapsed, timestamp
+    return window, elapsed, timestamp, elapsed - scraped
 
 
 def _clock_readings(samples, snap, first):
@@ -427,26 +428,42 @@ def _clock_readings(samples, snap, first):
     return readings
 
 
+def _clock_sources(readings):
+    """Find conflicting replays and the largest observed source clock lead."""
+    sources = defaultdict(set)
+    lead = 0
+    for _, (window, _, timestamp, offset), value in readings:
+        if timestamp is not None:
+            sources[timestamp].add((window, value))
+            lead = max(lead, offset)
+    return sources, lead
+
+
 def _clock_extent(readings):
     """Lower bound on in-run samples, without counting a rise and its full window twice."""
+    sources, lead = _clock_sources(readings)
     extent = baseline = 0
     involved = []
-    previous_window = previous_time = last_timestamp = None
-    previous_value = 0
-    for i, (window, elapsed, timestamp), value in readings:
-        # Never anchor a rise on a pre-run count or roll back to an older frame.
-        # Age-based estimates can drift, so check the source timestamp directly too.
-        if timestamp is not None and last_timestamp is not None and timestamp < last_timestamp:
-            continue
-        replay = timestamp is not None and timestamp == last_timestamp
+    previous_window = last_timestamp = None
+    previous_time = previous_value = 0
+    for i, (window, elapsed, timestamp, _), value in readings:
+        delayed = False
         if timestamp is not None:
-            last_timestamp = timestamp
-        if elapsed < 0 or replay or (previous_time is not None and elapsed < previous_time):
-            if window != previous_window or value != previous_value:
-                baseline = max(baseline, value)
-            continue
+            # Consume a source time only once. A conflict invalidates even its first appearance.
+            observations = sources.pop(timestamp, None)
+            if not observations:
+                continue
+            if len(observations) > 1:
+                baseline = max(baseline, max(v for _, v in observations))
+                continue
+            elapsed -= lead
+            delayed = last_timestamp is not None and timestamp < last_timestamp
+            if not delayed:
+                last_timestamp = timestamp
+        # Delayed counts can prove a full window but cannot anchor or extend a rise.
+        ordered = not delayed and elapsed >= previous_time
         before = extent
-        if window == previous_window:
+        if ordered and window == previous_window:
             extent += max(0, value - previous_value)
         elif elapsed < window:
             baseline = max(baseline, value)
@@ -454,7 +471,8 @@ def _clock_extent(readings):
             extent = max(extent, value)
         if extent > before:
             involved.append(i)
-        previous_window, previous_time, previous_value = window, elapsed, value
+        if ordered:
+            previous_window, previous_time, previous_value = window, elapsed, value
     return extent, baseline, involved
 
 
@@ -693,7 +711,7 @@ def parse(body, target, config, *, host=False):
             if len(bucket) >= config.metrics_max_series:
                 truncated_families.add(family)
                 continue
-            if name in OPTIONAL_SPEC_DECODE:
+            if name in OPTIONAL_SPEC_DECODE or name in GPU:
                 parsed_labels = _spec_labels(raw_labels)
                 if parsed_labels is None:
                     invalid_families.add(family)

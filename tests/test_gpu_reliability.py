@@ -248,6 +248,25 @@ def test_gpu_unusable_adverse_row_cannot_become_zero_beside_idle(bad_count):
     assert status == "inconclusive" and not metrics["alerts"]
 
 
+@pytest.mark.parametrize("label,duplicate", [
+    ('clock_event = "hw_thermal"', False),
+    ('clock_event="hw_thermal",clock_event="gpu_idle"', True),
+])
+def test_gpu_clock_event_label_syntax_cannot_invent_a_zero(label, duplicate):
+    target = Target(name="test", model="model", url="http://localhost:1234")
+    lines = gpu_lines('gpu="0"', [100, 30, 45, 2, 0])
+    lines.append(f'DCGM_EXP_CLOCK_EVENTS_COUNT{{gpu="0",window_size_in_ms="{WINDOW_MS}",{label}}} 3')
+    first = telemetry.parse("\n".join(lines), target, RunConfig(targets=[target], checks=["gpu"]))
+    first.update(elapsed_seconds=0, collected_at=telemetry.stamp())
+    last = snapshot({"0": [101, 30, 45, (3, "hw_thermal"), 0]}, elapsed=1)
+    metrics, status, _ = telemetry.assess_gpu([first, last], 60)
+    assert status == "inconclusive" and not metrics["alerts"]
+    if duplicate:
+        assert "throttling" in first["invalid_families"]
+    else:
+        assert first["gpu_clock_counts"][1]["labels"]["clock_event"] == "hw_thermal"
+
+
 def test_gpu_unusable_clock_row_preserves_independent_event_and_rise_across_gap():
     # Thermal rises by two across the blank, slowdown by two from that same scrape.
     metrics, status, _ = clock_run([(1, "hw_thermal"), (3, "hw_slowdown")],
@@ -257,16 +276,28 @@ def test_gpu_unusable_clock_row_preserves_independent_event_and_rise_across_gap(
     assert {a["clock_event"]: a["value"] for a in metrics["alerts"]} == {"hw_thermal": 2, "hw_slowdown": 2}
 
 
-@pytest.mark.parametrize("history,verdict", [
-    ([(0, -14, 3), (31, -14, 3)], "inconclusive"),  # The same count aged from 14 to 45 s.
-    ([(0, -14, 0), (1, 1, 3)], "inconclusive"),  # A pre-run zero cannot anchor a rise.
-    ([(0, 0, 3), (2, 2, 3), (3, 1, 0), (4, 4, 3)], "inconclusive"),  # Regressed zero.
-    ([(0, 0, 0), (1, 0, 3)], "inconclusive"),  # Conflicting values for one source time.
-    ([(0, 0, 0), (1, 1, 1), (2, 1, 1)], "pass"),  # Replaying a single rise adds no event.
-    ([(0, 0, 0), (1, 1, 3)], "fail"),
-    ([(0, 0, 3), (31, 30, 3)], "fail"),
+@pytest.mark.parametrize("history,verdict,evidence", [
+    ([(0, -14, 3), (31, -14, 3)], "inconclusive", None),  # The same count aged from 14 to 45 s.
+    ([(0, -14, 0), (1, 1, 3)], "inconclusive", None),  # A pre-run zero cannot anchor a rise.
+    ([(0, 0, 3), (2, 2, 3), (3, 1, 0), (4, 4, 3)], "inconclusive", None),  # Regressed zero.
+    # Conflicting counts for one source time cannot establish a baseline in either order.
+    ([(0, 0, 0), (1, 0, 3)], "inconclusive", None),
+    ([(0, 0, 0), (1, 0, 3), (2, 2, 3)], "inconclusive", None),
+    ([(0, 0, 3), (1, 0, 0), (2, 2, 3)], "inconclusive", None),
+    ([(0, 0, 0), (1, 1, 1), (2, 1, 1)], "pass", 1),  # Replaying a single rise adds no event.
+    ([(0, 0, 0), (1, 1, 3)], "fail", 1),
+    ([(0, 0, 3), (31, 30, 3)], "fail", 1),
+    # A source clock starting 4 s ahead must advance to 34 s to cover a full window.
+    ([(0, 4, 3), (26, 30, 3)], "inconclusive", None),
+    ([(0, 4, 3), (30, 30, 3)], "inconclusive", None),
+    ([(0, 4, 3), (26, 30, 3), (31, 30, 3)], "inconclusive", None),
+    ([(0, 4, 3), (30, 34, 3)], "fail", 1),
+    # A delayed reading can independently prove events if its whole window is in the run.
+    ([(0, 0, 0), (40, 40, 0), (45, 35, 3)], "fail", 2),
+    ([(0, 0, 0), (40, 40, 0), (45, 35, 1)], "pass", 2),
+    ([(0, 0, 0), (40, 40, 0), (45, 25, 3)], "inconclusive", None),
 ])
-def test_gpu_clock_attribution_uses_source_time(monkeypatch, history, verdict):
+def test_gpu_clock_attribution_uses_source_time(monkeypatch, history, verdict, evidence):
     start = 1700000000
     snaps = []
     for elapsed, source, count in history:
@@ -277,9 +308,12 @@ def test_gpu_clock_attribution_uses_source_time(monkeypatch, history, verdict):
         snaps.append(snap)
     metrics, status, summary = telemetry.assess_gpu(snaps, 60)
     assert status == verdict, summary
-    assert [a["value"] for a in metrics["alerts"]] == ([3] if verdict == "fail" else [])
+    expected_alerts = [(3, [evidence])] if verdict == "fail" else []
+    assert [(a["value"], a["snapshots"]) for a in metrics["alerts"]] == expected_alerts
     if verdict == "pass":
-        assert [w["snapshots"] for w in metrics["warnings"]] == [[1]]
+        assert [(w["value"], w["snapshots"]) for w in metrics["warnings"]] == [(1, [evidence])]
+    elif verdict == "inconclusive":
+        assert any(w.get("clock_history_unknown") for w in metrics["warnings"])
 
 
 def test_gpu_first_count_after_full_window_is_in_run_and_accumulates_once():
