@@ -288,9 +288,14 @@ against the multi-user subset. Counts preserve `planned = offered + not_offered`
 folding is deliberately not used for multi-user accounting.
 
 Any `dropped_local`, `dropped_late`, `unissued` or `not_offered` offer in a measurement
-window marks that user's coverage `partial` (or `unexercised` with no attempts) and makes
-the user `inconclusive` unless it already failed, which makes the window `inconclusive`
-unless it failed. Fairness and recovery comparisons report the schedule as not delivered.
+window marks that user's coverage `partial` (or `unexercised` with no attempts).
+The user and the window each become `inconclusive` unless they already failed.
+
+With fewer than two users, fairness is `not_applicable`. Otherwise, fairness reports
+the undelivered schedule. Recovery checks each phase separately. If a phase is missing,
+was cut short, lacks a start or end time, or has an incomplete drain, recovery reports
+incomplete coverage and skips the schedule check for that phase. For other phases,
+recovery reports any undelivered schedule.
 
 The gateway policy, gateway access, traffic and multi-user guards always log a warning.
 Under `STRICT_TRANSITIONS` in tests they also record the violation, and the test fails
