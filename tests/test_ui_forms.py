@@ -1185,6 +1185,10 @@ values.set('example_must_not_contain','PWNED\n\n  hacked \n');const forbidding=d
 for(const scorer of ['none','exact','json'])assert.deepEqual(changeDatasetScorer(forbidding,scorer).must_not_contain,['PWNED','hacked']);
 values.set('example_must_not_contain',' \n');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
 values.delete('example_must_not_contain');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
+const spaced={...forbidding,must_not_contain:['  PWNED ','\uFEFF','stay away']};
+values.set('example_must_not_contain',spaced.must_not_contain.join('\n'));assert.deepEqual(datasetCaseFromValues(spaced,values).must_not_contain,['  PWNED ','\uFEFF','stay away']);
+values.set('example_must_not_contain',spaced.must_not_contain.join('\r\n'));assert.deepEqual(datasetCaseFromValues(spaced,values).must_not_contain,['  PWNED ','\uFEFF','stay away']);
+values.set('example_must_not_contain',spaced.must_not_contain.join('\n')+'\nHACKED');assert.deepEqual(datasetCaseFromValues(spaced,values).must_not_contain,['PWNED','stay away','HACKED']);
 const nodes={},listeners={};
 for(const id of ['main','config-error','dataset-error','request-pack-preview','request-pack-file'])nodes['#'+id]={innerHTML:'',textContent:'',hidden:true,click(){this.clicked=true;}};
 nodes['#dataset-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},close(){this.open=false;}};

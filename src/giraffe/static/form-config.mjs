@@ -504,7 +504,11 @@ export function datasetCaseFromValues(previous, values) {
   } else if (item.scorer !== 'none') item.expected = expected;
   const rubric = String(values.get('example_rubric') || '').trim();
   if (item.scorer === 'judge' && rubric) item.rubric = rubric;
-  const forbidden = String(values.get('example_must_not_contain') || '').split('\n').map(text => text.trim()).filter(Boolean);
+  const forbiddenText = String(values.get('example_must_not_contain') || '').replace(/\r\n?/g, '\n');
+  // An untouched field keeps the saved texts exactly, so saving changes neither the assertion nor its fingerprint.
+  const unchanged = previous?.must_not_contain && forbiddenText === previous.must_not_contain.join('\n');
+  const forbidden = unchanged ? structuredClone(previous.must_not_contain)
+    : forbiddenText.split('\n').map(text => text.trim()).filter(Boolean);
   if (forbidden.length) item.must_not_contain = forbidden;
   else delete item.must_not_contain;
   item.weight = numeric(values.get('example_weight'), 'Example weight');
