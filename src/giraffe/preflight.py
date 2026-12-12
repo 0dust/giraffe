@@ -13,6 +13,7 @@ import httpx
 from pydantic import Field, SecretStr, field_validator, model_validator
 
 from . import outbound, reason_codes as rc, states
+from .check_verdicts import FAILURE_ADVICE, LOADING_ADVICE, access_failure_cause, may_be_loading
 from .caps import (
     MAX_PREFLIGHT_BODY_BYTES, MAX_PREFLIGHT_HEADER_CHARS,
 )
@@ -357,6 +358,11 @@ async def _check_target(target: Target, config: RunConfig, *,
                 message = (f"The server returned HTTP {record.http_status}. Check the model name, "
                            "the OpenAI-compatible endpoint and request_options "
                            f"({option_names}).")
+            elif record.http_status >= 500 or record.http_status == 429:
+                advice = FAILURE_ADVICE[access_failure_cause(record)]
+                message = f"The server returned HTTP {record.http_status}. {advice[:1].upper()}{advice[1:]}" + (
+                    f". {LOADING_ADVICE[:1].upper()}{LOADING_ADVICE[1:]}, then try again." if may_be_loading(record)
+                    else ", then try again." if record.http_status == 429 else ".")
             else:
                 message = (f"The server returned HTTP {record.http_status}. "
                            "Check the model name and OpenAI-compatible endpoint.")
