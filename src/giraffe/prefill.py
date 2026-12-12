@@ -244,7 +244,10 @@ async def execute(run, target, client):
     settings = config.prefill
     observation = run.observations[target.name]
     data = observation["prefill"] = {"lengths": [], "latest_receipt": None}
-    window, _ = context_window(target, observation)
+    window, window_source = context_window(target, observation)
+    # Only a window the server reported can turn a newly skipped length into a regression.
+    window_source = (None if window_source is None else window_source.split(" ")[0].rsplit(".", 1)[-1]
+                     if window_source.startswith("deployment.fields.") else "declared")
     profile = _telemetry_profile(run, target)
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
@@ -261,7 +264,8 @@ async def execute(run, target, client):
     try:
         for length in settings.input_tokens:
             entry = {"requested_input_tokens": length, "local_input_tokens": None, "tokenizer": None,
-                     "token_count_scope": None, "exclusion": None, "reason": None, "aggregate": None}
+                     "token_count_scope": None, "exclusion": None, "reason": None, "aggregate": None,
+                     "window_source": window_source if window is not None else None}
             data["lengths"].append(entry)
             if stopped:
                 entry.update(exclusion="not_sent", reason=stopped)
@@ -334,10 +338,80 @@ def first_answer_rows(rows, condition, *, verified=False):
 
 
 def first_answer_text(condition: str, row: dict) -> str:
-    """The first-answer cohort sentence, an indented terminal line and the UI's first-answer tooltip."""
-    compared = (f"{number(row['first_output_verified_n'])} with cache counts confirming a cold prompt are compared "
-                "with a baseline" if condition == COLD else "cache-hit timing is never compared")
-    return f"First answer over {number(row['first_output_n'])} responses; {compared}."
+    """The first-answer cohort sentence, stored on each condition: an indented terminal line and the UI's tooltip."""
+    verified = number(row["first_output_verified_n"])
+    if condition == COLD:
+        return (f"First answer over {number(row['first_output_n'])} unique prompts; {verified} with cache counts "
+                "confirming a cold prompt are compared with a baseline.")
+    return (f"First answer over {number(row['first_output_n'])} exact repeats; {verified} with cache counts "
+            "confirming reuse; cache-hit timing is never compared.")
+
+
+def condition_label(condition: str, row: dict) -> str:
+    """The row label, stored on each condition for the terminal and the UI: "Cold" or "Cache hit" only when at
+    least one response confirms that cache condition, otherwise what was sent, marked unverified."""
+    if row["n"] or row["first_output_verified_n"] or not row["first_output_n"]:
+        return CONDITION_LABELS[condition]
+    return f"{'Unique prompt' if condition == COLD else 'Exact repeat'} · cache unverified"
+
+
+def new_tokens(record) -> int | None:
+    """Newly processed prompt tokens, from the same sources in the same order as ``cache_state``:
+    qualified engine timings, else usage prompt tokens minus usage cached tokens."""
+    evidence = record.prefill
+    if evidence is not None and evidence.source and isinstance(evidence.processed_tokens, int):
+        return evidence.processed_tokens
+    cached, total = record.cached_prompt_tokens, record.input_tokens
+    if isinstance(cached, int) and isinstance(total, int) and 0 <= cached <= total:
+        return total - cached
+    return None
+
+
+def _server_failure(record) -> str | None:
+    """``timeout``, ``context_rejected`` or ``failed`` (HTTP, connection or protocol error) when the server failed the
+    request; None otherwise, including requests Giraffe never sent or stopped."""
+    from giraffe.request_outcome import request_outcome
+
+    exclusion = record.workload.get("prefill_exclusion")
+    if exclusion not in {"failed", "context_rejected"}:
+        return None
+    return "timeout" if request_outcome(record) == "timeout" else exclusion
+
+
+def like_sized(sizes) -> bool:
+    """The current prompts (local token count ``sizes[0]``) are at most 10% larger than the baseline's (``sizes[1]``)."""
+    return None not in sizes and sizes[0] <= (1 + INPUT_TOKEN_TOLERANCE) * sizes[1]
+
+
+SERVER_FAILURE_TEXT = {"failed": "failed with HTTP or connection errors", "timeout": "timed out",
+                       "context_rejected": "were rejected for context length"}
+
+
+def new_server_failures(current, old, length: int, planned: int, sizes) -> tuple[list, int, str | None]:
+    """More unique prompts at one length that the server failed now (HTTP or connection errors, timeouts,
+    context-length rejections) than in the baseline: a regression, measured samples or not.
+
+    Returns (records, baseline count, reason). With records, the reason explains the regression and the count is
+    the baseline's failures counted the same way. Without records, a reason says
+    why more failures cannot count: prompts more than 10% larger than the baseline's (``sizes`` is the current and
+    baseline local token count), or, for timeouts, a current request timeout shorter than the baseline's."""
+    failed, before = [r for r in current if _server_failure(r)], [r for r in old if _server_failure(r)]
+    if len(failed) <= len(before):
+        return [], len(before), None
+    if not like_sized(sizes):
+        return [], len(before), (f"Current {length:,}-token prompts are more than {INPUT_TOKEN_TOLERANCE:.0%} larger than the "
+                    "baseline's, so failed prompts are not like-for-like.")
+    current_timeout = min(r.request_timeout_seconds for r in current)
+    baseline_timeout = max((r.request_timeout_seconds for r in old), default=current_timeout)
+    if current_timeout < baseline_timeout:
+        # A shorter timeout makes timeouts likelier: they count on neither side.
+        failed, before = ([r for r in records if _server_failure(r) != "timeout"] for records in (failed, before))
+        if len(failed) <= len(before):
+            return [], len(before), (f"The current request timeout {current_timeout:g} s is shorter than the baseline's "
+                        f"{baseline_timeout:g} s.")
+    kinds = Counter(_server_failure(r) for r in failed)
+    text = " and ".join(f"{count} of {planned} cold prompts {SERVER_FAILURE_TEXT[kind]}" for kind, count in kinds.items())
+    return failed, len(before), f"{text} at {length:,} tokens; the baseline had {len(before) or 'none'}."
 
 
 def _condition(rows, condition, planned, entry):
@@ -383,6 +457,7 @@ def _condition(rows, condition, planned, entry):
         value["notes"].append(f"The exact repeat reported less than {THRESHOLDS['cache_hit_min_cached_fraction']:.0%} cached tokens.")
     details = list(dict.fromkeys(r.workload["prefill_detail"] for r in planned_rows if r.workload.get("prefill_detail")))
     value["notes"].extend(details[:2])
+    value.update(label=condition_label(condition, value), first_output_text=first_answer_text(condition, value))
     return value
 
 
@@ -421,14 +496,15 @@ def result(run, target):
     for length in settings.input_tokens:
         entry = entries.get(length) or {"requested_input_tokens": length, "local_input_tokens": None,
                                         "tokenizer": None, "token_count_scope": None, "exclusion": "not_sent",
-                                        "reason": "The run stopped before this length.", "aggregate": None}
+                                        "reason": "The run stopped before this length.", "aggregate": None,
+                                        "window_source": None}
         rows = [r for r in records if r.workload.get("prefill_length") == length]
         lengths.append({
             "requested_input_tokens": length, "local_input_tokens": entry["local_input_tokens"],
             "tokenizer": entry["tokenizer"], "token_count_scope": entry["token_count_scope"],
             "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry),
                            CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry)},
-            "aggregate": entry["aggregate"],
+            "aggregate": entry["aggregate"], "window_source": entry["window_source"],
         })
     measured = bool(lengths) and all(entry["conditions"][COLD]["state"] == states.PREFILL_MEASURED for entry in lengths)
     # Builds only from qualified samples: an unqualified engine's response is not a llama.cpp build.

@@ -1,5 +1,6 @@
 """Local prompt preparation sends zero inference requests and fails boundedly."""
 import asyncio
+import json
 import sys
 import time
 from types import SimpleNamespace
@@ -211,6 +212,79 @@ async def test_per_call_timeout_under_an_allowance_leaves_the_default_pool(monke
             await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=other)
     else:
         assert "exceeded 0.05s" in (await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=other))["reason"]
+
+
+def scripted_worker(monkeypatch, *, ready=None, fail_over=None, mode="error"):
+    """A worker that counts four characters per token and fails, as configured, on prompts over ``fail_over`` chars."""
+    class Worker:
+        returncode = None
+        def __init__(self):
+            self.stdin = self.stdout = self
+            self.rows = [ready or {"ready": True, "chat_template": True, "token_count_scope": "chat_template"}]
+        def write(self, line):
+            chars = sum(len(m["content"]) for m in json.loads(line)["messages"])
+            if fail_over is not None and chars > fail_over:
+                if mode == "broken_pipe":
+                    raise BrokenPipeError("worker exited")
+                self.rows.append(None if mode == "eof" else {"error": "Chat template failed to render this prompt"})
+            else:
+                self.rows.append({"input_tokens": round(chars / 4)})
+        async def drain(self):
+            pass
+        async def readline(self):
+            row = self.rows.pop(0)
+            return b"" if row is None else (json.dumps(row) + "\n").encode()
+        def kill(self):
+            self.returncode = -9
+        async def wait(self):
+            return self.returncode
+    async def start(_name, **_kwargs):
+        return Worker()
+    monkeypatch.setattr(sizing, "_start_worker", start)
+
+
+def build(n):
+    return [{"role": "user", "content": "x" * (40 + n)}]
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+@pytest.mark.parametrize("mode", ["error", "eof", "broken_pipe"])
+async def test_a_failure_on_long_prefill_prompts_after_ready_leaves_other_checks_the_tokenizer(monkeypatch, mode):
+    # A chat-template error, or a worker that crashes on the long prompt, after the tokenizer loaded.
+    scripted_worker(monkeypatch, fail_over=2000, mode=mode)
+    run, target, _ = run_and_target()
+    target.tokenizer = "explicit/model"
+    long = await sizing.prepare_messages(run, target, "prefill_preparation_8192", build, 8192, allowance="prefill")
+    assert long["status"] == "unavailable"
+    if mode == "eof":
+        assert long["reason"] == "The tokenizer worker exited while sizing this prompt."
+    assert run._tokenizer_unavailable == {("explicit/model", "prefill"): long["reason"]}
+    # The same pool stays blocked; Load's prompts still prepare.
+    again = await sizing.prepare_messages(run, target, "prefill_preparation_2048", build, 128, allowance="prefill")
+    assert again["reason"] == long["reason"]
+    assert (await sizing.prepare_messages(run, target, "load", build, 128))["status"] == "calibrated"
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+async def test_a_failure_before_ready_blocks_every_pool(monkeypatch):
+    scripted_worker(monkeypatch, ready={"error": "Tokenizer files are missing"})
+    run, target, _ = run_and_target()
+    target.tokenizer = "explicit/model"
+    assert (await sizing.prepare_messages(run, target, "s", build, 128, allowance="prefill"))["reason"] == "Tokenizer files are missing"
+    scripted_worker(monkeypatch)
+    assert (await sizing.prepare_messages(run, target, "load", build, 128))["reason"] == "Tokenizer files are missing"
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+async def test_a_run_stop_during_sizing_is_never_cached_as_a_tokenizer_failure(monkeypatch):
+    scripted_worker(monkeypatch)
+    run, target, _ = run_and_target()
+    stop = ["Maximum duration reached"]
+    run.stop_reason = lambda _name: stop[0]
+    stopped = await sizing.prepare_messages(run, target, "s", build, 128)
+    assert stopped["reason"] == "Maximum duration reached" and not run._tokenizer_unavailable
+    stop[0] = None
+    assert (await sizing.prepare_messages(run, target, "s", build, 128))["status"] == "calibrated"
 
 
 async def test_stop_during_preparation_kills_worker_and_finishes_progress(monkeypatch):

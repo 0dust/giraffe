@@ -1806,13 +1806,16 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
 def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate_threshold):
     """Compare cold prompt processing per length from the classifications stored at run time.
 
-    Cache-hit, server-wide and latest-request rows are shown in each run, never compared.
+    Cache-hit, server-wide and latest-request rows are shown in each run, never compared. Missing current evidence
+    caused by the server itself is a regression: more prompts the server failed at a length than in the baseline
+    fail ``prefill_server_failures``, measured samples or not, and a length the baseline measured fails
+    ``prefill_length_supported`` when its prompts now exceed a reported context window.
     Error rate covers every planned unique prompt at a length, failed ones included; without a comparable rate
     it can fail but never pass. First answer is compared only beside a comparable rate, and compares
     only answered responses whose cache counts confirm a cold prompt; that cohort feeds its values, timing
     quality, input-work check and evidence.
     """
-    from .prefill import COLD, INPUT_TOKEN_TOLERANCE, first_answer_rows
+    from .prefill import COLD, INPUT_TOKEN_TOLERANCE, first_answer_rows, like_sized, new_server_failures, new_tokens
 
     checks = [next((check for check in run.checks if check.id == "prefill" and check.target == target), None)
               for run in (report, baseline)]
@@ -1820,9 +1823,9 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
         return []
     summaries = [check.metrics.get("prefill") or {} for check in checks]
 
-    def cold_condition(summary, length):
-        return next((entry["conditions"][COLD] for entry in summary.get("lengths", [])
-                     if entry["requested_input_tokens"] == length), {})
+    def length_entry(summary, length):
+        return next((entry for entry in summary.get("lengths", []) if entry["requested_input_tokens"] == length),
+                    {"conditions": {COLD: {}}})
 
     def unique(run, length):
         return [record for record in run.requests if record.target == target and "prefill" in record.check_ids
@@ -1835,22 +1838,61 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
     def rate(record):
         return record.prefill.processed_tokens / (record.prefill.duration_ms / 1000)
 
-    def input_work_changed(current, old):
-        """Median input and newly processed tokens must agree within the prefill tolerance, independent of speed."""
+    def work_warning(current, old):
+        """Median input and newly processed tokens must agree within the prefill tolerance, independent of speed.
+
+        Missing counts are not a measured change: they leave the work unverified, under their own warning."""
         if not current or not old:
-            return False  # No samples on one side: that row is already inconclusive for that.
-        for count in (lambda r: r.input_tokens, lambda r: r.prefill and r.prefill.processed_tokens):
-            medians = [statistics.median(values) if (values := [count(r) for r in records]) and None not in values else None
-                       for records in (current, old)]
-            if None in medians or not medians[1] or abs(medians[0] - medians[1]) > INPUT_TOKEN_TOLERANCE * medians[1]:
-                return True
-        return False
+            return None  # No samples on one side: that row is already inconclusive for that.
+        counts = [[(r.input_tokens, new_tokens(r)) for r in records] for records in (current, old)]
+        if any(None in pair for side in counts for pair in side):
+            return {"code": "work_evidence_missing", "message": (
+                "Engine-reported input or new-token counts are missing for some samples; work cannot be compared.")}
+        for index in range(2):
+            medians = [statistics.median(pair[index] for pair in side) for side in counts]
+            if not medians[1] or abs(medians[0] - medians[1]) > INPUT_TOKEN_TOLERANCE * medians[1]:
+                return {"code": "input_work_changed", "message": (
+                    f"Engine-reported input or newly processed tokens differ by more than {INPUT_TOKEN_TOLERANCE:.0%}; "
+                    "timing is not like-for-like.")}
+        return None
 
     rows = []
     lengths = sorted({entry["requested_input_tokens"] for summary in summaries for entry in summary.get("lengths", [])})
     for length in lengths:
         scenario, label = f"prefill_cold_{length}", f"Cold · {length:,} tokens"
         cohorts = unique(report, length), unique(baseline, length)
+        entries = [length_entry(summary, length) for summary in summaries]
+        conditions = [entry["conditions"][COLD] for entry in entries]
+        measured = [condition.get("state") == states.PREFILL_MEASURED for condition in conditions]
+        planned, sizes = conditions[0].get("planned") or len(cohorts[1]), [entry.get("local_input_tokens") for entry in entries]
+        failed, failed_before, failure_reason = new_server_failures(*cohorts, length, planned, sizes)
+
+        def outcome_row(metric, status, reason, evidence, values):
+            return {"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": metric,
+                    "current": values[0], "baseline": values[1], "status": status,
+                    "worsening": {"pass": 0, "fail": 100}.get(status), "reason": reason,
+                    "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
+                    "evidence_ids": [record.id for record in evidence]}
+
+        if failed or failure_reason:
+            # More prompts the server failed than in the baseline: the regression itself may remove the samples.
+            rows.append(outcome_row("prefill_server_failures", "fail" if failed else "inconclusive", failure_reason,
+                                    failed, (f"{len(failed)} of {planned}", f"{failed_before} of {planned}") if failed else (None, None)))
+
+        if measured[1] and not measured[0]:
+            # The baseline measured this length and this run did not: one row says whether the server caused it.
+            cold_states = [condition.get("state") for condition in conditions]
+            window = (conditions[0].get("excluded", {}).get("window_exceeded")
+                      and entries[0].get("window_source") == "reported" and like_sized(sizes))
+            if window:
+                rows.append(outcome_row("prefill_length_supported", "fail", (
+                    f"The server accepted {length:,}-token prompts in the baseline; its reported context window no longer "
+                    f"fits them: {conditions[0].get('reason')}"), [], cold_states))
+            else:
+                rows.append(outcome_row("prefill_length_supported", "inconclusive", (
+                    f"Measured in the baseline, not in this run: {conditions[0].get('reason')}"),
+                    cohorts[0], cold_states))
+            continue
         if not all(cohorts) or shapes(cohorts[0]) != shapes(cohorts[1]):
             rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
                          "status": "inconclusive", "reason": "Missing or different request shapes or proportions.",
@@ -1861,7 +1903,6 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                    for cohort, summary in zip(cohorts, summaries)]
         cold = [[r for r in records if r.workload.get("prefill_condition") == COLD] for records in defined]
         answered = [first_answer_rows(records, COLD, verified=True) for records in defined]
-        conditions = [cold_condition(summary, length) for summary in summaries]
         definition_changed = (summaries[0].get("definition") != summaries[1].get("definition")
                               or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
         values = {
@@ -1886,10 +1927,8 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 if definition_changed:
                     warnings.append({"code": "measurement_definition_changed", "message": (
                         "The prefill definition, source, scope or cold-sample availability differs between the runs.")})
-                if input_work_changed(*(answered if metric == "first_output_ms" else cold)):
-                    warnings.append({"code": "input_work_changed", "message": (
-                        f"Engine-reported input or newly processed tokens differ by more than {INPUT_TOKEN_TOLERANCE:.0%}; "
-                        "timing is not like-for-like.")})
+                if work := work_warning(*(answered if metric == "first_output_ms" else cold)):
+                    warnings.append(work)
                 if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
                     warnings.append({"code": "timing_version",
                                      "message": "Client timing measurement boundaries differ; rerun the baseline."})
@@ -3463,7 +3502,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "output_tokens_per_second": "Output rate, including initial wait",
               "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
               "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome",
-              "prefill_tokens_per_second": "Prefill rate"}
+              "prefill_tokens_per_second": "Prefill rate", "prefill_length_supported": "Prompt length supported",
+              "prefill_server_failures": "Failed prompts"}
     core_metrics = ["prefill_tokens_per_second", "correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
     # Checks that reuse one request sample record the same measurement; merge them like other scopes.

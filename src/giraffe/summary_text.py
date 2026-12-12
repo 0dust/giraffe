@@ -287,16 +287,15 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
 
 def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
     """Same rows as ``renderPrefillResults`` in static/run-view.mjs; its tooltips become indented lines."""
-    from .prefill import first_answer_text
 
     sources = {"llamacpp.timings": "llama.cpp timings · per request", "llamacpp.metrics": "llama.cpp /metrics · server-wide",
                "mtplx.latest": "MTPLX latest request"}
     lines: list[SectionLine] = []
     for entry in data.get("lengths", []):
         length = entry["requested_input_tokens"]
-        for condition, label in (("cold", "Cold"), ("cache_hit", "Cache hit")):
+        for condition in ("cold", "cache_hit"):
             row = entry["conditions"][condition]
-            scope = f"{label} · {length:,} tokens"
+            scope = f"{row['label']} · {length:,} tokens"
             first = f" · first answer {number(row['first_output_median_ms'], 1)} ms" if row["first_output_n"] else ""
             if row["state"] == states.PREFILL_UNAVAILABLE:
                 lines.append((0, f"{scope}: Unavailable · {row['reason'] or 'no qualified sample'}{first}"))
@@ -309,7 +308,7 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
                     lines.append((1, f"Engine rate on the repeat: {number(row['median_tokens_per_second'])} tok/s; "
                                      f"prompt time {number(row['prompt_ms_median'], 1)} ms."))
             if row["first_output_n"]:
-                lines.append((1, first_answer_text(condition, row)))
+                lines.append((1, row["first_output_text"]))
             lines.extend((1, note) for note in row.get("notes", []))
         if aggregate := entry.get("aggregate"):
             value = (f"{number(aggregate['tokens_per_second'])} tok/s" if aggregate["state"] == states.PREFILL_MEASURED

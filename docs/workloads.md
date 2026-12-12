@@ -619,10 +619,23 @@ cache counts are shown but not compared. A changed definition, source, scope or
 cold-sample availability makes the row inconclusive, as does a median engine-reported
 input token count or median newly processed token count that differs by more than 10%
 from the baseline, over the cold samples for the rate and over the compared responses
-for time to first answer. A higher error rate fails the Baseline check on its own, even
+for time to first answer. Newly processed tokens come from the engine timings, or else
+from `usage.prompt_tokens` minus cached tokens; a response missing those counts makes
+the row inconclusive as unverified work rather than changed work. A higher error rate fails the Baseline check on its own, even
 when failed prompts leave too few cold samples to compare the rate; without a comparable
 rate an unchanged error rate is inconclusive, and time to first answer is compared only
-beside a comparable rate. Cache-hit, server-wide and latest-request rows are never
+beside a comparable rate.
+
+Missing current evidence that the server itself caused is a regression. More failed
+prompts at a length than in the baseline — HTTP or connection errors, timeouts,
+context-length rejections — fail the Baseline check, in a "Failed prompts" row, whether
+or not that length still has cold samples. Prompts Giraffe never sent or stopped do not
+count. The row is inconclusive instead when the current prompts are more than 10% larger
+than the baseline's, and timeouts do not count when the current request timeout is
+shorter than the baseline's. When the baseline measured a length and this run did not,
+one "Prompt length supported" row replaces that length's metric rows: it fails when the
+prompt exceeds a context window the server reported, and is otherwise inconclusive,
+naming the cause (a declared or configured window, a run stop, or no qualified samples). Cache-hit, server-wide and latest-request rows are never
 compared. Adding or changing the `prefill` block changes the run settings, so record a
 new baseline first. To compare a server flag such as llama-server `--batch-size` or
 `--ubatch-size`, keep the Giraffe configuration identical and change only the server.

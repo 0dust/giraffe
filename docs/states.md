@@ -504,6 +504,8 @@ Discovery remembers runtime scrape outcomes except `run_stopped`, which returns 
 
 Where you see it: the Prompt processing speed check's `metrics.prefill.lengths[].conditions.cold.state` and `.cache_hit.state`, `.aggregate.state` and `metrics.prefill.latest_receipt.state`.
 
+Each length's `window_source` says where the context window that can skip it came from: `reported` (the server reported it), `configured` (user-supplied deployment metadata, including the target's `deployment.serving.context_limit`, as recorded by deployment discovery), `declared` (the target's `deployment.serving.context_limit` read directly, when no deployment discovery was recorded), or `null` when no window is known. Only a `reported` window turns a length the baseline measured into a regression.
+
 A request that is not a cold or cache-hit sample records one exclusion in `workload.prefill_exclusion`:
 
 | Value | Meaning |

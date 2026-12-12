@@ -295,9 +295,10 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
     _progress(run, target, scenario, "running", tokenizer=tokenizer, target_tokens=target_tokens)
     failures = getattr(run, "_tokenizer_unavailable", {})
     run._tokenizer_unavailable = failures
-    # A per-call timeout under a named allowance is specific to its prompts; other pools keep the tokenizer.
-    timeout_key = tokenizer if allowance is None else (tokenizer, allowance)
-    if (failed := next((key for key in (tokenizer, timeout_key) if key in failures), None)) is not None:
+    # Failures after the worker is ready (a per-call timeout, a chat-template error or a worker crash on one prompt)
+    # are specific to the prompts of a named allowance; other pools keep the tokenizer. Earlier ones are tokenizer-wide.
+    prompt_key = tokenizer if allowance is None else (tokenizer, allowance)
+    if (failed := next((key for key in (tokenizer, prompt_key) if key in failures), None)) is not None:
         result["reason"] = failures[failed]
         _progress(run, target, scenario, "unavailable", reason=result["reason"])
         return result
@@ -315,12 +316,14 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
     run_deadline = getattr(run, "deadline", float("inf"))
     target_deadline = started + remaining
     deadline = min(run_deadline, target_deadline, started + PREPARATION_TIMEOUT_SECONDS)
+    ready_ok = stopping = False
     try:
         async with asyncio.timeout(max(.001, deadline - started)):
             process = await _start_worker(tokenizer)
             ready = await _read_worker(process)
             if ready.get("error"):
                 raise TokenizerUnavailable(ready["error"])
+            ready_ok = True
             scope = "message_content" if content_only else ready.get("token_count_scope", "message_content")
             result.update(chat_template=ready.get("chat_template", False),
                           token_count_scope="builtin_reference" if builtin else scope)
@@ -329,11 +332,12 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             for attempt in range(MAX_SIZING_ATTEMPTS):
                 reason = run.stop_reason(target.name) if hasattr(run, "stop_reason") else None
                 if reason and reason != states.STOP_REQUEST_BUDGET:
+                    stopping = True
                     raise TokenizerUnavailable(reason)
                 messages = build_messages(filler)
                 process.stdin.write((json.dumps({"messages": messages, "content_only": content_only}) + "\n").encode())
                 await process.stdin.drain()
-                answer = await _read_worker(process)
+                answer = await _read_worker(process, loaded=True)
                 if answer.get("error"):
                     raise TokenizerUnavailable(answer["error"])
                 tokens = answer["input_tokens"]
@@ -386,10 +390,11 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s {budget_name} budget; no inference calibration was sent."
         else:
             result["reason"] = f"Local tokenizer preparation exceeded {PREPARATION_TIMEOUT_SECONDS:g}s; no inference calibration was sent."
-            failures[timeout_key] = result["reason"]
+            failures[prompt_key] = result["reason"]
     except (TokenizerUnavailable, OSError, ValueError, KeyError) as exc:
         result["reason"] = str(exc)
-        failures[tokenizer] = result["reason"]
+        if not stopping:  # The run stopping says nothing about the tokenizer.
+            failures[prompt_key if ready_ok else tokenizer] = result["reason"]
     finally:
         if process is not None:
             if process.returncode is None:
@@ -421,10 +426,11 @@ async def _start_worker(tokenizer, *, allow_download=False):
     )
 
 
-async def _read_worker(process):
+async def _read_worker(process, *, loaded=False):
     line = await process.stdout.readline()
     if not line:
-        raise TokenizerUnavailable("Tokenizer worker exited before loading; check the tokenizer model ID, local files and installed dependencies.")
+        raise TokenizerUnavailable("The tokenizer worker exited while sizing this prompt." if loaded else
+                                   "Tokenizer worker exited before loading; check the tokenizer model ID, local files and installed dependencies.")
     return json.loads(line)
 
 

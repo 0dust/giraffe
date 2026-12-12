@@ -222,7 +222,7 @@ export function comparisonChange(row) {
   return `${percent>0?'+':''}${number(percent,1)}%`;
 }
 export function comparisonMetricLabel(row) {
-  return ({attribution_outcome:'Attribution outcome',correctness_rate:'Correct answers',valid_completion_rate:'Completed valid responses',error_rate:'Request errors',latency_ms:'Full response time',latency_p95_ms:'Full response time · p95',first_output_ms:'First useful output',first_output_p95_ms:'First useful output · p95',max_stream_gap_ms:'Longest pause per response',max_stream_gap_p95_ms:'Longest pause per response · p95',output_tokens_per_second:'Output rate, including initial wait',generation_tokens_per_second:'Generation pace',output_tokens:'Answer length · tokens',output_chars:'Answer length · characters',prefill_tokens_per_second:'Prefill rate'})[row.metric]||human(row.metric);
+  return ({attribution_outcome:'Attribution outcome',correctness_rate:'Correct answers',valid_completion_rate:'Completed valid responses',error_rate:'Request errors',latency_ms:'Full response time',latency_p95_ms:'Full response time · p95',first_output_ms:'First useful output',first_output_p95_ms:'First useful output · p95',max_stream_gap_ms:'Longest pause per response',max_stream_gap_p95_ms:'Longest pause per response · p95',output_tokens_per_second:'Output rate, including initial wait',generation_tokens_per_second:'Generation pace',output_tokens:'Answer length · tokens',output_chars:'Answer length · characters',prefill_tokens_per_second:'Prefill rate',prefill_length_supported:'Prompt length supported',prefill_server_failures:'Failed prompts'})[row.metric]||human(row.metric);
 }
 export function comparisonWarnings(row) {
   return row.warnings?.length?row.warnings.map(w=>w.message):row.status==='inconclusive'?[row.reason||'Insufficient evidence to interpret this change.']:[];
@@ -617,9 +617,9 @@ export function renderPrefillResults(p){
   const rows=p.lengths.flatMap(entry=>{
     const length=entry.requested_input_tokens;
     const out=['cold','cache_hit'].map(condition=>{
-      const row=entry.conditions[condition],key=`prefill-${length}-${condition}`,label=condition==='cold'?'Cold':'Cache hit';
+      const row=entry.conditions[condition],key=`prefill-${length}-${condition}`,label=row.label;
       const notes=(row.notes||[]).join(' ');
-      const first=row.first_output_n?`${ms(row.first_output_median_ms)}${infoHelp(`${key}-first`,`Time to first answer · ${label} · ${tokens(length)}`,`First answer over ${number(row.first_output_n)} responses; ${condition==='cold'?`${number(row.first_output_verified_n)} with cache counts confirming a cold prompt are compared with a baseline`:'cache-hit timing is never compared'}.`)}`:'—';
+      const first=row.first_output_n?`${ms(row.first_output_median_ms)}${infoHelp(`${key}-first`,`Time to first answer · ${label} · ${tokens(length)}`,row.first_output_text)}`:'—';
       if(row.state==='unavailable')return `<tr><td>${tokens(length)}</td><td>${label}</td><td>Unavailable${infoHelp(key,`${label} · ${tokens(length)}`,row.reason||'No qualified sample.',notes?`<p>${escape(notes)}</p>`:'')}</td><td>${number(row.n)} of ${number(row.planned)}</td><td>—</td><td>—</td><td>${first}</td><td>—</td></tr>`;
       const rate=condition==='cold'?`${number(row.median_tokens_per_second)} tok/s`:'—';
       const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${number(row.median_tokens_per_second)} tok/s for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
