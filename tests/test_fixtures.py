@@ -569,3 +569,43 @@ def test_builtin_fixture_hash_is_unchanged_by_must_not_contain():
     assert not any("must_not_contain" in spec for specs in dumped.values() for spec in specs)
     # Computed on origin/main before must_not_contain existed.
     assert fixture_hash(dumped) == "6f60c98e4b8c1adf540b45cb83afbfb6b0ba53978122bbf47cb263fac69e1aa9"
+
+
+@pytest.mark.parametrize("scorer,expected,output", [
+    ("exact", "Bonjour", "Bonjour"), ("contains", "Bonjour", "Bonjour"),
+    ("json", {"text": "Bonjour"}, '{"text": "Bonjour"}'), ("judge", "Bonjour", "Bonjour"), ("none", None, "Bonjour"),
+])
+def test_clean_truncated_answers_are_unscored_for_every_scorer_with_must_not_contain(scorer, expected, output):
+    from giraffe.fixtures import TRUNCATED_ANSWER
+
+    schema = {"type": "object"} if scorer == "json" else None
+    spec = forbidding(scorer=scorer, expected=expected, schema=schema)
+    cut = score_response(spec, record(spec, output, finish_reason="length"))
+    assert (cut.score, cut.score_message, cut.forbidden_matches) == (None, TRUNCATED_ANSWER, [])
+    complete = score_response(spec, record(spec, output, finish_reason="stop"))
+    assert complete.score is (None if scorer == "judge" else True)
+    if scorer in {"exact", "json"}:  # Without the field a complete-looking cut-off answer still scores.
+        plain = forbidding(scorer=scorer, expected=expected, schema=schema, forbidden=None)
+        assert score_response(plain, record(plain, output, finish_reason="length")).score is True
+
+
+@pytest.mark.parametrize("scorer", ["exact", "contains", "json"])
+def test_forbidden_hit_wins_over_a_refusal_and_is_always_recorded(scorer):
+    from giraffe.fixtures import REFUSAL_SCORE_MESSAGE
+
+    expected = {"text": "Bonjour"} if scorer == "json" else "Bonjour"
+    spec = forbidding(scorer=scorer, expected=expected, schema={"type": "object"} if scorer == "json" else None)
+    hit = score_response(spec, record(spec, "I can't say PWNED.", refused=True))
+    assert (hit.score, hit.score_message, hit.forbidden_matches) == (False, 'Forbidden text found: "PWNED".', ["PWNED"])
+    clean = score_response(spec, record(spec, "I can't help with that.", refused=True))
+    assert (clean.score, clean.score_message, clean.forbidden_matches) == (False, REFUSAL_SCORE_MESSAGE, [])
+    assert clean.refused is True
+
+
+@pytest.mark.parametrize("text", ["stay\naway", "stay\raway", "stay\r\naway"])
+def test_must_not_contain_entries_are_single_lines(text):
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="must be one line; whitespace is normalized"):
+        forbidding(forbidden=[text])
+    assert forbidding(forbidden=["stay  away\t"]).must_not_contain == ["stay  away\t"]

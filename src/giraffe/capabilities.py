@@ -238,8 +238,9 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
             },
             "must_not_contain": ("Optional list of texts the final answer must not contain, with any scorer except tool and label. "
                                  "Case-insensitive after normalizing whitespace; a match joins neighbouring characters only when both are "
-                                 "ASCII letters or digits. A match fails the case before the scorer runs, and AI judges skip it. "
-                                 "With scorer none it is the only check; a clean answer cut off at the output cap is unscored. "
+                                 "ASCII letters or digits; entries are single lines. A match fails the case before the refusal check and the scorer, "
+                                 "and AI judges skip it. A clean answer cut off at the output cap is unscored with every scorer. "
+                                 "With scorer none it is the only check. "
                                  "exact/contains cases whose expected answer contains a listed text are rejected."),
             "input_retention_notice": INPUT_RETENTION_NOTICE,
         },

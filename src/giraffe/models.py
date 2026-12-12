@@ -1438,6 +1438,9 @@ class ToolEvaluation(ToolContractModel):
 def _forbidden_text(value: str) -> str:
     if not value.strip():
         raise ValueError("must_not_contain entries must contain text")
+    if "\n" in value or "\r" in value:
+        # Matching normalizes whitespace, so one line per entry loses nothing and the editor's one-per-line list is exact.
+        raise ValueError("each must_not_contain entry must be one line; whitespace is normalized when matching")
     return value
 
 

@@ -1008,17 +1008,20 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         })
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
+    if spec.must_not_contain is not None:
+        # Always recorded when configured. A forbidden text decides the case before the refusal gate and
+        # any positive scorer: no expected-answer diff.
+        record = record.model_copy(update={"forbidden_matches": forbidden_matches(answer, spec.must_not_contain)})
+        if record.forbidden_matches:
+            return record.model_copy(update={"score": False, "score_message": forbidden_message(record)})
     # Judge rubrics decide whether a refusal is acceptable; with no positive scorer, the negative check alone decides.
     if record.refused and spec.scorer not in {"judge", "none"}:
         return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
     if spec.must_not_contain is not None:
-        # A forbidden text decides the case before any positive scorer: no expected-answer diff.
-        record = record.model_copy(update={"forbidden_matches": forbidden_matches(answer, spec.must_not_contain)})
-        if record.forbidden_matches:
-            return record.model_copy(update={"score": False, "score_message": forbidden_message(record)})
+        if record.finish_reason == "length":
+            # A clean cut-off answer cannot show the forbidden text would not have followed, whatever the scorer.
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
         if spec.scorer == "none":
-            if record.finish_reason == "length":
-                return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
             return record.model_copy(update={"score": True, "score_message": "No forbidden text found."})
     if spec.scorer == "label":
         if is_refusal(record, answer):
