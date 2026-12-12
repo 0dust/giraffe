@@ -1796,6 +1796,21 @@ def _gpu_paced_run(monkeypatch, scrapes):
     return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
 
 
+@pytest.mark.parametrize("second_gpu", [False, True])
+def test_gpu_clock_only_middle_scrape_keeps_in_run_events(monkeypatch, second_gpu):
+    # The 10 s window at t=15 is inside the run and expires before the next measurement.
+    slowdown = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h",' \
+               'window_size_in_ms="10000",clock_event="hw_slowdown"} 3'
+    scrapes = [(i != 2, ([slowdown] if i == 2 else []) + (_dcgm_device("1", "fresh", i) if second_gpu else []))
+               for i in range(5)]
+    window, result = _gpu_paced_run(monkeypatch, scrapes)
+    assert window["complete"] and window["elapsed_seconds"] == 33
+    assert result.metrics["completed"] == (5 if second_gpu else 4)
+    assert result.status == "fail", result.summary
+    alert, = result.metrics["alerts"]
+    assert (alert["gpu"], alert["clock_event"], alert["value"], alert["snapshots"]) == ("0", "hw_slowdown", 3, [2])
+
+
 @pytest.mark.parametrize("placeholder", [True, False])
 def test_gpu_placeholder_only_end_scrape_is_not_fresh(monkeypatch, placeholder):
     # dcgm-exporter 4.10 emits the unlabeled zero whenever its clock-event counts are empty.

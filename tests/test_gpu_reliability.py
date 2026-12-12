@@ -2,6 +2,7 @@
 
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -13,6 +14,7 @@ from giraffe.models import RunConfig, Target
 NAMES = ["DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
          "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_FI_DEV_XID_ERROR"]
 WINDOW_MS = 300000
+BLANK = 9223372036854775794  # DCGM's int64 blank sentinel.
 FIXTURE = Path(__file__).parent / "fixtures" / "dcgm_exporter_4.10.0_default.prom"
 
 
@@ -46,9 +48,8 @@ def snapshot(devices=None, *, timestamp=None, elapsed=0, window=WINDOW_MS):
 
 def clock_run(*events, gap=1, window=WINDOW_MS):
     """One fresh device whose DCGM_EXP_CLOCK_EVENTS_COUNT form changes per scrape."""
-    now = time.time() * 1000
-    return telemetry.assess_gpu([snapshot({"0": [100, 30, 45, value, 0]}, timestamp=now, elapsed=i * gap,
-                                          window=window) for i, value in enumerate(events)], 600)
+    return telemetry.assess_gpu([snapshot({"0": [100 + i, 30, 45, value, 0]}, elapsed=i * gap, window=window)
+                                 for i, value in enumerate(events)], 600)
 
 
 def test_gpu_frozen_untimestamped_values_have_unknown_freshness():
@@ -151,6 +152,9 @@ def test_gpu_clock_count_rows_have_their_own_series_bound(clock_first):
     assert [s["family"] for s in snap["samples"]] == ["memory"]
     assert [row["labels"] for row in snap["gpu_clock_counts"]] == [{"gpu": "0", "UUID": "GPU-0"}]
     assert snap["truncated_families"] == ["throttling"] and snap["series_limit_reached"]
+    metric = telemetry.derive_server_metrics({"snapshots": [snap]})["throttling"]
+    assert metric["details"]["partial_coverage"] is True
+    assert metric["value"] is None and "reported no adverse" not in metric["reason"]
 
 
 @pytest.mark.parametrize("loss", ["label_count", "label_value"])
@@ -231,10 +235,66 @@ def test_gpu_unknown_clock_snapshot_does_not_split_rises():
     assert status == "fail" and metrics["alerts"][0]["value"] == 3
 
 
+@pytest.mark.parametrize("bad_count", ["stale", BLANK, "NaN"])
+def test_gpu_unusable_adverse_row_cannot_become_zero_beside_idle(bad_count):
+    thermal = (3, "hw_thermal")
+    mixed = [(1, "gpu_idle"), thermal if bad_count == "stale" else (bad_count, "hw_thermal")]
+    first = snapshot({"0": [100, 30, 45, mixed, 0]})
+    if bad_count == "stale":
+        collected = datetime.fromisoformat(first["collected_at"]).timestamp()
+        first["gpu_clock_counts"][1].update(sample_timestamp_ms=(collected - 120) * 1000, age_seconds=120, stale=True)
+    last = snapshot({"0": [101, 30, 45, thermal, 0]}, elapsed=1)
+    metrics, status, _ = telemetry.assess_gpu([first, last], 60)
+    assert status == "inconclusive" and not metrics["alerts"]
+
+
+def test_gpu_unusable_clock_row_preserves_independent_event_and_rise_across_gap():
+    # Thermal rises by two across the blank, slowdown by two from that same scrape.
+    metrics, status, _ = clock_run([(1, "hw_thermal"), (3, "hw_slowdown")],
+                                   [(BLANK, "hw_thermal"), (1, "hw_slowdown")],
+                                   [(3, "hw_thermal"), (3, "hw_slowdown")])
+    assert status == "fail"
+    assert {a["clock_event"]: a["value"] for a in metrics["alerts"]} == {"hw_thermal": 2, "hw_slowdown": 2}
+
+
+@pytest.mark.parametrize("history,verdict", [
+    ([(0, -14, 3), (31, -14, 3)], "inconclusive"),  # The same count aged from 14 to 45 s.
+    ([(0, -14, 0), (1, 1, 3)], "inconclusive"),  # A pre-run zero cannot anchor a rise.
+    ([(0, 0, 3), (2, 2, 3), (3, 1, 0), (4, 4, 3)], "inconclusive"),  # Regressed zero.
+    ([(0, 0, 0), (1, 0, 3)], "inconclusive"),  # Conflicting values for one source time.
+    ([(0, 0, 0), (1, 1, 1), (2, 1, 1)], "pass"),  # Replaying a single rise adds no event.
+    ([(0, 0, 0), (1, 1, 3)], "fail"),
+    ([(0, 0, 3), (31, 30, 3)], "fail"),
+])
+def test_gpu_clock_attribution_uses_source_time(monkeypatch, history, verdict):
+    start = 1700000000
+    snaps = []
+    for elapsed, source, count in history:
+        monkeypatch.setattr(time, "time", lambda now=start + elapsed: now)
+        snap = snapshot({"0": [100 + elapsed, 30, 45, (count, "hw_thermal"), 0]},
+                        elapsed=elapsed, timestamp=(start + source) * 1000, window=30000)
+        snap["collected_at"] = datetime.fromtimestamp(start + elapsed, timezone.utc).isoformat()
+        snaps.append(snap)
+    metrics, status, summary = telemetry.assess_gpu(snaps, 60)
+    assert status == verdict, summary
+    assert [a["value"] for a in metrics["alerts"]] == ([3] if verdict == "fail" else [])
+    if verdict == "pass":
+        assert [w["snapshots"] for w in metrics["warnings"]] == [[1]]
+
+
+def test_gpu_first_count_after_full_window_is_in_run_and_accumulates_once():
+    slowdown = (1, "hw_slowdown")
+    snaps = [snapshot({"0": [100 + t, 30, 45, event, 0]}, elapsed=t)
+             for t, event in [(0, (0, None)), (305, slowdown), (609, 1), (640, slowdown)]]
+    metrics, status, _ = telemetry.assess_gpu(snaps[:2], 60)
+    assert status == "pass" and not metrics["alerts"]
+    assert [w["snapshots"] for w in metrics["warnings"]] == [[1]]
+    metrics, status, _ = telemetry.assess_gpu(snaps, 60)
+    assert status == "fail" and [a["value"] for a in metrics["alerts"]] == [2]
+
+
 def test_gpu_clock_window_change_starts_a_new_baseline():
-    now = time.time() * 1000
-    snaps = [snapshot({"0": [100, 30, 45, 0, 0]}, timestamp=now),
-             snapshot({"0": [100, 30, 45, (3, "hw_slowdown"), 0]}, timestamp=now, elapsed=1, window=60000)]
+    snaps = [snapshot(), snapshot({"0": [101, 30, 45, (3, "hw_slowdown"), 0]}, elapsed=1, window=60000)]
     metrics, status, _ = telemetry.assess_gpu(snaps, 600)
     assert status == "inconclusive" and not metrics["alerts"]
 
@@ -258,8 +318,7 @@ def test_gpu_clock_event_falls_are_not_subtracted():
 
 
 def test_gpu_clock_event_label_changes_keep_one_timeline():
-    now = time.time() * 1000
-    snaps = [snapshot({"0": [100, 30, 45, (2, "hw_thermal"), 0]}, timestamp=now, elapsed=i) for i in range(2)]
+    snaps = [snapshot({"0": [100 + i, 30, 45, (2, "hw_thermal"), 0]}, elapsed=i) for i in range(2)]
     for snap, pod in zip(snaps, ("a", "b")):
         for sample in snap["samples"] + snap["gpu_clock_counts"]:
             sample["labels"]["pod"] = pod
@@ -315,16 +374,15 @@ def test_gpu_rolling_clock_counts_never_claim_coverage(gap, window):
 
 
 def test_gpu_clock_late_window_starts_at_first_fresh_scrape():
-    now = time.time() * 1000
-    stale = snapshot({"0": [100, 30, 45, 0, 0]}, timestamp=now - 600000)
-    fresh = [snapshot({"0": [100, 30, 45, (3, "hw_slowdown"), 0]}, timestamp=now, elapsed=t, window=60000)
+    stale = snapshot(timestamp=1700000000000)
+    fresh = [snapshot({"0": [100 + t, 30, 45, (3, "hw_slowdown"), 0]}, elapsed=t, window=60000)
              for t in (30, 60)]
     metrics, status, _ = telemetry.assess_gpu([stale, *fresh], 60)
     assert status == "inconclusive" and not metrics["alerts"]
 
 
 def test_gpu_truncated_clock_snapshot_is_unknown():
-    snaps = [snapshot({"0": [100, 30, 45, value, 0]}, timestamp=time.time() * 1000, elapsed=i)
+    snaps = [snapshot({"0": [100 + i, 30, 45, value, 0]}, elapsed=i)
              for i, value in enumerate([0, (3, "hw_slowdown")])]
     snaps[1]["truncated_families"] = ["memory"]
     metrics, status, _ = telemetry.assess_gpu(snaps, 600)
@@ -490,7 +548,6 @@ def test_optional_only_loss_does_not_hide_new_xid_label_series_or_disappearance(
 
 
 # Placeholder listings (review round 3): a listing names a device without measuring it.
-BLANK = 9223372036854775794  # DCGM's int64 blank sentinel.
 REQUIRED = ["DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
             "DCGM_FI_DEV_XID_ERROR"]
 
@@ -625,6 +682,7 @@ def test_gpu_listed_only_in_every_scrape(devices):
     metrics, status, summary = listing_run([{"0": "placeholder", **({"1": "fresh"} if devices == 2 else {})}] * 3)
     assert status == "inconclusive" and not metrics["alerts"]
     assert [row["gpu"] for row in metrics["devices"]][:1] == ["0"]
+    assert metrics["devices"][0]["freshness"] == "unknown"
     assert all(row["disappeared_at_snapshot"] is None for row in metrics["devices"])
     if devices == 1:
         assert metrics["gpu_samples_seen"] is False
@@ -721,24 +779,30 @@ def test_gpu_server_throttling_metric_reads_adverse_rolling_counts(clock, value,
         assert (throttling["action"] is None) == (clock is not None)
 
 
+def test_gpu_server_throttling_metric_distinguishes_stale_adverse_counts_from_absence():
+    snap = snapshot({"0": [100, 30, 45, (3, "hw_slowdown"), 0]}, timestamp=1700000000000)
+    metric = telemetry.derive_server_metrics({"snapshots": [snap]})["throttling"]
+    assert metric["value"] is None and "no usable adverse" in metric["reason"]
+    assert "reported no adverse" not in metric["reason"]
+
+
 def clock_matrix_run(kind, window):
-    """Three timestamped scrapes at 0, W/2 and W; `kind` sets DCGM_EXP_CLOCK_EVENTS_COUNT per scrape."""
+    """Three untimestamped scrapes at 0, W/2 and W; `kind` sets DCGM_EXP_CLOCK_EVENTS_COUNT per scrape."""
     slow = lambda value: (value, "hw_slowdown")  # noqa: E731
     clocks = {"none": [None] * 3, "placeholder": [(0, None)] * 3, "constant": [3] * 3,
               "rising": [slow(0), slow(1), slow(3)], "late": [slow(2)] * 3,
               "measured_placeholder_then_labeled": [(0, None), slow(3), slow(3)]}
-    now = time.time() * 1000
-    snaps = [snapshot({"0": [100, 30, 45, clock, 0]}, timestamp=now, elapsed=i * window / 2000, window=window)
+    snaps = [snapshot({"0": [100 + i, 30, 45, clock, 0]}, elapsed=i * window / 2000, window=window)
              for i, clock in enumerate(clocks.get(kind, [None] * 3))]
     if kind in {"labeled_only_middle", "labeled_only_first"}:
         target = Target(name="test", model="model", url="http://localhost:1234")
         config = RunConfig(targets=[target], checks=["gpu"])
         values = [0, 3, 3] if kind == "labeled_only_middle" else [3, 3, 3]
         lone = 1 if kind == "labeled_only_middle" else 0
-        snaps = [snapshot({"0": [100, 30, 45, slow(value), 0]}, timestamp=now, elapsed=i * window / 2000, window=window)
+        snaps = [snapshot({"0": [100 + i, 30, 45, slow(value), 0]}, elapsed=i * window / 2000, window=window)
                  for i, value in enumerate(values)]
         body = (f'DCGM_EXP_CLOCK_EVENTS_COUNT{{gpu="0",window_size_in_ms="{window}",clock_event="hw_slowdown"}} '
-                f'{values[lone]} {int(now)}')
+                f'{values[lone]}')
         snaps[lone] = {"elapsed_seconds": lone * window / 2000, "collected_at": telemetry.stamp(),
                        **telemetry.parse(body, target, config)}
     if kind == "placeholder_only_then_labeled":
@@ -746,7 +810,7 @@ def clock_matrix_run(kind, window):
         config = RunConfig(targets=[target], checks=["gpu"])
         body = f'DCGM_EXP_CLOCK_EVENTS_COUNT{{gpu="0",window_size_in_ms="{window}"}} 0'
         snaps = [{"elapsed_seconds": 0, "collected_at": telemetry.stamp(), **telemetry.parse(body, target, config)}] + [
-            snapshot({"0": [100, 30, 45, slow(3), 0]}, timestamp=now, elapsed=i * window / 2000, window=window)
+            snapshot({"0": [100 + i, 30, 45, slow(3), 0]}, elapsed=i * window / 2000, window=window)
             for i in (1, 2)]
     return telemetry.assess_gpu(snaps, 600)
 
@@ -759,7 +823,7 @@ def clock_matrix_run(kind, window):
     ("measured_placeholder_then_labeled", "fail", True),
     # The device is first measured at W/2, so the count read at W may predate the observation.
     ("placeholder_only_then_labeled", "inconclusive", True),
-    # A clock-count-only scrape inside the span adds no count; the 0 -> 3 rise across it still fails.
+    # A clock-only scrape inside the measured span can establish the 0 -> 3 rise.
     ("labeled_only_middle", "fail", True),
     # A clock-count-only first scrape does not start attribution: it starts at W/2.
     ("labeled_only_first", "inconclusive", True)])

@@ -233,8 +233,10 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
             listed[key].add(index)
             clock_published.add(key)
             # The unlabeled row (no events, or no usable samples) carries no count.
-            if "clock_event" in labels and not is_stale(row, snap) and _dcgm_value(value):
-                counts[key][index].append((labels["clock_event"], value, labels.get("window_size_in_ms")))
+            if "clock_event" in labels:
+                # A rejected event is unknown, even when another event is usable in this scrape.
+                valid = not is_stale(row, snap) and _dcgm_value(value)
+                counts[key][index].append((labels["clock_event"], row if valid else None))
         if not samples:
             continue
         completed += 1
@@ -267,7 +269,7 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
         if any(a[0] != b[0] and a[1] != b[1] for a, b in zip(values, values[1:])):
             devices[key]["changing"] = True
     clock_alerts, clock_warnings, informational = _clock_events(
-        devices, counts, presence, successful, truncated, snapshots)
+        devices, counts, presence, truncated, snapshots)
     alerts += clock_alerts
     warnings += clock_warnings
     for (key, name), history in xids.items():
@@ -325,7 +327,7 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
                      "fresh_in_first_and_last_snapshot": all(seen.get(i) for i in bounds),
                      "disappeared_at_snapshot": gone,
                      "freshness": "values changed across scrapes" if device["changing"] else
-                     "source timestamps" if not unknown else "unknown"})
+                     "source timestamps" if device["timestamped"] and not unknown else "unknown"})
     unavailable = sorted({f for key, device in devices.items() for f in GPU_FAMILIES - device["families"]
                           if not (f == "throttling" and listed.get(key))} if devices else GPU_FAMILIES)
     published = bool(devices) and clock_published >= devices.keys()
@@ -391,29 +393,90 @@ def _clock_window(raw):
     return window if math.isfinite(window) and window > 0 else None
 
 
-def _clock_events(devices, counts, presence, successful, truncated, snapshots):
-    """Attribute DCGM_EXP_CLOCK_EVENTS_COUNT window counts to the observation per (device, clock_event).
+def _clock_frame(row, snap, first):
+    """Place a rolling window relative to the first fresh measurement of this device."""
+    window = _clock_window(row["labels"].get("window_size_in_ms"))
+    timestamp = row.get("sample_timestamp_ms")
+    elapsed = snap.get("elapsed_seconds", 0) - first.get("elapsed_seconds", 0)
+    if timestamp is not None:
+        if first.get("collected_at"):
+            elapsed = timestamp / 1000 - datetime.fromisoformat(first["collected_at"]).timestamp()
+        elif row.get("age_seconds") is not None:
+            elapsed -= row["age_seconds"]
+        else:
+            return None
+    if window is None or not math.isfinite(elapsed):
+        return None
+    return window, elapsed, timestamp
 
-    A count covers DCGM samples in the trailing window W, so only rises between known snapshots
-    with one W, or counts read at least W after the device's first scrape, are in-run evidence.
-    """
+
+def _clock_readings(samples, snap, first):
+    """Only a single, unambiguous window can establish zeros for omitted events."""
+    readings, frames = {}, set()
+    for event, row in samples:
+        frame = _clock_frame(row, snap, first) if row else None
+        if frame:
+            frames.add(frame)
+        if event in GPU_CLOCK_EVENTS:
+            # Neither a duplicate nor an invalid row is an omitted event.
+            readings[event] = (frame, row["value"]) if frame and event not in readings else None
+    if len(frames) == 1 and "throttling" not in snap.get("invalid_families", []):
+        frame = frames.pop()
+        for event in GPU_CLOCK_EVENTS:
+            readings.setdefault(event, (frame, 0))
+    return readings
+
+
+def _clock_extent(readings):
+    """Lower bound on in-run samples, without counting a rise and its full window twice."""
+    extent = baseline = 0
+    involved = []
+    previous_window = previous_time = last_timestamp = None
+    previous_value = 0
+    for i, (window, elapsed, timestamp), value in readings:
+        # Never anchor a rise on a pre-run count or roll back to an older frame.
+        # Age-based estimates can drift, so check the source timestamp directly too.
+        if timestamp is not None and last_timestamp is not None and timestamp < last_timestamp:
+            continue
+        replay = timestamp is not None and timestamp == last_timestamp
+        if timestamp is not None:
+            last_timestamp = timestamp
+        if elapsed < 0 or replay or (previous_time is not None and elapsed < previous_time):
+            if window != previous_window or value != previous_value:
+                baseline = max(baseline, value)
+            continue
+        before = extent
+        if window == previous_window:
+            extent += max(0, value - previous_value)
+        elif elapsed < window:
+            baseline = max(baseline, value)
+        if elapsed >= window:
+            extent = max(extent, value)
+        if extent > before:
+            involved.append(i)
+        previous_window, previous_time, previous_value = window, elapsed, value
+    return extent, baseline, involved
+
+
+def _clock_events(devices, counts, presence, truncated, snapshots):
+    """Attribute rolling counts only inside each device's fresh measurement span."""
     alerts, warnings, informational = [], [], {}
     for key, device in devices.items():
-        seen = [i for i in successful if presence[key].get(i)]
+        seen = [i for i, fresh in presence[key].items() if fresh]
         if not seen:
             continue
-        span = [i for i in successful if seen[0] <= i <= seen[-1]]
-        elapsed = {i: snapshots[i].get("elapsed_seconds", 0) for i in span}
-        known = {}
-        for i in span:
-            samples = counts[key].get(i, [])
-            windows = {_clock_window(window) for _, _, window in samples}
-            adverse = [event for event, _, _ in samples if event in GPU_CLOCK_EVENTS]
-            if samples and i not in truncated and len(windows) == 1 and None not in windows \
-                    and len(adverse) == len(set(adverse)):
-                known[i] = (windows.pop(), {e: v for e, v, _ in samples if e in GPU_CLOCK_EVENTS})
-            for event, value, _ in samples:
-                if event is not None and event not in GPU_CLOCK_EVENTS and value > 0:
+        first = snapshots[seen[0]]
+        known = defaultdict(list)
+        for i, samples in counts[key].items():
+            if not seen[0] <= i <= seen[-1]:
+                continue
+            if i not in truncated:
+                for event, reading in _clock_readings(samples, snapshots[i], first).items():
+                    if reading:
+                        known[event].append((i, *reading))
+            for event, row in samples:
+                if event is not None and event not in GPU_CLOCK_EVENTS and row and row["value"] > 0:
+                    value = row["value"]
                     entry = informational.setdefault((key, event), {
                         "gpu": device["gpu"], "hostname": device["hostname"], "clock_event": event,
                         "max_value": value, "snapshots": []})
@@ -421,29 +484,16 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
                     entry["snapshots"] += [] if i in entry["snapshots"] else [i]
         identity = {"gpu": device["gpu"], "hostname": device["hostname"]}
         for event, reason in GPU_CLOCK_EVENTS.items():
-            rises = late = baseline = 0
-            involved, previous = set(), None
-            for i, (window, values) in sorted(known.items()):
-                value = values.get(event, 0)
-                if previous is None or previous[0] != window:
-                    baseline = max(baseline, value)
-                elif value > previous[1]:
-                    rises += value - previous[1]
-                    involved.add(i)
-                if elapsed[i] - elapsed[seen[0]] >= window and value:
-                    late = max(late, value)
-                    involved.add(i)
-                previous = (window, value)
-            extent = max(rises, late)
+            extent, baseline, involved = _clock_extent(known[event])
             if extent >= 2:
                 alerts.append({**identity, "family": "throttling", "clock_event": event, "value": extent,
-                               "snapshots": sorted(involved), "reasons": [reason]})
+                               "snapshots": involved, "reasons": [reason]})
             elif baseline:
                 warnings.append({**identity, "clock_event": event, "value": baseline, "clock_history_unknown": True,
                                  "reason": "Adverse clock events in the exporter window before this observation "
                                            "could be attributed; cannot tell whether they continued."})
             elif extent:
-                warnings.append({**identity, "clock_event": event, "value": extent, "snapshots": sorted(involved),
+                warnings.append({**identity, "clock_event": event, "value": extent, "snapshots": involved,
                                  "reason": "One adverse clock-event sample during observation; not repeated."})
     return alerts, warnings, list(informational.values())
 
@@ -623,7 +673,8 @@ def parse(body, target, config, *, host=False):
             match = LINE.fullmatch(line)
             if not match:
                 name_match = re.match(r"\s*([^\s{]+)", line)
-                if name_match and name_match[1] in OPTIONAL_SPEC_DECODE and name_match[1] in mapping:
+                if name_match and name_match[1] in mapping and (
+                        name_match[1] in OPTIONAL_SPEC_DECODE or name_match[1] == CLOCK_EVENTS_METRIC):
                     invalid_families.add(mapping[name_match[1]][0])
                 continue
             if not optional:
@@ -635,7 +686,7 @@ def parse(body, target, config, *, host=False):
                 continue
             family, kind, unit = mapping[name]
             if not math.isfinite(float(raw_value)):
-                if name in OPTIONAL_SPEC_DECODE:
+                if name in OPTIONAL_SPEC_DECODE or name == CLOCK_EVENTS_METRIC:
                     invalid_families.add(family)
                 continue
             bucket = clock_counts if name == CLOCK_EVENTS_METRIC else samples
@@ -1303,12 +1354,16 @@ def _derive_mtplx(snapshots):
 def _clock_count_metric(snapshots):
     """Largest adverse DCGM_EXP_CLOCK_EVENTS_COUNT rolling count; benign events are not throttling."""
     rows = [row for snap in snapshots for row in snap.get("gpu_clock_counts", [])]
-    adverse = [row for row in rows if row.get("labels", {}).get("clock_event") in GPU_CLOCK_EVENTS
-               and not row.get("stale") and _dcgm_value(row["value"])]
+    reported = [row for row in rows if row.get("labels", {}).get("clock_event") in GPU_CLOCK_EVENTS]
+    adverse = [row for row in reported if not row.get("stale") and _dcgm_value(row["value"])]
+    partial = len(adverse) != len(reported) or any(
+        _families_truncated(snap, {"throttling"}) or "throttling" in snap.get("invalid_families", [])
+        for snap in snapshots)
     return _derived(max((row["value"] for row in adverse), default=None), "count",
         f"Maximum adverse {CLOCK_EVENTS_METRIC} rolling count over window_size_in_ms; it may include time "
         "before the run and is not a point-in-time gauge", samples=len(adverse), eligible=len(snapshots),
-        reason=None if adverse else
+        partial_coverage=partial, reason=None if adverse else
+        f"dcgm-exporter returned no usable adverse {CLOCK_EVENTS_METRIC} counts." if partial else
         f"dcgm-exporter publishes {CLOCK_EVENTS_METRIC} but reported no adverse clock events." if rows else
         f"The exporter returned no {CLOCK_EVENTS_METRIC} rows.",
         cause=None if adverse else "data_missing",

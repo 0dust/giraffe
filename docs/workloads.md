@@ -1073,13 +1073,23 @@ Clock events are optional. To check them, uncomment `DCGM_EXP_CLOCK_EVENTS_COUNT
 the exporter's counters CSV. Each value counts DCGM samples with that `clock_event`
 in the trailing `window_size_in_ms` window (default 5 minutes), so it can include
 samples from before the run. Giraffe counts only evidence from inside the
-observation, per device and `clock_event`: rises between scrapes with the same
-window, and counts read at least one window after the device's first GPU scrape.
-Two or more such samples of `hw_slowdown`, `sw_thermal`, `hw_thermal` or
-`hw_power_brake` fail; one warns. A positive count at the first scrape, or after a
-window change, cannot be attributed and is inconclusive, even if it later drops to
-zero. Inside the observation means from about one exporter collect interval before
-the first GPU scrape. On runs longer than the window, two single samples about one
+observation, per device and `clock_event`. Between a device's first and last fresh
+measurements, Giraffe includes clock counts even from a scrape with no other
+GPU measurements. It counts increases between observations with the same window.
+Once the whole window falls within the run, the count also sets a lower bound
+on the number of in-run samples. These two sources of evidence can overlap.
+For example, a rise from zero to two in a fully observed window counts as two.
+The window ends at the source timestamp when available, otherwise at scrape
+time. Replaying a timestamped count does not move its window forward. A stale
+or invalid count for one event cannot establish a zero for that event.
+
+Two or more in-run samples of the same adverse event (`hw_slowdown`,
+`sw_thermal`, `hw_thermal` or `hw_power_brake`) fail the check. One triggers
+a warning. A positive first count, including after a
+window change, is inconclusive if its window extends before observation and no
+repeated in-run events are established. This holds even if it later drops to
+zero. Untimestamped data may include about one exporter collection interval
+before the first GPU scrape. On runs longer than the window, two single samples about one
 window apart can read as one. Other `clock_event` values are informational. Giraffe
 never claims clock-event coverage: the exporter skips blank and invalid samples, so
 rolling counts cannot prove that no clock events occurred. A pass says either that
@@ -1118,6 +1128,9 @@ also has a 1 MiB response limit and the global run deadline. Collection stops on
 cancellation. Sample/cardinality limits and collection gaps remain visible.
 Existing serving and GPU samples take priority over optional speculative-decoding
 counters within the same `metrics_max_series` bound, regardless of exporter order.
+Each runtime scrape retains up to `metrics_max_series` measurements and separately
+up to `metrics_max_series` clock rows. Clock rows use the same label limits.
+Excess clock rows mark the throttling family as truncated.
 Reports identify which metric families lost samples or labels. Loss in optional
 counters does not invalidate complete GPU or serving evidence; incomplete GPU
 evidence cannot support a passing GPU check, even without a declared device count.
