@@ -312,7 +312,7 @@ each run (or the configured minimum, if higher); small runs retain their median
 comparisons. P95 uses the same workload, client-timing, and uncertainty checks,
 and also checks for changes in the tails of observed input and output lengths.
 
-When any response in either run reports cached prompt tokens
+When any valid completion in either run reports a positive cached prompt token count
 (`usage.prompt_tokens_details.cached_tokens`), first useful output is also
 compared separately for **uncached prompt** requests (zero cached tokens) and
 **cached prompt** requests (any cached tokens), so fast cache hits cannot hide an
@@ -324,8 +324,10 @@ when more than 10% of a run's first-answer samples are unknown, the split rows
 carry a warning and a pass becomes inconclusive. When the share of cached
 requests differs by more than 10 percentage points between the runs, the split
 rows compare different populations and are inconclusive. Endpoints that never
-report cached tokens show no split rows. The terminal summary prints each split
-row's sample counts, including unknown cache evidence.
+report cached tokens show no split rows. The full comparison shows both rows,
+including an inconclusive result for a group with too few measured samples.
+The terminal summary highlights up to three comparisons and prints sample
+counts and unknown cache counts for any split rows among those highlights.
 
 The local API provides the same operation: `POST /api/runs/{run_id}/compare`
 with `{"baseline_id": "<saved-baseline-id>"}`. List references with

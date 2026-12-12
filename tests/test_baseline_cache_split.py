@@ -56,7 +56,7 @@ def test_split_row_evidence_ids_are_exactly_its_cohort():
         r.id for r in current.requests[14:]]
 
 
-@pytest.mark.parametrize("evidence", [0, None], ids=["zero", "absent"])
+@pytest.mark.parametrize("evidence", [0, None, 101], ids=["zero", "absent", "exceeds-input"])
 def test_no_reported_cache_hit_adds_no_rows_and_keeps_the_verdict(evidence):
     def plain(run_id):
         report = make_report(run_id, latency=400, count=19)
@@ -80,6 +80,35 @@ def test_no_reported_cache_hit_adds_no_rows_and_keeps_the_verdict(evidence):
     assert baseline_check(compared).metrics == baseline_check(reference).metrics
     assert baseline_check(compared).summary == baseline_check(reference).summary
     assert comparison_summary(compared)["rows"] == comparison_summary(reference)["rows"]
+
+
+@pytest.mark.parametrize("all_cached", [True, False], ids=["all-hits", "only-hit-untimed"])
+def test_reported_hits_keep_empty_cache_cohorts_visible(all_cached):
+    current = cache_report(cached=19 if all_cached else 1)
+    old = cache_report("baseline", cached=19 if all_cached else 0)
+    if not all_cached:
+        current.requests[0].first_output_ms = None
+    compared = compare_baseline(current, old)
+    serving = rows(compared)
+    assert SPLIT <= serving.keys()
+    empty = serving["first_output_uncached_ms" if all_cached else "first_output_cached_ms"]
+    assert empty["baseline_samples"] == empty["current_samples"] == 0
+    assert empty["baseline"] is empty["current"] is None
+    assert empty["status"] == "inconclusive"
+    assert empty["reason"].startswith("Needs at least 5 measured samples")
+    assert not empty["evidence_ids"]
+    assert baseline_check(compared).status == "pass"
+    for report in (current, old):
+        for record in report.requests:
+            record.cached_prompt_tokens = None
+    assert baseline_check(compared).metrics == baseline_check(compare_baseline(current, old)).metrics
+
+
+def test_invalid_completion_alone_cannot_activate_cache_rows():
+    current = cache_report(cached=1)
+    current.requests[0].valid = False
+    compared = compare_baseline(current, cache_report("baseline", cached=0))
+    assert not SPLIT.intersection(rows(compared))
 
 
 def test_too_few_cached_samples_is_inconclusive_without_a_not_comparable_count():
@@ -126,6 +155,125 @@ def test_cached_cohort_with_different_requests_is_not_like_for_like():
     cached = serving["first_output_cached_ms"]
     assert cached["status"] == "inconclusive"
     assert "requested_work_changed" in [w["code"] for w in cached["warnings"]]
+
+
+def live_sessions(run_id):
+    report = cache_report(run_id)
+    report.manifest["config"]["checks"] = ["sessions"]
+    report.checks = [CheckResult(id="sessions", target="local", title="Sessions",
+                                 status="pass", summary="Recorded", required=True)]
+    for index, record in enumerate(report.requests):
+        record.check_ids = ["sessions"]
+        record.scenario = "session_live_turn1"
+        record.workload = {"mode": "live", "turn_id": 1, "session_id": str(index)}
+        record.request_hash = f"history-{index}"
+    return report
+
+
+def test_live_sessions_cache_cohorts_require_matching_histories():
+    current, old = live_sessions("current"), live_sessions("baseline")
+    # Each history takes the same time in both runs. Only which five miss changes.
+    for index, record in enumerate(old.requests):
+        record.cached_prompt_tokens = 0 if index < 5 else 80
+    compared = compare_baseline(current, old)
+    sessions = rows(compared, "sessions")
+    assert sessions["first_output_ms"]["status"] == "pass"
+    for metric in SPLIT:
+        assert sessions[metric]["status"] == "inconclusive"
+        assert "input_work_changed" in [w["code"] for w in sessions[metric]["warnings"]]
+    assert baseline_check(compared).status == "pass"
+
+
+@pytest.mark.parametrize("scenario", ["sessions", "multi_user", "arrivals"])
+def test_one_sided_cache_cohort_does_not_report_different_histories(scenario):
+    from tests.test_multi_user_reporting import live_user_report
+
+    if scenario == "sessions":
+        current = live_sessions("current")
+    elif scenario == "multi_user":
+        current = live_user_report()
+    else:
+        current = scheduled_users(20)
+    old = current.model_copy(deep=True)
+    old.run_id = "baseline"
+    for record in current.requests:
+        record.cached_prompt_tokens = 20
+    for record in old.requests:
+        record.cached_prompt_tokens = 0
+    compared = compare_baseline(current, old)
+    split = [row for row in compared.baseline["targets"][0]["comparisons"] if row["metric"] in SPLIT]
+    assert split
+    for row in split:
+        assert row["status"] == "inconclusive"
+        assert row["reason"].startswith("Needs at least 5 measured samples")
+        assert {w["code"] for w in row["warnings"]} == {"sample_uncertainty", "cache_share_changed"}
+
+
+def test_live_sessions_cached_history_changes_cannot_hide_an_uncached_regression():
+    current, old = live_sessions("current"), live_sessions("baseline")
+    for record in current.requests:
+        if record.cached_prompt_tokens:
+            record.request_hash = f"changed-{record.request_hash}"
+        else:
+            record.first_output_ms = 200
+    compared = compare_baseline(current, old)
+    sessions = rows(compared, "sessions")
+    assert sessions["first_output_ms"]["status"] == "inconclusive"
+    assert sessions["first_output_cached_ms"]["status"] == "inconclusive"
+    assert sessions["first_output_uncached_ms"]["status"] == "fail"
+    assert baseline_check(compared).status == "fail"
+
+
+@pytest.mark.parametrize("missing", [None, "", " "])
+def test_live_sessions_missing_hashes_cannot_establish_matching_histories(missing):
+    current, old = live_sessions("current"), live_sessions("baseline")
+    for run in (current, old):
+        run.requests[-1].request_hash = missing
+    for record in current.requests[14:]:
+        record.first_output_ms = 200
+    compared = compare_baseline(current, old)
+    sessions = rows(compared, "sessions")
+    assert sessions["first_output_ms"]["status"] == sessions["first_output_cached_ms"]["status"] == "pass"
+    uncached = sessions["first_output_uncached_ms"]
+    assert uncached["status"] == "inconclusive"
+    assert "missing" in uncached["reason"].lower()
+    assert baseline_check(compared).status == "pass"
+
+
+def test_live_baseline_requires_matching_hash_multiplicities_even_if_current_mode_is_missing():
+    current, old = live_sessions("current"), live_sessions("baseline")
+    for record in current.requests:
+        del record.workload["mode"]
+    for report, histories in ((current, "aaabb"), (old, "aabbb")):
+        for record, history in zip(report.requests[14:], histories):
+            record.request_hash = history
+    sessions = rows(compare_baseline(current, old), "sessions")
+    assert sessions["first_output_uncached_ms"]["status"] == "inconclusive"
+    assert sessions["first_output_cached_ms"]["status"] == "pass"
+
+
+@pytest.mark.parametrize("session_ids", [False, True])
+def test_multi_user_live_history_checks_follow_measured_cache_cohorts(session_ids):
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, old = (live_user_report(session_ids=session_ids) for _ in range(2))
+    for run in (current, old):
+        for record in run.requests:
+            record.cached_prompt_tokens = 20 if record.workload["conversation_sequence"] == 1 else 0
+    for record in current.requests:
+        if record.cached_prompt_tokens:
+            record.request_hash = f"changed-{record.request_hash}"
+        else:
+            record.first_output_ms *= 2
+            if record.arrival_first_output_ms is not None:
+                record.arrival_first_output_ms *= 2
+    compared = compare_baseline(current, old)
+    uncached = [row for row in compared.baseline["targets"][0]["comparisons"]
+                if row["metric"] == "first_output_uncached_ms"]
+    assert uncached
+    for row in uncached:
+        assert (row["baseline"], row["current"], row["status"]) == (50, 100, "fail")
+    assert baseline_check(compared).status == "fail"
 
 
 def test_cached_cohort_with_different_uncached_input_is_not_like_for_like():
