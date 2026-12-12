@@ -388,8 +388,9 @@ PREFILL_MEASURED: Final = "measured"
 PREFILL_UNAVAILABLE: Final = "unavailable"
 PREFILL_STATES: Final = (PREFILL_MEASURED, PREFILL_UNAVAILABLE)
 # Why a request is not a cold or cache-hit sample: records' workload.prefill_exclusion.
-PREFILL_EXCLUSIONS: Final = ("no_engine_timing", "unqualified_engine", "inconsistent_timing", "partial_reuse",
-                             "failed", "context_rejected", "window_exceeded", "not_sent")
+PREFILL_EXCLUSIONS: Final = ("no_engine_timing", "unqualified_engine", "unqualified_version", "inconsistent_timing",
+                             "partial_reuse", "failed", "context_rejected", "context_truncated", "window_exceeded",
+                             "not_sent")
 
 # Condition aggregate: report conditions and condition_summary.aggregate_status.
 CONDITION_AGGREGATE_WAITING: Final = "waiting"

@@ -262,14 +262,12 @@ def _finite_number(value: Any) -> float | None:
 
 
 def _prefill_evidence(timings: dict[str, Any], build: str | None) -> PrefillEvidence | None:
-    """Read llama.cpp response ``timings`` prompt fields; a field of the wrong type stays unknown."""
+    """Keep the raw response ``timings`` prompt fields; classification interprets them per source."""
     evidence = PrefillEvidence(
-        processed_tokens=_token_count(timings.get("prompt_n")),
-        cached_tokens=_token_count(timings.get("cache_n")),
-        duration_ms=_finite_number(timings.get("prompt_ms")),
-        reported_tokens_per_second=_finite_number(timings.get("prompt_per_second")),
-        build=build)
-    fields = ("processed_tokens", "cached_tokens", "duration_ms", "reported_tokens_per_second")
+        prompt_n=_token_count(timings.get("prompt_n")), cache_n=_token_count(timings.get("cache_n")),
+        prompt_ms=_finite_number(timings.get("prompt_ms")),
+        prompt_per_second=_finite_number(timings.get("prompt_per_second")), build=build)
+    fields = ("prompt_n", "cache_n", "prompt_ms", "prompt_per_second")
     return evidence if any(getattr(evidence, field) is not None for field in fields) else None
 
 

@@ -60,7 +60,15 @@ SPEC_DECODE = {
     "vllm:spec_decode_num_accepted_tokens_total": ("spec_decode_accepted_tokens", "counter", "tokens"),
     "vllm:spec_decode_num_accepted_tokens_per_pos_total": ("spec_decode_accepted_tokens_per_pos", "counter", "tokens"),
 }
-V1 = V1 | SPEC_DECODE
+# V1 request histograms, observed once per finished request (v1/metrics/loggers.py, v1/metrics/stats.py):
+# prefill seconds from scheduling to first token, and new (uncached) prompt tokens, since v0.13.0.
+PREFILL_HISTOGRAMS = {
+    "vllm:request_prefill_time_seconds_sum": ("prefill_seconds_sum", "counter", "seconds"),
+    "vllm:request_prefill_time_seconds_count": ("prefill_seconds_count", "counter", "requests"),
+    "vllm:request_prefill_kv_computed_tokens_sum": ("prefill_computed_tokens_sum", "counter", "tokens"),
+    "vllm:request_prefill_kv_computed_tokens_count": ("prefill_computed_tokens_count", "counter", "requests"),
+}
+V1 = V1 | SPEC_DECODE | PREFILL_HISTOGRAMS
 # SGLang v0.5.22 (baa9befa3815), srt/observability/metrics_collector.py:
 # scheduler gauges, NOT cumulative counters. Acceptance length includes the bonus token.
 SGLANG_SPEC_DECODE = {

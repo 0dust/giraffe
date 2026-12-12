@@ -71,10 +71,15 @@ class _Scenario:
 
     def get(self, path: str) -> Iterator[Event]:
         endpoint = self.endpoint
+        if path == "/metrics" and endpoint._engine() == "ollama":
+            yield from self._json(404, {"error": {"message": "unknown fixture path"}})  # Ollama has no /metrics.
+            return
         if path == "/metrics":
             endpoint.metrics_reads += 1
             text = endpoint.metrics_text
-            if endpoint.timings is not None and endpoint.timings.get("metrics"):
+            if endpoint._engine() == "vllm":
+                text += endpoint._vllm_prefill_metrics()
+            elif endpoint.timings is not None and endpoint.timings.get("metrics"):
                 text = (f"llamacpp:prompt_tokens_total {endpoint.prompt_tokens_total}\n"
                         f"llamacpp:prompt_seconds_total {endpoint.prompt_seconds_total}\n"
                         "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n")
@@ -89,8 +94,12 @@ class _Scenario:
                 doc = {"serving": {"scheduler": "priority", "max_num_seqs": 4}}
             yield from self._json(200, doc)
             return
+        if path == "/api/version":
+            endpoint.api_version_reads += 1
         if path in {"/version", "/api/version"}:
-            yield from self._json(200, {"version": "0.30.0"})
+            version = endpoint._api_version() if path == "/api/version" else "0.30.0"
+            yield from (self._json(200, {"version": version}) if version else
+                        self._json(404, {"error": {"message": "unknown fixture path"}}))
             return
         if path in {"/api/tags", "/api/ps"}:
             yield from self._json(200, {"models": [{"model": "fake-model", "digest": "model-digest",
@@ -312,7 +321,7 @@ class _Scenario:
         prompt = "\n".join(message.get("content") or "" for message in payload["messages"])
         applies = endpoint.fault_contains is None or endpoint.fault_contains in prompt
         mode = endpoint.mode if applies else "healthy"
-        if (endpoint.timings is not None and (window := endpoint.timings.get("context"))
+        if (endpoint.timings is not None and (window := endpoint.timings.get("context")) and endpoint._engine() != "ollama"
                 and len(endpoint._prompt_tokens(prompt)) > window):
             yield from self._json(400, {"error": {"code": 400, "type": "exceed_context_size_error",
                                                   "message": "the request exceeds the available context size, try increasing it"}})
@@ -373,10 +382,10 @@ class _Scenario:
         usage = {"prompt_tokens": len(prompt.split()) + 8, "completion_tokens": len(pieces)}
         if endpoint.cached_tokens is not None:
             usage["prompt_tokens_details"] = {"cached_tokens": endpoint.cached_tokens}
-        timing = endpoint._prefill_timings(prompt) if endpoint.timings is not None else {}
-        if timing:
-            usage["prompt_tokens"] = timing["timings"]["prompt_n"] + timing["timings"]["cache_n"]
-            usage["prompt_tokens_details"] = {"cached_tokens": timing["timings"]["cache_n"]}
+        timing = {}
+        if endpoint.timings is not None:
+            prompt_usage, timing = endpoint._prefill_response(prompt)
+            usage.update(prompt_usage)
         yield ("wait", endpoint.first_token_delay)
         if not payload.get("stream"):
             yield from self._json(200, {
@@ -427,13 +436,21 @@ class FakeEndpoint:
         response_delay=None,
         timings: dict[str, Any] | None = None,
     ):
-        # llama.cpp-style response timings: {"preamble": template tokens shared by every
-        # prompt, "ms_per_token": prompt cost, optional "build", "rate_skew", "metrics", "chars_per_token",
-        # "context" (tokens; longer prompts get llama-server's context-size 400)}.
+        # Engine prompt accounting: {"engine": "llamacpp" (default), "ollama" or "vllm", "preamble": template
+        # tokens shared by every prompt, "ms_per_token": prompt cost, optional "build", "rate_skew", "metrics",
+        # "chars_per_token", "context" (tokens; llama.cpp and vLLM answer a longer prompt with a context-size 400,
+        # Ollama silently keeps its last context // 2 tokens)}.
+        # Ollama: response timings as Ollama's OpenAI layer sends them (prompt_n the whole prompt, prompt_ms whole
+        # milliseconds, no cache_n) with fp_ollama; "api_version" (default 0.40.17, None for 404).
+        # vLLM: no timings; /metrics serves the request prefill histograms ("kv_computed": False omits the token
+        # histogram, as before 0.13.0; "lag": how many of the newest of several new observations a scrape holds back, for "lag_scrapes" scrapes).
         self.timings = timings
         self._previous_tokens: list[str] = []
         self.prompt_tokens_total = 0
         self.prompt_seconds_total = 0.
+        self.vllm_prompt_tokens_total = 0
+        self._vllm_pending: list[dict[str, Any]] = []
+        self._vllm_published = {"tokens": 0, "seconds": 0., "count": 0}
         self.omit_usage = omit_usage
         self.cached_tokens = cached_tokens
         self.response_delay = response_delay
@@ -448,6 +465,7 @@ class FakeEndpoint:
         self.metrics_text = 'vllm:kv_cache_usage_perc{model_name="fake-model",engine="0"} 0.95\nvllm:num_requests_running{engine="0"} 2\nvllm:num_requests_waiting{engine="0"} 1\nvllm:num_preemptions_total{engine="0"} 5\n'
         self.metrics_status = 200
         self.metrics_reads = 0
+        self.api_version_reads = 0
         self.collector_reads = 0
         self.discovery_export = {"serving": {"scheduler": "fcfs", "max_num_seqs": 2}}
         self.collector_changes = False
@@ -479,11 +497,21 @@ class FakeEndpoint:
         width = self.timings.get("chars_per_token", 4)
         return ["<tpl>"] * self.timings.get("preamble", 30) + [prompt[i:i + width] for i in range(0, len(prompt), width)]
 
-    def _prefill_timings(self, prompt: str) -> dict[str, Any]:
-        """Four characters per token after a fixed template preamble; reuse is the
-        longest common token prefix with the previous prompt, as one llama.cpp slot."""
-        settings = self.timings
+    def _engine(self) -> str | None:
+        return None if self.timings is None else self.timings.get("engine", "llamacpp")
+
+    def _api_version(self) -> str | None:
+        """Ollama's /api/version; llama.cpp and vLLM have no such route."""
+        engine = self._engine()
+        return "0.30.0" if engine is None else self.timings.get("api_version", "0.40.17") if engine == "ollama" else None
+
+    def _prefill_response(self, prompt: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        """(usage fields, top-level response fields) for one prompt. Four characters per token after a fixed
+        template preamble; reuse is the longest common token prefix with the previous prompt, as one slot."""
+        settings, engine = self.timings, self._engine()
         tokens = self._prompt_tokens(prompt)
+        if engine == "ollama" and (window := settings.get("context")) and len(tokens) > window:
+            tokens = tokens[-(window // 2):]  # Ollama context shift: no error, the prompt is shortened.
         with self._lock:
             reused = 0
             for left, right in zip(tokens, self._previous_tokens):
@@ -496,11 +524,50 @@ class FakeEndpoint:
             milliseconds = processed * settings.get("ms_per_token", .05)
             self.prompt_tokens_total += processed
             self.prompt_seconds_total += milliseconds / 1000
+            if engine == "vllm":
+                self.vllm_prompt_tokens_total += len(tokens)
+                self._vllm_pending.append({"tokens": processed, "seconds": milliseconds / 1000, "held": 0})
+        usage = {"prompt_tokens": len(tokens), "prompt_tokens_details": {"cached_tokens": cached}}
+        if engine == "vllm":
+            return {"prompt_tokens": len(tokens)}, {}
+        if engine == "ollama":
+            whole = int(milliseconds)
+            return usage, {"system_fingerprint": settings.get("build", "fp_ollama"),
+                           "timings": {"prompt_n": len(tokens), "prompt_ms": whole,
+                                       "prompt_per_second": len(tokens) * 1000 / whole if whole else 0,
+                                       "predicted_n": 1, "predicted_ms": 1, "predicted_per_second": 1000.0}}
         rate = processed / (milliseconds / 1000) * settings.get("rate_skew", 1)
-        return {"system_fingerprint": settings.get("build", "b9999-0123abc"),
-                "timings": {"cache_n": cached, "prompt_n": processed, "prompt_ms": milliseconds,
-                            "prompt_per_token_ms": milliseconds / processed, "prompt_per_second": rate,
-                            "predicted_n": 1, "predicted_ms": 1.0, "predicted_per_second": 1000.0}}
+        return usage, {"system_fingerprint": settings.get("build", "b9999-0123abc"),
+                       "timings": {"cache_n": cached, "prompt_n": processed, "prompt_ms": milliseconds,
+                                   "prompt_per_token_ms": milliseconds / processed, "prompt_per_second": rate,
+                                   "predicted_n": 1, "predicted_ms": 1.0, "predicted_per_second": 1000.0}}
+
+    def _vllm_prefill_metrics(self) -> str:
+        """vLLM V1 request histograms; a scrape publishes finished requests except the newest held back."""
+        lag, scrapes = self.timings.get("lag", 0), self.timings.get("lag_scrapes", 1)
+        with self._lock:
+            fresh = [o for o in self._vllm_pending if not o["held"]]
+            held = set(map(id, fresh[-lag:])) if lag and len(fresh) > lag else set()
+            pending = []
+            for observation in self._vllm_pending:
+                if id(observation) in held or 0 < observation["held"] < scrapes:
+                    observation["held"] += 1
+                    pending.append(observation)
+                    continue
+                self._vllm_published["tokens"] += observation["tokens"]
+                self._vllm_published["seconds"] += observation["seconds"]
+                self._vllm_published["count"] += 1
+            self._vllm_pending = pending
+            published = dict(self._vllm_published)
+        labels = '{model_name="fake-model",engine="0"}'
+        lines = [f"vllm:prompt_tokens_total{labels} {self.vllm_prompt_tokens_total}",
+                 f"vllm:request_prefill_time_seconds_sum{labels} {published['seconds']}",
+                 f"vllm:request_prefill_time_seconds_count{labels} {published['count']}",
+                 f'vllm:request_prefill_time_seconds_bucket{{model_name="fake-model",engine="0",le="+Inf"}} {published["count"]}']
+        if self.timings.get("kv_computed", True):
+            lines += [f"vllm:request_prefill_kv_computed_tokens_sum{labels} {published['tokens']}",
+                      f"vllm:request_prefill_kv_computed_tokens_count{labels} {published['count']}"]
+        return "\n".join(lines) + "\n"
 
     def _stopped(self) -> bool:
         return self._stop.is_set()

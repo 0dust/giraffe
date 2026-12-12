@@ -556,31 +556,63 @@ rejection stops that length and the longer ones. Response timeouts and context-l
 rejections do not count as serving errors; other HTTP and protocol failures count toward
 Serving and `stop_after_errors`, as for other checks.
 
-The rate is the engine's own `timings.prompt_n / (timings.prompt_ms / 1000)` from
-llama.cpp responses. Giraffe never derives it from time to first answer, which is
-reported beside it. The timings count only when the target identifies llama.cpp, or,
-with no engine identified, the response's `system_fingerprint` is llama.cpp's own
-`b<build>-<commit>` build marker. Each response is classified once when it arrives, under the
-definition `prefill-v1`:
+The rate is the engine's own, read from the streamed response; Giraffe never derives it
+from time to first answer, which is reported beside it. Each response is classified once
+when it arrives, under the definition `prefill-v1`. The source depends on the engine:
+
+| Source | Engine | Rate |
+| --- | --- | --- |
+| `llamacpp.timings` | llama.cpp | `timings.prompt_n / (timings.prompt_ms / 1000)` |
+| `ollama.timings` | Ollama 0.40.17–0.40.22 | `(usage.prompt_tokens − usage.prompt_tokens_details.cached_tokens) / (timings.prompt_ms / 1000)` |
+
+The timings count only when the target identifies the engine, or, with no engine
+identified, the response's `system_fingerprint` is the engine's own marker: llama.cpp's
+`b<build>-<commit>` build or Ollama's `fp_ollama`. A marker naming a different engine
+than the target declares disqualifies the timings.
+
+Ollama's `timings.prompt_n` counts the whole prompt, cached tokens included, so Giraffe
+uses Ollama's own prompt eval rate (the one `ollama run --verbose` prints): new tokens
+over `prompt_ms`. Only checked Ollama versions qualify. Giraffe takes the version from
+`deployment.discovery: ollama`, then `deployment.runtime.version`, then one read of
+`/api/version` on a direct target (none behind a gateway); the reading never identifies
+Ollama by itself. To check a new version, compare one streamed response's
+`usage.prompt_tokens`, `usage.prompt_tokens_details.cached_tokens` and `timings` with the
+table above and add the version to `ollama.timings` in `src/giraffe/prefill.py`.
 
 | Condition | Requirement |
 | --- | --- |
-| Cold sample | A unique prompt, HTTP 200, all four timing fields, a reported rate within 1% of `prompt_n / prompt_ms`, `usage.prompt_tokens` equal to `prompt_n + cache_n`, and at most 10% of the prompt cached. |
-| Cache-hit sample | The exact repeat, the same timing checks, and at least 50% of the prompt cached. |
+| Cold sample | A unique prompt, HTTP 200 and at most 10% of the prompt cached. llama.cpp: all four timing fields, a reported rate within 1% of `prompt_n / prompt_ms`, and `usage.prompt_tokens` equal to `prompt_n + cache_n`. Ollama: `cached_tokens` present, `timings.prompt_n` equal to `usage.prompt_tokens`, and `prompt_ms` above 0. |
+| Cache-hit sample | The exact repeat, the same timing checks, and at least 50% of the prompt cached. An Ollama repeat that took under a millisecond counts with no rate. |
 
 Every other response is excluded with a reason, listed in
 [states.md](states.md#prompt-processing-speed). The check passes when every length
 has at least one cold sample, and is otherwise inconclusive. Cache-hit rows show new
 and cached tokens; their rate is not a prefill speed and is only in the row's details.
-If unique prompts report more than 10% cached tokens, check whether llama-server
-runs with `--cache-reuse`, which can reuse matching chunks after a changed first line.
+If unique prompts report more than 10% cached tokens on llama.cpp, check whether
+llama-server runs with `--cache-reuse`, which can reuse matching chunks after a changed
+first line. Ollama reports `prompt_ms` in whole milliseconds; below 100 ms the row notes
+how much the rate may be overstated.
+
+Ollama shortens a prompt longer than its context window (`num_ctx` /
+`OLLAMA_CONTEXT_LENGTH`) without an error. When Ollama counts more than 10% fewer
+tokens than Giraffe sent, the response is `context_truncated` and, as for a
+context-length rejection, that length and the longer ones stop.
 
 When llama.cpp `/metrics` is available, a server-wide row per length shows the change
 in `llamacpp:prompt_tokens_total` over `llamacpp:prompt_seconds_total` across the cold
-requests. It includes any other traffic on the server. An MTPLX server shows its latest
-completed request's prefill rate. Both rows are shown separately and never compared.
+requests. On vLLM, which reports no per-request prefill timing, the server-wide row
+shows the change in `vllm:request_prefill_kv_computed_tokens_sum` (new, uncached prompt
+tokens; vLLM 0.13.0 or later) over `vllm:request_prefill_time_seconds_sum` across the
+cold requests. vLLM records a request when it finishes, so both histograms' counts must
+cover every answered cold request; Giraffe reads `/metrics` once more after 0.5 s when
+they do not. The seconds are summed per-request prefill wall time: overlapping requests
+add their time. An MTPLX server shows its latest completed request's prefill rate.
+Server-wide rows include any other traffic, and these rows are shown separately and
+never compared. A vLLM target without a scraped vLLM `/metrics` still shows the row as
+Unavailable.
 
-Other engines report Unavailable. Ollama and vLLM support is not available yet.
+Known limitations: Ollama `:cloud` models run remotely and are not distinguished from
+local ones. The vLLM legacy (V0) metrics profile has no qualified prefill histograms.
 
 Against a baseline, each length compares the cold rate (higher is better), cold time
 to first answer and the error rate across all unique prompts. A changed definition,

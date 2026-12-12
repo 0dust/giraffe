@@ -510,12 +510,14 @@ A request that is not a cold or cache-hit sample records one exclusion in `workl
 | --- | --- |
 | `no_engine_timing` | The response had no engine prompt-processing timing. |
 | `unqualified_engine` | The response carried timings, but Giraffe identified a server engine whose timing fields are not qualified. |
-| `inconsistent_timing` | Timing fields were incomplete, their rate disagreed with the reported rate by more than 1%, or usage prompt tokens differed from new plus cached tokens. |
+| `unqualified_version` | The response carried Ollama timings, but the Ollama version was unknown or has not been checked. |
+| `inconsistent_timing` | Timing or usage fields were incomplete or disagreed: for llama.cpp, the rate differed from the reported rate by more than 1% or usage prompt tokens differed from new plus cached tokens; for Ollama, `timings.prompt_n` differed from usage prompt tokens or a cold prompt reported 0 ms. |
 | `partial_reuse` | Cached tokens were above 10% of a unique prompt or below 50% of an exact repeat. |
 | `failed` | The request did not complete with HTTP 200. |
 | `context_rejected` | The server rejected the prompt for context length. |
+| `context_truncated` | Ollama processed far fewer tokens than were sent: it shortened the prompt to fit its context window. |
 | `window_exceeded` | The prepared prompt plus output cap exceeded the known context window, so it was not sent. |
-| `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or earlier rejection stopped the length. |
+| `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or an earlier rejected or shortened prompt stopped the length. |
 
 Classification is recorded when each response arrives. Thresholds belong to the definition `prefill-v1`; changing one changes the definition.
 
