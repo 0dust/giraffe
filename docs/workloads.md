@@ -477,6 +477,32 @@ extend the measured interval or add tokens to its numerator. Large batches with
 valid counts can establish an average pace, but not individual token arrival
 times or smooth streaming.
 
+### ITL and direct TPOT
+
+Both need streamed logprobs that account for every answer token and match
+usage. Tokens received in one client network read form one arrival.
+
+- **Direct TPOT** is `(last answer arrival - first answer arrival) / (answer
+  tokens - tokens in the first arrival)`. With logprob counts it equals the
+  TPOT estimate, except when the leading or trailing answer read is
+  whitespace-only.
+- **ITL** is the gap in milliseconds between consecutive arrivals, one sample
+  per arrival. Tokens that arrive together are one arrival, never a 0 ms gap;
+  when arrivals hold several tokens, the ITL details give the average tokens
+  per arrival.
+- **Answer read gaps** skip whitespace-only reads, while ITL counts a
+  whitespace-only read that carries proven tokens as an arrival: reads `A`, a
+  space and `B` at 100, 200 and 400 ms give one 300 ms read gap and ITL gaps of
+  100 and 200 ms.
+
+`vllm bench serve` records one gap per streamed chunk, and SGLang
+`bench_serving` divides a chunk's gap by its new tokens when speculative
+decoding is on. Giraffe records one gap per network read, so its ITL can differ
+from both. With speculative decoding, vLLM can accept the stop token in the
+answer's last step: its logprob is listed but its text is not streamed. When
+that event finishes with `stop`, Giraffe leaves out that last entry and handles
+usage as for an unstreamed stop token (below).
+
 ### Token-count sources
 
 Giraffe uses the first source available for a response and records it as
