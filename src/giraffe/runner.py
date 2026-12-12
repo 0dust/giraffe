@@ -879,6 +879,22 @@ class _Run:
             return rc.reason("run_stopped", stop_kind=kind)
         return None
 
+    def halt_reason(self, target: str):
+        """The reason form of ``stop_reason(target)``: this target's endpoint abort, else the latched stop cause.
+
+        Reads state only (no latching, no events); None when ``stop_reason(target)`` would be falsy.
+        """
+        if self.endpoint_health[target]["abort_reason"]:
+            return self.endpoint_abort_reasons.get(target)
+        return self.stop_cause_reason(target) if self.stop_cause is not None else None
+
+    def refusal_reason(self, target: str):
+        """The reason form of ``not allowed(target)``, read after ``allowed()`` (which latches the budget stop)."""
+        halt = self.halt_reason(target)
+        if halt is not None:
+            return halt
+        return rc.reason("budget_limited") if self.remaining(target) == 0 else None
+
     def _check_endpoint_watchdog(self, target):
         health = self.endpoint_health[target]
         if (target in self._retired_endpoint_watchdogs or health["abort_reason"]
@@ -1734,17 +1750,20 @@ async def _restart(run: _Run, target: Target) -> bool:
         return False
     if not run.allowed(target.name):
         observation["reason"] = "No remaining run budget for restart and readiness"
-        run.restart_reasons[target.name] = rc.reason("budget_limited")
+        run.restart_reasons[target.name] = run.refusal_reason(target.name)
         return False
     process = None
     started = clock.monotonic()
+    deadline_bound = False  # the run's time limit, not the request timeout, bounds the hook wait
     try:
         process = await asyncio.create_subprocess_exec(
             *target.restart_command, stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
+        now = clock.monotonic()
+        deadline_bound = run.deadline - now <= run.config.request_timeout_seconds
         await asyncio.wait_for(process.wait(), min(run.config.request_timeout_seconds,
-                                                  max(.001, run.deadline-clock.monotonic())))
+                                                  max(.001, run.deadline-now)))
         observation["hook_ms"] = round((clock.monotonic()-started)*1000, 3)
         if process.returncode:
             observation["reason"] = f"Restart hook exited with status {process.returncode}"
@@ -1755,7 +1774,10 @@ async def _restart(run: _Run, target: Target) -> bool:
         return True
     except (OSError, TimeoutError) as exc:
         observation["reason"] = f"Restart hook did not complete ({type(exc).__name__})"
-        run.restart_reasons[target.name] = rc.reason("restart_hook_failed")
+        # A launch failure (OSError) or a wait cut by the request timeout is the hook's; a wait cut by the
+        # run's time limit is that limit's (the form stop_cause_reason gives a duration stop).
+        run.restart_reasons[target.name] = (rc.reason("time_limited") if isinstance(exc, TimeoutError) and deadline_bound
+                                            else rc.reason("restart_hook_failed"))
         return False
     finally:
         if process and process.returncode is None:
@@ -2030,11 +2052,18 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 response_config = _response_config(config, initial=True)
                 initial_specs = builtin_fixtures(response_config)["short"]
                 if restart and restart["status"] == states.RESTART_HOOK_COMPLETED:
-                    ready_deadline = min(run.deadline, clock.monotonic() + config.readiness_timeout_seconds)
+                    readiness_end = clock.monotonic() + config.readiness_timeout_seconds
+                    ready_deadline = min(run.deadline, readiness_end)
+                    run_deadline_bound = run.deadline <= readiness_end
                     backoff = .1
                     initial = []
                     restart["health_polls"] = []
-                    while clock.monotonic() < ready_deadline and not run.stop_reason(target.name):
+                    ended = "time"  # which exit ended readiness: time, stop, or the probe's record
+                    record = None
+                    while clock.monotonic() < ready_deadline:
+                        if run.stop_reason(target.name):
+                            ended = "stop"
+                            break
                         try:
                             async with asyncio.timeout_at(ready_deadline):
                                 ready = await client.ready(ready_deadline)
@@ -2050,15 +2079,26 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                 record.check_ids = [name for name in ("access", "serving", "first_output")
                                                     if name in enabled]
                                 initial = [record]
+                            ended = "probe"
                             break
                         await asyncio.sleep(min(backoff, max(0, ready_deadline-clock.monotonic())))
                         backoff = min(5, backoff * 2)
                     restart["status"] = states.RESTART_READY if initial else states.RESTART_BLOCKED
                     restart["readiness_ms"] = round((clock.monotonic()-restart.pop("started_monotonic"))*1000, 3)
                     if restart["status"] == states.RESTART_BLOCKED:
-                        restart["reason"] = "No successful inference within readiness budget"
-                        run.restart_reasons[target.name] = rc.reason("restart_not_ready")
                         run.stop_reason(target.name)
+                        restart["reason"] = "No successful inference within readiness budget"
+                        # Labelled by the exit that ended readiness, read after the stop_reason call above.
+                        halt = run.halt_reason(target.name)
+                        hard = halt is not None and (bool(run.endpoint_health[target.name]["abort_reason"])
+                                                     or run.stop_cause.kind not in states.STOP_SOFT_KINDS)
+                        if ended == "stop" or ended == "time" and run_deadline_bound:
+                            label = halt
+                        elif ended == "probe" and (record is None or request_outcome(record) == "cancelled"):
+                            label = halt if hard else None  # cut in flight or not sent: the run's hard cause
+                        else:
+                            label = None  # the probe ran and did not succeed, or readiness's own time ran out
+                        run.restart_reasons[target.name] = label or rc.reason("restart_not_ready")
                         return
                 else:
                     await run.group(target, client, initial_specs, "initial", count=1)
@@ -2687,8 +2727,13 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         elif observations["restart"] and observations["restart"]["status"] == states.RESTART_BLOCKED:
             # No reason sentence: _restart was interrupted before any branch, so readiness is unavailable.
             unavailable = "reason" not in observations["restart"]
+            # The stop monitor cancels _restart for this target's endpoint abort or a stop other than the request
+            # budget (_Run.monitor); a latched cause is never replaced except the soft budget.
+            interrupted = (run.endpoint_abort_reasons.get(target.name) if run.endpoint_health[target.name]["abort_reason"]
+                           else run.stop_cause_reason(target.name) if run.reason and run.reason != states.STOP_REQUEST_BUDGET
+                           else rc.reason("restart_not_ready"))
             status, summary, why = "blocked", observations["restart"].get("reason", "Restart readiness unavailable"), rc.lead(
-                rc.reason("restart_not_ready") if unavailable else run.restart_reasons.get(target.name), [])
+                interrupted if unavailable else run.restart_reasons.get(target.name), [])
         elif observations.get("client_error"):
             status, summary, why = "blocked", observations["client_error"], rc.lead(
                 run.client_error_reasons.get(target.name), [])

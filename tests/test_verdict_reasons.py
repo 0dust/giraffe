@@ -781,7 +781,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "credential_env_missing", "http_client_error", "local_os_error", "tokenizer_unavailable"]}]
     assert snapshot["blocked_before_start"][3] == {"blocker": ["open_file_limit", "preflight_failed",
                                                               "tokenizer_unavailable"]}
-    assert snapshot["run_stopped"] == [["inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
+    assert snapshot["run_stopped"] == [["blocked", "inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
@@ -811,6 +811,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
     for code in ("timing_limit_exceeded", "reasoning_budget_exhausted", "cancelled"):
         assert snapshot[code][3]["phase"] == ["baseline", "continuity", "drain_window", "post_removal", "recovery",
                                               "sustained"], code
+    # A restart refused or cut by the run carries the run's own cause on a blocked check (_Run.halt_reason).
+    for code in ("run_stopped_by_user", "time_limited", "memory_limit_reached", "error_threshold_reached",
+                 "endpoint_unresponsive", "run_stopped"):
+        assert snapshot[code][0] == ["blocked", "inconclusive"], code
     assert rc.ANSWER_WINDOWS == {
         "cancellation_baseline": "baseline", "cancellation_probe": "after_cancellation", "limits": "output_limit",
         "stop_control": "output_limit", "backend_cancel_control": "after_cancellation",

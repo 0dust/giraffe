@@ -108,6 +108,313 @@ def test_blocked_restart_without_a_recorded_cause_is_not_ready():
     assert_reasons(check, "restart_not_ready", sentence="Restart readiness unavailable")
 
 
+# --- Restart refusals and cuts carry the run's own cause (_Run.halt_reason / refusal_reason) ------
+
+async def _latch_user(run):
+    run.stop.set()
+
+
+async def _latch_duration(run):
+    import asyncio
+    from giraffe import clock
+    await asyncio.sleep(run.deadline - clock.monotonic() + 1)
+
+
+async def _latch_memory(run):
+    run.rss_at_start_bytes = 0
+    run.memory_sample(2 * run.config.max_memory_mb * 1024**2, unfinished={("service", "access")})
+
+
+async def _latch_errors(run):
+    run.errors = run.config.stop_after_errors
+
+
+async def _latch_rate_limit(run):
+    for _ in range(run.config.stop_after_errors):
+        run.observe_http_status("service", 429, 0.0, count_toward_stop=True)
+
+
+async def _latch_cancelled(run):
+    from giraffe import states
+    run._latch_stop(states.STOP_KIND_CANCELLED)
+
+
+async def _latch_endpoint(run):
+    import asyncio
+    run.endpoint_attempt("service")
+    await asyncio.sleep(run.config.unresponsive_for_seconds + 1)
+    for _ in range(run.config.unresponsive_after_failures):
+        run.endpoint_failure("service")
+
+
+async def _latch_endpoint_then_user(run):
+    await _latch_endpoint(run)
+    run.stop.set()
+
+
+async def _latch_budget(run):
+    run.budget_used = run.config.max_requests
+
+
+async def _latch_quota(run):
+    run.budget_used = run.budget_counts["service"] = run.quotas["service"]
+
+
+async def _latch_nothing(run):
+    pass
+
+
+ENDPOINT = {"unresponsive_after_failures": 2, "unresponsive_for_seconds": 1}
+OTHER = Target(name="other", model="local", url="http://localhost:1235")
+# (latch, settings, extra targets, expected reason; None = this target's recorded endpoint abort reason)
+REFUSALS = {
+    "user": (_latch_user, {"max_requests": None}, [], rc.reason("run_stopped_by_user")),
+    "time_limit": (_latch_duration, {"max_requests": None}, [], rc.reason("time_limited")),
+    "memory": (_latch_memory, {"max_requests": None, "max_memory_mb": 1}, [],
+               rc.reason("memory_limit_reached", growth_mib=2, limit_mib=1)),
+    "error_threshold": (_latch_errors, {"max_requests": None}, [], rc.reason("error_threshold_reached", max_errors=20)),
+    "rate_limit": (_latch_rate_limit, {"max_requests": None}, [], rc.reason("run_stopped", stop_kind="rate_limit")),
+    "cancelled": (_latch_cancelled, {"max_requests": None}, [], rc.reason("run_stopped", stop_kind="cancelled")),
+    "endpoint": (_latch_endpoint, {"max_requests": None, **ENDPOINT}, [], None),
+    # With a second target the abort is this target's own, and the user stop is latched after it.
+    "endpoint_then_user": (_latch_endpoint_then_user, {"max_requests": None, **ENDPOINT}, [OTHER], None),
+    "request_budget": (_latch_budget, {}, [], rc.reason("budget_limited")),
+    "target_quota": (_latch_quota, {"max_requests": 10}, [OTHER], rc.reason("budget_limited")),
+}
+
+
+def _restart_run(monkeypatch, latch, *, settings=None, targets=(), seconds=0, before=None):
+    """A run (created on the test's clock) latched by ``latch``, then ``_restart``; returns (run, access check)."""
+    from tests.test_gateway_attribution_review import restart_hook
+    from tests.virtual_clock import run_virtual
+    command = restart_hook(monkeypatch, seconds=seconds)
+    service = Target(name="service", model="local", url="http://localhost:1234", restart_command=command)
+
+    async def scenario():
+        run = runner._Run(config(targets=[service, *targets], checks=["access"], restart_target="service",
+                                 **(settings or {})), None, None)
+        if before:
+            before(run)
+        await latch(run)
+        assert not await runner._restart(run, service)
+        return run
+    run = run_virtual(monkeypatch, scenario())
+    return run, next(check for check in runner._checks(run, service) if check.id == "access")
+
+
+@pytest.mark.parametrize("name", list(REFUSALS))
+def test_refused_restart_carries_the_refusal_cause(monkeypatch, name):
+    latch, settings, targets, expected = REFUSALS[name]
+    run, check = _restart_run(monkeypatch, latch, settings=settings, targets=targets)
+    expected = expected or run.endpoint_abort_reasons["service"]
+    assert check.status == "blocked"
+    assert run.observations["service"]["restart"]["reason"] == "No remaining run budget for restart and readiness"
+    assert_reasons(check, expected.code, sentence="No remaining run budget for restart and readiness",
+                   **expected.params)
+    assert check.reasons[0] == expected
+    if name.startswith("endpoint"):
+        assert expected.code == "endpoint_unresponsive" and expected.params["consecutive_failures"] == 2
+
+
+@pytest.mark.parametrize("name", [*REFUSALS, "nothing"])
+def test_refusal_and_halt_reasons_match_allowed_and_stop_reason(monkeypatch, name):
+    """allowed(t) is false iff refusal_reason(t) is not None (read after allowed(), which latches the budget stop);
+    stop_reason(t) is truthy iff halt_reason(t) is not None. Every stop is latched through its own path."""
+    from tests.virtual_clock import run_virtual
+    latch, settings, targets, _ = REFUSALS.get(name, (_latch_nothing, {}, [], None))
+
+    async def scenario():
+        run = runner._Run(config(targets=[Target(name="service", model="local", url="http://localhost:1234"),
+                                          *targets], checks=["access"], **settings), None, None)
+        await latch(run)
+        allowed = run.allowed("service")
+        refusal = run.refusal_reason("service")
+        halted = run.stop_reason("service")
+        halt = run.halt_reason("service")
+        return allowed, refusal, halted, halt
+    allowed, refusal, halted, halt = run_virtual(monkeypatch, scenario())
+    assert (not allowed) == (refusal is not None), (name, allowed, refusal)
+    assert bool(halted) == (halt is not None), (name, halted, halt)
+    assert (name == "nothing") == allowed
+    assert (name in {"nothing", "target_quota"}) == (halt is None)
+
+
+def test_restart_hook_wait_cut_by_the_run_deadline_is_the_time_limit(monkeypatch):
+    run, check = _restart_run(monkeypatch, _latch_nothing, settings={"max_duration_seconds": 1}, seconds=60)
+    assert_reasons(check, "time_limited", sentence="Restart hook did not complete (TimeoutError)")
+    assert check.reasons == [rc.reason("time_limited")]
+
+
+def test_restart_hook_wait_cut_at_the_tie_is_the_time_limit(monkeypatch):
+    """The run deadline and the request timeout are the same bound: the run's time limit bounded the wait."""
+    from giraffe import clock
+
+    def tie(run):
+        run.deadline = clock.monotonic() + run.config.request_timeout_seconds
+        assert run.deadline - clock.monotonic() == run.config.request_timeout_seconds
+    run, check = _restart_run(monkeypatch, _latch_nothing, seconds=60, before=tie)
+    assert_reasons(check, "time_limited", sentence="Restart hook did not complete (TimeoutError)")
+
+
+def test_restart_hook_wait_cut_by_the_request_timeout_stays_a_hook_failure(monkeypatch):
+    run, check = _restart_run(monkeypatch, _latch_nothing, settings={"max_duration_seconds": 5}, seconds=60)
+    assert_reasons(check, "restart_hook_failed", sentence="Restart hook did not complete (TimeoutError)")
+    assert check.reasons[0].params == {}
+
+
+def _readiness(monkeypatch, client, ready, execute=None, *, targets=(), **settings):
+    """``_target`` from a completed restart hook through the readiness loop, with this client's ready/execute."""
+    from giraffe.fixtures import builtin_fixtures
+    from giraffe import clock
+    from tests.virtual_clock import run_virtual
+    service = Target(name="service", model="local", url="http://localhost:1234")
+    cfg = config(targets=[service, *targets], checks=["access"], restart_target="service", **settings)
+    holder = {}
+
+    class Cold(client):
+        async def ready(self, deadline):
+            return await ready(holder["run"])
+
+        async def execute(self, spec, **kwargs):
+            if execute is None:
+                return await super().execute(spec, **kwargs)
+            return await execute(holder["run"], super().execute, spec, **kwargs)
+
+    async def restart(run, target):
+        run.observations[target.name]["restart"] = {
+            "requested": True, "status": "hook_completed", "readiness_ms": None, "started_monotonic": clock.monotonic()}
+        return True
+    monkeypatch.setattr(runner, "LLMClient", Cold)
+    monkeypatch.setattr(runner, "_restart", restart)
+
+    async def scenario():
+        run = holder["run"] = runner._Run(cfg, None, None)
+        await runner._target(run, service, builtin_fixtures(cfg))
+        return run
+    run = run_virtual(monkeypatch, scenario())
+    assert run.observations["service"]["restart"]["status"] == "blocked"
+    return run, next(check for check in runner._checks(run, service) if check.id == "access")
+
+
+async def _ready(run):
+    return True
+
+
+async def _never_ready(run):
+    return False
+
+
+async def _failed_probe_tripping_errors(run, execute, spec, **kwargs):
+    result = await execute(spec, **kwargs)
+    run.errors = run.config.stop_after_errors  # another target's failures reach the threshold meanwhile
+    result.status, result.valid, result.http_status, result.error = "failed", False, 500, "HTTP 500"
+    return result
+
+
+async def _slow_probe(run, execute, spec, **kwargs):
+    import asyncio
+    await asyncio.sleep(30)
+    return await execute(spec, **kwargs)
+
+
+async def _user_stop_then_ready(run):
+    run.stop.set()
+    return True
+
+
+async def _user_stop_not_ready(run):
+    run.stop.set()
+    return False
+
+
+async def _others_spend_the_budget(run):
+    run.budget_used = run.config.max_requests
+    run.allowed("other")  # the other target's next offer latches the shared request-budget stop
+    return False
+
+
+async def _slots_held(run):
+    while not run.slots.empty():
+        run.slots.get_nowait()
+    return True
+
+
+@pytest.mark.parametrize("ready,execute,settings,targets,code,outcome", [
+    # The probe ran and did not succeed (a stop latched meanwhile is not its cause).
+    (_ready, _failed_probe_tripping_errors, {}, (), "restart_not_ready", "failed"),
+    # The probe reached the readiness deadline in flight: an intentional stop, not a cut.
+    (_ready, _slow_probe, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", "intentional_stop"),
+    # The probe was cut in flight by the run deadline.
+    (_ready, _slow_probe, {"readiness_timeout_seconds": 10, "max_duration_seconds": 1}, (), "time_limited", "cancelled"),
+    # The probe was not sent: admission ran out of readiness time while every slot was held.
+    (_slots_held, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", None),
+    # The probe was not sent: the user stopped the run.
+    (_user_stop_then_ready, None, {}, (), "run_stopped_by_user", None),
+    # The loop test saw the stop.
+    (_user_stop_not_ready, None, {}, (), "run_stopped_by_user", "no probe"),
+    (_others_spend_the_budget, None, {"max_requests": 10}, (OTHER,), "budget_limited", "no probe"),
+    # Time ran out: the readiness budget, or the run deadline, was the bound.
+    (_never_ready, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", "no probe"),
+    (_never_ready, None, {"readiness_timeout_seconds": 10, "max_duration_seconds": 1}, (), "time_limited", "no probe"),
+])
+def test_readiness_is_labelled_by_the_exit_that_ended_it(monkeypatch, client, ready, execute, settings, targets,
+                                                          code, outcome):
+    from giraffe.request_outcome import request_outcome
+    run, check = _readiness(monkeypatch, client, ready, execute, targets=targets, **settings)
+    probes = [r for r in run.records if r.scenario == "readiness"]
+    if outcome == "no probe" or outcome is None:
+        assert not probes
+    else:
+        assert [request_outcome(r) for r in probes] == [outcome]
+    assert check.status == "blocked"
+    assert_reasons(check, code, sentence="No successful inference within readiness budget")
+
+
+def test_restart_cancelled_by_a_user_stop_carries_the_stop(monkeypatch, client):
+    """The stop monitor cancels the restart hook: the blocked restart has no sentence of its own."""
+    import asyncio
+    from tests.test_gateway_attribution_review import restart_hook
+    from tests.test_runner import check as check_of
+    from tests.virtual_clock import run_virtual
+    command = restart_hook(monkeypatch, seconds=60)
+    service = Target(name="service", model="local", url="http://localhost:1234", restart_command=command)
+
+    async def scenario():
+        stop = asyncio.Event()
+        asyncio.get_running_loop().call_later(1, stop.set)
+        return await runner.run_suite(config(targets=[service], checks=["access"], restart_target="service",
+                                             max_duration_seconds=30, request_timeout_seconds=120), stop_event=stop)
+    check = check_of(run_virtual(monkeypatch, scenario()), "access")
+    assert check.status == "blocked"
+    assert_reasons(check, "run_stopped_by_user", sentence="Restart readiness unavailable")
+
+
+def test_interrupted_restart_names_this_targets_endpoint_abort_before_a_later_stop(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    async def scenario():
+        run = runner._Run(config(targets=[Target(name="service", model="local", url="http://localhost:1234"), OTHER],
+                                 checks=["access"], max_requests=None, **ENDPOINT), None, None)
+        await _latch_endpoint_then_user(run)
+        run.stop_reason("service")
+        run.observations["service"]["restart"] = {"status": "blocked"}
+        return run
+    run = run_virtual(monkeypatch, scenario())
+    check = next(c for c in runner._checks(run, run.config.targets[0]) if c.id == "access")
+    assert run.stop_cause.kind == "user"
+    assert_reasons(check, "endpoint_unresponsive", sentence="Restart readiness unavailable", consecutive_failures=2)
+
+
+def test_interrupted_restart_with_only_the_soft_budget_latched_is_not_ready(monkeypatch):
+    def setup(run):
+        run.budget_used = run.config.max_requests
+        run.allowed("service")
+        run.observations["service"]["restart"] = {"status": "blocked"}
+    check = ladder("access", run_setup=setup)
+    assert check.status == "blocked"
+    assert_reasons(check, "restart_not_ready", sentence="Restart readiness unavailable")
+
+
 # --- No records, access -------------------------------------------------------------------------
 
 def test_no_records_outside_and_inside_the_unfinished_set():

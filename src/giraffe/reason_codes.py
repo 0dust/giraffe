@@ -153,13 +153,13 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     # sent minus budget_exempt (preflight and restart-readiness probes), not the published sent itself, so it is in
     # the unit of planned = the planned charged total (else max_requests), raised to sent. The sentence counts
     # retained records instead, so it can differ from both.
-    "run_stopped_by_user": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"sent": "int", "planned": "int"}),
+    "run_stopped_by_user": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={"sent": "int", "planned": "int"}),
     "budget_limited": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}),
                                  optional={"minimum": "int", "observed": "int", "planned": "int"}),
-    "time_limited": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+    "time_limited": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), optional={
         "max_duration_seconds": "float", "minimum_seconds": "int", "settle_seconds": "float",
         "observed": "int", "planned": "int"}),
-    "error_threshold_reached": ReasonSpec(frozenset({INCONCLUSIVE}), required={"max_errors": "int"}),
+    "error_threshold_reached": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"max_errors": "int"}),
     "endpoint_unavailable": ReasonSpec(frozenset({FAIL, INCONCLUSIVE, BLOCKED}),
                                        required={"error_classes": "list[str]"},
                                        values={"error_classes": frozenset(CONNECTION_ERROR_CLASSES)}),
@@ -167,12 +167,12 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "client_setup_failed": ReasonSpec(frozenset({BLOCKED}), required={"setup_cause": "str"},
                                       values={"setup_cause": CLIENT_SETUP_CAUSES}),
     "internal_error": ReasonSpec(frozenset({BLOCKED, INCONCLUSIVE})),
-    "memory_limit_reached": ReasonSpec(frozenset({INCONCLUSIVE}),
+    "memory_limit_reached": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}),
                                        required={"growth_mib": "int", "limit_mib": "int"}),
-    "endpoint_unresponsive": ReasonSpec(frozenset({INCONCLUSIVE}),
+    "endpoint_unresponsive": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}),
                                         required={"silence_seconds": "float", "consecutive_failures": "int"}),
     # A latched stop with no code of its own (runner._Run.stop_cause_reason: cancelled, rate_limit).
-    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stop_kind": "str"},
+    "run_stopped": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"stop_kind": "str"},
                               values={"stop_kind": STOP_KIND_VALUES}),
     # Journal recovery (evidence._recovered_report).
     "giraffe_stopped_before_finish": ReasonSpec(frozenset({INCONCLUSIVE}), required={"requests_recorded": "int"}),
