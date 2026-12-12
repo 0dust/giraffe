@@ -2510,19 +2510,27 @@ def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) ->
 def _answered_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> tuple[list[RequestRecord], list[dict]]:
     """Every answer but the interrupted cancellation requests, and its per-fixture misses against the controls."""
     answered = [r for r in records if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}]
-    # Warm-up and the check's own baseline ran before any cancellation or sustained traffic.
-    return answered, _answer_failures(answered, [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS])
+    # Warm-up and the check's own baseline ran before any cancellation or sustained traffic. A control counts only
+    # when sent like the answers it is compared with: per-check overrides can give warm-up another output cap.
+    keys = defaultdict(set)
+    for r in answered:
+        if r.scenario not in CONTROL_SCENARIOS:
+            keys[r.fixture_id].add((r.requested_max_tokens, r.stream))
+    control = [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS
+               and keys.get(r.fixture_id, {(r.requested_max_tokens, r.stream)}) == {(r.requested_max_tokens, r.stream)}]
+    return answered, _answer_failures(answered, control)
 
 
 _FOLLOWUP_BUDGET = "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."
 
 
-def _followup_result(records: list[RequestRecord], failures: list[dict]) -> dict:
+def _followup_result(records: list[RequestRecord], failures: list[dict], backend: dict) -> dict:
     """Whether each post-cancellation follow-up got a reply, and whether the copy probes answered right.
 
     The status is this row's contribution to the check: a wrong answer counts only when cancellation caused it.
     """
     followups = [r for r in records if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+    unsent = sum(bool(probe.get("followup_unsent")) for probe in backend.get("probes", []))
     probes = [r for r in followups if r.scenario == "cancellation_probe"]
     scored = [r for r in probes if r.score is not None]
     outcomes = [request_outcome(r) for r in followups]
@@ -2542,6 +2550,10 @@ def _followup_result(records: list[RequestRecord], failures: list[dict]) -> dict
                           f"{len(followups) - received} of {len(followups)} follow-up requests did not complete.")
     elif rows:
         label, summary = "Reply received, copy score failed", f"Follow-up replies received; {followup_misses(rows, probes)}."
+    elif unsent:
+        label, summary = ("Some follow-ups not completed",
+                          f"{unsent} backend follow-up{'s were' if unsent > 1 else ' was'} not sent; "
+                          "inference after cancellation is unverified.")
     elif budget:
         label, summary = ("Reply received, no scored answer",
                           f"{budget} of {len(followups)} follow-ups ran out of output budget before an answer.")
@@ -2551,7 +2563,7 @@ def _followup_result(records: list[RequestRecord], failures: list[dict]) -> dict
     else:
         label, summary = "Reply received, copy score passed", f"Follow-up replies received; {len(scored)} of {len(scored)} answers correct."
     status = ("fail" if errors or "condition" in kinds else
-              "pass" if followups and received == len(followups) and not unscored and not budget else "inconclusive")
+              "pass" if followups and received == len(followups) and not (unscored or budget or unsent) else "inconclusive")
     return {"title": "Follow-up answer", "status": status, "label": label, "summary": summary,
             "replies_received": received, "replies_attempted": len(followups),
             "copy_correct": sum(r.score is True for r in scored), "copy_scored": len(scored),
@@ -3035,7 +3047,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             unscored_answers = not answers or any(r.score is None for r in answers)
             _, answer_failures = _answered_failures(records, warm)
             metrics["cancellation_results"] = {"server_stopped": server_stop,
-                                               "followup": _followup_result(records, answer_failures)}
+                                               "followup": _followup_result(records, answer_failures, backend)}
             if backend["status"] == "fail":
                 status, summary, cause = "fail", "Backend cancellation or follow-up inference failed.", "backend_failed"
             elif status == "pass" and backend["status"] == "inconclusive" and any(

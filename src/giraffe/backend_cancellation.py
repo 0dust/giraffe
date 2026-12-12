@@ -223,6 +223,7 @@ async def exercise(run, target, client, fixtures) -> None:
             probe.update(status="inconclusive", reason="Reasoning exhausted the follow-up output budget before an answer."
                          if outcome == "budget_exhausted" else "Follow-up did not complete.")
         if followup is None:
+            probe["followup_unsent"] = True
             if probe["status"] != "fail":
                 probe.update(status="inconclusive", reason="Follow-up did not fit within the run budget.")
             break

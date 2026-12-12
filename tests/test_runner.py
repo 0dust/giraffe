@@ -1600,6 +1600,30 @@ def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followu
     run_virtual(monkeypatch, scenario())
 
 
+def test_warmup_sent_with_another_output_cap_is_no_control_for_the_followups(client, monkeypatch):
+    """A 1-token warm-up miss must not excuse a follow-up miss whose same-cap baseline was right."""
+    async def scenario():
+        original = client.execute
+
+        async def short_warmup_and_wrong_followup(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if (spec.scenario == "warm" or spec.scenario == "cancellation_probe") and spec.fixture_id == "short.code.v2":
+                result.output = "Wrong answer"
+            return result
+
+        monkeypatch.setattr(client, "execute", short_warmup_and_wrong_followup)
+        report = await runner.run_suite(config(checks=["serving", "cancellation"], test_options={
+            "serving": {"max_output_tokens": 1}, "cancellation": {"max_output_tokens": 128}}))
+        caps = {r.scenario: r.requested_max_tokens for r in report.requests if r.fixture_id == "short.code.v2"}
+        assert caps["warm"] != caps["cancellation_probe"] == caps["cancellation_baseline"]
+        result = check(report, "cancellation")
+        row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
+        assert row["control_scored"] and not row["control_failed"]
+        assert result.status == "fail" and result.metrics["answer_verdict"]["kind"] == "condition"
+
+    run_virtual(monkeypatch, scenario())
+
+
 @pytest.mark.parametrize("fault", ["timeout", "invalid"])
 def test_followup_request_failure_fails_cancellation(client, monkeypatch, fault):
     async def scenario():

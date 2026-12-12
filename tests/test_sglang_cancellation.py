@@ -318,6 +318,12 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         followup = check.metrics["cancellation_results"]["followup"]
         assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed"
         assert check.metrics["mechanism_cause"] == "backend_failed"
+    if mode == "budget":  # The run budget ran out after the verified abort, before the backend follow-up.
+        assert backend["probes"][0]["followup_unsent"]
+        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "inconclusive" and followup["label"] == "Some follow-ups not completed"
+        assert followup["summary"] == "1 backend follow-up was not sent; inference after cancellation is unverified."
     if mode == "followup_budget":
         assert backend["status"] == "inconclusive" and check.metrics["mechanism_cause"] == "reasoning_budget"
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
