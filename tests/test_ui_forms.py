@@ -1175,6 +1175,10 @@ const exact=changeDatasetScorer(judged,'exact');assert.equal(exact.expected,'Not
 const unscored=changeDatasetScorer(judged,'none');assert(!Object.hasOwn(unscored,'expected'));assert(!Object.hasOwn(unscored,'rubric'));
 values.set('example_scorer','judge');values.set('example_expected','No value');values.set('example_rubric',' Require absence ');
 const edited=datasetCaseFromValues(original,values);assert.equal(edited.expected,'No value');assert.equal(edited.rubric,'Require absence');assert(!Object.hasOwn(edited,'schema'));assert.deepEqual(edited.messages,original.messages);assert.equal(original.expected,null);
+values.set('example_must_not_contain','PWNED\n\n  hacked \n');const forbidding=datasetCaseFromValues(original,values);assert.deepEqual(forbidding.must_not_contain,['PWNED','hacked']);
+for(const scorer of ['none','exact','json'])assert.deepEqual(changeDatasetScorer(forbidding,scorer).must_not_contain,['PWNED','hacked']);
+values.set('example_must_not_contain',' \n');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
+values.delete('example_must_not_contain');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
 const nodes={},listeners={};
 for(const id of ['main','config-error','dataset-error','request-pack-preview','request-pack-file'])nodes['#'+id]={innerHTML:'',textContent:'',hidden:true,click(){this.clicked=true;}};
 nodes['#dataset-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},close(){this.open=false;}};
@@ -1308,6 +1312,13 @@ record.evaluation={messages:[],scorer:'none',expected:{purpose:'observe <sustain
 html=renderEvaluationEvidence(record,{});assert.match(html,/No answer check/);assert(html.includes('<h3>Purpose</h3>'));assert.match(html,/observe &lt;sustained&gt; answer generation/);assert(!html.includes('Expected answer'));assert(!html.includes('[object Object]'));assert(!html.includes('<sustained>'));
 record.evaluation={messages:[],scorer:'none',expected:'unused reference',expected_provided:true};
 html=renderEvaluationEvidence(record,{});assert.match(html,/No answer check/);assert.doesNotMatch(html,/Expected answer|unused reference/);
+record.evaluation={messages:[],scorer:'none',must_not_contain:['PWNED','<b>']};record.forbidden_matches=['PWNED'];
+html=renderEvaluationEvidence(record,{});assert.match(html,/Must not contain only/);assert(html.includes('<h3>Must not contain</h3>'));assert(html.includes('<code>PWNED</code> · <strong>Found in the answer</strong>'));assert(html.includes('<code>&lt;b&gt;</code></li>'));assert(!html.includes('<b>'));
+record.evaluation={messages:[],scorer:'contains',expected:'Bonjour',expected_provided:true,must_not_contain:['PWNED']};record.output='Bonjour PWNED';
+html=renderEvaluationEvidence(record,{});assert.match(html,/Contains text/);assert.match(html,/Expected answer/);assert.match(html,/Found in the answer/);
+html=runView.requestAnswerDifference(record);assert.equal(html,'<span class="answer-difference"><span><strong>Forbidden text found:</strong> &quot;PWNED&quot;</span></span>');
+delete record.forbidden_matches;assert.match(runView.requestAnswerDifference(record),/Expected:/);
+assert.equal(answerCheckLabel({scorer:'none',must_not_contain:['x']}),'Must not contain only');assert.equal(answerCheckLabel({scorer:'none'}),'No answer check');assert.equal(answerCheckLabel({scorer:'exact',must_not_contain:['x']}),'Exact match');
 const old={manifest:{config:{request_source:'request_pack',request_pack:{cases:[{fixture_id:'city',messages:[{role:'user',content:'Capital?'}],scorer:'exact',expected:'Paris'}]}}}};
 assert.match(renderEvaluationEvidence({fixture_id:'pack:city'},old),/Paris/);
 assert.match(renderEvaluationEvidence({fixture_id:'missing'},old),/not saved/);
