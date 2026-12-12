@@ -1134,6 +1134,9 @@ counters within the same `metrics_max_series` bound, regardless of exporter orde
 Each runtime scrape retains up to `metrics_max_series` measurements and separately
 up to `metrics_max_series` clock rows. Clock rows use the same label limits.
 Excess clock rows mark the throttling family as truncated.
+Malformed GPU rows, including duplicate label keys, leave coverage incomplete.
+Such a scrape cannot establish that a device disappeared. If Giraffe rejects
+the initial XID row, the next valid XID may be historical.
 Reports identify which metric families lost samples or labels. Loss in optional
 counters does not invalidate complete GPU or serving evidence; incomplete GPU
 evidence cannot support a passing GPU check, even without a declared device count.

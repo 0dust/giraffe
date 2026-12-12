@@ -194,8 +194,9 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     # measurement rule (first scrape, freshness, XID history) sees samples only.
     listed = defaultdict(set)
     counts = defaultdict(lambda: defaultdict(list))
-    # successful: scrapes with a GPU sample; scraped: scrapes with any GPU row, samples or clock counts.
+    # successful: scrapes with a GPU sample; scraped: any GPU row, even if rejected.
     successful, scraped, truncated = [], [], set()
+    invalid = {}
     clock_published = set()
     warnings = []
     completed = 0
@@ -224,7 +225,10 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
         clock_rows = snap.get("gpu_clock_counts") or []
         if _families_truncated(snap, GPU_FAMILIES):
             truncated.add(index)
-        if not samples and not clock_rows:
+        rejected = GPU_FAMILIES.intersection(snap.get("invalid_families", []))
+        if rejected:
+            invalid[index] = rejected
+        if not samples and not clock_rows and not rejected:
             continue
         scraped.append(index)
         for row in clock_rows:
@@ -275,13 +279,14 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     for (key, name), history in xids.items():
         device, previous = devices[key], None
         first = min(presence[key])
-        uncertain = first in truncated or first in history and not history[first]
+        uncertain = (first in truncated or "device_errors" in invalid.get(first, ())
+                     or first in history and not history[first])
         for index in sorted(history):
             fresh = history[index]
             if previous is None and (index == first or uncertain):
                 warnings.extend({"gpu": device["gpu"], "hostname": device["hostname"], "historical_xid": value,
                                  "history_unknown": uncertain,
-                                 "reason": "Initial XID history unknown (stale, blank or truncated)." if uncertain else
+                                 "reason": "Initial XID history unknown (stale, blank, malformed or truncated)." if uncertain else
                                            "Last XID predates observation; not an error count."}
                                 for value in sorted(fresh) if value > 0)
             else:
@@ -306,13 +311,15 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     for key, device in sorted(devices.items(), key=lambda item: str(item[0])):
         seen = presence[key]
         named = set(seen) | listed.get(key, set())
-        # A truncated scrape cannot prove a device was absent; a listed device is not absent.
-        absent = [i for i in scraped if i > min(named) and i not in named and i not in truncated]
+        # A dropped row might have named the device, so only complete scrapes prove absence.
+        absent = [i for i in scraped if i > min(named) and i not in named and i not in truncated and i not in invalid]
         gone = next((i for pos, i in enumerate(scraped) if i in absent and
                      (pos == len(scraped) - 1 or pos and scraped[pos - 1] in absent)), None)
         if absent and gone is None:
             warnings.append({"gpu": device["gpu"], "hostname": device["hostname"], "snapshots": absent,
-                             "reason": "GPU device transiently absent from a GPU scrape; returned on the next scrape."})
+                             "reason": "GPU device was transiently absent and returned on a later scrape."
+                             if max(named) > absent[-1] else
+                             "GPU device absent from a GPU scrape. Later scrapes could not establish whether it returned."})
         if gone is not None:
             disappeared = True
             alerts.append({"gpu": device["gpu"], "hostname": device["hostname"], "family": "presence", "value": None,
@@ -355,6 +362,8 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
                                          "cannot tell whether they continued; " + qualifier)
     if truncated:
         return metrics, "inconclusive", "GPU telemetry was truncated; retained devices cannot establish complete coverage; " + qualifier
+    if invalid:
+        return metrics, "inconclusive", "Malformed GPU telemetry rows prevent establishing complete coverage; " + qualifier
     if not rows and not any(snap.get("status") in states.TELEMETRY_USABLE_STATUSES for snap in snapshots):
         return metrics, "inconclusive", "No GPU telemetry scrape succeeded; " + qualifier
     required = ", ".join(name for name, entry in GPU.items() if entry[0] in GPU_REQUIRED_FAMILIES)
@@ -692,7 +701,7 @@ def parse(body, target, config, *, host=False):
             if not match:
                 name_match = re.match(r"\s*([^\s{]+)", line)
                 if name_match and name_match[1] in mapping and (
-                        name_match[1] in OPTIONAL_SPEC_DECODE or name_match[1] == CLOCK_EVENTS_METRIC):
+                        name_match[1] in OPTIONAL_SPEC_DECODE or name_match[1] in GPU):
                     invalid_families.add(mapping[name_match[1]][0])
                 continue
             if not optional:
@@ -704,7 +713,7 @@ def parse(body, target, config, *, host=False):
                 continue
             family, kind, unit = mapping[name]
             if not math.isfinite(float(raw_value)):
-                if name in OPTIONAL_SPEC_DECODE or name == CLOCK_EVENTS_METRIC:
+                if name in OPTIONAL_SPEC_DECODE or name in GPU:
                     invalid_families.add(family)
                 continue
             bucket = clock_counts if name == CLOCK_EVENTS_METRIC else samples
@@ -757,7 +766,7 @@ def parse(body, target, config, *, host=False):
         else states.TELEMETRY_AVAILABLE
         if samples
         else states.TELEMETRY_ABSENT_FAMILIES
-        if recognized
+        if recognized or GPU_FAMILIES.intersection(invalid_families)
         else states.TELEMETRY_UNSUPPORTED_FORMAT
     )
     if not body.strip() or body.strip() in {"[]", "{}"}:

@@ -453,6 +453,44 @@ def test_gpu_constant_preexisting_xid_is_historical():
     assert metrics["warnings"][0]["historical_xid"] == 79
 
 
+def test_gpu_rejected_initial_xid_labels_leave_history_unknown():
+    target = Target(name="test", model="model", url="http://localhost:1234")
+    lines = gpu_lines('gpu="0"', [100, 30, 45, 0])
+    lines.append('DCGM_FI_DEV_XID_ERROR{gpu="0",err_code="13",err_code="13"} 13')
+    first = telemetry.parse("\n".join(lines), target, RunConfig(targets=[target], checks=["gpu"]))
+    last = snapshot({"0": [101, 30, 45, 0, 13]}, elapsed=1)
+    metrics, status, _ = telemetry.assess_gpu([first, last], 60)
+    assert status == "inconclusive" and not metrics["alerts"]
+    assert "device_errors" in first["invalid_families"]
+
+
+@pytest.mark.parametrize("measured,slowdown", [(False, 0), (True, 0), (True, 3)])
+def test_gpu_rejected_clock_labels_cannot_prove_absence_or_health(measured, slowdown):
+    first = snapshot({"0": [100, 30, 45, (0, "hw_slowdown"), 0], "1": [100, 30, 45, 0, 0]})
+    lines = gpu_lines('gpu="0"', [101, 30, 45, (slowdown, "hw_slowdown"), 0])
+    if measured:
+        lines += gpu_lines('gpu="1"', [101, 30, 45, None, 0])
+    lines.append('DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="1",window_size_in_ms="300000",'
+                 'clock_event="gpu_idle",clock_event="gpu_idle"} 2')
+    target = Target(name="test", model="model", url="http://localhost:1234")
+    last = telemetry.parse("\n".join(lines), target, RunConfig(targets=[target], checks=["gpu"]))
+    last.update(elapsed_seconds=1, collected_at=telemetry.stamp())
+    metrics, status, _ = telemetry.assess_gpu([first, last], 60)
+    assert status == ("fail" if slowdown else "inconclusive")
+    assert metrics["devices"][1]["disappeared_at_snapshot"] is None
+    expected = [("0", "hw_slowdown", 3)] if slowdown else []
+    assert [(a["gpu"], a["clock_event"], a["value"]) for a in metrics["alerts"]] == expected
+
+
+def test_gpu_rejected_only_final_scrape_cannot_confirm_disappearance():
+    first = snapshot({"0": [100, 30, 45, 0, 0], "1": [100, 30, 45, 0, 0]})
+    middle = snapshot({"0": [101, 30, 45, 0, 0]}, elapsed=1)
+    last = snapshot({"1": ["NaN"]}, elapsed=2)
+    metrics, status, _ = telemetry.assess_gpu([first, middle, last], 60)
+    assert status == "inconclusive" and not metrics["alerts"]
+    assert metrics["completed"] == 2 and metrics["devices"][1]["disappeared_at_snapshot"] is None
+
+
 def test_gpu_xid_after_driver_reset_is_a_new_event():
     snaps = [snapshot({'0': [100, 30, 45, 0, xid]}, timestamp=time.time()*1000)
              for xid in (79, 0, 79)]
