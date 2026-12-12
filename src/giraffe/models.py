@@ -43,6 +43,7 @@ CHECK_NAMES = {
     "recovery": "Recovery after load",
     "gpu": "GPU metrics",
     "prefix": "Prompt cache evidence",
+    "prefill": "Prompt processing speed",
     "sessions": "Concurrent conversations",
     "multi_user": "Multi-user",
     "gateway_access": "Gateway access policy",
@@ -139,6 +140,22 @@ class Prefix(Model):
     prefix_chars: int = Field(default=8192, ge=32, le=65536)
     repeats: int = Field(default=6, ge=2, le=100)
     history_turns: int = Field(default=3, ge=2, le=32)
+
+
+class Prefill(Model):
+    input_tokens: list[Annotated[StrictInt, Field(ge=1024, le=262144)]] = Field(
+        default_factory=lambda: [2048, 8192], min_length=1, max_length=8,
+        description="Prompt lengths to measure, in tokens counted by the selected tokenizer; strictly increasing.")
+    cold_repeats: StrictInt = Field(default=5, ge=1, le=20,
+        description="Requests with a fresh opening line per length; one exact repeat of the last follows.")
+    max_tokens: StrictInt = Field(default=8, ge=1, le=256, description="Output cap per request.")
+
+    @field_validator("input_tokens")
+    @classmethod
+    def increasing(cls, values):
+        if any(later <= earlier for earlier, later in zip(values, values[1:])):
+            raise ValueError("List each prompt length once, in increasing order.")
+        return values
 
 
 SIZES = ("short", "medium", "long")
@@ -1065,6 +1082,7 @@ CHECK_OPTION_FIELDS = {
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
+    "prefill": {"request_timeout_seconds"},
     "sessions": {"context_limit", "request_timeout_seconds"},
     "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
     "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
@@ -1079,6 +1097,7 @@ CHECK_LIMIT_FIELDS = {
     "context": {"min_correctness"}, "correctness": {"min_correctness"},
     "json": {"min_correctness"}, "cancellation": set(),
     "recovery": (_TRAFFIC_LIMITS - {"min_samples"}) | {"recovery_max_ratio"}, "gpu": {"gpu_max_temperature_c"},
+    "prefill": set(),
 }
 
 # Extended workloads have dedicated top-level configuration blocks.
@@ -1764,7 +1783,7 @@ class RunConfig(Model):
     sustained_seconds: float = Field(default=5, ge=0)
     stop_after_errors: int = Field(default=20, ge=1)
     unresponsive_after_failures: int | None = Field(default=5, ge=0,
-        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress timeouts do not count.")
+        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress and prompt processing speed timeouts do not count.")
     unresponsive_for_seconds: float = Field(default=45, gt=0,
         description="Minimum seconds without response body data before the target stops (default 45s; 5 failures). Body bytes, including error bodies and partial streams, reset the policy; headers alone do not.")
     checks: list[str] = Field(default_factory=lambda: list(DEFAULT_CHECKS))
@@ -1779,6 +1798,7 @@ class RunConfig(Model):
     cache_pressure_threshold: float = Field(default=.9, gt=0, le=1)
     scale_down: ScaleDownConfig | None = None
     prefix: Prefix | None = None
+    prefill: Prefill | None = None
     load_test: LoadTestSettings = Field(default_factory=LoadTestSettings)
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
@@ -1899,7 +1919,7 @@ class RunConfig(Model):
         if "checks" not in self.model_fields_set:
             self.checks = [*self.checks, *(["json"] if self.structured_json else []),
                            *(["gpu"] if self.metrics else [])]
-            for field, check in (("prefix", "prefix"),
+            for field, check in (("prefix", "prefix"), ("prefill", "prefill"),
                                  ("sessions", "sessions"), ("multi_user", "multi_user"),
                                  ("consistency", "consistency"), ("tool_calling", "tools"),
                                  ("tool_checks", "tools")):
@@ -1917,6 +1937,8 @@ class RunConfig(Model):
         # settings for later edits without silently selecting their checks.
         if "prefix" in self.checks and self.prefix is None:
             self.prefix = Prefix()
+        if "prefill" in self.checks and self.prefill is None:
+            self.prefill = Prefill()
         if "multi_user" in self.checks and self.multi_user is None:
             self.multi_user = MultiUser()
         if "sessions" in self.checks and self.sessions is None:
@@ -2338,6 +2360,20 @@ class GatewayResponseEvidence(PersistedModel):
     saturation_percent: float | None = Field(default=None, ge=0, le=100)
 
 
+class PrefillEvidence(PersistedModel):
+    # One response's engine-reported prompt processing, as reported (llama.cpp timings: prompt_n newly
+    # processed, cache_n reused from cache, prompt_ms, prompt_per_second). Invalid fields are None, never coerced.
+    # None until classification qualifies the engine: a timings field alone does not identify llama.cpp.
+    source: Literal["llamacpp.timings"] | None = None
+    scope: Literal["per_request"] = "per_request"
+    processed_tokens: int | None = Field(default=None, ge=0)
+    cached_tokens: int | None = Field(default=None, ge=0)
+    duration_ms: float | None = Field(default=None, ge=0)
+    reported_tokens_per_second: float | None = Field(default=None, ge=0)
+    # Response system_fingerprint (llama.cpp sends its build), when the response carried one.
+    build: str | None = None
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -2346,7 +2382,7 @@ class RequestRecord(PersistedModel):
     def serialize_optional_evidence(self, handler):
         result = handler(self)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "error_code", "exception_class"):
+                     "error_code", "exception_class", "prefill"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2483,6 +2519,7 @@ class RequestRecord(PersistedModel):
     history_hash: str | None = None
     cached_prompt_tokens: int | None = None
     cache_source: str | None = None
+    prefill: PrefillEvidence | None = None
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
 
     @computed_field

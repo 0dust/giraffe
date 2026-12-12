@@ -2969,7 +2969,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             recovery_pause.set()
             admit("start_run")
             config, baseline = await run_in_threadpool(prepare_run, body)
-            if "load" in config.checks:
+            if {"load", "prefill"} & set(config.checks):
                 windows = await probe_context_windows(config)
                 config._preflight_context_windows = {**cached_context_windows(config), **windows}
             _validated_plan(config)

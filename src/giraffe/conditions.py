@@ -156,6 +156,10 @@ def _identity(scenario: str, workload: Mapping[str, Any] | None = None) -> dict[
         fixture, mode = conversation.groups()
         return {"id": f"tools_{fixture}_{mode}", "label": f"{_plain(fixture)} conversation · {'streaming' if mode == 'stream' else 'non-streaming'}",
                 "check": "tools"}
+    if prefill := re.fullmatch(r"prefill_(cold|cache_hit)_(\d+)", scenario):
+        condition, length = prefill.groups()
+        return {"id": scenario, "label": f"{'Cold' if condition == 'cold' else 'Cache hit'} · {int(length):,} tokens",
+                "check": "prefill", "input_tokens": int(length), "cache_condition": condition}
     if levelled := re.fullmatch(r"(correctness|json)_c(\d+)", scenario):
         check, level = levelled.groups()
         return {"id": scenario, "label": f"{_SCENARIOS[check][0]} · {int(level)} at once",
@@ -185,6 +189,7 @@ _PURPOSES = {
     "recovery": "Checks whether normal answers return after sustained heavy traffic.",
     "cancellation": "Checks request limits, cancellation, and the server's ability to keep serving afterwards.",
     "prefix": "Compares serving behavior when requests share an input prefix or use independent prefixes.",
+    "prefill": "Measures the engine-reported prompt processing rate at each prompt length, with a fresh opening line and with an exact repeat.",
     "consistency": "Checks whether repeated copies of each prompt produce consistent answers under load.",
     "sessions": "Checks whether answers stay correct as conversation history grows across turns.",
     "tools": "Checks whether the model selects tools and uses their results correctly.",
@@ -357,6 +362,10 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
         add("prefix_shared", settings.repeats, "exact")
         add("prefix_independent", settings.repeats, "exact")
         add("prefix_history", settings.history_turns, "upper_bound")
+    if "prefill" in selected and config.prefill:
+        for length in config.prefill.input_tokens:
+            add(f"prefill_cold_{length}", config.prefill.cold_repeats, "exact")
+            add(f"prefill_cache_hit_{length}", 1, "exact")
     if "load" in selected:
         for point in test_points(config.load_test):
             count = scheduled_count(config.load_test, point)

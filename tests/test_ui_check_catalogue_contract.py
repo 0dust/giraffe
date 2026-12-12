@@ -14,7 +14,7 @@ NAMES = {
     'load': 'Load test', 'context': 'Context recall',
     'correctness': 'Answer correctness', 'json': 'JSON correctness',
     'cancellation': 'Cancellation & timeouts', 'recovery': 'Recovery after load',
-    'gpu': 'GPU metrics', 'prefix': 'Prompt cache evidence',
+    'gpu': 'GPU metrics', 'prefix': 'Prompt cache evidence', 'prefill': 'Prompt processing speed',
     'sessions': 'Concurrent conversations', 'multi_user': 'Multi-user', 'consistency': 'Answer consistency',
     'tools': 'Tool-call correctness',
     'gateway_policy': 'Gateway quotas & priorities',

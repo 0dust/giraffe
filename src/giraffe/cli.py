@@ -1038,7 +1038,7 @@ def _main(argv: list[str] | None = None) -> int:
                 target, message = blocked
                 return _blocked_before_start(config, args, directory, emit if json_output else None,
                                              "preflight_failed", message, target=target)
-        if args.command == "run" and not args.skip_preflight and "load" in config.checks:
+        if args.command == "run" and not args.skip_preflight and {"load", "prefill"} & set(config.checks):
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
             config._preflight_context_windows = windows

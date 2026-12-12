@@ -89,6 +89,7 @@ LLAMACPP = {
     "llamacpp:requests_processing": ("running", "gauge", "requests"),
     "llamacpp:requests_deferred": ("waiting", "gauge", "requests"),
     "llamacpp:prompt_tokens_total": ("prompt_tokens", "counter", "tokens"),
+    "llamacpp:prompt_seconds_total": ("prompt_seconds", "counter", "seconds"),
     "llamacpp:tokens_predicted_total": ("generated_tokens", "counter", "tokens"),
 }
 LMDEPLOY = {

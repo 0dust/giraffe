@@ -193,7 +193,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                  "recovery_baseline": "recovery", "limits.stop_control": "cancellation",
                  "backend_cancellation": "cancellation", "cancellation_intentional": "cancellation"}.get(identifier, identifier)
         return {"sessions": "sessions", "consistency": "consistency", "tools": "tool_checks",
-                "prefix": "prefix", "sessions_wait": "sessions.delay_seconds",
+                "prefix": "prefix", "prefill": "prefill", "sessions_wait": "sessions.delay_seconds",
                 "gateway_access": "gateway_access.request_timeout_seconds",
                 "gateway_attribution": "request_timeout_seconds"}.get(check, "test_options." + check)
 
@@ -1381,6 +1381,19 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                           for turn in range(settings.history_turns))
             add("prefix", 2 * settings.repeats + history,
                 f"{2 * settings.repeats} shared/independent prefix controls and {history} fixed-history requests admitted by the token estimate.")
+    if "prefill" in selected:
+        settings = config.prefill
+        add("prefill", len(settings.input_tokens) * (settings.cold_repeats + 1),
+            f"{len(settings.input_tokens)} prompt lengths × ({settings.cold_repeats} unique prompts + 1 exact repeat), one at a time.")
+        for target in config.targets:
+            window = effective_windows.get(target.name)
+            too_long = [length for length in settings.input_tokens
+                        if window is not None and length + settings.max_tokens > window["value"]]
+            if too_long:
+                warnings.append(
+                    f"Prompt processing speed: {', '.join(f'{length:,}' for length in too_long)}-token prompts plus the "
+                    f"{settings.max_tokens}-token output cap may exceed the {target.name} server's {window['value']:,}-token "
+                    "context window. Giraffe skips a length only if its prepared prompt plus the output cap exceeds the window.")
 
     load_plan = load_time_plan(config.load_test) if "load" in selected else {}
     load_warnings = []
@@ -1543,6 +1556,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     sample_counts = {}
     if "prefix" in selected:
         sample_counts["prefix.repeats (excluding first use)"] = config.prefix.repeats - 1
+    if "prefill" in selected:
+        minimum = config.effective_check("prefill")["limits"]["min_samples"]
+        if config.prefill.cold_repeats < minimum:
+            warnings.append(f"{CATALOGUE_NAMES['prefill']}: prefill.cold_repeats={config.prefill.cold_repeats:,} is below "
+                            f"min_samples={minimum:,}; each median rests on fewer samples.")
     if "consistency" in selected:
         if config.consistency.logprobs:
             sample_counts["consistency.logprob measured samples"] = config.consistency.repetitions * corpus_width(config.consistency)
@@ -1610,7 +1628,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
             return "request_pack.cases"
         if identifier == "gateway_access":
             return "gateway_access.cases"
-        if identifier in {"prefix", "sessions", "consistency"} | SHARED_BASELINE_EXCLUDED_WORKLOADS:
+        if identifier in {"prefix", "prefill", "sessions", "consistency"} | SHARED_BASELINE_EXCLUDED_WORKLOADS:
             return identifier
         if identifier == "tools":
             return "tool_checks"

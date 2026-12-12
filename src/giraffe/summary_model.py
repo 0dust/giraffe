@@ -69,7 +69,7 @@ class PerformanceBlock:
 
 @dataclass(frozen=True)
 class ExtraSection:
-    kind: str  # gateway_policy, gateway_attribution, gateway_access, multi_user or baseline
+    kind: str  # gateway_policy, gateway_attribution, gateway_access, multi_user, prefill or baseline
     target: str
     data: Any
 
@@ -447,6 +447,8 @@ def _sections(report: RunReport) -> list[ExtraSection]:
             sections.append(ExtraSection("gateway_access", check.target, policy))
         if check.id == "multi_user" and (users := check.metrics.get("multi_user")):
             sections.append(ExtraSection("multi_user", check.target, users))
+        if check.id == "prefill" and (prefill := check.metrics.get("prefill")):
+            sections.append(ExtraSection("prefill", check.target, prefill))
     if report.baseline:
         sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report),
                                                       "targets": report.baseline.get("targets", [])}))

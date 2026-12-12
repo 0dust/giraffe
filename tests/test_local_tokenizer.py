@@ -167,6 +167,52 @@ async def test_target_preparation_budget_prevents_additional_workers(monkeypatch
     assert result["status"] == "unavailable" and "target budget" in result["reason"]
 
 
+@pytest.mark.realtime(reason="worker start timeout timer is created, then the fake start fails at once")
+@pytest.mark.parametrize(("exhausted", "open_pool"), [("prefill", None), (None, "prefill")])
+async def test_prefill_preparation_allowance_is_separate_from_the_target_budget(monkeypatch, exhausted, open_pool):
+    class Started(Exception):
+        pass
+    async def start(_):
+        raise Started
+    monkeypatch.setattr(sizing, "_start_worker", start)
+    run, target, _ = run_and_target()
+    target.tokenizer = "explicit/model"
+    pool = target.name if exhausted is None else (target.name, exhausted)
+    run._tokenizer_preparation_seconds = {pool: sizing.TARGET_PREPARATION_TIMEOUT_SECONDS}
+    result = await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=exhausted)
+    name = "target" if exhausted is None else "prefill preparation"
+    assert result["status"] == "unavailable" and f"20s {name} budget" in result["reason"]
+    # The other pool still has its full allowance and starts a worker.
+    with pytest.raises(Started):
+        await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=open_pool)
+
+
+@pytest.mark.realtime(reason="the per-call preparation timeout uses a short real timer")
+@pytest.mark.parametrize(("timed_out", "other"), [("prefill", None), (None, "prefill")])
+async def test_per_call_timeout_under_an_allowance_leaves_the_default_pool(monkeypatch, timed_out, other):
+    class Started(Exception):
+        pass
+    async def hung(_):
+        await asyncio.sleep(60)
+    monkeypatch.setattr(sizing, "_start_worker", hung)
+    monkeypatch.setattr(sizing, "PREPARATION_TIMEOUT_SECONDS", .05)
+    run, target, _ = run_and_target()
+    target.tokenizer = "explicit/model"
+    result = await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=timed_out)
+    assert "exceeded 0.05s" in result["reason"]
+    async def start(_):
+        raise Started
+    monkeypatch.setattr(sizing, "_start_worker", start)
+    # The same pool stays blocked either way.
+    assert "exceeded 0.05s" in (await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=timed_out))["reason"]
+    if timed_out:
+        # A long prefill prompt's timeout does not make the tokenizer unavailable to the other checks.
+        with pytest.raises(Started):
+            await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=other)
+    else:
+        assert "exceeded 0.05s" in (await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=other))["reason"]
+
+
 async def test_stop_during_preparation_kills_worker_and_finishes_progress(monkeypatch):
     spawned = asyncio.Event()
     workers = []

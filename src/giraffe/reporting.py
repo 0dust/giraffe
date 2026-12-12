@@ -16,6 +16,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+import statistics
 import tempfile
 from typing import Any
 from urllib.parse import SplitResult
@@ -632,6 +633,19 @@ def _timing_quality(report, target, records, metrics):
                    legacy_max_lag_ms=report.observations.get("generator_max_lag_ms", 0))
 
 
+def _client_delay_text(label, quality):
+    if quality["scope"] == "legacy_run_maximum":
+        delay = (f"{label} recorded a run-wide maximum client scheduling delay of "
+                 f"{quality['max_overlapping_lag_ms']:.0f} ms (threshold {quality['threshold_ms']:.0f} ms). "
+                 "Request-level overlap was not recorded; the legacy fallback conservatively qualifies all samples.")
+    else:
+        delay = (f"{label} client scheduling delay overlaps "
+                 f"{quality['affected_requests']}/{quality['total_requests']} requests for this metric "
+                 f"(maximum overlapping delay {quality['max_overlapping_lag_ms']:.0f} ms; "
+                 f"threshold {quality['threshold_ms']:.0f} ms).")
+    return delay + " Some waiting time may come from Giraffe, so endpoint timing attribution is uncertain."
+
+
 def _valid_completion(record: RequestRecord, check: str | None) -> bool:
     if check == "multi_user":
         return _user_valid_completion(record)
@@ -813,7 +827,7 @@ def _compare_metric(
         result["reason"] = f"Needs at least {minimum} measured samples in each run."
         return result
     higher_is_better = name in {"correctness_rate", "valid_completion_rate", "output_tokens_per_second",
-                               "generation_tokens_per_second"}
+                               "generation_tokens_per_second", "prefill_tokens_per_second"}
     direction = -1 if higher_is_better else 1
     threshold = rate_threshold if is_rate and rate_threshold is not None else threshold
     # Rates use percentage points, avoiding undefined percentages for a zero baseline error rate.
@@ -1789,6 +1803,117 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
             "reason": text, "evidence_ids": evidence}
 
 
+def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate_threshold):
+    """Compare cold prompt processing per length from the classifications stored at run time.
+
+    Cache-hit, server-wide and latest-request rows are shown in each run, never compared.
+    Error rate covers every planned unique prompt at a length, failed ones included; without a comparable rate
+    it can fail but never pass. First answer is compared only beside a comparable rate, and compares
+    only answered responses whose cache counts confirm a cold prompt; that cohort feeds its values, timing
+    quality, input-work check and evidence.
+    """
+    from .prefill import COLD, INPUT_TOKEN_TOLERANCE, first_answer_rows
+
+    checks = [next((check for check in run.checks if check.id == "prefill" and check.target == target), None)
+              for run in (report, baseline)]
+    if reasons or None in checks:
+        return []
+    summaries = [check.metrics.get("prefill") or {} for check in checks]
+
+    def cold_condition(summary, length):
+        return next((entry["conditions"][COLD] for entry in summary.get("lengths", [])
+                     if entry["requested_input_tokens"] == length), {})
+
+    def unique(run, length):
+        return [record for record in run.requests if record.target == target and "prefill" in record.check_ids
+                and record.workload.get("prefill_length") == length and record.workload.get("planned_cache") == "unique"]
+
+    def shapes(records):
+        counts = Counter((r.fixture_id, r.input_chars, r.requested_max_tokens, r.stream) for r in records)
+        return {shape: Fraction(count, len(records)) for shape, count in counts.items()}
+
+    def rate(record):
+        return record.prefill.processed_tokens / (record.prefill.duration_ms / 1000)
+
+    def input_work_changed(current, old):
+        """Median input and newly processed tokens must agree within the prefill tolerance, independent of speed."""
+        if not current or not old:
+            return False  # No samples on one side: that row is already inconclusive for that.
+        for count in (lambda r: r.input_tokens, lambda r: r.prefill and r.prefill.processed_tokens):
+            medians = [statistics.median(values) if (values := [count(r) for r in records]) and None not in values else None
+                       for records in (current, old)]
+            if None in medians or not medians[1] or abs(medians[0] - medians[1]) > INPUT_TOKEN_TOLERANCE * medians[1]:
+                return True
+        return False
+
+    rows = []
+    lengths = sorted({entry["requested_input_tokens"] for summary in summaries for entry in summary.get("lengths", [])})
+    for length in lengths:
+        scenario, label = f"prefill_cold_{length}", f"Cold · {length:,} tokens"
+        cohorts = unique(report, length), unique(baseline, length)
+        if not all(cohorts) or shapes(cohorts[0]) != shapes(cohorts[1]):
+            rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
+                         "status": "inconclusive", "reason": "Missing or different request shapes or proportions.",
+                         "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
+                         "evidence_ids": [record.id for record in cohorts[0]]})
+            continue
+        defined = [[r for r in cohort if r.workload.get("prefill_definition") == summary.get("definition", {}).get("id")]
+                   for cohort, summary in zip(cohorts, summaries)]
+        cold = [[r for r in records if r.workload.get("prefill_condition") == COLD] for records in defined]
+        answered = [first_answer_rows(records, COLD, verified=True) for records in defined]
+        conditions = [cold_condition(summary, length) for summary in summaries]
+        definition_changed = (summaries[0].get("definition") != summaries[1].get("definition")
+                              or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
+        values = {
+            "prefill_tokens_per_second": [[rate(r) for r in records] for records in cold],
+            "first_output_ms": [[r.first_output_ms for r in records] for records in answered],
+            "error_rate": [_metric_values(records, check="prefill")["error_rate"] for records in cohorts],
+        }
+        rate_status = None
+        for metric, (current, old) in values.items():
+            if not current and not old:
+                continue
+            row = _compare_metric(metric, current, old, minimum, threshold, rate_threshold=rate_threshold)
+            warnings = []
+            initial_uncertainty = row["reason"] if row["status"] == "inconclusive" else None
+            if (metric != "prefill_tokens_per_second" and rate_status not in {"pass", "fail"}
+                    and not (metric == "error_rate" and row["status"] == "fail")):
+                # Errors and first answers alone do not establish a passing prompt processing comparison;
+                # a higher error rate fails on its own, since failed prompts are what remove the rate samples.
+                warnings.append({"code": "prefill_rate_not_comparable",
+                                 "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
+            if metric != "error_rate":
+                if definition_changed:
+                    warnings.append({"code": "measurement_definition_changed", "message": (
+                        "The prefill definition, source, scope or cold-sample availability differs between the runs.")})
+                if input_work_changed(*(answered if metric == "first_output_ms" else cold)):
+                    warnings.append({"code": "input_work_changed", "message": (
+                        f"Engine-reported input or newly processed tokens differ by more than {INPUT_TOKEN_TOLERANCE:.0%}; "
+                        "timing is not like-for-like.")})
+                if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
+                    warnings.append({"code": "timing_version",
+                                     "message": "Client timing measurement boundaries differ; rerun the baseline."})
+            if metric == "first_output_ms":
+                # Client-observed time; the engine rate row does not depend on client scheduling.
+                row["timing_quality"] = quality = {
+                    label: _timing_quality(run, target, records, ("first_output_ms",))
+                    for label, run, records in (("Current", report, answered[0]), ("Baseline", baseline, answered[1]))}
+                warnings.extend({"code": "client_delayed", "message": _client_delay_text(label, q)}
+                                for label, q in quality.items() if q["status"] == "client_delayed")
+            if warnings:
+                row["status"] = "inconclusive"
+                if initial_uncertainty:
+                    warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
+                row["reason"] = " ".join(warning["message"] for warning in warnings)
+            if metric == "prefill_tokens_per_second":
+                rate_status = row["status"]  # final status, after definition and input-work warnings
+            evidence = {"error_rate": cohorts[0], "first_output_ms": answered[0]}.get(metric, cold[0])
+            row.update(check="prefill", scenario=scenario, scenario_label=label, warnings=warnings,
+                       evidence_ids=[record.id for record in evidence])
+            rows.append(row)
+    return rows
+
+
 def _compare_user_delivery(report, baseline, target, reasons, threshold, slot_changes, *, details=None):
     current, previous = _user_measurements(report, target), _user_measurements(baseline, target)
     rows, incomplete = [], []
@@ -2406,6 +2531,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         user_rows, user_reasons = _compare_user_delivery(
             report, baseline, name, target_reasons, threshold, slot_changes, details=user_details)
         rows.extend(user_rows)
+        rows.extend(_compare_prefill(report, baseline, name, target_reasons, minimum, threshold, rate_threshold))
         qualified_user_probes = {row["scenario"] for row in user_rows if row.get("timing_exposure_qualified")}
         # Optional observations and checks without inference/acceptance cohorts
         # do not participate in baseline verdicts or sample-collection guidance.
@@ -2605,24 +2731,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                     warn("load_not_delivered", message, preserve_failure=label == "Current")
                         quality = {"Current": _timing_quality(report, name, current_samples, (timing_metric,)),
                                    "Baseline": _timing_quality(baseline, name, old_samples, (timing_metric,))}
-                        delayed_runs = [label for label, item in quality.items() if item["status"] == "client_delayed"]
                         row["timing_quality"] = quality
-                        if delayed_runs:
-                            for label in delayed_runs:
-                                q = quality[label]
-                                if q["scope"] == "legacy_run_maximum":
-                                    delay = (f"{label} recorded a run-wide maximum client scheduling delay of "
-                                             f"{q['max_overlapping_lag_ms']:.0f} ms "
-                                             f"(threshold {q['threshold_ms']:.0f} ms). "
-                                             "Request-level overlap was not recorded; the legacy fallback "
-                                             "conservatively qualifies all samples.")
-                                else:
-                                    delay = (f"{label} client scheduling delay overlaps "
-                                             f"{q['affected_requests']}/{q['total_requests']} requests for this metric "
-                                             f"(maximum overlapping delay {q['max_overlapping_lag_ms']:.0f} ms; "
-                                             f"threshold {q['threshold_ms']:.0f} ms).")
-                                warn("client_delayed", delay + " Some waiting time may come from Giraffe, "
-                                     "so endpoint timing attribution is uncertain.")
+                        for label, q in quality.items():
+                            if q["status"] == "client_delayed":
+                                warn("client_delayed", _client_delay_text(label, q))
                         if check == "load" and timing_metric in {"latency_ms", "first_output_ms"}:
                             completed_counts = [sum(request_outcome(r) == "ok" for r in cohort)
                                                 for cohort in (current_records, old_records)]
@@ -3350,8 +3462,9 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "max_stream_gap_p95_ms": "Longest pause per response · p95",
               "output_tokens_per_second": "Output rate, including initial wait",
               "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
-              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome"}
-    core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
+              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome",
+              "prefill_tokens_per_second": "Prefill rate"}
+    core_metrics = ["prefill_tokens_per_second", "correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
     # Checks that reuse one request sample record the same measurement; merge them like other scopes.
     scope_fields = {"check", "scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
@@ -3404,7 +3517,9 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
             severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
             empty = display["baseline"] == display["current"] == "Not recorded"
-            priority = (display["verdict"] == "Observed result", empty, severity, not changed,
+            # Prefill rate is that check's headline: shown even when it did not move.
+            priority = (display["verdict"] == "Observed result", empty, severity,
+                        not changed and metric != "prefill_tokens_per_second",
                         core_metrics.index(metric) if metric in core_metrics else len(core_metrics))
             evidence = json.dumps({name: value for name, value in row.items()
                                    if name not in scope_fields}, sort_keys=True)

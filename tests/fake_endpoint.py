@@ -73,7 +73,12 @@ class _Scenario:
         endpoint = self.endpoint
         if path == "/metrics":
             endpoint.metrics_reads += 1
-            content = endpoint.metrics_text.encode()
+            text = endpoint.metrics_text
+            if endpoint.timings is not None and endpoint.timings.get("metrics"):
+                text = (f"llamacpp:prompt_tokens_total {endpoint.prompt_tokens_total}\n"
+                        f"llamacpp:prompt_seconds_total {endpoint.prompt_seconds_total}\n"
+                        "llamacpp:requests_processing 0\nllamacpp:requests_deferred 0\n")
+            content = text.encode()
             yield _head(endpoint.metrics_status, [("Content-Type", "text/plain"), ("Content-Length", str(len(content)))])
             yield ("data", content)
             return
@@ -307,6 +312,11 @@ class _Scenario:
         prompt = "\n".join(message.get("content") or "" for message in payload["messages"])
         applies = endpoint.fault_contains is None or endpoint.fault_contains in prompt
         mode = endpoint.mode if applies else "healthy"
+        if (endpoint.timings is not None and (window := endpoint.timings.get("context"))
+                and len(endpoint._prompt_tokens(prompt)) > window):
+            yield from self._json(400, {"error": {"code": 400, "type": "exceed_context_size_error",
+                                                  "message": "the request exceeds the available context size, try increasing it"}})
+            return
         if mode == "http_error":
             yield from self._json(503, {"error": {"message": "seeded unavailable response"}})
             return
@@ -363,6 +373,10 @@ class _Scenario:
         usage = {"prompt_tokens": len(prompt.split()) + 8, "completion_tokens": len(pieces)}
         if endpoint.cached_tokens is not None:
             usage["prompt_tokens_details"] = {"cached_tokens": endpoint.cached_tokens}
+        timing = endpoint._prefill_timings(prompt) if endpoint.timings is not None else {}
+        if timing:
+            usage["prompt_tokens"] = timing["timings"]["prompt_n"] + timing["timings"]["cache_n"]
+            usage["prompt_tokens_details"] = {"cached_tokens": timing["timings"]["cache_n"]}
         yield ("wait", endpoint.first_token_delay)
         if not payload.get("stream"):
             yield from self._json(200, {
@@ -370,7 +384,7 @@ class _Scenario:
                 "model": payload["model"],
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": output},
                              "finish_reason": finish}],
-                **({} if endpoint.omit_usage else {"usage": usage}),
+                **({} if endpoint.omit_usage else {"usage": usage}), **timing,
             })
             return
         yield _head(200, [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("Connection", "close")])
@@ -393,7 +407,7 @@ class _Scenario:
             extra = {"usage": {**usage, "completion_tokens": index}} if continuous and include_usage and not endpoint.omit_usage else {}
             yield from event({"content": piece}, **extra)
             yield ("wait", endpoint.chunk_delay)
-        yield from event({}, finish, **({} if endpoint.omit_usage else {"usage": usage}))
+        yield from event({}, finish, **({} if endpoint.omit_usage else {"usage": usage}), **timing)
         if mode != "truncated":
             yield ("data", b"data: [DONE]\n\n")
 
@@ -411,7 +425,15 @@ class FakeEndpoint:
         cached_tokens: int | None = None,
         omit_usage: bool = False,
         response_delay=None,
+        timings: dict[str, Any] | None = None,
     ):
+        # llama.cpp-style response timings: {"preamble": template tokens shared by every
+        # prompt, "ms_per_token": prompt cost, optional "build", "rate_skew", "metrics", "chars_per_token",
+        # "context" (tokens; longer prompts get llama-server's context-size 400)}.
+        self.timings = timings
+        self._previous_tokens: list[str] = []
+        self.prompt_tokens_total = 0
+        self.prompt_seconds_total = 0.
         self.omit_usage = omit_usage
         self.cached_tokens = cached_tokens
         self.response_delay = response_delay
@@ -452,6 +474,33 @@ class FakeEndpoint:
 
     def _now(self) -> float:
         return time.monotonic()
+
+    def _prompt_tokens(self, prompt: str) -> list[str]:
+        width = self.timings.get("chars_per_token", 4)
+        return ["<tpl>"] * self.timings.get("preamble", 30) + [prompt[i:i + width] for i in range(0, len(prompt), width)]
+
+    def _prefill_timings(self, prompt: str) -> dict[str, Any]:
+        """Four characters per token after a fixed template preamble; reuse is the
+        longest common token prefix with the previous prompt, as one llama.cpp slot."""
+        settings = self.timings
+        tokens = self._prompt_tokens(prompt)
+        with self._lock:
+            reused = 0
+            for left, right in zip(tokens, self._previous_tokens):
+                if left != right:
+                    break
+                reused += 1
+            self._previous_tokens = tokens
+            cached = min(reused, len(tokens) - 1)
+            processed = len(tokens) - cached
+            milliseconds = processed * settings.get("ms_per_token", .05)
+            self.prompt_tokens_total += processed
+            self.prompt_seconds_total += milliseconds / 1000
+        rate = processed / (milliseconds / 1000) * settings.get("rate_skew", 1)
+        return {"system_fingerprint": settings.get("build", "b9999-0123abc"),
+                "timings": {"cache_n": cached, "prompt_n": processed, "prompt_ms": milliseconds,
+                            "prompt_per_token_ms": milliseconds / processed, "prompt_per_second": rate,
+                            "predicted_n": 1, "predicted_ms": 1.0, "predicted_per_second": 1000.0}}
 
     def _stopped(self) -> bool:
         return self._stop.is_set()

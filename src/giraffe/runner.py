@@ -88,6 +88,8 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
     versions = {}
     if "prefix" in config.checks and config.prefix:
         versions["prefix"] = WORKLOAD_VERSIONS["prefix"]
+    if "prefill" in config.checks and config.prefill:
+        versions["prefill"] = WORKLOAD_VERSIONS["prefill"]
     if "consistency" in config.checks and config.consistency and config.consistency.logprobs is None:
         versions["consistency"] = WORKLOAD_VERSIONS["consistency"]
     workload_identity = {"workload_versions": versions, "settings": workload_settings}
@@ -233,6 +235,11 @@ def _stress(scenario):
                             "cancellation_probe", "cancellation_baseline"})
 
 
+def _timeout_exempt(scenario):
+    # Response timeouts on stress traffic and long prefill prompts are not serving errors or endpoint failures.
+    return _stress(scenario) or scenario.startswith(("prefill_cold_", "prefill_cache_hit_"))
+
+
 def _ordinary_rate_limit_scope(scenario: str) -> bool:
     return (not _stress(scenario) and not scenario.startswith(("scale_down_", "backend_cancel_"))
             and scenario not in {"readiness", "performance_evidence_probe", "deadline_probe", "pack_loaded"})
@@ -251,7 +258,7 @@ def _serving_failure(record, scenario):
             and outcome == "failed" and (record.http_status is None or record.http_status < 400)
             and record.error_code == rc.NO_ANSWER_OUTPUT):
         return False
-    if _stress(scenario) and (outcome == "timeout" or _context_rejection(record)):
+    if _timeout_exempt(scenario) and (outcome == "timeout" or _context_rejection(record)):
         return False
     return True
 
@@ -1548,7 +1555,7 @@ class _Run:
                         and (record.response_body_bytes or record.chunks or record.output or record.reasoning)):
                     self.endpoint_response(target.name)
                 if (token is not None and not readiness and not evidence_probe and record.http_status != 429
-                        and no_response_failure(record, include_timeouts=not _stress(spec.scenario))
+                        and no_response_failure(record, include_timeouts=not _timeout_exempt(spec.scenario))
                         and not intentional and timeout_override is None
                         and deadline_override is None and spec.cancel_after_ms is None
                         and spec.cancel_after_chunks is None and not self.stop.is_set()
@@ -1562,7 +1569,7 @@ class _Run:
                             record.error, record.error_code, record.exception_class = (
                                 self.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
                         self.mark_unfinished(target.name, _scenario_checks(spec))
-                budget_only = bool(set(spec.check_ids) & {"prefix", "sessions", "tools"}) and reasoning_budget(record)
+                budget_only = bool(set(spec.check_ids) & {"prefix", "prefill", "sessions", "tools"}) and reasoning_budget(record)
                 if rate_limit_control and not observes_headers and record.http_status is not None:
                     observe_http_status(record.http_status, record.retry_after_seconds)
                 if request_outcome(record) == "not_dispatched" and not readiness:
@@ -3348,7 +3355,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
         check.remediation = {"action": "review_check", "check": check.id, "code": reason or check.status}
     if check.status == "blocked" and summary.startswith("Internal error in Giraffe ("):
         return summary
-    if check.id == "gateway_access":
+    if check.id in {"gateway_access", "prefill"}:
+        # Prompt processing speed states per-length facts; no remedy is inferred from them.
         return summary
     answer_failed = False
     reason = metrics.get("reason_code")
