@@ -2605,8 +2605,8 @@ def _followup_facts(records: list[RequestRecord], failures: list[dict], backend:
             "delay": {"baseline_first_output_ms": before, "followup_first_output_ms": after,
                       "threshold_ms": threshold, "delayed": delayed},
             "replies_received": sum(outcome in {"ok", "budget_exhausted"} for outcome in outcomes.values()),
-            # The hint counts unsent follow-ups as attempted; the label and the pass default go by those sent.
-            "replies_sent": len(followups), "replies_attempted": len(followups) + max(planned - len(probes), 0) + unsent,
+            # Missing follow-ups affect coverage, but only recorded attempts belong in the reply count.
+            "replies_attempted": len(followups),
             "copy_attempted": len(probes),
             "copy_correct": sum(r.score is True for r in probes), "copy_scored": sum(r.score is not None for r in probes),
             "copy_cause": (next(iter(kinds)) if len(kinds) == 1 else "mixed") if kinds else None,
@@ -2619,10 +2619,10 @@ def _followup_result(found: dict) -> dict:
     Status is the worst fact (capped at inconclusive without streaming); the label names the reply and the copy
     score; the summary names every present fact once, most severe first.
     """
-    facts, sent = found["facts"], found["replies_sent"]
+    facts, attempted = found["facts"], found["replies_attempted"]
     worst = min((contribution for contribution, _ in facts.values()), key=_SEVERITY.get, default=None)
     status = ("inconclusive" if worst == "fail" and "no_stream" in facts else
-              worst or ("pass" if sent else "inconclusive"))
+              worst or ("pass" if attempted else "inconclusive"))
     correct, scored, probes = found["copy_correct"], found["copy_scored"], found["copy_attempted"]
     reply = next((text for codes, text in _REPLY_PARTS if facts.keys() & set(codes)), "Reply received")
     copy = ("copy score failed" if scored > correct else "copy score passed" if scored == probes > 0 else
@@ -2632,7 +2632,7 @@ def _followup_result(found: dict) -> dict:
         clauses = ["follow-up replies received", *(clauses or [f"{correct} of {scored} answers correct"])]
     summary = "; ".join(clauses) or "no follow-up request was sent after cancellation"
     return {"title": "Follow-up answer", "status": status,
-            "label": f"{reply}, {copy}" if sent else "No follow-up sent",
+            "label": f"{reply}, {copy}" if attempted else "No follow-up sent",
             "summary": _sentence(summary), "facts": list(facts),
             **{key: found[key] for key in ("replies_received", "replies_attempted", "copy_correct", "copy_scored",
                                            "copy_cause", "evidence_ids")}}
@@ -3114,6 +3114,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 status, summary, cause = "inconclusive", _FOLLOWUP_BUDGET, "reasoning_budget"
             elif status == "pass" and backend["status"] in {"inconclusive", "blocked"}:
                 status, summary, cause = backend["status"], backend["summary"], "backend_unverified"
+                # Use the run's stop guidance when only the follow-up was cut short after verified aborts.
+                if (server_stop["status"] == "pass" and "backend_unsent" in facts and "cancel_caused_miss" not in facts
+                        and run.reason and check_id in run.unfinished[target.name]):
+                    metrics["reason_code"] = "unfinished"
             elif status == "pass" and backend["status"] == "pass":
                 summary = cancellation_pass(metrics, "pass")
                 if server_stop["status"] != "pass":

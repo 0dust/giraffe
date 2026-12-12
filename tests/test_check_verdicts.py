@@ -109,8 +109,8 @@ def test_mixed_fixtures_report_each_fixture_with_its_own_evidence():
     failures = [row("a", 3, 3, 3, 3), row("b", 0, 0, 2, 2)]
     head, _ = answer_verdict("cancellation", "mixed", failures, records, {}, Limits(), PASSED, [])
     assert head == ("Cancellation checks passed; answers went wrong with cancellation: the model answered a wrong in 3 of 3 "
-                    "(refused ×3), and also before any cancellation (3 of 3); b wrong in 2 of 2, never ran without "
-                    "cancellation.")
+                    "(refused ×3), and also before any cancellation (3 of 3); b wrong in 2 of 2, "
+                    "no comparable scored answer before cancellation.")
     remedy = answer_remedy("cancellation", "mixed", misses(records), failures)
     assert remedy.startswith("send one failing b prompt on its own")
 

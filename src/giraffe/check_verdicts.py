@@ -214,6 +214,8 @@ def _row_text(group: str, row: dict, miss: dict | None, scope: str, condition: s
     if group == "condition":
         return (f"{wrong}, but right before it ({row['control_scored']} of {row['control_scored']})"
                 if not row["control_failed"] else f"{wrong}, versus {before} before it")
+    if condition == CONDITION["cancellation"]:
+        return f"{wrong}, no comparable scored answer before cancellation"
     return f"{wrong}, never ran without {condition}"
 
 

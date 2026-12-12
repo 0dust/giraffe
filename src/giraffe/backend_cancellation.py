@@ -225,7 +225,7 @@ async def exercise(run, target, client, fixtures) -> None:
         if followup is None:
             probe["followup_unsent"] = True
             if probe["status"] != "fail":
-                probe.update(status="inconclusive", reason="Follow-up did not fit within the run budget.")
+                probe.update(status="inconclusive", reason="The run stopped before the backend follow-up was sent.")
             break
     statuses = [probe["status"] for probe in evidence["probes"]]
     if "fail" in statuses:
@@ -235,6 +235,11 @@ async def exercise(run, target, client, fixtures) -> None:
                    if runtime == "ollama" else
                    "Every probe has a matching terminal abort within the cleanup deadline; follow-ups succeeded.")
         evidence.update(status="pass", summary=summary)
+    elif server_stop_result(evidence)["status"] == "pass":
+        # Native aborts were confirmed for every probe. Only follow-up inference remains unverified.
+        missing = any(probe.get("followup_unsent") for probe in evidence["probes"])
+        evidence["summary"] = "The server stopped every cancelled request. " + (
+            "A backend follow-up was not sent." if missing else "Follow-up inference is unverified.")
     else:
         evidence["summary"] = "Backend cancellation is unverified for one or more probes; inspect runtime evidence."
     run.emit("scenario_completed", target.name, "backend_cancel", status=evidence["status"])

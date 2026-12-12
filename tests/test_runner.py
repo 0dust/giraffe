@@ -1600,26 +1600,34 @@ def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followu
     run_virtual(monkeypatch, scenario())
 
 
-def test_warmup_sent_with_another_output_cap_is_no_control_for_the_followups(client, monkeypatch):
-    """A 1-token warm-up miss must not excuse a follow-up miss whose same-cap baseline was right."""
+@pytest.mark.parametrize("fixture_id", ["short.code.v2", "short.copy.v2"])
+def test_warmup_sent_with_another_output_cap_is_no_control_for_the_followups(client, monkeypatch, fixture_id):
+    """Only short.code has a same-cap baseline. Both fixtures ran in warm-up with a different cap."""
     async def scenario():
         original = client.execute
 
         async def short_warmup_and_wrong_followup(self, spec, **kwargs):
             result = await original(self, spec, **kwargs)
-            if (spec.scenario == "warm" or spec.scenario == "cancellation_probe") and spec.fixture_id == "short.code.v2":
+            if spec.scenario in {"warm", "cancellation_probe"} and spec.fixture_id == fixture_id:
                 result.output = "Wrong answer"
             return result
 
         monkeypatch.setattr(client, "execute", short_warmup_and_wrong_followup)
         report = await runner.run_suite(config(checks=["serving", "cancellation"], test_options={
             "serving": {"max_output_tokens": 1}, "cancellation": {"max_output_tokens": 128}}))
-        caps = {r.scenario: r.requested_max_tokens for r in report.requests if r.fixture_id == "short.code.v2"}
-        assert caps["warm"] != caps["cancellation_probe"] == caps["cancellation_baseline"]
+        caps = {r.scenario: r.requested_max_tokens for r in report.requests if r.fixture_id == fixture_id}
+        assert caps["warm"] != caps["cancellation_probe"]
         result = check(report, "cancellation")
-        row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
-        assert row["control_scored"] and not row["control_failed"]
-        assert result.status == "fail" and result.metrics["answer_verdict"]["kind"] == "condition"
+        if fixture_id == "short.code.v2":
+            assert caps["cancellation_probe"] == caps["cancellation_baseline"]
+            row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == fixture_id)
+            assert row["control_scored"] and not row["control_failed"]
+            assert result.status == "fail" and result.metrics["answer_verdict"]["kind"] == "condition"
+        else:
+            assert "cancellation_baseline" not in caps
+            followup = result.metrics["cancellation_results"]["followup"]
+            assert result.status == "pass" and followup["copy_cause"] == "uncontrolled"
+            assert "short.copy.v2 wrong in 1 of 1, no comparable scored answer before cancellation" in followup["summary"]
 
     run_virtual(monkeypatch, scenario())
 
@@ -1643,6 +1651,7 @@ def test_followup_request_failure_fails_cancellation(client, monkeypatch, fault)
         followup = result.metrics["cancellation_results"]["followup"]
         assert result.status == "fail" and result.metrics["mechanism_cause"] == "followup_failed"
         assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed, no scored answer"
+        assert (followup["replies_received"], followup["replies_attempted"]) == (0, 2)
 
     run_virtual(monkeypatch, scenario())
 
@@ -1723,7 +1732,7 @@ FOLLOWUP_FACTS = {
     "delayed": ("inconclusive", "delayed after cancellation"),
     "no_compare": ("inconclusive", "could not be compared with a pre-cancellation baseline"),
     "baseline_budget": ("inconclusive", "pre-cancellation baseline's output budget"),
-    "other_miss": (None, "never ran without cancellation"),
+    "other_miss": (None, "no comparable scored answer before cancellation"),
     "no_stream": (None, "client cancellation requires streaming"),
 }
 # Pairs that cannot co-occur: a delay needs both first outputs, which no_compare and a budget-spent baseline lack;
@@ -1868,8 +1877,8 @@ def test_followup_row_and_check_agree_for_every_fact_and_pair(client, monkeypatc
             # A cancellation-caused miss leads over unscored answers with the condition verdict, as on main.
             "(f) condition verdict": ("Cancellation worked; answers went wrong" in result.summary) == (
                 "cancel_caused_miss" in present and cause is None and "no_stream" not in present),
-            "(g) hint": row["replies_attempted"] == len([r for r in run.records if r.scenario in {
-                "cancellation_probe", "backend_cancel_followup"}]) + len(present & {"client_unsent", "backend_unsent"}),
+            "(g) hint": row["replies_attempted"] == sum(
+                r.scenario in {"cancellation_probe", "backend_cancel_followup"} for r in run.records),
             # Fixture ids are never capitalised; a leading sentence word is.
             "(g) casing": row["summary"].startswith("short.") or row["summary"][:1] == row["summary"][:1].upper(),
             "(f) unfinished": (result.metrics.get("reason_code") == "unfinished") == (
@@ -1936,10 +1945,11 @@ def test_followup_row_names_each_fault_once_and_only_its_own(client, monkeypatch
         if fault == "no_probe_sent":  # No follow-up left the client: the missing comparison needs no clause.
             assert row["label"] == "No follow-up sent" and row["facts"] == ["client_unsent", "no_compare"]
             assert row["summary"] == "2 of 2 client follow-ups were not sent."
-            assert (row["replies_received"], row["replies_attempted"]) == (0, 2)
-        if fault == "probe_unsent":  # The hint counts the unsent follow-up next to its label.
+            assert (row["replies_received"], row["replies_attempted"]) == (0, 0)
+        if fault == "probe_unsent":  # Missing probes affect coverage, but only attempts count toward replies.
             assert row["label"] == "Some follow-ups not completed, copy score passed"
-            assert (row["replies_received"], row["replies_attempted"]) == (1, 2)
+            assert row["summary"] == "1 of 2 client follow-ups were not sent."
+            assert (row["replies_received"], row["replies_attempted"]) == (1, 1)
             assert result.metrics["reason_code"] == "unfinished"
         if fault == "stop_budget":  # The stop fixture's budget is the check's own limit, not a follow-up fact.
             assert row["status"] == "pass" and row["facts"] == []

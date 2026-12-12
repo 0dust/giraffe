@@ -303,6 +303,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
     assert backend["probes"][0]["server_request_id"] == (
         None if mode in {"generation_error", "generation_timeout"} else "rid")
     assert check.evidence_ids
+    followup = check.metrics["cancellation_results"]["followup"]
     if mode in {"generation_error", "generation_timeout"}:
         assert backend["status"] == "fail"
         assert backend["probes"][0]["status"] == "fail"
@@ -313,35 +314,42 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert backend["status"] == "pass"
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
         # The only probe is short.code.v2, right in the baseline before cancellation: cancellation caused the miss.
-        followup = check.metrics["cancellation_results"]["followup"]
         assert followup["status"] == "fail" and followup["copy_cause"] == "condition"
         assert followup["label"] == "Reply received, copy score failed"
         assert "protocol failures" not in check.summary
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
-        followup = check.metrics["cancellation_results"]["followup"]
+        assert (followup["replies_received"], followup["replies_attempted"]) == (1, 2)
         assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed, copy score passed"
         assert followup["summary"] == "1 of 1 backend follow-up requests failed."
         assert check.metrics["mechanism_cause"] == "backend_failed"
-    if mode == "budget":  # The run budget ran out after the verified abort, before the backend follow-up.
+    if mode in {"budget", "budget_copy_miss", "late_budget"}:
         assert backend["probes"][0]["followup_unsent"]
-        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
-        followup = check.metrics["cancellation_results"]["followup"]
+        assert (followup["replies_received"], followup["replies_attempted"]) == (1, 1)
+        assert check.metrics["mechanism_cause"] == "backend_unverified"
         assert followup["status"] == "inconclusive"
+    if mode in {"budget", "budget_copy_miss"}:
+        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        assert "backend follow-up was not sent" in backend["summary"]
+        assert "Request budget reached" in check.summary and "enable streaming" not in check.summary
+        assert check.remediation["limit"] == "max_requests"
+    if mode == "late_budget":
+        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
+        assert "Backend cancellation is unverified" in backend["summary"]
+        assert "Request budget reached" not in check.summary
+    if mode == "budget":
         assert followup["label"] == "Some follow-ups not completed, copy score passed"
         assert followup["summary"] == "1 backend follow-up was not sent; inference after cancellation is unverified."
     if mode == "budget_copy_miss":  # Review round 3: the unsent follow-up and the model's miss are both shown.
-        assert backend["probes"][0]["followup_unsent"]
-        assert check.metrics["mechanism_cause"] == "backend_unverified"
-        followup = check.metrics["cancellation_results"]["followup"]
-        assert followup["status"] == "inconclusive" and followup["copy_cause"] == "model"
+        assert followup["copy_cause"] == "model"
         assert followup["label"] == "Some follow-ups not completed, copy score failed"
         assert followup["summary"].startswith("1 backend follow-up was not sent; inference after cancellation is "
                                               "unverified; the model answered short.code.v2 wrong")
     if mode == "followup_budget":
         assert backend["status"] == "inconclusive" and check.metrics["mechanism_cause"] == "reasoning_budget"
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
-        followup = check.metrics["cancellation_results"]["followup"]
+        assert (followup["replies_received"], followup["replies_attempted"]) == (2, 2)
+        assert "Follow-up inference is unverified" in backend["summary"]
         assert followup["status"] == "inconclusive" and followup["label"] == "Reply without an answer, copy score passed"
         assert followup["summary"] == "1 backend follow-up ran out of output budget before an answer."
     if mode == "late":
