@@ -252,7 +252,7 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
 
 
 def extra_section(summary: RunSummary, section: ExtraSection, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
-    """Title and depth-tagged lines of a gateway, multi-user or baseline section.
+    """Title and depth-tagged lines of an additional report section.
 
     ``detail=False`` leaves out multi-user per-conversation, per-turn and per-request listings (Markdown)."""
     if section.kind == "baseline":
@@ -260,6 +260,21 @@ def extra_section(summary: RunSummary, section: ExtraSection, *, detail: bool = 
     if section.kind == "multi_user":
         return _multi_user(section.data, section.target if summary.multi else "", detail=detail)
     return _SECTIONS[section.kind](section.data, section.target if summary.multi else "")
+
+
+def _response_warnings(data: dict, _target: str) -> tuple[str, list[SectionLine]]:
+    count = data["count"]
+    endings = [label for code, label in (("repeated_tail", "repeated text"),
+                                         ("excessive_whitespace", "excessive whitespace"))
+               if code in data["observed"]]
+    title = titled("Response warnings", f"{count} request{'s' if count != 1 else ''}")
+    subject = "The reply" if count == 1 else "Replies"
+    ending = ", ".join(endings) + " or both" if count > 1 and len(endings) > 1 else " and ".join(endings)
+    return title, [
+        (0, f"{subject} ended with {ending}. Reported tokens still count toward throughput. "
+            "These warnings do not affect scores."),
+        (0, "Select “Show flagged requests” in the report or look for response_warnings in report.json."),
+    ]
 
 
 def _gateway_policy(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
@@ -433,5 +448,6 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
 
 
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
+    "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
     "gateway_access": _gateway_access, "multi_user": _multi_user}

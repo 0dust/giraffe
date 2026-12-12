@@ -2338,6 +2338,9 @@ class GatewayResponseEvidence(PersistedModel):
     saturation_percent: float | None = Field(default=None, ge=0, le=100)
 
 
+ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -2345,6 +2348,8 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
+        if not self.response_warnings:
+            result.pop("response_warnings", None)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "error_code", "exception_class"):
             if getattr(self, name) is None:
@@ -2436,6 +2441,7 @@ class RequestRecord(PersistedModel):
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
+    response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None

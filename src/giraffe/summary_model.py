@@ -69,7 +69,7 @@ class PerformanceBlock:
 
 @dataclass(frozen=True)
 class ExtraSection:
-    kind: str  # gateway_policy, gateway_attribution, gateway_access, multi_user or baseline
+    kind: str  # response_warnings, gateway_policy, gateway_attribution, gateway_access, multi_user or baseline
     target: str
     data: Any
 
@@ -438,6 +438,14 @@ def _placement(report: RunReport, targets: list[str]) -> dict[str, dict]:
 
 def _sections(report: RunReport) -> list[ExtraSection]:
     sections = []
+    warned = 0
+    observed = set()
+    for record in report.requests:
+        if record.response_warnings:
+            warned += 1
+            observed.update(record.response_warnings)
+    if warned:
+        sections.append(ExtraSection("response_warnings", "", {"count": warned, "observed": observed}))
     for check in report.checks:
         if check.id == "gateway_policy" and (policy := check.metrics.get("gateway_policy")):
             sections.append(ExtraSection("gateway_policy", check.target, policy))

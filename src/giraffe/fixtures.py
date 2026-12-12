@@ -21,8 +21,8 @@ from pydantic import ValidationError as ModelValidationError
 from referencing.exceptions import Unresolvable
 
 from giraffe import reason_codes as rc
-from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec, RunConfig,
-                           ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
+from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec,
+                           ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
                            validated_json_schema)
 from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, bounded_json_tree,
                                 bounded_tool_schema)
@@ -931,6 +931,51 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
     return record.refused or bool(_REFUSAL_OPENING.match(answer))
 
 
+_MAX_REPEAT_WIDTH = 256
+_MIN_REPEATS = 8
+_MIN_REPEATED_CHARS = 64
+_MIN_TRAILING_BREAKS = 16
+
+
+def _repeated_tail(answer: str, end: int) -> bool:
+    # Work backwards so a cap partway through a phrase just rotates the
+    # pattern. Exact adjacent copies exclude changing list and table rows.
+    if len(answer) < _MIN_REPEATED_CHARS:
+        return False
+    # The final copy may include whitespace beyond the last nonblank character.
+    limit = min(_MAX_REPEAT_WIDTH, end // (_MIN_REPEATS - 1))
+    # Start with the shortest suffix containing a letter or digit. This skips
+    # runs made entirely of whitespace, separators or other formatting.
+    first = next((i for i in range(1, limit + 1) if answer[end - i].isalnum()), limit + 1)
+    for width in range(first, limit + 1):
+        if answer[end - 1] != answer[end - 1 - width]:
+            continue
+        copies = max(_MIN_REPEATS, (_MIN_REPEATED_CHARS + width - 1) // width)
+        pattern = answer[end - width:end]
+        # Count only trailing whitespace that continues this pattern. For
+        # repeated lines the newline rotates from its start to its end.
+        matched = 0
+        while matched < width and end + matched < len(answer) and answer[end + matched] == pattern[matched]:
+            matched += 1
+        if answer.endswith((pattern * copies)[matched:], 0, end):
+            return True
+    return False
+
+
+def _response_warnings(answer: str) -> list[ResponseWarning]:
+    end = len(answer.rstrip())
+    warnings: list[ResponseWarning] = []
+    if not end:
+        return warnings
+    if _repeated_tail(answer, end):
+        warnings.append("repeated_tail")
+    if len(answer) - end >= _MIN_TRAILING_BREAKS:
+        breaks = answer.count("\n", end) + answer.count("\r", end) - answer.count("\r\n", end)
+        if breaks >= _MIN_TRAILING_BREAKS:
+            warnings.append("excessive_whitespace")
+    return warnings
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -953,6 +998,9 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     answer, stripped, unclosed = final_answer(record.output)
     if stripped:
         record = record.model_copy(update={"reasoning_stripped": True})
+    if (record.valid and record.status == "completed" and record.finish_reason in {"stop", "length"}
+            and spec.identity is None and spec.scorer != "tool" and not record.tool_calls):
+        record.response_warnings = _response_warnings(answer)
     if spec.scorer == "none":
         return record.model_copy(update={"score": None, "score_message": "No semantic scorer."})
     if spec.scorer == "tool":

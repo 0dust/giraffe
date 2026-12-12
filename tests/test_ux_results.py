@@ -1238,6 +1238,57 @@ const requests=document.querySelector('.all-requests');assert(requests.open);ass
 """, dom=True)
 
 
+@pytest.mark.realtime(reason="executes report interaction tests in a Node subprocess")
+def test_response_warning_filter_and_inspection_with_compact_records():
+    run_render_checks(r"""
+(async()=>{
+const ordinary={id:'ordinary',target:'local',scenario:'generation',status:'completed',valid:true,finish_reason:'stop',elapsed_ms:5};
+const saved=report([check('generation','pass')],{requests:[ordinary],requests_compact:true});
+saved.manifest.config.retention='none';
+detail(saved);
+assert.equal(document.querySelector('[data-action="show-response-warnings"]'),null);
+const repeated={...ordinary,id:'repeated',response_warnings:['repeated_tail'],output_chars:288};
+const mixed={...ordinary,id:'mixed',response_warnings:['repeated_tail','excessive_whitespace'],finish_reason:'length',score:true};
+saved.requests.push(repeated,mixed);
+api=async path=>{
+  if(path.endsWith('/requests/repeated'))return {...repeated,output:''};
+  throw Error('Full record is in report.json');
+};
+chooseReportTab('performance');
+const show=document.querySelector('[data-action="show-response-warnings"]');
+assert.match(show.closest('section').textContent,/2 requests with response warnings/);
+runViewState.mosaicPage=2;
+await listeners.click({target:show,preventDefault(){}});
+assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.mosaicPage,0);
+const filter=document.querySelector('#all-requests-filter');
+assert.equal(filter.value,'response_warnings');assert.equal(document.activeElement,filter);
+assert(document.querySelector('.all-requests').open);
+assert.equal(document.querySelectorAll('.all-requests .request-spot').length,2);
+assert.equal(document.querySelector('.all-requests [data-request-id="ordinary"]'),null);
+const spot=document.querySelector('.all-requests [data-request-id="repeated"]');
+assert.match(spot.getAttribute('aria-label'),/Request 2 of 3.*Repeated text/);
+assert.equal(spot.getAttribute('data-state'),'inconclusive');
+assert.equal(document.querySelector('.all-requests [data-request-id="mixed"]').getAttribute('data-state'),'pass');
+const dialog=document.querySelector('#request-dialog');
+await openRequest('repeated');
+assert.match(dialog.textContent,/Request 2 of 3/);
+assert.match(dialog.textContent,/Repeated text/);assert.doesNotMatch(dialog.textContent,/Excessive whitespace/);
+assert.match(dialog.textContent,/Body not retained/);assert.match(dialog.textContent,/Answer unscored/);
+await openRequest('mixed');
+assert.equal(dialog.querySelector('#request-title').textContent,'Request summary');
+assert.equal(dialog.querySelector('.request-sent'),null);
+assert.match(dialog.textContent,/Full record is in report.json/);
+assert.match(dialog.textContent,/mixed/);assert.match(dialog.textContent,/completed/);assert.match(dialog.textContent,/length/);
+assert.match(dialog.textContent,/Repeated text/);assert.match(dialog.textContent,/Excessive whitespace/);
+dialog.close();
+filter.value='unscored';listeners.change({target:filter});
+assert.equal(document.querySelectorAll('.all-requests .request-spot').length,2);
+assert(document.querySelector('.all-requests [data-request-id="ordinary"]'));
+assert(document.querySelector('.all-requests [data-request-id="repeated"]'));
+})();
+""", dom=True)
+
+
 def test_old_reports_without_timeout_warning_observations_render_no_notice():
     run_render_checks(r"""
 for(const observations of [undefined,{}, {targets:{local:{}}}, {targets:{local:{timeout_warnings:[]}}}]){

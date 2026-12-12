@@ -477,6 +477,11 @@ def _window_summary(report, target, window, records, series, observation):
         ("length_capped", "Length-capped replies", lambda r: r.finish_reason == "length"),
         ("normal_finish", "Normally stopped replies", lambda r: r.finish_reason == "stop")):
         put(key, sum(map(predicate, population)), label, "requests")
+    # Legacy reports have no warning evidence, so surface recorded warnings only.
+    warned = sum(bool(r.response_warnings) for r in population)
+    if warned:
+        put("response_warnings", warned, "Requests with response warnings", "requests",
+            "Replies ending in repeated text or excessive whitespace, counted once per request")
     for key, label, check in (("structured_correctness", "Structured-output correctness", "json"), ("tool_correctness", "Tool-call correctness", "tools")):
         values = [r for r in scored if check in r.check_ids]
         put(key, sum(r.score is True for r in values)/len(values) if values else None,
@@ -566,7 +571,9 @@ def _window_summary(report, target, window, records, series, observation):
     _baseline_rows(report, target, window, population, put)
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
-        "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
+        "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish",
+                     *(("response_warnings",) if warned else ()),
+                     "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
         "token_accounting": ("input_tokens", "answer_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cached_share", "reasoning_tokens", "missing_usage"),
         "throughput_capacity": ("input_throughput", "completion_throughput", "total_throughput", "output_rate", "output_per_in_flight", "total_per_in_flight", "goodput", "knee", "highest_acceptable_rate"),
         "conversations": ("turn_latency", "turn_generation", "conversation_completion", "user_fairness", "workload_occupancy", "decode_interference", "response_interference", "recovery_ratios", "cancel_followup"),
