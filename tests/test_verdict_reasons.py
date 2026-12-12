@@ -1005,7 +1005,8 @@ def test_gateway_attribution_sentences_carry_their_labels():
     ("gateway_attribution.py", '        labels[:] = [rc.reason("attribution_mismatch", '
                                'mismatched_requests=totals["mismatched_requests"])]\n', "",
      "_assess writes a sentence without its label"),
-    ("runner.py", '        run.gateway_attribution_reasons[target.name] = [rc.reason("restart_not_ready")]\n', "",
+    ("runner.py", '        run.gateway_attribution_reasons[target.name] = rc.lead(\n'
+                  '            rc.reason("restart_not_ready"), [restart_reason] if restart_reason is not None else [])\n', "",
      "_deferred_attribution writes a sentence without its label"),
 ])
 def test_gateway_attribution_label_gate_bites(module, old, new, problem):
@@ -2427,6 +2428,15 @@ EXCEPT_REASONS = {
     ("backend_cancellation.py", "exercise", "unmapped_cause"): (1, "an untyped ValueError: a labelling gap (_violation)"),
     ("runner.py", "_restart", "time_limited"): (1, "a TimeoutError of a wait the run deadline bounded"),
     ("runner.py", "_restart", "restart_hook_failed"): (1, "a launch failure, or a wait the request timeout bounded"),
+    ("gateway_attribution.py", "_execute", "identity_credentials_unavailable"): (
+        1, "ValueError from identities.credential_headers / identity_headers: a credential reference that does not "
+           "resolve (reader or selected identity), the one failure those functions raise"),
+    ("gateway_attribution.py", "_execute", "reader_url_invalid"): (1, "httpx.InvalidURL from the spend-log reader"),
+    ("gateway_attribution.py", "_execute", "spend_log_collection_incomplete"): (
+        1, "any reader failure (HTTPError, OSError, TimeoutError, ValueError): the code states only that collection "
+           "did not complete, with its attempt count, and names no cause"),
+    ("runner.py", "_deferred_attribution", "internal_error"): (
+        1, "any unexpected exception from the deferred attribution phase: internal_error names no specific cause"),
 }
 # G-stopkind: (file, function, attribute): (count, why it is a run-level fact, not a per-target label).
 STOP_CAUSE_READS = {

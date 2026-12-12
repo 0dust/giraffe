@@ -337,7 +337,7 @@ async def _execute(run, target, client, *, deferred=False):
             observation.update(state=states.GATEWAY_ATTRIBUTION_UNVERIFIED, planned_requests=planned, observed_requests=0,
                                collection_attempts=0, collection_complete=False,
                                reason="Gateway spend-log reader preflight was interrupted.")
-            labels[target.name] = [_run_stopped(run)]
+            labels[target.name] = [_run_stopped(run, target)]
             if reason == states.STOP_MAX_DURATION and not run.stop.is_set():
                 observation.update(reason_code="time_limited",
                                    reason="The run deadline interrupted the gateway spend-log reader preflight.")
@@ -391,7 +391,7 @@ async def _execute(run, target, client, *, deferred=False):
             labels[target.name] = [rc.reason("time_limited")]
         else:
             assessment.update(reason="Gateway identity probes were interrupted before attribution completed.")
-            labels[target.name] = [_run_stopped(run)]
+            labels[target.name] = [_run_stopped(run, target)]
         run.observations[target.name][CHECK] = assessment
         for record in records:
             record._gateway_key_hash = None
@@ -434,7 +434,7 @@ async def _execute(run, target, client, *, deferred=False):
             return
         observation.update(state=states.GATEWAY_ATTRIBUTION_UNVERIFIED,
                            reason="No identified requests were admitted within the run budget.")
-        labels[target.name] = [_not_exercised(run, planned)]
+        labels[target.name] = [_not_exercised(run, target, planned)]
         if budget_limited:
             observation.update(reason_code="budget_limited", reason=budget_reason)
             labels[target.name] = [rc.reason("budget_limited")]
@@ -510,7 +510,7 @@ async def _execute(run, target, client, *, deferred=False):
         cancelled = True
         if assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED:
             assessment.update(reason="Gateway evidence collection was interrupted.")
-            labels[target.name] = [_run_stopped(run)]
+            labels[target.name] = [_run_stopped(run, target)]
         raise
     except httpx.InvalidURL:
         assessment.update(state=states.GATEWAY_ATTRIBUTION_UNAVAILABLE,
@@ -544,12 +544,12 @@ async def _execute(run, target, client, *, deferred=False):
         run.observations[target.name][CHECK] = assessment
 
 
-def _run_stopped(run):
-    return rc.reason("run_stopped", stop_kind=run.stop_cause.kind if run.stop_cause is not None else "none")
+def _run_stopped(run, target):
+    return rc.reason("run_stopped", stop_kind=run.halt_kind(target.name))
 
 
-def _not_exercised(run, planned=None):
-    stopped_by = run.stop_cause.kind if run.stop_cause is not None else "none"
+def _not_exercised(run, target, planned=None):
+    stopped_by = run.halt_kind(target.name)
     if planned is None:
         return rc.reason("gateway_not_exercised", stopped_by=stopped_by)
     return rc.reason("gateway_not_exercised", stopped_by=stopped_by, planned=planned)
@@ -570,7 +570,7 @@ def result(run, target):
         why = [rc.reason("not_selected")]
     elif not data:
         data = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution was not exercised.")
-        why = [_not_exercised(run)]
+        why = [_not_exercised(run, target)]
     elif data["state"] == states.GATEWAY_ATTRIBUTION_VERIFIED:
         why = []
     else:

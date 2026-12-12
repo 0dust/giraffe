@@ -2496,7 +2496,9 @@ async def _deferred_attribution(run, target, *, deferred=True):
     restart = observations["restart"]
     if run.config.restart_target == target.name and (not restart or restart["status"] != states.RESTART_READY):
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution did not run because restart readiness was not established.")
-        run.gateway_attribution_reasons[target.name] = [rc.reason("restart_not_ready")]
+        restart_reason = run.restart_reasons.get(target.name)
+        run.gateway_attribution_reasons[target.name] = rc.lead(
+            rc.reason("restart_not_ready"), [restart_reason] if restart_reason is not None else [])
         run.finish_checks(target.name, {CHECK})
         return
     run.emit("scenario_started", target.name, CHECK)

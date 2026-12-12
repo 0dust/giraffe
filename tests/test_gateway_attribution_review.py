@@ -960,6 +960,11 @@ def test_deferred_attribution_obeys_restart_readiness(monkeypatch, local_tokeniz
             assert "readiness" in proxy_attribution.summary
             assert_reasons(proxy_attribution, "restart_not_ready", sentence=(
                 "Gateway attribution did not run because restart readiness was not established."))
+            # The run's more specific restart reason follows as context when it differs (_Run.restart_reasons).
+            assert [(reason.code, reason.params) for reason in proxy_attribution.reasons] == {
+                "missing": [("restart_not_ready", {}), ("restart_command_missing", {})],
+                "failed": [("restart_not_ready", {}), ("restart_hook_failed", {"exit_status": 1})],
+                "unready": [("restart_not_ready", {})]}[restart]
             assert {request.url.host for request in reads} == {"second"}
             assert {record.target for record in report.requests} == {"second"}
 

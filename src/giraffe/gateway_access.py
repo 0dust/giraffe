@@ -284,27 +284,26 @@ async def execute(run, target, client):
 
 # Params of an unverified case's code, from its row (the code comes from GATEWAY_ACCESS_CASE_REASONS).
 _CASE_PARAMS = {
-    "identity_unavailable": lambda run, row: {"identity": row["identity"]},
-    "identity_changed": lambda run, row: {"identity": row["identity"]},
-    "auth_header_unverified": lambda run, row: {"identity": row["identity"]},
-    "fallback_reported": lambda run, row: {"request_id": row["request_id"]},
-    "model_group_mismatch": lambda run, row: {"request_id": row["request_id"]},
-    "incomplete_or_unsupported_response": lambda run, row: {
+    "identity_unavailable": lambda run, target, row: {"identity": row["identity"]},
+    "identity_changed": lambda run, target, row: {"identity": row["identity"]},
+    "auth_header_unverified": lambda run, target, row: {"identity": row["identity"]},
+    "fallback_reported": lambda run, target, row: {"request_id": row["request_id"]},
+    "model_group_mismatch": lambda run, target, row: {"request_id": row["request_id"]},
+    "incomplete_or_unsupported_response": lambda run, target, row: {
         "request_id": row["request_id"],
         **({"http_status": row["http_status"]} if row["http_status"] is not None else {})},
-    "run_stopped": lambda run, row: {
-        "stop_kind": run.stop_cause.kind if run.stop_cause is not None else "none"},
+    "run_stopped": lambda run, target, row: {"stop_kind": run.halt_kind(target.name)},
 }
 
 
-def _unverified_reasons(run, rows):
+def _unverified_reasons(run, target, rows):
     """The distinct case reason of every unverified row, in case order (the first row's params)."""
     first = {}
     for row in rows:
         if row["observed"] == "unverified":
             first.setdefault(row["reason"], row)
     return [rc.mapped_reason(rc.GATEWAY_ACCESS_CASE_REASONS, reason,
-                             **_CASE_PARAMS.get(reason, lambda run, row: {})(run, row))
+                             **_CASE_PARAMS.get(reason, lambda run, target, row: {})(run, target, row))
             for reason, row in first.items()]
 
 
@@ -328,8 +327,8 @@ def result(run, target):
         # Decision 13: no rows means no block or no cases; a one-sided matrix leads; else the case causes.
         why = ([rc.reason("gateway_not_configured")] if not rows else
                [rc.reason("access_matrix_incomplete",
-                          expected_values=sorted({row["expected"] for row in rows})), *_unverified_reasons(run, rows)]
-               if not matrix else _unverified_reasons(run, rows))
+                          expected_values=sorted({row["expected"] for row in rows})), *_unverified_reasons(run, target, rows)]
+               if not matrix else _unverified_reasons(run, target, rows))
     records = [record for record in run.records if record.target == target.name
                and "gateway_access" in record.check_ids]
     if (reason := preparation_failure_reason(records)) and status == "pass":

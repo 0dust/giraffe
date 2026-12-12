@@ -701,3 +701,64 @@ def test_attribution_without_an_observation_is_not_exercised():
     # undecided: owner's list
     assert_reasons(check, "gateway_not_exercised", sentence="Gateway attribution was not exercised.", stopped_by="none")
     assert_reason_codes(check, [("gateway_not_exercised", {"stopped_by": "none"})])
+
+
+# --- A per-target stop label states this target's stop (_Run.halt_kind), not the run-wide kind ----------------
+
+def _abort_endpoint(run, target):
+    """Hand-set: this target's endpoint watchdog recorded an abort (run.endpoint_health)."""
+    run.endpoint_health[target.name]["abort_reason"] = f"Endpoint {target.name} unresponsive"
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_attribution_not_exercised_names_this_targets_endpoint_abort(aborted):
+    from giraffe.gateway_attribution import _run_stopped, result
+    from tests.test_gateway_attribution import config as attribution_config
+    cfg = attribution_config()
+    run, target = _Run(cfg, None, None), cfg.targets[0]
+    if aborted:
+        _abort_endpoint(run, target)
+    expected = "endpoints_unresponsive" if aborted else "none"
+    check = result(run, target)
+    assert_reasons(check, "gateway_not_exercised", sentence="Gateway attribution was not exercised.", stopped_by=expected)
+    assert _run_stopped(run, target) == rc.reason("run_stopped", stop_kind=expected)
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_policy_not_exercised_names_this_targets_endpoint_abort(aborted):
+    from giraffe.gateway_policy import result
+    from tests.test_gateway_policy import configuration
+    cfg = configuration()
+    run, target = _Run(cfg, None, None), cfg.targets[0]
+    if aborted:
+        _abort_endpoint(run, target)
+    expected = "endpoints_unresponsive" if aborted else "none"
+    check = result(run, target)
+    assert_reasons(check, "gateway_not_exercised", sentence="No policy traffic was dispatched.", stopped_by=expected)
+
+
+@pytest.mark.parametrize("aborted", [False, True])
+def test_access_run_stopped_case_names_this_targets_endpoint_abort(monkeypatch, aborted):
+    """The error threshold is latched run-wide; with this target's endpoint aborted too, the case states that."""
+    from giraffe.gateway_access import execute, result
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.setenv("DENY_KEY", "deny-secret")
+    cfg = access_config(stop_after_errors=1)
+    target = cfg.targets[0]
+
+    async def body():
+        run = _Run(cfg, None, None)
+        async with LLMClient(target, cfg) as client:
+            def invalid_request(*args, **kwargs):
+                raise ValueError("invalid request inputs")
+            monkeypatch.setattr(client._client, "build_request", invalid_request)
+            await execute(run, target, client)
+        return run
+    run = run_virtual(monkeypatch, body())
+    assert run.stop_cause.kind == "error_threshold"
+    if aborted:
+        _abort_endpoint(run, target)
+    check = result(run, target)
+    assert check.summary.startswith("Access policy unverified:")
+    assert ("run_stopped", {"stop_kind": "endpoints_unresponsive" if aborted else "error_threshold"}) in [
+        (reason.code, reason.params) for reason in check.reasons]

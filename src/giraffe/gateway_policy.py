@@ -523,7 +523,7 @@ def result(run, target):
     why = []
     summary = summarize(run.config.gateway_policy, observation, records, why,
                         stop=run.gateway_policy_reasons.get(target.name, []),
-                        stopped_by=run.stop_cause.kind if run.stop_cause is not None else "none")
+                        stopped_by=run.halt_kind(target.name))
     return CheckResult(id="gateway_policy", title="Gateway quotas & priorities", target=target.name,
         status=summary["status"], summary=" ".join(summary["reasons"]), metrics={"gateway_policy": summary},
         required=summary["qualification"] != "unavailable" or run.config.checks == ["gateway_policy"],
