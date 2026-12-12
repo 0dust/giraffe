@@ -542,6 +542,36 @@ def test_burst_summary_distinguishes_unscheduled_work_from_zero_dispatches(sched
         }
 
 
+def test_burst_preparation_failure_keeps_all_evidence_and_counts_only_dispatches(monkeypatch):
+    class LocalFailure(Client):
+        async def execute(self, spec, first_output_event=None):
+            response = await super().execute(spec, first_output_event)
+            if response.id == "r1":
+                response.status, response.valid, response.score = "failed", False, None
+                response.not_dispatched, response.sent = True, False
+            return response
+
+    async def virtual_body():
+        c = burst_config()
+        c.load_test.schedule.duration_seconds = 1
+        c.load_test.patterns.bursts.size = 2
+        c.load_test.patterns.bursts.first_seconds = 0
+        target = c.targets[0]
+        run = _Run(c, None, None)
+        await execute(run, target, LocalFailure())
+        check = result(run, target)
+        point, = check.metrics["points"]
+        assert point["reason_code"] == "not_dispatched"
+        workload, = check.metrics["workloads"]
+        assert "local request preparation failed" in workload["reason"]
+        assert "Fix the request inputs and rerun." in check.summary
+        assert set(point["request_ids"]) == {r.id for r in run.records} == {"r1", "r2"}
+        assert (point["dispatched"], point["not_sent"], point["scheduled"]) == (1, 1, 2)
+        assert workload["key_results"][0]["items"][0]["value_text"] == "1 / 2"
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
 @pytest.mark.parametrize("judge_pending", [False, True])
 def test_live_summary_follows_the_last_workload_point_and_deferred_scores(monkeypatch, judge_pending):
     async def virtual_body():

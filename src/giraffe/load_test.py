@@ -1160,6 +1160,9 @@ def interference_measurements(records, windows, delay_windows=(), *, mode="long_
     reverse = mode == "short_during_long"
     baseline = next((w for w in windows if w["phase"] == "baseline"), {})
     probe_window = next((w for w in windows if w["phase"] == "probe"), {})
+    # Matching needs both time origins. A stop can leave a window with no requests at all.
+    measured = all(w.get("sending_start_ms") is not None and not (w.get("cut_short") and not w["request_ids"])
+                   for w in (baseline, probe_window))
     probes = [r for r in records if r.load_point.get("role") == ("long_stream" if reverse else "probe")]
     shorts = [
         r
@@ -1170,7 +1173,7 @@ def interference_measurements(records, windows, delay_windows=(), *, mode="long_
     ]
     matched = {"baseline": [], "probe": []}
     intervals = []
-    for probe in probes:
+    for probe in probes if measured else ():
         if reverse:
             window = answer_window(probe)
             if (not window or probe.stream is not True or probe.answer_chunks < 2
@@ -1182,7 +1185,7 @@ def interference_measurements(records, windows, delay_windows=(), *, mode="long_
             if probe.timing_start_ms is None or probe.first_output_ms is None:
                 continue
             a, b = probe.timing_start_ms, probe.timing_start_ms + probe.first_output_ms
-        offset = baseline.get("sending_start_ms", 0) - probe_window.get("sending_start_ms", 0)
+        offset = baseline["sending_start_ms"] - probe_window["sending_start_ms"]
         intervals.append({"probe_ms": [a, b], "baseline_ms": [a + offset, b + offset]})
         for phase, shift in (("probe", 0), ("baseline", offset)):
             for r in shorts:
@@ -1203,7 +1206,7 @@ def interference_measurements(records, windows, delay_windows=(), *, mode="long_
     result = {}
     for phase, rows in matched.items():
         result[phase] = {
-            "matched_count": len(rows),
+            "matched_count": len(rows) if measured else None,
             "request_ids": [r.id for r in rows],
             "completion_median_ms": median([r.elapsed_ms for r in rows]) if rows else None,
             "first_answer_median_ms": median([r.first_output_ms for r in rows if r.first_output_ms is not None]),
@@ -1661,7 +1664,7 @@ def score_group(settings, point, group, records):
 def assess_point(run, target, settings, point, records):
     point.update(
         request_ids=[r.id for r in records],
-        dispatched=len(records),
+        dispatched=dispatched_count(records),
         timing_clock="dispatch"
         if point["pattern"] in {"concurrent", "interference"}
         else "planned arrival (includes dispatch delay)",
@@ -1728,6 +1731,9 @@ def assess_point(run, target, settings, point, records):
             mode=settings.workloads.interference.mode,
             short_output_cap=settings.profile.short.output_tokens,
         )
+        evidence["slowdown_text"], evidence["slowdown_limit_text"] = _completion_slowdown_values(
+            evidence["slowdown"], settings.workloads.interference.max_slowdown,
+        )
         point["interference"] = evidence
         matched_ids = set(evidence["baseline"]["request_ids"] + evidence["probe"]["request_ids"])
         evidence["timing_quality"] = run_quality(
@@ -1738,7 +1744,8 @@ def assess_point(run, target, settings, point, records):
         )
         n = settings.pass_criteria.min_valid_responses
         exercised = evidence["triggered"] and all(
-            evidence[k]["matched_count"] >= n for k in ("baseline", "probe")
+            evidence[k]["matched_count"] is not None and evidence[k]["matched_count"] >= n
+            for k in ("baseline", "probe")
         )
         window_load = []
         for window in point.get("measurement_windows", []):
@@ -1801,12 +1808,14 @@ def assess_point(run, target, settings, point, records):
                 )
             elif reverse and not evidence["work_comparison"]["qualified"]:
                 status, reason = "inconclusive", evidence["work_comparison"]["reason"]
+                code = "incomparable_short_work"
             elif evidence["slowdown"] > settings.workloads.interference.max_slowdown:
                 if evidence["timing_quality"]["affected_request_ids"]:
                     status, reason = (
                         "inconclusive",
                         "Client scheduling delay overlapped the matched short-answer slowdown.",
                     )
+                    code = "client_delay"
                 else:
                     status, reason = (
                         "fail",
@@ -2243,6 +2252,7 @@ _DESCRIPTIONS = {
     "budget_limited": ("request budget reached", None),
     "time_limited": ("run deadline reached", "Increase --max-duration (max_duration_seconds) to cover all selected sending windows and request timeouts, or select fewer rates."),
     "client_delay": ("client scheduling delay", "Reduce the offered load or run the client on a less busy machine."),
+    "not_dispatched": ("local request preparation failed before dispatch", "Fix the request inputs and rerun."),
     "incomplete_delivery": ("scheduled requests were not delivered", "Reduce the offered rates or raise --simultaneous-limit to deliver the selected traffic."),
     "cancelled": ("requests were cancelled", "Complete the selected sending windows and allow requests to finish."),
     "input_not_calibrated": ("input preparation unavailable", "Configure an available tokenizer in targets[].tokenizer."),
@@ -2420,6 +2430,8 @@ def _correctness_cause(members, points, detail):
 def _cause_remedy(run, target, code, members, detail=None, points=()):
     if code == "internal_error":
         return next(p["execution_error"] for p in members if p.get("execution_error")), None
+    if code == "incomparable_short_work":
+        return detail.rstrip("."), "Use matching short questions and token budgets in both windows and verify actual token lengths."
     if (run.reason == states.STOP_CANCELLED_BY_USER and code in _USER_STOP_CODES
             and all(p["status"] == "inconclusive" for p in members)):
         return "stopped by you", None
@@ -2468,6 +2480,7 @@ def _cause_groups(points):
             continue
         code = _point_code(point)
         key = ((code, point.get("delivery_cause")) if code == "load_not_delivered"
+               else (code, point["interference"]["work_comparison"]["reason"]) if code == "incomparable_short_work"
                else (code, point.get("execution_error")) if code == "internal_error"
                else (code, None))
         for key in ([(code, kind) for kind in _correctness_kinds(point, points)] if code == "correctness" else [key]):
@@ -2517,10 +2530,10 @@ def _result_text(run, target, points, status, settings):
         return text, text, None
     # A queueing server leads only for conditions it left unfinished; a condition that failed a
     # criterion (correctness, errors) is led by that criterion, and the queueing stays a detail.
-    # When the check failed, only failed conditions (a criterion) lead; unfinished ones stay in Details.
+    # Only conditions that decided the verdict can lead. Other causes stay in Details.
     def _explained(group):
         return [p for p in group["members"] if (group["code"] != "load_not_delivered"
-                or _point_code(p) == "load_not_delivered") and (status != "fail" or p["status"] == "fail")]
+                or _point_code(p) == "load_not_delivered") and p["status"] == status]
     # A few scattered misses under load ("open") never lead over another cause's failed criterion.
     failed = any(p["status"] == "fail" for g in groups if (g["code"], g["detail"]) != ("correctness", "open")
                  for p in _explained(g))
@@ -2600,10 +2613,7 @@ def _burst_key_results(points):
         if point["pattern"] != "bursts":
             continue
         scheduled = point.get("scheduled")
-        value = "unknown"
-        if scheduled is not None:
-            dispatched = sum(group["dispatched"] for group in point["groups"])
-            value = f"{dispatched} / {scheduled}"
+        value = "unknown" if scheduled is None else f"{point['dispatched']} / {scheduled}"
         items.append((load_shape_label(point["shape"]) if point["shape"] else "", value))
     return [_key_result("Burst requests dispatched / scheduled", items)] if items else []
 
@@ -2629,21 +2639,18 @@ def _interference_key_results(points, settings):
 
     lines = []
     for point in points:
-        evidence = point.get("interference") or {}
+        evidence = point["interference"]
         baseline, probe = evidence.get("baseline") or {}, evidence.get("probe") or {}
         reverse = point.get("interference_mode") == "short_during_long"
         during = "during a long answer" if reverse else "with a long request"
-        completion_slowdown, limit = _completion_slowdown_values(
-            evidence.get("slowdown"), settings.workloads.interference.max_slowdown,
-        )
         rows = [
             ("Matched short answers", [("alone", count(baseline.get("matched_count"))),
                                        (during, count(probe.get("matched_count"))),
                                        ("need", str(settings.pass_criteria.min_valid_responses))]),
             ("Completion median", [("alone", _ms(baseline.get("completion_median_ms"))),
                                    (during, _ms(probe.get("completion_median_ms"))),
-                                   ("slowdown", completion_slowdown),
-                                   ("limit", limit)]),
+                                   ("slowdown", evidence["slowdown_text"]),
+                                   ("limit", evidence["slowdown_limit_text"])]),
         ]
         if reverse:
             rows.append(("First answer median", [("alone", _ms(baseline.get("first_answer_median_ms"))),

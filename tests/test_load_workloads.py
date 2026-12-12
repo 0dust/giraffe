@@ -43,8 +43,12 @@ def load_check(monkeypatch, *, combinations=True, mixed=True, interference="shor
     for point in points:
         status, code = (statuses or {}).get(point["id"], ("pass", None))
         point.update(status=status, reason_code=code, reason=f"{point['id']} {status}")
-        if point["type"] == "interference" and (evidence_by_level or {}).get(point["level"]) is not None:
-            point["interference"] = {"mode": point["interference_mode"], **evidence_by_level[point["level"]]}
+        if point["type"] == "interference":
+            comparison = {"mode": point["interference_mode"], **(evidence_by_level or {}).get(point["level"], {})}
+            comparison["slowdown_text"], comparison["slowdown_limit_text"] = load_test._completion_slowdown_values(
+                comparison.get("slowdown"), config.load_test.workloads.interference.max_slowdown,
+            )
+            point["interference"] = comparison
     run.observations[config.targets[0].name]["load_test"] = {"points": points}
     monkeypatch.setattr(load_test, "assess_point", lambda *args: None)
     monkeypatch.setattr(load_test, "publish_point", lambda *args: None)
@@ -83,6 +87,18 @@ def test_each_workload_has_its_own_verdict_finding_and_accepted_values(monkeypat
     # The same values highest_accepted keeps for baseline comparisons.
     assert {(row["type"], row["workload"], row["pattern"], row["value"]) for row in result.metrics["highest_accepted"]} >= {
         ("combinations", "short_short", "concurrent", 4), ("mixed", "mixed", "concurrent", 1)}
+
+
+def test_blocked_workload_leads_with_the_blocker_even_when_more_conditions_are_unfinished(monkeypatch):
+    result = load_check(monkeypatch, mixed=False, interference=None, rates=(), statuses={
+        "load_primary_combinations_short_short_concurrent_c1": ("inconclusive", "measure_only"),
+        "load_primary_combinations_short_short_concurrent_c4": ("inconclusive", "measure_only"),
+        "load_primary_combinations_long_short_concurrent_c1": ("blocked", "context_exceeded"),
+    })
+    workload, = result.metrics["workloads"]
+    assert workload["status"] == result.status == "blocked"
+    assert "exceeds the endpoint context window" in workload["reason"] == result.finding_summary
+    assert "No latency acceptance limit configured" in result.detail
 
 
 def test_short_during_long_key_results_name_matched_counts_and_the_compared_medians(monkeypatch):

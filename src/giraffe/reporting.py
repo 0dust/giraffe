@@ -28,7 +28,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .report_inputs import input_ref as _input_ref
-from .request_outcome import request_outcome
+from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
@@ -1208,9 +1208,13 @@ def _compare_load_tests(
         return states.LOAD_ACCEPTANCE_NOT_ESTABLISHED
 
     def records_for(run, point):
-        ids = set(point.get("request_ids", []))
+        # Local preparation failures still identify requested work, but were never dispatched.
+        references = point.get("request_ids", [])
+        ids = set(references)
         records = [r for r in run.requests if r.target == target and r.id in ids]
-        if len(records) != point.get("dispatched", 0) or len(ids) != point.get("dispatched", 0):
+        if len(ids) != len(references) or len(records) != len(ids) or {r.id for r in records} != ids:
+            return None
+        if dispatched_count(records) != point.get("dispatched", 0):
             return None
         return records
 

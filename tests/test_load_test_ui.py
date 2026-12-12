@@ -220,6 +220,44 @@ height=140;callback();assert.equal(nodes['#run-blueprint'].style['--run-dock-cle
 ''')
 
 
+@pytest.mark.realtime(reason="renders interference results in a Node subprocess")
+def test_interference_distinguishes_unmeasured_comparisons_from_zero_matches():
+    run_render_checks(r'''
+function comparison(count) {
+  const interference={mode:'short_during_long',baseline:{matched_count:count},probe:{matched_count:count},
+    first_answer_slowdown:null,slowdown:null,slowdown_text:'unknown',slowdown_limit_text:'1.5×',
+    matched_measurement_windows:[],actual_overlap_request_ids:[],triggered:0};
+  const point={id:'comparison',type:'interference',pattern:'interference',level:2,interference};
+  return renderLoadTestResults({points:[point]}).split('<section class="load-comparison"')[1].split('</section>')[0];
+}
+const missing=comparison(null),zero=comparison(0);
+for(const label of ['Short answers alone','During a long answer']) {
+  assert(missing.includes(label+'</th><td>unknown</td>'));
+  assert(zero.includes(label+'</th><td>0</td>'));
+}
+assert.match(missing,/Comparison unavailable/);
+assert.doesNotMatch(missing,/matched measurement windows|actual overlapping requests|trigger not exercised/);
+assert.match(zero,/0 matched measurement windows · 0 actual overlapping requests · trigger not exercised/);
+assert(zero.includes('First-answer slowdown: unknown · Completion slowdown: unknown · limit: 1.5×'));
+assert.doesNotMatch(zero,/unknown×|not reported×/);
+''')
+
+
+@pytest.mark.realtime(reason="renders interference results in a Node subprocess")
+def test_interference_details_keep_reported_precision_near_the_slowdown_limit():
+    run_render_checks(r'''
+for(const [status,slowdown,slowdown_text,slowdown_limit_text] of [
+  ['pass',1.5051,'1.5051×','1.5052×'],
+  ['fail',1.5045,'1.5045×','1.504×'],
+]) {
+  const interference={baseline:{matched_count:2},probe:{matched_count:2},slowdown,slowdown_text,slowdown_limit_text};
+  const point={id:'comparison',type:'interference',pattern:'interference',level:2,status,interference};
+  const html=renderLoadTestResults({points:[point]});
+  assert(html.includes('Completion slowdown: '+slowdown_text+' · limit: '+slowdown_limit_text));
+}
+''')
+
+
 def test_result_comparisons_burst_evidence_and_accepted_values_keep_their_meaning():
     from giraffe import load_test
     scope = {'type': 'combinations', 'workload': 'long_short', 'shape': 'long_short', 'pattern': 'poisson', 'bursts': {'size': 32}}
@@ -227,8 +265,8 @@ def test_result_comparisons_burst_evidence_and_accepted_values_keep_their_meanin
     unconfirmed = load_test._accepted_key_results([scope], {})
     run_render_checks('const accepted=' + json.dumps(accepted) + ',unconfirmed=' + json.dumps(unconfirmed) + r''';
 const group={id:'long',shape:'long_short',status:'inconclusive',requested:null,scheduled:2,dispatched:2,lengths:{input_target:2048,output_cap:64,input_tokens:{median:null},output_tokens:{median:32,min:30,max:34},unknown_input_count:2,input_shortfall_tokens:[null,null]},coverage:{threshold_tokens:410,output_covered:1,input_verified:0,required:5},completed:2,valid:2,required:5,cancelled:1};
-const point={id:'comparison',type:'interference',workload:'interference',pattern:'interference',level:4,windows:2,groups:[group],status:'inconclusive',delivered_window_seconds:20,configured_window_seconds:10,interference:{baseline:{matched_count:5,completion_median_ms:20,longest_stream_pause_ms:1},probe:{matched_count:5,completion_median_ms:30,longest_stream_pause_ms:3},slowdown:1.5,matched_measurement_windows:[{},{}],actual_overlap_request_ids:['a','b'],extra_pause_ms:2,triggered:1}};
-let html=renderLoadTestResults({points:[point],highest_accepted:[]});assert.match(html,/2 matched measurement windows/);assert.match(html,/2 actual overlapping requests/);assert.match(html,/Slowdown: 1.5×/);assert.match(html,/20 seconds delivered · 10 seconds configured per window/);assert.doesNotMatch(html,/NaN/);assert.match(html,/not reported \/ 2,048/);
+const point={id:'comparison',type:'interference',workload:'interference',pattern:'interference',level:4,windows:2,groups:[group],status:'inconclusive',delivered_window_seconds:20,configured_window_seconds:10,interference:{baseline:{matched_count:5,completion_median_ms:20,longest_stream_pause_ms:1},probe:{matched_count:5,completion_median_ms:30,longest_stream_pause_ms:3},slowdown:1.5,slowdown_text:'1.50×',slowdown_limit_text:'1.5×',matched_measurement_windows:[{},{}],actual_overlap_request_ids:['a','b'],extra_pause_ms:2,triggered:1}};
+let html=renderLoadTestResults({points:[point],highest_accepted:[]});assert.match(html,/2 matched measurement windows/);assert.match(html,/2 actual overlapping requests/);assert.match(html,/Completion slowdown: 1.50× · limit: 1.5×/);assert.match(html,/20 seconds delivered · 10 seconds configured per window/);assert.doesNotMatch(html,/NaN/);assert.match(html,/not reported \/ 2,048/);
 const rate={...point,id:'arrival',source:'primary',type:'combinations',workload:'long_short',shape:'long_short',pattern:'poisson',level:null,rate:10,bursts:{size:32},interference:null,burst_delivery:[{index:0,scheduled:32,dispatched:24,not_sent:8,spread_ms:5,completion_p50_ms:40}],response_by_origin:{arrival:{dispatched:10,completion_p50_ms:20,failed:0},burst:{dispatched:24,completion_p50_ms:40,failed:1}}};
 const workload=key_results=>({id:'combinations',title:'Input → output combinations',status:'pass',reason:'1 of 1 load conditions passed.',key_results});
 html=renderLoadTestResults({points:[rate],workloads:[workload(accepted)]});
