@@ -619,12 +619,12 @@ export function renderPrefillResults(p){
     const out=['cold','cache_hit'].map(condition=>{
       const row=entry.conditions[condition],key=`prefill-${length}-${condition}`,label=condition==='cold'?'Cold':'Cache hit';
       const notes=(row.notes||[]).join(' ');
-      const first=row.first_output_n?`${ms(row.first_output_median_ms)}${infoHelp(`${key}-first`,`Time to first answer · ${label} · ${tokens(length)}`,`Client-observed time over ${number(row.first_output_n)} responses, measured independently of the engine rate.`)}`:'—';
+      const first=row.first_output_n?`${ms(row.first_output_median_ms)}${infoHelp(`${key}-first`,`Time to first answer · ${label} · ${tokens(length)}`,`First answer over ${number(row.first_output_n)} responses; ${condition==='cold'?`${number(row.first_output_verified_n)} with cache counts confirming a cold prompt are compared with a baseline`:'cache-hit timing is never compared'}.`)}`:'—';
       if(row.state==='unavailable')return `<tr><td>${tokens(length)}</td><td>${label}</td><td>Unavailable${infoHelp(key,`${label} · ${tokens(length)}`,row.reason||'No qualified sample.',notes?`<p>${escape(notes)}</p>`:'')}</td><td>${number(row.n)} of ${number(row.planned)}</td><td>—</td><td>—</td><td>${first}</td><td>—</td></tr>`;
       const rate=condition==='cold'?`${number(row.median_tokens_per_second)} tok/s`:'—';
       const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${number(row.median_tokens_per_second)} tok/s for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
       const help=[repeat,notes].filter(Boolean).join(' ');
-      return `<tr><td>${tokens(length)}</td><td>${label}</td><td>${rate}${infoHelp(key,`${label} · ${tokens(length)}`,help)}</td><td>${number(row.n)} of ${number(row.planned)}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}${condition==='cold'?infoHelp(`${key}-cached`,'Cached tokens','Tokens the engine reported reusing from its cache, such as chat-template tokens before the unique first line.'):''}</td><td>${first}</td><td>${escape(sources[row.source]||row.source)}</td></tr>`;
+      return `<tr><td>${tokens(length)}</td><td>${label}</td><td>${rate}${infoHelp(key,`${label} · ${tokens(length)}`,help)}</td><td>${number(row.n)} of ${number(row.planned)}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}${condition==='cold'?infoHelp(`${key}-cached`,'Cached tokens','Tokens the engine reported reusing from its cache, such as chat-template tokens before the unique first line.'):''}</td><td>${first}</td><td>${row.source?escape(sources[row.source]||row.source):'—'}</td></tr>`;
     });
     const aggregate=entry.aggregate;
     if(aggregate)out.push(`<tr><td>${tokens(length)}</td><td>Server-wide</td><td>${aggregate.state==='measured'?`${number(aggregate.tokens_per_second)} tok/s`:'Unavailable'}${infoHelp(`prefill-${length}-server`,`Server-wide · ${tokens(length)}`,aggregate.state==='measured'?'Prompt tokens over prompt seconds counted by the server during this length\'s cold requests. Includes any other traffic; never compared.':aggregate.reason)}</td><td>—</td><td>—</td><td>—</td><td>—</td><td>${escape(sources[aggregate.source])}</td></tr>`);
@@ -1208,7 +1208,7 @@ function renderCheck(check,report) {
   }else if(check.id==='prefill'){
     const p=m.prefill||{},lengths=p.lengths||[];
     metrics.push(metric('Lengths measured',`${lengths.filter(entry=>entry.conditions.cold.state==='measured').length} / ${lengths.length}`,'Cold samples from the engine\'s own timings'));
-    metrics.push(metric('Engine',`${p.engine||'Not identified'} · ${p.engine_version||'not reported'}`,`${p.builds?.length?`Build ${p.builds.join(', ')} · `:''}Definition ${p.definition?.id||'unknown'}`));
+    metrics.push(metric('Engine',`${p.engine_label} · ${p.engine_version||'not reported'}`,`${p.builds?.length?`Build ${p.builds.join(', ')} · `:''}Definition ${p.definition?.id||'unknown'}`));
   }else if(['context','correctness','json'].includes(check.id)){
     metrics.push(metric('Known answers correct',`${m.correct ?? 0} / ${m.scored ?? 0}`,`Required accuracy: ${number((limits.min_correctness ?? 1)*100,1)}%`));
     metrics.push(metric('Completed responses',`${m.completed ?? 0} / ${m.attempted ?? 0}`,'Completion and correctness are distinct'));

@@ -279,7 +279,11 @@ The catalog includes verdict checks and three server observations: **GPU metrics
 **Prompt cache evidence** and **Prompt processing speed**. They remain in the selected
 checks and baseline configuration. Missing GPU telemetry, missing or inactive prefix
 caching and missing engine prompt timings do not change the verdict. GPU hardware faults and an exceeded configured temperature limit can
-still fail the run. Prompt cache evidence never fails the run.
+still fail the run. Prompt cache evidence never fails the run. Prompt processing speed never
+fails the run on its own; its requests count toward Access and Serving like other traffic
+(response timeouts and context-length rejections excepted), and with `--baseline` a higher
+error rate or a slower prefill rate fails the comparison, as does a slower first answer beside
+a comparable rate.
 
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)
