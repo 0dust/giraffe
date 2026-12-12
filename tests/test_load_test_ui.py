@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from giraffe.conditions import planned_conditions
 from giraffe.models import RunConfig
 from giraffe.planning import request_plan
 from giraffe.web import create_app
@@ -118,14 +119,78 @@ assert.match(renderNew.toString(),/class="run-blueprint" tabindex="0" aria-label
 
 
 def test_new_load_results_keep_keyed_nodes_and_disclosures_during_updates():
-    run_render_checks(r'''
-const point={id:'load_primary_mixed_mixed_poisson_bursts_r10',type:'mixed',workload:'mixed',pattern:'poisson',rate:10,bursts:{size:32},groups:[{id:'shape1',shape:'short_short',status:'inconclusive',reason:'No timing',dispatched:2,scheduled:3,local_drops:1,not_sent:1,valid:2,required:5,lengths:{input_target:128,output_cap:64}}],status:'inconclusive',reason:'Incomplete delivery'};
-const conditions=[{target:'local',condition:{id:point.id,check:'load'},load_point_result:point}];
-const parent=$('#main');patchHTML(parent,renderLiveLoadResults({live_conditions:conditions}));
-const article=$('[data-load-point="'+point.id+'"]'),group=$('[data-live-key="group:shape1"]'),details=$('details',article);details.open=true;
-point.groups[0].dispatched=3;patchHTML(parent,renderLiveLoadResults({live_conditions:[...conditions,...conditions]}));
-assert.equal($('[data-load-point="'+point.id+'"]'),article);assert.equal($('[data-live-key="group:shape1"]'),group);assert.equal($('details',article),details);assert(details.open);assert.equal(article.animationCalls.length,0);assert.equal($$('[data-load-point]').length,1);
-const html=parent.innerHTML;for(const label of ['Requested / scheduled / dispatched','Local not-sent / late / not offered','Correct work meeting limits','First answer p50 / p95','Generation tokens/sec','Throughput window','Unknown','not reported','Poisson + bursts'])assert(html.includes(label),label);
+    config = RunConfig(
+        targets=[dict(name=name, url='http://unused.test/v1', model='test') for name in ('alpha', 'beta')],
+        checks=['context', 'load'],
+        load_test={
+            'workloads': {
+                'combinations': {'selected': ['short_short']},
+                'mixed': {'enabled': True},
+                'interference': {'enabled': True, 'mode': 'short_during_long'},
+            },
+            'patterns': {'concurrent': {'levels': [2, 4]}, 'constant': {'enabled': False}},
+        },
+    )
+    detail = dict(state='running', config=config.model_dump(mode='json'),
+                  live_conditions=planned_conditions(config))
+    run_render_checks('const liveDetail=' + json.dumps(detail) + r''';
+const parent=$('#main');
+state.detail=liveDetail;
+const render=()=>patchHTML(parent,renderLiveLoadResults(liveDetail));
+const target=name=>$('[data-live-key="load:'+name+'"]');
+const workload=(name,type)=>$('[data-load-workload="'+type+'"]',target(name));
+const status=section=>$('.load-workload-head .status',section)?.getAttribute('data-state');
+const resultNode=(section,id)=>$('[data-load-point="'+id+'"]',section);
+const update=(...checks)=>{mergeRunEvents(liveDetail,{checks});render();};
+render();
+const section=workload('alpha','mixed'),beta=workload('beta','mixed');
+assert.deepEqual($$('[data-load-workload]',target('alpha')).map(node=>node.getAttribute('data-load-workload')),
+  ['combinations','mixed','interference']);
+assert.equal($('h3',workload('alpha','interference')).textContent,'Short request during an active long answer');
+assert.match($('.load-workload-head .status',section).textContent,/Waiting$/);
+assert.equal(status(beta),'waiting');assert.equal($$('[data-load-point]').length,0);
+
+const row=(target,id)=>liveDetail.live_conditions.find(item=>item.target===target&&item.condition.id===id);
+const mixId=level=>'load_primary_mixed_mixed_concurrent_c'+level;
+const point={id:mixId(2),type:'mixed',workload:'mixed',pattern:'concurrent',level:2,
+  status:'pass',reason:'Recorded condition reason',groups:[
+    {id:'shape1',shape:'short_short',status:'pass',dispatched:2,scheduled:3,local_drops:1,valid:2,required:1,
+      lengths:{input_target:128,output_cap:64}}]};
+const finish=(target,id,point)=>({...row(target,id),status:'finished',lifecycle_status:'finished',load_point_result:point});
+update({...row('alpha',point.id),status:'running',lifecycle_status:'running'});
+assert.equal(status(section),'running');assert.equal(resultNode(section,point.id),null);
+update(finish('alpha',point.id,point));
+const article=resultNode(section,point.id),group=$('[data-live-key="group:shape1"]',article),details=$('details',article);
+details.open=true;
+assert.equal(status(section),'running');assert.equal(status(beta),'waiting');
+assert.equal($('h4',article).textContent,'Maintain concurrent requests · 2 concurrent requests');
+
+point.groups[0].dispatched=3;
+const second={...point,id:mixId(4),level:4,groups:[]};
+update(finish('alpha',point.id,point),finish('alpha',second.id,second));
+assert.equal(status(section),'running'); // Completed traffic alone does not establish the workload verdict.
+const summary={id:'mixed',title:'Mixed traffic',status:'pass',reason:'Both conditions passed.',key_results:[
+  {label:'Highest accepted concurrency (tested)',items:[{name:'',value_text:'4'}]}]};
+update({...finish('alpha',second.id,second),load_workload_summary:summary},
+  finish('beta',point.id,point),{...finish('beta',second.id,second),load_workload_summary:summary});
+assert.equal(status(section),'pass');assert.equal($('.load-workload-head > p',section).textContent,summary.reason);
+assert.match($('.load-workload-head',section).textContent,/Highest accepted concurrency \(tested\): 4/);
+const buttons=[section,beta].map(node=>$('.load-workload-head button.field-info',node));
+const ids=buttons.map(button=>button.getAttribute('popovertarget'));assert.notEqual(...ids);
+assert(ids.every(id=>document.getElementById(id)));
+assert.equal(workload('alpha','mixed'),section);assert.equal(resultNode(section,point.id),article);
+assert.equal($('[data-live-key="group:shape1"]',article),group);assert.equal($('details',article),details);assert(details.open);
+assert.equal(article.animationCalls.length,0);
+
+const comparison={id:'load_primary_interference_c2',type:'interference',pattern:'interference',
+  level:2,interference_mode:'short_during_long',status:'inconclusive',groups:[]};
+update(...['baseline','probe'].map(phase=>finish('alpha',comparison.id+'.'+phase,comparison)));
+assert.equal($$('[data-load-point]',workload('alpha','interference')).length,1);
+assert.equal(status(workload('alpha','interference')),'running');
+liveDetail.state='interrupted';render();
+assert.equal(status(section),'pass');
+assert.equal(status(workload('alpha','interference')),undefined);
+assert.equal(workload('alpha','combinations'),null); // No measured article or completed summary.
 ''',dom=True)
 
 
@@ -156,14 +221,19 @@ height=140;callback();assert.equal(nodes['#run-blueprint'].style['--run-dock-cle
 
 
 def test_result_comparisons_burst_evidence_and_accepted_values_keep_their_meaning():
-    run_render_checks(r'''
+    from giraffe import load_test
+    scope = {'type': 'combinations', 'workload': 'long_short', 'shape': 'long_short', 'pattern': 'poisson', 'bursts': {'size': 32}}
+    accepted = load_test._accepted_key_results([scope], {('combinations', 'long_short', 'poisson', True): {'value': 10}})
+    unconfirmed = load_test._accepted_key_results([scope], {})
+    run_render_checks('const accepted=' + json.dumps(accepted) + ',unconfirmed=' + json.dumps(unconfirmed) + r''';
 const group={id:'long',shape:'long_short',status:'inconclusive',requested:null,scheduled:2,dispatched:2,lengths:{input_target:2048,output_cap:64,input_tokens:{median:null},output_tokens:{median:32,min:30,max:34},unknown_input_count:2,input_shortfall_tokens:[null,null]},coverage:{threshold_tokens:410,output_covered:1,input_verified:0,required:5},completed:2,valid:2,required:5,cancelled:1};
 const point={id:'comparison',type:'interference',workload:'interference',pattern:'interference',level:4,windows:2,groups:[group],status:'inconclusive',delivered_window_seconds:20,configured_window_seconds:10,interference:{baseline:{matched_count:5,completion_median_ms:20,longest_stream_pause_ms:1},probe:{matched_count:5,completion_median_ms:30,longest_stream_pause_ms:3},slowdown:1.5,matched_measurement_windows:[{},{}],actual_overlap_request_ids:['a','b'],extra_pause_ms:2,triggered:1}};
 let html=renderLoadTestResults({points:[point],highest_accepted:[]});assert.match(html,/2 matched measurement windows/);assert.match(html,/2 actual overlapping requests/);assert.match(html,/Slowdown: 1.5×/);assert.match(html,/20 seconds delivered · 10 seconds configured per window/);assert.doesNotMatch(html,/NaN/);assert.match(html,/not reported \/ 2,048/);
 const rate={...point,id:'arrival',source:'primary',type:'combinations',workload:'long_short',shape:'long_short',pattern:'poisson',level:null,rate:10,bursts:{size:32},interference:null,burst_delivery:[{index:0,scheduled:32,dispatched:24,not_sent:8,spread_ms:5,completion_p50_ms:40}],response_by_origin:{arrival:{dispatched:10,completion_p50_ms:20,failed:0},burst:{dispatched:24,completion_p50_ms:40,failed:1}}};
-html=renderLoadTestResults({points:[rate],highest_accepted:[{source:'primary',type:'combinations',workload:'long_short',pattern:'poisson',bursts:true,label:'Highest accepted request rate',value:10,qualification:'highest tested, not an absolute capacity limit'}]});
-for(const text of ['Highest accepted request rate (tested): 10','Long input → Short output','Poisson + bursts','Burst delivery and degradation','Dispatch spread','Arrival and burst response degradation','highest tested, not an absolute capacity limit'])assert(html.includes(text),text);
-assert.match(renderLoadTestResults({points:[rate],highest_accepted:[]}),/Highest accepted request rate \(tested\): Unconfirmed/);
+const workload=key_results=>({id:'combinations',title:'Input → output combinations',status:'pass',reason:'1 of 1 load conditions passed.',key_results});
+html=renderLoadTestResults({points:[rate],workloads:[workload(accepted)]});
+for(const text of ['Highest accepted request rate (tested) · Poisson + bursts: Long input → Short output <strong>10 req/s</strong>','<h4>Long input → Short output · Poisson + bursts · 10 requests/second</h4>','Burst delivery and degradation','Dispatch spread','Arrival and burst response degradation','Highest tested, not an absolute capacity limit'])assert(html.includes(text),text);
+assert.match(renderLoadTestResults({points:[rate],workloads:[workload(unconfirmed)]}),/Highest accepted request rate \(tested\) · Poisson \+ bursts: Long input → Short output <strong>unconfirmed<\/strong>/);
 const conditions=[{target:'local',condition:{id:'load_primary_combinations_long_short_poisson_bursts_r10',check:'load'}},{target:'local',condition:{id:'load_primary_combinations_long_short_constant_r10',check:'load'}}];
 html=renderTests([],{conditions,live:true});
 const views=[...runViewState.conditionViews.values()];assert.equal(views.length,2);
@@ -296,13 +366,16 @@ def test_load_results_disclose_saved_budgets_and_input_qualification_without_hid
              'completed': 5, 'valid': 5, 'required': 5}
     point = {'id': 'shape', 'type': 'combinations', 'workload': 'long_short', 'shape': 'long_short',
              'pattern': 'concurrent', 'level': 1, 'rate': None, 'bursts': None, 'groups': [group], 'status': 'inconclusive', 'reason': reason}
-    metrics = {'workload_source': 'saved questions', 'points': [point], 'highest_accepted': []}
+    from giraffe import load_test
+    metrics = {'workload_source': 'saved questions', 'points': [point], 'highest_accepted': [],
+               'workloads': [{'id': 'combinations', 'title': 'Input → output combinations', 'status': 'inconclusive',
+                              'reason': reason, 'key_results': load_test._accepted_key_results([point], {})}]}
     run_render_checks('const metrics='+json.dumps(metrics)+',budget='+json.dumps(budget)+r''';
 const html=renderLoadTestResults(metrics);
 assert(html.includes(budget));assert(html.includes('Input shape qualification'));
 assert(html.includes('0 / 5 known-length valid responses'));
 assert(html.includes('Long input not exercised'));assert(html.includes('12 ms'));assert(html.includes('34 ms'));
-assert(html.includes('Highest accepted concurrency (tested): Unconfirmed'));
+assert(html.includes('Highest accepted concurrency (tested): Long input → Short output <strong>unconfirmed</strong>'));
 assert(html.includes('data-live-key="qualification:long"'));
 const coverage=loadOutputCoverage({output_covered:2,required:2,input_verified:2,threshold_tokens:null,threshold_tokens_by_request:{a:205,b:410}});
 assert(coverage.includes('per-request sent-cap thresholds (205, 410 tokens)'));

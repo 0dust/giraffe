@@ -3123,12 +3123,18 @@ def _multi_user_export(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _comparison_load_label(point):
-    from .load_test import LOAD_TITLES
+    from .load_test import LOAD_TITLES, workload_title
 
     shape, pattern = point.get("shape") or point.get("workload"), point.get("pattern")
-    short_during_long = point.get("interference_mode") == "short_during_long"
-    label = ("Short request during an active long answer" if short_during_long else
-             load_shape_label(shape) if shape in SHAPES else LOAD_TITLES.get(point.get("type"), str(shape)))
+    mode = point.get("interference_mode")
+    short_during_long = mode == "short_during_long"
+    kind = point.get("type")
+    if short_during_long:
+        label = workload_title("interference", mode)
+    elif shape in SHAPES:
+        label = load_shape_label(shape)
+    else:
+        label = workload_title(kind) if kind in LOAD_TITLES else str(shape)
     traffic = {"constant": "constant arrivals", "poisson": "Poisson arrivals", "bursts": "bursts",
                "interference": "short-answer comparison"}.get(pattern, str(pattern))
     if pattern == "concurrent":

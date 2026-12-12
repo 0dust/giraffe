@@ -92,6 +92,7 @@ class RunSummary:
     optional: list[OptionalItem] = field(default_factory=list)
     performance: list[PerformanceBlock] = field(default_factory=list)
     sections: list[ExtraSection] = field(default_factory=list)
+    load_workloads: dict[str, list[dict]] = field(default_factory=dict)  # target -> Load test workload summaries
     telemetry: dict[str, list[str]] = field(default_factory=dict)  # target -> snapshot statuses
     placement: dict[str, dict] = field(default_factory=dict)  # target -> model_placement record, when shown
     unselected: list[tuple[str, str]] = field(default_factory=list)  # (id, name)
@@ -453,6 +454,12 @@ def _sections(report: RunReport) -> list[ExtraSection]:
     return sections
 
 
+def _load_workloads(report: RunReport) -> dict[str, list[dict]]:
+    """The workload summaries recorded in each target's Load test metrics."""
+    return {check.target: check.metrics["workloads"] for check in report.checks
+            if check.id == "load" and check.metrics.get("workloads")}
+
+
 def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_path: Path | None = None,
                       directory: Path | None = None) -> RunSummary:
     targets = target_names(report)
@@ -468,7 +475,7 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         note=" ".join(_summary_text(report).split()), checks=_check_lines(report, targets),
         optional=[OptionalItem(target_name, name, reason) for target_name in targets
                   for name, reason in _optional_measurements(report, target_name)],
-        performance=_performance(report), sections=_sections(report), telemetry=_telemetry(report, targets),
+        performance=_performance(report), sections=_sections(report), load_workloads=_load_workloads(report), telemetry=_telemetry(report, targets),
         placement=_placement(report, targets),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
         directory=directory)

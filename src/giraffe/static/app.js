@@ -1,5 +1,5 @@
 import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
-import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
+import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadPointIdentity, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
 
 
 // A live run never moves backwards: stopping does not return to running/queued, and a terminal run does not become active again.
@@ -1519,11 +1519,32 @@ function renderLoadPlan(config,plan=null) {
 }
 
 function renderLiveLoadResults(detail) {
-  const points=new Map();
-  for(const row of detail.live_conditions || [])if(row.load_point_result)points.set(`${row.target}:${row.load_point_result.id}`,{target:row.target,point:row.load_point_result});
+  const live=activeState(detail),interferenceMode=detail.config?.load_test?.workloads?.interference?.mode;
   const targets=new Map();
-  for(const {target,point} of points.values()){if(!targets.has(target))targets.set(target,[]);targets.get(target).push(point);}
-  return [...targets].map(([target,points])=>`<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${renderLoadTestResults({points})}</section>`).join('');
+  for(const row of detail.live_conditions || []){
+    if(row.condition?.check && row.condition.check!=='load')continue;
+    const point=row.load_point_result?.id?row.load_point_result:null;
+    const summary=row.load_workload_summary;
+    const planned=live?loadPointIdentity(row.condition?.id||row.condition_id||''):null;
+    const type=point?.type||summary?.id||planned?.type;
+    if(!type)continue;
+
+    if(!targets.has(row.target))targets.set(row.target,{points:new Map(),workloads:new Map(),plans:new Map()});
+    const result=targets.get(row.target);
+    if(point)result.points.set(point.id,point);
+    if(summary)result.workloads.set(summary.id,summary);
+    if(live){
+      const started=point||row.started||row.status==='running'||row.lifecycle_status==='running';
+      if(started||!result.plans.has(type)){
+        result.plans.set(type,{id:type,interference_mode:interferenceMode,status:started?'running':'waiting'});
+      }
+    }
+  }
+  return [...targets].map(([target,{points,workloads,plans}])=>{
+    const metrics={points:[...points.values()],workloads:[...workloads.values()]};
+    const results=renderLoadTestResults(metrics,{plans:[...plans.values()],target});
+    return `<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${results}</section>`;
+  }).join('');
 }
 
 function gatewayAccessCaseLines(cases) {

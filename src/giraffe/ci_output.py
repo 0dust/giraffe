@@ -10,7 +10,8 @@ from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
 from .summary_model import CheckLine, RunSummary, build_run_summary, check_name, detail_lines
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
-                           check_status_label, report_files, telemetry_sentences, telemetry_title,
+                           check_status_label, load_workload_lines, load_workloads_title, report_files,
+                           telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows, unselected_hint)
 
 
@@ -192,6 +193,10 @@ def _md_lines(summary: RunSummary) -> list[str]:
                 if check.detail:
                     lines.extend([f"<details><summary>Evidence · {_md(check.name)}</summary>", "",
                                   *_md_detail(check.detail), "</details>", ""])
+        if target in summary.load_workloads:
+            lines.extend([f"### {_md(load_workloads_title(summary, target))}", ""])
+            lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text in load_workload_lines(summary.load_workloads[target]))
+            lines.append("")
     for target in summary.targets:
         found = [item for item in summary.optional if item.target == target]
         if found:

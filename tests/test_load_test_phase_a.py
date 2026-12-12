@@ -498,6 +498,91 @@ def test_arrival_local_drops_not_sent_not_endpoint_errors_and_group_mix(monkeypa
         )
         assert all(r.check_ids == ["load"] for r in run.records)
         assert run.slots.qsize() == run.slots.maxsize
+        check = result(run, c.targets[0])
+        burst, = check.metrics["points"][0]["burst_delivery"]
+        assert (burst["dispatched"], burst["scheduled"], burst["not_sent"]) == (2, 8, 6)
+        workload, = check.metrics["workloads"]
+        assert workload["key_results"] == [{
+            "label": "Burst requests dispatched / scheduled",
+            "items": [{"name": "", "value_text": "2 / 8"}],
+        }]
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+@pytest.mark.parametrize(("scheduled", "expected"), [(None, "unknown"), (1, "0 / 1")])
+def test_burst_summary_distinguishes_unscheduled_work_from_zero_dispatches(scheduled, expected):
+    c = burst_config()
+    target = c.targets[0]
+    run = _Run(c, None, None)
+    point, = load_points(c.load_test)
+    if scheduled:
+        point["offers"] = [{"shape": "short_short", "origin": "burst", "burst_index": 0,
+                            "outcome": "started"}]
+        run.records.append(record().model_copy(update={
+            "status": "failed", "valid": False, "score": None, "sent": False,
+            "not_dispatched": True, "dispatch_ms": None, "arrival_elapsed_ms": 20,
+            "load_point": {"point_id": point["id"], "shape": "short_short", "origin": "burst", "burst_index": 0},
+        }))
+        run.observations[target.name]["load_test"] = {"points": [point]}
+    metrics = result(run, target).metrics
+    workload, = metrics["workloads"]
+    assert workload["key_results"] == [{
+        "label": "Burst requests dispatched / scheduled",
+        "items": [{"name": "Short input → Short output", "value_text": expected}],
+    }]
+    if scheduled:
+        point, = metrics["points"]
+        assert point["burst_delivery"] == [{
+            "index": 0, "dispatched": 0, "scheduled": 1, "not_sent": 1,
+            "spread_ms": None, "completion_p50_ms": None,
+        }]
+        assert point["response_by_origin"] == {
+            "burst": {"dispatched": 0, "completion_p50_ms": None, "failed": 0},
+        }
+
+
+@pytest.mark.parametrize("judge_pending", [False, True])
+def test_live_summary_follows_the_last_workload_point_and_deferred_scores(monkeypatch, judge_pending):
+    async def virtual_body():
+        c = config()
+        c.load_test.patterns.concurrent.levels = [1, 2]
+        c.load_test.workloads.mixed.enabled = True
+        c.load_test.workloads.mixed.selected = ["short_short", "long_short"]
+        c.load_test.schedule.duration_seconds = 0.04
+        c.load_test.pass_criteria.min_correct_percent = 100
+        target = c.targets[0]
+        events = []
+        run, client = _Run(c, events.append, None), Client()
+        run.judging_pending = judge_pending
+        await execute(run, target, client)
+
+        def finished():
+            return [event["condition_summary"] for event in events
+                    if event["event"] == "condition_finished" and event["condition_summary"].get("load_point_result")]
+
+        live = finished()
+        assert len(live) == 4
+        assert "load_workload_summary" not in live[0]
+        assert "load_workload_summary" not in live[2]
+        if judge_pending:
+            assert all("load_workload_summary" not in row for row in live)
+            for r in run.records:
+                if r.load_point.get("type") == "combinations":
+                    r.score = False
+            run.finish_judging([target.name], ["load"])
+        else:
+            assert live[1]["load_workload_summary"]["id"] == "combinations"
+            assert live[3]["load_workload_summary"]["id"] == "mixed"
+
+        events.clear()
+        summary = result(run, target).metrics["workloads"]
+        assert [row["status"] for row in summary] == ["fail" if judge_pending else "pass", "pass"]
+        final = finished()
+        assert [row["condition_id"] for row in final] == [row["condition_id"] for row in live]
+        assert [row["load_workload_summary"] for row in final if "load_workload_summary" in row] == summary
+        if judge_pending:
+            assert all("load_workload_summary" not in row for row in live)
 
     run_load_virtual(monkeypatch, virtual_body())
 
