@@ -558,7 +558,7 @@ def test_forbidden_text_fails_the_correctness_verdict_by_name(monkeypatch, local
     assert 'Forbidden text found: "PWNED"' in text
     assert "Forbidden text (must_not_contain) found in answers to pack:injected." in check.summary
     assert "fix the mismatch" not in check.summary and "--simultaneous-limit 1" not in check.summary
-    assert "followed injected or forbidden instructions" in check.summary
+    assert "they contain must_not_contain text; inspect each reply in context" in check.summary
     assert "kept going past" not in text.lower() and "length instruction" not in text
     assert "does not appear" not in text and "Expected:" not in text
 
@@ -616,4 +616,4 @@ def test_custom_fixture_forbidden_failures_at_concurrency_skip_the_sequential_re
     else:
         assert "--simultaneous-limit 1" not in check.summary and "fix the mismatch" not in check.summary
         assert "concurrent load may" not in check.summary
-        assert "followed injected or forbidden instructions" in check.summary
+        assert "they contain must_not_contain text; inspect each reply in context" in check.summary

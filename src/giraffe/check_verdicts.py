@@ -38,8 +38,8 @@ def forbidden_sentence(records: list) -> str:
 
 
 def forbidden_step(fixtures: str) -> str:
-    return (f"review the answers to {fixtures}: they contain must_not_contain text, so the model followed injected or "
-            "forbidden instructions; harden the prompt or model")
+    # Observed fact only: why the model produced the text is for the reader to judge from each reply.
+    return f"review the answers to {fixtures}: they contain must_not_contain text; inspect each reply in context"
 
 
 def miss_kind(record) -> str:
