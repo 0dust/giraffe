@@ -123,6 +123,20 @@ def test_export_of_a_failing_load_run(runs):
 await fire('click',$('#tab-results'));
 assert.equal($('#main h1').textContent,'Load test failed');
 assert($$('.finding-check.fail').length>=1);
+// Each Load test workload under its own heading, with the saved verdict, finding and key results (#235).
+const load=report.checks.find(c=>c.id==='load'),workloads=load.metrics.workloads;
+assert(workloads.length>=1);
+await fire('click',$('.finding-check.fail [data-check]'));
+const sections=$$('section.load-workload');
+assert.deepEqual(sections.map(node=>node.getAttribute('data-load-workload')),workloads.map(w=>w.id));
+for(const [index,section] of sections.entries()){
+  const entry=workloads[index];
+  assert.equal(section.querySelector('h3').textContent,entry.title);
+  assert.equal(section.querySelector('.load-workload-head .status').getAttribute('data-state'),entry.status);
+  assert.equal(section.querySelector('.load-workload-head > p').textContent,entry.reason);
+  assert.equal(section.querySelectorAll('.highest-accepted').length,entry.key_results.length);
+  assert.equal(section.querySelectorAll('[data-load-point]').length,load.metrics.points.filter(p=>p.type===entry.id).length);
+}
 ''')
 
 

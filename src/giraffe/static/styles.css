@@ -1406,7 +1406,11 @@ details.connection-row > .row-control .form-field > .field-label { display: flex
 .run-blueprint:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 .load-test-results, .load-test-point { min-width: 0; max-width: 100%; }
-.load-test-results .highest-accepted small { display: block; }
+.load-workload { border-top: 1px solid var(--line); }
+.load-workload-head { padding: 16px 24px 2px; display: grid; gap: 8px; }
+/* Headings one level down inside a workload keep the look they had one level up. */
+.load-workload .load-test-point > .check-detail-heading h4 { font-size: 14px; letter-spacing: -.005em; color: inherit; }
+.load-workload .load-test-point h5 { margin: 0; font-size: 12px; font-weight: 600; color: var(--text-2); }
 
 /* #34: shared condition skin and bounded request dialog. */
 .tests-section { margin-bottom:20px; }

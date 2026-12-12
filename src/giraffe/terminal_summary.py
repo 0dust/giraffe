@@ -24,7 +24,7 @@ from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary, detail_lines
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           Hint, check_status_label, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
+                           Hint, check_status_label, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows,
                            unselected_hint)
 
@@ -276,13 +276,22 @@ def _placement_block(term: Terminal, summary: RunSummary, target: str) -> list[s
     return section(term, placement_title(summary, target), lines)
 
 
-def _extra_block(term: Terminal, summary: RunSummary, extra) -> list[str]:
-    title, lines = extra_section(summary, extra)
+def _depth_lines(term: Terminal, title: str, lines) -> list[str]:
     body = []
     for depth, text in lines:
         indent = _depth_indent(depth)
         body.extend(wrap(text, term.width, indent, indent + "  "))
     return section(term, title, body)
+
+
+def _load_workloads_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
+    if target not in summary.load_workloads:
+        return []
+    return _depth_lines(term, load_workloads_title(summary, target), load_workload_lines(summary.load_workloads[target]))
+
+
+def _extra_block(term: Terminal, summary: RunSummary, extra) -> list[str]:
+    return _depth_lines(term, *extra_section(summary, extra))
 
 
 def _unselected_block(term: Terminal, summary: RunSummary) -> list[str]:
@@ -308,7 +317,8 @@ def _report_block(term: Terminal, summary: RunSummary) -> list[str]:
 def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False) -> list[str]:
     """The complete summary, sections separated by one blank line."""
     blocks = [_headline_block(term, summary, verbose=verbose)]
-    blocks += [_checks_block(term, summary, name, verbose=verbose) for name in summary.targets]
+    for name in summary.targets:
+        blocks += [_checks_block(term, summary, name, verbose=verbose), _load_workloads_block(term, summary, name)]
     blocks += [_optional_block(term, summary, name) for name in summary.targets]
     blocks += [_performance_block(term, summary, block, verbose=verbose) for block in summary.performance]
     blocks += [_extra_block(term, summary, extra) for extra in summary.sections]

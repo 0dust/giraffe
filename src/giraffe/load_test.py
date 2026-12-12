@@ -466,10 +466,16 @@ def load_time_plan(settings, *, predicted_extensions=None):
     }
 
 
+def workload_title(kind, interference_mode=None):
+    """The setup name of a Load test workload; the interference mode names its own setup."""
+    if kind == "interference" and interference_mode == "short_during_long":
+        return "Short request during an active long answer"
+    return LOAD_TITLES[kind]
+
+
 def point_label(point):
-    shape = load_shape_label(point["shape"]) if point["shape"] else LOAD_TITLES[point["type"]]
-    if point.get("interference_mode") == "short_during_long":
-        shape = "Short request during an active long answer"
+    shape = (load_shape_label(point["shape"]) if point["shape"]
+             else workload_title(point["type"], point.get("interference_mode")))
     return f"{shape} · {point_traffic_label(point)}"
 
 
@@ -2143,7 +2149,8 @@ def delivery_reason(point):
 def point_short_label(point):
     """Shape and traffic as in live progress, e.g. ``Short input / short output · 4 concurrent``."""
     from giraffe.conditions import condition_display_name
-    shape = condition_display_name(point["id"]) if point.get("shape") else LOAD_TITLES[point["type"]]
+    shape = (condition_display_name(point["id"]) if point.get("shape")
+             else workload_title(point["type"], point.get("interference_mode")))
     return f"{shape} · {_traffic_short(point)}"
 
 
@@ -2541,6 +2548,94 @@ def _result_summary(run, target, points, status, settings, *, include_remedy=Tru
     return summary if include_remedy else finding
 
 
+def _accepted_label(pattern):
+    return "Highest accepted concurrency" if pattern == "concurrent" else "Highest accepted request rate"
+
+
+def _key_result(label, items):
+    """One key-result line: a label and its (name, value) parts; each surface joins them, values emphasised."""
+    return {"label": label, "items": [{"name": name, "value_text": value} for name, value in items]}
+
+
+def _accepted_key_results(points, accepted):
+    """One line per traffic scope, naming each request type's highest accepted value or "unconfirmed".
+
+    ``accepted`` is ``result``'s highest-accepted rows by (type, workload, pattern, bursts)."""
+    scopes = {}
+    for point in points:
+        if point["pattern"] in ("concurrent", "constant", "poisson"):
+            scope = scopes.setdefault((point["pattern"], bool(point["bursts"])), {})
+            scope.setdefault(point["workload"], point)
+    lines = []
+    for (pattern, bursts), members in scopes.items():
+        label = _accepted_label(pattern) + " (tested)"
+        if pattern != "concurrent" or bursts:
+            label += " · " + point_traffic_label({"pattern": pattern, "bursts": bursts, "level": None, "rate": None})
+        items = []
+        for workload, point in members.items():
+            row = accepted.get((point["type"], workload, pattern, bursts))
+            value = ("unconfirmed" if row is None else str(row["value"]) if pattern == "concurrent"
+                     else f"{row['value']:g} req/s")
+            items.append((load_shape_label(point["shape"]) if point["shape"] else "", value))
+        lines.append(_key_result(label, items))
+    return lines
+
+
+def _interference_key_results(points, settings):
+    """Per level: matched short-answer counts and the medians the verdict compares; missing values stay unknown."""
+    def count(value):
+        return "unknown" if value is None else str(value)
+
+    def slowdown(value):
+        return "unknown" if value is None else f"{value:.2f}×"
+
+    lines = []
+    for point in points:
+        evidence = point.get("interference") or {}
+        baseline, probe = evidence.get("baseline") or {}, evidence.get("probe") or {}
+        reverse = point.get("interference_mode") == "short_during_long"
+        during = "during a long answer" if reverse else "with a long request"
+        rows = [
+            ("Matched short answers", [("alone", count(baseline.get("matched_count"))),
+                                       (during, count(probe.get("matched_count"))),
+                                       ("need", str(settings.pass_criteria.min_valid_responses))]),
+            ("Completion median", [("alone", _ms(baseline.get("completion_median_ms"))),
+                                   (during, _ms(probe.get("completion_median_ms"))),
+                                   ("slowdown", slowdown(evidence.get("slowdown"))),
+                                   ("limit", f"{settings.workloads.interference.max_slowdown:g}×")]),
+        ]
+        if reverse:
+            rows.append(("First answer median", [("alone", _ms(baseline.get("first_answer_median_ms"))),
+                                                 (during, _ms(probe.get("first_answer_median_ms"))),
+                                                 ("slowdown", slowdown(evidence.get("first_answer_slowdown")))]))
+        if len(points) > 1:
+            rows[0] = (f"At {point['level']} concurrent requests · {rows[0][0]}", rows[0][1])
+        lines.extend(_key_result(label, items) for label, items in rows)
+    return lines
+
+
+def workload_summaries(run, target, points, settings, accepted):
+    """One entry per selected workload, in run order: its setup name, verdict, finding and key results.
+
+    The verdict and finding use the check's own rules on the workload's points; next steps stay in the check summary.
+    Every surface (terminal, CI Markdown, UI, exported HTML) shows these words as they are."""
+    groups = {}
+    for point in points:
+        groups.setdefault(point["type"], []).append(point)
+    summaries = []
+    for kind, members in groups.items():
+        status = aggregate([point["status"] for point in members])
+        summaries.append({
+            "id": kind,
+            "title": workload_title(kind, members[0].get("interference_mode")),
+            "status": status,
+            "reason": _result_text(run, target, members, status, settings)[1],
+            "key_results": (_interference_key_results(members, settings) if kind == "interference"
+                            else _accepted_key_results(members, accepted)),
+        })
+    return summaries
+
+
 def result(run, target):
     observation = run.observations[target.name].get("load_test")
     if observation is None:
@@ -2587,14 +2682,13 @@ def result(run, target):
                     "pattern": point["pattern"],
                     "bursts": point["bursts"],
                     "qualification": "highest tested, not an absolute capacity limit",
-                    "label": "Highest accepted concurrency"
-                    if point["pattern"] == "concurrent"
-                    else "Highest accepted request rate",
+                    "label": _accepted_label(point["pattern"]),
                     "value": value,
                 },
             )
             row["value"] = max(row["value"], value)
     observation["highest_accepted"] = list(accepted.values())
+    observation["workloads"] = workload_summaries(run, target, observation["points"], settings, accepted)
     status = aggregate([p["status"] for p in observation["points"]])
     summary, finding, detail = _result_text(run, target, observation["points"], status, settings)
     for point in observation["points"]:

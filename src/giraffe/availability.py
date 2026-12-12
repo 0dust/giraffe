@@ -516,7 +516,9 @@ def load_owned(key, row, f):
         if f.interference_enabled:
             return Explanation("not_applicable", "This window has no matched short/long interference comparison; enabling interference alone does not create a comparison here.",
                                "Choose an interference comparison in the Measurement menu.")
-        label = "Short request during an active long answer" if f.interference_mode == "short_during_long" else "Long input during an active short stream"
+        from .load_test import workload_title
+
+        label = workload_title("interference", f.interference_mode)
         return Explanation("not_configured", "Interference is not enabled for this Load test window.",
                            f"Enable {label} (workloads.interference.enabled) in Load test settings.")
     if key == "sampled_concurrency":

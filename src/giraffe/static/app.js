@@ -1523,7 +1523,7 @@ function renderLiveLoadResults(detail) {
   for(const row of detail.live_conditions || [])if(row.load_point_result)points.set(`${row.target}:${row.load_point_result.id}`,{target:row.target,point:row.load_point_result});
   const targets=new Map();
   for(const {target,point} of points.values()){if(!targets.has(target))targets.set(target,[]);targets.get(target).push(point);}
-  return [...targets].map(([target,points])=>`<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${renderLoadTestResults({points})}</section>`).join('');
+  return [...targets].map(([target,points])=>`<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${renderLoadTestResults({points},{live:true})}</section>`).join('');
 }
 
 function gatewayAccessCaseLines(cases) {

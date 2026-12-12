@@ -65,6 +65,30 @@ def placement_title(summary: RunSummary, target: str) -> str:
     return titled("Model placement", target if summary.multi else "")
 
 
+def load_workloads_title(summary: RunSummary, target: str) -> str:
+    return titled("Load test workloads", target if summary.multi else "")
+
+
+def key_result_text(line: dict) -> str:
+    """``Label: name value · name value``, the words of ``load_test`` key results (the UI emphasises each value)."""
+    return f"{line['label']}: " + " · ".join(" ".join(filter(None, (item["name"], item["value_text"])))
+                                            for item in line["items"])
+
+
+def load_workload_lines(workloads: list[dict]) -> list[SectionLine]:
+    """Each workload's setup name and verdict, then its key results one level in.
+
+    With one workload its finding is the check's own, already on the check row, so only the verdict is repeated."""
+    lines: list[SectionLine] = []
+    for workload in workloads:
+        head = f"{workload['title']}: {check_status_label(workload['status'])}"
+        if len(workloads) > 1:
+            head += f" · {workload['reason']}"
+        lines.append((0, head))
+        lines.extend((1, key_result_text(line)) for line in workload["key_results"])
+    return lines
+
+
 MEMORY_MEASURES = {"total_allocation": "Total allocation", "gpu_allocation": "GPU memory (VRAM)", "weights": "Weights",
                    "context_cache": "Context cache", "compute_buffers": "Compute buffers",
                    "weight_load_delta": "Weight load memory", "kv_cache_pool": "KV cache pool"}
