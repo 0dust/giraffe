@@ -511,9 +511,9 @@ def summarize(settings, observation, records, why=None, stop=(), stopped_by="non
                        label=[rc.reason("peer_continuation_not_observed")])
     if any(user["rejected"] for user in users if user["identity"] != settings.affected_identity):
         return outcome("unverified", "Peer rejections prevent establishing continued service within declared limits.",
-                       label=[rc.reason("peer_rejected", peers=[user["identity"] for user in users
-                                                               if user["identity"] != settings.affected_identity
-                                                               and user["rejected"]])])
+                       label=[rc.reason("peer_rejected", count=sum(1 for user in users
+                                                                   if user["identity"] != settings.affected_identity
+                                                                   and user["rejected"]))])
     return outcome("observed", "Attributed policy rejection and continued peer service were observed.", "pass")
 
 

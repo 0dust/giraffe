@@ -314,7 +314,7 @@ async def test_expected_allow_but_recognized_denial_fails(monkeypatch):
     check = result(state, cfg.targets[0])
     assert check.status == "fail"
     assert_reasons(check, "access_policy_mismatch", sentence="Observed access differs from the declared policy.",
-                   failed_cases=["valid"], evidence=["gateway_authentication"])
+                   count=1, evidence=["gateway_authentication"])
     assert observation(state.records[0].model_copy(update={"status": "timeout"}))[0] == "unverified"
 
 

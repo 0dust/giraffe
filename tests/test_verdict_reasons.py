@@ -1397,6 +1397,9 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
     assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
+    # Configured gateway case names and policy users are counted (the rows stay in the gateway metrics).
+    assert snapshot["access_policy_mismatch"][1] == {"count": "int", "evidence": "list[str]"}
+    assert snapshot["peer_rejected"] == [["inconclusive"], {"count": "int"}, {}, {}]
     # Saved request-pack case ids are user data: the reason counts the uncovered cases (group["case_coverage"]).
     assert snapshot["missing_case_coverage"] == [["blocked", "inconclusive"], {"count": "int"}, {}, {}]
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)

@@ -115,7 +115,7 @@ def test_access_granted_to_a_denied_case_is_a_policy_mismatch(monkeypatch):
     _, check = _suite_check(monkeypatch, access_config(retention="all"), "gateway_access")
     assert check.status == "fail"
     assert_reasons(check, "access_policy_mismatch", sentence="Observed access differs from the declared policy.",
-                   failed_cases=["invalid"], evidence=["valid_completion"])
+                   count=1, evidence=["valid_completion"])
     assert len(check.reasons) == 1
 
 
@@ -452,8 +452,8 @@ def test_peer_rejection_names_the_rejected_peer_alias(monkeypatch):
     assert [record.http_status for record in run.records if record.identity == "peer"].count(429) == 1
     assert_reasons(check, "peer_rejected",
                    sentence="Peer rejections prevent establishing continued service within declared limits.",
-                   peers=["peer"])
-    assert_reason_codes(check, [("peer_rejected", {"peers": ["peer"]})])
+                   count=1)
+    assert_reason_codes(check, [("peer_rejected", {"count": 1})])
 
 
 @pytest.mark.usefixtures("local_tokenizer")

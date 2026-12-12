@@ -702,7 +702,7 @@ def test_access_refusal_survives_report_round_trip(monkeypatch, tmp_path):
         assert [case["reason"] for case in cases] == ["assistant_refusal", "assistant_refusal"]
         assert [case["status"] for case in cases] == ["pass", "fail"]
         assert_reasons(check, "access_policy_mismatch", sentence="Observed access differs from the declared policy.",
-                       failed_cases=["invalid"], evidence=["assistant_refusal"])
+                       count=1, evidence=["assistant_refusal"])
 
     run_virtual(monkeypatch, scenario())
 
@@ -1198,7 +1198,7 @@ def test_reasoning_only_access_requires_metered_cap_exhaustion(monkeypatch, usag
         assert denied_case["observed"] == observed
         if observed == "allow":
             assert_reasons(check, "access_policy_mismatch", sentence="Observed access differs from the declared policy.",
-                           failed_cases=["invalid"], evidence=["metered_reasoning_completion"])
+                           count=1, evidence=["metered_reasoning_completion"])
         assert not record.valid and record.answer_chars == 0
         assert "deny-secret" not in report.model_dump_json()
 

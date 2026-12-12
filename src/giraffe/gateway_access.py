@@ -317,7 +317,7 @@ def result(run, target):
     if any(row["status"] == "fail" for row in rows):
         failed = [row for row in rows if row["status"] == "fail"]
         status, summary = "fail", "Observed access differs from the declared policy."
-        why = [rc.reason("access_policy_mismatch", failed_cases=[row["name"] for row in failed],
+        why = [rc.reason("access_policy_mismatch", count=len(failed),
                          evidence=list(dict.fromkeys(row["reason"] for row in failed)))]
     elif complete:
         status, summary, why = "pass", "Declared allow and deny cases matched the observed responses.", []

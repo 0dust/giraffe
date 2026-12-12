@@ -434,7 +434,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "interference_slowdown_exceeded": ReasonSpec(frozenset({FAIL}), optional={"slowdown": "float",
                                                                                "max_slowdown": "float"}),
     # Gateway access (gateway_access.result): the case rows' causes, table GATEWAY_ACCESS_CASE_REASONS.
-    "access_policy_mismatch": ReasonSpec(frozenset({FAIL}), required={"failed_cases": "list[str]", "evidence": "list[str]"},
+    # count: the failed configured access cases (their names stay in the gateway case rows).
+    "access_policy_mismatch": ReasonSpec(frozenset({FAIL}), required={"count": "int", "evidence": "list[str]"},
                                          values={"evidence": GATEWAY_ACCESS_EVIDENCE}),
     "gateway_not_configured": ReasonSpec(frozenset({INCONCLUSIVE})),
     "access_matrix_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"expected_values": "list[str]"},
@@ -489,7 +490,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "traffic_interrupted_or_failed": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "cancelled": "int", "other_failures": "int", "complete": "bool"}),
     "peer_continuation_not_observed": ReasonSpec(frozenset({INCONCLUSIVE})),
-    "peer_rejected": ReasonSpec(frozenset({INCONCLUSIVE}), required={"peers": "list[str]"}),
+    # count: the configured peer users that were rejected (the users stay in metrics["gateway_policy"]["users"]).
+    "peer_rejected": ReasonSpec(frozenset({INCONCLUSIVE}), required={"count": "int"}),
     # Gateway attribution (gateway_attribution._execute / _assess): the label of the sentence last written.
     "attribution_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "unverified_requests": "int", "observed": "int", "planned": "int"}),
