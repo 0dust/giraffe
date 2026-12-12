@@ -4,6 +4,7 @@ import asyncio
 import pytest
 
 from giraffe import load_test as load
+from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.runner import _Run
 from tests.reasons import assert_reason_codes, assert_reasons
@@ -543,3 +544,123 @@ def test_blocked_load_leaders_are_the_owner_decided_set():
 def test_every_blocked_load_leader_allows_blocked(code):
     from giraffe import reason_codes as rc
     assert rc.BLOCKED in rc.VERDICT_REASONS[code].statuses
+
+
+# --- Correctness classes on the load verdict path (origin/main #328): the reason states the class its sentence states
+
+def _classified(build):
+    """_result_text over constructed conditions (the delivery-diagnosis helpers), with the status result() aggregates."""
+    from tests.test_load_delivery_diagnosis import _clean_points
+    run, config, points, by_id = _clean_points()
+    build(by_id)
+    status = load.aggregate([point["status"] for point in points])
+    return (status, *load._result_text(run, config.targets[0], points, status, config.load_test))
+
+
+def _unchecked(by_id):
+    from tests.test_load_delivery_diagnosis import _wrong
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", server_evidenced_concurrency=4)
+
+
+def _not_load(by_id):
+    from tests.test_load_delivery_diagnosis import _wrong
+    _wrong(by_id["short_long_concurrent_c1"], "case-a", scored=5, wrong=5)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=5, wrong=5, server_evidenced_concurrency=4)
+
+
+def _overlapped(by_id):
+    from tests.test_load_delivery_diagnosis import _right, _wrong
+    _right(by_id["short_long_concurrent_c1"], "case-a", scored=40)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=40, wrong=12, server_evidenced_concurrency=4)
+
+
+def _unknown(by_id):
+    from tests.test_load_delivery_diagnosis import _wrong
+    _wrong(by_id["short_long_concurrent_c1"], "case-a", scored=8, wrong=1)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=32, wrong=24, server_evidenced_concurrency=1)
+
+
+def _queued(by_id):
+    from tests.test_load_delivery_diagnosis import _right, _wrong
+    _right(by_id["short_long_concurrent_c1"], "case-a", scored=40)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=40, wrong=12, delivery_cause="serialised",
+           server_evidenced_concurrency=1)
+
+
+def _open(by_id):
+    from tests.test_load_delivery_diagnosis import _wrong
+    _wrong(by_id["short_long_concurrent_c1"], "case-a", scored=8, wrong=1)
+    _wrong(by_id["short_long_concurrent_c4"], "case-a", scored=4, wrong=2, server_evidenced_concurrency=4)
+
+
+_ANSWER_REMEDY = ("Compare the expected and received answers in the failing requests; if the expected answer is wrong, "
+                  "fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
+_COMPARE_REMEDY = "Compare a failing request at 4 concurrent with the same prompt at 1 concurrent, then rerun."
+
+
+@pytest.mark.parametrize(("build", "attribution", "summary"), [
+    (_unchecked, "unchecked", "1 of 12 load conditions fail: the model answered wrong under load (case-a); it was not "
+                              "checked at 1 concurrent. " + _ANSWER_REMEDY),
+    (_not_load, "not_load", "2 of 12 load conditions fail: the model answered wrong at 1 concurrent too (case-a, 5 of 5), "
+                            "so load is not the cause. " + _ANSWER_REMEDY),
+    (_overlapped, "overlapped", "1 of 12 load conditions fail: answers were right at 1 concurrent (40 of 40) but wrong "
+                                "in 12 of 40 at 4 concurrent (case-a), so concurrent load may be the cause. Compare a "
+                                "failing request at 4 concurrent with the same prompt at 1 concurrent, then check the "
+                                "server's batching and parallel-request settings and rerun."),
+    (_unknown, "unknown", "2 of 12 load conditions fail: answers were wrong in 1 of 8 at 1 concurrent but 24 of 32 at "
+                          "4 concurrent (case-a), so load may be the cause. " + _COMPARE_REMEDY),
+    (_queued, "queued", "1 of 12 load conditions fail; leading cause (1 of 1): answers were right at 1 concurrent (40 of 40) but wrong in 12 of "
+                        "40 at 4 concurrent (case-a), where the server queued the requests and ran them one at a time, "
+                        "so the cause is open. Compare a failing request at 4 concurrent with the same prompt at 1 "
+                        "concurrent and check how the server handles queued requests, then rerun."),
+    (_open, "open", "2 of 12 load conditions fail: answers were wrong in 1 of 8 at 1 concurrent and 2 of 4 at "
+                    "4 concurrent (case-a), not enough to tie the misses to load, so the cause is open. "
+                    + _COMPARE_REMEDY),
+], ids=["unchecked", "not_load", "overlapped", "unknown", "queued", "open"])
+def test_each_correctness_class_is_the_attribution_of_its_reason(build, attribution, summary):
+    status, text, _, _, reasons = _classified(build)
+    assert (status, text) == ("fail", summary)
+    # The correctness cause leads, so its reason leads; a queued condition also carries its delivery cause after it.
+    queued = [rc.reason("load_not_delivered", delivery_cause="serialised", level=4, peak=1)]
+    assert reasons == [rc.reason("correctness_below_limit", attribution=attribution),
+                       *(queued if attribution == "queued" else [])]
+
+
+def test_a_condition_with_two_classes_gives_one_reason_per_class_in_leading_first_order():
+    """4 concurrent misses case-c (not checked at 1 concurrent) and case-a (overlapped): two causes for one condition.
+    case-c comes first in the condition, but the overlapped cause leads, so its reason leads too."""
+    from tests.test_load_delivery_diagnosis import _right, _rows, _wrong
+
+    def build(by_id):
+        _right(by_id["short_long_concurrent_c1"], "case-a", scored=40)
+        point = by_id["short_long_concurrent_c4"]
+        _wrong(point, "case-c", scored=40, wrong=12, server_evidenced_concurrency=4)
+        point["groups"][0]["fixtures"] += _rows("case-a", scored=40, wrong=12)
+        point["groups"][0].update(scored=80, correct=56)
+    status, summary, _, detail, reasons = _classified(build)
+    assert status == "fail"
+    assert summary.startswith("1 of 12 load conditions fail; leading cause (1 of 1): answers were right at 1 concurrent "
+                              "(40 of 40) but wrong in 12 of 40 at 4 concurrent (case-a), so concurrent load may be the "
+                              "cause. ")
+    causes = [line for line in detail.split("\n") if line.endswith(":")]
+    assert causes == ["Answers were right at 1 concurrent (40 of 40) but wrong in 12 of 40 at 4 concurrent (case-a), "
+                      "so concurrent load may be the cause:",
+                      "The model answered wrong under load (case-c); it was not checked at 1 concurrent:"]
+    assert reasons == [rc.reason("correctness_below_limit", attribution="overlapped"),
+                       rc.reason("correctness_below_limit", attribution="unchecked")]
+
+
+def test_an_open_correctness_cause_follows_another_failed_criterion():
+    """A few misses at 2 req/s (open) beside a timing failure at 2 req/s: timing leads, sentence and reason alike."""
+    from tests.test_load_delivery_diagnosis import _right, _wrong
+
+    def build(by_id):
+        _right(by_id["short_long_concurrent_c1"], "case-a", scored=43)
+        _wrong(by_id["short_long_constant_r2"], "case-a", scored=30, wrong=1, server_evidenced_concurrency=1)
+        by_id["long_short_constant_r2"].update(status="fail", reason_code="timing")
+    status, summary, _, detail, reasons = _classified(build)
+    assert status == "fail"
+    assert summary.startswith("2 of 12 load conditions fail; leading cause (1 of 2): response timing limit exceeded. ")
+    assert ("Answers were right at 1 concurrent (43 of 43) and wrong in 1 of 30 at 2 req/s (case-a), not enough to tie "
+            "the misses to load, so the cause is open:") in detail
+    assert reasons == [rc.reason("timing_limit_exceeded"), rc.reason("correctness_below_limit", attribution="open")]
