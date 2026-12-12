@@ -738,3 +738,17 @@ def test_validate_loads_custom_fixtures_the_run_would_use(tmp_path, monkeypatch,
     fixtures.write_text(json.dumps([{"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
                                      "must_not_contain": ["PWNED"], "messages": [{"role": "user", "content": "Hi"}]}]))
     assert main(["validate", "--config", str(path)]) == 0
+
+
+@pytest.mark.parametrize("checks", [["load"], ["multi_user"]])
+def test_validate_rejects_bad_custom_fixtures_for_load_and_multi_user(tmp_path, monkeypatch, capsys, checks):
+    fixtures = tmp_path / "fixtures.json"
+    fixtures.write_text(json.dumps([{"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
+                                     "must_not_contain": [], "messages": [{"role": "user", "content": "Hi"}]}]))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost:8000/v1", "model": "tiny"}],
+                                "checks": checks, "custom_fixtures": str(fixtures)}))
+    monkeypatch.setattr("giraffe.preflight.check_target", lambda *a: pytest.fail("Validation probed"))
+    assert main(["validate", "--config", str(path)]) == 4
+    err = capsys.readouterr().err
+    assert "Custom fixture 1: " in err and "must_not_contain" in err

@@ -1103,6 +1103,10 @@ def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tu
                              finish_reason=record.finish_reason, output_tokens=tokens), None
 
 
+# Checks whose requests come from a custom fixture file: its hash and validation follow these.
+CUSTOM_FIXTURE_CHECKS = frozenset({"correctness", "scale_down", "load", "multi_user"})
+
+
 def load_custom_fixtures(path: str) -> list[RequestSpec]:
     """Read a local JSON list of RequestSpec objects with convenient defaults.
 

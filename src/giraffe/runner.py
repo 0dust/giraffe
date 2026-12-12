@@ -30,7 +30,7 @@ from . import __version__
 from .client import LLMClient, no_response_failure
 from .conditions import condition_aggregate, condition_for, request_status, scheduled_multi_user_window
 from .deployment import fixture_hash
-from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
+from .fixtures import (CUSTOM_FIXTURE_CHECKS, FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
 from .check_verdicts import (CONTROL_SCENARIOS, access_remedy, answer_attribution, forbidden_fixtures, forbidden_sentence, forbidden_step, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
@@ -3700,8 +3700,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     fixtures = {key: [value] if isinstance(value, RequestSpec) else list(value)
                 for key, value in fixtures.items()}
     custom_hash = None
-    if config.custom_fixtures and set(config.checks) & {"correctness", "scale_down"}:
-        fixtures["correctness"].extend(load_custom_fixtures(config.custom_fixtures))
+    if config.custom_fixtures and set(config.checks) & CUSTOM_FIXTURE_CHECKS:
+        custom = load_custom_fixtures(config.custom_fixtures)
+        if set(config.checks) & {"correctness", "scale_down"}:
+            fixtures["correctness"].extend(custom)
         custom_hash = hashlib.sha256(Path(config.custom_fixtures).read_bytes()).hexdigest()
     if "scale_down" in config.checks:
         from .scale_down import resolve_fixtures

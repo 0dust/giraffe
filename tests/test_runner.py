@@ -3476,3 +3476,24 @@ def test_concurrency_attribution_computes_overlap_once_per_target(monkeypatch):
     records = [_timed(f"f{i % 50}", i * 50, score=i % 3 == 0) for i in range(800)]
     runner._concurrency_role(_NoDelays(), {}, records, [], records)
     assert calls <= 3 * len(records)  # near-linear: never one sweep over every record per answer
+
+
+def test_load_run_fingerprint_follows_its_custom_fixture_file(monkeypatch, tmp_path):
+    from giraffe.reporting import _settings_reasons
+
+    path = tmp_path / "fixtures.json"
+    entry = {"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
+             "messages": [{"role": "user", "content": "Say hello in French."}]}
+
+    async def run(forbidden):
+        path.write_text(json.dumps([entry | ({"must_not_contain": forbidden} if forbidden else {})]))
+        return await runner.run_suite(load_config(custom_fixtures=str(path)))
+
+    async def scenario():
+        before = await run(None)
+        after = await run(["PWNED"])
+        assert before.manifest["fixture_pack"]["custom_sha256"] is not None
+        assert before.manifest["fixture_pack"]["custom_sha256"] != after.manifest["fixture_pack"]["custom_sha256"]
+        assert _settings_reasons(after, before)
+
+    run_virtual(monkeypatch, scenario())
