@@ -1807,7 +1807,10 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
     """Compare cold prompt processing per length from the classifications stored at run time.
 
     Cache-hit, server-wide and latest-request rows are shown in each run, never compared.
-    Error rate covers every planned unique prompt at a length, failed ones included.
+    Error rate covers every planned unique prompt at a length, failed ones included; without a comparable rate
+    it can fail but never pass. First answer is compared only beside a comparable rate, and compares
+    only answered responses whose cache counts confirm a cold prompt; that cohort feeds its values, timing
+    quality, input-work check and evidence.
     """
     from .prefill import COLD, INPUT_TOKEN_TOLERANCE, first_answer_rows
 
@@ -1835,8 +1838,8 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
     def input_work_changed(current, old):
         """Median input and newly processed tokens must agree within the prefill tolerance, independent of speed."""
         if not current or not old:
-            return False  # No cold samples on one side: the rate row is already inconclusive for that.
-        for count in (lambda r: r.input_tokens, lambda r: r.prefill.processed_tokens):
+            return False  # No samples on one side: that row is already inconclusive for that.
+        for count in (lambda r: r.input_tokens, lambda r: r.prefill and r.prefill.processed_tokens):
             medians = [statistics.median(values) if (values := [count(r) for r in records]) and None not in values else None
                        for records in (current, old)]
             if None in medians or not medians[1] or abs(medians[0] - medians[1]) > INPUT_TOKEN_TOLERANCE * medians[1]:
@@ -1854,13 +1857,13 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                          "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
                          "evidence_ids": [record.id for record in cohorts[0]]})
             continue
-        cold = [[r for r in cohort if r.workload.get("prefill_condition") == COLD
-                 and r.workload.get("prefill_definition") == summary.get("definition", {}).get("id")]
-                for cohort, summary in zip(cohorts, summaries)]
+        defined = [[r for r in cohort if r.workload.get("prefill_definition") == summary.get("definition", {}).get("id")]
+                   for cohort, summary in zip(cohorts, summaries)]
+        cold = [[r for r in records if r.workload.get("prefill_condition") == COLD] for records in defined]
+        answered = [first_answer_rows(records, COLD, verified=True) for records in defined]
         conditions = [cold_condition(summary, length) for summary in summaries]
         definition_changed = (summaries[0].get("definition") != summaries[1].get("definition")
                               or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
-        answered = [first_answer_rows(cohort, COLD) for cohort in cohorts]
         values = {
             "prefill_tokens_per_second": [[rate(r) for r in records] for records in cold],
             "first_output_ms": [[r.first_output_ms for r in records] for records in answered],
@@ -1873,15 +1876,17 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
             row = _compare_metric(metric, current, old, minimum, threshold, rate_threshold=rate_threshold)
             warnings = []
             initial_uncertainty = row["reason"] if row["status"] == "inconclusive" else None
-            if metric != "prefill_tokens_per_second" and rate_status not in {"pass", "fail"}:
-                # Errors and first answers alone do not establish a prompt processing comparison.
+            if (metric != "prefill_tokens_per_second" and rate_status not in {"pass", "fail"}
+                    and not (metric == "error_rate" and row["status"] == "fail")):
+                # Errors and first answers alone do not establish a passing prompt processing comparison;
+                # a higher error rate fails on its own, since failed prompts are what remove the rate samples.
                 warnings.append({"code": "prefill_rate_not_comparable",
                                  "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
             if metric != "error_rate":
                 if definition_changed:
                     warnings.append({"code": "measurement_definition_changed", "message": (
                         "The prefill definition, source, scope or cold-sample availability differs between the runs.")})
-                if input_work_changed(*cold):
+                if input_work_changed(*(answered if metric == "first_output_ms" else cold)):
                     warnings.append({"code": "input_work_changed", "message": (
                         f"Engine-reported input or newly processed tokens differ by more than {INPUT_TOKEN_TOLERANCE:.0%}; "
                         "timing is not like-for-like.")})

@@ -517,6 +517,16 @@ A request that is not a cold or cache-hit sample records one exclusion in `workl
 | `window_exceeded` | The prepared prompt plus output cap exceeded the known context window, so it was not sent. |
 | `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or earlier rejection stopped the length. |
 
+Each record also stores its cached share in `workload.prefill_cache`, from qualified engine timings and from `usage.prompt_tokens_details.cached_tokens`, independent of whether the engine rate qualified; `workload.prefill_cache_source` names the sources (`timings`, `usage` or `timings+usage`) and is absent when there are none:
+
+| Value | Meaning |
+| --- | --- |
+| `uncached` | Every source reports at most 10% of the prompt cached. Confirms a cold first answer on a unique prompt. |
+| `partial` | Every source reports more than 10% and less than 50% cached. |
+| `cached` | Every source reports at least 50% cached. Confirms a cache-hit first answer on the exact repeat. |
+| `conflicting` | Timings and usage fall in different bands; the first answer is left out of the condition. |
+| `unknown` | No cache counts were reported; the first answer is shown but never compared with a baseline. |
+
 Classification is recorded when each response arrives. Thresholds belong to the definition `prefill-v1`; changing one changes the definition.
 
 ## Gateway attribution state

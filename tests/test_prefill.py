@@ -12,7 +12,7 @@ from giraffe.conditions import condition_for
 from giraffe.display_format import number
 from giraffe.models import PrefillEvidence, RequestRecord, RunConfig
 from giraffe.planning import request_plan
-from giraffe.prefill import classify
+from giraffe.prefill import cache_state, classify, first_answer_text
 from giraffe.reporting import compare_baseline, comparison_summary
 from giraffe.runner import run_suite
 from giraffe.summary_model import build_run_summary
@@ -325,6 +325,43 @@ def test_errors_and_first_answers_alone_do_not_pass_a_prefill_comparison(monkeyp
         assert others and all("prefill_rate_not_comparable" in {w["code"] for w in row["warnings"]} for row in others)
 
 
+def prefill_rows(result):
+    return {(row["scenario"], row["metric"]): row for target in result.baseline["targets"]
+            for row in target["comparisons"] if row["check"] == "prefill"}
+
+
+def test_every_long_prompt_timing_out_fails_the_baseline(monkeypatch):
+    # Every 2,048-token prompt now times out: no rate is left to compare there, but the error rate alone fails.
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 5})] * 2)
+    for index, record in enumerate(current.requests):
+        if record.workload.get("prefill_length") == 2048:
+            current.requests[index] = reclassify(record, status="timeout", first_output_ms=None, prefill=None,
+                                                 cached_prompt_tokens=None, input_tokens=None)
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result)
+    assert row[("prefill_cold_2048", "prefill_tokens_per_second")]["status"] == "inconclusive"
+    errors = row[("prefill_cold_2048", "error_rate")]
+    assert errors["status"] == "fail" and "prefill_rate_not_comparable" not in {w["code"] for w in errors["warnings"]}
+    assert result.baseline["status"] == "fail" and result.overall == "fail"
+
+
+@pytest.mark.parametrize("update", [
+    {"status": "timeout", "first_output_ms": None, "prefill": None},
+    {"status": "failed", "http_status": 503, "valid": False, "first_output_ms": None, "prefill": None},
+])
+def test_failed_cold_prompts_with_defaults_fail_the_error_rate(monkeypatch, update):
+    # Defaults: five cold prompts and min_samples 5, so any failure leaves the rate row short of samples.
+    # Three of five failing is a material error-rate rise (one or two stay within sample uncertainty).
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 5})] * 2)
+    for index in [i for i, r in enumerate(current.requests) if r.scenario == "prefill_cold_1024"][:3]:
+        current.requests[index] = reclassify(current.requests[index], **update)
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result)
+    assert row[("prefill_cold_1024", "prefill_tokens_per_second")]["status"] == "inconclusive"
+    assert row[("prefill_cold_1024", "error_rate")]["status"] == "fail"
+    assert result.baseline["status"] == "fail"
+
+
 def test_all_inconclusive_prefill_rows_leave_the_comparison_inconclusive(monkeypatch):
     baseline, current = runs(monkeypatch, plan(settings={"cold_repeats": 1}), plan(settings={"cold_repeats": 1}))
     result = compare_baseline(current, baseline)
@@ -390,6 +427,113 @@ def test_client_stall_makes_the_first_answer_row_inconclusive(monkeypatch):
     assert message.endswith("Some waiting time may come from Giraffe, so endpoint timing attribution is uncertain.")
 
 
+@pytest.mark.parametrize(("value", "expected"), [
+    (record(cached_prompt_tokens=0), ("uncached", "timings+usage")),
+    (record(cached=100, processed=900), ("uncached", "timings")),
+    (record(cached=101, processed=899), ("partial", "timings")),
+    (record(cached=500, processed=500, cached_prompt_tokens=500), ("cached", "timings+usage")),
+    (record(cached=499, processed=501), ("partial", "timings")),
+    # Timings that fail rate validity still state the cached share.
+    (record(cached=900, processed=100, reported=1.), ("cached", "timings")),
+    (record().model_copy(update={"prefill": None, "cached_prompt_tokens": 100}), ("uncached", "usage")),
+    (record().model_copy(update={"prefill": None, "cached_prompt_tokens": 800, "input_tokens": 1054}), ("cached", "usage")),
+    (record(cached_prompt_tokens=800, usage=1054), ("conflicting", "timings+usage")),
+    (record().model_copy(update={"prefill": PrefillEvidence(processed_tokens=1000)}), ("unknown", None)),
+    (record().model_copy(update={"prefill": None, "cached_prompt_tokens": 2000}), ("unknown", None)),
+    (record().model_copy(update={"prefill": None}), ("unknown", None)),
+])
+def test_cache_state_reads_timings_and_usage_independently_of_rate_validity(value, expected):
+    assert cache_state(value, "llamacpp") == expected
+    # Timings of an engine that is not qualified say nothing; usage still does.
+    assert cache_state(value, "vllm")[1] == ("usage" if "usage" in (expected[1] or "") else None)
+
+
+def test_runs_store_each_records_cache_state(monkeypatch):
+    report, ollama = runs(monkeypatch, plan(settings={"input_tokens": [1024]}),
+                          plan(timings=None, settings={"input_tokens": [1024]}, target={"metrics_profile": "ollama"}))
+    stored = {(r.workload["planned_cache"], r.workload["prefill_cache"], r.workload.get("prefill_cache_source"))
+              for r in report.requests if "prefill" in r.check_ids}
+    assert stored == {("unique", "uncached", "timings+usage"), ("repeat", "cached", "timings+usage")}
+    # Ollama-shaped: no qualified timings and no usage cache counts. The first answer is shown, never compared,
+    # and an unqualified row names no source.
+    cold = lengths(ollama)[1024]["conditions"]["cold"]
+    assert (cold["state"], cold["source"], cold["scope"]) == ("unavailable", None, None)
+    assert (cold["first_output_n"], cold["first_output_verified_n"]) == (3, 0)
+    assert {r.workload["prefill_cache"] for r in ollama.requests if "prefill" in r.check_ids} == {"unknown"}
+    assert not any("prefill_cache_source" in r.workload for r in ollama.requests)
+
+
+def reclassify(record, **update):
+    """A changed response, classified as the run would have stored it (no engine declared; build marker present)."""
+    from giraffe.prefill import classification
+
+    changed = record.model_copy(update=update)
+    kept = {k: v for k, v in record.workload.items() if k not in {"prefill_detail", "prefill_cache_source"}}
+    return changed.model_copy(update={"workload": kept | classification(changed, None)})
+
+
+# Engine timings say nothing was cached, usage says 800 of 1,054 tokens were; or the timings omit cached tokens
+# (inconsistent_timing) and usage alone reports 800 of 1,054. Either way this is no cold first answer.
+CACHED_ANSWERS = {
+    "conflicting": lambda r: {"prefill": r.prefill.model_copy(update={"processed_tokens": 1054, "cached_tokens": 0,
+                                                                      "duration_ms": 52.7}),
+                              "cached_prompt_tokens": 800},
+    "usage_cached": lambda r: {"prefill": r.prefill.model_copy(update={"cached_tokens": None}),
+                               "cached_prompt_tokens": 800},
+}
+
+
+@pytest.mark.parametrize("variant", list(CACHED_ANSWERS))
+def test_cached_responses_never_enter_the_cold_first_answer(monkeypatch, variant):
+    from giraffe.prefill import _condition
+
+    baseline, current = runs(monkeypatch, *[plan(settings={"input_tokens": [1024], "cold_repeats": 20})] * 2)
+    for report in (baseline, current):
+        cold = [i for i, r in enumerate(report.requests) if r.scenario == "prefill_cold_1024"]
+        for position, index in enumerate(cold):
+            record = report.requests[index]
+            cached = report is baseline and position < 15
+            report.requests[index] = reclassify(record, first_output_ms=5.5 if cached else 105.5,
+                                                **(CACHED_ANSWERS[variant](record) if cached else {}))
+    contaminated = [r for r in baseline.requests if r.scenario == "prefill_cold_1024" and r.first_output_ms == 5.5]
+    assert len(contaminated) == 15 and {r.workload["prefill_cache"] for r in contaminated} == (
+        {"conflicting"} if variant == "conflicting" else {"cached"})
+    assert {r.workload["prefill_exclusion"] for r in contaminated} == (
+        {None} if variant == "conflicting" else {"inconsistent_timing"})
+    target = compare_baseline(current, baseline).baseline["targets"][0]
+    row = {row["metric"]: row for row in target["comparisons"] if row["scenario"] == "prefill_cold_1024"}
+    assert row["prefill_tokens_per_second"]["status"] == "pass"
+    first = row["first_output_ms"]
+    assert (first["status"], first["baseline_samples"], first["current_samples"]) == ("pass", 5, 20)
+    assert first["baseline"] == pytest.approx(105.5)
+    # The display leaves them out too; the cold median is the genuinely cold one.
+    rows_1024 = [r for r in baseline.requests if r.workload.get("prefill_length") == 1024]
+    entry = {"requested_input_tokens": 1024, "exclusion": None, "reason": None}
+    shown = _condition(rows_1024, "cold", 20, entry)
+    assert (shown["first_output_median_ms"], shown["first_output_n"], shown["first_output_verified_n"]) == (105.5, 5, 5)
+
+
+def test_the_compared_first_answer_cohort_feeds_its_quality_evidence_and_input_work(monkeypatch):
+    baseline, current = runs(monkeypatch, *[plan(settings={"input_tokens": [1024], "cold_repeats": 13})] * 2)
+    cold = [i for i, r in enumerate(current.requests) if r.scenario == "prefill_cold_1024"]
+    for position, index in enumerate(cold):
+        record = current.requests[index]
+        if position == 0:  # cache counts contradict a cold prompt
+            current.requests[index] = reclassify(record, **CACHED_ANSWERS["usage_cached"](record))
+        elif position < 8:  # confirmed cold, but the engine counted 200 more input tokens than its timings
+            current.requests[index] = reclassify(record, input_tokens=1254)
+    compared = [r for r in current.requests if r.scenario == "prefill_cold_1024"][1:]
+    assert {r.workload["prefill_cache"] for r in compared} == {"uncached"}
+    target = compare_baseline(current, baseline).baseline["targets"][0]
+    row = {row["metric"]: row for row in target["comparisons"] if row["scenario"] == "prefill_cold_1024"}
+    rate, first = row["prefill_tokens_per_second"], row["first_output_ms"]
+    # The rate cohort is the five rate-qualified samples, whose input work matches the baseline.
+    assert (rate["status"], rate["current_samples"]) == ("pass", 5)
+    assert first["evidence_ids"] == [r.id for r in compared] and first["current_samples"] == 12
+    assert first["timing_quality"]["Current"]["total_requests"] == 12
+    assert first["status"] == "inconclusive" and "input_work_changed" in {w["code"] for w in first["warnings"]}
+
+
 def terminal_lines(report):
     summary = build_run_summary(report)
     section = next(section for section in summary.sections if section.kind == "prefill")
@@ -399,28 +543,39 @@ def terminal_lines(report):
 def test_terminal_rows_match_the_stored_measurements(monkeypatch):
     measured, missing = runs(monkeypatch, plan(), plan(timings=None, settings={"input_tokens": [1024]}))
     title, lines = terminal_lines(measured)
-    text = [line for _, line in lines]
     assert title == "Prompt processing speed"
-    assert text[0] == ("Cold · 1,024 tokens: 20,000 tok/s median · 3 of 3 samples · input 1,054 tokens "
-                       "(new 1,023 / cached 31) · first answer 5.5 ms · llama.cpp timings · per request")
-    assert text[1].startswith("Cache hit · 1,024 tokens: 1 of 1 samples · input 1,054 tokens (new 1 / cached 1,053)")
-    assert "tok/s" not in text[1]
-    assert (1, "Engine rate on the repeat: 20,000 tok/s; prompt time 0.1 ms.") in lines
-    assert text[3] == ("Server-wide · 1,024 tokens: 20,000 tok/s · llama.cpp /metrics · server-wide; "
-                       "includes other traffic; never compared")
-    assert text[-1] == "Definition prefill-v1 · engine not identified · version not reported · build b9999-0123abc"
+    assert lines[:6] == [
+        (0, "Cold · 1,024 tokens: 20,000 tok/s median · 3 of 3 samples · input 1,054 tokens "
+            "(new 1,023 / cached 31) · first answer 5.5 ms · llama.cpp timings · per request"),
+        (1, "First answer over 3 responses; 3 with cache counts confirming a cold prompt are compared with a baseline."),
+        (0, "Cache hit · 1,024 tokens: 1 of 1 samples · input 1,054 tokens (new 1 / cached 1,053) · first answer 5.5 ms "
+            "· llama.cpp timings · per request"),
+        (1, "Engine rate on the repeat: 20,000 tok/s; prompt time 0.1 ms."),
+        (1, "First answer over 1 responses; cache-hit timing is never compared."),
+        (0, "Server-wide · 1,024 tokens: 20,000 tok/s · llama.cpp /metrics · server-wide; "
+            "includes other traffic; never compared")]
+    # Plain llama-server declares no engine; its build marker on qualified samples names it.
+    metrics = check(measured, "prefill").metrics["prefill"]
+    assert (metrics["engine"], metrics["engine_source"]) == ("llamacpp", "build_marker")
+    assert lines[-1] == (0, "Definition prefill-v1 · Engine llama.cpp (build marker) · version not reported · build b9999-0123abc")
     # Without engine timing the client-observed first answer of the three cold requests is still shown.
     cold = lengths(missing)[1024]["conditions"]["cold"]
     assert (cold["n"], cold["first_output_n"], cold["first_output_median_ms"]) == (0, 3, pytest.approx(5.5))
     _, lines = terminal_lines(missing)
-    assert lines[0] == (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3 · first answer 5.5 ms")
-    assert lines[-1] == (0, "Definition prefill-v1 · engine not identified · version not reported")
+    assert lines[:2] == [
+        (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3 · first answer 5.5 ms"),
+        (1, "First answer over 3 responses; 0 with cache counts confirming a cold prompt are compared with a baseline.")]
+    assert check(missing, "prefill").metrics["prefill"]["engine_source"] is None
+    assert lines[-1] == (0, "Definition prefill-v1 · Engine Not identified · version not reported")
 
 
 @pytest.mark.realtime(reason="executes the run view in a Node subprocess")
 def test_run_view_renders_one_row_per_length_and_condition(monkeypatch):
     measured, missing = runs(monkeypatch, plan(), plan(timings=None, settings={"input_tokens": [1024]}))
     checks = json.dumps([check(report, "prefill").model_dump(mode="json") for report in (measured, missing)])
+    # The UI's first-answer tooltip is the terminal's indented line.
+    first = [first_answer_text(condition, lengths(report)[1024]["conditions"][condition])
+             for report, condition in ((missing, "cold"), (measured, "cache_hit"))]
     run_render_checks(r'''
 const [measured,missing]=%s;
 const html=renderCheck(measured,report([measured]));
@@ -436,7 +591,8 @@ assert.equal(keyMetric(measured),'2 / 2 lengths measured');
 const unavailable=renderCheck(missing,report([missing]));
 assert.match(unavailable,/<td>Cold<\/td><td>Unavailable<button/);
 assert.match(unavailable,/<td>5\.5 ms<button[^>]*aria-label="About Time to first answer · Cold · 1,024 tokens"/);
-assert.match(unavailable,/Client-observed time over 3 responses, measured independently of the engine rate\./);
+assert.ok(unavailable.includes(%s));
+assert.ok(html.includes(%s));
 assert.doesNotMatch(unavailable,/llama\.cpp timings|Build /);
 assert.match(html,/<td>Cold<\/td>.*1,023 \/ 31<button[^>]*aria-label="About Cached tokens"/);
 assert.match(html,/llama\.cpp timings · per request/);
@@ -444,7 +600,21 @@ assert.match(unavailable,/no engine timing in 3 of 3/);
 assert.equal(phaseName('prefill_cold_8192'),'Cold · 8,192 tokens');
 const row={check:'prefill',metric:'prefill_tokens_per_second',scenario:'prefill_cold_2048',scenario_label:'Cold · 2,048 tokens'};
 assert.equal(comparisonMetricLabel(row),'Prefill rate');
-''' % checks)
+''' % (checks, *map(json.dumps, first)))
+
+
+@pytest.mark.realtime(reason="executes the run view in a Node subprocess")
+def test_terminal_and_run_view_show_one_engine_label(monkeypatch):
+    reports = runs(monkeypatch, plan(target={"metrics_profile": "llamacpp"}), plan(), plan(timings=None))
+    labels = [check(report, "prefill").metrics["prefill"]["engine_label"] for report in reports]
+    assert labels == ["llama.cpp", "llama.cpp (build marker)", "Not identified"]
+    for report, label in zip(reports, labels):
+        assert terminal_lines(report)[1][-1][1].startswith(f"Definition prefill-v1 · Engine {label} · version ")
+    checks = json.dumps([check(report, "prefill").model_dump(mode="json") for report in reports])
+    run_render_checks(r'''
+const checks=%s,labels=%s;
+checks.forEach((check,i)=>assert.ok(renderCheck(check,report([check])).includes(`${labels[i]} · not reported`),labels[i]));
+''' % (checks, json.dumps(labels)))
 
 
 @pytest.mark.realtime(reason="runs the CLI against a socket endpoint and mounts the exported page in Node")

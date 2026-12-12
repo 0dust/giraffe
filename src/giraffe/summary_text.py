@@ -287,6 +287,7 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
 
 def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
     """Same rows as ``renderPrefillResults`` in static/run-view.mjs; its tooltips become indented lines."""
+    from .prefill import first_answer_text
 
     sources = {"llamacpp.timings": "llama.cpp timings · per request", "llamacpp.metrics": "llama.cpp /metrics · server-wide",
                "mtplx.latest": "MTPLX latest request"}
@@ -307,6 +308,8 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
                 if condition == "cache_hit":
                     lines.append((1, f"Engine rate on the repeat: {number(row['median_tokens_per_second'])} tok/s; "
                                      f"prompt time {number(row['prompt_ms_median'], 1)} ms."))
+            if row["first_output_n"]:
+                lines.append((1, first_answer_text(condition, row)))
             lines.extend((1, note) for note in row.get("notes", []))
         if aggregate := entry.get("aggregate"):
             value = (f"{number(aggregate['tokens_per_second'])} tok/s" if aggregate["state"] == states.PREFILL_MEASURED
@@ -319,7 +322,7 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
         lines.append((0, f"Latest request on the server: {value} · {sources[receipt['source']]}; "
                          "not linked to these requests; never compared"))
     builds = f" · build {', '.join(data['builds'])}" if data.get("builds") else ""
-    lines.append((0, f"Definition {data['definition']['id']} · engine {data.get('engine') or 'not identified'} "
+    lines.append((0, f"Definition {data['definition']['id']} · Engine {data['engine_label']} "
                      f"· version {data.get('engine_version')}{builds}"))
     return titled("Prompt processing speed", target), lines
 

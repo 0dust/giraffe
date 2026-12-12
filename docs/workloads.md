@@ -535,9 +535,14 @@ generation pace, while their saved timing and total usage remain readable.
 
 ## Prompt processing speed
 
-Select `prefill` to see how fast the engine reads prompts of each length. It is an
-optional observation and never changes the run verdict. See
-[examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
+Select `prefill` to see how fast the engine reads prompts of each length. The check
+itself is an observation: it never fails the run, and without `--baseline` a run that
+selects only observations is inconclusive (exit 2). Its requests still count toward
+Access and Serving like other traffic: HTTP, connection and protocol failures are errors
+there, except response timeouts and context-length rejections, and they count toward
+`stop_after_errors`. With `--baseline`, a slower prefill rate or first answer, or a higher
+error rate (which includes timeouts and rejections), fails the Baseline check and so the
+run. See [examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
 
 ```yaml
 checks: [prefill]
@@ -552,9 +557,7 @@ preparation allowance, separate from the other checks'), sends
 `cold_repeats` prompts that differ only in their first line, then one exact repeat
 of the last, one request at a time. The default sends 12 requests. A length whose
 prompt plus output cap exceeds the known context window is not sent. A context-length
-rejection stops that length and the longer ones. Response timeouts and context-length
-rejections do not count as serving errors; other HTTP and protocol failures count toward
-Serving and `stop_after_errors`, as for other checks.
+rejection stops that length and the longer ones.
 
 The rate is the engine's own `timings.prompt_n / (timings.prompt_ms / 1000)` from
 llama.cpp responses. Giraffe never derives it from time to first answer, which is
@@ -583,10 +586,17 @@ completed request's prefill rate. Both rows are shown separately and never compa
 Other engines report Unavailable. Ollama and vLLM support is not available yet.
 
 Against a baseline, each length compares the cold rate (higher is better), cold time
-to first answer and the error rate across all unique prompts. A changed definition,
-source, scope or cold-sample availability makes the row inconclusive, as does a median
-engine-reported input token count or median newly processed token count of the cold
-samples that differs by more than 10% from the baseline. Cache-hit, server-wide and latest-request rows are never
+to first answer and the error rate across all unique prompts. Time to first answer is
+compared only on answered responses whose cache counts (engine timings and
+`usage.prompt_tokens_details.cached_tokens`) confirm a cold prompt; responses without
+cache counts are shown but not compared. A changed definition, source, scope or
+cold-sample availability makes the row inconclusive, as does a median engine-reported
+input token count or median newly processed token count that differs by more than 10%
+from the baseline, over the cold samples for the rate and over the compared responses
+for time to first answer. A higher error rate fails the Baseline check on its own, even
+when failed prompts leave too few cold samples to compare the rate; without a comparable
+rate an unchanged error rate is inconclusive, and time to first answer is compared only
+beside a comparable rate. Cache-hit, server-wide and latest-request rows are never
 compared. Adding or changing the `prefill` block changes the run settings, so record a
 new baseline first. To compare a server flag such as llama-server `--batch-size` or
 `--ubatch-size`, keep the Giraffe configuration identical and change only the server.
