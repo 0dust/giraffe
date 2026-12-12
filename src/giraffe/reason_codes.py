@@ -103,14 +103,16 @@ CLIENT_SETUP_ERROR_CODES: frozenset[str] = frozenset({API_KEY_ENV_NOT_SET, HEADE
 
 # --- Verdict reasons: ``CheckResult.reasons`` -------------------------------------------------
 # ``reasons[0]`` is the cause the check's final summary states; later entries are context.
-# Each code labels existing branches; params are counts, limits, durations, booleans,
-# closed-vocabulary strings and Giraffe- or config-defined identifiers (never URLs,
-# paths, exception text, server text or model output).
+# Each code labels existing branches. A scalar param is a count, limit, duration, boolean,
+# closed-vocabulary string or a single Giraffe- or config-defined identifier of at most
+# MAX_REASON_STR_CHARS characters (never URLs, paths, exception text, server text or model
+# output). A list param is a set from a declared closed vocabulary; anything countable is a count.
 
 PASS, FAIL, INCONCLUSIVE, SKIPPED, BLOCKED = "pass", "fail", "inconclusive", "skipped", "blocked"
 NON_PASS = frozenset({FAIL, INCONCLUSIVE, SKIPPED, BLOCKED})
 # Param types: "int", "float", "bool", "str", "list[str]".
 PARAM_TYPES = frozenset({"int", "float", "bool", "str", "list[str]"})
+MAX_REASON_STR_CHARS = 256
 
 
 @dataclass(frozen=True)
@@ -119,8 +121,9 @@ class ReasonSpec:
     statuses: frozenset[str]
     required: Mapping[str, str] = field(default_factory=dict)
     optional: Mapping[str, str] = field(default_factory=dict)
-    # Closed vocabularies of ``str`` / ``list[str]`` params: a frozenset, or the name
-    # of a ``giraffe.states`` set read when checking (this module imports nothing).
+    # Closed vocabularies of ``str`` / ``list[str]`` params: a frozenset, the name of a
+    # ``giraffe.states`` set, or a dotted ``"module.NAME"`` under ``giraffe``, read when
+    # checking (this module imports nothing). Every ``list[str]`` param declares one.
     values: Mapping[str, frozenset[str] | str] = field(default_factory=dict)
 
 
@@ -179,12 +182,15 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "baseline_nothing_comparable": ReasonSpec(
         frozenset({INCONCLUSIVE}), required={"reason_codes": "list[str]", "missing_checks": "list[str]"},
         optional={"load_reason_code": "str", "min_samples": "int"},
-        values={"reason_codes": "BASELINE_REASON_CODES", "load_reason_code": frozenset({"no_accepted_baseline"})}),
+        values={"reason_codes": "BASELINE_REASON_CODES", "load_reason_code": frozenset({"no_accepted_baseline"}),
+                "missing_checks": "models.CHECK_NAMES"}),
     "baseline_partially_comparable": ReasonSpec(
         frozenset({INCONCLUSIVE}), required={"reason_codes": "list[str]", "missing_checks": "list[str]"},
-        optional={"min_samples": "int"}, values={"reason_codes": "BASELINE_REASON_CODES"}),
+        optional={"min_samples": "int"}, values={"reason_codes": "BASELINE_REASON_CODES",
+                                                 "missing_checks": "models.CHECK_NAMES"}),
     "baseline_check_not_covered": ReasonSpec(frozenset({INCONCLUSIVE}), required={"missing_checks": "list[str]"},
-                                             optional={"min_samples": "int"}),
+                                             optional={"min_samples": "int"},
+                                             values={"missing_checks": "models.CHECK_NAMES"}),
     "baseline_load_acceptance_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={
         "not_established_in_current": "int", "not_tested_in_current": "int", "work_changed": "int"}),
     # Synthesised checks (cli._blocked_before_start, summary_model.checks_with_baseline_notes).
@@ -346,9 +352,36 @@ def _violation(message: str) -> None:
 
 
 def reason(code: str, **params: Any):
-    """A verdict reason; ``code`` and ``params`` are checked statically (G3) and at runtime (G1)."""
+    """A verdict reason; ``code`` and ``params`` are checked statically (G3) and at runtime (G1).
+
+    The one constructor keeps only params its row allows, so a reason's size is bounded by the
+    registry alone: an undeclared param, a value of the wrong type, a string over
+    ``MAX_REASON_STR_CHARS`` or outside its vocabulary is dropped (never cut), and a list keeps
+    its in-vocabulary items once each, in a new list (the argument is never changed). Anything
+    dropped is a labelling bug, reported first (raised in tests, warned in production).
+    """
     from .models import Reason
-    return Reason(code=code, params=params)
+    spec = VERDICT_REASONS.get(code)
+    if spec is None:
+        _violation(f"Verdict reason {code!r} is unregistered; its params are dropped")
+        return Reason(code=code)
+    kept, dropped = {}, []
+    for name, value in params.items():
+        kind = spec.required.get(name) or spec.optional.get(name)
+        allowed = _allowed(spec.values[name]) if name in spec.values else None
+        if kind is None or not _type_ok(kind, value):
+            dropped.append(name)
+        elif kind == "list[str]":
+            kept[name] = list(dict.fromkeys(item for item in value if allowed is not None and item in allowed))
+            if kept[name] != value:
+                dropped.append(f"{name} items")
+        elif kind == "str" and (len(value) > MAX_REASON_STR_CHARS or allowed is not None and value not in allowed):
+            dropped.append(name)
+        else:
+            kept[name] = value
+    if dropped:
+        _violation(f"Verdict reason {code!r} does not conform to its row; dropped: {', '.join(dropped)}")
+    return Reason(code=code, params=kept)
 
 
 def mapped_reason(table: Mapping[str, Any], key: Any, **params: Any):
@@ -380,8 +413,9 @@ def lead(first, reasons) -> list:
 
 def _allowed(values: frozenset[str] | str) -> frozenset[str]:
     if isinstance(values, str):
-        from . import states
-        return frozenset(getattr(states, values))
+        from importlib import import_module
+        module, _, name = values.rpartition(".")
+        return frozenset(getattr(import_module(f".{module or 'states'}", __package__), name))
     return values
 
 
@@ -429,6 +463,8 @@ def reason_problems(check, *, labelled: bool | None = None) -> list[str]:
                 allowed = _allowed(spec.values[name])
                 if any(part not in allowed for part in (value if isinstance(value, list) else [value])):
                     problems.append(f"{where}: {item.code!r} param {name!r} has a value outside its vocabulary")
+            if kind == "list[str]" and _type_ok(kind, value) and len(set(value)) != len(value):
+                problems.append(f"{where}: {item.code!r} param {name!r} repeats an item")
     return problems
 
 

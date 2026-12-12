@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import logging
 import re
@@ -80,20 +81,25 @@ def _check(status, reasons=(), check_id="baseline"):
     (_check("blocked", [Reason(code="made_up")]), "unregistered code 'made_up'"),
     (_check("fail", [rc.reason("internal_error")]), "'internal_error' does not allow status 'fail'"),
     (_check("inconclusive", [rc.reason("error_threshold_reached")]), "lacks required param 'max_errors'"),
-    (_check("inconclusive", [rc.reason("not_dispatched", url="http://x")]), "undeclared param 'url'"),
-    (_check("inconclusive", [rc.reason("not_dispatched", count=True)]), "param 'count' is not a finite int"),
-    (_check("inconclusive", [rc.reason("endpoint_unresponsive", silence_seconds=float("nan"),
-                                       consecutive_failures=1)]), "param 'silence_seconds' is not a finite float"),
-    (_check("blocked", [rc.reason("client_setup_failed", setup_cause="exception text")]),
+    (_check("inconclusive", [Reason(code="not_dispatched", params={"url": "http://x"})]), "undeclared param 'url'"),
+    (_check("inconclusive", [Reason(code="not_dispatched", params={"count": True})]), "param 'count' is not a finite int"),
+    (_check("inconclusive", [Reason(code="endpoint_unresponsive", params={
+        "silence_seconds": float("nan"), "consecutive_failures": 1})]), "param 'silence_seconds' is not a finite float"),
+    (_check("blocked", [Reason(code="client_setup_failed", params={"setup_cause": "exception text"})]),
      "param 'setup_cause' has a value outside its vocabulary"),
-    (_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError", "KeyError"])]),
+    (_check("fail", [Reason(code="endpoint_unavailable", params={"error_classes": ["ConnectError", "KeyError"]})]),
      "param 'error_classes' has a value outside its vocabulary"),
-    (_check("inconclusive", [rc.reason("baseline_check_not_covered", missing_checks="serving")]),
+    (_check("inconclusive", [Reason(code="baseline_check_not_covered", params={"missing_checks": "serving"})]),
      "param 'missing_checks' is not a finite list[str]"),
-    (_check("inconclusive", [rc.reason("baseline_partially_comparable", reason_codes=["invented"], missing_checks=[])]),
+    (_check("inconclusive", [Reason(code="baseline_partially_comparable",
+                                     params={"reason_codes": ["invented"], "missing_checks": []})]),
      "param 'reason_codes' has a value outside its vocabulary"),
+    (_check("fail", [Reason(code="endpoint_unavailable", params={"error_classes": ["ConnectError", "ConnectError"]})]),
+     "param 'error_classes' repeats an item"),
+    (_check("inconclusive", [Reason(code="baseline_check_not_covered", params={"missing_checks": ["no_such_check"]})]),
+     "param 'missing_checks' has a value outside its vocabulary"),
     # Later entries are context: registered and well-formed, status not checked.
-    (_check("blocked", [rc.reason("internal_error"), rc.reason("time_limited", planned=1.5)]),
+    (_check("blocked", [rc.reason("internal_error"), Reason(code="time_limited", params={"planned": 1.5})]),
      "'time_limited' param 'planned' is not a finite int"),
 ])
 def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
@@ -600,9 +606,11 @@ def test_every_mapping_table_maps_to_registered_codes_with_declared_params():
     ("rc.reason('blocked_before_start', blocker='disk_full')", "blocked_before_start blocker ['disk_full'] is outside"),
     ("rc.reason('endpoint_unavailable', error_classes=['ConnectError', 'KeyError'])",
      "endpoint_unavailable error_classes ['KeyError'] is outside its vocabulary"),
-    ("rc.reason('baseline_check_not_covered', missing_checks=['x'])\n"
+    ("rc.reason('baseline_check_not_covered', missing_checks=['serving'])\n"
      "rc.reason('baseline_partially_comparable', reason_codes=['invented'], missing_checks=[])",
      "baseline_partially_comparable reason_codes ['invented'] is outside its vocabulary"),
+    ("rc.reason('baseline_check_not_covered', missing_checks=['x'])",
+     "baseline_check_not_covered missing_checks ['x'] is outside its vocabulary"),
 ])
 def test_call_gate_fails_for_each_bad_call(source, problem):
     problems = call_problems("m.py", source)
@@ -782,7 +790,18 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "target_not_same_host", "termination_unconfirmed", "trace_not_configured", "trace_unreadable",
         "verification_interrupted"]
     assert snapshot["baseline_nothing_comparable"][3] == {
-        "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
+        "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"],
+        "missing_checks": "models.CHECK_NAMES"}
+    assert snapshot["baseline_partially_comparable"][3] == {
+        "reason_codes": "BASELINE_REASON_CODES", "missing_checks": "models.CHECK_NAMES"}
+    assert snapshot["baseline_check_not_covered"][3] == {"missing_checks": "models.CHECK_NAMES"}
+    assert snapshot["client_delayed"] == [["inconclusive"], {}, {"violations": "int", "phase": "str"}, {
+        "phase": ["continuity", "drain_window", "post_removal", "recovery"]}]
+    assert snapshot["usage_missing"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code in ("near_limit_recall_missed", "near_limit_unverified"):
+        assert snapshot[code][3] == {"positions": ["beginning", "end", "middle"]}
+    assert "failed_cases" not in snapshot["correctness_below_limit"][2]
+    assert rc.MAX_REASON_STR_CHARS == 256
     assert rc.VERDICT_REASON_MAPS == {
         "CANCELLATION_FACT_REASONS": {"output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
                                       "limit_requests_failed": ("requests_failed", {"phase": "output_limit"}),
@@ -802,7 +821,12 @@ def test_verdict_reasons_are_a_closed_snapshot():
                for spec in rc.VERDICT_REASONS.values())
     for spec in rc.VERDICT_REASONS.values():
         for value in spec.values.values():
-            assert isinstance(value, frozenset) or isinstance(getattr(states, value), (dict, frozenset, set))
+            if isinstance(value, str):
+                module, _, name = value.rpartition(".")
+                source = importlib.import_module(f"giraffe.{module or 'states'}")
+                assert isinstance(getattr(source, name), (dict, frozenset, set)) and rc._allowed(value)
+            else:
+                assert isinstance(value, frozenset)
 
 
 # --- PR 2 sites: overlays after the ladder (runner._checks) -------------------------------------
@@ -1554,3 +1578,95 @@ def test_failure_summary_does_not_grow_with_offending_requests(build, tmp_path):
         assert _failure_summary(*build(count), directory).endswith("a summary was saved.")
         encoded.append(re.sub(rb"\d+", b"0", (directory / "summary.json").read_bytes()))
     assert encoded[0] == encoded[1]
+
+
+# --- R1: a reason's size is bounded by the registry alone ------------------------------------
+
+def unbounded_list_params(registry) -> list[str]:
+    """M1: every ``list[str]`` param, required or optional, declares a closed vocabulary."""
+    return [f"{code}.{name} is a list with no closed vocabulary: declare values={{'{name}': <frozenset, a giraffe.states "
+            f"set name, or a dotted \"module.NAME\">}}, or carry a count (int) instead of the list"
+            for code, spec in registry.items() for name, kind in {**spec.required, **spec.optional}.items()
+            if kind == "list[str]" and name not in spec.values]
+
+
+def test_every_list_param_declares_a_closed_vocabulary():
+    assert unbounded_list_params(rc.VERDICT_REASONS) == []
+
+
+def test_list_param_gate_names_the_row_and_what_it_must_declare(monkeypatch):
+    monkeypatch.setitem(rc.VERDICT_REASONS, "open_list", rc.ReasonSpec(frozenset({"inconclusive"}),
+                                                                       optional={"ids": "list[str]"}))
+    assert unbounded_list_params(rc.VERDICT_REASONS) == [
+        "open_list.ids is a list with no closed vocabulary: declare values={'ids': <frozenset, a giraffe.states set "
+        "name, or a dotted \"module.NAME\">}, or carry a count (int) instead of the list"]
+
+
+def reason_construction_problems(module: str, source: str) -> list[str]:
+    """M3a: ``rc.reason`` is the one constructor of a ``Reason`` in ``src/``."""
+    def named_reason(node):
+        return (isinstance(node, ast.Name) and node.id == "Reason") or (
+            isinstance(node, ast.Attribute) and node.attr == "Reason")
+    return [f"{module}:{node.lineno}: build a Reason with rc.reason"
+            for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call) and (
+                named_reason(node.func) or (isinstance(node.func, ast.Attribute)
+                                            and node.func.attr in {"model_validate", "model_construct"}
+                                            and named_reason(node.func.value)))]
+
+
+def test_reasons_are_built_only_by_the_one_constructor():
+    problems = []
+    for path in sorted(SRC.rglob("*.py")):
+        if path.name != "reason_codes.py":
+            problems += reason_construction_problems(path.name, path.read_text(encoding="utf-8"))
+    assert problems == []
+
+
+def test_constructor_gate_reports_each_construction_form():
+    source = ("from giraffe.models import Reason\nfrom giraffe import models\nReason(code='x')\n"
+              "models.Reason(code='x')\nReason.model_validate({'code': 'x'})\nReason.model_construct(code='x')\n"
+              "rc.reason('internal_error')\n")
+    assert reason_construction_problems("m.py", source) == [
+        f"m.py:{line}: build a Reason with rc.reason" for line in (3, 4, 5, 6)]
+
+
+@pytest.mark.parametrize(("build", "code", "params"), [
+    (lambda: rc.reason("endpoint_unavailable", error_classes=["ConnectError", "KeyError"]),
+     "endpoint_unavailable", {"error_classes": ["ConnectError"]}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes=["ConnectError", "SSLError", "ConnectError"]),
+     "endpoint_unavailable", {"error_classes": ["ConnectError", "SSLError"]}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes=("ConnectError",)), "endpoint_unavailable", {}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes={"ConnectError"}), "endpoint_unavailable", {}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes="ConnectError"), "endpoint_unavailable", {}),
+    (lambda: rc.reason("client_delayed", violations=["r1", "r2"]), "client_delayed", {}),
+    (lambda: rc.reason("followup_failed", user_id="u" * 10_000), "followup_failed", {}),
+    (lambda: rc.reason("client_setup_failed", setup_cause="exception text"), "client_setup_failed", {}),
+    (lambda: rc.reason("not_dispatched", url="http://x", count=2), "not_dispatched", {"count": 2}),
+    (lambda: rc.reason("made_up", count=1), "made_up", {}),
+    (lambda: rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, "output_cap", violations=[1]), "output_cap_exceeded", {}),
+], ids=["outside-vocabulary-item", "repeated-item", "tuple", "set", "str-for-list", "list-for-int",
+        "over-long-str", "outside-vocabulary-str", "undeclared", "unregistered", "mapped"])
+def test_the_constructor_keeps_only_params_its_row_allows(build, code, params, monkeypatch, caplog):
+    with pytest.raises(AssertionError, match=re.escape(repr(code))):
+        build()
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        built = build()
+    assert (built.code, built.params) == (code, params)
+    assert len(caplog.records) == 1
+
+
+def test_the_constructor_never_changes_its_argument_and_keeps_conforming_params(monkeypatch, caplog):
+    given = ["ConnectError", "KeyError", "ConnectError"]
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        built = rc.reason("endpoint_unavailable", error_classes=given)
+    assert given == ["ConnectError", "KeyError", "ConnectError"]
+    assert built.params["error_classes"] == ["ConnectError"] and built.params["error_classes"] is not given
+    caplog.clear()
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
+    longest = rc.reason("followup_failed", user_id="u" * rc.MAX_REASON_STR_CHARS)
+    assert longest.params == {"user_id": "u" * rc.MAX_REASON_STR_CHARS}
+    assert rc.reason("baseline_check_not_covered", missing_checks=["serving", "first_output"]).params == {
+        "missing_checks": ["serving", "first_output"]}
+    assert caplog.records == []
