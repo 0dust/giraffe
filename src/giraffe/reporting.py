@@ -2810,6 +2810,24 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     return refresh_performance(result, force=True)
 
 
+def retained_check(check: CheckResult, policy: str) -> CheckResult:
+    """Apply response retention before publishing a live or saved check."""
+    if policy != "none":
+        return check
+    summary = _without_answer_excerpts(check.summary)
+    detail = _without_answer_excerpts(check.detail) if check.detail else check.detail
+    scenarios = check.metrics.get("scenarios", {})
+    changed = {}
+    for name, scenario in scenarios.items():
+        cleaned = _without_answer_excerpts(scenario["summary"])
+        if cleaned != scenario["summary"]:
+            changed[name] = {**scenario, "summary": cleaned}
+    if summary == check.summary and detail == check.detail and not changed:
+        return check
+    metrics = {**check.metrics, "scenarios": {**scenarios, **changed}} if changed else check.metrics
+    return check.model_copy(update={"summary": summary, "detail": detail, "metrics": metrics})
+
+
 def _retained(report: RunReport) -> RunReport:
     from .invocation import safe_invocation
     from copy import deepcopy
@@ -2824,19 +2842,7 @@ def _retained(report: RunReport) -> RunReport:
         result.baseline = sanitize(result.baseline, bounded=False)
     policy = result.manifest.get("config", {}).get("retention", "failures")
     if policy == "none":
-        result.checks = []
-        for check in report.checks:
-            summary = _without_answer_excerpts(check.summary)
-            # The detail layer carries the same Expected/received excerpts as a summary can.
-            detail = _without_answer_excerpts(check.detail) if check.detail else check.detail
-            scenarios = check.metrics.get("scenarios", {})
-            changed = {name: {**scenario, "summary": _without_answer_excerpts(scenario["summary"])}
-                       for name, scenario in scenarios.items()
-                       if _without_answer_excerpts(scenario["summary"]) != scenario["summary"]}
-            metrics = ({**check.metrics, "scenarios": {**scenarios, **changed}}
-                       if changed else check.metrics)
-            result.checks.append(check.model_copy(update={"summary": summary, "detail": detail, "metrics": metrics})
-                                 if summary != check.summary or detail != check.detail or changed else check)
+        result.checks = [retained_check(check, policy) for check in report.checks]
     failed_evidence = {rid for check in result.checks if check.status in {"fail", "blocked", "inconclusive"}
                        for rid in check.evidence_ids}
     result.requests = []

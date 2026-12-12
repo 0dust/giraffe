@@ -135,6 +135,8 @@ console.log(JSON.stringify({ready,changed,loading,judge:markup}));
     assert '&lt;question&gt;' in result['ready'] and '<question>' not in result['ready']
     assert 'Question column' in result['ready'] and 'Expected answer column' in result['ready']
     assert 'dataset-import-preview' in result['ready']
+    assert '<td>Exact match</td>' in result['ready']
+    assert '<td>Exact match</td>' not in result['changed']
     exact_hint, = [node for node in Markup(result['ready']).nodes
                    if node.get('id') == 'field-import_scorer-hint']
     judge_hint, = [node for node in Markup(result['judge']).nodes
@@ -258,4 +260,67 @@ assert.equal(JSON.stringify(state.config.request_pack),saved);
 await click('setup-workspace-back');selectSource('builtin');selectSource('request_pack');
 assert.equal(JSON.stringify(state.config.request_pack),saved);assert.equal(state.config.request_source,'request_pack');
 assert.equal(requests.length,0,'Browsing examples and switching sources do not send requests');
+""")
+
+
+@pytest.mark.realtime(reason="renders the question editor in a Node subprocess")
+def test_multiple_choice_add_edit_filter_and_bulk_use_the_same_question():
+    navigation_browser(r"""
+renderNew();await click('manage-questions');await click('add-example');
+let form=visible('#dataset-example-form');
+assert.equal(form.elements.example_scorer.value,'judge');
+assert.equal(form.elements.example_scorer.querySelector('option[value="choice"]').textContent,'Multiple choice');
+change(form.elements.example_scorer,'choice');
+assert.match(visible('#field-example_scorer-hint').textContent,/one letter.*first nonblank line/);
+type(form.elements.message_0_content,'Pick A or B');type(form.elements.example_expected,'B');
+await submit(form);await until(()=>state.setupWorkspace?.view==='questions');
+const filter=visible('[name="question_scorer_filter"]');
+assert(filter.querySelector('option[value="choice"]'));change(filter,'choice');
+assert.equal(visibleQuestionCases().length,1);
+assert.match(visible('#question-manager-list').textContent,/Expected: B.*Multiple choice/);
+assert.equal(evaluatorReadiness(state.config).needed,false);
+await click('edit-example');form=visible('#dataset-example-form');
+assert.equal(form.elements.example_scorer.value,'choice');assert.equal(form.elements.example_expected.value,'B');
+type(form.elements.example_expected,'A');await submit(form);await until(()=>state.setupWorkspace?.view==='questions');
+const selected=visible('[data-dataset-select="example-1"]');selected.checked=true;change(selected);
+const bulk=visible('#dataset-bulk-scorer');assert(bulk.querySelector('option[value="choice"]'));
+change(bulk,'exact');await click('apply-answer-check');await until(()=>datasetCases().at(-1).scorer==='exact');
+change(visible('#dataset-bulk-scorer'),'choice');await click('apply-answer-check');await until(()=>datasetCases().at(-1).scorer==='choice');
+assert.match(visible('#question-manager-list').textContent,/Expected: A.*Multiple choice/);
+""")
+
+
+@pytest.mark.realtime(reason="renders the question import flow in a Node subprocess")
+@pytest.mark.parametrize('kind', ['csv', 'json', 'pack'])
+def test_multiple_choice_preview_and_reopen_saved_question(kind):
+    text = {'csv': 'question,answer\nPick A or B,b',
+            'json': '[{"question":"Pick A or B","answer":"b"}]',
+            'pack': json.dumps({'version': 1, 'cases': [
+                {'fixture_id': 'first', 'messages': [{'role': 'user', 'content': 'Pick A or B'}],
+                 'expected': 'b', 'scorer': 'choice'}]})}[kind]
+    fmt = 'csv' if kind == 'csv' else 'json'
+    initial = preview_dataset(text, fmt)
+    preview = preview_dataset(text, fmt, input_field='question', expected_field='answer', scorer='choice')
+    navigation_browser('const [filename,raw,initial,preview]=' + json.dumps(
+        ['test.' + fmt, text, initial, preview]) + r""";
+renderNew();await click('manage-questions');await click('import-pack');
+api=async(path,options)=>{
+ assert.equal(path,'/api/datasets/preview');const body=JSON.parse(options.body);
+ if(!body.input_field)return initial;
+ assert.equal(body.scorer,'choice');return preview;
+};
+await importRequestPack({name:filename,size:raw.length,text:async()=>raw});
+const form=visible('#dataset-import-form');
+if(initial.needs_mapping){
+ const method=form.elements.import_scorer;assert.equal(method.value,'judge');
+ assert(method.querySelector('option[value="choice"]'));change(method,'choice');
+ await previewDatasetMapping();
+ assert.equal(form.elements.import_scorer.value,'choice');
+ assert.match(visible('#field-import_scorer-hint').textContent,/one letter/);
+}else assert(!form.elements.import_scorer);
+assert.match(visible('.import-table').textContent,/Pick A or B.*B.*Multiple choice/);
+await submit(form);await until(()=>state.setupWorkspace?.view==='questions');
+assert.match(visible('#question-manager-list').textContent,/Expected: B.*Multiple choice/);
+await click('edit-example');const editor=visible('#dataset-example-form');
+assert.equal(editor.elements.example_scorer.value,'choice');assert.equal(editor.elements.example_expected.value,'B');
 """)

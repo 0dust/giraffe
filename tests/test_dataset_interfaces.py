@@ -24,17 +24,118 @@ async def test_invalid_json_values_return_import_errors(tmp_path, value):
 
 async def test_import_api_cli_parity_without_endpoint_calls(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr("giraffe.client.LLMClient.__aenter__", lambda *a: pytest.fail("Import sent traffic"))
-    source = tmp_path / "examples.csv"
-    source.write_text('question,answer\nhello,world\n')
     async with browser(tmp_path / "runs") as client:
-        response = await client.post("/api/datasets/preview", json={
-            "text": source.read_text(), "format": "csv", "input_field": "question",
-            "expected_field": "answer", "scorer": "exact"})
-        assert response.status_code == 200
+        for fmt, scorer, content, expected in [
+            ("csv", "exact", "question,answer\nhello,world\n", "world"),
+            ("csv", "choice", "question,answer\nPick one,b\n", "B"),
+            ("json", "choice", '[{"question":"Pick one","answer":"b"}]', "B"),
+        ]:
+            source = tmp_path / f"examples.{fmt}"
+            source.write_text(content)
+            response = await client.post("/api/datasets/preview", json={
+                "text": content, "format": fmt, "input_field": "question",
+                "expected_field": "answer", "scorer": scorer})
+            assert response.status_code == 200, response.text
+            assert main(["import-dataset", "--file", str(source), "--input-field", "question",
+                         "--expected-field", "answer", "--scorer", scorer]) == 0
+            result = response.json()
+            assert json.loads(capsys.readouterr().out) == result
+            case, = result["request_pack"]["cases"]
+            assert (case["scorer"], case["expected"]) == (scorer, expected)
         assert (await client.get("/api/runs")).json()["runs"] == []
-    assert main(["import-dataset", "--file", str(source), "--input-field", "question",
-                 "--expected-field", "answer", "--scorer", "exact"]) == 0
-    assert json.loads(capsys.readouterr().out) == response.json()
+
+
+@pytest.mark.parametrize("retention", ["all", "failures", "none"])
+@pytest.mark.parametrize("reply,score,reason,detected", [
+    ("B\nIt is prime.", True, "Choice matches.", "B"),
+    ("A, because B is wrong", False, "Wrong choice.", "A"),
+    ("B\nC", False, "Ambiguous choice.", None),
+    ("No selection", False, "No clear choice.", None),
+])
+def test_choice_try_and_full_run_saved_evidence(tmp_path, monkeypatch, retention,
+                                                reply, score, reason, detected):
+    from giraffe.dataset_import import try_example_config
+    from giraffe.models import ConfigDraft, RunConfig, RunReport
+    from giraffe.reporting import write_report
+    from giraffe.runner import run_suite
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    messages = [{"role": "user", "content": "Which is prime? A. 4 B. 5 C. 6"}]
+
+    async def scenario():
+        with SimEndpoint() as endpoint:
+            endpoint._answer = lambda prompt: reply
+            config = RunConfig(
+                targets=[{"name": "local", "url": endpoint.url, "model": "test"}],
+                checks=["correctness"], default_concurrency=1, stream=False, retention=retention,
+                request_source="request_pack", request_pack={"version": 1, "cases": [
+                    {"fixture_id": "prime", "messages": messages, "scorer": "choice", "expected": "b"}]},
+            )
+            trial = try_example_config(ConfigDraft.model_validate(config.model_dump()), "prime", "local")
+            single, full = await run_suite(trial), await run_suite(config)
+            assert [request["messages"] for request in endpoint.requests] == [messages] * 3
+            return single, full
+
+    single, full = run_virtual(monkeypatch, scenario())
+    for name, result, phases in [("trial", single, ["pack_control"]),
+                                 ("full", full, ["pack_control", "pack_loaded"])]:
+        saved = RunReport.model_validate_json(write_report(result, tmp_path / name).read_text())
+        assert [record.scenario for record in saved.requests] == phases
+        # Try one stops after the serial case. Its inconclusive check cites even
+        # a passing request, which the failures policy retains as evidence.
+        keep = retention == "all" or (retention == "failures" and (name == "trial" or not score))
+        for record in saved.requests:
+            assert (record.evaluation.scorer, record.evaluation.expected) == ("choice", "B")
+            assert record.score is score and record.score_message.startswith(reason)
+            assert record.output == (reply if keep else "")
+            if detected and keep:
+                assert f'Expected: "B"; received: "{detected}".' in record.score_message
+            else:
+                assert "received:" not in record.score_message
+        check = next(item for item in saved.checks if item.id == "correctness")
+        if name == "full":
+            assert check.status == ("pass" if score else "fail")
+            if not score:
+                assert reason in check.detail
+                if detected and keep:
+                    assert f'Expected: "B"\nReceived: "{detected}"' in check.detail
+        if retention == "none":
+            payload = saved.model_dump_json()
+            assert json.dumps(reply) not in payload
+            assert "received:" not in payload.lower()
+
+
+@pytest.mark.realtime(reason="The web worker publishes run events across event loops")
+@pytest.mark.parametrize("retention", ["none", "failures", "all"])
+async def test_choice_web_events_follow_saved_report_retention(tmp_path, retention):
+    from tests.sim_endpoint import SimEndpoint
+    from tests.test_web import start
+
+    with SimEndpoint() as endpoint:
+        endpoint._answer = lambda prompt: "A, because B is wrong"
+        values = {
+            "targets": [{"name": "local", "url": endpoint.url, "model": "test"}],
+            "checks": ["correctness"], "stream": False, "default_concurrency": 1, "retention": retention,
+            "request_source": "request_pack", "request_pack": {"version": 1, "cases": [
+                {"fixture_id": "prime", "messages": [{"role": "user", "content": "Pick one"}],
+                 "scorer": "choice", "expected": "B"}]},
+        }
+        async with browser(tmp_path) as client:
+            identifier = await start(client, values)
+            detail = await finished(client, identifier)
+            delta = (await client.get(f"/api/runs/{identifier}/events?after=0")).json()
+    metadata = json.loads((tmp_path / identifier / ".web.json").read_text())
+    saved = next(c for c in detail["report"]["checks"] if c["id"] == "correctness")
+    assert "Wrong choice." in saved["detail"]
+    assert ('Received: "A"' in saved["detail"]) == (retention != "none")
+    for source in (delta, metadata):
+        check = next(e["check"] for e in source["events"]
+                     if e["event"] == "check_finished" and e["check"]["id"] == "correctness")
+        assert check["detail"] == saved["detail"]
+        if retention == "none":
+            assert "received:" not in json.dumps(source).lower()
+            assert "A, because B is wrong" not in json.dumps(source)
 
 
 @pytest.mark.parametrize("suppress_sampler_cancel", [False, True])

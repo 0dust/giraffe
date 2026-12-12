@@ -1434,14 +1434,27 @@ class ToolEvaluation(ToolContractModel):
     content: ToolCheckOutcome
 
 
+DatasetScorer = Literal["judge", "exact", "choice"]
+DATASET_SCORERS = get_args(DatasetScorer)
+
+
+def _validate_choice_expected(value: Any, info: ValidationInfo) -> Any:
+    if info.data.get("scorer") != "choice":
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]", value.strip()):
+        raise ValueError("Multiple choice requires one expected letter (A-Z)")
+    return value.strip().upper()
+
+
 class RequestPackCase(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True,
                               serialize_by_alias=True)
     fixture_id: str = Field(min_length=1)
     messages: list[RequestPackMessage] = Field(min_length=1)
     weight: float = Field(default=1, gt=0)
-    scorer: Literal["none", "exact", "contains", "json", "judge"]
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "judge"]
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     rubric: str | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
@@ -2210,8 +2223,9 @@ class RequestSpec(Model):
     scenario: str
     check_ids: list[str]
     messages: list[dict[str, Any]]
-    scorer: Literal["none", "exact", "contains", "json", "tool", "judge", "label"] = "none"
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "tool", "judge", "label"] = "none"
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     expected_provided: bool = False
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None

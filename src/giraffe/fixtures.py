@@ -931,6 +931,56 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
     return record.refused or bool(_REFUSAL_OPENING.match(answer))
 
 
+# Read an explicit selection, never a letter found by searching the explanation.
+_CHOICE_LINE = re.compile(
+    r"(?:answer\s*:\s*)?(?P<option>[a-z]|\([a-z]\))(?:\.|,\s*because\s+(?P<reason>\S.*))?",
+    re.IGNORECASE | re.ASCII,
+)
+# Only explicit declarations can contradict the first line. An explanation may
+# rule out other options ("(C) is wrong") or repeat the same choice.
+_CHOICE_MARKUP = str.maketrans("", "", "*_`")
+_CHOICE_DECLARATION = re.compile(
+    r"(?:(?P<marker>\b(?:answer|choice|final|correction)\s*:)\s*"
+    r"|\b(?:answer|choice)\s+is\s+|\bi\s+(?:choose|select)\s+|^(?:and|or)\s+|^)"
+    r"(?:(?:option|choice)\s+)?(?P<option>[a-z])\b"
+    r"(?P<alternatives>(?:\s*(?:[,/]|\b(?:and|or)\b)\s*[a-z]\b)+)?",
+    re.IGNORECASE | re.ASCII,
+)
+_CHOICE_END = re.compile(r"$|[.,:/)]|\s*[-–—]|\s+because\b", re.IGNORECASE | re.ASCII)
+_CHOICE_ASSERTION = re.compile(
+    r"\b([a-z])\s+is\s+(?:also\s+)?(?:(?:my|the)\s+)?(?:correct|right|(?:final\s+)?answer)\b",
+    re.IGNORECASE | re.ASCII,
+)
+WRONG_CHOICE = "Wrong choice."
+
+
+def _conflicting_choice(line: str, detected: str) -> bool:
+    line = line.translate(_CHOICE_MARKUP).strip().lstrip("-+>•").strip()
+    line = re.sub(r"\(([a-zA-Z])\)", r"\1", line)
+    for declaration in _CHOICE_DECLARATION.finditer(line):
+        # "Answer: C ..." is explicit. Without a marker require a delimiter
+        # so prose such as "A prime" and "A and C are wrong" stays prose.
+        if not declaration["marker"] and not _CHOICE_END.match(line, declaration.end()):
+            continue
+        if declaration["alternatives"] or declaration["option"].upper() != detected:
+            return True
+    return any(match[1].upper() != detected for match in _CHOICE_ASSERTION.finditer(line))
+
+
+def _score_choice(answer: str, expected: str) -> tuple[bool, str]:
+    lines = iter(answer.strip().splitlines())
+    selection = _CHOICE_LINE.fullmatch(next(lines, "").strip())
+    if not selection:
+        return False, "No clear choice. Put one option letter on the first nonblank line."
+    detected = selection["option"].strip("()").upper()
+    if (_conflicting_choice(selection["reason"] or "", detected)
+            or any(_conflicting_choice(line, detected) for line in lines)):
+        return False, "Ambiguous choice. Give only one selection."
+    matches = detected == expected
+    message = "Choice matches." if matches else WRONG_CHOICE
+    return matches, message + _excerpt_sentence(expected, detected, 0)
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -964,11 +1014,15 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
     # Judge rubrics decide whether a refusal is acceptable.
-    if record.refused and spec.scorer != "judge":
+    refused = is_refusal(record, answer) if spec.scorer in {"choice", "label"} else record.refused
+    if refused and spec.scorer != "judge":
         return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
+    if spec.scorer == "choice":
+        if record.finish_reason == "length":
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+        score, message = _score_choice(answer, spec.expected)
+        return record.model_copy(update={"score": score, "score_message": message})
     if spec.scorer == "label":
-        if is_refusal(record, answer):
-            return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
         actual = re.sub(r"^(?:(?:box\s+)?label)\s*:\s*", "", _normalized(answer), flags=re.I)
         expected = str(spec.expected)
         score = bool(re.match(r"^" + re.escape(expected) + r"(?![A-Za-z0-9])", actual))
@@ -1039,6 +1093,9 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
 def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tuple[str, AnswerDiff | None]:
     """The scorer's mismatch sentence for a record, and its stored difference for exact checks."""
     tokens = record.completion_tokens if record.completion_tokens is not None else record.output_tokens
+    if scorer == "choice":
+        # Report the decision and selected letter already recorded by the scorer, never the prose.
+        return (" " + record.score_message if record.score_message else ""), None
     if scorer == "exact" and isinstance(expected, str):
         return exact_answer_difference(expected, record.output, finish_reason=record.finish_reason,
                                        output_tokens=tokens)
