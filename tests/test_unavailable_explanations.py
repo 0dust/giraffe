@@ -65,6 +65,9 @@ def test_issue_default_checks_no_usage_streamed():
     assert "Availability:" not in text
 
 
+LOGPROBS = {"workload": {"token_evidence": {"logprobs": "supported"}}}
+SHARED_READ = [{"kind": "answer", "at_ms": 10, "read_id": 1, "token_count": 5},
+               {"kind": "answer", "at_ms": 10, "read_id": 1, "token_count": 5}]
 PACE_BASE = dict(stream=True, timing_schema=1, answer_reads=2, first_output_ms=10,
                  last_output_ms=100, output_tokens=10, completion_tokens=10,
                  first_read_output_tokens=1, last_read_output_tokens=10)
@@ -89,7 +92,14 @@ PACE_BASE = dict(stream=True, timing_schema=1, answer_reads=2, first_output_ms=1
     ("first_useful_output", {"first_output_ms": None, "first_reasoning_ms": 5, "finish_reason": "length"}, "data_missing", "Output cap"),
     ("response_latency", {"valid": False, "status": "failed"}, "data_missing", "failed"),
     ("first_useful_output", {"first_output_ms": None, "valid": False, "status": "failed"}, "data_missing", "Fix the failing requests"),
-    ("itl", {"workload": {"token_evidence": {"logprobs": "supported"}}}, "data_missing", "batching"),
+    *((key, {**LOGPROBS, **updates}, cause, needle) for key in ("itl", "tpot_direct") for updates, cause, needle in (
+        ({}, "data_missing", "logprobs.content"),
+        ({"output_events": SHARED_READ}, "data_missing", "one network read on 5/5 replies"),
+        ({"output_tokens": 1, "completion_tokens": 1}, "too_few_samples", "Generation"),
+        ({"output_tokens": None, "completion_tokens": None}, "data_missing", "(usage.completion_tokens) on 5/5"),
+        ({"output_tokens": None, "reasoning": "private thought"}, "data_missing", "5/5 replies include reasoning"),
+        ({"output_events_truncated": True}, "data_missing", "truncated on 5/5"),
+        ({"reasoning_stripped": True}, "data_missing", "inline in the answer on 5/5"))),
     ("itl", {"workload": {"token_evidence": {"logprobs": "rejected"}}}, "endpoint_unsupported", "rejected"),
     ("itl", {"workload": {"token_evidence": {"logprobs": "not_returned"}}}, "endpoint_unsupported", "no token boundaries"),
     ("itl", {"workload": {"token_evidence": {"logprobs": "shape_unverified"}}}, "not_applicable", "plain-text"),
@@ -103,6 +113,7 @@ def test_every_cause_branch_has_specific_copy(key, updates, cause, needle):
     assert row["cause"] == cause
     assert needle in (row["reason"] + " " + (row["action"] or ""))
     assert "private thought" not in str(row)
+    assert key not in {"itl", "tpot_direct"} or "proxy" not in str(row)
     if "rejected" in updates.get("workload", {}).get("token_evidence", {}).values():
         assert row["action"] is None
     if key == "first_reasoning" and not updates:
@@ -343,6 +354,19 @@ def test_goodput_not_pooled_has_a_matching_next_step():
     explain_window({'goodput': row}, {}, facts)
     assert row['cause'] == 'not_applicable'
     assert row['action'] == 'Choose a single load point in the Measurement menu.'
+
+
+def test_observed_missing_usage_explains_token_timing_without_a_recorded_probe():
+    events = [{"kind": "answer", "at_ms": 10, "read_id": 1, "token_count": 1},
+              {"kind": "answer", "at_ms": 100, "read_id": 2, "token_count": 2}]
+    value = issue_report(**{**PACE_BASE, "output_tokens": None, "completion_tokens": None, "output_events": events})
+    assert all(r.workload.get("token_evidence") is None and r.token_timing_reason[0] == "no_usage" for r in value.requests)
+    rows = summary(value)["metrics"]
+    for key in ("itl", "tpot_direct"):
+        row = rows[key]
+        assert row["value"] is None and row["cause"] == "data_missing"
+        assert row["reason"] == f"The endpoint returned no token counts (usage.completion_tokens) on 5/5 valid replies for {row['label'].lower()}."
+        assert "probe" not in row["reason"]
 
 
 def test_held_concurrency_and_itl_probe_guidance_use_window_facts():

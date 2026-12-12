@@ -44,7 +44,7 @@ def inference_posts(monkeypatch):
 
 def assert_reconciles(run, posts):
     counts = run.request_counts()
-    charged_sent = sum(run.charged_sent_counts.values())
+    charged_sent = run.sent_total(charged=True)
     assert counts["sent"] == len(posts) == charged_sent + counts["budget_exempt"]
     assert counts["budget_counted"] >= charged_sent
     assert counts["sent"] == counts["budget_counted"] - counts["budget_counted_unsent"] + counts["budget_exempt"]

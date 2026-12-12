@@ -248,6 +248,9 @@ so this warning does not fail an otherwise successful run.
 | `3` | Blocked (including preflight failure) |
 | `4` | Usage or configuration error |
 
+A run blocked before it starts (preflight, the local tokenizer or the open-file limit) exits 3; its `--json`
+object names the guard in `reasons[0].params.blocker`. See [run verdict and check status](states.md#run-verdict-and-check-status).
+
 Existing CLI reports under the UI's runs directory appear in run history. A
 completed run can still have failed acceptance checks. Inspect the per-check and
 request evidence, print the saved text summary, or generate HTML without sending

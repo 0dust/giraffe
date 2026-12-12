@@ -1,5 +1,6 @@
 """FIX1 lifecycle boundaries: preserve terminal evidence and cancellation semantics."""
 import asyncio
+import functools
 import socket
 
 import pytest
@@ -85,6 +86,187 @@ async def test_target_setup_error_does_not_replace_existing_failure_or_specific_
     assert report.overall == "fail"
     assert [(check.status, check.summary) for check in report.checks] == [
         ("fail", "Observed invalid responses"), ("blocked", "Specific check setup unavailable")]
+
+
+def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None, targets=("service",)):
+    """A passed serving check per target interrupted by the memory limit or an endpoint abort, through run_suite.
+
+    ``stop_first(run, target)`` latches another stop before the memory sample reports 3 MiB over a 1 MiB limit,
+    which interrupts every target's check.
+    """
+    from giraffe import resources, states
+    from giraffe.models import Target
+    from tests.virtual_clock import run_virtual
+
+    async def target(run, target, fixtures):
+        if cause == "memory":
+            if stop_first is not None:
+                await stop_first(run, target)
+            run.memory_sample(run.rss_at_start_bytes + 3 * 1024**2, {(name, "serving") for name in targets})
+        else:
+            health = run.endpoint_health[target.name]
+            health.update(consecutive_failures=3, first_attempt_seconds=0)
+            await asyncio.sleep(2)  # the run's own watchdog stops the target after 1 s of silence
+
+    def checks(run, target):
+        if not record_reason:  # the trigger stays set; the cause's reason is lost
+            run.memory_limit_reason = None
+            run.endpoint_abort_reasons.clear()
+        return [CheckResult(id="serving", target=target.name, title="Serving", status="pass", summary="ok")]
+    monkeypatch.setattr(resources, "current_rss_bytes", lambda: 1)
+    monkeypatch.setattr(runner, "_target", target)
+    monkeypatch.setattr(runner, "_checks", checks)
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[Target(name=name, model="local", url="http://localhost:1234") for name in targets],
+        checks=["serving"], max_memory_mb=1 if cause == "memory" else 0,
+        unresponsive_after_failures=3, unresponsive_for_seconds=1)))
+    return report, states.EXIT_CODES[report.overall]
+
+
+@pytest.mark.parametrize("cause", ["memory", "endpoint"])
+def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, cause):
+    """E7: both turn a passed check inconclusive with the same suffix; only the reason tells them apart."""
+    from tests.reasons import assert_reasons
+    report, _ = _interrupted_pass(monkeypatch, cause)
+    [check] = report.checks
+    assert check.status == "inconclusive" and check.summary.endswith(". This check was interrupted.")
+    assert report.requests == []
+    if cause == "memory":
+        assert_reasons(check, "memory_limit_reached", sentence="memory limit reached: RAM grew by 3 MiB",
+                       growth_mib=3, limit_mib=1)
+    else:
+        assert_reasons(check, "endpoint_unresponsive",
+                       sentence="Endpoint service unresponsive: no response for 1s after 3 consecutive failed requests",
+                       consecutive_failures=3)
+        assert check.reasons[0].params["silence_seconds"] == pytest.approx(1)
+
+
+def test_memory_limit_and_endpoint_abort_are_otherwise_identical(monkeypatch):
+    """E7 (plan section 10): same status, overall, exit code and request counts; only reasons[0] differs.
+
+    run_suite does not return an exit code; the CLI derives it from ``overall`` via states.EXIT_CODES.
+    """
+    import json
+    outcomes, codes = [], []
+    for cause in ("memory", "endpoint"):
+        report, exit_code = _interrupted_pass(monkeypatch, cause)
+        [check] = report.checks
+        outcomes.append((check.status, report.overall, exit_code, len(report.requests),
+                         json.dumps(report.observations.get("request_counts"), sort_keys=True)))
+        codes.append(check.reasons[0].code)
+    assert outcomes[0] == outcomes[1]
+    assert codes == ["memory_limit_reached", "endpoint_unresponsive"]
+
+
+@pytest.mark.parametrize("cause", ["memory", "endpoint"])
+def test_override_without_a_recorded_reason_warns_and_keeps_the_verdict(monkeypatch, caplog, cause):
+    """A cause not recorded where it was decided must not cost the run: the verdict stands and G1 warns."""
+    import logging
+    from giraffe import states
+    labelled, _ = _interrupted_pass(monkeypatch, cause)
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        report, _ = _interrupted_pass(monkeypatch, cause, record_reason=False)
+    [check], [expected] = report.checks, labelled.checks
+    assert (check.status, check.summary, report.overall) == (expected.status, expected.summary, labelled.overall)
+    assert check.reasons == []
+    assert [record.message for record in caplog.records if record.name == "giraffe.reason_codes"] == [
+        "Overlay reason missing; reasons left unchanged"]
+
+
+def test_memory_interrupted_check_leads_with_the_user_stop_its_sentence_states(monkeypatch):
+    """A user stop latched before the memory sample: the sentence states it, so reasons[0] names it too."""
+    from tests.reasons import assert_reasons
+
+    async def user_stop(run, target):
+        run.stop.set()
+    report, _ = _interrupted_pass(monkeypatch, "memory", stop_first=user_stop)
+    [check] = report.checks
+    assert report.abort_reason == "cancelled by user"
+    assert (check.status, check.summary) == ("inconclusive", "cancelled by user. This check was interrupted.")
+    assert_reasons(check, "run_stopped_by_user", sentence="cancelled by user. This check was interrupted.")
+    assert [(item.code, item.params) for item in check.reasons] == [
+        ("run_stopped_by_user", {}), ("memory_limit_reached", {"growth_mib": 3, "limit_mib": 1})]
+
+
+async def _latch(kind, run, target):
+    run._latch_stop(kind)
+
+
+async def _user(run, target):
+    run.stop.set()
+
+
+async def _errors(run, target):
+    run.errors = run.config.stop_after_errors
+
+
+async def _rate_limited(run, target):
+    run.rate_limit_threshold_reached = True
+
+
+async def _unresponsive(run, target):
+    # Silent for 10 s already: the memory sample's own stop check trips the watchdog before the target is stopped.
+    run.endpoint_health[target.name].update(consecutive_failures=3, first_attempt_seconds=-10)
+
+
+MEMORY = {"growth_mib": 3, "limit_mib": 1}
+# (stop latched before the memory sample, how, the stop kind that stays latched, code and params of its cause).
+STOPS_BEFORE_MEMORY = [
+    ("user", _user, "user", "run_stopped_by_user", {}),
+    ("cancelled", functools.partial(_latch, "cancelled"), "cancelled", "run_stopped", {"stop_kind": "cancelled"}),
+    ("duration", functools.partial(_latch, "duration"), "duration", "time_limited", {}),
+    # A soft budget gives way to the memory limit.
+    ("request_budget", functools.partial(_latch, "request_budget"), "memory", "memory_limit_reached", MEMORY),
+    ("error_threshold", _errors, "error_threshold", "error_threshold_reached", {"max_errors": 20}),
+    ("rate_limit", _rate_limited, "rate_limit", "run_stopped", {"stop_kind": "rate_limit"}),
+    ("endpoints_unresponsive", _unresponsive, "endpoints_unresponsive", "endpoint_unresponsive",
+     {"consecutive_failures": 3}),
+    ("memory", None, "memory", "memory_limit_reached", MEMORY),
+]
+
+
+def test_every_stop_kind_has_a_case():
+    from giraffe import states
+    assert [row[0] for row in STOPS_BEFORE_MEMORY] == list(states.STOP_KINDS)
+
+
+@pytest.mark.parametrize(("stop", "latch", "latched", "code", "params"), STOPS_BEFORE_MEMORY)
+def test_memory_interrupted_check_reason_names_the_stop_its_sentence_states(monkeypatch, stop, latch, latched,
+                                                                           code, params):
+    from tests.reasons import assert_reasons
+    report, _ = _interrupted_pass(monkeypatch, "memory", stop_first=latch)
+    [check] = report.checks
+    cause = report.observations["stop_cause"]
+    assert cause["kind"] == latched and report.manifest["config"]["stop_after_errors"] == 20
+    assert check.summary == cause["text"] + ". This check was interrupted."
+    assert_reasons(check, code, sentence=". This check was interrupted.", **params)
+    assert set(check.reasons[0].params) <= set(params) | {"silence_seconds"}
+    # The memory limit was exceeded either way: it follows another stop's reason as context.
+    assert [(item.code, item.params) for item in check.reasons[1:]] == (
+        [] if latched == "memory" else [("memory_limit_reached", MEMORY)])
+
+
+def test_memory_interrupted_checks_lead_with_their_own_targets_unresponsive_reason(monkeypatch):
+    """Both endpoints went silent, each with its own params, before the memory limit: each check leads with its own."""
+    from tests.reasons import assert_reasons
+    silence = {"a": (3, -10), "b": (5, -20)}
+
+    async def both_unresponsive(run, target):
+        for name, (failures, since) in silence.items():
+            run.endpoint_health[name].update(consecutive_failures=failures, first_attempt_seconds=since)
+    report, _ = _interrupted_pass(monkeypatch, "memory", stop_first=both_unresponsive, targets=tuple(silence))
+    assert report.observations["stop_cause"]["kind"] == "endpoints_unresponsive"
+    leads = {}
+    for check in report.checks:
+        failures, _ = silence[check.target]
+        assert f"Endpoint {check.target} unresponsive" in check.summary
+        assert_reasons(check, "endpoint_unresponsive", sentence=" unresponsive", consecutive_failures=failures)
+        assert [item.code for item in check.reasons] == ["endpoint_unresponsive", "memory_limit_reached"]
+        assert check.reasons[1].params == MEMORY
+        leads[check.target] = check.reasons[0].params
+    assert sorted(leads) == ["a", "b"]
+    assert leads["b"]["silence_seconds"] - leads["a"]["silence_seconds"] == pytest.approx(10)
 
 
 def test_first_output_verdict_uses_unrounded_p95():
