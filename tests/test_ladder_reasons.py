@@ -339,6 +339,19 @@ async def _slots_held(run):
     return True
 
 
+async def _slots_held_and_budget_spent(run):
+    run.budget_used = run.config.max_requests
+    run.allowed("other")  # the soft request-budget stop latches; the exempt probe is not refused by it
+    return await _slots_held(run)
+
+
+async def _errors_trip_while_readiness_runs_out(run):
+    import asyncio
+    run.errors = run.config.stop_after_errors  # latched by the stop_reason call after the loop, not seen by it
+    await asyncio.sleep(run.config.readiness_timeout_seconds + 1)
+    return False
+
+
 @pytest.mark.parametrize("ready,execute,settings,targets,code,outcome", [
     # The probe ran and did not succeed (a stop latched meanwhile is not its cause).
     (_ready, _failed_probe_tripping_errors, {}, (), "restart_not_ready", "failed"),
@@ -348,6 +361,9 @@ async def _slots_held(run):
     (_ready, _slow_probe, {"readiness_timeout_seconds": 10, "max_duration_seconds": 1}, (), "time_limited", "cancelled"),
     # The probe was not sent: admission ran out of readiness time while every slot was held.
     (_slots_held, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", None),
+    # The same with only the soft request budget latched: not a hard cause, so not this exit's cause.
+    (_slots_held_and_budget_spent, None, {"readiness_timeout_seconds": 1, "max_requests": 10}, (OTHER,),
+     "restart_not_ready", None),
     # The probe was not sent: the user stopped the run.
     (_user_stop_then_ready, None, {}, (), "run_stopped_by_user", None),
     # The loop test saw the stop.
@@ -355,6 +371,9 @@ async def _slots_held(run):
     (_others_spend_the_budget, None, {"max_requests": 10}, (OTHER,), "budget_limited", "no probe"),
     # Time ran out: the readiness budget, or the run deadline, was the bound.
     (_never_ready, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", "no probe"),
+    # Readiness's own budget was the bound: a stop latched meanwhile is not what ended it.
+    (_errors_trip_while_readiness_runs_out, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready",
+     "no probe"),
     (_never_ready, None, {"readiness_timeout_seconds": 10, "max_duration_seconds": 1}, (), "time_limited", "no probe"),
 ])
 def test_readiness_is_labelled_by_the_exit_that_ended_it(monkeypatch, client, ready, execute, settings, targets,
