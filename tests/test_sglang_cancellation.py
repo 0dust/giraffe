@@ -36,9 +36,11 @@ def cancelled(**changes):
 def test_sglang_fixtures_are_opt_in_versioned_and_respect_resolved_output_budget(suite_cap, check_cap):
     target = Target(name="local", url="http://localhost", model="tiny")
     assert "backend_cancellation" not in builtin_fixtures(RunConfig(targets=[target]))
+    # Server stop is always checked, but probes are built only when a trace or log can show it.
+    assert "backend_cancellation" not in builtin_fixtures(RunConfig(targets=[target], checks=["cancellation"]))
     configured = RunConfig(
         targets=[target], checks=["cancellation"], max_output_tokens=suite_cap,
-        test_options={"cancellation": {"backend_verification": "required", "cancel_after_chunks": 2,
+        test_options={"cancellation": {"trace_file": "traces.jsonl", "cancel_after_chunks": 2,
                                        "max_output_tokens": check_cap}})
     fixtures = builtin_fixtures(runner._check_config(configured, "cancellation"))
     probe, followup = fixtures["backend_cancellation"]
@@ -198,17 +200,8 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
     assert not result.stream_terminated
 
 
-@pytest.mark.parametrize("mode,expected", [
-    ("abort", "pass"), ("late", "inconclusive"), ("missing", "inconclusive"),
-    ("natural", "inconclusive"), ("followup_error", "fail"),
-    ("wrong_id", "inconclusive"), ("budget", "inconclusive"), ("late_budget", "inconclusive"),
-    ("answer_mismatch", "fail"), ("clock_skew", "pass"),
-    ("generation_error", "fail"), ("generation_timeout", "fail"),
-])
-async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
-    path = tmp_path / "traces.jsonl"
-    path.touch()
-
+def trace_client(path, mode):
+    """A fake SGLang endpoint whose backend-cancel probes write ``mode``'s trace rows to ``path``."""
     class Client:
         def __init__(self, *args, max_connections=None):
             pass
@@ -270,26 +263,66 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                 id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
                 check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
                 status=status, valid=status == "completed", output=output, observed_model="tiny",
-                server_request_id="rid", client_cancelled_at_ns=timestamp, http_status=200,
+                server_request_id=None if mode == "no_id" and spec.cancel_after_chunks else "rid",
+                client_cancelled_at_ns=timestamp, http_status=200,
                 client_cancelled_monotonic_ns=cancel_mono,
             )
+    return Client
 
+
+@pytest.mark.parametrize("mode,expected", [
+    ("abort", "pass"), ("late", "inconclusive"), ("missing", "inconclusive"),
+    ("natural", "inconclusive"), ("followup_error", "fail"),
+    ("wrong_id", "inconclusive"), ("budget", "inconclusive"), ("late_budget", "inconclusive"),
+    ("answer_mismatch", "fail"), ("clock_skew", "pass"),
+    ("generation_error", "fail"), ("generation_timeout", "fail"),
+])
+async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
+    server = {"late": "exporter_delay", "late_budget": "exporter_delay", "missing": "no_matching_trace",
+              "wrong_id": "no_matching_trace", "natural": "natural_completion_race",
+              "generation_error": "incomplete", "generation_timeout": "incomplete"}.get(mode, "stopped")
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+
+    Client = trace_client(path, mode)
     monkeypatch.setattr(runner, "LLMClient", Client)
     config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny",
                                      metrics_profile="sglang")], checks=["cancellation"],
                        max_requests=8 if mode in {"budget", "late_budget"} else 20, max_duration_seconds=2,
-                       test_options={"cancellation": {"backend_verification": "required", "samples": 1, "trace_file": str(path),
+                       test_options={"cancellation": {"samples": 1, "trace_file": str(path),
                            "cleanup_seconds": .001 if mode in {"late", "late_budget"} else 1, "trace_wait_seconds": .02}})
     report = await runner.run_suite(config)
     check = next(c for c in report.checks if c.id == "cancellation")
     assert check.status == expected and check.required
+    assert check.metrics["cancellation_results"]["server_stopped"]["reason"] == server
+    if mode in {"budget", "late_budget"}:
+        # The budget ran out before the probe's follow-up: follow-up is unverified, never a pass (issue #222 review).
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert (followup["status"], followup["reason"]) == ("inconclusive", "followup_not_run")
+        assert check.metrics["mechanism_cause"] == "followup_not_run"
+        # PR 332 round 2: the backend panel agrees with server stop; the unsent follow-up is its own line.
+        backend = check.metrics["backend_cancellation"]
+        stopped = check.metrics["cancellation_results"]["server_stopped"]
+        assert (backend["status"], backend["verified"]) == (
+            ("pass", 1) if mode == "budget" else ("inconclusive", 0)), backend
+        assert (stopped["status"], stopped["verified"]) == (("pass", 1) if mode == "budget" else ("inconclusive", 0))
+        assert "did not fit within the run budget" in backend["followup_summary"]
+        assert "follow-up" not in backend["summary"].lower()
+    elif expected == "inconclusive" and server != "stopped":
+        assert check.metrics["mechanism_cause"] == "server_" + server
     backend = check.metrics["backend_cancellation"]
     assert backend["probes"][0]["server_request_id"] == (
         None if mode in {"generation_error", "generation_timeout"} else "rid")
     assert check.evidence_ids
+    if mode in {"generation_error", "generation_timeout", "followup_error"}:
+        # A failed probe generation or follow-up is inference health, reported as follow-up.
+        assert check.metrics["cancellation_results"]["followup"]["status"] == "fail"
+        assert check.metrics["mechanism_cause"] == "followup_failed"
     if mode in {"generation_error", "generation_timeout"}:
-        assert backend["status"] == "fail"
-        assert backend["probes"][0]["status"] == "fail"
+        # A failed generation is inference health (follow-up), never server-stop evidence.
+        assert backend["status"] == "inconclusive" and backend["verified"] == 0
+        assert (backend["probes"][0]["status"], backend["probes"][0]["failure"]) == ("inconclusive", "generation")
+        assert "failed" in backend["followup_summary"]
         assert backend["probes"][0]["followup_valid"]
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
@@ -300,6 +333,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert "protocol failures" not in check.summary
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        assert (backend["status"], backend["verified"], backend["probes"][0]["status"]) == ("pass", 1, "pass")
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
@@ -309,14 +343,48 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert backend["probes"][0]["followup_valid"]
 
 
+def _virtual_trace_run(monkeypatch, tmp_path, mode, max_requests):
+    from tests.virtual_clock import run_virtual
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+    monkeypatch.setattr(runner, "LLMClient", trace_client(path, mode))
+    config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny", metrics_profile="sglang")],
+                       checks=["cancellation"], max_requests=max_requests, max_duration_seconds=2,
+                       test_options={"cancellation": {"samples": 1, "trace_file": str(path), "trace_wait_seconds": .02}})
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    return next(c for c in report.checks if c.id == "cancellation")
+
+
+@pytest.mark.parametrize("max_requests", range(1, 11))
+def test_a_budget_cut_never_leaves_every_section_passing(monkeypatch, tmp_path, max_requests):
+    # Issue #222 review: no section passes without positive evidence, so an overall verdict that is
+    # not a pass always has a section that says why, wherever the request budget cuts the check.
+    check = _virtual_trace_run(monkeypatch, tmp_path, "abort", max_requests)
+    statuses = {key: section["status"] for key, section in check.metrics["cancellation_results"].items()}
+    assert (check.status != "pass") == any(status != "pass" for status in statuses.values()), (check.summary, statuses)
+    assert (check.status == "fail") == ("fail" in statuses.values()), statuses
+    assert (check.status == "pass") == (max_requests >= 9)  # 7 check requests, one probe, its follow-up.
+
+
+def test_response_without_a_request_id_names_that_and_claims_no_trace_wait(monkeypatch, tmp_path):
+    check = _virtual_trace_run(monkeypatch, tmp_path, "no_id", 20)
+    stopped = check.metrics["cancellation_results"]["server_stopped"]
+    assert (stopped["status"], stopped["reason"]) == ("inconclusive", "request_id_missing")
+    assert check.metrics["mechanism_cause"] == "server_request_id_missing"
+    assert "request ID" in check.summary and "arrived within" not in check.summary
+    assert "GIRAFFE_TRACE_MODEL" not in check.summary
+
+
 @pytest.mark.parametrize("target,options,stream,expected", [
-    ({"name": "sglang", "metrics_profile": "unknown"}, {}, True, "blocked"),
-    ({"metrics_profile": "sglang", "deployment": {"runtime": {"engine": "vllm"}}}, {}, True, "blocked"),
-    ({"metrics_profile": "sglang", "deployment": {"runtime": {"engine": ["sglang"]}}}, {}, True, "blocked"),
-    ({"url": "http://remote", "metrics_profile": "sglang"}, {}, True, "blocked"),
-    ({"metrics_profile": "sglang"}, {}, True, "inconclusive"),
-    ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, True, "inconclusive"),
-    ({"metrics_profile": "sglang"}, {}, False, "inconclusive"),
+    ({"name": "sglang", "metrics_profile": "unknown"}, {}, True, "runtime_undeclared"),
+    ({"metrics_profile": "sglang", "deployment": {"runtime": {"engine": "vllm"}}}, {}, True, "runtime_undeclared"),
+    ({"metrics_profile": "sglang", "deployment": {"runtime": {"engine": ["sglang"]}}}, {}, True, "runtime_undeclared"),
+    ({"metrics_profile": "llamacpp"}, {"trace_file": "/missing/traces"}, True, "runtime_unsupported"),
+    ({"url": "http://remote", "metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, True, "remote_target"),
+    ({"metrics_profile": "sglang"}, {}, True, "no_trace_configured"),
+    ({"metrics_profile": "ollama"}, {"trace_file": "/missing/traces"}, True, "no_trace_configured"),
+    ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, True, "trace_unavailable"),
+    ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, False, "no_stream"),
 ])
 async def test_unavailable_backend_evidence_never_passes_or_dispatches_requests(
     monkeypatch, target, options, stream, expected,
@@ -336,8 +404,31 @@ async def test_unavailable_backend_evidence_never_passes_or_dispatches_requests(
         targets=[{"name": "local", "url": "http://localhost:1", "model": "tiny"} | target],
         checks=["cancellation"], stream=stream,
         max_requests=8, max_duration_seconds=5,
-        test_options={"cancellation": {"backend_verification": "required"} | options}))
+        test_options={"cancellation": options}))
     check = next(c for c in report.checks if c.id == "cancellation")
-    assert check.metrics["backend_cancellation"]["status"] == expected
+    assert check.metrics["backend_cancellation"]["status"] == "inconclusive"
+    stopped = check.metrics["cancellation_results"]["server_stopped"]
+    assert (stopped["status"], stopped["reason"], stopped["attempted"]) == ("inconclusive", expected, 0)
+    assert check.status != "pass"
     assert not any(r.scenario.startswith("backend_cancel") for r in report.requests)
     assert "cancellation" not in DEFAULT_CHECKS
+
+
+def test_trace_wait_cut_by_the_run_deadline_reports_the_observed_wait(monkeypatch, tmp_path):
+    # PR 332 round 2: the run's 2 s limit ends a 10 s trace wait early; the summary names the
+    # observed wait and why it ended, never "within 10 s".
+    from tests.virtual_clock import run_virtual
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+    monkeypatch.setattr(runner, "LLMClient", trace_client(path, "missing"))
+    config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny", metrics_profile="sglang")],
+                       checks=["cancellation"], max_requests=20, max_duration_seconds=2,
+                       test_options={"cancellation": {"samples": 1, "trace_file": str(path), "trace_wait_seconds": 10}})
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    check = next(c for c in report.checks if c.id == "cancellation")
+    stopped = check.metrics["cancellation_results"]["server_stopped"]
+    assert (stopped["status"], stopped["reason"]) == ("inconclusive", "no_matching_trace")
+    assert "within 10 s" not in stopped["summary"] and "within 10 s" not in check.summary
+    assert "time limit or stop ended the wait" in stopped["summary"] and "of the configured 10 s" in stopped["summary"]
+    waited = check.metrics["backend_cancellation"]["trace_wait_cut_seconds"]
+    assert 0 < waited < 2

@@ -21,6 +21,7 @@ from pydantic import ValidationError as ModelValidationError
 from referencing.exceptions import Unresolvable
 
 from giraffe import reason_codes as rc
+from giraffe.cancellation_recipe import server_evidence_configured
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
                            validated_json_schema)
@@ -246,7 +247,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
             scorer="none", expected={"text": "blue [END] green"},
             options=deterministic_options(config, {"stop": None}),
         ))
-    if "cancellation" in config.checks and config.effective_check("cancellation")["backend_verification"] == "required":
+    if "cancellation" in config.checks and server_evidence_configured(config.effective_check("cancellation")):
         chunks = config.effective_check("cancellation")["cancel_after_chunks"]
         fixtures["backend_cancellation"] = [
             request(

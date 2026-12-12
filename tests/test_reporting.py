@@ -721,18 +721,21 @@ def test_legacy_rate_reports_are_incomparable_with_new_generation_metrics():
     assert "Report schema versions differ." in result.baseline["targets"][0]["reasons"]
 
 
-@pytest.mark.parametrize("verification,expected", [("required", "inconclusive"), ("off", "pass")])
-def test_legacy_cancellation_grading_cannot_claim_a_server_stop_regression(verification, expected):
+def test_baseline_recorded_before_server_stop_was_always_checked_is_not_comparable():
+    # A pre-#222 baseline recorded backend_verification; its cancellation verdict could pass without
+    # server-stop evidence, so it must not be compared with a run where server stop is always checked.
     current, previous = make_report(), make_report("baseline")
     for report in (current, previous):
-        report.manifest["config"]["test_options"] = {"cancellation": {"backend_verification": verification}}
-        report.checks.append(CheckResult(id="cancellation", target="local",
-            title="Limits and cancellation", status="pass", summary="Recorded evidence"))
-    current.checks[-1].metrics["cancellation_results"] = {"server_stopped": {"status": "inconclusive"}}
-    result = compare_baseline(current, previous)
-    assert baseline_check(result).status == expected
-    reasons = result.baseline["targets"][0]["reasons"]
-    assert any("Cancellation verdict definitions differ" in reason for reason in reasons) == (verification == "required")
+        report.manifest["config"]["checks"] = ["cancellation"]
+        config = RunConfig.model_validate(report.manifest["config"])
+        report.manifest["effective_checks"] = {"cancellation": config.effective_check("cancellation")}
+    assert "backend_verification" not in current.manifest["effective_checks"]["cancellation"]
+    previous.manifest["effective_checks"]["cancellation"]["backend_verification"] = "off"
+    for report in (current, previous):
+        result = compare_baseline(report, previous if report is current else current)
+        assert baseline_check(result).status == "inconclusive"
+        assert "Recorded effective_checks differs." in result.baseline["targets"][0]["reasons"]
+    assert baseline_check(compare_baseline(current, current.model_copy(deep=True))).status == "pass"
 
 
 @pytest.mark.parametrize("change,expected", [
@@ -761,9 +764,10 @@ def test_cancellation_baselines_ignore_only_inactive_backend_settings(change, ex
         }
     elif change == "explicit_defaults":
         previous.manifest["config"]["test_options"] = {
-            "cancellation": {"cancel_after_chunks": 5, "cleanup_seconds": 5, "backend_verification": "off"}}
+            "cancellation": {"cancel_after_chunks": 5, "cleanup_seconds": 5}}
     elif change == "inactive":
-        settings.update(trace_file="/another/trace", server_log="/another/log", trace_wait_seconds=2)
+        # Without a trace or log no server-stop probe runs, so the wait cannot change executed work.
+        settings.update(trace_wait_seconds=2)
     elif change == "legacy_timer":
         settings["cancel_after_ms"] += 1
     elif change == "chunks":
@@ -780,11 +784,16 @@ def test_cancellation_baselines_ignore_only_inactive_backend_settings(change, ex
     elif change == "samples":
         settings["samples"] += 1
     elif change == "enabled":
-        settings["backend_verification"] = "required"
+        # Only the probed run reads its trace: the local vLLM target is eligible once a trace is set.
+        for report in (current, previous):
+            report.manifest["config"]["targets"][0]["metrics_profile"] = "vllm-v1"
+        _record_cancellation(previous, {"trace_file": "/server/traces.jsonl"})
     else:
         for report in (current, previous):
-            report.manifest["effective_checks"]["cancellation"]["backend_verification"] = "required"
-        settings["cleanup_seconds"] += 1
+            report.manifest["config"]["targets"][0].update(metrics_profile="ollama", deployment={
+                "serving": {"parallelism": 1, "exclusive": True}})
+            _record_cancellation(report, {"server_log": "/server/ollama.log"})
+        _record_cancellation(previous, {"server_log": "/server/ollama.log", "cleanup_seconds": 6})
     if reverse:
         current, previous = previous, current
     before = [report.model_dump_json() for report in (current, previous)]
@@ -793,6 +802,65 @@ def test_cancellation_baselines_ignore_only_inactive_backend_settings(change, ex
     reasons = result.baseline["targets"][0]["reasons"]
     assert ("Recorded effective_checks differs." in reasons) == (expected == "inconclusive")
     assert [report.model_dump_json() for report in (current, previous)] == before
+
+
+def _record_cancellation(report, options):
+    """Record cancellation options in the run's config and its effective settings, as a run would."""
+    report.manifest["config"]["test_options"] = {"cancellation": options}
+    config = RunConfig.model_validate(report.manifest["config"])
+    report.manifest["effective_checks"] = {name: config.effective_check(name) for name in config.checks}
+
+
+# PR 332 round 2: an evidence setting counts only where some target of that run reads it.
+@pytest.mark.parametrize("url,profile,same,differs,comparable", [
+    ("http://gpu-box:8000", "vllm-v1", {}, {"trace_file": "/server/traces.jsonl"}, True),        # Remote: never probed.
+    ("http://localhost:8000", "sglang", {"trace_file": "/t.jsonl"}, {"server_log": "/o.log"}, True),  # SGLang ignores server_log.
+    ("http://localhost:8000", "sglang", {"trace_file": "/t.jsonl"}, {"trace_file": "/u.jsonl"}, False),  # Control: used.
+    ("http://localhost:8000", "sglang", {"trace_file": "/t.jsonl"}, {"trace_wait_seconds": 3}, False),
+])
+def test_cancellation_comparison_ignores_evidence_settings_no_target_reads(url, profile, same, differs, comparable):
+    current, previous = make_report(), make_report("baseline")
+    for report in (current, previous):
+        report.manifest["config"]["checks"] = ["cancellation"]
+        report.manifest["config"]["targets"][0].update(url=url, metrics_profile=profile)
+    _record_cancellation(current, same)
+    _record_cancellation(previous, same | differs)
+    result = compare_baseline(current, previous)
+    reasons = result.baseline["targets"][0]["reasons"]
+    assert ("Recorded effective_checks differs." not in reasons) == comparable, reasons
+
+
+def _saved_probed_run(report, target, options, saved):
+    """A probed cancellation run, optionally through the real save path (``_retained`` → ``safe_config``)."""
+    from giraffe.reporting import _retained
+    config = RunConfig.model_validate({**report.manifest["config"], "checks": ["cancellation"],
+                                       "targets": [{**report.manifest["config"]["targets"][0], **target}],
+                                       "test_options": {"cancellation": options}})
+    report.manifest["config"] = config.model_dump(mode="json")
+    report.manifest["effective_checks"] = {name: config.effective_check(name) for name in config.checks}
+    return _retained(report) if saved else report
+
+
+_OLLAMA = ({"url": "http://127.0.0.1:11434", "metrics_profile": "ollama",
+            "deployment": {"serving": {"parallelism": 1, "exclusive": True}}}, {"server_log": "/o.log"})
+_SGLANG = ({"url": "http://localhost:30000", "metrics_profile": "sglang"}, {"trace_file": "/t.jsonl"})
+
+
+# Adversarial review (PR 332 round 2): a saved report keeps every input of server-stop eligibility,
+# so the settings a probed run read still count when comparing saved runs.
+@pytest.mark.parametrize("engine,differs", [
+    (_OLLAMA, {"server_log": "/other.log"}), (_OLLAMA, {"trace_wait_seconds": 3}), (_OLLAMA, {"cleanup_seconds": 9}),
+    (_SGLANG, {"trace_file": "/u.jsonl"}), (_SGLANG, {"trace_wait_seconds": 3}), (_SGLANG, {"cleanup_seconds": 9}),
+])
+@pytest.mark.parametrize("saved", [False, True])
+def test_saved_probed_runs_keep_their_used_evidence_settings_comparable(engine, differs, saved):
+    from giraffe.reporting import _comparison_manifest
+    target, options = engine
+    current = _saved_probed_run(make_report(), target, options, saved)
+    previous = _saved_probed_run(make_report("baseline"), target, options | differs, saved)
+    assert _comparison_manifest(current.manifest)["server_stop_runtimes"] == [target["metrics_profile"]]
+    reasons = compare_baseline(current, previous).baseline["targets"][0]["reasons"]
+    assert "Recorded effective_checks differs." in reasons, reasons
 
 
 def test_generation_rate_comparison_does_not_confuse_longer_prefill_with_slower_decoding():

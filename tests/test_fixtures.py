@@ -102,7 +102,7 @@ def test_backend_cancel_fixtures_use_the_global_cap_not_their_former_small_caps(
     # Formerly 128 and 8; small caps exhaust reasoning models before they stream (issue #78).
     fixtures = builtin_fixtures(config(
         max_output_tokens=2048, checks=["cancellation"],
-        test_options={"cancellation": {"backend_verification": "required"}}))
+        test_options={"cancellation": {"trace_file": "traces.jsonl"}}))
     probe, followup = fixtures["backend_cancellation"]
     assert (probe.fixture_id, followup.fixture_id) == ("limits.backend_cancel.v1", "limits.backend_cancel.followup.v1")
     assert probe.max_tokens == followup.max_tokens == 2048

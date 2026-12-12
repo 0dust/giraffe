@@ -234,12 +234,12 @@ async def test_mlx_lm_profile_keeps_unmapped_metrics_and_cancellation_inconclusi
     assert "mlx_lm.server" in parsed["mapping_reference"]
 
     config = RunConfig(targets=[target], checks=["cancellation"],
-                       test_options={"cancellation": {"backend_verification": "required"}})
+                       test_options={"cancellation": {"trace_file": "traces.jsonl"}})
     run = _Run(config, asyncio.Event(), None)
     await exercise(run, target, None, {})
     evidence = run.observations["mlx-lm"]["backend_cancellation"]
     assert evidence["status"] == "inconclusive" and evidence["attempted"] == 0
-    assert "unavailable" in evidence["summary"]
+    assert evidence["reason"] == "runtime_unsupported" and "cannot be confirmed" in evidence["summary"]
     assert server_stop_result(evidence)["status"] == "inconclusive"
 
 
@@ -251,10 +251,10 @@ async def test_native_cancellation_without_an_adapter_remains_inconclusive(engin
     target = Target(name=engine, url="http://localhost:8000/v1", model="test-model",
                     deployment={"discovery": engine})
     config = RunConfig(targets=[target], checks=["cancellation"],
-                       test_options={"cancellation": {"backend_verification": "required"}})
+                       test_options={"cancellation": {"trace_file": "traces.jsonl"}})
     run = _Run(config, asyncio.Event(), None)
     await exercise(run, target, None, {})
     evidence = run.observations[engine]["backend_cancellation"]
     assert evidence["status"] == "inconclusive" and evidence["attempted"] == 0
-    assert "unavailable" in evidence["summary"]
+    assert evidence["reason"] == "runtime_unsupported" and "cannot be confirmed" in evidence["summary"]
     assert server_stop_result(evidence)["status"] == "inconclusive"

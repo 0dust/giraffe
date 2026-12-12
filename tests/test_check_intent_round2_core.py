@@ -18,6 +18,7 @@ from giraffe.overlap import evidenced_overlap, max_evidenced_overlap, output_win
 from giraffe.timing import exceeded_unfinished
 from tests.test_check_intent_core import DONE, FakeClient, cfg, check, ev, install, one, words
 from tests.test_concurrent_load import run_load_virtual
+from tests.test_runner import stopped_evidence
 
 
 def record(name="r", **extra):
@@ -128,6 +129,7 @@ def test_v5_cancellation_counts_reasoning_generation(monkeypatch, separate):
         assert r.generation_chunks == 2 and r.first_reasoning_ms <= r.client_cancelled_ms
         run = runner._Run(config, None, None)
         run.records = cancellation_records(r)
+        run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
         result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
         assert result.status == "pass", result.summary
 
@@ -140,6 +142,8 @@ def cancellation_records(cancel=None):
                 first_reasoning_ms=1, first_output_ms=None, client_cancelled_ms=3),
         record("control", scenario="stop_control", check_ids=["cancellation"], fixture_id="limits.stop_control.v1", output="blue [END] green"),
         record("stop", scenario="limits", check_ids=["cancellation"], fixture_id="limits.stop.v1", output="blue"),
+        record("held_cap", scenario="limits", check_ids=["cancellation"], fixture_id="limits.output_cap.v1", score=None,
+               requested_max_tokens=8, completion_tokens=3),
         record("baseline", scenario="cancellation_baseline", check_ids=["cancellation"]),
         record("probe", scenario="cancellation_probe", check_ids=["cancellation"])]
 
@@ -281,6 +285,7 @@ def test_v12_budget_caps_still_require_consistent_usage(usage, expected):
         valid=False, output="", reasoning="thinking", finish_reason="length", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",
         requested_max_tokens=8, completion_tokens=usage, output_tokens=0)
     run.records = [*cancellation_records(), cap]
+    run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
     assert result.status == expected, result.summary
     assert result.metrics["reasoning_budget_exhausted"] == 1

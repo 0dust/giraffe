@@ -668,9 +668,8 @@ const fieldDescriptions={
   test_request_timeout_seconds:{help:'The deadline for a request in this test, in seconds. The suite value is a default, not a ceiling. Leave blank to use the run setting.'},
   test_sustained_seconds:{help:'How long to keep sending sustained traffic before checking whether the server recovers. Shared request and time limits can stop it sooner.'},
   test_metrics_max_age_seconds:{help:'How old a server metric may be before Giraffe treats it as stale. Missing or stale measurements cannot confirm healthy GPU behavior.'},
-  test_backend_verification:{help:'Choose Required to check server logs or traces for proof that cancelled work stopped. It needs a supported runtime and the required logs or traces. A client disconnect alone does not prove the server stopped generation. Choose Off to skip this extra check.'},
-  test_server_log:{help:'Path on the machine running Giraffe to the server log used for cancellation verification. This setting reads existing evidence; it does not turn on server logging.'},
-  test_trace_file:{help:'Path on the machine running Giraffe to the request traces used for backend cancellation verification. Configure server tracing separately before requiring this check.'},
+  test_server_log:{help:'Server stop is always checked. Path on the machine running Giraffe to the Ollama server log that supplies the evidence; Ollama logs show capacity release only, not a native abort. This setting reads existing evidence; it does not turn on server logging. Without evidence, server stop and the Cancellation verdict are Inconclusive.'},
+  test_trace_file:{help:'Server stop is always checked. Path on the machine running Giraffe to the SGLang or vLLM request trace that supplies the evidence: the file written by giraffe sglang-traces, or by vLLM started with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler. Giraffe must run on the server\'s machine. Without it, server stop and the Cancellation verdict are Inconclusive, and CI runs with the default --fail-on exit non-zero.'},
   test_cancel_after_ms:{help:'Deliberately cancel a streaming request after this many milliseconds, then check that the service can still answer new requests.'},
   test_deadline_probe_ms:{help:'Give a deliberate test request this short deadline, in milliseconds. Giraffe checks timeout behavior and whether the service recovers afterward.'},
   test_cancel_after_chunks:{help:'Cancel after receiving this many streamed answer chunks. Chunks are pieces sent by the server and can contain more than one token.'},
@@ -1219,7 +1218,6 @@ function checkFieldHelp(check,name,kind='option') {
     context_limit:'Declared server context length, used to size generated questions. This does not change the server.',
     sustained_seconds:'Send load for this long, then check recovery. The run budget can stop load earlier.',
     metrics_max_age_seconds:'Older server measurements are reported as stale.',
-    backend_verification:'Required needs supported server logs or traces to prove cancelled work stopped.',
     server_log:'Path on the Giraffe machine to supported server logs.',trace_file:'Path on the Giraffe machine to supported request traces.',
     cancel_after_ms:'Cancel the streaming probe after this delay.',deadline_probe_ms:'Intentionally time out a probe after this delay.',
     cancel_after_chunks:'For server verification, wait for this many answer chunks before cancelling.',
@@ -1314,8 +1312,8 @@ function renderTestCard(check,config) {
   const guide=checkGuide[check.id],selected=config.checks?.includes(check.id),custom=Object.keys(config.test_options?.[check.id] || {}).length>0;
   const warningsVisible=selected||state.openTest===check.id;
   const ownQuestions=check.id==='correctness'&&config.request_source==='request_pack';
-  const optionLabels={samples:'Sample requests',concurrency:'Concurrent requests',context_limit:'Context length (tokens)',max_output_tokens:'Output cap (tokens)',request_timeout_seconds:'Request timeout (seconds)',sustained_seconds:'Load duration (seconds)',metrics_max_age_seconds:'Metric freshness (seconds)',backend_verification:'Verify server cancellation',server_log:'Server log path',trace_file:'Trace file path',cancel_after_ms:'Cancel after (ms)',deadline_probe_ms:'Probe deadline (ms)',cancel_after_chunks:'Chunks before cancellation',cleanup_seconds:'Cleanup wait (seconds)',trace_wait_seconds:'Trace wait (seconds)'};
-  const advancedOptions=new Set(['backend_verification','server_log','trace_file','cancel_after_chunks','cleanup_seconds','trace_wait_seconds']);
+  const optionLabels={samples:'Sample requests',concurrency:'Concurrent requests',context_limit:'Context length (tokens)',max_output_tokens:'Output cap (tokens)',request_timeout_seconds:'Request timeout (seconds)',sustained_seconds:'Load duration (seconds)',metrics_max_age_seconds:'Metric freshness (seconds)',server_log:'Server log path',trace_file:'Trace file path',cancel_after_ms:'Cancel after (ms)',deadline_probe_ms:'Probe deadline (ms)',cancel_after_chunks:'Chunks before cancellation',cleanup_seconds:'Cleanup wait (seconds)',trace_wait_seconds:'Trace wait (seconds)'};
+  const advancedOptions=new Set(['server_log','trace_file','cancel_after_chunks','cleanup_seconds','trace_wait_seconds']);
   const runOptions=new Set();
   const correctnessLabels={samples:'Minimum requests',concurrency:'Maximum requests in progress',request_timeout_seconds:'Timeout per request (seconds)',max_output_tokens:'Output token limit'};
   const option=name=>{let markup=schemaField(`test_${check.id}_${name}`,optionValue(config,check,name),state.bootstrap.option_schema.properties[name],{label:check.id==='correctness'?correctnessLabels[name]:optionLabels[name] || human(name),helpKey:`test_${name}`,help:checkFieldHelp(check,name),hint:checkFieldHint(check,config,name),placeholder:'Use default',includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name)});if(check.id==='first_output'&&config.checks.includes('serving')&&config.test_options?.serving?.[name]!=null)markup=markup.replace('autocomplete="off"','autocomplete="off" readonly');return markCheckHint(markup,check,name,'option');};
@@ -2737,7 +2735,7 @@ function planTargetCounts(counts) {
 }
 function planRowCount(row) {
   if(row.users!=null&&row.configured_seconds!=null)return `${counted(row.users,'user')} for ${number(row.configured_seconds)} seconds per endpoint`;
-  if(row.target_request_counts)return Object.entries(row.target_request_counts).map(([target,count])=>`${target}: ${counted(count,'request')}`).join(' · ');
+  if(row.target_request_counts)return Object.entries(row.target_request_counts).map(([target,count])=>`${target}: ${count==null?'adaptive':counted(count,'request')}`).join(' · ');
   if(row.id==='scale_down')return `Up to ${counted(row.effective_request_upper_bound??row.max_requests,'request')} on ${row.target}`;
   return row.requests_per_target==null?`Request count is adaptive per endpoint${row.estimated_requests_per_target!=null?` · about ${counted(row.estimated_requests_per_target,'request')} (estimate, ${row.estimate_source||'from your last run'})`:''}`:`${row.kind==='estimate'?'About ':row.kind==='bounded'?'Up to ':''}${counted(row.requests_per_target,'request')} per endpoint`;
 }
@@ -2774,7 +2772,8 @@ function checkPlanCount(group,config,plan) {
   if(group.id==='multi_user')return `Completion-driven requests per endpoint · ${counted(group.rows.length,'user level')}`;
   const scale=group.rows.find(row=>row.id==='scale_down');
   if(scale)return `Up to ${counted(scale.effective_request_upper_bound??scale.max_requests,'request')} on ${scale.target} · up to ${number(scale.effective_duration_upper_bound??scale.max_duration_seconds)} seconds`;
-  if(group.rows.some(row=>row.requests_per_target==null&&!row.target_request_counts))return 'Request count is adaptive per endpoint';
+  // A target missing from target_request_counts, or null there, is adaptive: never counted as zero.
+  if(group.rows.some(row=>row.requests_per_target==null&&(!row.target_request_counts||(config.targets||[]).some((target,index)=>row.target_request_counts[target.name||`Endpoint ${index+1}`]==null))))return 'Request count is adaptive per endpoint';
   const targets=[...new Set([...(config.targets||[]).map((target,index)=>target.name||`Endpoint ${index+1}`),...group.rows.flatMap(row=>Object.keys(row.target_request_counts||{}))])];
   const counts=targets.map(target=>[target,group.rows.reduce((sum,row)=>sum+(row.target_request_counts?row.target_request_counts[target]||0:row.requests_per_target||0),0)]);
   if(!counts.some(([,count])=>count))return group.id==='gpu'?'No inference requests · observes metrics':group.shared.length?'Shared requests · no additional requests':'No planned inference requests';

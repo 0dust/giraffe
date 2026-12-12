@@ -72,7 +72,6 @@ BASELINE_REASON_CODES: Final = {
     "request_pack_differs": BASELINE_NOT_COMPARABLE,
     "judge_incomplete": BASELINE_UNKNOWN,
     "multi_user_policy_differs": BASELINE_NOT_COMPARABLE,
-    "cancellation_grading_differs": BASELINE_NOT_COMPARABLE,
     "fixture_pack_differs": BASELINE_NOT_COMPARABLE,
     "target_absent": BASELINE_NOT_COMPARABLE,
     "gateway_access_settings_differs": BASELINE_NOT_COMPARABLE,

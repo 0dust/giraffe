@@ -12,18 +12,26 @@ from giraffe.sglang_traces import TraceTail
 from giraffe.caps import MAX_OLLAMA_HEADER_BYTES
 
 
+ISOLATION_PREREQUISITE = "Ollama needs the target to declare deployment.serving parallelism: 1 and exclusive: true"
+
+
+def isolation_declared(target) -> bool:
+    """The target's config declares an isolated single-slot Ollama; ``server_stop_blocker`` reads it."""
+    serving = target.deployment.serving
+    return serving.get("parallelism") == 1 and serving.get("exclusive") is True
+
+
 class OllamaLogTail(TraceTail):
+    """The log's own content must show one native slot on this target's port; config declarations are the blocker's."""
+
     def __init__(self, path, target):
         super().__init__(path)
         with self.path.open("rb") as source:
             header = source.read(min(self.offset, MAX_OLLAMA_HEADER_BYTES)).decode(errors="replace")
         port = urlsplit(target.url).port or 80
         parallelism = re.findall(r"\bmsg=load\b.*\bOperation:commit\b.*\bParallel:(\d+)\b", header)
-        if (not parallelism or any(value != "1" for value in parallelism)
-                or f"127.0.0.1:{port}" not in header
-                or target.deployment.serving.get("parallelism") != 1
-                or target.deployment.serving.get("exclusive") is not True):
-            raise ValueError("Ollama requires native single-slot startup logs, parallelism=1 and exclusive=true")
+        if not parallelism or any(value != "1" for value in parallelism) or f"127.0.0.1:{port}" not in header:
+            raise ValueError("Ollama requires native single-slot startup logs (Parallel:1) for this target's port")
 
     def decode(self, lines):
         rows = []

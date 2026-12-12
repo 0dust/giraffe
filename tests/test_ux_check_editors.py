@@ -196,6 +196,19 @@ updateCheckFieldHints(config);assert.equal(node.textContent,'Using run default: 
 """)
 
 
+def test_cancellation_editor_has_no_server_verification_switch():
+    # Server stop is always checked (issue #222): only the evidence paths remain as settings.
+    browser_logic(r"""
+const cancel=bootstrap.checks.find(x=>x.id==='cancellation');
+assert.ok(!cancel.option_fields.includes('backend_verification'));
+const markup=renderTestCard(cancel,config);
+assert.doesNotMatch(markup,/backend_verification|Verify server cancellation/);
+assert.match(markup,/name="test_cancellation_trace_file"/);
+assert.match(markup,/name="test_cancellation_server_log"/);
+assert.match(checkFieldHelp(cancel,'trace_file'),/Server stop is always checked/);
+""")
+
+
 def test_default_check_editor_keeps_only_actionable_copy_and_live_reset():
     browser_logic(r"""
 const check=bootstrap.checks.find(x=>x.id==='correctness');config.checks=['correctness'];

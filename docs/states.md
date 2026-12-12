@@ -113,7 +113,6 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `request_pack_differs` | `not_comparable` | Request pack identity differs. |
 | `judge_incomplete` | `unknown` | Judge results are incomplete. |
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
-| `cancellation_grading_differs` | `not_comparable` | Cancellation verdict definitions differ. |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |

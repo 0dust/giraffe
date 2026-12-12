@@ -511,13 +511,12 @@ switch ({json.dumps(scenario)}) {{
   case 'cancellation': {{
     values.delete('check');values.append('check','cancellation');
     values.set('test_mode_cancellation','custom');
-    values.set('test_cancellation_backend_verification','required');
     values.set('test_cancellation_trace_file','/tmp/sglang traces.jsonl');
     values.set('test_cancellation_cleanup_seconds','1');
     const result=build();
     assert.equal(result.test_options.cancellation.trace_file,'/tmp/sglang traces.jsonl');
     assert.equal(result.test_options.cancellation.cleanup_seconds,1);
-    assert.equal(result.test_options.cancellation.backend_verification,'required');
+    assert.equal(Object.hasOwn(result.test_options.cancellation,'backend_verification'),false);
     const again=configureTests(result,valuesFor(result),checks);
     assert.deepEqual(again.test_options.cancellation,result.test_options.cancellation);
     break;
@@ -1388,6 +1387,13 @@ def test_cancellation_ui_renders_independent_verdicts(server_status, answer_stat
     if not node:
         pytest.skip("Node is needed to execute browser rendering")
     outcomes = {
+        "client_cancelled": {"title": "Cancellation — verify client cancelled", "status": "inconclusive",
+                             "summary": "Reply finished before cancellation could be exercised.",
+                             "cancelled": 0, "attempted": 1, "cancel_after_chunks": 5},
+        "output_limits": {"title": "Cancellation — verify output cap and stop sequence", "status": "pass",
+                          "summary": "Limits held", "output_cap": "pass", "stop_sequence": "pass", "failed_requests": 0},
+        "followup": {"title": "Cancellation — verify follow-up", "status": "fail",
+                     "summary": "Follow-ups failed", "completed": 1, "attempted": 2},
         "server_stopped": {"title": "Cancellation — verify server stopped", "status": server_status,
                            "summary": "Native evidence only", "verified": 3, "attempted": 3},
         "answer": {"title": "Cancellation — verify answer", "status": answer_status,
@@ -1406,14 +1412,31 @@ const check={{id:'cancellation',title:'Limits and cancellation',status:'fail',re
 const report={{manifest:{{config:{{}}}},requests:[]}};
 const markup=renderCheck(check,report);
 const sections=[...markup.matchAll(/<section class="check-detail-head"[\\s\\S]*?<\\/section>/g)].map(x=>x[0]);
-assert.equal(sections.length,2);
-assert.ok(sections[0].includes(outcomes.server_stopped.title));
-assert.ok(sections[0].includes('class="status '+outcomes.server_stopped.status+'"'));
-assert.ok(sections[1].includes(outcomes.answer.title));
-assert.ok(sections[1].includes('class="status '+outcomes.answer.status+'"'));
+const sectionOrder=['client_cancelled','output_limits','followup','server_stopped','answer'];
+assert.equal(sections.length,sectionOrder.length);
+sectionOrder.forEach((key,i)=>{{
+  assert.ok(sections[i].includes(outcomes[key].title),key);
+  assert.ok(sections[i].includes('class="status '+outcomes[key].status+'"'),key);
+  assert.ok(sections[i].includes(outcomes[key].summary),key);
+}});
+assert.ok(sections[0].includes('0 / 1 cancelled after 5 chunks'));
+assert.ok(sections[1].includes('Output cap pass · stop sequence pass'));
+assert.ok(sections[2].includes('1 / 2 follow-ups completed'));
+assert.ok(sections[3].includes('3 / 3 native aborts verified'));
+assert.ok(sections[4].includes('2 / 3 answers correct'));
+// No probe ran, so there is no backend evidence panel or notice to show.
+assert.doesNotMatch(markup,/Backend evidence|Physical device memory reclamation/);
+const probed=renderCheck({{...check,metrics:{{...check.metrics,backend_cancellation:{{status:'pass',attempted:1,verified:1,runtime:'vllm',probes:[{{status:'pass'}}],cleanup_seconds:5,summary:'Every probe aborted.',followup_summary:'Follow-up did not fit.'}}}}}},report);
+assert.match(probed,/Backend evidence/);assert.match(probed,/vllm · 1 \\/ 1 probes verified/);
+// Server stop wording first; the unsent follow-up is its own sentence (PR 332 round 2).
+assert.match(probed,/Every probe aborted\\. Follow-up did not fit\\. Physical device memory reclamation/);
 assert.ok(keyMetric(check).includes('Server stopped:'));
 assert.ok(keyMetric(check).includes('Answer:'));
 assert.match(renderCancellationResults({{}}),/older report/);
+// A report saved before client/output/follow-up results existed shows the rerun notice, not an error.
+const older={{...check,metrics:{{cancellation_results:{{server_stopped:outcomes.server_stopped,answer:outcomes.answer}}}}}};
+assert.match(renderCheck(older,report),/This older report has no separate client.*Rerun Limits and cancellation/);
+assert.ok(keyMetric(older).includes('Server stopped:'));
 `);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)

@@ -82,6 +82,30 @@ its follow-up (`limits.backend_cancel`, `limits.backend_cancel.followup`, former
 `max_output_tokens` lets a reasoning model stream before the probe is cancelled. A larger allowance does not force a longer answer
 and still needs room alongside the prompt in the model's context window.
 
+### Server stop evidence
+
+Selecting Cancellation always checks whether the server stopped the cancelled request.
+A client disconnect alone cannot show that, so Giraffe reads the server's own record of
+the request. It needs Giraffe on the server's machine (a `localhost` URL), a declared
+engine (`metrics_profile` or deployment runtime) and that engine's evidence:
+
+- **vLLM:** start vLLM with `--scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler`,
+  Giraffe installed in the server's Python environment, `GIRAFFE_TRACE_FILE` (an existing
+  file) and `GIRAFFE_TRACE_MODEL` (the served model name); set
+  `test_options.cancellation.trace_file` to that file.
+- **SGLang:** run `giraffe sglang-traces --output FILE` (the `sglang-tracing` extra) with
+  SGLang exporting OTLP traces to `127.0.0.1:4318`; set `test_options.cancellation.trace_file`
+  to `FILE`.
+- **Ollama:** `test_options.cancellation.server_log` shows capacity release only, not a
+  native abort, so server stop stays inconclusive. It also needs the target to declare
+  `deployment.serving` `parallelism: 1` and `exclusive: true`; without them no probe is sent.
+
+Other engines report no per-request termination. Without this evidence no extra request is
+sent, server stop is **inconclusive** with the reason, and so is the Cancellation verdict;
+with the default `--fail-on inconclusive` a CI run then exits non-zero. A reply that
+finishes before the cancellation trigger (`cancel_after_chunks`, default 5 generated
+chunks) is also inconclusive: "Reply finished before cancellation could be exercised."
+
 ### Reasoning models
 
 YAML `request_options` are defaults for ordinary requests: a fixture or request-pack
