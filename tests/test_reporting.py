@@ -721,22 +721,38 @@ def test_legacy_rate_reports_are_incomparable_with_new_generation_metrics():
     assert "Report schema versions differ." in result.baseline["targets"][0]["reasons"]
 
 
-@pytest.mark.parametrize("verification,expected", [("required", "inconclusive"), ("off", "pass")])
-def test_legacy_cancellation_grading_cannot_claim_a_server_stop_regression(verification, expected):
+@pytest.mark.parametrize("verification", ["required", "off"])
+@pytest.mark.parametrize("current_row,previous_row", [
+    ("followup", "answer"), (None, "answer"), ("followup", None),
+    ("answer", "answer"), ("followup", "followup"),
+])
+def test_cancellation_comparison_requires_matching_grading(verification, current_row, previous_row):
     current, previous = make_report(), make_report("baseline")
-    for report in (current, previous):
+    for report, row in ((current, current_row), (previous, previous_row)):
+        report.manifest["config"]["checks"] = ["cancellation"]
         report.manifest["config"]["test_options"] = {"cancellation": {"backend_verification": verification}}
-        report.checks.append(CheckResult(id="cancellation", target="local",
-            title="Limits and cancellation", status="pass", summary="Recorded evidence"))
-    # The baseline graded answers into the check (no follow-up row); the current run grades them separately.
-    previous.checks[-1].metrics["cancellation_results"] = {"server_stopped": {"status": "pass"}, "answer": {"status": "pass"}}
-    current.checks[-1].metrics["cancellation_results"] = {"server_stopped": {"status": "inconclusive"},
-                                                          "followup": {"status": "pass"}}
+        for record in report.requests:
+            record.scenario = "cancellation_probe"
+            record.check_ids = ["cancellation"]
+        # A client error during teardown can block grading after the requests have been recorded.
+        check = CheckResult(id="cancellation", target="local", title="Limits and cancellation",
+                            status="pass" if row else "blocked", summary="Recorded evidence" if row else "Client error",
+                            evidence_ids=[record.id for record in report.requests])
+        if row:
+            check.metrics["cancellation_results"] = {"server_stopped": {"status": "pass"}, row: {"status": "pass"}}
+        report.checks = [check]
     result = compare_baseline(current, previous)
-    assert baseline_check(result).status == expected
-    reasons = result.baseline["targets"][0]["reasons"]
-    assert any("Cancellation verdict definitions differ" in reason and "follow-up grading" in reason
-               for reason in reasons) == (verification == "required")
+    if verification == "off" or current_row == previous_row:
+        assert baseline_check(result).status == "pass"
+        return
+    assert baseline_check(result).status == "inconclusive"
+    target = result.baseline["targets"][0]
+    assert not target["comparisons"]
+    reason, = (detail for detail in target["reason_details"] if detail["code"] == "cancellation_grading_differs")
+    if None in (current_row, previous_row):
+        assert "Cancellation grading is missing" in reason["text"]
+    else:
+        assert "Cancellation verdict definitions differ" in reason["text"] and "follow-up grading" in reason["text"]
 
 
 @pytest.mark.parametrize("change,expected", [

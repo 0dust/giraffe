@@ -517,10 +517,19 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                            current, old)
     if any(config.get("test_options", {}).get("cancellation", {}).get("backend_verification") == "required"
            for config in (current_config, old_config)):
-        cancellation_grading = [{check.target: "followup" in check.metrics.get("cancellation_results", {})
-                                 for check in item.checks if check.id == "cancellation"}
-                                for item in (report, baseline)]
-        if cancellation_grading[0] != cancellation_grading[1]:
+        # Only graded targets have a verdict definition. A blocked check can still have request evidence.
+        def cancellation_grading(check):
+            results = check.metrics.get("cancellation_results")
+            return "followup" in results if results else None
+
+        current_grading, old_grading = (
+            {check.target: cancellation_grading(check) for check in run.checks if check.id == "cancellation"}
+            for run in (report, baseline))
+        if (current_grading.keys() != old_grading.keys() or
+                any((grade is None) != (old_grading[target] is None) for target, grade in current_grading.items())):
+            setting_reason("Cancellation grading is missing for one or more targets. Rerun the affected checks.",
+                           "cancellation_grading_differs")
+        elif current_grading != old_grading:
             setting_reason("Cancellation verdict definitions differ; rerun the baseline with separate server-stop and follow-up grading.", "cancellation_grading_differs")
     key = "test_options"
     # Saved drafts and explicit defaults do not change executed work.
