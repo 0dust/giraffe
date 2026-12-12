@@ -261,8 +261,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         values={"repeat_label": REPEAT_LABELS}),
     "context_preparation_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"calibration_code": "str"},
                                                   values={"calibration_code": frozenset({
-                                                      "context_window_exceeded", "tokenizer_unavailable",
-                                                      "input_sizing_unavailable"})}),
+                                                      "context_window_exceeded", "input_sizing_unavailable"})}),
     "context_rejected_below_limit": ReasonSpec(frozenset({FAIL}), required={"rejected_tokens": "int", "context_limit": "int"}),
     "near_limit_recall_missed": ReasonSpec(frozenset({FAIL}), required={"positions": "list[str]"},
                                            values={"positions": frozenset(CONTEXT_POSITIONS)}),
@@ -280,7 +279,9 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "output_cap_exceeded": ReasonSpec(frozenset({FAIL}), optional={"violations": "int"}),
     "stop_ignored": ReasonSpec(frozenset({FAIL})),
     "followup_failed": ReasonSpec(frozenset({FAIL}), optional={"user_id": "str"}),
-    "client_disconnect_not_exercised": ReasonSpec(frozenset({INCONCLUSIVE})),
+    # unexercised: each condition that held, in this order: the client disconnect, the follow-up probes.
+    "client_disconnect_not_exercised": ReasonSpec(frozenset({INCONCLUSIVE}), required={"unexercised": "list[str]"},
+                                                  values={"unexercised": frozenset({"client_disconnect", "followup"})}),
     "stop_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
     "usage_missing": ReasonSpec(frozenset({INCONCLUSIVE}), required={"count": "int"}),
     "followup_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), required={

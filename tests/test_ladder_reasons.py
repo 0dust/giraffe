@@ -614,7 +614,9 @@ def context(*, limit=1000, tokens=900, wrong=(), reject=(), fail=(), drop=(), **
 
 @pytest.mark.parametrize("preparations,params", [
     (None, {}),
-    ([{"status": "unavailable", "reason_code": "tokenizer_unavailable"}], {"calibration_code": "tokenizer_unavailable"}),
+    # The seed value local_tokenizer writes before any outcome is known: not established, so omitted.
+    ([{"status": "unavailable", "reason_code": "tokenizer_unavailable"}], {}),
+    ([{"status": "unavailable", "reason_code": "input_sizing_unavailable"}], {"calibration_code": "input_sizing_unavailable"}),
     ([{"status": "calibrated", "reason_code": None},
       {"status": "unavailable", "reason_code": "context_window_exceeded"}], {"calibration_code": "context_window_exceeded"}),
 ])
@@ -626,6 +628,8 @@ def test_context_preparation_unavailable(preparations, params):
     assert_reasons(check, "context_preparation_unavailable", sentence="Context preparation unavailable: no tokenizer",
                    **params)
     assert check.reasons[0].params == params
+    if not params:
+        assert "calibration_code" not in check.reasons[0].params
 
 
 def test_context_request_failures():
@@ -850,8 +854,8 @@ SPENT = dict(valid=False, output="", finish_reason="length", error_code="reasoni
      "Cancellation failed: output-limit requests failed."),
     (reply("cancellation_probe", **FAILED), "followup_failed", {},
      "Cancellation failed: follow-up requests failed after client cancellation."),
-    (reply("client_cancel", status="completed", valid=True), "client_disconnect_not_exercised", {},
-     "Client disconnect or follow-up inference could not be exercised."),
+    (reply("client_cancel", status="completed", valid=True), "client_disconnect_not_exercised",
+     {"unexercised": ["client_disconnect"]}, "Client disconnect or follow-up inference could not be exercised."),
     (reply("cancellation_probe", **SPENT), "reasoning_budget_exhausted", {"fixture": "followup"},
      "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."),
     (reply("limits.stop.v1", **SPENT), "reasoning_budget_exhausted", {"fixture": "stop"},
@@ -866,6 +870,32 @@ SPENT = dict(valid=False, output="", finish_reason="length", error_code="reasoni
 ])
 def test_cancellation_mechanism_reasons(monkeypatch, client, change, code, params, sentence):
     assert_reasons(suite(monkeypatch, client, "cancellation", change), code, sentence=sentence, **params)
+
+
+def _without_followups(monkeypatch):
+    checks = runner._checks
+
+    def without(run, target, *args, **kwargs):
+        run.records[:] = [r for r in run.records if r.scenario != "cancellation_probe"]
+        return checks(run, target, *args, **kwargs)
+    monkeypatch.setattr(runner, "_checks", without)
+
+
+@pytest.mark.parametrize("disconnect,followup,unexercised", [
+    (True, False, ["client_disconnect"]),
+    (False, True, ["followup"]),
+    (True, True, ["client_disconnect", "followup"]),
+])
+def test_unexercised_cancellation_names_each_condition_that_held(monkeypatch, client, disconnect, followup,
+                                                                 unexercised):
+    if followup:
+        _without_followups(monkeypatch)
+    change = reply("client_cancel", status="completed", valid=True) if disconnect else None
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "inconclusive"
+    assert_reasons(check, "client_disconnect_not_exercised", unexercised=unexercised,
+                   sentence="Client disconnect or follow-up inference could not be exercised.")
+    assert check.reasons[0].params == {"unexercised": unexercised}
 
 
 def test_cancellation_usage_missing_counts_the_requests(monkeypatch, client):

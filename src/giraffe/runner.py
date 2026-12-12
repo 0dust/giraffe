@@ -2752,10 +2752,12 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                        if window.get("end_scrape_fresh") is False else
                        rc.reason("gpu_observation_window_incomplete", window_seconds=float(window["elapsed_seconds"]))]
         elif not records and check_id == "context" and observations.get("context_calibration", {}).get("status") == "unavailable":
-            # The last preparation's code (local_tokenizer / _context_fixtures), when it recorded one.
+            # The last preparation's code (local_tokenizer / _context_fixtures), when a positive branch set it;
+            # tokenizer_unavailable is local_tokenizer's seed, written before any outcome is known, so it is omitted.
             code = (observations["context_calibration"].get("preparations") or [{}])[-1].get("reason_code")
             status, summary, why = ("inconclusive", "Context preparation unavailable: " + observations["context_calibration"]["reason"],
-                                    [rc.reason("context_preparation_unavailable", calibration_code=code) if code
+                                    [rc.reason("context_preparation_unavailable", calibration_code=code)
+                                     if code and code != "tokenizer_unavailable"
                                      else rc.reason("context_preparation_unavailable")])
             metrics.update(calibration=observations["context_calibration"], declared_context_limit=config.context_limit,
                            near_limit_coverage=False, observed_max_input_tokens=None)
@@ -3094,14 +3096,15 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 why = [rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, code) for code, _ in facts]
                 metrics["output_cap_violations"] = bad_caps
                 metrics["failed_limit_requests"] = failed_limits
-            elif not cancelled or not all(r.status == "cancelled" and any(
+            elif unexercised := [*(["client_disconnect"] if not cancelled or not all(r.status == "cancelled" and any(
                                               value is not None and 0 <= value <= (
                                                   r.client_cancelled_ms if r.client_cancelled_ms is not None else r.elapsed_ms)
                                               for value in (r.first_output_ms, r.first_reasoning_ms))
                                               and r.client_cancelled_at_ns is not None and r.finish_reason is None
-                                              and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) or not probes:
+                                              and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) else []),
+                                 *(["followup"] if not probes else [])]:
                 status, summary, cause = "inconclusive", "Client disconnect or follow-up inference could not be exercised.", "not_exercised"
-                why = [rc.reason("client_disconnect_not_exercised")]
+                why = [rc.reason("client_disconnect_not_exercised", unexercised=unexercised)]
             elif any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
                 status, summary, cause = "inconclusive", "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified.", "reasoning_budget"
                 why = [rc.reason("reasoning_budget_exhausted", fixture="followup")]

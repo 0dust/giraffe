@@ -790,6 +790,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "runtime_not_single_slot", "runtime_unconfirmed", "runtime_unrecognized", "runtime_unsupported",
         "single_slot_not_declared", "target_address_not_in_log", "target_not_same_host", "termination_unconfirmed",
         "trace_not_configured", "trace_too_large", "trace_unreadable", "verification_interrupted"]
+    assert snapshot["client_disconnect_not_exercised"] == [["inconclusive"], {"unexercised": "list[str]"}, {}, {
+        "unexercised": ["client_disconnect", "followup"]}]
+    assert snapshot["context_preparation_unavailable"][3] == {"calibration_code": [
+        "context_window_exceeded", "input_sizing_unavailable"]}
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"],
         "missing_checks": "models.CHECK_NAMES"}
