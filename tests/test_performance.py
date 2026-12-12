@@ -15,6 +15,23 @@ def record(identifier="a", start=0, end=1000, **values):
         dispatch_ms=start, completed_ms=end, elapsed_ms=end-start, **values)
 
 
+def point(level=1, pattern="concurrent"):
+    suffix = f"c{level}" if pattern == "concurrent" else "only" if pattern == "bursts" else f"r{level}"
+    return f"load_primary_combinations_short_short_{pattern}_{suffix}"
+
+
+# Cohort of every ``load_record``; delivery level and pattern are windows, not workloads.
+LOAD_COHORT = "load_primary_combinations_short_short:shape=short_short:check=load"
+
+
+def load_record(identifier="a", start=0, end=1000, *, level=1, pattern="concurrent", **values):
+    """A load request as the executor records it: it names the point that admitted it."""
+    name = point(level, pattern)
+    return record(identifier, start=start, end=end, **values).model_copy(update=dict(
+        scenario=name, condition_id=name, check_ids=["load"],
+        load_point={"point_id": name, "shape": "short_short", "pattern": pattern, "level": level}))
+
+
 def report(records, *, config=None, **extra):
     return RunReport(run_id="test", started_at="2026-01-01T00:00:00Z", finished_at="2026-01-01T00:00:05Z",
         overall="inconclusive", manifest={"config": config or {"targets": [{"name": "t"}]}}, requests=records, **extra)
@@ -195,13 +212,13 @@ def test_no_intended_history_invented_from_ceiling_and_zero_window():
 
 
 def test_scope_separates_target_warmup_control_probe_and_stages():
-    records = [record("warm", start=-1000,end=-500),record("a",end=800),record("probe",start=1000,end=2000),record("other")]
+    records = [record("warm", start=-1000,end=-500),load_record("a",end=800),record("probe",start=1000,end=2000),record("other")]
     records[0].scenario="warm"
     records[2].scenario="probe"
     records[3].target="other"
-    value=report(records,observations={"targets":{"t":{"schedule_transitions":[dict(stage_id="send",label="C1",kind="concurrency",start_ms=0,end_ms=500,intended_concurrency=1),dict(stage_id="send.drain",kind="drain",start_ms=500,end_ms=1000,intended_concurrency=0)]}}})
+    value=report(records,observations={"targets":{"t":{"schedule_transitions":[dict(stage_id=point(1),label="C1",kind="concurrency",start_ms=0,end_ms=500,intended_concurrency=1),dict(stage_id=point(1)+".drain",kind="drain",start_ms=500,end_ms=1000,intended_concurrency=0)]}}})
     target=value.performance["targets"][0]
-    assert target["default_cohort"] == "generation"
+    assert target["default_cohort"] == LOAD_COHORT
     assert len(value.performance["targets"]) == 1
     assert [t["target"] for t in value.performance["available_targets"]] == ["t", "other"]
     assert build_performance(value, target="other")["targets"][0]["request_series"][0]["request_id"] == "other"
@@ -285,12 +302,12 @@ def test_old_json_download_derives_performance_without_retaining_text(tmp_path):
 
 
 def test_stage_counts_its_dispatches_through_its_own_drain_once():
-    value = report([record("a",start=0,end=500), record("b",start=250,end=1000)], observations={"targets":{"t":{"schedule_transitions":[
-        {"stage_id":"send","kind":"concurrency","start_ms":0,"end_ms":500,"intended_concurrency":2},
-        {"stage_id":"send.drain","kind":"drain","start_ms":500,"end_ms":1000,"intended_concurrency":0}]}}})
+    value = report([load_record("a",start=0,end=500,level=2), load_record("b",start=250,end=1000,level=2)], observations={"targets":{"t":{"schedule_transitions":[
+        {"stage_id":point(2),"kind":"concurrency","start_ms":0,"end_ms":500,"intended_concurrency":2},
+        {"stage_id":point(2)+".drain","kind":"drain","start_ms":500,"end_ms":1000,"intended_concurrency":0}]}}})
     target=value.performance["targets"][0]
     stage,=[w for w in target["windows"] if w["kind"]=="stage"]
-    assert (stage["id"], stage["end_ms"], stage["sending_end_ms"], stage["schedule_indices"]) == ("stage:0:generation", 1000, 500, [0, 1])
+    assert (stage["id"], stage["end_ms"], stage["sending_end_ms"], stage["schedule_indices"]) == (f"stage:0:{LOAD_COHORT}", 1000, 500, [0, 1])
     metrics=summary(value,window=stage["id"])["metrics"]
     assert metrics["request_throughput"]["value"] == 2
     assert metrics["dispatch_rate"]["value"] == 4
@@ -610,14 +627,14 @@ def staged(records, transitions):
 def test_back_to_back_stages_each_end_at_their_own_drain():
     # Issue 195: a stage is its own dispatches measured through its own drain;
     # the next stage never counts them and there is no separate Drain window.
-    value = staged([record("a", start=0, end=2500), record("b", start=500, end=1500),
-                    record("c", start=3000, end=5500), record("d", start=3500, end=3900)], [
-        dict(stage_id="c1", kind="concurrency", label="C1", start_ms=0, end_ms=1000, intended_concurrency=1),
-        dict(stage_id="c1.drain", kind="drain", start_ms=1000, end_ms=3000, intended_concurrency=0),
-        dict(stage_id="c2", kind="concurrency", label="C2", start_ms=3000, end_ms=4000, intended_concurrency=2),
-        dict(stage_id="c2.drain", kind="drain", start_ms=4000, end_ms=6000, intended_concurrency=0)])
+    value = staged([load_record("a", start=0, end=2500), load_record("b", start=500, end=1500),
+                    load_record("c", start=3000, end=5500, level=2), load_record("d", start=3500, end=3900, level=2)], [
+        dict(stage_id=point(1), kind="concurrency", label="C1", start_ms=0, end_ms=1000, intended_concurrency=1),
+        dict(stage_id=point(1)+".drain", kind="drain", start_ms=1000, end_ms=3000, intended_concurrency=0),
+        dict(stage_id=point(2), kind="concurrency", label="C2", start_ms=3000, end_ms=4000, intended_concurrency=2),
+        dict(stage_id=point(2)+".drain", kind="drain", start_ms=4000, end_ms=6000, intended_concurrency=0)])
     stages = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
-    assert [(w["id"], w["label"], w["end_ms"]) for w in stages] == [("stage:0:generation", "C1", 3000), ("stage:2:generation", "C2", 6000)]
+    assert [(w["id"], w["label"], w["end_ms"]) for w in stages] == [(f"stage:0:{LOAD_COHORT}", "C1", 3000), (f"stage:2:{LOAD_COHORT}", "C2", 6000)]
     assert [w["sending_end_ms"] for w in stages] == [1000, 4000]
     assert "Drain" not in "".join(w["selection_label"] + w["description"] for w in stages)
     assert stages[1]["description"] == "C2 · 1.00 s sending + 2.00 s drain · 2 requests"
@@ -634,12 +651,12 @@ def test_stage_rates_do_not_depend_on_which_side_of_the_cutoff_a_request_finishe
     # A 16th request sent in the stage and cancelled at the drain deadline never
     # completes: it is the stage's work (attempted) but adds no throughput.
     finishes = [2000, 3000, 4000, 5000, late_finish, *(11000 + index*500 for index in range(10))]
-    cancelled = record("r15", start=9600, end=20000).model_copy(update={"status": "cancelled", "valid": False, "completed_ms": None})
-    value = staged([*(record(f"r{index:02}", start=index*600, end=finish, output_tokens=512, input_tokens=64,
-                             completion_tokens=512) for index, finish in enumerate(finishes)), cancelled], [
-        dict(stage_id="c2", kind="concurrency", label="C2", start_ms=0, end_ms=10000, intended_concurrency=2),
-        dict(stage_id="c2.drain", kind="drain", start_ms=10000, end_ms=20000, intended_concurrency=0)])
-    metrics = summary(value, window="stage:0:generation")["metrics"]
+    cancelled = load_record("r15", start=9600, end=20000, level=2).model_copy(update={"status": "cancelled", "valid": False, "completed_ms": None})
+    value = staged([*(load_record(f"r{index:02}", start=index*600, end=finish, level=2, output_tokens=512, input_tokens=64,
+                                  completion_tokens=512) for index, finish in enumerate(finishes)), cancelled], [
+        dict(stage_id=point(2), kind="concurrency", label="C2", start_ms=0, end_ms=10000, intended_concurrency=2),
+        dict(stage_id=point(2)+".drain", kind="drain", start_ms=10000, end_ms=20000, intended_concurrency=0)])
+    metrics = summary(value, window=f"stage:0:{LOAD_COHORT}")["metrics"]
     assert metrics["attempted"]["value"] == 16
     assert metrics["output_throughput"]["value"] == pytest.approx(15*512/20)
     assert metrics["request_throughput"]["value"] == pytest.approx(15/20)
@@ -652,14 +669,14 @@ def test_stage_keeps_requests_it_admitted_that_reached_transport_at_or_after_its
     # the scheduler admitted while sending can be dispatched at or after the
     # sending end. It is still the stage's work; one never sent stays counted as
     # attempted but not dispatched, as in the Load table group.
-    unsent = record("e", start=0, end=0, condition_id="c1").model_copy(update={
+    unsent = load_record("e", start=0, end=0).model_copy(update={
         "dispatch_ms": None, "completed_ms": None, "status": "failed", "valid": False, "not_dispatched": True})
-    value = staged([record("a", start=0, end=400, condition_id="c1", output_tokens=32),
-                    record("b", start=400, end=900, condition_id="c1", output_tokens=32),
-                    record("c", start=1000, end=1500, condition_id="c1", output_tokens=32),
-                    record("d", start=1200, end=2000, condition_id="c1", output_tokens=32), unsent], [
-        dict(stage_id="c1", kind="concurrency", label="C1", start_ms=0, end_ms=1000, intended_concurrency=1),
-        dict(stage_id="c1.drain", kind="drain", start_ms=1000, end_ms=3000, intended_concurrency=0)])
+    value = staged([load_record("a", start=0, end=400, output_tokens=32),
+                    load_record("b", start=400, end=900, output_tokens=32),
+                    load_record("c", start=1000, end=1500, output_tokens=32),
+                    load_record("d", start=1200, end=2000, output_tokens=32), unsent], [
+        dict(stage_id=point(1), kind="concurrency", label="C1", start_ms=0, end_ms=1000, intended_concurrency=1),
+        dict(stage_id=point(1)+".drain", kind="drain", start_ms=1000, end_ms=3000, intended_concurrency=0)])
     stage, = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
     result = summary(value, window=stage["id"])
     metrics = result["metrics"]
@@ -674,10 +691,10 @@ def test_stage_keeps_requests_it_admitted_that_reached_transport_at_or_after_its
 
 def test_stage_whose_requests_all_reached_transport_during_drain_stays_selectable():
     # A burst offered before the cutoff can reach transport only during drain.
-    value = staged([record("a", start=1100, end=1600, condition_id="burst", output_tokens=8),
-                    record("b", start=1200, end=1800, condition_id="burst", output_tokens=8)], [
-        dict(stage_id="burst", kind="arrival_rate", pattern="bursts", start_ms=0, end_ms=1000),
-        dict(stage_id="burst.drain", kind="drain", start_ms=1000, end_ms=2000)])
+    value = staged([load_record("a", start=1100, end=1600, pattern="bursts", output_tokens=8),
+                    load_record("b", start=1200, end=1800, pattern="bursts", output_tokens=8)], [
+        dict(stage_id=point(pattern="bursts"), kind="arrival_rate", pattern="bursts", start_ms=0, end_ms=1000),
+        dict(stage_id=point(pattern="bursts")+".drain", kind="drain", start_ms=1000, end_ms=2000)])
     stage, = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
     assert (stage["request_count"], stage["dispatch_count"], stage["completion_count"]) == (2, 2, 2)
     metrics = summary(value, window=stage["id"])["metrics"]

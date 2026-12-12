@@ -408,7 +408,8 @@ def test_delivery_envelope_counts_known_zero_rates_and_missing_usage(missing_use
 def test_activation_steps_sharing_one_drain_are_one_stage():
     # Issue 195: activation steps emit several sending rows with one stage id and
     # one shared drain. They are one stage from the first step to the drain end;
-    # offers and dispatches count over the sending seconds only.
+    # dispatches count over the sending seconds. The window is one stage id, so
+    # its drops ledger is the whole window ledger, including the unoffered tail.
     report = user_report()
     user_window = report.checks[0].metrics["multi_user"]["windows"][0]
     window_id = "multi_user_5_arrivals"
@@ -430,6 +431,6 @@ def test_activation_steps_sharing_one_drain_are_one_stage():
     metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
     assert metrics["dispatch_rate"]["value"] == pytest.approx(40/8)
     assert metrics["request_throughput"]["value"] == pytest.approx(40/10)
-    assert metrics["drops"]["value"][0]["planned"] == 8
+    assert metrics["drops"]["value"][0]["planned"] == 9
     assert [row["intended_rate_rps"] for row in build_performance(report, window=stage["id"])["targets"][0]
             ["summaries"][stage["id"]]["intended_arrival_rate"]] == [5, 10, 0]

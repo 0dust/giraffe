@@ -260,45 +260,104 @@ def _stage_population(group, window):
     """Requests the scheduler admitted to one stage, dispatched or not.
 
     Transport dispatch follows local preparation, so a request the stage admitted
-    while sending can reach transport at or after its sending end. Stage ids are
-    unique within a run, so ownership is the record's identity. Only a legacy
-    stage id that no record names falls back to dispatch while sending.
+    while sending can reach transport at or after its sending end. Every producer
+    names its stage id in the request identity (load concurrency scenario/point,
+    load arrival point, multi-user window, scale-down condition), and stage ids are
+    unique within a run, so ownership is the record's identity only.
     """
-    if window.get("ownership") == "scheduler":
-        return [r for r in group if str(window["stage_id"]) in _identities([r])]
-    left, right = window["start_ms"], window["sending_end_ms"]
-    return [r for r in group if r.dispatch_ms is not None and left <= r.dispatch_ms < right]
+    return [r for r in group if str(window["stage_id"]) in _identities([r])]
 
 
-def _cohort_schedule(group, all_records, observation):
+def _cohort_schedule(group, observation):
     """Only this workload's sending stages and their recorded drain intervals.
 
-    Unknown legacy stage IDs may be associated by dispatch time, never merely
-    by a long-lived request overlapping somebody else's sending window.
+    A row belongs to the cohort only when a cohort record names its stage id
+    (a drain: its base id). Zero-length rows remain: a named stage whose sending
+    interval is zero is still a stage. Live open rows end at the last observed
+    completion; until one exists after their start they are not yet visible.
     """
-    own_ids, all_ids = _identities(group), _identities(all_records)
+    own_ids = _identities(group)
     checks = {name for row in group for name in row.check_ids}
     indices = []
-    previous_owned = False
     observed_end = _observed_interval(group)[1]
     for index, stage in enumerate(observation.get("schedule_transitions", [])):
         left = stage.get("start_ms")
         right = stage.get("end_ms") if stage.get("end_ms") is not None else observed_end
-        if not _number(left) or not _number(right) or right <= left:
-            previous_owned = False
+        if not _number(left) or not _number(right) or right < left:
             continue
         identifier = str(stage.get("stage_id", ""))
-        base = identifier.removesuffix(".drain")
-        compatible = not stage.get("check_id") or stage["check_id"] in checks
-        if stage.get("kind") == "drain":
-            owned = compatible and (base in own_ids or previous_owned)
-        else:
-            owned = compatible and (identifier in own_ids or
-                (identifier not in all_ids and any(row.dispatch_ms is not None and left <= row.dispatch_ms < right for row in group)))
-        if owned:
+        named = identifier.removesuffix(".drain") if stage.get("kind") == "drain" else identifier
+        if (not stage.get("check_id") or stage["check_id"] in checks) and named in own_ids:
             indices.append(index)
-        previous_owned = owned
     return indices
+
+
+def _cohort_stages(group, indices, stages, observed_end):
+    """The one stage model every consumer reads.
+
+    A stage is the work its scheduler admitted while sending, followed through
+    its own drain. Consecutive sending rows sharing one stage id (multi-user
+    activation steps) are one stage and share one ``<stage_id>.drain``, paired
+    when it starts within 1 ms of the last sending end (multi-user computes its
+    step ends and drain start by different arithmetic). Stages with no admitted
+    request or no sending end yet are skipped.
+    """
+    result = []
+    position = 0
+    while position < len(indices):
+        first = stages[indices[position]]
+        rows, position = [indices[position]], position + 1
+        if first.get("kind") == "drain":
+            continue
+        while (position < len(indices) and stages[indices[position]].get("kind") != "drain"
+               and stages[indices[position]].get("stage_id") == first["stage_id"]):
+            rows.append(indices[position])
+            position += 1
+        sending_rows = list(rows)
+        last = stages[rows[-1]]
+        following = stages[indices[position]] if position < len(indices) else {}
+        drain = (following if following.get("kind") == "drain" and following.get("stage_id") == str(first["stage_id"]) + ".drain"
+                 and (last.get("end_ms") is None or following.get("start_ms") is None or abs(following["start_ms"]-last["end_ms"]) <= 1)
+                 else None)
+        if drain is not None:
+            rows.append(indices[position])
+            position += 1
+        left = first["start_ms"]
+        right = last.get("end_ms") if last.get("end_ms") is not None else observed_end
+        if right is None:
+            continue
+        # Owned requests count even when every one reached transport after sending ended.
+        population = _stage_population(group, {"stage_id": first["stage_id"]})
+        if not population:
+            continue
+        finish = (drain["end_ms"] if drain is not None and drain.get("end_ms") is not None else
+                  max([right, *(row.completed_ms for row in population if row.completed_ms is not None)]))
+        steps = [_stage_label(stages[index]) for index in sending_rows]
+        result.append(dict(rows=rows, sending_rows=sending_rows, stage_id=first["stage_id"], left=left, right=right,
+                           drain=drain, finish=finish, population=population,
+                           label=" → ".join(dict.fromkeys(steps)), steps=steps))
+    return result
+
+
+def _step_labelled(rows):
+    """Schedule-interval copies; a step of a multi-step stage carries its own label.
+
+    Activation steps share the producer's role label, so the chart view would
+    otherwise list two identical entries for one stage.
+    """
+    out = [dict(row) for row in rows]
+    position = 0
+    while position < len(out):
+        end = position + 1
+        if out[position].get("kind") != "drain":
+            while (end < len(out) and out[end].get("kind") != "drain"
+                   and out[end].get("stage_id") == out[position].get("stage_id")):
+                end += 1
+            if end - position > 1:
+                for row in out[position:end]:
+                    row["label"] = _stage_label(row)
+        position = end
+    return out
 
 
 def _stage_label(stage):
@@ -572,9 +631,12 @@ def _window_summary(report, target, window, records, series, observation):
                              ("dispatch_delay", "dispatch_lag_ms", "Dispatch delay"), ("arrival_first_output", "arrival_first_output_ms", "Arrival-to-output latency"),
                              ("arrival_completion", "arrival_elapsed_ms", "Arrival-to-completion latency")):
         dist(key, [getattr(r, field) for r in population], label, source="Recorded client scheduler/request timestamps; not server queue time")
-    transitions = [row for index, row in enumerate(observation.get("schedule_transitions", []))
-                   if index in window.get("schedule_indices", []) and start is not None
-                   and row.get("start_ms", math.inf) < end and (row.get("end_ms") if row.get("end_ms") is not None else end) > start]
+    # Copies only: persisted schedule rows are never relabelled.
+    schedule = observation.get("schedule_transitions", [])
+    owned = [index for index in window.get("schedule_indices", []) if index < len(schedule)]
+    transitions = [row for row in _step_labelled([schedule[index] for index in owned])
+                   if start is not None and row.get("start_ms", math.inf) < end
+                   and (row.get("end_ms") if row.get("end_ms") is not None else end) > start]
     intended = [{**row, "elapsed_s": (max(start, row["start_ms"])-start)/1000,
                  "end_elapsed_s": (min(end, row["end_ms"] if row.get("end_ms") is not None else end)-start)/1000} for row in transitions]
     put("sampled_concurrency", list(dict.fromkeys(row["intended_concurrency"] for row in transitions if row.get("intended_concurrency") is not None and row.get("kind") != "drain")) or None,
@@ -644,15 +706,9 @@ def _bind_existing(report, target, window, records, observation, put):
         delivery = [{key: p.get(key) for key in ("id", "scheduled", "dispatched", "not_sent", "local_drops", "late_drops", "not_offered", "window_reason", "reason", "reason_code")}
                     for p in points]
     elif user_window.get("offer_accounting"):
-        offers = user_window.get("offers")
-        if window["kind"] == "stage" and offers is not None:
-            from .multi_user import _offer_counts
-            left, right = window["start_ms"], window["sending_end_ms"]
-            counts = _offer_counts([offer for offer in offers if offer.get("scheduled_ms") is not None
-                                    and left <= offer["scheduled_ms"] < right])
-        else:
-            counts = user_window["offer_accounting"]
-        delivery = [{"id": cohort, **counts}]
+        # One multi-user window is one stage id, so its stage is the whole window
+        # and uses the window ledger, as a load stage uses its whole point ledger.
+        delivery = [{"id": cohort, **user_window["offer_accounting"]}]
     else:
         delivery = None
     put("drops", delivery, "Local drops / late drops / not offered", "requests", "Existing scoped scheduler ledger; unsent work is not an endpoint error",
@@ -945,11 +1001,9 @@ def _baseline_rows(report, target, window, records, put):
 def _window_catalog(name, records, observation):
     """Cohorts, the default cohort and every selectable window of one target.
 
-    A stage is the work its scheduler admitted while sending, measured through
-    its own drain. Consecutive sending rows sharing one stage id (multi-user
-    activation steps) share one drain and form one stage.
+    Stages come from ``_cohort_stages`` only, so the selector, the full-window
+    overview and the stage summaries agree.
     """
-    known = _identities(records)
     groups = defaultdict(list)
     for record in records:
         groups[_cohort(record)].append(record)
@@ -970,17 +1024,22 @@ def _window_catalog(name, records, observation):
     for descriptor in cohorts:
         cohort, group = descriptor["id"], groups[descriptor["id"]]
         start, end = _observed_interval(group)
-        indices = _cohort_schedule(group, records, observation)
+        indices = _cohort_schedule(group, observation)
         stages = observation.get("schedule_transitions", [])
-        sending = [stages[index] for index in indices if stages[index].get("kind") != "drain"]
+        found = _cohort_stages(group, indices, stages, end)
         count_words = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
-        kinds = {row.get("kind") for row in sending}
-        changes = (f"{count_words.get(len(sending), str(len(sending)))} changing " +
-                   ("concurrency" if kinds == {"concurrency"} else "arrival-rate" if kinds == {"arrival_rate"} else "load") + " stages") if len(sending) > 1 else None
+        kinds = {stages[index].get("kind") for stage in found for index in stage["sending_rows"]}
+        changes = (f"{count_words.get(len(found), str(len(found)))} changing " +
+                   ("concurrency" if kinds == {"concurrency"} else "arrival-rate" if kinds == {"arrival_rate"} else "load") + " stages") if len(found) > 1 else None
+        # The full window spans observed request lifetimes (first dispatch to last
+        # completion); a stage spans its scheduler interval (sending start to drain
+        # end). A single-stage cohort can therefore show different throughput in the
+        # two windows over the same requests. Full windows keep their bounds so
+        # saved baselines stay comparable.
         window = dict(id=f"full:{cohort}", target=name, kind="full", label="Full request window", cohort_id=cohort,
                       workload_label=descriptor["label"], cohort_check=descriptor["check"],
-                      check_ids=sorted(window_check_ids({}, group)), stage_count=len(sending),
-                      stage_labels=[_stage_label(row) for row in sending], stages_description=changes,
+                      check_ids=sorted(window_check_ids({}, group)), stage_count=len(found),
+                      stage_labels=[stage["label"] for stage in found], stages_description=changes,
                       schedule_indices=indices,
                       start_ms=start, end_ms=end, duration_s=(end-start)/1000 if start is not None and end is not None else None,
                       request_count=len(group), dispatch_count=sum(r.dispatch_ms is not None for r in group),
@@ -988,42 +1047,15 @@ def _window_catalog(name, records, observation):
                       population="One comparable workload across its recorded load stages; preparation, shapes, sources and control/probe roles remain separate.")
         _window_labels(window, start)
         windows.append(window)
-        position = 0
-        while position < len(indices):
-            first = stages[indices[position]]
-            rows, position = [indices[position]], position + 1
-            if first.get("kind") == "drain":
-                continue
-            while (position < len(indices) and stages[indices[position]].get("kind") != "drain"
-                   and stages[indices[position]].get("stage_id") == first["stage_id"]):
-                rows.append(indices[position])
-                position += 1
-            last = stages[rows[-1]]
-            following = stages[indices[position]] if position < len(indices) else {}
-            # Multi-user computes its step ends and drain start by different arithmetic.
-            drain = (following if following.get("kind") == "drain" and following.get("stage_id") == first["stage_id"] + ".drain"
-                     and (last.get("end_ms") is None or following.get("start_ms") is None or abs(following["start_ms"]-last["end_ms"]) <= 1)
-                     else None)
-            if drain is not None:
-                rows.append(indices[position])
-                position += 1
-            left = first["start_ms"]
-            right = last.get("end_ms") if last.get("end_ms") is not None else end
-            if right is None:
-                continue
-            # Owned requests count even when every one reached transport after sending ended.
-            ownership = "scheduler" if str(first["stage_id"]) in known else "dispatch_time"
-            population = _stage_population(group, dict(stage_id=str(first["stage_id"]), ownership=ownership,
-                                                       start_ms=left, sending_end_ms=right))
-            if not population:
-                continue
-            finish = (drain["end_ms"] if drain is not None and drain.get("end_ms") is not None else
-                      max([right, *(row.completed_ms for row in population if row.completed_ms is not None)]))
-            item = dict(id=f"stage:{rows[0]}:{cohort}", target=name, kind="stage",
-                label=" → ".join(dict.fromkeys(_stage_label(stages[index]) for index in rows if stages[index].get("kind") != "drain")),
-                workload_label=descriptor["label"], cohort_id=cohort, stage_id=first["stage_id"],
-                cohort_check=descriptor["check"], check_ids=sorted(window_check_ids({}, group)), ownership=ownership,
-                schedule_indices=rows, start_ms=left, sending_end_ms=right, end_ms=finish,
+        # Live runs: a stage appears once its row is closed or a cohort request has
+        # completed after its start; staged multi-user windows (activations, bursts)
+        # write their rows only when the window ends.
+        for stage in found:
+            left, right, finish, population = stage["left"], stage["right"], stage["finish"], stage["population"]
+            item = dict(id=f"stage:{stage['rows'][0]}:{cohort}", target=name, kind="stage", label=stage["label"],
+                workload_label=descriptor["label"], cohort_id=cohort, stage_id=stage["stage_id"],
+                cohort_check=descriptor["check"], check_ids=sorted(window_check_ids({}, group)),
+                schedule_indices=stage["rows"], start_ms=left, sending_end_ms=right, end_ms=finish,
                 duration_s=(finish-left)/1000, sending_s=(right-left)/1000, drain_s=(finish-right)/1000,
                 request_count=len(population), dispatch_count=sum(row.dispatch_ms is not None for row in population),
                 completion_count=sum(row.completed_ms is not None for row in population), includes_startup=False,
