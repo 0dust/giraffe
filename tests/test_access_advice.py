@@ -105,6 +105,13 @@ def test_connection_closed_mid_response():
     assert "it closed the connection mid-response" in text and "loading" not in text
 
 
+@pytest.mark.parametrize("error", ["RemoteProtocolError", "ReadError"])
+def test_reset_before_any_response_keeps_access_wording(error):
+    reset = record(exception_class=error)
+    assert access_failure_cause(reset) is None
+    assert remedy([reset]) == ACCESS + "."
+
+
 def test_404_and_429_rows():
     assert remedy([record(http=404)]) == "check the target URL path and the model name, then rerun."
     assert remedy([record(http=429)]) == "verify the endpoint or gateway request quota, then rerun."

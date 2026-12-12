@@ -3558,7 +3558,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
             "sessions": "complete each configured session mode with at least two overlapping streamed conversations and inspect any wrong recall answers",
             "consistency": "inspect differing answers and token probabilities, verify deterministic serving settings and rerun the same shapes and concurrency levels",
             "tools": "inspect the tool protocol and argument outcomes, enable the server's tool parser and correct the configured tool contract, then rerun",
-        }.get("serving" if check.id == "access" and check.status == "inconclusive" else check.id,
+        }.get("serving" if check.id == "access" and check.status == "inconclusive" and not any(
+            r.status == "failed" and r.http_status is None for r in records) else check.id,
               "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
     return (summary.rstrip(".") + ". To conclude, " + remedy[:1].lower() + remedy[1:].rstrip(".") + "."
             if remedy.strip() else summary)

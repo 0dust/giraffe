@@ -615,7 +615,9 @@ def access_failure_cause(record) -> str | None:
     outcome = request_outcome(record)
     if outcome == "timeout":
         return "timeout" if record.termination_reason in REQUEST_TIMEOUT_REASONS else None
-    if outcome == "failed" and record.exception_class in {"ReadError", "RemoteProtocolError", "WriteError", "CloseError"}:
+    # Without a status no response started (TLS-only server on http://, proxy reset): access wording applies.
+    if outcome == "failed" and record.http_status is not None and record.exception_class in {
+            "ReadError", "RemoteProtocolError", "WriteError", "CloseError"}:
         return "dropped"
     if outcome in {"ok", "cancelled", "not_dispatched", "intentional_stop"} or record.http_status is None:
         return None
