@@ -786,9 +786,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
     assert snapshot["backend_unverified"][3]["backend_cause"] == [
-        "capacity_release_only", "probes_unverified", "runtime_unconfirmed", "runtime_unsupported",
-        "target_not_same_host", "termination_unconfirmed", "trace_not_configured", "trace_unreadable",
-        "verification_interrupted"]
+        "capacity_release_only", "load_record_not_in_log", "probes_incomplete", "probes_unverified",
+        "runtime_not_single_slot", "runtime_unconfirmed", "runtime_unrecognized", "runtime_unsupported",
+        "single_slot_not_declared", "target_address_not_in_log", "target_not_same_host", "termination_unconfirmed",
+        "trace_not_configured", "trace_too_large", "trace_unreadable", "verification_interrupted"]
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"],
         "missing_checks": "models.CHECK_NAMES"}

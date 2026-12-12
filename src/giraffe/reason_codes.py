@@ -288,12 +288,16 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "no_baseline_compare": ReasonSpec(frozenset({INCONCLUSIVE})),
     "no_stream": ReasonSpec(frozenset({INCONCLUSIVE})),
     "backend_failed": ReasonSpec(frozenset({FAIL})),
-    # Set where backend_cancellation decides it; B only for the two runtime/host causes.
+    # Set where backend_cancellation decides it; B only for the three runtime/host causes (runtime_unconfirmed,
+    # runtime_unrecognized, target_not_same_host). The open-failure causes come from TraceUnusable.cause.
     "backend_unverified": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"backend_cause": "str"},
                                      optional={"runtime": "str"}, values={
         "backend_cause": frozenset({"trace_not_configured", "runtime_unsupported", "runtime_unconfirmed",
-                                    "target_not_same_host", "trace_unreadable", "probes_unverified",
-                                    "termination_unconfirmed", "capacity_release_only", "verification_interrupted"}),
+                                    "runtime_unrecognized", "target_not_same_host", "trace_unreadable",
+                                    "trace_too_large", "load_record_not_in_log", "runtime_not_single_slot",
+                                    "target_address_not_in_log", "single_slot_not_declared", "probes_unverified",
+                                    "probes_incomplete", "termination_unconfirmed", "capacity_release_only",
+                                    "verification_interrupted"}),
         "runtime": frozenset({"sglang", "vllm", "ollama", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mlx-lm"})}),
     "server_stop_failed": ReasonSpec(frozenset({FAIL})),
     # recovery.
