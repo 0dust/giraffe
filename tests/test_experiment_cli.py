@@ -1,0 +1,103 @@
+"""Saved analyses in the terminal and as redirected JSON."""
+
+import json
+
+import pytest
+
+from giraffe import states
+from giraffe.cli import main
+from giraffe.cli_parser import load_report
+from giraffe.experiments import compare_pairs
+from giraffe.first_answer import recheck_first_answer
+from tests.test_load_observations import make_report
+from tests.test_runner import client as client
+from tests.test_saved_first_answer import saved_run as saved_run
+
+
+def test_recheck_cli_preserves_evidence_precision_and_saved_verdict(saved_run, capsys):
+    _, _, path = saved_run(retention="none")
+    before = path.read_bytes()
+    args = ["recheck", str(path.parent), "--first-output-ms", "500.0004"]
+
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert "First answer for service" in text
+    assert "Original" in text and "Revised" in text
+    assert "Verdict" in text and "fail" in text and "pass" in text
+    assert text.count("500.0004") >= 3
+
+    assert main([*args, "--target", "service", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "kind": "recheck", "outcome": "success", "exit_code": 0,
+        **recheck_first_answer(load_report(path), target="service", first_output_ms=500.0004),
+    }
+    assert path.read_bytes() == before
+    assert load_report(path).overall == "fail"
+
+
+def test_recheck_cli_errors_explain_unsupported_report_or_limit(saved_run, capsys, tmp_path):
+    _, _, path = saved_run()
+    assert main(["recheck", str(path), "--first-output-ms", "inf", "--json"]) == states.EXIT_CODE_USAGE
+    result = json.loads(capsys.readouterr().out)
+    assert result["kind"] == "recheck" and result["outcome"] == "error"
+    assert "finite positive number" in result["errors"][0]["message"]
+
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text("{}")
+    assert main(["recheck", str(invalid), "--first-output-ms", "600"]) == states.EXIT_CODE_USAGE
+    assert "Choose an original report.json" in capsys.readouterr().err
+
+
+def test_experiment_cli_preserves_orders_deltas_and_invalid_attempts(tmp_path, capsys):
+    def save(run_id, **kwargs):
+        path = tmp_path / f"{run_id}.json"
+        report = make_report(run_id=run_id, **kwargs)
+        report.manifest.update(
+            fixture_pack={"version": "1", "builtin_sha256": "fixed", "workload_fixture_sha256": "a" * 64},
+            effective_traffic=None, load_shape={}, run_location={},
+        )
+        path.write_text(report.model_dump_json())
+        return str(path)
+
+    a1, b1 = save("a1"), save("b1", drain=.25)
+    a2, b2 = save("a2"), save("b2", work=[{"score": None}, {"score": None}])
+    a3 = save("a3")
+    missing = str(tmp_path / "missing.json")
+    pairs = [("AB", a1, b1), ("BA", a2, b2), ("AB", a3, missing)]
+    original = (tmp_path / "a1.json").read_bytes()
+    args = ["experiment", "--target", "local", "--point", "point"]
+    for order, a, b in pairs:
+        args.extend(["--pair", order, a, b])
+
+    assert main(args) == 0
+    text = capsys.readouterr().out
+    assert "Pair 1 (A then B): matched" in text
+    assert "Pair 2 (B then A): matched" in text
+    assert "Pair 3 (A then B): invalid" in text
+    assert "Positive performance differences favor B" in text
+    assert "Total completed output tokens: 20" in text
+    assert "drain seconds 0.25" in text and "observation seconds 1.25" in text
+    assert "correct, timely answers/s -0.4" in " ".join(text.split())
+    assert "Correct, timely answers/s: unavailable" in text
+    assert "Cannot read the saved report" in text
+
+    assert main([*args, "--output-format", "json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "kind": "experiment", "outcome": "success", "exit_code": 0,
+        **compare_pairs(pairs, target="local", point_id="point"),
+    }
+    assert result["pairs"][1]["a"]["run_id"] == "a2"
+    assert result["pairs"][1]["b"]["run_id"] == "b2"
+    assert result["pairs"][1]["deltas"]["correct_work_per_second"] is None
+    assert result["pairs"][2]["deltas"] is None
+    assert (tmp_path / "a1.json").read_bytes() == original
+
+
+@pytest.mark.parametrize("pair", [("other", "a", "b"), ("AB", "a")])
+def test_experiment_cli_rejects_malformed_pair_arguments(pair, capsys):
+    assert main(["experiment", "--target", "local", "--point", "point", "--pair",
+                 *pair, "--json"]) == states.EXIT_CODE_USAGE
+    result = json.loads(capsys.readouterr().out)
+    assert result["kind"] == "experiment" and result["outcome"] == "error"
+    assert "--pair" in result["errors"][0]["message"]

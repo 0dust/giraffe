@@ -12,6 +12,7 @@ from typing import Any
 
 from . import states
 from .pack_results import SERIAL_PASS, repeat_pass_label
+from .response_plan import ResponseBatch, response_batches
 
 
 _SCENARIOS = {
@@ -217,7 +218,9 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
         "backend_cancel", "backend_cancel_control", "backend_cancel_followup"}
     parameters["same_prompt"] = details.get("same_prompt", same)
     if config is not None:
-        if check == "load":
+        if scenario in {"initial", "warm", "generation"} and details.get("request_timeout_seconds") is not None:
+            parameters["request_timeout_seconds"] = details["request_timeout_seconds"]
+        elif check == "load":
             parameters["request_timeout_seconds"] = config.load_test.request_timeout_seconds
         else:
             from .models import CHECK_OPTION_FIELDS
@@ -274,7 +277,8 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
 
 
 
-def planned_conditions(config: Any) -> list[dict[str, Any]]:
+def planned_conditions(config: Any, *,
+                       _response: Mapping[str, ResponseBatch] | None = None) -> list[dict[str, Any]]:
     """Describe configured test cells before execution, without building requests.
 
     IDs come from the same point/scenario constructors as the executors. These
@@ -292,6 +296,7 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
     from .tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
     selected = set(config.checks)
+    response = _response if _response is not None else {batch.scenario: batch for batch in response_batches(config)}
     scenarios: dict[str, dict[str, Any]] = {}
 
     def waiting(condition, planned, kind):
@@ -301,7 +306,9 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
             "not_sent": planned, "reason": None, "request_statuses": {}}
 
     def add(scenario, planned=None, kind="unknown", workload=None):
-        condition = condition_for(scenario, workload, config)
+        batch = response.get(scenario)
+        parameters = {"request_timeout_seconds": batch.request_timeout_seconds} if batch else None
+        condition = condition_for(scenario, workload, config, request_parameters=parameters)
         key = condition["id"]
         if key in scenarios:
             previous = scenarios[key]
@@ -314,7 +321,7 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
     # The request preview already accounts for shared initial work and finite
     # core batches; only rows that actually have a meaningful executor scenario
     # are cells (never check aliases that merely reuse another request).
-    plan = count_plan(config)
+    plan = count_plan(config, _response=response)
     plan_rows = {row["id"]: row for row in plan["rows"]}
     # Preview/catalogue order differs from dispatch order. Match _target first,
     # then workloads.execute; ordering changes metadata only, never execution.

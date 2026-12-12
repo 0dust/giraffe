@@ -1,0 +1,131 @@
+"""Exercise the paired experiment CLI over saved reports from the scored recipe."""
+
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+import yaml
+
+from giraffe.cli import main
+from tests.sim_endpoint import SimEndpoint
+from tests.virtual_clock import run_virtual
+
+
+@pytest.fixture
+def save_recipe_report(monkeypatch, tmp_path):
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    pack = examples.parent / "docs" / "experiments" / "support-pack.json"
+    cases = json.loads(pack.read_text())["cases"]
+    answers = {
+        case["messages"][0]["content"]: (
+            json.dumps(case["expected"], separators=(",", ":"))
+            if case["scorer"] == "json" else case["expected"]
+        )
+        for case in cases
+    }
+
+    class SupportEndpoint(SimEndpoint):
+        @staticmethod
+        def _answer(prompt):
+            return answers.get(prompt, SimEndpoint._answer(prompt))
+
+    def simulated_run(coroutine):
+        with monkeypatch.context() as loop_patch:
+            return run_virtual(loop_patch, coroutine, exporter=True)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(asyncio, "run", simulated_run)
+    def save(name, arm, configure=None):
+        chunk_delay = .005 if arm == "off" else .020
+        with SupportEndpoint(first_token_delay=.010, chunk_delay=chunk_delay) as endpoint:
+            config = yaml.safe_load((examples / f"experiments-speculation-{arm}.yaml").read_text())
+            target = config["targets"][0]
+            target.update(url=endpoint.url, model="fake-model",
+                          metrics_url=endpoint.url.removesuffix("/v1") + "/metrics")
+            target["deployment"]["launch_command"][2] = "fake-model"
+            if configure is not None:
+                configure(config)
+            config_path = tmp_path / f"{name}.yaml"
+            config_path.write_text(yaml.safe_dump(config))
+            assert main(["run", "--config", str(config_path), "--request-pack", str(pack),
+                         "--output", name, "--no-html", "--quiet"]) == 0
+            assert (tmp_path / name / "report.json").is_file()
+    return save
+
+
+def test_scored_recipe_compares_saved_aa_ab_and_ba_reports(save_recipe_report, capsys):
+    for name, arm in (
+        ("aa-a", "off"), ("aa-b", "off"),
+        ("ab-a", "off"), ("ab-b", "on"),
+        ("ba-b", "on"), ("ba-a", "off"),
+    ):
+        save_recipe_report(name, arm)
+    capsys.readouterr()
+
+    arguments = ["experiment", "--target", "vllm", "--point",
+                 "load_primary_combinations_short_short_constant_r2",
+                 "--pair", "AB", "aa-a", "aa-b",
+                 "--pair", "AB", "ab-a", "ab-b/report.json",
+                 "--pair", "BA", "ba-a", "ba-b"]
+    assert main([*arguments, "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["summary"]["matched"] == 3
+    assert result["summary"]["invalid"] == 0
+    assert result["summary"]["orders"]["BA"]["matched"] == 1
+    pairs = result["pairs"]
+    assert [pair["order"] for pair in pairs] == ["AB", "AB", "BA"]
+    assert len({pair[side]["run_id"] for pair in pairs for side in ("a", "b")}) == 6
+    for pair in pairs:
+        assert pair["status"] == "matched"
+        assert pair["baseline"]["status"] == "pass"
+        for side in ("a", "b"):
+            observation = pair[side]["observation"]
+            counts = observation["counts"]
+            assert counts["scheduled"] == counts["sent"] == counts["completed"] == 60
+            assert counts["valid"] == counts["scored"] == counts["correct"] == 60
+            assert observation["goodput"]["value"] == pytest.approx(2)
+        assert pair["deltas"]["correct_work_per_second"] == pytest.approx(0)
+    assert pairs[0]["deltas"]["completion_p50_ms"] == pytest.approx(0)
+    assert pairs[0]["deployment_differences"]["launch_comparison"]["settings"] == []
+    for pair in pairs[1:]:
+        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-15)
+        settings = pair["deployment_differences"]["launch_comparison"]["settings"]
+        assert [(item["flag"], item["change"], item["intended"]) for item in settings] == [
+            ("--speculative-config", "added", True)]
+
+    assert main(arguments) == 0
+    rendered = capsys.readouterr().out
+    assert "3 attempted, 3 matched, 0 invalid" in rendered
+    assert "Pair 3 (B then A): matched" in rendered
+    assert "Correct, timely answers/s: 2 (measured, 60 correct answers met the limits)" in rendered
+    assert "Launch setting --speculative-config" in rendered
+    assert "Generation pace (tokens/s)" in rendered
+
+
+@pytest.mark.parametrize("overlapping", [False, True])
+def test_scored_recipe_rejects_changed_same_endpoint_traffic(save_recipe_report, capsys, overlapping):
+    def shorten(config):
+        config["overlap_models"] = overlapping
+        config["load_test"]["schedule"]["duration_seconds"] = 3
+        config["load_test"]["pass_criteria"]["min_valid_responses"] = 4
+
+    def add_peer(config):
+        shorten(config)
+        # In serial mode this peer finishes before the selected target starts.
+        config["targets"].insert(0, {**config["targets"][0], "name": "peer"})
+
+    save_recipe_report("a", "off", shorten)
+    save_recipe_report("b", "off", add_peer)
+    capsys.readouterr()
+
+    assert main(["experiment", "--target", "vllm", "--point",
+                 "load_primary_combinations_short_short_constant_r2",
+                 "--pair", "AB", "a", "b", "--json"]) == 0
+    pair, = json.loads(capsys.readouterr().out)["pairs"]
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is None
+    assert pair["reasons"] == [
+        "Traffic from other targets at the selected endpoint differs before or during the Load window."
+    ]
+    assert pair["a"]["observation"]["counts"]["sent"] == pair["b"]["observation"]["counts"]["sent"] == 6

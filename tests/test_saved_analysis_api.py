@@ -1,0 +1,382 @@
+"""Read-only saved analysis uses the same calculations as the CLI."""
+
+import json
+import shutil
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from giraffe import web
+from giraffe.cli import main
+from giraffe.first_answer import recheck_first_answer
+from tests.test_experiments import _report as load_report_fixture
+from tests.test_runner import client as client
+from tests.test_saved_first_answer import saved_run as saved_run
+
+
+_HTTP_SEND = httpx.Client.send
+
+
+def _browser(root, *, token="analysis-token", authorized=True):
+    return TestClient(
+        web.create_app(root, token=token), base_url="http://localhost:8787",
+        headers={"X-Giraffe-Token": token} if authorized else {},
+    )
+
+
+def _snapshot(root):
+    return {file.relative_to(root): file.read_bytes() for file in root.rglob("*") if file.is_file()}
+
+
+def _saved_load(root, identifier, minute, **options):
+    report = load_report_fixture(identifier, minute, **options)
+    folder = root / identifier
+    folder.mkdir()
+    path = folder / "report.json"
+    path.write_text(report.model_dump_json())
+    return report, path
+
+
+def _pair(a, b, order="AB"):
+    return {"a_id": a, "b_id": b, "order": order}
+
+
+def _experiment(browser, *pairs):
+    return browser.post("/api/experiments", json={"target": "local", "point_id": "point", "pairs": pairs})
+
+
+@pytest.fixture
+def no_endpoint(monkeypatch):
+    def no_async_http(*args, **kwargs):
+        pytest.fail("Saved analysis attempted an inference call")
+
+    def asgi_only(instance, *args, **kwargs):
+        assert isinstance(instance, TestClient), "Saved analysis attempted an inference call"
+        return _HTTP_SEND(instance, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", no_async_http)
+    return lambda: monkeypatch.setattr(httpx.Client, "send", asgi_only)
+
+
+@pytest.mark.parametrize(("limit", "options", "expected"), [
+    (500, {}, "pass"),
+    (None, {}, "pass"),
+    (500, {"max_requests": 3, "samples": 4}, "inconclusive"),
+])
+def test_first_answer_roundtrip_matches_cli_without_writing(saved_run, no_endpoint, tmp_path,
+                                                              capsys, limit, options, expected):
+    _, saved, path = saved_run(original_limit=limit, retention="none", **options)
+    folder = tmp_path / "history"
+    folder.mkdir()
+    path.rename(folder / "report.json")
+    for artifact in ("report.html", "baseline.json", "junit.xml", "summary.md"):
+        (folder / artifact).write_text("original artifact")
+    before = _snapshot(tmp_path)
+    no_endpoint()
+    browser = _browser(tmp_path)
+    route = "/api/runs/history/recheck"
+    response = browser.post(route, json={"target": "service", "first_output_ms": 500.0004})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["run_id"] == saved.run_id
+    assert result["check_id"] == "first_output"
+    assert "caveat" not in result
+    assert result["original"]["limit_ms"] == limit
+    assert result["revised"]["status"] == expected
+    assert result["revised"]["p95_ms"] == 500.0004
+    library = recheck_first_answer(saved, target="service", first_output_ms=500.0004)
+    assert main(["recheck", str(folder), "--first-output-ms", "500.0004", "--target", "service", "--json"]) == 0
+    cli = json.loads(capsys.readouterr().out)
+    for verdict in ("original", "revised"):
+        assert cli[verdict] == library[verdict]
+        assert result[verdict] == {k: v for k, v in library[verdict].items() if k != "evidence_ids"}
+    assert browser.post(route, json={"target": "wrong", "first_output_ms": 100}).status_code == 422
+    assert _snapshot(tmp_path) == before
+
+
+def test_experiments_use_ba_order_and_keep_unavailable_goodput(tmp_path, no_endpoint, capsys):
+    _, b = _saved_load(tmp_path, "b", 0, work=[{"score": None}] * 8)
+    _, a = _saved_load(tmp_path, "a", 1)
+    no_endpoint()
+    before = _snapshot(tmp_path)
+    response = _experiment(_browser(tmp_path), _pair("a", "b", "BA"))
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["summary"]["matched"] == result["summary"]["orders"]["BA"]["matched"] == 1
+    assert main(["experiment", "--target", "local", "--point", "point", "--pair", "BA", str(a), str(b), "--json"]) == 0
+    cli = json.loads(capsys.readouterr().out)
+    [pair], [reference] = result["pairs"], cli["pairs"]
+    assert pair["order"] == reference["order"] == "BA"
+    for key in ("deltas", "group_deltas", "reasons", "warnings", "repeatability"):
+        assert pair[key] == reference[key]
+    assert pair["deltas"]["correct_work_per_second"] is None
+    for side in ("a", "b"):
+        assert pair[side]["run_id"] == reference[side]["run_id"]
+        for item in ("counts", "rates", "coverage", "timing", "goodput"):
+            assert pair[side]["observation"][item] == reference[side]["observation"][item]
+        assert "path" not in pair[side]
+    assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.parametrize("failure", ["bad-delivery", "bad-status", "bad-telemetry", "short", "missing", "foreign",
+                                     "interrupted", "unfinished", "symlink", "folder-symlink"])
+def test_experiment_invalid_sides_keep_later_pairs(tmp_path, failure):
+    for name, minute in (("a", 0), ("c", 2), ("d", 3)):
+        _saved_load(tmp_path, name, minute)
+    bad, path = _saved_load(tmp_path, "b", 1)
+    point = bad.checks[0].metrics["points"][0]
+    if failure == "bad-delivery":
+        point["schedule_overflow"] = "unknown"
+    elif failure == "bad-status":
+        point["status"] = {}
+    elif failure == "bad-telemetry":
+        bad.observations["targets"] = {"local": {"serving_telemetry": {
+            "derived": {"spec_decode_acceptance_ratio": 0.6}}}}
+    elif failure == "short":
+        point.update(cut_short=True, window_reason=(
+            'Stopped. Expected: "PROMPT_QUOTE"; received: "ANSWER_QUOTE". API_KEY=TEST_SENTINEL'))
+    elif failure == "interrupted":
+        bad.observations["interrupted"] = True
+    raw = bad.model_dump(mode="json")
+    if failure == "foreign":
+        raw["schema_version"] = "7"
+    if failure == "unfinished":
+        raw["finished_at"] = " "
+    path.write_text(json.dumps(raw))
+    if failure == "missing":
+        path.unlink()
+    elif failure == "symlink":
+        path.unlink()
+        path.symlink_to(tmp_path / "a" / "report.json")
+    elif failure == "folder-symlink":
+        shutil.rmtree(path.parent)
+        path.parent.symlink_to(tmp_path / "a", target_is_directory=True)
+    browser = _browser(tmp_path)
+    response = _experiment(browser, _pair("a", "b"), _pair("c", "d"))
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["summary"]["attempted"] == 2
+    assert result["summary"]["matched"] == result["summary"]["invalid"] == 1
+    first, second = result["pairs"]
+    assert first["status"] == "invalid" and second["status"] == "matched"
+    assert first["a"]["run_id"] == "a"
+    assert first["deltas"] is None and first["reasons"]
+    if failure == "unfinished":
+        assert first["b"]["run_id"] == "b"
+        recheck = browser.post("/api/runs/b/recheck", json={"target": "local", "first_output_ms": 500})
+        assert recheck.status_code == 422
+        assert "finished" in recheck.json()["detail"]
+    assert all(secret not in response.text for secret in ("PROMPT_QUOTE", "ANSWER_QUOTE", "TEST_SENTINEL", str(tmp_path)))
+
+
+@pytest.mark.parametrize("metadata", [{"state": {}}, {"state": "completed", "events": [None]}])
+def test_malformed_lifecycle_keeps_later_pairs_and_returns_recheck_unavailable(tmp_path, metadata):
+    for index, name in enumerate("abcd"):
+        _saved_load(tmp_path, name, index)
+    (tmp_path / "b" / ".web.json").write_text(json.dumps(metadata))
+    browser = _browser(tmp_path)
+    before = _snapshot(tmp_path)
+    response = browser.post("/api/runs/b/recheck", json={"target": "local", "first_output_ms": 500})
+    assert response.status_code == 404, response.text
+    response = _experiment(browser, _pair("a", "b"), _pair("c", "d"))
+    assert response.status_code == 200, response.text
+    broken, healthy = response.json()["pairs"]
+    assert broken["status"] == "invalid" and healthy["status"] == "matched"
+    assert broken["a"]["run_id"] == "a" and broken["b"]["run_id"] is None
+    assert any("Refresh History" in reason for reason in broken["reasons"])
+    assert _snapshot(tmp_path) == before
+
+
+def test_saved_analysis_skips_live_report_even_if_a_file_exists(tmp_path):
+    for index, name in enumerate("abcd"):
+        _saved_load(tmp_path, name, index)
+    (tmp_path / "b" / ".web.json").write_text('{"state":"running"}')
+    browser = _browser(tmp_path)
+    response = browser.post("/api/runs/b/recheck", json={"target": "local", "first_output_ms": 500})
+    assert response.status_code == 409, response.text
+    response = _experiment(browser, _pair("a", "b"), _pair("c", "d"))
+    assert response.status_code == 200, response.text
+    blocked, intact = response.json()["pairs"]
+    assert blocked["status"] == "invalid" and intact["status"] == "matched"
+    assert any("finish" in reason for reason in blocked["reasons"])
+
+
+def test_saved_run_detail_omits_invalid_correct_count_from_failed_headline(tmp_path):
+    report, path = _saved_load(tmp_path, "a", 0)
+    report.checks[0].status = "fail"
+    report.checks[0].metrics.update(correct=3, scored="8")
+    path.write_text(report.model_dump_json())
+    response = _browser(tmp_path).get("/api/runs/a")
+    assert response.status_code == 200, response.text
+    assert response.json()["report"]["finding"]["headline"].endswith("failed")
+
+
+@pytest.mark.parametrize("multi", [False, True])
+def test_sglang_scheduler_gauges_preserve_rank_values_without_private_labels(tmp_path, multi):
+    from tests.test_sglang_spec_decode import LENGTH, RATE, derived, scrape
+
+    _saved_load(tmp_path, "a", 0)
+    report, b = _saved_load(tmp_path, "b", 1)
+    snapshot = scrape()
+    if multi:
+        snapshot["samples"] += scrape(1, 0, rank="1")["samples"]
+    for sample in snapshot["samples"]:
+        sample["labels"].update(model_name="PRIVATE_MODEL", engine="PRIVATE_ENGINE", pp_rank="PRIVATE_RANK")
+    report.observations["targets"] = {"local": {"serving_telemetry": {
+        "derived": derived(snapshot), "snapshots": [snapshot],
+    }}}
+    b.write_text(report.model_dump_json())
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    assert response.status_code == 200, response.text
+    pair, = response.json()["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["deltas"]["correct_work_per_second"] == 0
+    telemetry = pair["b"]["serving_telemetry"]
+    assert telemetry["scope"] == "server-wide"
+    values = telemetry["metrics"]
+    if multi:
+        assert values[RATE]["value"] == [
+            {"labels": {"tp_rank": "0"}, "acceptance_ratio": .75},
+            {"labels": {"tp_rank": "1"}, "acceptance_ratio": 0.0},
+        ]
+        assert values[LENGTH]["value"] == [
+            {"labels": {"tp_rank": "0"}, "acceptance_length": 2.5},
+            {"labels": {"tp_rank": "1"}, "acceptance_length": 1.0},
+        ]
+    else:
+        assert values[RATE]["value"] == .75
+        assert values[LENGTH]["value"] == 2.5
+    assert "PRIVATE_" not in response.text
+
+
+@pytest.mark.parametrize("failure", ["wrong-series", "counter-series", "boolean-scalar", "boolean-series"])
+def test_invalid_gauge_types_keep_later_pairs(tmp_path, failure):
+    from tests.test_sglang_spec_decode import LENGTH, RATE, derived, scrape
+
+    for index, name in enumerate("acd"):
+        _saved_load(tmp_path, name, index)
+    report, path = _saved_load(tmp_path, "b", 1)
+    snapshot = scrape()
+    snapshot["samples"] += scrape(1, 0, rank="1")["samples"]
+    stats = derived(snapshot)
+    if failure == "wrong-series":
+        stats[RATE]["value"] = stats[LENGTH]["value"]
+    elif failure == "counter-series":
+        stats["spec_decode_drafts"].update(value=stats[LENGTH]["value"], state="measured")
+    elif failure == "boolean-scalar":
+        stats[RATE]["value"] = True
+    else:
+        stats[RATE]["value"][0]["acceptance_ratio"] = True
+    report.observations["targets"] = {"local": {"serving_telemetry": {
+        "derived": stats, "snapshots": [snapshot],
+    }}}
+    path.write_text(report.model_dump_json())
+    response = _experiment(_browser(tmp_path), _pair("a", "b"), _pair("c", "d"))
+    assert response.status_code == 200, response.text
+    broken, intact = response.json()["pairs"]
+    assert broken["status"] == "invalid", broken
+    assert "B: Saved serving telemetry is invalid." in broken["reasons"]
+    assert broken["b"]["observation"] and broken["b"]["serving_telemetry"] is None
+    assert intact["status"] == "matched"
+
+
+def test_experiment_suppresses_paths_and_excerpts_at_start_of_reason(tmp_path):
+    _saved_load(tmp_path, "a", 0)
+    report, path = _saved_load(tmp_path, "b", 1)
+    point = report.checks[0].metrics["points"][0]
+    point["reason"] = "Input unavailable at /Users/PRIVATE_PATH/.cache/my-model.\nCheck the recorded counts."
+    point["groups"][0]["reason"] = 'Expected: "PRIVATE_A"; received: "PRIVATE_B".\nScore coverage was incomplete.'
+    path.write_text(report.model_dump_json())
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    assert response.status_code == 200, response.text
+    pair, = response.json()["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert "Check the recorded counts." in pair["b"]["observation"]["reason"]
+    assert "Score coverage was incomplete." in pair["b"]["observation"]["groups"][0]["reason"]
+    assert "PRIVATE_" not in response.text
+
+
+def test_experiment_includes_sanitized_point_and_group_reasons(tmp_path):
+    _saved_load(tmp_path, "a", 0)
+    report, b = _saved_load(tmp_path, "b", 1)
+    point = report.checks[0].metrics["points"][0]
+    point["reason"] = 'Point reason. Expected: "PRIVATE_EXPECTED"; received: "PRIVATE_ANSWER".'
+    point["groups"][0]["reason"] = 'Group reason. Expected: "PRIVATE_GROUP"; received: "PRIVATE_RESPONSE".'
+    b.write_text(report.model_dump_json())
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    assert response.status_code == 200, response.text
+    pair, = response.json()["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["b"]["observation"]["reason"].startswith("Point reason.")
+    assert pair["b"]["observation"]["groups"][0]["reason"].startswith("Group reason.")
+    assert "PRIVATE_" not in response.text
+
+
+def test_experiment_rejects_all_uses_of_copied_embedded_id(tmp_path):
+    for index, name in enumerate(("a", "b", "c")):
+        _saved_load(tmp_path, name, index)
+    shutil.copytree(tmp_path / "a", tmp_path / "copy-a")
+    response = _experiment(_browser(tmp_path), _pair("a", "b"), _pair("copy-a", "c"))
+    assert response.status_code == 200
+    assert response.json()["summary"]["invalid"] == 2
+    for pair in response.json()["pairs"]:
+        assert pair["a"]["run_id"] == "a"
+        assert any("appears more than once" in reason for reason in pair["reasons"])
+
+
+def test_concurrent_report_replacement_excludes_its_side(tmp_path, monkeypatch):
+    for index, name in enumerate(("a", "b", "c", "d")):
+        _saved_load(tmp_path, name, index)
+    real_read = web._report
+
+    def interrupted_read(path):
+        report = real_read(path)
+        if path.parent.name == "b":
+            path.unlink()
+        return report
+
+    monkeypatch.setattr(web, "_report", interrupted_read)
+    response = _experiment(_browser(tmp_path), _pair("a", "b"), _pair("c", "d"))
+    assert response.status_code == 200, response.text
+    raced, intact = response.json()["pairs"]
+    assert raced["status"] == "invalid"
+    assert raced["b"]["run_id"] is None
+    assert any("Refresh History" in reason for reason in raced["reasons"])
+    assert intact["status"] == "matched"
+
+
+@pytest.fixture
+def web_auto_auth():
+    return False
+
+
+@pytest.mark.parametrize(("route", "body"), [
+    ("/api/runs/missing/recheck", {"target": "local", "first_output_ms": 500}),
+    ("/api/experiments", {"target": "local", "point_id": "point", "pairs": [_pair("a", "b")]}),
+])
+def test_saved_analysis_routes_reuse_local_auth_origin_and_json(tmp_path, route, body):
+    anonymous = _browser(tmp_path, authorized=False)
+    assert anonymous.post(route, json=body).status_code == 401
+    browser = _browser(tmp_path)
+    assert browser.post(route, json=body, headers={"Origin": "http://foreign.invalid"}).status_code == 403
+    assert browser.post(route, content="{}", headers={"Content-Type": "text/plain"}).status_code == 415
+
+
+def test_saved_analysis_checks_request_shapes_and_reader_status(tmp_path):
+    browser = _browser(tmp_path)
+    route = "/api/runs/missing/recheck"
+    for body in ({}, {"target": "local"}, {"target": "local", "first_output_ms": None},
+                 {"target": "local", "first_output_ms": "1"}, {"target": "local", "first_output_ms": True},
+                 {"target": "local", "first_output_ms": 0}, {"target": "local", "min_correctness": 1.1},
+                 {"target": "local", "first_output_ms": 1, "min_correctness": None},
+                 {"target": "local", "min_correctness": 1, "extra": 1}):
+        assert browser.post(route, json=body).status_code == 422, body
+    assert browser.post(route, json={"target": "local", "min_correctness": 0}).status_code == 404
+    for rows in ([], [_pair("../a", "b")], [_pair("/a", "b")], [_pair("a", "b", "CD")],
+                 [{**_pair("a", "b"), "extra": "forbidden"}]):
+        assert _experiment(browser, *rows).status_code == 422, rows
+    folder = tmp_path / "foreign"
+    folder.mkdir()
+    (folder / "report.json").write_text('{"schema_version":"7"}')
+    assert browser.post("/api/runs/foreign/recheck", json={"target": "local", "first_output_ms": 1}).status_code == 410

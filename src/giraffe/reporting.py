@@ -1178,8 +1178,15 @@ def _compare_load_tests(
         return None
 
     def points(value):
-        return {tuple(point.get(name) for name in _LOAD_POINT_FIELDS): point
-                for point in (value or {}).get("points", []) if point.get("pattern") != "interference"}
+        indexed = {}
+        for point in (value or {}).get("points", []):
+            if point.get("pattern") == "interference":
+                continue
+            bursts = point.get("bursts")
+            burst_key = frozenset(bursts.items()) if isinstance(bursts, dict) else bursts
+            key = (*[point.get(name) for name in _LOAD_POINT_FIELDS if name != "bursts"], burst_key)
+            indexed[key] = point
+        return indexed
 
     def incomplete(point):
         for field, message in (("not_run", "test was not run"), ("cut_short", "test was cut short"),
@@ -2824,6 +2831,8 @@ def _retained(report: RunReport) -> RunReport:
         result.baseline = sanitize(result.baseline, bounded=False)
     policy = result.manifest.get("config", {}).get("retention", "failures")
     if policy == "none":
+        from .answer_evaluation import CORRECTNESS_REASSESSMENT_KEY, correctness_reason_text
+
         result.checks = []
         for check in report.checks:
             summary = _without_answer_excerpts(check.summary)
@@ -2835,8 +2844,13 @@ def _retained(report: RunReport) -> RunReport:
                        if _without_answer_excerpts(scenario["summary"]) != scenario["summary"]}
             metrics = ({**check.metrics, "scenarios": {**scenarios, **changed}}
                        if changed else check.metrics)
-            result.checks.append(check.model_copy(update={"summary": summary, "detail": detail, "metrics": metrics})
-                                 if summary != check.summary or detail != check.detail or changed else check)
+            finding = check.finding_summary
+            if finding and CORRECTNESS_REASSESSMENT_KEY in check.metrics:
+                finding = correctness_reason_text(finding, policy)
+            updates = {"summary": summary, "detail": detail, "finding_summary": finding, "metrics": metrics}
+            result.checks.append(check.model_copy(update=updates)
+                                 if summary != check.summary or detail != check.detail or changed
+                                 or finding != check.finding_summary else check)
     failed_evidence = {rid for check in result.checks if check.status in {"fail", "blocked", "inconclusive"}
                        for rid in check.evidence_ids}
     result.requests = []

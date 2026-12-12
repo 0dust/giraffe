@@ -6,6 +6,7 @@ JUnit exports, so they cannot disagree. It holds facts and the one-line finding;
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -210,7 +211,7 @@ def _issue_counts(rows: list[tuple[str, CheckResult]]) -> str:
 
 def _correct_count(check: CheckResult) -> str:
     scored, correct = check.metrics.get("scored"), check.metrics.get("correct")
-    if scored and isinstance(correct, (int, float)) and correct < scored:
+    if type(scored) in (int, float) and type(correct) in (int, float) and 0 <= correct < scored < math.inf:
         return f"{_count(correct)} of {_count(scored)} correct"
     return ""
 

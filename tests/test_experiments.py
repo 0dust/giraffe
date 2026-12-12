@@ -1,0 +1,343 @@
+"""Deterministic paired analysis against saved Load reports."""
+
+import json
+
+import pytest
+
+from giraffe.experiments import compare_pairs
+from giraffe.reporting import compare_baseline
+from giraffe.states import OUTCOME_COUNTING_VERSION
+from giraffe.telemetry import derive_server_metrics
+from tests.test_load_observations import make_report
+
+
+def _report(run_id, minute, **values):
+    report = make_report(run_id=run_id, **values)
+    report.started_at = f"2026-12-12T10:{minute:02}:00+00:00"
+    report.finished_at = f"2026-12-12T10:{minute:02}:05+00:00"
+    report.manifest.update(
+        outcome_counting_version=OUTCOME_COUNTING_VERSION,
+        fixture_pack={"version": "fixture", "workload_fixture_sha256": "a" * 64},
+        run_location={"hostname": "fixture"}, load_shape={},
+    )
+    return report
+
+
+def _save(tmp_path, report):
+    path = tmp_path / f"{report.run_id}.json"
+    path.write_text(report.model_dump_json())
+    return str(path)
+
+
+def _compare(*pairs):
+    return compare_pairs(list(pairs), target="local", point_id="point")
+
+
+def test_identical_repeated_runs_and_reversed_pair(tmp_path):
+    paths = [_save(tmp_path, _report(str(i), i)) for i in range(4)]
+    result = _compare(("AB", paths[0], paths[1]), ("BA", paths[3], paths[2]))
+    assert result["summary"]["matched"] == 2
+    assert result["summary"]["orders"] == {
+        order: {"attempted": 1, "matched": 1, "invalid": 0} for order in ("AB", "BA")
+    }
+    for pair in result["pairs"]:
+        assert pair["status"] == "matched", pair["reasons"]
+        assert pair["baseline"]["point"]["baseline_acceptance"] == "pass"
+        changes = pair["deltas"]
+        assert changes["completed_requests_per_second"] == changes["completion_p95_ms"] == 0
+        assert changes["correct_work_per_second"] == 0
+        assert pair["group_deltas"]["short_short"]["correct_work_per_second"] == 0
+    assert result["pairs"][1]["a"]["run_id"] == "3"
+    assert result["pairs"][1]["b"]["run_id"] == "2"
+    json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize("pattern", ["constant", "bursts"])
+@pytest.mark.parametrize("changed_schedule", [False, True])
+def test_burst_schedule_is_part_of_load_point_identity(tmp_path, pattern, changed_schedule):
+    a, b = (_report(name, minute, pattern=pattern) for minute, name in enumerate("ab"))
+    a_point, b_point = (run.checks[0].metrics["points"][0] for run in (a, b))
+    a_point["bursts"] = {"enabled": True, "size": 2, "first_seconds": 0.0, "gap_seconds": 1.0}
+    b_point["bursts"] = dict(reversed(list(a_point["bursts"].items())))
+    if changed_schedule:
+        b_point["bursts"]["gap_seconds"] = 2.0
+
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    if changed_schedule:
+        assert pair["status"] == "invalid"
+        assert pair["deltas"] is None
+        assert "The selected Load conditions differ." in pair["reasons"]
+    else:
+        assert pair["status"] == "matched", pair["reasons"]
+        assert pair["deltas"]["completed_requests_per_second"] == 0
+
+    target, = compare_baseline(b, a).baseline["targets"]
+    points = target["load_test"]["points"]
+    assert len(points) == (2 if changed_schedule else 1)
+    assert sum(row["baseline"] is not None and row["current"] is not None for row in points) == (
+        0 if changed_schedule else 1
+    )
+
+
+@pytest.mark.parametrize(("malformed", "reason"), [
+    ("finished_at", "The saved report does not record a finished run"),
+    ("status", "Saved Load observations are invalid."),
+])
+def test_invalid_saved_side_keeps_later_pairs(tmp_path, malformed, reason):
+    a, b, c, d = [_report(name, minute) for minute, name in enumerate("abcd")]
+    if malformed == "finished_at":
+        b.finished_at = " "
+    else:
+        b.checks[0].metrics["points"][0]["status"] = {}
+
+    result = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)),
+                      ("AB", _save(tmp_path, c), _save(tmp_path, d)))
+    broken, healthy = result["pairs"]
+    assert broken["status"] == "invalid"
+    assert broken["a"]["observation"] is not None
+    assert broken["b"]["observation"] is None
+    assert broken["deltas"] is None
+    assert f"B: {reason}" in broken["reasons"]
+    assert healthy["status"] == "matched", healthy["reasons"]
+
+
+def test_nonempty_unparseable_timestamps_warn_without_invalidating_pair(tmp_path):
+    a, b = _report("a", 0), _report("b", 1)
+    a.finished_at = "legacy timestamp"
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert "Saved timestamps do not verify the declared order." in pair["warnings"]
+
+
+def test_unfinished_report_still_identifies_a_reused_run(tmp_path):
+    a, b, c = [_report(name, minute) for minute, name in enumerate("abc")]
+    b_path = _save(tmp_path, b)
+    b.finished_at = ""
+    copy = tmp_path / "unfinished-copy.json"
+    copy.write_text(b.model_dump_json())
+    pairs = _compare(("AB", _save(tmp_path, a), b_path),
+                     ("AB", str(copy), _save(tmp_path, c)))["pairs"]
+    assert [pair["status"] for pair in pairs] == ["invalid", "invalid"]
+    assert pairs[1]["a"]["run_id"] == "b"
+    assert all(any("appears more than once" in reason for reason in pair["reasons"]) for pair in pairs)
+
+
+@pytest.mark.parametrize(("peer_timing", "peer_origin", "changed", "matched"), [
+    ("overlapping", "same", "added", False),
+    ("preceding", "same", "added", False),
+    ("subsequent", "same", "added", True),
+    ("preceding", "different", "added", True),
+    ("overlapping", "same", "fixture", False),
+    ("overlapping", "same", "schedule", False),
+    ("overlapping", "same", None, True),
+])
+def test_peer_traffic_before_or_during_the_selected_window(
+    tmp_path, peer_timing, peer_origin, changed, matched
+):
+    a, b = _report("a", 0), _report("b", 1)
+    start = {"preceding": 100, "overlapping": 600, "subsequent": 1600}[peer_timing]
+    for run in (a, b):
+        config = run.manifest["config"]
+        config["overlap_models"] = peer_timing == "overlapping"
+        point, = run.checks[0].metrics["points"]
+        point.update(sending_start_ms=500, sending_end_ms=1500)
+        for row in run.requests:
+            row.dispatch_ms += 500
+            row.completed_ms += 500
+        if run is a and changed == "added":
+            continue
+        target, = config["targets"]
+        peer_url = "http://other.test/v1" if peer_origin == "different" else target["url"]
+        config["targets"].append({**target, "name": "peer", "url": peer_url})
+        peer = run.requests[0]
+        run.requests.append(peer.model_copy(update={
+            "id": "peer-request", "target": "peer", "dispatch_ms": start, "completed_ms": start + 20,
+            "fixture_id": "changed fixture" if run is b and changed == "fixture" else peer.fixture_id,
+            "load_point": {**peer.load_point, "pattern": "constant",
+                           "rate": 4 if run is b and changed == "schedule" else 2},
+        }))
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    if matched:
+        assert pair["status"] == "matched", pair["reasons"]
+    else:
+        assert pair["status"] == "invalid"
+        assert pair["deltas"] is None
+        assert "Traffic from other targets at the selected endpoint differs before or during the Load window." in pair["reasons"]
+
+
+@pytest.mark.parametrize("order", ["AB", "BA"])
+def test_tolerated_slower_b_stays_a_negative_difference(tmp_path, order):
+    a_minute, b_minute = (0, 1) if order == "AB" else (1, 0)
+    a = _report("a", a_minute, work=[{"elapsed_ms": 20}] * 8)
+    b = _report("b", b_minute, work=[{"elapsed_ms": 22}] * 8, drain=0.25)
+    pair, = _compare((order, _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["baseline"]["status"] == "pass"
+    assert pair["deltas"]["completed_requests_per_second"] == pytest.approx(-1.6)
+    assert pair["deltas"]["completion_p50_ms"] == -2
+    assert pair["repeatability"]["window"]["drain_seconds"] == 0.25
+
+
+def test_batching_and_unknown_launch_are_reported_with_observations(tmp_path):
+    def deployment(batch):
+        # The launch operand is redacted in real reports too.
+        return {
+            "fields": {
+                "serving.max_num_seqs": {"reported": {"value": batch, "scope": "server"}},
+                "serving.launch_arguments": {"declared": {"value": ["vllm", "serve", "[redacted]"]}},
+            },
+            "unknown_fields": ["model.revision"],
+            "intended_change": "serving.launch_arguments.--speculative-config",
+        }
+
+    a, b = _report("a", 0), _report("b", 1)
+    for value, batch in ((a, 8), (b, 16)):
+        value.observations["targets"] = {"local": {"deployment": deployment(batch)}}
+    b.observations["targets"]["local"]["serving_telemetry"] = {
+        "derived": {**derive_server_metrics({}),
+                    "spec_decode_acceptance_ratio": {"value": 0.8, "state": "measured"}}
+    }
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    diff = pair["deployment_differences"]
+    assert diff["confounded"]
+    assert diff["unknown_fields"] == ["model.revision"]
+    assert diff["launch_comparison"]["status"] == "unverified"
+    changed, = [row for row in diff["fields"] if row["change"] == "changed"]
+    assert changed["field"] == "serving.max_num_seqs"
+    assert changed["baseline"]["reported"]["value"] == 8
+    assert changed["current"]["reported"]["value"] == 16
+    telemetry = pair["b"]["serving_telemetry"]
+    assert telemetry["scope"] == "server-wide"
+    assert telemetry["metrics"]["spec_decode_acceptance_ratio"]["value"] == 0.8
+
+
+def test_missing_scores_preserve_delivery_and_unavailable_deltas(tmp_path):
+    a = _report("a", 0)
+    b = _report("b", 1, work=[{"score": None}] * 2)
+    result = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))
+    pair, = result["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["deltas"]["completed_requests_per_second"] == 0
+    assert pair["deltas"]["correct_work_per_second"] is None
+    assert pair["deltas"]["correct_fraction"] is None
+    assert pair["b"]["observation"]["goodput"]["state"] == "unavailable"
+    assert result["summary"]["metrics"]["correct_work_per_second"]["pairs"] == 0
+
+
+def test_saved_timing_health_withholds_goodput_delta(tmp_path):
+    work = [{"elapsed_ms": 400, "completed_ms": 400}]
+    a, b = _report("a", 0, work=work), _report("b", 1, work=work)
+    b.observations["client_timing_health"] = {
+        "schema_version": 1,
+        "windows": [{"start_ms": 150, "end_ms": 350, "lag_ms": 150}],
+    }
+    result = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))
+    pair, = result["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["deltas"]["completed_requests_per_second"] == 0
+    assert pair["deltas"]["correct_work_per_second"] is None
+    assert pair["group_deltas"]["short_short"]["correct_work_per_second"] is None
+    assert result["summary"]["metrics"]["correct_work_per_second"]["pairs"] == 0
+
+
+def test_failed_acceptance_can_still_have_matched_delivery(tmp_path):
+    a = _report("a", 0)
+    b = _report("b", 1, work=[{"elapsed_ms": 1100, "completed_ms": 1100}] * 2, drain=0.2)
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["b"]["observation"]["status"] == "fail"
+    assert pair["baseline"]["point"]["acceptance_change"] == "lost"
+    assert pair["deltas"]["correct_work_per_second"] == -2
+
+
+def test_delivery_interruption_and_wrong_order_keep_all_attempts(tmp_path):
+    a = [_save(tmp_path, _report(f"a{i}", i * 2, pattern="constant")) for i in range(3)]
+    short = _report("short", 1, pattern="constant", scheduled=3)
+    interrupted = _report("interrupted", 3, pattern="constant")
+    interrupted.observations["interrupted"] = True
+    healthy = _report("healthy", 5, pattern="constant")
+    result = _compare(("AB", a[0], _save(tmp_path, short)),
+                      ("AB", a[1], _save(tmp_path, interrupted)),
+                      ("BA", a[2], _save(tmp_path, healthy)))
+    assert result["summary"]["invalid"] == 3
+    delivery, stopped, order = result["pairs"]
+    assert any("not fully delivered" in reason for reason in delivery["reasons"])
+    assert any("interrupted" in reason for reason in stopped["reasons"])
+    assert any("declared order" in reason for reason in order["reasons"])
+    assert all(pair["deltas"] is None for pair in result["pairs"])
+
+
+def test_copied_report_or_reused_side_invalidates_all_uses(tmp_path):
+    paths = [_save(tmp_path, _report(str(i), i)) for i in range(6)]
+    copy = tmp_path / "copied.json"
+    copy.write_bytes((tmp_path / "1.json").read_bytes())
+    result = _compare(("AB", paths[0], paths[1]), ("AB", str(copy), paths[2]),
+                      ("AB", paths[3], paths[3]), ("AB", paths[4], paths[5]))
+    assert result["summary"]["invalid"] == 3
+    assert [pair["status"] for pair in result["pairs"]] == ["invalid", "invalid", "invalid", "matched"]
+    for pair, sides in zip(result["pairs"][:3], [("B",), ("A",), ("A", "B")], strict=True):
+        assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None
+        for side in sides:
+            assert any(reason.startswith(side) and "appears more than once" in reason for reason in pair["reasons"])
+
+
+def test_unreadable_or_unmatched_report_keeps_the_other_side(tmp_path):
+    a = _save(tmp_path, _report("a", 0))
+    b = _save(tmp_path, _report("b", 1, point_id="different"))
+    c = _save(tmp_path, _report("c", 2))
+    result = _compare(("AB", a, b), ("AB", c, str(tmp_path / "missing.json")))
+    missing_point, missing_report = result["pairs"]
+    assert [pair["status"] for pair in result["pairs"]] == ["invalid", "invalid"]
+    assert missing_point["b"]["run_id"] == "b"
+    assert missing_report["b"]["run_id"] is None
+    assert all(pair["a"]["observation"] for pair in result["pairs"])
+
+
+def test_changed_timing_definition_blocks_an_otherwise_identical_pair(tmp_path):
+    a, b = _report("a", 0), _report("b", 1)
+    b.manifest["timing_measurement_version"] += 1
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is None
+    assert any("timing measurement" in reason for reason in pair["reasons"])
+
+
+def test_malformed_metadata_cannot_hide_a_later_pair(tmp_path):
+    a, b, c, d = [_report(str(i), i) for i in range(4)]
+    b.manifest["config"] = "invalid saved configuration"
+    result = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)),
+                      ("AB", _save(tmp_path, c), _save(tmp_path, d)))
+    broken, healthy = result["pairs"]
+    assert broken["status"] == "invalid"
+    assert broken["reasons"]
+    assert healthy["status"] == "matched", healthy["reasons"]
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("fixtures", "Requested work differs"),
+    ("criteria", "acceptance criteria differ"),
+])
+def test_same_point_id_is_insufficient_when_actual_work_or_criteria_change(tmp_path, change, reason):
+    a, b = _report("a", 0), _report("b", 1)
+    if change == "fixtures":
+        b.requests[0].fixture_id = "different task"
+    else:
+        b.checks[0].metrics["effective_settings"]["pass_criteria"]["max_completion_ms"] = 900
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is None
+    assert any(reason in item for item in pair["reasons"])
+
+
+def test_unqualified_generation_is_visible_without_a_delta(tmp_path):
+    paced = {"stream": True, "answer_reads": 2, "last_output_ms": 10,
+             "first_read_output_tokens": 1, "last_read_output_tokens": 10}
+    a, b = _report("a", 0, work=[paced] * 2), _report("b", 1, work=[paced] * 2)
+    group, = b.checks[0].metrics["points"][0]["groups"]
+    group["timing_quality"]["status"] = "client_delayed"
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["b"]["observation"]["generation"]["count"] == 2
+    assert pair["deltas"]["generation_p50_tokens_per_second"] is None
+    assert pair["deltas"]["completed_requests_per_second"] == 0
