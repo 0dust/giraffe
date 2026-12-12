@@ -11,6 +11,7 @@ from copy import deepcopy
 from fractions import Fraction
 
 from giraffe import clock
+from giraffe.caps import MAX_SIMULATED_USERS
 from giraffe import concurrent_load
 from giraffe import reason_codes as rc
 from giraffe import states
@@ -68,6 +69,10 @@ def _matched_work_sha256(spec, *, nonce=None):
     return hashlib.sha256(json.dumps({"messages": messages, "options": spec.options,
         "max_tokens": spec.max_tokens, "requested_input_tokens": spec.requested_input_tokens,
         "scorer": spec.scorer, "expected": spec.expected}, sort_keys=True).encode()).hexdigest()
+
+
+# Every id population_plan can assign (one per user up to the level cap): the closed vocabulary of user ids in reasons.
+SIMULATED_USER_IDS = frozenset(f"user-{index + 1:02d}" for index in range(MAX_SIMULATED_USERS))
 
 
 def population_plan(settings):

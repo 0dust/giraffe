@@ -1043,6 +1043,15 @@ def test_verdict_reasons_are_a_closed_snapshot():
     for code in ("near_limit_recall_missed", "near_limit_unverified"):
         assert snapshot[code][3] == {"positions": ["beginning", "end", "middle"]}
     assert "failed_cases" not in snapshot["correctness_below_limit"][2]
+    # Workloads: open configured case lists and per-request ids are counts; user ids are Giraffe's own closed set.
+    assert snapshot["tool_fixture_failed"][1:3] == [{"failed_components": "list[str]", "count": "int"},
+                                                    {"conversation_reasons": "list[str]"}]
+    assert snapshot["tool_coverage_incomplete"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code, param in (("noisy_neighbor_interference_failed", "user_ids"), ("user_criteria_failed", "user_id"),
+                        ("followup_failed", "user_id")):
+        assert snapshot[code][3] == {param: "multi_user.SIMULATED_USER_IDS"}, code
+    from giraffe import caps, multi_user
+    assert multi_user.SIMULATED_USER_IDS == {f"user-{index:02d}" for index in range(1, caps.MAX_SIMULATED_USERS + 1)}
     # Answer-overlay windows (rc.ANSWER_WINDOWS): phase optional on requests_failed, row-local window sets.
     assert snapshot["requests_failed"] == [["fail"], {}, {"phase": "str", "failed": "int", "measured": "int",
                                                           "strict": "bool"}, {"phase": [
@@ -1925,13 +1934,15 @@ def test_constructor_gate_reports_an_aliased_import_and_calls_through_the_alias(
     (lambda: rc.reason("endpoint_unavailable", error_classes={"ConnectError"}), "endpoint_unavailable", {}),
     (lambda: rc.reason("endpoint_unavailable", error_classes="ConnectError"), "endpoint_unavailable", {}),
     (lambda: rc.reason("client_delayed", violations=["r1", "r2"]), "client_delayed", {}),
-    (lambda: rc.reason("followup_failed", user_id="u" * 10_000), "followup_failed", {}),
+    (lambda: rc.reason("strict_consistency_violated", scope="within_level", scenario="u" * 10_000),
+     "strict_consistency_violated", {"scope": "within_level"}),
+    (lambda: rc.reason("followup_failed", user_id="user-33"), "followup_failed", {}),
     (lambda: rc.reason("client_setup_failed", setup_cause="exception text"), "client_setup_failed", {}),
     (lambda: rc.reason("not_dispatched", url="http://x", count=2), "not_dispatched", {"count": 2}),
     (lambda: rc.reason("made_up", count=1), "made_up", {}),
     (lambda: rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, "output_cap", violations=[1]), "output_cap_exceeded", {}),
 ], ids=["outside-vocabulary-item", "repeated-item", "tuple", "set", "str-for-list", "list-for-int",
-        "over-long-str", "outside-vocabulary-str", "undeclared", "unregistered", "mapped"])
+        "over-long-str", "outside-vocabulary-user-id", "outside-vocabulary-str", "undeclared", "unregistered", "mapped"])
 def test_the_constructor_keeps_only_params_its_row_allows(build, code, params, monkeypatch, caplog):
     with pytest.raises(AssertionError, match=re.escape(repr(code))):
         build()
@@ -1951,8 +1962,9 @@ def test_the_constructor_never_changes_its_argument_and_keeps_conforming_params(
     assert built.params["error_classes"] == ["ConnectError"] and built.params["error_classes"] is not given
     caplog.clear()
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
-    longest = rc.reason("followup_failed", user_id="u" * rc.MAX_REASON_STR_CHARS)
-    assert longest.params == {"user_id": "u" * rc.MAX_REASON_STR_CHARS}
+    longest = rc.reason("strict_consistency_violated", scope="within_level", scenario="u" * rc.MAX_REASON_STR_CHARS)
+    assert longest.params == {"scope": "within_level", "scenario": "u" * rc.MAX_REASON_STR_CHARS}
+    assert rc.reason("followup_failed", user_id="user-32").params == {"user_id": "user-32"}
     assert rc.reason("baseline_check_not_covered", missing_checks=["serving", "first_output"]).params == {
         "missing_checks": ["serving", "first_output"]}
     # A list that already conforms is still copied: the reason never shares the caller's list.
