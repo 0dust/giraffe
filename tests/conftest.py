@@ -113,6 +113,10 @@ def giraffe_resource_guard():
         if leaked_threads:
             errors.append("Giraffe threads left running: " + ", ".join(sorted(
                 thread.name for thread in leaked_threads)))
+        # Offer, gateway policy/access and multi-user guards record instead of raising inside workload tasks.
+        violations, states.STRICT_VIOLATIONS[:] = list(states.STRICT_VIOLATIONS), []
+        if violations:
+            errors.append("Undeclared state writes:\n" + "\n".join(dict.fromkeys(violations)))
         if errors:
             pytest.fail("\n".join(errors), pytrace=False)
 

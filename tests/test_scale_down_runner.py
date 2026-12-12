@@ -528,3 +528,48 @@ def test_stale_final_polls_keep_existing_cleanup_boundaries(monkeypatch, stop_at
     assert observed['snapshots'] <= observed['sample_limit'], observed
     if stop_at == 'sample_cap':
         assert observed['snapshots'] == observed['sample_limit'], observed
+
+
+def test_strict_offer_violation_is_recorded_and_run_suite_matches_production(monkeypatch, tmp_path):
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, _strict_offer_violation_run_suite_scenario(monkeypatch, tmp_path))
+
+
+async def _strict_offer_violation_run_suite_scenario(monkeypatch, tmp_path):
+    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
+    import json
+    from giraffe import runner, states, telemetry
+    from tests.strict_helpers import take_violations
+    run, target, _, fixtures, _ = make_run()
+    path = tmp_path / 'fixtures.json'
+    path.write_text(json.dumps([spec.model_dump(by_alias=True) | {'check_ids': ['scale_down']}
+                               for spec in fixtures['custom']]))
+    cfg = run.config.model_copy(update={'custom_fixtures': str(path)})
+    class Client(ObservedClient):
+        def __init__(self, target, config, **kwargs):
+            super().__init__(target, long_seconds=.025)
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *_):
+            pass
+    async def no_metrics(*args, **kwargs):
+        return {'status': 'unavailable', 'samples': [], 'unavailable': []}
+    monkeypatch.setattr(runner, 'LLMClient', Client)
+    monkeypatch.setattr(runner, '_metrics', no_metrics)
+    monkeypatch.setattr(telemetry, 'scrape', no_metrics)
+
+    async def outcome():
+        controls = []
+        report = await runner.run_suite(cfg, on_scale_down_control=controls.append)
+        check, = (check for check in report.checks if check.id == 'scale_down')
+        followups = sum(record.scenario == 'scale_down_followup' for record in report.requests)
+        return check.status, [control.phase for control in controls], followups
+
+    control = await outcome()
+    assert take_violations() == []
+    monkeypatch.setitem(states.OFFER_TRANSITIONS, 'dispatching',
+                        frozenset(states.OFFER_TRANSITIONS['dispatching']) - {'started'})
+    assert await outcome() == control
+    violations = take_violations()
+    assert violations and set(violations) == {"Undeclared offer transition: 'dispatching' -> 'started'"}
+    assert control[1] == ['finished'] and control[2] > 0
