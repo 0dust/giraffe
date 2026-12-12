@@ -231,12 +231,21 @@ revise `started` and cancellation can still revise `cancelled`.
 
 | Value | Meaning | Terminal? | Load-test summary effect |
 | --- | --- | --- | --- |
-| `not_offered` | Initial entry or offer that never dispatched. | Initial and final | Counts in `not_offered` and `not_sent`; if no earlier fail, blocked, client-delay or cut-short reason applies, the point is `inconclusive` with `incomplete_delivery` |
+| `not_offered` | Initial entry or offer that never dispatched. | Initial and final | Counts in its result group's `not_offered` and `not_sent`; if no earlier `blocked`, `fail`, `client_delay` or cut-short reason applies to that group, the group is `inconclusive` with `incomplete_delivery` |
 | `dispatching` | Slot acquired, coroutine not yet entered. | No | Counted as `not_offered` |
 | `started` | Dispatch coroutine entered; transport dispatch is not yet established. | Yes, revisable | Not counted from the ledger; `dispatched` comes from request records |
 | `cancelled` | Dispatch coroutine was cancelled. | Yes, revisable | Not counted from the ledger; the request record's cancellation provenance sets its outcome |
-| `dropped_local` | No immediate local slot. | Yes | Counts in `local_drops` and `not_sent`; same verdict rule as `not_offered` |
-| `dropped_late` | Scheduled arrival missed its lag tolerance. | Yes | Counts in `late_arrivals` and `not_sent`; same verdict rule as `not_offered` |
+| `dropped_local` | No immediate local slot. | Yes | Counts in its result group's `local_drops` and `not_sent`; same group rule as `not_offered` |
+| `dropped_late` | Scheduled arrival missed its lag tolerance. | Yes | Counts in its result group's `late_arrivals` and `not_sent`; same group rule as `not_offered` |
+
+These effects apply per result group. A point takes the worst status among its result
+groups (`fail`, then `blocked`, then `inconclusive`, then `pass`); its `reason` and
+`reason_code` come from the first group, in group order, with that status. A point can
+therefore report another group's reason, for example `insufficient_responses`, while the
+group with dropped offers shows `incomplete_delivery`. A local preparation failure can then
+turn a passing point into `inconclusive` with `not_dispatched`, and an interference
+comparison can change the status and reason; the code then comes from the first group with
+the new status, or is `comparison` if none has it.
 
 Every traffic ledger write is guarded against `OFFER_TRANSITIONS`, including the
 idempotent `not_offered` write. Initialization fills the ledger with `not_offered`.
@@ -252,8 +261,9 @@ idempotent `not_offered` write. Initialization fills the ledger with `not_offere
 
 Tasks cancelled before coroutine entry become `not_offered`. Explicit traffic also
 maps cancellation without a request record to `not_offered`. A normal cancellation
-with a record retains `cancelled`. Load-test point summaries (`load_test.py`) fold
-`dispatching` into `not_offered`; drop counts stay separate.
+with a record retains `cancelled`. Load-test result groups (`load_test.py`) fold
+`dispatching` into `not_offered`; drop counts stay separate. The point sums its groups' `local_drops`,
+`late_arrivals` and `not_sent`, and has no `not_offered` count.
 Offer `started` is not the count of proven endpoint attempts. Request record outcome
 counts retain the independent per-module rules in the request outcome section.
 

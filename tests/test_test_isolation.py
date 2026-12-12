@@ -6,10 +6,10 @@ import pytest
 pytest_plugins = ["pytester"]
 
 
-def guarded_run(pytester, source, *, cleanup=""):
+def guarded_run(pytester, *sources, cleanup="", **modules):
     pytester.makeconftest(Path(__file__).with_name("conftest.py").read_text() + cleanup)
     pytester.makeini("[pytest]\nasyncio_mode = auto\n")
-    pytester.makepyfile(source)
+    pytester.makepyfile(*sources, **modules)
     return pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider", timeout=15)
 
 
@@ -149,3 +149,36 @@ def test_guard_accepts_consumed_strict_violation(pytester):
             assert states.STRICT_VIOLATIONS == []
     """)
     result.assert_outcomes(passed=2)
+
+
+@pytest.mark.parametrize("scope", ["class", "module", "session"])
+def test_guard_reports_wider_fixture_violation_on_the_item_that_ran_it(pytester, scope):
+    # A module's finalizer must not be reported on the next module's clean test. A session
+    # finalizer runs in the last test's teardown, so that case has a single module.
+    later = {} if scope == "session" else {"test_b": "def test_b():\n    pass\n"}
+    result = guarded_run(pytester, test_a=f"""
+        import pytest
+        from giraffe import states
+        @pytest.fixture(scope={scope!r})
+        def late():
+            yield
+            states.check_gateway_access_observation("allow", "new_reason")
+        class TestA:
+            def test_a(self, late):
+                pass
+    """, **later)
+    result.assert_outcomes(passed=1 + len(later), errors=1)
+    result.stdout.fnmatch_lines(["*ERROR at teardown of TestA.test_a*", "*Undeclared state writes*"])
+
+
+def test_guard_keeps_a_teardown_failure_and_its_violations(pytester):
+    result = guarded_run(pytester, """
+        from giraffe import runner, states
+        class FakeClient:
+            pass
+        def test_both():
+            runner.LLMClient = FakeClient
+            states.check_gateway_access_observation("allow", "new_reason")
+    """)
+    result.assert_outcomes(passed=1, errors=1)
+    result.stdout.fnmatch_lines(["*Unrestored runner.LLMClient*", "*Undeclared state writes*", "*new_reason*"])
