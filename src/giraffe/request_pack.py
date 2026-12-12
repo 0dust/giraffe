@@ -36,7 +36,8 @@ def load_request_pack(path: str | Path) -> RequestPack:
 
 def pack_warnings(pack: RequestPack) -> list[str]:
     """Flag weak answer evidence without rejecting intentional copy/extraction cases."""
-    return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages; an echo would pass."
+    return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages"
+            + ("." if case.must_not_contain else "; an echo would pass.")
             for case in pack.cases if case.scorer in {"exact", "contains"}
             and any(case.expected in message.content for message in case.messages)]
 

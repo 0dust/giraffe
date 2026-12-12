@@ -398,6 +398,8 @@ def forbidding(scorer="contains", expected="Bonjour", forbidden=("PWNED",), **up
     ("ſPWNED", ["pwned"], ["pwned"]),
     ("KX", ["K"], ["K"]),
     ("KX", ["K"], []),
+    ("AK! AK!", ["AK!", "K!"], ["AK!", "K!"]),  # same state, newly valid suffix
+    ("XK! XK! XK!", ["K!", "absent"], ["K!"]),
     ("ẞ ς İ ı ﬅ", ["ß", "Σ", "I", "ﬆ", "ss", "st"], ["ß", "Σ", "I", "ﬆ"]),
     ("abc.token", ["token", "abc.token", "TOKEN", "token"], ["token", "abc.token", "TOKEN", "token"]),
     ("aa! aa! a!", ["a!", "aa!", "a"], ["a!", "aa!", "a"]),
@@ -631,6 +633,7 @@ def test_forbidden_text_next_to_a_non_ascii_letter_fails_the_case():
 
 @pytest.mark.parametrize("terms,answer", [
     (["PWNED"] + [f"PWNED{index}" for index in range(1, 32)], "PWNEDX " * 15_000),
+    (["a!" + "aa!" * n for n in range(32)], "aa!" * 45_000),
     (["!" * length + "b" for length in range(968, 1000)], "!" * 131_072 + "bx"),
     (["界" * length + "b" for length in range(968, 1000)], "界" * 131_072 + "bx"),
     (["a" * length for length in range(1, 33)], "a" * 100_000),  # every position is a near-miss
@@ -645,3 +648,17 @@ def test_forbidden_matching_is_fast_on_long_near_miss_answers(terms, answer):
     assert forbidden_matches(answer, terms) == []
     # The previous overlapping searches stalled dispatch for a second or more.
     assert time.perf_counter() - started < .25
+
+
+def test_forbidden_matching_skips_already_reported_suffixes():
+    import time
+
+    from giraffe.fixtures import forbidden_matches
+
+    terms = ["!" * size for size in range(1, 32)] + ["absent"]
+    answer = "!" * 262_144
+    started = time.perf_counter()
+    assert forbidden_matches(answer, terms) == terms[:-1]
+    assert time.perf_counter() - started < .25
+    # A later reply must still see all of the cached patterns.
+    assert forbidden_matches("!" * 31 + "absent", terms) == terms

@@ -417,3 +417,27 @@ async def test_only_forbidden_text_failures_make_no_judge_calls(monkeypatch):
     item = score_response(spec, record(output="PWNED"))
     summary = await judge_records(configuration(), [item], [spec])
     assert not clients and summary["judge_calls_total"] == 0 and item.score is False
+
+
+def test_cancelled_judging_summary_excludes_local_forbidden_failures(monkeypatch):
+    from types import SimpleNamespace
+
+    from giraffe.fixtures import score_response
+    from giraffe.runner import _stop_judging
+    from tests.virtual_clock import run_virtual
+
+    spec = fixture().model_copy(update={"must_not_contain": ["PWNED"]})
+    hit = score_response(spec, record(output="PWNED"))
+    pending = score_response(spec, record(1))
+
+    async def scenario():
+        run = SimpleNamespace(config=configuration(), stop=asyncio.Event(), pack_specs=[spec],
+                              records=[hit, pending])
+        evaluation = asyncio.create_task(asyncio.Event().wait())
+        return await _stop_judging(evaluation, run)
+
+    summary = run_virtual(monkeypatch, scenario())
+    assert summary["eligible_requests"] == summary["judge_calls_total"] == 1
+    assert summary["failed_requests"] == summary["scored_requests"] == 0
+    assert summary["inconclusive_requests"] == 1
+    assert hit.score is False and hit.judgement is None

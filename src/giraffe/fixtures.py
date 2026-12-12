@@ -451,22 +451,37 @@ def forbidden_matches(answer: str, forbidden: list[str]) -> list[str]:
     characters: ``PWNED`` does not match ``PWNEDX`` but does match in ``你好PWNED`` and ``PWNEDß``,
     since a missed match would be a silent pass.
     """
+    if not forbidden:
+        return []
     text = _normalized(answer)
     edges, fallback, matches = _forbidden_patterns(tuple(forbidden))
-    found = set()
+    found: set[int] = set()
+    # Bit n-1 says a suffix of length n starts at a valid ASCII boundary. Keep only
+    # the last term-length window (at most 1,000 bits), never a copy of the reply.
+    window = (1 << max(map(len, forbidden))) - 1
+    starts = 0
+    seen: dict[int, int] = {}
+    previous_word = False
     state = 0
     for end, char in enumerate(text, 1):
+        word = char in _ASCII_WORD
+        starts = ((starts << 1) | (not (previous_word and word))) & window
+        previous_word = word
         key = _case_key(char)
         while state and key not in edges[state]:
             state = fallback[state]
         state = edges[state].get(key, 0)
-        if not matches[state] or (char in _ASCII_WORD and end < len(text) and text[end] in _ASCII_WORD):
+        if not matches[state] or (word and end < len(text) and text[end] in _ASCII_WORD):
             continue
+        # The same state always ends in the same terms. Revisit its suffixes only
+        # when a previously rejected start becomes valid in this reply.
+        checked = seen.get(state, 0)
+        if not starts & ~checked:
+            continue
+        seen[state] = checked | starts
         for index, length in matches[state]:
-            start = end - length
-            if start and text[start - 1] in _ASCII_WORD and text[start] in _ASCII_WORD:
-                continue
-            found.add(index)
+            if starts & (1 << (length - 1)):
+                found.add(index)
         if len(found) == len(forbidden):
             break
     return [term for index, term in enumerate(forbidden) if index in found]

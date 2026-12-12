@@ -3623,7 +3623,7 @@ async def _stop_judging(evaluation, run):
         evaluation.add_done_callback(lambda task: None if task.cancelled() else task.exception())
     judged = {spec.fixture_id for spec in run.pack_specs if spec.scorer == "judge"}
     records = [record for record in run.records if record.fixture_id in judged
-               and request_outcome(record) == "ok"]
+               and not record.forbidden_matches and request_outcome(record) == "ok"]
     votes = [vote for record in records if record.judgement for vote in record.judgement.votes]
     return {"eligible_requests": len(records), "scored_requests": sum(r.score is not None for r in records),
             "passed_requests": sum(r.score is True for r in records),
