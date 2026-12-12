@@ -366,6 +366,16 @@ Answer lengths are observations, not better/worse judgments.
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.
 
+Each target's **Deployment** section, and the CLI comparison, show host-wide RAM
+and swap used (start → peak) for the baseline and current runs. For a local
+target (`localhost` or a loopback address) Giraffe samples the machine it runs
+on about once per second while that target's requests run, on macOS and Linux;
+for a remote target it uses `targets[].host_metrics_url` (node_exporter). RAM
+and swap are compared independently, and a peak difference appears only when
+both runs used the same source, definition and sampling window. Host memory
+counts every process on that host, separately from Giraffe's own memory, and
+never changes the comparison outcome.
+
 **Show** filters measurements by **All measurements**, **With warnings**, or
 **Without warnings**. A result without warnings can still be a regression.
 **How comparison is done**, beside the filter, expands the calculation method.

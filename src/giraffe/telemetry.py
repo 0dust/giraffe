@@ -9,7 +9,7 @@ import math
 import re
 import ssl
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 
 import httpx
@@ -141,8 +141,14 @@ HOST = {
     "node_cpu_seconds_total": ("host_cpu_seconds", "counter", "seconds"),
     "node_memory_MemTotal_bytes": ("host_ram_total", "gauge", "bytes"),
     "node_memory_MemAvailable_bytes": ("host_ram_available", "gauge", "bytes"),
+    "node_memory_SwapTotal_bytes": ("host_swap_total", "gauge", "bytes"),
+    "node_memory_SwapFree_bytes": ("host_swap_free", "gauge", "bytes"),
     "node_uname_info": ("host_identity", "gauge", "info"),
 }
+# Single-series host gauges stay readable when per-CPU counters fill metrics_max_series on
+# many-core hosts. The small per-family allowance keeps a federated exporter under the cap.
+HOST_UNCAPPED_FAMILIES = {"host_ram_total", "host_ram_available", "host_swap_total", "host_swap_free", "host_identity"}
+HOST_UNCAPPED_SERIES = 8
 LINE = re.compile(
     r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+([-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?)(?:\s+(\d+(?:\.\d+)?))?\s*$"
 )
@@ -485,6 +491,7 @@ def parse(body, target, config, *, host=False):
     )
     mapping = HOST if host else profile | GPU
     samples, recognized, truncated_families, invalid_families = [], 0, set(), set()
+    uncapped = Counter()
     lines = body.splitlines()
     passes = (False, True) if mapping.keys() & OPTIONAL_SPEC_DECODE.keys() else (False,)
     for optional in passes:
@@ -509,7 +516,8 @@ def parse(body, target, config, *, host=False):
                 if name in OPTIONAL_SPEC_DECODE:
                     invalid_families.add(family)
                 continue
-            if len(samples) >= config.metrics_max_series:
+            exempt = host and family in HOST_UNCAPPED_FAMILIES and uncapped[family] < HOST_UNCAPPED_SERIES
+            if not exempt and len(samples) - uncapped.total() >= config.metrics_max_series:
                 truncated_families.add(family)
                 continue
             if name in OPTIONAL_SPEC_DECODE:
@@ -551,6 +559,8 @@ def parse(body, target, config, *, host=False):
                     "provenance": "host node_exporter metrics" if host else "runtime-reported metrics",
                 }
             )
+            if exempt:
+                uncapped[family] += 1
     families = {s["family"] for s in samples if not s["stale"]}
     state = (
         states.TELEMETRY_STALE_SAMPLES
@@ -1366,3 +1376,46 @@ def _derive_host(snapshots, configured):
             if not row.get("action"):
                 row["action"] = "Check that node_exporter exposes fresh node_cpu_seconds_total samples; run more requests between scrapes."
     return rows
+
+
+def host_memory_from_snapshots(serving_telemetry):
+    """Host RAM and swap start, peak and end over this target's fresh, label-matched node_exporter scrapes.
+
+    Same record shape and comparison path as the local sampler in ``resources``.
+    """
+    from .resources import HOST_METRICS
+    hosts = [snap["host"] for snap in (serving_telemetry or {}).get("snapshots", [])
+             if isinstance(snap, dict) and isinstance(snap.get("host"), dict)]
+    families = {"ram": ("host_ram_total", "host_ram_available", "linux-memtotal-minus-memavailable"),
+                "swap": ("host_swap_total", "host_swap_free", "linux-swaptotal-minus-swapfree")}
+    labels = sorted({name for host in hosts for name in host.get("reported_host_identities") or []}
+                    or {host["host_identity"] for host in hosts if host.get("host_identity")})
+    periods = sorted({host["collection_period_seconds"] for host in hosts if "collection_period_seconds" in host})
+    elapsed = [host["elapsed_seconds"] for host in hosts if isinstance(host.get("elapsed_seconds"), (int, float))]
+    result = {"scope": "host-wide", "source": "node_exporter",
+              "host": {"label": ", ".join(labels) or "configured host exporter", "os": None},
+              "window": {"definition": "periodic node_exporter scrapes during this target's run",
+                         "interval_seconds": periods[0] if len(periods) == 1 else None,
+                         "elapsed_seconds": max(elapsed) - min(elapsed) if elapsed else None,
+                         "started_at": hosts[0].get("collected_at") if hosts else None,
+                         "finished_at": hosts[-1].get("collected_at") if hosts else None}}
+    for metric in HOST_METRICS:
+        total_family, free_family, definition = families[metric]
+        readings = []
+        for host in hosts:
+            fresh = _fresh_families(host, [total_family, free_family])
+            if not fresh or fresh[total_family].keys() != fresh[free_family].keys():
+                continue
+            if not all(0 <= fresh[free_family][key] <= value for key, value in fresh[total_family].items()):
+                continue
+            total = int(sum(fresh[total_family].values()))
+            readings.append((total, total - int(sum(fresh[free_family].values()))))
+        if not readings:
+            result[metric] = {"state": "not_measured",
+                              "reason": f"The host exporter returned no fresh matching {metric.upper() if metric == 'ram' else metric} samples."}
+            continue
+        result[metric] = {"definition": definition, "unit": "bytes", "total_bytes": readings[-1][0],
+                          "total_changed": len({total for total, _ in readings}) > 1,
+                          "start_used_bytes": readings[0][1], "peak_used_bytes": max(used for _, used in readings),
+                          "end_used_bytes": readings[-1][1], "samples": len(readings)}
+    return result
