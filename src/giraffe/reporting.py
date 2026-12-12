@@ -1806,16 +1806,20 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
 def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate_threshold):
     """Compare cold prompt processing per length from the classifications stored at run time.
 
-    Cache-hit, server-wide and latest-request rows are shown in each run, never compared. Missing current evidence
-    caused by the server itself is a regression: more prompts the server failed at a length than in the baseline
-    fail ``prefill_server_failures``, measured samples or not, and a length the baseline measured fails
-    ``prefill_length_supported`` when its prompts now exceed a reported context window.
+    Cache-hit, server-wide and latest-request rows are shown in each run, never compared. A fail rests only on
+    evidence about the same prompt on the same server: different request shapes make a length one inconclusive
+    ``request_shapes`` row; otherwise more timeouts or context rejections than in the baseline fail
+    ``prefill_server_failures``, measured samples or not, and a length the baseline measured fails
+    ``prefill_length_supported`` only when both runs report a fresh server context window, the current one smaller.
+    HTTP 429 is never an error or a failed prompt.
     Error rate covers every planned unique prompt at a length, failed ones included; without a comparable rate
     it can fail but never pass. First answer is compared only beside a comparable rate, and compares
     only answered responses whose cache counts confirm a cold prompt; that cohort feeds its values, timing
     quality, input-work check and evidence.
     """
-    from .prefill import COLD, INPUT_TOKEN_TOLERANCE, first_answer_rows, like_sized, new_server_failures, new_tokens
+    from .prefill import (COLD, INPUT_TOKEN_TOLERANCE, first_answer_rows, new_server_failures, new_tokens, rate_limited,
+                          shorter_timeout)
+    from .request_outcome import request_outcome
 
     checks = [next((check for check in run.checks if check.id == "prefill" and check.target == target), None)
               for run in (report, baseline)]
@@ -1856,6 +1860,16 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                     "timing is not like-for-like.")}
         return None
 
+    def shape_difference(current, old):
+        fields = ("fixture", "prompt characters", "output cap", "streaming")
+        differ = [name for index, name in enumerate(fields) if {k[index] for k in current} != {k[index] for k in old}]
+        return (f"Request shapes differ ({', '.join(differ) or 'proportions'}): the prompts sent are not the same, "
+                "so failed prompts and timing are not compared.")
+
+    def window_text(window, source):
+        return f"{window:,} tokens ({source})" if window else "not known"
+
+    max_tokens = [((run.manifest.get("config") or {}).get("prefill") or {}).get("max_tokens") for run in (report, baseline)]
     rows = []
     lengths = sorted({entry["requested_input_tokens"] for summary in summaries for entry in summary.get("lengths", [])})
     for length in lengths:
@@ -1864,8 +1878,7 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
         entries = [length_entry(summary, length) for summary in summaries]
         conditions = [entry["conditions"][COLD] for entry in entries]
         measured = [condition.get("state") == states.PREFILL_MEASURED for condition in conditions]
-        planned, sizes = conditions[0].get("planned") or len(cohorts[1]), [entry.get("local_input_tokens") for entry in entries]
-        failed, failed_before, failure_reason = new_server_failures(*cohorts, length, planned, sizes)
+        planned = conditions[0].get("planned") or len(cohorts[1])
 
         def outcome_row(metric, status, reason, evidence, values):
             return {"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": metric,
@@ -1874,42 +1887,69 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                     "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
                     "evidence_ids": [record.id for record in evidence]}
 
-        if failed or failure_reason:
-            # More prompts the server failed than in the baseline: the regression itself may remove the samples.
-            rows.append(outcome_row("prefill_server_failures", "fail" if failed else "inconclusive", failure_reason,
-                                    failed, (f"{len(failed)} of {planned}", f"{failed_before} of {planned}") if failed else (None, None)))
+        def coverage_row():
+            """The baseline measured this length and this run did not. Only direct server evidence fails it: this run
+            skipped the length because prompt plus output cap exceed its window, and both runs carry a fresh reported
+            context window, the current one smaller, for the same output cap."""
+            (window, source), (old_window, old_source) = [(entry.get("window"), entry.get("window_source")) for entry in entries]
+            values = [condition.get("state") for condition in conditions]
+            size, cap = entries[0].get("local_input_tokens"), max_tokens[0]
+            skipped = (conditions[0].get("excluded", {}).get("window_exceeded") and isinstance(size, int)
+                       and isinstance(cap, int) and window and size + cap > window)
+            if (skipped and source == old_source == "reported" and old_window and window < old_window
+                    and cap == max_tokens[1]):
+                return outcome_row("prefill_length_supported", "fail", (
+                    f"The server now reports a {window:,}-token context window, smaller than the baseline's "
+                    f"{old_window:,}; {length:,}-token prompts no longer fit."), cohorts[0], values)
+            reason = f"Measured in the baseline, not in this run: {conditions[0].get('reason')}"
+            if window or old_window:
+                reason += (f" Context window: current {window_text(window, source)}, "
+                           f"baseline {window_text(old_window, old_source)}.")
+            return outcome_row("prefill_length_supported", "inconclusive", reason, cohorts[0], values)
 
-        if measured[1] and not measured[0]:
-            # The baseline measured this length and this run did not: one row says whether the server caused it.
-            cold_states = [condition.get("state") for condition in conditions]
-            window = (conditions[0].get("excluded", {}).get("window_exceeded")
-                      and entries[0].get("window_source") == "reported" and like_sized(sizes))
-            if window:
-                rows.append(outcome_row("prefill_length_supported", "fail", (
-                    f"The server accepted {length:,}-token prompts in the baseline; its reported context window no longer "
-                    f"fits them: {conditions[0].get('reason')}"), [], cold_states))
-            else:
-                rows.append(outcome_row("prefill_length_supported", "inconclusive", (
-                    f"Measured in the baseline, not in this run: {conditions[0].get('reason')}"),
-                    cohorts[0], cold_states))
+        if all(cohorts) and shapes(cohorts[0]) != shapes(cohorts[1]):
+            rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
+                         "status": "inconclusive", "reason": shape_difference(shapes(cohorts[0]), shapes(cohorts[1])),
+                         "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
+                         "evidence_ids": [record.id for record in cohorts[0]]})
             continue
-        if not all(cohorts) or shapes(cohorts[0]) != shapes(cohorts[1]):
+        if not cohorts[0] and measured[1]:
+            rows.append(coverage_row())
+            continue
+        if not all(cohorts):
             rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
                          "status": "inconclusive", "reason": "Missing or different request shapes or proportions.",
                          "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
                          "evidence_ids": [record.id for record in cohorts[0]]})
             continue
+        if failures := new_server_failures(*cohorts, length, planned):
+            # More timeouts or context rejections than in the baseline: the regression itself may remove the samples.
+            rows.append(outcome_row("prefill_server_failures", failures["status"], failures["reason"],
+                                    failures["records"], failures["values"]))
+        lost = measured[1] and not measured[0]
+        if lost:
+            rows.append(coverage_row())
         defined = [[r for r in cohort if r.workload.get("prefill_definition") == summary.get("definition", {}).get("id")]
                    for cohort, summary in zip(cohorts, summaries)]
         cold = [[r for r in records if r.workload.get("prefill_condition") == COLD] for records in defined]
         answered = [first_answer_rows(records, COLD, verified=True) for records in defined]
         definition_changed = (summaries[0].get("definition") != summaries[1].get("definition")
                               or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
+        # Rate limits are never errors; with a shorter current request timeout, timeouts count on neither side.
+        timeouts = shorter_timeout(*cohorts)
+        attempted = [[r for r in cohort if not rate_limited(r) and not (timeouts and request_outcome(r) == "timeout")]
+                     for cohort in cohorts]
+        # A fail must hold whatever the 429s hid: answered in this run, errors in the baseline.
+        limited = [sum(map(rate_limited, cohort)) for cohort in cohorts]
         values = {
             "prefill_tokens_per_second": [[rate(r) for r in records] for records in cold],
             "first_output_ms": [[r.first_output_ms for r in records] for records in answered],
-            "error_rate": [_metric_values(records, check="prefill")["error_rate"] for records in cohorts],
+            "error_rate": [_metric_values(records, check="prefill")["error_rate"] + [bound] * count
+                           for records, bound, count in zip(attempted, (0.0, 1.0), limited)],
         }
+        if lost:
+            # No current cold samples: only the error rate is compared beside the coverage row.
+            values = {"error_rate": values["error_rate"]}
         rate_status = None
         for metric, (current, old) in values.items():
             if not current and not old:
@@ -1923,6 +1963,10 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 # a higher error rate fails on its own, since failed prompts are what remove the rate samples.
                 warnings.append({"code": "prefill_rate_not_comparable",
                                  "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
+            if metric == "error_rate" and any(limited) and row["status"] != "fail":
+                warnings.append({"code": "rate_limited", "message": (
+                    "Requests at this length were rate limited (HTTP 429); rate limits are not errors, and the "
+                    "error rate is not comparable.")})
             if metric != "error_rate":
                 if definition_changed:
                     warnings.append({"code": "measurement_definition_changed", "message": (
@@ -1946,7 +1990,13 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 row["reason"] = " ".join(warning["message"] for warning in warnings)
             if metric == "prefill_tokens_per_second":
                 rate_status = row["status"]  # final status, after definition and input-work warnings
-            evidence = {"error_rate": cohorts[0], "first_output_ms": answered[0]}.get(metric, cold[0])
+            if metric == "error_rate" and row["status"] == "fail" and any(limited):
+                row["reason"] = (f"{row.get('reason') or ''} Rate-limited requests (HTTP 429) count as answered in this run and "
+                                 "as errors in the baseline; the increase holds either way.")
+            if metric == "error_rate" and timeouts:
+                row["reason"] = (f"{row['reason']} Timeouts are left out of both runs: the current request timeout "
+                                 f"{timeouts[0]:g} s is shorter than the baseline's {timeouts[1]:g} s.")
+            evidence = {"error_rate": attempted[0], "first_output_ms": answered[0]}.get(metric, cold[0])
             row.update(check="prefill", scenario=scenario, scenario_label=label, warnings=warnings,
                        evidence_ids=[record.id for record in evidence])
             rows.append(row)
@@ -3394,6 +3444,11 @@ def _summary_signed(value: float) -> str:
     return f"{rounded:+,f}".removesuffix(".0")
 
 
+# Comparison rows whose values are recorded outcomes ("1 of 5", a cold-sample state), not measurements
+# (``outcomeMetrics`` in static/run-view.mjs): their change is an outcome change and their reason is shown.
+OUTCOME_METRICS = frozenset({"prefill_server_failures", "prefill_length_supported"})
+
+
 def _summary_change(row: dict[str, Any]) -> str:
     change = row.get("observed_change")
     if isinstance(change, (int, float)) and math.isfinite(change):
@@ -3410,7 +3465,8 @@ def _summary_change(row: dict[str, Any]) -> str:
         return str(change).replace("_", " ").capitalize()
     before, after = row.get("baseline"), row.get("current")
     metric = row.get("metric", "")
-    if metric == "attribution_outcome" or (metric == "policy_acceptance" and row.get("check") == "gateway_access"):
+    if (metric == "attribution_outcome" or metric in OUTCOME_METRICS
+            or (metric == "policy_acceptance" and row.get("check") == "gateway_access")):
         return ("Not comparable" if row.get("status") == "inconclusive" else
                 "Same outcome" if before == after else "Outcome changed")
     if metric == "policy_acceptance":
@@ -3529,7 +3585,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                        "gateway-policy-outcomes" if check == "gateway_policy" and metric == "policy_acceptance" else
                        "load-acceptance" if (row["_evidence_id"] or "").startswith("comparison-load-") else
                        "answers" if metric in {"correctness_rate", "output_tokens", "output_chars"} else
-                       "delivery" if metric in {"valid_completion_rate", "error_rate"} else
+                       "delivery" if metric in {"valid_completion_rate", "error_rate", "prefill_server_failures"} else
                        "timing" if metric in labels else "comparison")
             row_status = row.get("status") or "inconclusive"
             row_reason = " ".join(dict.fromkeys(filter(None, [row.get("reason"), *(

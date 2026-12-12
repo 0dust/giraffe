@@ -108,6 +108,19 @@ def timings_source(evidence, engine: str | None) -> str | None:
     return None
 
 
+def timing_counts(evidence, engine: str | None = None) -> tuple[int, int] | None:
+    """(new, cached) prompt tokens from qualified engine timings, or None: the one reader of timing token counts.
+
+    Timings qualify by ``evidence.source``, set when the record arrives, before it is classified; an ``engine``
+    instead qualifies them for that engine. Partial timings (either count missing) are no timing evidence at all."""
+    if evidence is None or not (evidence.source if engine is None else timings_source(evidence, engine)):
+        return None
+    processed, cached = evidence.processed_tokens, evidence.cached_tokens
+    if not (isinstance(processed, int) and isinstance(cached, int) and processed + cached > 0):
+        return None
+    return processed, cached
+
+
 def cache_band(fraction: float) -> str:
     """The definition's cache bands: at most 10% cached is uncached, at least 50% cached, otherwise partial."""
     if fraction <= THRESHOLDS["cold_max_cached_fraction"]:
@@ -121,10 +134,8 @@ def cache_state(record, engine: str | None) -> tuple[str, str | None]:
     Present sources in different bands are ``conflicting``; no source is ``unknown``. A rate-qualified sample
     can be conflicting here, since its rate reads timings only; first answers need every source to agree."""
     bands = {}
-    evidence = record.prefill
-    if (evidence is not None and timings_source(evidence, engine) and isinstance(evidence.processed_tokens, int)
-            and isinstance(evidence.cached_tokens, int) and evidence.processed_tokens + evidence.cached_tokens > 0):
-        bands["timings"] = cache_band(evidence.cached_tokens / (evidence.processed_tokens + evidence.cached_tokens))
+    if counts := timing_counts(record.prefill, engine):
+        bands["timings"] = cache_band(counts[1] / sum(counts))
     cached, total = record.cached_prompt_tokens, record.input_tokens
     if isinstance(cached, int) and isinstance(total, int) and 0 <= cached <= total and total > 0:
         bands["usage"] = cache_band(cached / total)
@@ -236,7 +247,7 @@ def _latest_receipt(snapshot):
 
 async def execute(run, target, client):
     from giraffe.check_verdicts import server_engine
-    from giraffe.concurrent_load import context_window
+    from giraffe.concurrent_load import context_window_fact
     from giraffe.local_tokenizer import prepare_messages
     from giraffe.runner import _check_config
 
@@ -244,10 +255,8 @@ async def execute(run, target, client):
     settings = config.prefill
     observation = run.observations[target.name]
     data = observation["prefill"] = {"lengths": [], "latest_receipt": None}
-    window, window_source = context_window(target, observation)
-    # Only a window the server reported can turn a newly skipped length into a regression.
-    window_source = (None if window_source is None else window_source.split(" ")[0].rsplit(".", 1)[-1]
-                     if window_source.startswith("deployment.fields.") else "declared")
+    window, source, fact = context_window_fact(target, observation)
+    window_source = trusted_window_source(fact) if source else None
     profile = _telemetry_profile(run, target)
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
@@ -265,7 +274,7 @@ async def execute(run, target, client):
         for length in settings.input_tokens:
             entry = {"requested_input_tokens": length, "local_input_tokens": None, "tokenizer": None,
                      "token_count_scope": None, "exclusion": None, "reason": None, "aggregate": None,
-                     "window_source": window_source if window is not None else None}
+                     "window": window, "window_source": window_source}
             data["lengths"].append(entry)
             if stopped:
                 entry.update(exclusion="not_sent", reason=stopped)
@@ -358,60 +367,92 @@ def condition_label(condition: str, row: dict) -> str:
 def new_tokens(record) -> int | None:
     """Newly processed prompt tokens, from the same sources in the same order as ``cache_state``:
     qualified engine timings, else usage prompt tokens minus usage cached tokens."""
-    evidence = record.prefill
-    if evidence is not None and evidence.source and isinstance(evidence.processed_tokens, int):
-        return evidence.processed_tokens
+    if counts := timing_counts(record.prefill):
+        return counts[0]
     cached, total = record.cached_prompt_tokens, record.input_tokens
     if isinstance(cached, int) and isinstance(total, int) and 0 <= cached <= total:
         return total - cached
     return None
 
 
+def trusted_window_source(fact) -> str:
+    """Where a context window came from, and whether it is direct server evidence: ``reported`` only for a fresh
+    report from the running server (``runtime_reported``, or this run's own preflight probe from under an hour ago),
+    ``stale`` or ``unverified`` for other reports, ``configured`` for user-supplied metadata, ``declared`` for the
+    target's own ``deployment.serving.context_limit``."""
+    from datetime import datetime, timezone
+
+    if fact is None:
+        return "declared"
+    if fact["kind"] != "reported":
+        return "configured"
+    status = fact.get("status")
+    try:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(fact["collected_at"].replace("Z", "+00:00"))).total_seconds()
+    except (KeyError, AttributeError, TypeError, ValueError):
+        age = None
+    fresh_probe = str(fact.get("provenance", "")).startswith("preflight ") and age is not None and age < 3600
+    if status == "runtime_reported" or (fresh_probe and status != "stale"):
+        return "reported"
+    return "stale" if status == "stale" else "unverified"
+
+
+def rate_limited(record) -> bool:
+    """HTTP 429: the server or a gateway shed load. Never a failed prompt and never an error; it leaves that length
+    not comparable."""
+    return record.http_status == 429
+
+
+def shorter_timeout(current, old) -> tuple[float, float] | None:
+    """(current, baseline) request timeout when the current one is shorter: timeouts then count on neither side."""
+    if not current or not old:
+        return None
+    timeouts = min(r.request_timeout_seconds for r in current), max(r.request_timeout_seconds for r in old)
+    return timeouts if timeouts[0] < timeouts[1] else None
+
+
 def _server_failure(record) -> str | None:
-    """``timeout``, ``context_rejected`` or ``failed`` (HTTP, connection or protocol error) when the server failed the
-    request; None otherwise, including requests Giraffe never sent or stopped."""
+    """``timeout`` or ``context_rejected``: what the same server did with the same prompt. HTTP and connection
+    errors count only through the error rate."""
     from giraffe.request_outcome import request_outcome
 
-    exclusion = record.workload.get("prefill_exclusion")
-    if exclusion not in {"failed", "context_rejected"}:
-        return None
-    return "timeout" if request_outcome(record) == "timeout" else exclusion
+    if record.workload.get("prefill_exclusion") == "context_rejected":
+        return "context_rejected"
+    return "timeout" if request_outcome(record) == "timeout" else None
 
 
-def like_sized(sizes) -> bool:
-    """The current prompts (local token count ``sizes[0]``) are at most 10% larger than the baseline's (``sizes[1]``)."""
-    return None not in sizes and sizes[0] <= (1 + INPUT_TOKEN_TOLERANCE) * sizes[1]
+SERVER_FAILURE_TEXT = {"timeout": "timed out", "context_rejected": "were rejected for context length"}
 
 
-SERVER_FAILURE_TEXT = {"failed": "failed with HTTP or connection errors", "timeout": "timed out",
-                       "context_rejected": "were rejected for context length"}
+def new_server_failures(current, old, length: int, planned: int) -> dict | None:
+    """More unique prompts at one length that timed out or were rejected for context length now than in the
+    baseline, for identical request shapes: the regression itself may remove the samples that would show it.
 
-
-def new_server_failures(current, old, length: int, planned: int, sizes) -> tuple[list, int, str | None]:
-    """More unique prompts at one length that the server failed now (HTTP or connection errors, timeouts,
-    context-length rejections) than in the baseline: a regression, measured samples or not.
-
-    Returns (records, baseline count, reason). With records, the reason explains the regression and the count is
-    the baseline's failures counted the same way. Without records, a reason says
-    why more failures cannot count: prompts more than 10% larger than the baseline's (``sizes`` is the current and
-    baseline local token count), or, for timeouts, a current request timeout shorter than the baseline's."""
+    Returns None when there is nothing to report, else ``status``, the counted current records, both counts as
+    "k of n" and the reason. HTTP 429 responses count on neither side; a fail must hold even if every baseline 429
+    had been a failure (a current 429 could only hide another failure). Otherwise, or when a shorter current
+    request timeout leaves no extra failures once timeouts are dropped, the row is inconclusive."""
     failed, before = [r for r in current if _server_failure(r)], [r for r in old if _server_failure(r)]
     if len(failed) <= len(before):
-        return [], len(before), None
-    if not like_sized(sizes):
-        return [], len(before), (f"Current {length:,}-token prompts are more than {INPUT_TOKEN_TOLERANCE:.0%} larger than the "
-                    "baseline's, so failed prompts are not like-for-like.")
-    current_timeout = min(r.request_timeout_seconds for r in current)
-    baseline_timeout = max((r.request_timeout_seconds for r in old), default=current_timeout)
-    if current_timeout < baseline_timeout:
-        # A shorter timeout makes timeouts likelier: they count on neither side.
+        return None
+    reason = None
+    if timeouts := shorter_timeout(current, old):
         failed, before = ([r for r in records if _server_failure(r) != "timeout"] for records in (failed, before))
         if len(failed) <= len(before):
-            return [], len(before), (f"The current request timeout {current_timeout:g} s is shorter than the baseline's "
-                        f"{baseline_timeout:g} s.")
-    kinds = Counter(_server_failure(r) for r in failed)
-    text = " and ".join(f"{count} of {planned} cold prompts {SERVER_FAILURE_TEXT[kind]}" for kind, count in kinds.items())
-    return failed, len(before), f"{text} at {length:,} tokens; the baseline had {len(before) or 'none'}."
+            reason = f"The current request timeout {timeouts[0]:g} s is shorter than the baseline's {timeouts[1]:g} s."
+    values = (f"{len(failed)} of {planned}", f"{len(before)} of {planned}")
+    if reason is None:
+        kinds = Counter(_server_failure(r) for r in failed)
+        reason = (" and ".join(f"{count} of {planned} cold prompts {SERVER_FAILURE_TEXT[kind]}" for kind, count in kinds.items())
+                  + f" at {length:,} tokens; the baseline had {len(before) or 'none'}.")
+        limited = [sum(map(rate_limited, records)) for records in (current, old)]
+        if len(failed) > len(before) + limited[1]:
+            if any(limited):
+                reason += " Rate-limited requests (HTTP 429) are left out; the increase holds even if they had failed."
+            return {"status": "fail", "records": failed, "values": values, "reason": reason}
+        reason += (f" The baseline had {limited[1]} rate-limited request{'s' if limited[1] != 1 else ''} (HTTP 429) "
+                   "at this length, so the counts are not comparable.")
+    return {"status": "inconclusive", "records": [], "values": values, "reason": reason}
 
 
 def _condition(rows, condition, planned, entry):
@@ -497,14 +538,14 @@ def result(run, target):
         entry = entries.get(length) or {"requested_input_tokens": length, "local_input_tokens": None,
                                         "tokenizer": None, "token_count_scope": None, "exclusion": "not_sent",
                                         "reason": "The run stopped before this length.", "aggregate": None,
-                                        "window_source": None}
+                                        "window": None, "window_source": None}
         rows = [r for r in records if r.workload.get("prefill_length") == length]
         lengths.append({
             "requested_input_tokens": length, "local_input_tokens": entry["local_input_tokens"],
             "tokenizer": entry["tokenizer"], "token_count_scope": entry["token_count_scope"],
             "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry),
                            CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry)},
-            "aggregate": entry["aggregate"], "window_source": entry["window_source"],
+            "aggregate": entry["aggregate"], "window": entry["window"], "window_source": entry["window_source"],
         })
     measured = bool(lengths) and all(entry["conditions"][COLD]["state"] == states.PREFILL_MEASURED for entry in lengths)
     # Builds only from qualified samples: an unqualified engine's response is not a llama.cpp build.

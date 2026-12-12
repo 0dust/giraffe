@@ -281,10 +281,9 @@ checks and baseline configuration. Missing GPU telemetry, missing or inactive pr
 caching and missing engine prompt timings do not change the verdict. GPU hardware faults and an exceeded configured temperature limit can
 still fail the run. Prompt cache evidence never fails the run. Prompt processing speed never
 fails the run on its own; its requests count toward Access and Serving like other traffic
-(response timeouts and context-length rejections excepted), and with `--baseline` more failed
-prompts at a length than in the baseline (HTTP or connection errors, timeouts, context-length
-rejections), a higher error rate or a slower prefill rate fails the comparison, as does a slower
-first answer beside a comparable rate.
+(response timeouts and context-length rejections excepted), and with `--baseline` more
+timeouts or context-length rejections for the same prompts, a higher error rate or a slower
+prefill rate fails the comparison, as does a slower first answer beside a comparable rate.
 
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)

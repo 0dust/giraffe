@@ -504,7 +504,18 @@ Discovery remembers runtime scrape outcomes except `run_stopped`, which returns 
 
 Where you see it: the Prompt processing speed check's `metrics.prefill.lengths[].conditions.cold.state` and `.cache_hit.state`, `.aggregate.state` and `metrics.prefill.latest_receipt.state`.
 
-Each length's `window_source` says where the context window that can skip it came from: `reported` (the server reported it), `configured` (user-supplied deployment metadata, including the target's `deployment.serving.context_limit`, as recorded by deployment discovery), `declared` (the target's `deployment.serving.context_limit` read directly, when no deployment discovery was recorded), or `null` when no window is known. Only a `reported` window turns a length the baseline measured into a regression.
+Each length records the context window that can skip it (`window`, in tokens) and where it came from (`window_source`):
+
+| Value | Meaning |
+| --- | --- |
+| `reported` | A fresh report from the running server: deployment evidence with status `runtime_reported`, or this run's own preflight probe from under an hour ago. |
+| `stale` | A server report older than an hour. |
+| `unverified` | Any other server report. |
+| `configured` | User-supplied deployment metadata, including the target's `deployment.serving.context_limit`, as recorded by deployment discovery. |
+| `declared` | The target's `deployment.serving.context_limit` read directly, when no deployment discovery was recorded. |
+| `null` | No window is known. |
+
+Any known window skips a length that does not fit. A length the baseline measured fails only when both runs have a `reported` window, the current one smaller, for the same output cap.
 
 A request that is not a cold or cache-hit sample records one exclusion in `workload.prefill_exclusion`:
 

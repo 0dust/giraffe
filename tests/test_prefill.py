@@ -325,11 +325,12 @@ def test_errors_and_first_answers_alone_do_not_pass_a_prefill_comparison(monkeyp
     target = result.baseline["targets"][0]
     others = [row for row in target["comparisons"] if row["metric"] in {"error_rate", "first_output_ms"}]
     assert others and all("prefill_rate_not_comparable" in {w["code"] for w in row["warnings"]} for row in others)
-    # Against a baseline that measured each length, the lost timing is one inconclusive coverage row per length:
-    # the server answered every prompt, so nothing it did removed the samples.
+    # Against a baseline that measured each length, the lost timing is an inconclusive coverage row per length,
+    # beside the error rate: the server answered every prompt, so nothing it did removed the samples.
     result = compare_baseline(current, timed)
     assert result.baseline["status"] == "inconclusive"
-    assert rows(result) == [(f"Cold · {n:,} tokens", "prefill_length_supported", "inconclusive") for n in (1024, 2048)]
+    assert rows(result) == [(f"Cold · {n:,} tokens", metric, "inconclusive") for n in (1024, 2048)
+                            for metric in ("prefill_length_supported", "error_rate")]
     assert prefill_rows(result)[("prefill_cold_1024", "prefill_length_supported")]["reason"] == (
         "Measured in the baseline, not in this run: no engine timing in 5 of 5")
 
@@ -552,7 +553,7 @@ def restate(report, length, *, exclusion=None, reason=None, window_source=None):
     records = [r for r in report.requests if "prefill" in r.check_ids and r.workload.get("prefill_length") == length]
     entry["conditions"] = {"cold": _condition(records, "cold", entry["conditions"]["cold"]["planned"], stub),
                            "cache_hit": _condition(records, "cache_hit", 1, stub)}
-    entry["window_source"] = window_source
+    entry["window_source"] = window_source  # stored entries keep the exclusion only in their condition counts
 
 
 def drop_length(report, length, exclusion, reason, window_source=None):
@@ -580,14 +581,10 @@ def test_a_length_the_server_now_rejects_fails_the_baseline(monkeypatch):
     # The lost lengths each get a coverage row; the longer one was never sent, which by itself proves nothing.
     assert [key for key in row if key[0] != "prefill_cold_1024"] == [
         ("prefill_cold_2048", "prefill_server_failures"), ("prefill_cold_2048", "prefill_length_supported"),
-        ("prefill_cold_4096", "prefill_length_supported")]
+        ("prefill_cold_2048", "error_rate"), ("prefill_cold_4096", "prefill_length_supported")]
     assert {row[(f"prefill_cold_{n}", "prefill_length_supported")]["status"] for n in (2048, 4096)} == {"inconclusive"}
     assert result.baseline["status"] == "fail" and result.overall == "fail"
     assert "Failed prompts" in {row["label"] for row in comparison_summary(result)["rows"]}
-    # The same rejection with prompts more than 10% larger than the baseline's is not like-for-like.
-    lengths(current)[2048]["local_input_tokens"] = 2048 * 1.2
-    larger = prefill_rows(compare_baseline(current, baseline))[("prefill_cold_2048", "prefill_server_failures")]
-    assert larger["status"] == "inconclusive" and "more than 10% larger" in larger["reason"]
 
 
 def test_a_length_lost_to_a_run_stop_is_inconclusive(monkeypatch):
@@ -600,16 +597,77 @@ def test_a_length_lost_to_a_run_stop_is_inconclusive(monkeypatch):
     assert result.baseline["status"] != "fail"
 
 
-@pytest.mark.parametrize(("window_source", "expected"), [("reported", "fail"), ("declared", "inconclusive"),
-                                                          ("configured", "inconclusive")])
-def test_only_a_reported_smaller_window_fails_a_skipped_length(monkeypatch, window_source, expected):
+@pytest.mark.parametrize(("window_source", "baseline_window", "expected"), [
+    (("reported", 1500), ("reported", 8192), "fail"),
+    # One run-side change, unchanged server: never a failure.
+    (("stale", 1500), ("reported", 8192), "inconclusive"),
+    (("unverified", 1500), ("reported", 8192), "inconclusive"),
+    (("reported", 1500), (None, None), "inconclusive"),
+    (("reported", 1500), ("stale", 8192), "inconclusive"),
+    (("declared", 1500), ("declared", 8192), "inconclusive"),
+    (("configured", 1500), ("configured", 8192), "inconclusive"),
+    (("reported", 8192), ("reported", 8192), "inconclusive"),
+])
+def test_only_two_fresh_reported_windows_fail_a_skipped_length(monkeypatch, window_source, baseline_window, expected):
     baseline, current = runs(monkeypatch, plan(), plan())
     reason = "2,048 input tokens plus the 8-token output cap exceed the 1,500-token context window."
-    drop_length(current, 2048, "window_exceeded", reason, window_source)
+    drop_length(current, 2048, "window_exceeded", reason, window_source[0])
+    lengths(current)[2048].update(window=window_source[1], local_input_tokens=2048)  # as a real window skip records
+    lengths(baseline)[2048].update(window_source=baseline_window[0], window=baseline_window[1])
     result = compare_baseline(current, baseline)
     row = prefill_rows(result)[("prefill_cold_2048", "prefill_length_supported")]
-    assert row["status"] == expected and reason in row["reason"]
+    assert row["status"] == expected
+    if expected == "fail":
+        assert row["reason"] == ("The server now reports a 1,500-token context window, smaller than the baseline's "
+                                 "8,192; 2,048-token prompts no longer fit.")
+    else:
+        assert reason in row["reason"] and f"current {window_source[1]:,} tokens ({window_source[0]})" in row["reason"]
     assert (result.baseline["status"] == "fail") == (expected == "fail")
+
+
+@pytest.mark.parametrize(("exclusion", "window"), [("not_sent", 1500), ("window_exceeded", 16384), ("not_sent", 16384)])
+def test_a_smaller_reported_window_fails_only_the_length_it_skipped(monkeypatch, exclusion, window):
+    # The server reports a smaller window, but it did not cause the loss: the run stopped first, or the prompt still fits.
+    baseline, current = runs(monkeypatch, plan(), plan())
+    drop_length(current, 2048, exclusion, "The run stopped before this length.", "reported")
+    lengths(current)[2048].update(window=window, local_input_tokens=2048)
+    lengths(baseline)[2048].update(window_source="reported", window=32768)
+    result = compare_baseline(current, baseline)
+    assert prefill_rows(result)[("prefill_cold_2048", "prefill_length_supported")]["status"] == "inconclusive"
+    assert result.baseline["status"] != "fail"
+
+
+@pytest.mark.parametrize(("current_window", "hours_old", "expected"), [
+    (1500, 0, "fail"),           # a fresh, smaller server-reported window skipped the length
+    (1500, 30, "inconclusive"),  # the same window from a day-old snapshot proves nothing
+    (4096, 0, None),             # smaller, but the prompt still fits: measured, no length row
+])
+def test_a_reported_window_fails_only_the_length_it_really_skipped_end_to_end(monkeypatch, current_window, hours_old,
+                                                                             expected):
+    from datetime import datetime, timedelta, timezone
+
+    def stamp(hours):
+        return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+    async def scenario():
+        reports = []
+        for window, hours in ((8192, 0), (current_window, hours_old)):
+            with SimEndpoint(timings=LLAMACPP) as endpoint:
+                values = config(endpoint, checks=["prefill"], prefill={"input_tokens": [1024, 2048], "cold_repeats": 5},
+                                limits={"min_samples": 5})
+                values._preflight_context_windows = {"local": {"value": window, "source": "llamacpp /props",
+                                                               "collected_at": stamp(hours)}}
+                reports.append(await run_suite(values))
+        return reports
+    baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result).get(("prefill_cold_2048", "prefill_length_supported"))
+    if expected is None:
+        assert row is None and result.baseline["status"] == "pass"
+    else:
+        assert lengths(current)[2048]["conditions"]["cold"]["excluded"] == {"window_exceeded": 5}
+        assert row["status"] == expected
+        assert (result.baseline["status"] == "fail") == (expected == "fail")
 
 
 @pytest.mark.parametrize("count", [1, 5])
@@ -655,6 +713,12 @@ def test_more_failed_prompts_than_the_baseline_fail_it(monkeypatch, kind, curren
             and r.workload["prefill_exclusion"]} <= {"context_rejected" if kind == "context_rejection" else "failed"}
     result = compare_baseline(run, baseline)
     row = prefill_rows(result).get(("prefill_cold_2048", "prefill_server_failures"))
+    if kind in {"http_503", "connection_error"}:
+        # Not a property of the prompt: only the error rate judges these.
+        assert row is None and ("prefill_cold_2048", "error_rate") in prefill_rows(result)
+        if current == 5 and old == 0:
+            assert prefill_rows(result)[("prefill_cold_2048", "error_rate")]["status"] == "fail"
+        return
     if current > old:
         assert row["status"] == "fail" and len(row["evidence_ids"]) == current
         assert (row["current"], row["baseline"]) == (f"{current} of 5", f"{old} of 5")
@@ -676,13 +740,13 @@ class FailingLongPrompts(SimEndpoint):
         self.mode = "healthy"
         if len(payload["messages"][-1]["content"]) > 6000:
             self.long_seen += 1
-            if self.fail(self.long_seen):
-                self.mode = "http_error"
+            if mode := self.fail(self.long_seen):
+                self.mode = mode if isinstance(mode, str) else "http_error"
         return 0
 
 
 @pytest.mark.parametrize(("fail", "failed"), [(lambda n: True, 5), (lambda n: n in (2, 3), 2)])
-def test_http_errors_on_long_prompts_fail_the_baseline_end_to_end(monkeypatch, fail, failed):
+def test_http_errors_on_long_prompts_are_judged_by_the_error_rate_end_to_end(monkeypatch, fail, failed):
     settings = {"input_tokens": [1024, 2048], "cold_repeats": 5}
 
     async def scenario():
@@ -695,10 +759,256 @@ def test_http_errors_on_long_prompts_fail_the_baseline_end_to_end(monkeypatch, f
     baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
     assert lengths(current)[2048]["conditions"]["cold"]["excluded"] == {"failed": failed}
     result = compare_baseline(current, baseline)
-    row = prefill_rows(result)[("prefill_cold_2048", "prefill_server_failures")]
-    assert row["status"] == "fail" and row["reason"] == (
-        f"{failed} of 5 cold prompts failed with HTTP or connection errors at 2,048 tokens; the baseline had none.")
+    row = prefill_rows(result)
+    assert ("prefill_cold_2048", "prefill_server_failures") not in row
+    if failed == 5:
+        assert row[("prefill_cold_2048", "error_rate")]["status"] == "fail"
+        assert result.baseline["status"] == "fail" and result.overall == "fail"
+    else:
+        # Two of five is within sample variation: inconclusive, never a pass of that row.
+        assert row[("prefill_cold_2048", "error_rate")]["status"] == "inconclusive"
+
+
+def run_pair(monkeypatch, current_endpoint=None, *, settings=None, target=None, baseline_target=None,
+             tokenizer_chars=None, timings=LLAMACPP, **extra):
+    """An unchanged server run twice, where only the current run's settings, target or local tokenizer change."""
+    from giraffe import local_tokenizer as sizing
+
+    settings = {"input_tokens": [1024, 2048], "cold_repeats": 5, **(settings or {})}
+
+    async def scenario():
+        reports = []
+        for index, endpoint in enumerate((SimEndpoint(timings=timings), current_endpoint or SimEndpoint(timings=timings))):
+            if index and tokenizer_chars:
+                monkeypatch.setattr(sizing, "_start_worker", chars_per_token_worker(tokenizer_chars))
+            with endpoint:
+                values = config(endpoint, checks=["prefill"], prefill=settings if not index else {**settings, **(extra.pop("current_settings", {}))},
+                                limits={"min_samples": 5}, **({} if not index else extra)).model_dump(mode="json")
+                values["targets"][0].update((target if index else baseline_target) or {})
+                reports.append(await run_suite(RunConfig.model_validate(values)))
+        return reports
+    return run_virtual(monkeypatch, scenario(), exporter=True)
+
+
+def chars_per_token_worker(width):
+    async def start(_name, **_kwargs):
+        class Worker:
+            returncode = None
+            def __init__(self):
+                self.stdin = self.stdout = self
+                self.rows = [{"ready": True, "chat_template": True, "token_count_scope": "chat_template"}]
+            def write(self, line):
+                messages = json.loads(line)["messages"]
+                self.rows.append({"input_tokens": round(sum(len(m.get("content", "")) for m in messages) / width)})
+            async def drain(self):
+                pass
+            async def readline(self):
+                return (json.dumps(self.rows.pop(0)) + "\n").encode()
+            def kill(self):
+                self.returncode = -9
+            async def wait(self):
+                return self.returncode
+        return Worker()
+    return start
+
+
+def test_a_tokenizer_change_that_grows_the_prompt_is_not_a_failed_prompt(monkeypatch):
+    # Same server (1,500-token context) and settings; the current tokenizer counts eight characters per token,
+    # so the "1,024-token" prompt doubles in characters and the server rejects it.
+    baseline, current = run_pair(monkeypatch, settings={"input_tokens": [1024], "cold_repeats": 3},
+                                 timings={**LLAMACPP, "context": 1500}, tokenizer_chars=8)
+    assert lengths(current)[1024]["conditions"]["cold"]["excluded"] == {"context_rejected": 1, "not_sent": 2}
+    result = compare_baseline(current, baseline)
+    assert rows(result) == [("Cold · 1,024 tokens", "request_shapes", "inconclusive")]
+    assert prefill_rows(result)[("prefill_cold_1024", "request_shapes")]["reason"].startswith(
+        "Request shapes differ (prompt characters)")
+    assert result.baseline["status"] == "inconclusive"
+
+
+def test_one_rate_limited_prompt_never_hides_failed_prompts_end_to_end(monkeypatch):
+    # Four long prompts answer HTTP 503 and a gateway sheds the fifth with 429: the error rise holds either way.
+    settings = {"input_tokens": [1024, 2048], "cold_repeats": 5}
+    shed = FailingLongPrompts(lambda n: "rate_limited" if n == 5 else "http_error", timings=LLAMACPP)
+
+    async def scenario():
+        reports = []
+        for endpoint in (SimEndpoint(timings=LLAMACPP), shed):
+            with endpoint:
+                reports.append(await run_suite(config(endpoint, checks=["prefill"], prefill=settings,
+                                                      limits={"min_samples": 5})))
+        return reports
+    baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
+    assert sorted(r.http_status for r in current.requests if r.scenario == "prefill_cold_2048") == [429, 503, 503, 503, 503]
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result)[("prefill_cold_2048", "error_rate")]
+    assert row["status"] == "fail" and "the increase holds either way" in row["reason"]
     assert result.baseline["status"] == "fail" and result.overall == "fail"
+
+
+@pytest.mark.parametrize(("current", "old", "baseline_limited", "expected"), [
+    (4, 0, 0, "fail"),          # one current 429 could only hide a fifth failure
+    (4, 0, 3, "fail"),          # 4 > 0 + 3
+    (4, 1, 3, "inconclusive"),  # every baseline 429 could have failed: 4 <= 1 + 3
+])
+def test_rate_limits_never_hide_more_failed_prompts(monkeypatch, current, old, baseline_limited, expected):
+    baseline, run = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 5})] * 2)
+    time_out(run, 2048, current)
+    time_out(baseline, 2048, old)
+    for report, count in ((run, 1), (baseline, baseline_limited)):
+        open_rows = [i for i, r in enumerate(report.requests)
+                     if r.scenario == "prefill_cold_2048" and r.status != "timeout"]
+        for index in open_rows[:count]:
+            report.requests[index] = reclassify(report.requests[index], status="failed", http_status=429, valid=False,
+                                                first_output_ms=None, prefill=None)
+        restate(report, 2048)
+    result = compare_baseline(run, baseline)
+    row = prefill_rows(result)[("prefill_cold_2048", "prefill_server_failures")]
+    assert row["status"] == expected
+    assert (row["current"], row["baseline"]) == (f"{current} of 5", f"{old} of 5")
+    assert (result.baseline["status"] == "fail") == (expected == "fail")
+
+
+class RateLimitedOnce(SimEndpoint):
+    """A gateway sheds one long prompt with HTTP 429."""
+    def __init__(self, **kwargs):
+        self.long_seen = 0
+        super().__init__(response_delay=self._choose, **kwargs)
+
+    def _choose(self, payload):
+        self.mode = "healthy"
+        if len(payload["messages"][-1]["content"]) > 6000:
+            self.long_seen += 1
+            if self.long_seen == 2:
+                self.mode = "rate_limited"
+        return 0
+
+
+@pytest.mark.parametrize("change", [
+    {"target": {"tokenizer": "explicit/model"}},  # configured tokenizer instead of the built-in one
+    {"request_timeout_seconds": 6},               # longer request timeout
+    {"stream": False},
+    {"current_settings": {"max_tokens": 16}},
+    {"endpoint": "rate_limited_once"},
+])
+def test_one_run_side_change_on_an_unchanged_server_never_fails_the_baseline(monkeypatch, change):
+    change = dict(change)
+    endpoint = RateLimitedOnce(timings=LLAMACPP) if change.pop("endpoint", None) else None
+    baseline, current = run_pair(monkeypatch, endpoint, **change)
+    result = compare_baseline(current, baseline)
+    assert result.baseline["status"] != "fail", rows(result)
+    if endpoint is not None:
+        assert [r.http_status for r in current.requests if r.http_status == 429] == [429]
+        row = prefill_rows(result)
+        assert ("prefill_cold_2048", "prefill_server_failures") not in row
+        assert "rate_limited" in {w["code"] for w in row[("prefill_cold_2048", "error_rate")]["warnings"]}
+
+
+@pytest.mark.parametrize("perturb", ["partial_frames", "connection_reset", "shorter_timeout_all_long_time_out"])
+def test_record_level_perturbations_never_fail_the_baseline(monkeypatch, perturb):
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 5})] * 2)
+    if perturb == "partial_frames":
+        # Timing frames carry prompt_n only (no cache_n); usage is unchanged.
+        for index, record in enumerate(current.requests):
+            if record.scenario == "prefill_cold_1024":
+                current.requests[index] = reclassify(record, prefill=record.prefill.model_copy(
+                    update={"processed_tokens": 800, "cached_tokens": None}))
+        restate(current, 1024)
+    elif perturb == "connection_reset":
+        fail_cold(current, 2048, 1, "connection_error")
+    else:
+        current.requests[:] = [r.model_copy(update={"request_timeout_seconds": 1}) for r in current.requests]
+        time_out(current, 2048, 5)
+    result = compare_baseline(current, baseline)
+    assert result.baseline["status"] != "fail", rows(result)
+    if perturb == "shorter_timeout_all_long_time_out":
+        row = prefill_rows(result)
+        assert row[("prefill_cold_2048", "prefill_server_failures")]["status"] == "inconclusive"
+        assert "Timeouts are left out of both runs" in row[("prefill_cold_2048", "error_rate")]["reason"]
+
+
+def test_partial_timing_frames_keep_a_first_answer_regression_failing(monkeypatch):
+    # Three of five frames carry only prompt_n 800 (no cache_n); usage still reports 1,054 input, 31 cached.
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5})] * 2)
+    for index, record in enumerate(current.requests):
+        if record.scenario == "prefill_cold_1024":
+            partial = record.prefill.model_copy(update={"processed_tokens": 800, "cached_tokens": None})
+            current.requests[index] = reclassify(record, first_output_ms=50.5,
+                                                 **({"prefill": partial} if record.workload["order"] < 3 else {}))
+    row = {r["metric"]: r for r in compare_baseline(current, baseline).baseline["targets"][0]["comparisons"]
+           if r["scenario"] == "prefill_cold_1024"}
+    assert row["prefill_tokens_per_second"]["status"] == "pass"
+    assert row["first_output_ms"]["status"] == "fail" and not row["first_output_ms"]["warnings"]
+
+
+def test_new_tokens_reads_timings_exactly_when_the_cache_state_does(monkeypatch):
+    from giraffe.prefill import new_tokens, timing_counts
+
+    report, ollama = runs(monkeypatch, plan(), plan(target={"metrics_profile": "ollama"}))
+    records = [r for r in report.requests + ollama.requests if "prefill" in r.check_ids]
+    variants = [reclassify(records[0], prefill=records[0].prefill.model_copy(update={"cached_tokens": None})),
+                reclassify(records[0], prefill=records[0].prefill.model_copy(update={"processed_tokens": None})),
+                reclassify(records[0], prefill=None)]
+    for record in records + variants:
+        uses_timings = "timings" in (record.workload.get("prefill_cache_source") or "")
+        assert uses_timings == (timing_counts(record.prefill) is not None)
+        if uses_timings:
+            assert new_tokens(record) == record.prefill.processed_tokens
+        elif new_tokens(record) is not None:
+            assert new_tokens(record) == record.input_tokens - record.cached_prompt_tokens
+
+
+@pytest.mark.parametrize(("fact", "expected"), [
+    (None, "declared"),
+    ({"kind": "configured", "status": "unverified"}, "configured"),
+    ({"kind": "reported", "status": "runtime_reported", "provenance": "configured-collector"}, "reported"),
+    ({"kind": "reported", "status": "stale", "provenance": "configured-collector"}, "stale"),
+    ({"kind": "reported", "status": "unverified", "provenance": "llamacpp /props"}, "unverified"),
+    ({"kind": "reported", "status": "unverified", "provenance": "preflight llamacpp /props", "collected_at": "now"}, "reported"),
+    ({"kind": "reported", "status": "unverified", "provenance": "preflight llamacpp /props",
+      "collected_at": "2026-01-01T00:00:00Z"}, "unverified"),
+])
+def test_only_a_fresh_server_report_is_a_trusted_window(fact, expected):
+    from datetime import datetime, timezone
+
+    from giraffe.prefill import trusted_window_source
+
+    if fact and fact.get("collected_at") == "now":
+        fact = {**fact, "collected_at": datetime.now(timezone.utc).isoformat()}
+    assert trusted_window_source(fact) == expected
+
+
+def test_runs_persist_the_window_and_its_source(monkeypatch):
+    report, = runs(monkeypatch, plan(target={"deployment": {"serving": {"context_limit": 1500}}}))
+    assert {(n, e["window"], e["window_source"]) for n, e in lengths(report).items()} == {
+        (1024, 1500, "configured"), (2048, 1500, "configured")}
+
+
+@pytest.mark.realtime(reason="executes the comparison view in a Node subprocess")
+def test_outcome_rows_render_as_outcomes_with_their_reason(monkeypatch):
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 5})] * 2)
+    fail_cold(current, 2048, 1, "context_rejection")
+    drop_length(current, 1024, "not_sent", "The run stopped before this length.")
+    result = compare_baseline(current, baseline)
+    row = prefill_rows(result)
+    failures, coverage = row[("prefill_cold_2048", "prefill_server_failures")], row[("prefill_cold_1024", "prefill_length_supported")]
+    assert (failures["status"], failures["baseline"], failures["current"]) == ("fail", "0 of 5", "1 of 5")
+    assert coverage["status"] == "inconclusive"
+    summary = {r["metric"]: r for r in comparison_summary(result)["rows"]}
+    assert summary["prefill_server_failures"]["change"] == "Outcome changed"
+    assert summary["prefill_server_failures"]["evidence_section"] == "delivery"
+    assert (summary["prefill_server_failures"]["baseline"], summary["prefill_server_failures"]["current"]) == ("0 of 5", "1 of 5")
+    terminal = extra_section(build_run_summary(result), next(
+        section for section in build_run_summary(result).sections if section.kind == "baseline"))[1]
+    assert (1, failures["reason"]) in terminal and not any("nan" in line.lower() for _, line in terminal)
+    run_render_checks(r'''
+const rows=%s,html=comparisonTable(rows);
+assert.doesNotMatch(html,/NaN/);
+assert.match(html,/0 of 5/);assert.match(html,/1 of 5/);
+assert.match(html,/Outcome changed/);assert.match(html,/Not comparable/);
+assert.equal((html.match(/Recorded outcome/g)||[]).length,2);
+assert.ok(html.includes(%s));assert.ok(html.includes(%s));
+assert.equal(comparisonCategory(rows[0]),'delivery');assert.equal(comparisonCategory(rows[1]),'timing');
+''' % (json.dumps([failures, coverage]), json.dumps(failures["reason"]), json.dumps(coverage["reason"].split(":")[0])))
 
 
 def test_timeouts_under_a_shorter_request_timeout_are_inconclusive(monkeypatch):

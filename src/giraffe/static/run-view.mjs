@@ -208,8 +208,10 @@ export function comparisonOutputs(target) {
   }
   return rows;
 }
+// Comparison rows whose values are recorded outcomes ("1 of 5", a cold-sample state), not measurements.
+export const outcomeMetrics=new Set(['prefill_server_failures','prefill_length_supported']);
 export function comparisonChange(row) {
-  if(row.metric==='attribution_outcome'||(row.metric==='policy_acceptance'&&row.check==='gateway_access')){
+  if(row.metric==='attribution_outcome'||(row.metric==='policy_acceptance'&&row.check==='gateway_access')||outcomeMetrics.has(row.metric)){
     return row.status==='inconclusive'?'Not comparable':row.current===row.baseline?'Same outcome':'Outcome changed';
   }
   if(row.metric==='policy_acceptance')return row.current===row.baseline?'Same qualification':'Qualification changed';
@@ -227,7 +229,7 @@ export function comparisonMetricLabel(row) {
 export function comparisonWarnings(row) {
   return row.warnings?.length?row.warnings.map(w=>w.message):row.status==='inconclusive'?[row.reason||'Insufficient evidence to interpret this change.']:[];
 }
-export function comparisonCategory(row){if(row.metric==='attribution_outcome')return 'gateway-attribution-outcomes';if(row.check==='gateway_access')return 'gateway-access-decisions';if(row.check==='gateway_policy'&&row.metric==='policy_acceptance')return 'gateway-policy-outcomes';return ['correctness_rate','output_tokens','output_chars'].includes(row.metric)?'answers':['valid_completion_rate','error_rate'].includes(row.metric)?'delivery':'timing';}
+export function comparisonCategory(row){if(row.metric==='attribution_outcome')return 'gateway-attribution-outcomes';if(row.check==='gateway_access')return 'gateway-access-decisions';if(row.check==='gateway_policy'&&row.metric==='policy_acceptance')return 'gateway-policy-outcomes';return ['correctness_rate','output_tokens','output_chars'].includes(row.metric)?'answers':['valid_completion_rate','error_rate','prefill_server_failures'].includes(row.metric)?'delivery':'timing';}
 export function comparisonWarningSummary(row) {
   const notes=[];
   for(const warning of row.warnings||[]){
@@ -252,8 +254,8 @@ export function comparisonPolicyOutcomes(outcomes) {
 export function comparisonTable(rows) {
   return `<div class="comparison-values">${rows.map(row=>{
     const warnings=comparisonWarnings(row),shortWarnings=comparisonWarningSummary(row),commonWindow=row.aggregation==='common_window';
-    const showReason=row.check==='gateway_policy'&&row.metric==='policy_acceptance'&&['fail','inconclusive'].includes(row.status)&&typeof row.reason==='string'&&row.reason.trim()&&!warnings.some(warning=>typeof warning==='string'&&warning.trim()===row.reason.trim());
-    const aggregation=commonWindow?'Common window':row.aggregation==='observed'?(row.metric==='attribution_outcome'?'Observed outcome':'Policy evidence'):({mean:'Rate',p95:'P95'}[row.aggregation]||'Median');
+    const showReason=((row.check==='gateway_policy'&&row.metric==='policy_acceptance')||outcomeMetrics.has(row.metric))&&['fail','inconclusive'].includes(row.status)&&typeof row.reason==='string'&&row.reason.trim()&&!warnings.some(warning=>typeof warning==='string'&&warning.trim()===row.reason.trim());
+    const aggregation=commonWindow?'Common window':outcomeMetrics.has(row.metric)?'Recorded outcome':row.aggregation==='observed'?(row.metric==='attribution_outcome'?'Observed outcome':'Policy evidence'):({mean:'Rate',p95:'P95'}[row.aggregation]||'Median');
     let label;
     if(row.aggregation==='observed')label=row.status==='fail'?'Observed failure':warnings.length?'Unverified':'Observed';
     else if(commonWindow)label=row.status==='fail'?'Observed decrease':warnings.length?'Warning':'Observed';
