@@ -1694,3 +1694,201 @@ def test_the_constructor_never_changes_its_argument_and_keeps_conforming_params(
     assert rc.reason("baseline_check_not_covered", missing_checks=["serving", "first_output"]).params == {
         "missing_checks": ["serving", "first_output"]}
     assert caplog.records == []
+
+
+# --- A reason states only what its site has established: four static gates ----------------------
+# Each lists today's sites with why each is a single window / single failure / run-level fact; a new site fails
+# until it is derived from its records or listed here with its justification, and a listed site that is gone fails.
+
+def _owners(tree):
+    """Each node's innermost enclosing ``def`` / ``class`` qualname ('' at module level)."""
+    owner = {}
+
+    def walk(node, name):
+        for child in ast.iter_child_nodes(node):
+            inner = (f"{name}.{child.name}" if name else child.name) if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else name
+            owner[child] = inner
+            walk(child, inner)
+    walk(tree, "")
+    return owner
+
+
+def _rc_calls(tree, names=("reason", "mapped_reason")):
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in names
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "rc"):
+            yield node, node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else None
+
+
+def _ancestors(tree, node):
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return
+        yield node
+
+
+def fixed_phase_sites(sources):
+    """(file, function, code, phase) -> count, for every reason call with a string-literal ``phase=``."""
+    from collections import Counter
+    found = Counter()
+    for name, text in sources.items():
+        tree = ast.parse(text)
+        owner = _owners(tree)
+        for call, code in _rc_calls(tree):
+            for keyword in call.keywords:
+                if keyword.arg == "phase" and isinstance(keyword.value, ast.Constant):
+                    found[(name, owner.get(call), code, keyword.value.value)] += 1
+    return dict(found)
+
+
+def fixed_phase_rows(maps):
+    """(map, key, phase) for every map row whose params fix a ``phase``."""
+    return {(name, key, row[1]["phase"]) for name, table in maps.items() for key, row in table.items()
+            if isinstance(row, tuple) and "phase" in row[1]}
+
+
+def except_reason_sites(sources):
+    """(file, function, code) -> count, for every reason call lexically inside an ``except`` handler."""
+    from collections import Counter
+    found = Counter()
+    for name, text in sources.items():
+        tree = ast.parse(text)
+        owner = _owners(tree)
+        for call, code in _rc_calls(tree):
+            if any(isinstance(node, ast.ExceptHandler) for node in _ancestors(tree, call)):
+                found[(name, owner.get(call), code)] += 1
+    return dict(found)
+
+
+def refusal_sites(sources):
+    """``budget_limited`` built lexically under a test that calls ``allowed(``: forbidden outright."""
+    def calls_allowed(test):
+        return any(isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", None)) == "allowed"
+                   for node in ast.walk(test))
+    found = []
+    for name, text in sources.items():
+        tree = ast.parse(text)
+        for call, code in _rc_calls(tree, ("reason",)):
+            if code == "budget_limited" and any(isinstance(node, (ast.If, ast.IfExp, ast.While)) and calls_allowed(node.test)
+                                                for node in _ancestors(tree, call)):
+                found.append(f"{name}:{call.lineno}")
+    return found
+
+
+def stop_cause_reads(sources):
+    """(file, function, attribute read on it or '') -> count, for every read of a ``stop_cause`` attribute outside
+    ``_Run`` and ``stop_cause.py``: the run-wide cause, which a per-target label must not take as its own."""
+    from collections import Counter
+    found = Counter()
+    for name, text in sources.items():
+        if name == "stop_cause.py":
+            continue
+        tree = ast.parse(text)
+        owner = _owners(tree)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "stop_cause":
+                # A read with no enclosing function (a module-level table of lambdas) is keyed by its line.
+                where = owner.get(node) or f"<module>:{node.lineno}"
+                if name == "runner.py" and (where == "_Run" or where.startswith("_Run.")):
+                    continue
+                outer = parents.get(node)
+                read = outer.attr if isinstance(outer, ast.Attribute) and outer.value is node else ""
+                found[(name, where, read)] += 1
+    return dict(found)
+
+
+def _sources():
+    return {path.relative_to(SRC).as_posix(): path.read_text(encoding="utf-8") for path in sorted(SRC.rglob("*.py"))}
+
+
+# G-phase: (file, function, code, phase): (count, why its records are in one window).
+FIXED_PHASES = {
+    ("runner.py", "_checks", "requests_failed", "context"): (
+        1, "the context check's own records: every request of that check is a context prompt"),
+    ("runner.py", "_checks", "missing_timing", "recovery"): (1, "_missing_timing over probes only (scenario recovery)"),
+    ("runner.py", "_checks", "requests_failed", "pack_serial"): (
+        1, "pack_control records of this target's pack_specs fixtures: the serial pack only"),
+    ("runner.py", "_checks", "correctness_below_limit", "pack_serial"): (1, "the same serial pack_control records"),
+    ("runner.py", "_checks", "pack_coverage_incomplete", "serial"): (1, "control_status: the serial pack only"),
+    ("runner.py", "_checks", "correctness_below_limit", "pack_repeat"): (
+        1, "loaded_status from _cannot_meet_correctness: the loaded repeat only"),
+    ("runner.py", "_checks", "pack_coverage_incomplete", "repeat"): (1, "loaded_status: the loaded repeat only"),
+}
+# G-phase map rows: (map, key, phase): why every consumer of that key feeds it one window.
+FIXED_PHASE_ROWS = {
+    ("CANCELLATION_FACT_REASONS", "limit_requests_failed", "output_limit"): "failed_limits: limits/stop_control records",
+    ("RECOVERY_FACT_REASONS", "baseline_errors", "baseline"): "recovery_baseline records only",
+    ("RECOVERY_FACT_REASONS", "sustained_errors", "sustained"): "sustained records only",
+    ("RECOVERY_FACT_REASONS", "probe_errors", "recovery"): "probes only (scenario recovery)",
+    ("RECOVERY_FACT_REASONS", "probe_timing", "recovery"): "_timing_violations over probes only",
+}
+# G-except: (file, function, code): (count, the single failure it labels).
+EXCEPT_REASONS = {
+    ("backend_cancellation.py", "exercise", "backend_unverified"): (
+        2, "the evidence open failure: TraceUnusable.cause, or trace_unreadable for OSError"),
+    ("backend_cancellation.py", "exercise", "unmapped_cause"): (1, "an untyped ValueError: a labelling gap (_violation)"),
+    ("runner.py", "_restart", "time_limited"): (1, "a TimeoutError of a wait the run deadline bounded"),
+    ("runner.py", "_restart", "restart_hook_failed"): (1, "a launch failure, or a wait the request timeout bounded"),
+}
+# G-stopkind: (file, function, attribute): (count, why it is a run-level fact, not a per-target label).
+STOP_CAUSE_READS = {
+    ("runner.py", "_run_suite", "kind"): (
+        3, "run-wide: the memory overlay (a run-wide memory stop only) and the run's verdict_reason"),
+    ("runner.py", "_run_suite", ""): (5, "run-wide: the report's stop_cause field, verdict_reason and run_finished"),
+    ("runner.py", "_target", "kind"): (
+        1, "readiness: whether the run's latched cause is a hard one, read only when halt_reason came from it "
+           "(this target's own endpoint abort is tested first)"),
+}
+
+
+def test_every_fixed_phase_is_listed_with_why_its_records_are_in_one_window():
+    assert fixed_phase_sites(_sources()) == {key: count for key, (count, _) in FIXED_PHASES.items()}
+    assert fixed_phase_rows(rc.VERDICT_REASON_MAPS) == set(FIXED_PHASE_ROWS)
+
+
+def test_every_reason_built_in_an_except_handler_is_listed_with_the_failure_it_labels():
+    assert except_reason_sites(_sources()) == {key: count for key, (count, _) in EXCEPT_REASONS.items()}
+
+
+def test_no_refusal_is_labelled_budget_limited_under_an_allowed_test():
+    assert refusal_sites(_sources()) == []
+
+
+def test_every_read_of_the_run_wide_stop_cause_outside_the_run_is_listed():
+    assert stop_cause_reads(_sources()) == {key: count for key, (count, _) in STOP_CAUSE_READS.items()}
+
+
+def test_the_four_gates_report_planted_violations():
+    planted = {"scratch.py": (
+        "def label(run, target, records):\n"
+        "    why = rc.reason('requests_failed', phase='sustained')\n"
+        "    again = rc.mapped_reason(TABLE, 'x', phase='sustained')\n"
+        "    try:\n"
+        "        pass\n"
+        "    except ValueError:\n"
+        "        why = rc.reason('trace_unreadable')\n"
+        "    if not run.allowed(target):\n"
+        "        why = rc.reason('budget_limited')\n"
+        "    why = rc.reason('budget_limited') if run.allowed(target) else why\n"
+        "    kind = run.stop_cause.kind\n"
+        "    cause = run.stop_cause\n")}
+    assert fixed_phase_sites(planted) == {("scratch.py", "label", "requests_failed", "sustained"): 1,
+                                          ("scratch.py", "label", None, "sustained"): 1}
+    assert fixed_phase_rows({"TABLE": {"x": ("requests_failed", {"phase": "sustained"}), "y": "requests_failed"}}) == {
+        ("TABLE", "x", "sustained")}
+    assert except_reason_sites(planted) == {("scratch.py", "label", "trace_unreadable"): 1}
+    assert refusal_sites(planted) == ["scratch.py:9", "scratch.py:10"]
+    assert stop_cause_reads(planted) == {("scratch.py", "label", "kind"): 1, ("scratch.py", "label", ""): 1}
+    # A second identical fixed-phase call is counted, so it does not pass unseen.
+    doubled = {"m.py": "def f():\n    rc.reason('a', phase='p')\n    rc.reason('a', phase='p')\n"}
+    assert fixed_phase_sites(doubled) == {("m.py", "f", "a", "p"): 2}
+    # The run itself and stop_cause.py read the cause freely; a nested function inside _Run is still the run.
+    inside = {"runner.py": "class _Run:\n    def halt(self):\n        return self.stop_cause.kind\n",
+              "stop_cause.py": "def f(run):\n    return run.stop_cause\n"}
+    assert stop_cause_reads(inside) == {}
+    table = {"load.py": "REASONS = {\n    'stopped': lambda run: run.stop_cause.kind,\n}\n"}
+    assert stop_cause_reads(table) == {("load.py", "<module>:2", "kind"): 1}
