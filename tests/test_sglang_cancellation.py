@@ -210,12 +210,16 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
                  marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
     pytest.param("budget_copy_miss", "inconclusive",
                  marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
+    pytest.param("followup_not_dispatched", "inconclusive",
+                 marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
 ])
 async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
     path = tmp_path / "traces.jsonl"
     path.touch()
 
     class Client:
+        _supports_rate_limit_control = mode == "followup_not_dispatched"
+
         def __init__(self, *args, max_connections=None):
             pass
 
@@ -226,6 +230,10 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
             pass
 
         async def execute(self, spec, **kwargs):
+            if self._supports_rate_limit_control:
+                if spec.scenario == "backend_cancel_followup":
+                    raise ValueError("Cannot prepare follow-up")
+                kwargs["_before_send"]()
             if spec.scenario not in {"backend_cancel", "backend_cancel_followup"}:
                 status = "cancelled" if spec.scenario == "client_cancel" else "timeout" if spec.scenario == "client_deadline" else "completed"
                 output = ("blue [END] green" if spec.fixture_id.startswith("limits.stop_control")
@@ -323,6 +331,15 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed, copy score passed"
         assert followup["summary"] == "1 of 1 backend follow-up requests failed."
         assert check.metrics["mechanism_cause"] == "backend_failed"
+    if mode == "followup_not_dispatched":
+        record = next(r for r in report.requests if r.scenario == "backend_cancel_followup")
+        assert record.not_dispatched and record.sent is False
+        assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+        assert len(followup["evidence_ids"]) == 2 and record.id in followup["evidence_ids"]
+        assert (followup["replies_received"], followup["replies_attempted"]) == (1, 1)
+        assert followup["status"] == "inconclusive" and "not_dispatched" in followup["facts"]
+        assert check.metrics["reason_code"] == "not_dispatched"
+        assert "prepared locally" in check.summary and "enable streaming" not in check.summary
     if mode in {"budget", "budget_copy_miss", "late_budget"}:
         assert backend["probes"][0]["followup_unsent"]
         assert (followup["replies_received"], followup["replies_attempted"]) == (1, 1)

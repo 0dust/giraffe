@@ -42,7 +42,7 @@ from .pack_results import (CACHE_NOTE, LOAD_PASS, describe_pack_passes, observed
                            pack_overlap_missing, pack_schedule_note, pack_verdict_text, repeat_pass_label)
 from .request_pack import pack_identity, pack_preview, pack_specs
 from .timeout_warning import TimeoutWatch, format_timeout_warning
-from .request_outcome import count_outcomes, preparation_failure_reason, request_outcome
+from .request_outcome import count_outcomes, dispatched_records, preparation_failure_reason, request_outcome
 from .stats import percentile
 from .local_tokenizer import TokenizerUnavailable
 from .resources import PhaseSampler, SAMPLING, peak_rss_bytes
@@ -2528,7 +2528,7 @@ _BASELINE_BUDGET = ("reasoning exhausted the pre-cancellation baseline's output 
                     "follow-up delay cannot be compared")
 # Label reply part: the first group with a present fact names it.
 _REPLY_PARTS = ((("client_error", "backend_error"), "Follow-up request failed"),
-                (("client_unsent", "backend_unsent", "incomplete"), "Some follow-ups not completed"),
+                (("client_unsent", "backend_unsent", "not_dispatched", "incomplete"), "Some follow-ups not completed"),
                 (("backend_budget",), "Reply without an answer"),
                 (("delayed",), "Reply delayed"))
 _SEVERITY = {"fail": 0, "inconclusive": 1, None: 2}
@@ -2548,17 +2548,22 @@ def _followup_facts(records: list[RequestRecord], failures: list[dict], backend:
     already explains it). ``planned`` is the recipe's client probe count; ``delay`` compares the first probe's
     first output with the same-fixture baseline's.
     """
-    followups = [r for r in records if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+    # A local preparation failure occupies a planned slot and keeps its evidence, but never reached transport.
+    recorded = [r for r in records if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+    recorded_probes = [r for r in recorded if r.scenario == "cancellation_probe"]
+    followups = dispatched_records(recorded)
+    not_dispatched = len(recorded) - len(followups)
+    missing = planned - len(recorded_probes)
     probes = [r for r in followups if r.scenario == "cancellation_probe"]
     sent = [r for r in followups if r.scenario == "backend_cancel_followup"]
-    outcomes = {r.id: request_outcome(r) for r in followups}
+    outcomes = {r.id: request_outcome(r) for r in recorded}
 
     def count(items, matching):
         return sum(outcomes[r.id] in matching for r in items)
 
     # Follow-up delay against a same-fixture baseline exposes leaked generation on shared slots.
     baseline = next((r for r in records if r.scenario == "cancellation_baseline"), None)
-    first = next((r for r in probes if baseline and r.fixture_id == baseline.fixture_id), None)
+    first = next((r for r in recorded_probes if baseline and r.fixture_id == baseline.fixture_id), None)
     before = baseline.first_output_ms if baseline and request_outcome(baseline) == "ok" else None
     after = first.first_output_ms if first and outcomes[first.id] == "ok" else None
     threshold = max(3 * before, before + 1000) if before is not None else None
@@ -2566,7 +2571,7 @@ def _followup_facts(records: list[RequestRecord], failures: list[dict], backend:
     baseline_budget = bool(baseline and reasoning_budget(baseline))
     # A missing comparison needs its own clause only when no other fact covers the baseline or first probe record.
     explained = ((before is not None or baseline_budget)
-                 and (after is not None or (outcomes[first.id] != "ok" if first else planned > len(probes))))
+                 and (after is not None or (outcomes[first.id] != "ok" if first else missing > 0)))
     wrong = {r.fixture_id for r in probes if r.score is False}
     rows = [row for row in failures if row["fixture_id"] in wrong]
     caused = [row for row in rows if fixture_attribution(row) == "condition"]
@@ -2575,17 +2580,19 @@ def _followup_facts(records: list[RequestRecord], failures: list[dict], backend:
              and (row in rows or fixture_attribution(row) == "baseline")]
     unsent = sum(bool(probe.get("followup_unsent")) for probe in backend.get("probes", []))
     errors, sent_errors = count(probes, states.REQUEST_OUTCOME_ERRORS), count(sent, states.REQUEST_OUTCOME_ERRORS)
-    incomplete = count(followups, {"cancelled", "not_dispatched", "intentional_stop"})
+    incomplete = count(followups, {"cancelled", "intentional_stop"})
     budget, sent_budget = count(probes, {"budget_exhausted"}), count(sent, {"budget_exhausted"})
     unscored = sum(outcomes[r.id] == "ok" and r.score is None for r in probes)
     candidates = (
         ("client_error", errors, "fail", f"{errors} of {len(probes)} follow-up requests failed after client cancellation"),
         ("backend_error", sent_errors, "fail", f"{sent_errors} of {len(sent)} backend follow-up requests failed"),
         ("cancel_caused_miss", caused, "fail", caused and followup_misses(caused, probes)),
-        ("client_unsent", planned > len(probes), "inconclusive",
-         f"{planned - len(probes)} of {planned} client follow-ups were not sent"),
+        ("client_unsent", missing > 0, "inconclusive", f"{missing} of {planned} client follow-ups were not sent"),
         ("backend_unsent", unsent, "inconclusive", f"{unsent} backend follow-up{'s were' if unsent > 1 else ' was'} "
                                                    "not sent; inference after cancellation is unverified"),
+        ("not_dispatched", not_dispatched, "inconclusive",
+         f"{not_dispatched} follow-up{'s' if not_dispatched > 1 else ''} could not be prepared locally "
+         f"and {'were' if not_dispatched > 1 else 'was'} not sent"),
         ("incomplete", incomplete, "inconclusive", f"{incomplete} of {len(followups)} follow-up requests did not complete"),
         ("probe_budget", budget, "inconclusive", f"{budget} of {len(probes)} follow-ups ran out of output budget before an answer"),
         ("backend_budget", sent_budget, "inconclusive",
@@ -2601,16 +2608,18 @@ def _followup_facts(records: list[RequestRecord], failures: list[dict], backend:
     )
     kinds = {fixture_attribution(row) for row in rows}
     present = sorted((fact for fact in candidates if fact[1]), key=lambda fact: _SEVERITY[fact[2]])
-    return {"facts": {code: (contribution, text) for code, _, contribution, text in present},
+    facts = {code: (contribution, text) for code, _, contribution, text in present}
+    # Losing the first probe locally also prevents a delay comparison. A missing baseline is independent.
+    preparation_only = "not_dispatched" in facts and explained and facts.keys() <= {"not_dispatched", "no_compare", "other_miss"}
+    return {"facts": facts, "preparation_only": preparation_only,
             "delay": {"baseline_first_output_ms": before, "followup_first_output_ms": after,
                       "threshold_ms": threshold, "delayed": delayed},
             "replies_received": sum(outcome in {"ok", "budget_exhausted"} for outcome in outcomes.values()),
-            # Missing follow-ups affect coverage, but only recorded attempts belong in the reply count.
             "replies_attempted": len(followups),
             "copy_attempted": len(probes),
             "copy_correct": sum(r.score is True for r in probes), "copy_scored": sum(r.score is not None for r in probes),
             "copy_cause": (next(iter(kinds)) if len(kinds) == 1 else "mixed") if kinds else None,
-            "evidence_ids": [r.id for r in followups]}
+            "evidence_ids": [r.id for r in recorded]}
 
 
 def _followup_result(found: dict) -> dict:
@@ -3126,6 +3135,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             # A cancellation-caused miss leads instead: it fails the check below.
             if status == "pass" and facts.keys() & {"incomplete", "unscored"} and "cancel_caused_miss" not in facts:
                 status, summary, cause = "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers"
+            # Retain the shared preparation guidance unless required termination evidence was also missing.
+            if (found["preparation_only"] and cause in {"no_baseline_compare", "backend_unverified"}
+                    and server_stop["status"] in {"pass", "unverified"}):
+                cause = "not_dispatched"
             metrics["mechanism_cause"] = cause
             # Wrong answers fail the check only when cancellation caused them: right before it, wrong after.
             if config.stream and status != "fail" and "cancel_caused_miss" in facts:
@@ -3342,7 +3355,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
     # Apply this after verdict wording and across delegated/early check branches.
     # Check membership also covers local failures filtered out of timing evidence.
     for check in result + workload_results:
-        if check.status != "pass":
+        if check.status != "pass" and not (check.id == "cancellation" and check.status == "inconclusive"
+                                           and check.metrics.get("mechanism_cause") == "not_dispatched"):
             continue
         evidence = set(check.evidence_ids)
         records = [record for record in all_records

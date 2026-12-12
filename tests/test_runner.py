@@ -1656,6 +1656,52 @@ def test_followup_request_failure_fails_cancellation(client, monkeypatch, fault)
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("first,second,replies", [
+    ("local", "local", (0, 0)), ("local", "ok", (1, 1)), ("ok", "local", (1, 1)),
+    ("timeout", "local", (0, 1)), ("wrong", "local", (1, 1)),
+])
+def test_followup_preparation_failures_are_evidence_but_not_attempts(client, monkeypatch, first, second, replies):
+    async def scenario():
+        original = client.execute
+        outcomes = iter((first, second))
+
+        async def prepare(self, spec, *, _before_send, _wait_to_send, _on_http_status, **kwargs):
+            outcome = next(outcomes) if spec.scenario == "cancellation_probe" else "ok"
+            if outcome == "local":
+                raise ValueError("could not prepare request")
+            _before_send()
+            record = await original(self, spec, **kwargs)
+            if outcome == "timeout":
+                return record.model_copy(update={"status": "timeout", "valid": False, "output": ""})
+            if outcome == "wrong":
+                return record.model_copy(update={"output": "Wrong answer"})
+            return record
+
+        monkeypatch.setattr(client, "_supports_rate_limit_control", True, raising=False)
+        monkeypatch.setattr(client, "execute", prepare)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        row = result.metrics["cancellation_results"]["followup"]
+        probes = [r for r in report.requests if r.scenario == "cancellation_probe"]
+        assert [r.not_dispatched for r in probes] == [first == "local", second == "local"]
+        assert row["evidence_ids"] == [r.id for r in probes]
+        assert (row["replies_received"], row["replies_attempted"]) == replies
+        assert row["replies_attempted"] == sum(r.sent for r in probes)
+        assert "not_dispatched" in row["facts"] and "client_unsent" not in row["facts"]
+        assert "prepared locally" in row["summary"]
+        if first in {"timeout", "wrong"}:
+            assert result.status == row["status"] == "fail"
+            assert ("client_error" if first == "timeout" else "cancel_caused_miss") in row["facts"]
+        else:
+            assert result.status == row["status"] == "inconclusive"
+            assert row["label"] == ("Some follow-ups not completed, copy score passed"
+                                    if "ok" in (first, second) else "No follow-up sent")
+            assert ("no_compare" in row["facts"]) == (first == "local")
+            assert result.metrics["reason_code"] == "not_dispatched" and "prepared locally" in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
 def test_reasoning_budget_followup_is_a_reply_without_a_scored_answer(client, monkeypatch):
     async def scenario():
         original = client.execute
