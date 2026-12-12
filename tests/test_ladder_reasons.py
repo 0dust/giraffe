@@ -239,6 +239,32 @@ def test_refusal_and_halt_reasons_match_allowed_and_stop_reason(monkeypatch, nam
     assert (name in {"nothing", "target_quota"}) == (halt is None)
 
 
+HALT_KINDS = {"user": "user", "time_limit": "duration", "memory": "memory", "error_threshold": "error_threshold",
+              "rate_limit": "rate_limit", "cancelled": "cancelled", "endpoint": "endpoints_unresponsive",
+              "endpoint_then_user": "endpoints_unresponsive", "request_budget": "request_budget",
+              "target_quota": "none", "nothing": "none"}
+
+
+@pytest.mark.parametrize("name", list(HALT_KINDS))
+def test_halt_kind_is_this_targets_endpoint_abort_else_the_latched_kind_else_none(monkeypatch, name):
+    """The stop-kind form of halt_reason: none exactly when halt_reason is None; this target's own endpoint abort
+    wins over a run-wide cause latched after it (endpoint_then_user: the run-wide kind is user)."""
+    from tests.virtual_clock import run_virtual
+    latch, settings, targets, _ = REFUSALS.get(name, (_latch_nothing, {}, [], None))
+
+    async def scenario():
+        run = runner._Run(config(targets=[Target(name="service", model="local", url="http://localhost:1234"),
+                                          *targets], checks=["access"], **settings), None, None)
+        await latch(run)
+        run.allowed("service")
+        return run, run.halt_kind("service"), run.halt_reason("service")
+    run, kind, halt = run_virtual(monkeypatch, scenario())
+    assert kind == HALT_KINDS[name], (name, kind)
+    assert (kind == "none") == (halt is None)
+    if name == "endpoint_then_user":
+        assert run.stop_cause.kind == "user"
+
+
 def test_restart_hook_wait_cut_by_the_run_deadline_is_the_time_limit(monkeypatch):
     run, check = _restart_run(monkeypatch, _latch_nothing, settings={"max_duration_seconds": 1}, seconds=60)
     assert_reasons(check, "time_limited", sentence="Restart hook did not complete (TimeoutError)")

@@ -141,7 +141,9 @@ WINDOW_PHASES = frozenset({"recovery", "continuity", "drain_window", "post_remov
 # pack_results.repeat_pass_label and pack_results.LOAD_PASS: the request pack's repeat-pass names.
 REPEAT_LABELS = frozenset({"Repeat requests", "One request at a time (repeat)", "Concurrent requests",
                            "Load test traffic"})
-# states.STOP_KINDS, and none where no stop cause is latched.
+# states.STOP_KINDS, and none where no stop cause is latched. On a per-target reason (runner._Run.halt_kind),
+# endpoints_unresponsive also means this target's own endpoint aborted; run-wide it is latched only when every
+# endpoint aborted.
 STOP_KIND_VALUES = frozenset({"user", "cancelled", "duration", "request_budget", "error_threshold", "rate_limit",
                               "endpoints_unresponsive", "memory", "none"})
 # load_test.delivery_cause: why a maintained-concurrency condition did not reach its level.
