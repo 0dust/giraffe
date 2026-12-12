@@ -108,6 +108,358 @@ def test_blocked_restart_without_a_recorded_cause_is_not_ready():
     assert_reasons(check, "restart_not_ready", sentence="Restart readiness unavailable")
 
 
+# --- Restart refusals and cuts carry the run's own cause (_Run.halt_reason / refusal_reason) ------
+
+async def _latch_user(run):
+    run.stop.set()
+
+
+async def _latch_duration(run):
+    import asyncio
+    from giraffe import clock
+    await asyncio.sleep(run.deadline - clock.monotonic() + 1)
+
+
+async def _latch_memory(run):
+    run.rss_at_start_bytes = 0
+    run.memory_sample(2 * run.config.max_memory_mb * 1024**2, unfinished={("service", "access")})
+
+
+async def _latch_errors(run):
+    run.errors = run.config.stop_after_errors
+
+
+async def _latch_rate_limit(run):
+    for _ in range(run.config.stop_after_errors):
+        run.observe_http_status("service", 429, 0.0, count_toward_stop=True)
+
+
+async def _latch_cancelled(run):
+    from giraffe import states
+    run._latch_stop(states.STOP_KIND_CANCELLED)
+
+
+async def _latch_endpoint(run):
+    import asyncio
+    run.endpoint_attempt("service")
+    await asyncio.sleep(run.config.unresponsive_for_seconds + 1)
+    for _ in range(run.config.unresponsive_after_failures):
+        run.endpoint_failure("service")
+
+
+async def _latch_endpoint_then_user(run):
+    await _latch_endpoint(run)
+    run.stop.set()
+
+
+async def _latch_budget(run):
+    run.budget_used = run.config.max_requests
+
+
+async def _latch_quota(run):
+    run.budget_used = run.budget_counts["service"] = run.quotas["service"]
+
+
+async def _latch_nothing(run):
+    pass
+
+
+ENDPOINT = {"unresponsive_after_failures": 2, "unresponsive_for_seconds": 1}
+OTHER = Target(name="other", model="local", url="http://localhost:1235")
+# (latch, settings, extra targets, expected reason; None = this target's recorded endpoint abort reason)
+REFUSALS = {
+    "user": (_latch_user, {"max_requests": None}, [], rc.reason("run_stopped_by_user")),
+    "time_limit": (_latch_duration, {"max_requests": None}, [], rc.reason("time_limited")),
+    "memory": (_latch_memory, {"max_requests": None, "max_memory_mb": 1}, [],
+               rc.reason("memory_limit_reached", growth_mib=2, limit_mib=1)),
+    "error_threshold": (_latch_errors, {"max_requests": None}, [], rc.reason("error_threshold_reached", max_errors=20)),
+    "rate_limit": (_latch_rate_limit, {"max_requests": None}, [], rc.reason("run_stopped", stop_kind="rate_limit")),
+    "cancelled": (_latch_cancelled, {"max_requests": None}, [], rc.reason("run_stopped", stop_kind="cancelled")),
+    "endpoint": (_latch_endpoint, {"max_requests": None, **ENDPOINT}, [], None),
+    # With a second target the abort is this target's own, and the user stop is latched after it.
+    "endpoint_then_user": (_latch_endpoint_then_user, {"max_requests": None, **ENDPOINT}, [OTHER], None),
+    "request_budget": (_latch_budget, {}, [], rc.reason("budget_limited")),
+    "target_quota": (_latch_quota, {"max_requests": 10}, [OTHER], rc.reason("budget_limited")),
+}
+
+
+def _restart_run(monkeypatch, latch, *, settings=None, targets=(), seconds=0, before=None):
+    """A run (created on the test's clock) latched by ``latch``, then ``_restart``; returns (run, access check)."""
+    from tests.test_gateway_attribution_review import restart_hook
+    from tests.virtual_clock import run_virtual
+    command = restart_hook(monkeypatch, seconds=seconds)
+    service = Target(name="service", model="local", url="http://localhost:1234", restart_command=command)
+
+    async def scenario():
+        run = runner._Run(config(targets=[service, *targets], checks=["access"], restart_target="service",
+                                 **(settings or {})), None, None)
+        if before:
+            before(run)
+        await latch(run)
+        assert not await runner._restart(run, service)
+        return run
+    run = run_virtual(monkeypatch, scenario())
+    return run, next(check for check in runner._checks(run, service) if check.id == "access")
+
+
+@pytest.mark.parametrize("name", list(REFUSALS))
+def test_refused_restart_carries_the_refusal_cause(monkeypatch, name):
+    latch, settings, targets, expected = REFUSALS[name]
+    run, check = _restart_run(monkeypatch, latch, settings=settings, targets=targets)
+    expected = expected or run.endpoint_abort_reasons["service"]
+    assert check.status == "blocked"
+    assert run.observations["service"]["restart"]["reason"] == "No remaining run budget for restart and readiness"
+    assert_reasons(check, expected.code, sentence="No remaining run budget for restart and readiness",
+                   **expected.params)
+    assert check.reasons[0] == expected
+    if name.startswith("endpoint"):
+        assert expected.code == "endpoint_unresponsive" and expected.params["consecutive_failures"] == 2
+
+
+@pytest.mark.parametrize("name", [*REFUSALS, "nothing"])
+def test_refusal_and_halt_reasons_match_allowed_and_stop_reason(monkeypatch, name):
+    """allowed(t) is false iff refusal_reason(t) is not None (read after allowed(), which latches the budget stop);
+    stop_reason(t) is truthy iff halt_reason(t) is not None. Every stop is latched through its own path."""
+    from tests.virtual_clock import run_virtual
+    latch, settings, targets, _ = REFUSALS.get(name, (_latch_nothing, {}, [], None))
+
+    async def scenario():
+        run = runner._Run(config(targets=[Target(name="service", model="local", url="http://localhost:1234"),
+                                          *targets], checks=["access"], **settings), None, None)
+        await latch(run)
+        allowed = run.allowed("service")
+        refusal = run.refusal_reason("service")
+        halted = run.stop_reason("service")
+        halt = run.halt_reason("service")
+        return allowed, refusal, halted, halt
+    allowed, refusal, halted, halt = run_virtual(monkeypatch, scenario())
+    assert (not allowed) == (refusal is not None), (name, allowed, refusal)
+    assert bool(halted) == (halt is not None), (name, halted, halt)
+    assert (name == "nothing") == allowed
+    assert (name in {"nothing", "target_quota"}) == (halt is None)
+
+
+HALT_KINDS = {"user": "user", "time_limit": "duration", "memory": "memory", "error_threshold": "error_threshold",
+              "rate_limit": "rate_limit", "cancelled": "cancelled", "endpoint": "endpoints_unresponsive",
+              "endpoint_then_user": "endpoints_unresponsive", "request_budget": "request_budget",
+              "target_quota": "none", "nothing": "none"}
+
+
+@pytest.mark.parametrize("name", list(HALT_KINDS))
+def test_halt_kind_is_this_targets_endpoint_abort_else_the_latched_kind_else_none(monkeypatch, name):
+    """The stop-kind form of halt_reason: none exactly when halt_reason is None; this target's own endpoint abort
+    wins over a run-wide cause latched after it (endpoint_then_user: the run-wide kind is user)."""
+    from tests.virtual_clock import run_virtual
+    latch, settings, targets, _ = REFUSALS.get(name, (_latch_nothing, {}, [], None))
+
+    async def scenario():
+        run = runner._Run(config(targets=[Target(name="service", model="local", url="http://localhost:1234"),
+                                          *targets], checks=["access"], **settings), None, None)
+        await latch(run)
+        run.allowed("service")
+        return run, run.halt_kind("service"), run.halt_reason("service")
+    run, kind, halt = run_virtual(monkeypatch, scenario())
+    assert kind == HALT_KINDS[name], (name, kind)
+    assert (kind == "none") == (halt is None)
+    if name == "endpoint_then_user":
+        assert run.stop_cause.kind == "user"
+
+
+def test_restart_hook_wait_cut_by_the_run_deadline_is_the_time_limit(monkeypatch):
+    run, check = _restart_run(monkeypatch, _latch_nothing, settings={"max_duration_seconds": 1}, seconds=60)
+    assert_reasons(check, "time_limited", sentence="Restart hook did not complete (TimeoutError)")
+    assert check.reasons == [rc.reason("time_limited")]
+
+
+def test_restart_hook_wait_cut_at_the_tie_is_the_time_limit(monkeypatch):
+    """The run deadline and the request timeout are the same bound: the run's time limit bounded the wait."""
+    from giraffe import clock
+
+    def tie(run):
+        run.deadline = clock.monotonic() + run.config.request_timeout_seconds
+        assert run.deadline - clock.monotonic() == run.config.request_timeout_seconds
+    run, check = _restart_run(monkeypatch, _latch_nothing, seconds=60, before=tie)
+    assert_reasons(check, "time_limited", sentence="Restart hook did not complete (TimeoutError)")
+
+
+def test_restart_hook_wait_cut_by_the_request_timeout_stays_a_hook_failure(monkeypatch):
+    run, check = _restart_run(monkeypatch, _latch_nothing, settings={"max_duration_seconds": 5}, seconds=60)
+    assert_reasons(check, "restart_hook_failed", sentence="Restart hook did not complete (TimeoutError)")
+    assert check.reasons[0].params == {}
+
+
+def _readiness(monkeypatch, client, ready, execute=None, *, targets=(), **settings):
+    """``_target`` from a completed restart hook through the readiness loop, with this client's ready/execute."""
+    from giraffe.fixtures import builtin_fixtures
+    from giraffe import clock
+    from tests.virtual_clock import run_virtual
+    service = Target(name="service", model="local", url="http://localhost:1234")
+    cfg = config(targets=[service, *targets], checks=["access"], restart_target="service", **settings)
+    holder = {}
+
+    class Cold(client):
+        async def ready(self, deadline):
+            return await ready(holder["run"])
+
+        async def execute(self, spec, **kwargs):
+            if execute is None:
+                return await super().execute(spec, **kwargs)
+            return await execute(holder["run"], super().execute, spec, **kwargs)
+
+    async def restart(run, target):
+        run.observations[target.name]["restart"] = {
+            "requested": True, "status": "hook_completed", "readiness_ms": None, "started_monotonic": clock.monotonic()}
+        return True
+    monkeypatch.setattr(runner, "LLMClient", Cold)
+    monkeypatch.setattr(runner, "_restart", restart)
+
+    async def scenario():
+        run = holder["run"] = runner._Run(cfg, None, None)
+        await runner._target(run, service, builtin_fixtures(cfg))
+        return run
+    run = run_virtual(monkeypatch, scenario())
+    assert run.observations["service"]["restart"]["status"] == "blocked"
+    return run, next(check for check in runner._checks(run, service) if check.id == "access")
+
+
+async def _ready(run):
+    return True
+
+
+async def _never_ready(run):
+    return False
+
+
+async def _failed_probe_tripping_errors(run, execute, spec, **kwargs):
+    result = await execute(spec, **kwargs)
+    run.errors = run.config.stop_after_errors  # another target's failures reach the threshold meanwhile
+    result.status, result.valid, result.http_status, result.error = "failed", False, 500, "HTTP 500"
+    return result
+
+
+async def _slow_probe(run, execute, spec, **kwargs):
+    import asyncio
+    await asyncio.sleep(30)
+    return await execute(spec, **kwargs)
+
+
+async def _user_stop_then_ready(run):
+    run.stop.set()
+    return True
+
+
+async def _user_stop_not_ready(run):
+    run.stop.set()
+    return False
+
+
+async def _others_spend_the_budget(run):
+    run.budget_used = run.config.max_requests
+    run.allowed("other")  # the other target's next offer latches the shared request-budget stop
+    return False
+
+
+async def _slots_held(run):
+    while not run.slots.empty():
+        run.slots.get_nowait()
+    return True
+
+
+async def _slots_held_and_budget_spent(run):
+    run.budget_used = run.config.max_requests
+    run.allowed("other")  # the soft request-budget stop latches; the exempt probe is not refused by it
+    return await _slots_held(run)
+
+
+async def _errors_trip_while_readiness_runs_out(run):
+    import asyncio
+    run.errors = run.config.stop_after_errors  # latched by the stop_reason call after the loop, not seen by it
+    await asyncio.sleep(run.config.readiness_timeout_seconds + 1)
+    return False
+
+
+@pytest.mark.parametrize("ready,execute,settings,targets,code,outcome", [
+    # The probe ran and did not succeed (a stop latched meanwhile is not its cause).
+    (_ready, _failed_probe_tripping_errors, {}, (), "restart_not_ready", "failed"),
+    # The probe reached the readiness deadline in flight: an intentional stop, not a cut.
+    (_ready, _slow_probe, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", "intentional_stop"),
+    # The probe was cut in flight by the run deadline.
+    (_ready, _slow_probe, {"readiness_timeout_seconds": 10, "max_duration_seconds": 1}, (), "time_limited", "cancelled"),
+    # The probe was not sent: admission ran out of readiness time while every slot was held.
+    (_slots_held, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", None),
+    # The same with only the soft request budget latched: not a hard cause, so not this exit's cause.
+    (_slots_held_and_budget_spent, None, {"readiness_timeout_seconds": 1, "max_requests": 10}, (OTHER,),
+     "restart_not_ready", None),
+    # The probe was not sent: the user stopped the run.
+    (_user_stop_then_ready, None, {}, (), "run_stopped_by_user", None),
+    # The loop test saw the stop.
+    (_user_stop_not_ready, None, {}, (), "run_stopped_by_user", "no probe"),
+    (_others_spend_the_budget, None, {"max_requests": 10}, (OTHER,), "budget_limited", "no probe"),
+    # Time ran out: the readiness budget, or the run deadline, was the bound.
+    (_never_ready, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready", "no probe"),
+    # Readiness's own budget was the bound: a stop latched meanwhile is not what ended it.
+    (_errors_trip_while_readiness_runs_out, None, {"readiness_timeout_seconds": 1}, (), "restart_not_ready",
+     "no probe"),
+    (_never_ready, None, {"readiness_timeout_seconds": 10, "max_duration_seconds": 1}, (), "time_limited", "no probe"),
+])
+def test_readiness_is_labelled_by_the_exit_that_ended_it(monkeypatch, client, ready, execute, settings, targets,
+                                                          code, outcome):
+    from giraffe.request_outcome import request_outcome
+    run, check = _readiness(monkeypatch, client, ready, execute, targets=targets, **settings)
+    probes = [r for r in run.records if r.scenario == "readiness"]
+    if outcome == "no probe" or outcome is None:
+        assert not probes
+    else:
+        assert [request_outcome(r) for r in probes] == [outcome]
+    assert check.status == "blocked"
+    assert_reasons(check, code, sentence="No successful inference within readiness budget")
+
+
+def test_restart_cancelled_by_a_user_stop_carries_the_stop(monkeypatch, client):
+    """The stop monitor cancels the restart hook: the blocked restart has no sentence of its own."""
+    import asyncio
+    from tests.test_gateway_attribution_review import restart_hook
+    from tests.test_runner import check as check_of
+    from tests.virtual_clock import run_virtual
+    command = restart_hook(monkeypatch, seconds=60)
+    service = Target(name="service", model="local", url="http://localhost:1234", restart_command=command)
+
+    async def scenario():
+        stop = asyncio.Event()
+        asyncio.get_running_loop().call_later(1, stop.set)
+        return await runner.run_suite(config(targets=[service], checks=["access"], restart_target="service",
+                                             max_duration_seconds=30, request_timeout_seconds=120), stop_event=stop)
+    check = check_of(run_virtual(monkeypatch, scenario()), "access")
+    assert check.status == "blocked"
+    assert_reasons(check, "run_stopped_by_user", sentence="Restart readiness unavailable")
+
+
+def test_interrupted_restart_names_this_targets_endpoint_abort_before_a_later_stop(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    async def scenario():
+        run = runner._Run(config(targets=[Target(name="service", model="local", url="http://localhost:1234"), OTHER],
+                                 checks=["access"], max_requests=None, **ENDPOINT), None, None)
+        await _latch_endpoint_then_user(run)
+        run.stop_reason("service")
+        run.observations["service"]["restart"] = {"status": "blocked"}
+        return run
+    run = run_virtual(monkeypatch, scenario())
+    check = next(c for c in runner._checks(run, run.config.targets[0]) if c.id == "access")
+    assert run.stop_cause.kind == "user"
+    assert_reasons(check, "endpoint_unresponsive", sentence="Restart readiness unavailable", consecutive_failures=2)
+
+
+def test_interrupted_restart_with_only_the_soft_budget_latched_is_not_ready(monkeypatch):
+    def setup(run):
+        run.budget_used = run.config.max_requests
+        run.allowed("service")
+        run.observations["service"]["restart"] = {"status": "blocked"}
+    check = ladder("access", run_setup=setup)
+    assert check.status == "blocked"
+    assert_reasons(check, "restart_not_ready", sentence="Restart readiness unavailable")
+
+
 # --- No records, access -------------------------------------------------------------------------
 
 def test_no_records_outside_and_inside_the_unfinished_set():
@@ -191,7 +543,10 @@ def test_first_output_qualified_violation_and_client_delay():
                    violations=2, qualified=True)
     assert_reasons(assess(1, 1), "client_delayed",
                    sentence="Client scheduling delay prevents attributing observed timing violations to the endpoint.",
-                   request_ids=["19", "20"])
+                   violations=2)
+    delayed = assess(0, 2)
+    assert delayed.reasons[0].params == {"violations": len(delayed.metrics["unattributed_timing_violations"])} == {
+        "violations": 2}
 
 
 def test_timing_without_an_acceptance_limit(timing):
@@ -304,7 +659,9 @@ def context(*, limit=1000, tokens=900, wrong=(), reject=(), fail=(), drop=(), **
 
 @pytest.mark.parametrize("preparations,params", [
     (None, {}),
-    ([{"status": "unavailable", "reason_code": "tokenizer_unavailable"}], {"calibration_code": "tokenizer_unavailable"}),
+    # The seed value local_tokenizer writes before any outcome is known: not established, so omitted.
+    ([{"status": "unavailable", "reason_code": "tokenizer_unavailable"}], {}),
+    ([{"status": "unavailable", "reason_code": "input_sizing_unavailable"}], {"calibration_code": "input_sizing_unavailable"}),
     ([{"status": "calibrated", "reason_code": None},
       {"status": "unavailable", "reason_code": "context_window_exceeded"}], {"calibration_code": "context_window_exceeded"}),
 ])
@@ -316,6 +673,8 @@ def test_context_preparation_unavailable(preparations, params):
     assert_reasons(check, "context_preparation_unavailable", sentence="Context preparation unavailable: no tokenizer",
                    **params)
     assert check.reasons[0].params == params
+    if not params:
+        assert "calibration_code" not in check.reasons[0].params
 
 
 def test_context_request_failures():
@@ -335,8 +694,23 @@ def test_context_correctness_and_near_limit_recall():
     assert_reasons(context(wrong=(0,)), "correctness_below_limit", sentence="5 of 6 answers correct",
                    correct=5, scored=6, min_correctness=1.0)
     check = context(wrong=(5,), limits=Limits(min_correctness=.5, min_samples=2))
-    assert_reasons(check, "near_limit_recall_missed", positions=["long/0 chars/end"],
+    assert_reasons(check, "near_limit_recall_missed", positions=["end"],
                    sentence="Near-limit recall missed the fact at position(s): long/0 chars/end.")
+    # Two sizes: the reason names each position once, in fixture order; the sentence keeps every label.
+    check = context(wrong=(2, 5), limits=Limits(min_correctness=.5, min_samples=2))
+    assert_reasons(check, "near_limit_recall_missed", positions=["end"],
+                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end, short/0 chars/end.")
+    check = context(wrong=(5, 0), limits=Limits(min_correctness=.5, min_samples=2))
+    assert_reasons(check, "near_limit_recall_missed", positions=["beginning", "end"],
+                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end, short/0 chars/beginning.")
+
+
+def test_context_positions_are_the_fixture_positions():
+    from giraffe.fixtures import builtin_fixtures
+    from tests.test_execution_reliability import config as run_config
+    specs = builtin_fixtures(run_config(checks=["context"], context_limit=100_000))["context"]
+    assert {spec.workload["position_coverage"]["positions"] == list(rc.CONTEXT_POSITIONS) for spec in specs} == {True}
+    assert [spec.context_position for spec in specs] == [*rc.CONTEXT_POSITIONS] * 2
 
 
 def test_context_coverage_limits():
@@ -348,9 +722,13 @@ def test_context_coverage_limits():
     assert_reasons(context(tokens=100), "near_limit_unverified", context_limit=1000, observed_max_input_tokens=100,
                    sentence="Recall fixtures passed at observed lengths; near-limit token context was not verified.")
     check = context(drop=(5,))
-    assert_reasons(check, "near_limit_unverified", positions=["long/0 chars/end"], context_limit=1000,
+    assert_reasons(check, "near_limit_unverified", positions=["end"], context_limit=1000,
                    observed_max_input_tokens=900,
                    sentence="Near-limit recall was not verified at position(s): long/0 chars/end.")
+    check = context(drop=(1, 2, 4))
+    assert_reasons(check, "near_limit_unverified", positions=["middle", "end"], context_limit=1000,
+                   observed_max_input_tokens=900, sentence="Near-limit recall was not verified at position(s): "
+                   "long/0 chars/middle, short/0 chars/end, short/0 chars/middle.")
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
@@ -412,6 +790,68 @@ def test_pack_repeat_answers_failed(monkeypatch, client):
                    sentence="answers failed the per-case correctness limit.")
 
 
+HTTP_500 = dict(status="failed", valid=False, http_status=500, error_code="http_error_status", error="HTTP 500")
+WRONG = dict(output="wrong")
+
+
+def _pack_replies(monkeypatch, client, rules, **settings):
+    """Every target's correctness check of a request-pack run, replies changed per (target, scenario, fixture)."""
+    from tests.test_runner import _pack_config
+    from tests.virtual_clock import run_virtual
+    execute = client.execute
+
+    async def changed(self, spec, **kwargs):
+        result = await execute(self, spec, **kwargs)
+        for (target, scenario, fixture), fields in rules.items():
+            if self.target.name == target and spec.scenario == scenario and fixture in spec.fixture_id:
+                for name, value in fields.items():
+                    setattr(result, name, value)
+        return result
+    monkeypatch.setattr(client, "execute", changed)
+    report = run_virtual(monkeypatch, runner.run_suite(_pack_config(**({"checks": ["correctness"], "concurrency": 1}
+                                                                        | settings))))
+    return {c.target: c for c in report.checks if c.id == "correctness"}
+
+
+def test_pack_serial_request_error_alone_is_a_request_failure(monkeypatch, client):
+    """A serial HTTP 500 fails the case although every scored answer is right: the request failure is the cause."""
+    check = _pack_replies(monkeypatch, client, {("service", "pack_control", "alpha"): HTTP_500})["service"]
+    assert check.status == "fail"
+    assert_reasons(check, "requests_failed", phase="pack_serial", sentence="One request at a time: request-pack answers failed.")
+    assert [r.code for r in check.reasons] == ["requests_failed"]
+
+
+def test_pack_serial_scored_miss_alone_is_a_correctness_failure(monkeypatch, client):
+    check = _pack_replies(monkeypatch, client, {("service", "pack_control", "beta"): WRONG})["service"]
+    assert_reasons(check, "correctness_below_limit", phase="pack_serial", sentence="One request at a time: request-pack answers failed.")
+    assert check.reasons == [rc.reason("correctness_below_limit", phase="pack_serial")]
+
+
+def test_pack_serial_request_error_and_scored_miss_name_both_request_failure_first(monkeypatch, client):
+    check = _pack_replies(monkeypatch, client, {("service", "pack_control", "alpha"): HTTP_500,
+                                                ("service", "pack_control", "beta"): WRONG})["service"]
+    assert_reasons(check, "requests_failed", phase="pack_serial", sentence="One request at a time: request-pack answers failed.")
+    assert check.reasons == [rc.reason("requests_failed", phase="pack_serial"),
+                             rc.reason("correctness_below_limit", phase="pack_serial")]
+
+
+def test_pack_repeat_request_error_alone_leaves_the_repeat_pass_unscored(monkeypatch, client):
+    """Sibling: a loaded request error never fails the repeat pass, so no request-failure reason is needed there."""
+    check = _pack_replies(monkeypatch, client, {("service", "pack_loaded", "alpha"): HTTP_500})["service"]
+    assert check.metrics["request_pack"]["loaded_status"] == "inconclusive"
+    assert_reasons(check, "missing_judgments", sentence="Some fixtures have no complete, locally scored answer.")
+
+
+def test_pack_serial_request_error_on_another_target_leaves_this_targets_miss_alone(monkeypatch, client):
+    from giraffe.models import Target
+    targets = [Target(name=name, model="local", url=f"http://localhost:{port}")
+               for name, port in (("service", 1234), ("other", 1235))]
+    checks = _pack_replies(monkeypatch, client, {("service", "pack_control", "beta"): WRONG,
+                                                 ("other", "pack_control", "alpha"): HTTP_500}, targets=targets)
+    assert checks["service"].reasons == [rc.reason("correctness_below_limit", phase="pack_serial")]
+    assert checks["other"].reasons == [rc.reason("requests_failed", phase="pack_serial")]
+
+
 # --- cancellation -------------------------------------------------------------------------------
 
 def suite(monkeypatch, client, check_id, change=None, **settings):
@@ -459,8 +899,8 @@ SPENT = dict(valid=False, output="", finish_reason="length", error_code="reasoni
      "Cancellation failed: output-limit requests failed."),
     (reply("cancellation_probe", **FAILED), "followup_failed", {},
      "Cancellation failed: follow-up requests failed after client cancellation."),
-    (reply("client_cancel", status="completed", valid=True), "client_disconnect_not_exercised", {},
-     "Client disconnect or follow-up inference could not be exercised."),
+    (reply("client_cancel", status="completed", valid=True), "client_disconnect_not_exercised",
+     {"unexercised": ["client_disconnect"]}, "Client disconnect or follow-up inference could not be exercised."),
     (reply("cancellation_probe", **SPENT), "reasoning_budget_exhausted", {"fixture": "followup"},
      "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."),
     (reply("limits.stop.v1", **SPENT), "reasoning_budget_exhausted", {"fixture": "stop"},
@@ -477,13 +917,39 @@ def test_cancellation_mechanism_reasons(monkeypatch, client, change, code, param
     assert_reasons(suite(monkeypatch, client, "cancellation", change), code, sentence=sentence, **params)
 
 
-def test_cancellation_usage_missing_names_the_requests(monkeypatch, client):
+def _without_followups(monkeypatch):
+    checks = runner._checks
+
+    def without(run, target, *args, **kwargs):
+        run.records[:] = [r for r in run.records if r.scenario != "cancellation_probe"]
+        return checks(run, target, *args, **kwargs)
+    monkeypatch.setattr(runner, "_checks", without)
+
+
+@pytest.mark.parametrize("disconnect,followup,unexercised", [
+    (True, False, ["client_disconnect"]),
+    (False, True, ["followup"]),
+    (True, True, ["client_disconnect", "followup"]),
+])
+def test_unexercised_cancellation_names_each_condition_that_held(monkeypatch, client, disconnect, followup,
+                                                                 unexercised):
+    if followup:
+        _without_followups(monkeypatch)
+    change = reply("client_cancel", status="completed", valid=True) if disconnect else None
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "inconclusive"
+    assert_reasons(check, "client_disconnect_not_exercised", unexercised=unexercised,
+                   sentence="Client disconnect or follow-up inference could not be exercised.")
+    assert check.reasons[0].params == {"unexercised": unexercised}
+
+
+def test_cancellation_usage_missing_counts_the_requests(monkeypatch, client):
     check = suite(monkeypatch, client, "cancellation",
                   reply("limits.output_cap.v1", completion_tokens=None, output_tokens=None))
-    named = check.reasons[0].params.get("request_ids", [])
-    assert len(named) == 1 and named[0] in check.evidence_ids
-    assert_reasons(check, "usage_missing", request_ids=named,
+    assert [row["usage"] for row in check.metrics["output_cap_token_evidence"]] == [None]
+    assert_reasons(check, "usage_missing", count=1,
                    sentence="Output token usage or a usable token bound is missing; output cap compliance is unverified.")
+    assert check.reasons[0].params == {"count": 1}
 
 
 def test_cancellation_without_streaming(monkeypatch, client):
@@ -597,10 +1063,10 @@ def test_recovery_sustained_errors(monkeypatch, client):
 
 def test_recovery_unverified_reasons(monkeypatch, client):
     check = suite(monkeypatch, client, "recovery", reply("sustained", **SPENT))
-    assert_reasons(check, "reasoning_budget_exhausted", count=8, phase="recovery",
+    assert_reasons(check, "reasoning_budget_exhausted", count=8, phase="sustained",
                    sentence="Reasoning exhausted the output budget before an answer; recovery is unverified.")
     check = suite(monkeypatch, client, "recovery", reply("sustained", status="cancelled", valid=False))
-    assert_reasons(check, "cancelled", cancelled=8, phase="recovery",
+    assert_reasons(check, "cancelled", cancelled=8, phase="sustained",
                    sentence="Sustained or recovery requests were cancelled by the run deadline or a stop")
     check = suite(monkeypatch, client, "recovery", reply("recovery", first_output_ms=None),
                   limits=Limits(first_output_ms=1000, min_samples=2))
@@ -625,8 +1091,9 @@ def test_recovery_unscored_answers(monkeypatch, client):
 def test_recovery_client_delay(monkeypatch, client):
     monkeypatch.setattr(runner, "run_quality", lambda *args: {"status": "client_delayed", "affected_metrics": {}})
     check = suite(monkeypatch, client, "recovery", limits=Limits(latency_ms=1000, min_samples=2))
-    assert_reasons(check, "client_delayed", phase="recovery",
+    assert_reasons(check, "client_delayed",
                    sentence="Client scheduling delay prevents attributing sustained and recovery timing to the endpoint.")
+    assert "phase" not in check.reasons[0].params
 
 
 # --- Wrong answers after cancellation or under load (enum-verdict decision 3) -------------------
@@ -637,10 +1104,11 @@ def wrong(match):
 
 def test_wrong_answers_name_their_cause(monkeypatch, client):
     check = suite(monkeypatch, client, "recovery", wrong("sustained.copy.v3"))
-    assert_reasons(check, "correctness_below_limit", answer_kind="model", phase="recovery",
+    assert_reasons(check, "correctness_below_limit", answer_kind="model",
                    sentence="Recovery worked; the model answered sustained.copy.v3 wrong")
+    assert "phase" not in check.reasons[0].params  # wrong before, during and after sustained traffic
     check = suite(monkeypatch, client, "recovery", wrong("sustained"))
-    assert_reasons(check, "correctness_below_limit", answer_kind="uncontrolled", phase="recovery",
+    assert_reasons(check, "correctness_below_limit", answer_kind="uncontrolled", phase="sustained",
                    sentence="so the cause (model or sustained traffic) is unknown")
     check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
     assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
@@ -678,13 +1146,196 @@ def test_wrong_answers_after_a_passed_mechanism_name_other_faults_first(monkeypa
             else:
                 result.output = "Wrong answer"
     check = suite(monkeypatch, client, "recovery", change, limits=Limits(max_error_rate=.5, min_samples=2))
-    assert_reasons(check, "requests_failed", phase="answers",
+    assert_reasons(check, "requests_failed", phase="sustained",
                    sentence="Request or protocol failures were observed; answers were also wrong")
-    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="recovery")
+    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="sustained")
     client.bad_sustained = True
     check = suite(monkeypatch, client, "recovery", wrong("sustained.copy.v3"), limits=Limits(latency_ms=100, min_samples=2))
-    assert_reasons(check, "timing_limit_exceeded", phase="recovery",
+    assert_reasons(check, "timing_limit_exceeded", phase="sustained",
                    sentence="Configured timing limits were exceeded; answers were also wrong")
+
+
+# --- Answer-overlay windows: a phase only when every record behind the reason is in one window ---
+
+def wrong_in(*scenarios):
+    def change(spec, result):
+        if spec.scenario in scenarios:
+            result.output = "Wrong answer"
+    return change
+
+
+@pytest.mark.parametrize("check_id,scenarios,phase,sentence", [
+    ("cancellation", ("cancellation_baseline",), "baseline",
+     "Cancellation checks passed; short.code.v2 wrong 1 of 1 only before any cancellation, right with it (1 of 1)."),
+    ("cancellation", ("cancellation_probe",), "after_cancellation",
+     "Cancellation checks passed; answers went wrong with cancellation: short.code.v2 wrong in 1 of 1"),
+    ("cancellation", ("cancellation_baseline", "cancellation_probe"), None,
+     "Cancellation checks passed; answers went wrong with cancellation: the model answered short.code.v2 wrong"),
+    ("recovery", ("recovery_baseline",), "baseline",
+     "Recovery worked; sustained.copy.v3 wrong 2 of 2 only before any sustained traffic, right with it (2 of 2)."),
+    ("recovery", ("sustained",), "sustained",
+     "Recovery worked; traffic.long_input.v1 wrong in 4 of 4; traffic.long_output.v1 wrong in 4 of 4 during sustained"),
+    ("recovery", ("recovery",), "recovery",
+     "Recovery worked; answers went wrong only with sustained traffic: sustained.copy.v3 wrong in 2 of 2"),
+    ("recovery", ("recovery_baseline", "recovery"), None,
+     "Recovery worked; the model answered sustained.copy.v3 wrong in 2 of 2, and also before any sustained traffic"),
+])
+def test_answer_phase_is_the_window_of_the_wrong_answers(monkeypatch, client, check_id, scenarios, phase, sentence):
+    check = suite(monkeypatch, client, check_id, wrong_in(*scenarios))
+    if phase is None:
+        assert_reasons(check, "correctness_below_limit", sentence=sentence)
+        assert "phase" not in check.reasons[0].params
+    else:
+        assert_reasons(check, "correctness_below_limit", phase=phase, sentence=sentence)
+
+
+def test_answer_phase_reads_the_wrong_answers_not_the_warm_up_controls(monkeypatch, client):
+    """A warm-up miss is a control, not one of the check's answers: only the probe misses set the phase."""
+    from tests.test_runner import check as check_of
+    from tests.virtual_clock import run_virtual
+    execute = client.execute
+
+    async def changed(self, spec, **kwargs):
+        result = await execute(self, spec, **kwargs)
+        wrong_in("warm", "cancellation_probe")(spec, result)
+        return result
+    monkeypatch.setattr(client, "execute", changed)
+    report = run_virtual(monkeypatch, runner.run_suite(config(checks=["serving", "cancellation"])))
+    assert_reasons(check_of(report, "cancellation"), "correctness_below_limit", answer_kind="model",
+                   phase="after_cancellation",
+                   sentence="Cancellation checks passed; the model answered short.code.v2 wrong in 1 of 1")
+
+
+def slow_in(*scenarios):
+    def change(spec, result):
+        if spec.fixture_id == "sustained.copy.v3":
+            result.output = "I cannot copy that sentence."
+        if spec.scenario in scenarios:
+            result.elapsed_ms = 5000.0
+    return change
+
+
+@pytest.mark.parametrize("scenarios,phase", [
+    (("sustained",), "sustained"), (("recovery_baseline",), "baseline"), (("recovery_baseline", "sustained"), None)])
+def test_answer_problem_timing_phase_is_the_window_of_the_slow_requests(monkeypatch, client, scenarios, phase):
+    check = suite(monkeypatch, client, "recovery", slow_in(*scenarios), limits=Limits(latency_ms=1000, min_samples=2))
+    assert check.metrics["answer_verdict"]["problems"] == ["timing_exceeded"]
+    if phase is None:
+        assert_reasons(check, "timing_limit_exceeded",
+                       sentence="Configured timing limits were exceeded; answers were also wrong")
+        assert "phase" not in check.reasons[0].params
+    else:
+        assert_reasons(check, "timing_limit_exceeded", phase=phase,
+                       sentence="Configured timing limits were exceeded; answers were also wrong")
+
+
+def test_recovery_probe_timing_fact_stays_in_the_recovery_window(monkeypatch, client):
+    """RECOVERY_FACT_REASONS["probe_timing"] is fed by the recovery probes only."""
+    check = suite(monkeypatch, client, "recovery", reply("recovery", elapsed_ms=5000.0),
+                  limits=Limits(latency_ms=1000, min_samples=2))
+    assert_reasons(check, "timing_limit_exceeded", phase="recovery",
+                   sentence="Recovery after load failed: recovery requests after sustained traffic exceeded a timing limit.")
+
+
+def test_answer_problem_request_errors_phase_is_the_window_of_the_errors(monkeypatch, client):
+    seen = []
+
+    def change(spec, result):
+        if spec.scenario == "sustained":
+            seen.append(spec)
+            if len(seen) == 1:
+                result.status, result.valid = "failed", False
+            else:
+                result.output = "Wrong answer"
+    check = suite(monkeypatch, client, "recovery", change, limits=Limits(max_error_rate=.5, min_samples=2))
+    assert_reasons(check, "requests_failed", phase="sustained",
+                   sentence="Request or protocol failures were observed; answers were also wrong")
+
+
+def test_answer_problem_request_errors_in_two_windows_name_no_window():
+    """Errors in the sustained window and among extra recovery probes, with a passing mechanism (constructed records:
+    a real run sends exactly ``samples`` probes, so an errored probe always leaves the mechanism incomplete)."""
+    records = ([record(i, "recovery", "recovery_baseline", score=True) for i in range(2)]
+               + [failed(10, "recovery", scenario="sustained")]
+               + [record(11 + i, "recovery", "sustained", score=False) for i in range(7)]
+               + [failed(30, "recovery", scenario="recovery")]
+               + [record(31 + i, "recovery", "recovery", score=True) for i in range(2)])
+
+    def observed(run):
+        run.observations["service"]["sustained_complete"] = True
+    check = ladder("recovery", records, run_setup=observed, limits=Limits(max_error_rate=.5, min_samples=2))
+    assert_reasons(check, "requests_failed", sentence="Request or protocol failures were observed; answers were also wrong")
+    assert "phase" not in check.reasons[0].params
+    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="sustained")
+
+
+@pytest.mark.parametrize("fields,code,count,sentence", [
+    (SPENT, "reasoning_budget_exhausted", "count",
+     "Reasoning exhausted the output budget before an answer; recovery is unverified."),
+    (dict(status="cancelled", valid=False), "cancelled", "cancelled",
+     "Sustained or recovery requests were cancelled by the run deadline or a stop"),
+])
+@pytest.mark.parametrize("scenarios,phase", [
+    (("sustained",), "sustained"), (("recovery",), "recovery"), (("sustained", "recovery"), None)])
+def test_recovery_unverified_phase_is_the_window_of_the_counted_requests(monkeypatch, client, fields, code, count,
+                                                                         sentence, scenarios, phase):
+    def change(spec, result):
+        if spec.scenario in scenarios:
+            for name, value in fields.items():
+                setattr(result, name, value)
+    check = suite(monkeypatch, client, "recovery", change)
+    expected = {count: 8 * ("sustained" in scenarios) + 2 * ("recovery" in scenarios)}
+    if phase is None:
+        assert_reasons(check, code, sentence=sentence, **expected)
+        assert "phase" not in check.reasons[0].params
+    else:
+        assert_reasons(check, code, phase=phase, sentence=sentence, **expected)
+
+
+def test_answer_windows_cover_every_answered_scenario_and_each_fed_row_allows_them(monkeypatch, client):
+    """Every scenario among the records the window helper reads (the recovery check's records, the cancellation
+    check's answered records) is in rc.ANSWER_WINDOWS, and each helper-fed row's phase vocabulary holds the helper's
+    range for the checks that feed it."""
+    from giraffe.fixtures import builtin_fixtures
+    from giraffe.models import DEFAULT_CHECKS, RunConfig
+    from tests.virtual_clock import run_virtual
+    checks = list(dict.fromkeys([*DEFAULT_CHECKS, "cancellation", "recovery"]))
+    report = run_virtual(monkeypatch, runner.run_suite(config(checks=checks, max_requests=None, max_duration_seconds=30)))
+    answered = {check_id: {r.scenario for r in report.requests if check_id in r.check_ids} for check_id in
+                ("cancellation", "recovery")}
+    # backend_cancellation.exercise sends its two fixtures and, for Ollama, a control copied from the probe
+    # fixture as "backend_cancel_control"; the fake client above runs no backend verification.
+    target = Target(name="local", url="http://127.0.0.1:1/v1", model="tiny", metrics_profile="sglang")
+    configured = RunConfig(targets=[target], checks=["cancellation"],
+                           test_options={"cancellation": {"backend_verification": "required"}})
+    answered["cancellation"] |= {"backend_cancel_control",
+                                 *(spec.scenario for spec in builtin_fixtures(configured)["backend_cancellation"])}
+    # runner._checks never reads these as answers (they are excluded from ``answered``).
+    answered["cancellation"] -= {"client_cancel", "client_deadline", "backend_cancel"}
+    assert answered["cancellation"] == {"cancellation_baseline", "cancellation_probe", "limits", "stop_control",
+                                        "backend_cancel_control", "backend_cancel_followup"}
+    assert answered["recovery"] == {"recovery_baseline", "sustained", "recovery"}
+    assert set(rc.ANSWER_WINDOWS) == answered["cancellation"] | answered["recovery"]
+    every = set(rc.ANSWER_WINDOWS.values())
+    recovery = {rc.ANSWER_WINDOWS[scenario] for scenario in answered["recovery"]}
+    for code, fed in (("correctness_below_limit", every), ("requests_failed", every),
+                      ("timing_limit_exceeded", recovery), ("reasoning_budget_exhausted", recovery),
+                      ("cancelled", recovery)):
+        assert fed <= rc._allowed(rc.VERDICT_REASONS[code].values["phase"]), code
+
+
+def test_window_phase_reports_a_scenario_without_a_window_and_an_empty_list(monkeypatch):
+    from giraffe import states
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
+    assert runner._window_phase([record(1, "recovery", "sustained"), record(2, "recovery", "sustained")]) == "sustained"
+    assert runner._window_phase([record(1, "recovery", "sustained"), record(2, "recovery", "recovery")]) is None
+    with pytest.raises(AssertionError, match="no answer window"):
+        runner._window_phase([record(1, "cancellation", "warm")])
+    with pytest.raises(AssertionError, match="no records"):
+        runner._window_phase([])
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    assert runner._window_phase([record(1, "cancellation", "warm"), record(2, "cancellation", "limits")]) is None
+    assert runner._window_phase([]) is None
 
 
 # --- gpu ----------------------------------------------------------------------------------------

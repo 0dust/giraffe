@@ -318,6 +318,40 @@ def test_cancelled_executor_without_a_run_stop_is_run_stopped_none(monkeypatch):
     assert_reason_codes(check, [("run_stopped", {"stop_kind": "none"})])
 
 
+def test_run_stopped_names_this_targets_endpoint_abort_when_no_run_stop_is_latched(monkeypatch):
+    """Hand-set: this target's endpoint aborted (run.endpoint_health) while the run-wide cause stayed unlatched, as
+    when another target still answers. The run_stopped group states this target's stop, not the run-wide none."""
+    class Paused(Client):
+        def __init__(self):
+            super().__init__()
+            self.sent = asyncio.Event()
+
+        async def execute(self, spec, **kw):
+            if not spec.scenario.startswith("load_calibration_"):
+                self.sent.set()
+                await asyncio.Event().wait()
+            return await super().execute(spec, **kw)
+
+    async def body():
+        c = short_windows(configuration(load={"schedule": {"levels": [2]},
+                                              "combinations": {"selected": ["short_short", "long_short"]}}))
+        run, client = _Run(c, None, None), Paused()
+        task = asyncio.create_task(load.execute(run, c.targets[0], client))
+        await asyncio.wait_for(client.sent.wait(), 1)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        run.endpoint_health[c.targets[0].name]["abort_reason"] = "Endpoint unresponsive"
+        found.append((run, load.result(run, c.targets[0])))
+
+    found = []
+    run_load_virtual(monkeypatch, body())
+    run, check = found[0]
+    assert run.stop_cause is None and check.status == "inconclusive"
+    assert_reasons(check, "run_stopped", sentence="2 of 2 load conditions unfinished: run stopped before sufficient evidence was collected.",
+                   stop_kind="endpoints_unresponsive")
+    assert_reason_codes(check, [("run_stopped", {"stop_kind": "endpoints_unresponsive"})])
+
+
 def test_request_budget_leaves_every_condition_budget_limited(monkeypatch):
     check = _performed(monkeypatch, configuration(max_requests=2, load={
         "combinations": {"selected": ["short_short", "long_short"]}}))

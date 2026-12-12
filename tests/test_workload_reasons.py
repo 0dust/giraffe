@@ -523,8 +523,7 @@ def test_tool_fixture_failed_names_the_failed_components(monkeypatch):
     check = tool_check(monkeypatch, lambda spec: FAILED, limits=LENIENT)
     assert check.status == "fail"
     assert_reasons(check, "tool_fixture_failed", sentence="Required tool fixture failed; declared choice, text and calls",
-                   failed_components=["protocol", "request_error"],
-                   failed_cases=["weather/complete", "weather/stream"])
+                   failed_components=["protocol", "request_error"], count=2)
     assert "conversation_reasons" not in check.reasons[0].params
 
 
@@ -567,8 +566,7 @@ def test_tool_fixture_failed_names_semantic_components_and_conversation_reasons(
     check = CheckResult(id="tools", target="local", title="Tools", status="fail",
                         summary="Required tool fixture failed; declared choice, text and calls must pass. "
                                 "No tools were executed.",
-                        reasons=[rc.reason("tool_fixture_failed", failed_components=components,
-                                           failed_cases=["required/complete", "named/complete", "weather/complete"],
+                        reasons=[rc.reason("tool_fixture_failed", failed_components=components, count=3,
                                            conversation_reasons=reasons)])
     assert reasons
     assert_reasons(check, "tool_fixture_failed", sentence="Required tool fixture failed;",
@@ -593,11 +591,22 @@ def test_tool_evaluation_unverified_names_the_conversation_reason(monkeypatch):
                    conversation_reasons=["truncated"])
 
 
+def test_a_conversation_the_run_refused_is_named_as_refused_not_as_a_spent_budget(monkeypatch):
+    """The session keeps its persisted value; the reason states only that the run refused the next turn."""
+    check = tool_check(monkeypatch, max_requests=1, limits=LENIENT,
+                       tool_checks={"conversations": [CONVERSATION], "modes": ["complete"]})
+    assert [(session["status"], session["reason"]) for session in check.metrics["conversations"]] == [
+        ("inconclusive", "budget_exhausted")]
+    assert_reasons(check, "tool_evaluation_unverified",
+                   sentence="Tool fixture evaluation could not establish correctness. See component outcomes.",
+                   conversation_reasons=["run_refused"])
+
+
 def test_tool_coverage_incomplete_names_the_missing_cases(monkeypatch):
     check = tool_check(monkeypatch, max_requests=1)
     assert_reasons(check, "tool_coverage_incomplete",
                    sentence="Tool fixture coverage unfinished. Legacy forced selection is separate diagnostic evidence.",
-                   missing_cases=["weather/stream"])
+                   count=1)
 
 
 def test_tool_timing_violations_under_client_delay(monkeypatch):
@@ -608,4 +617,4 @@ def test_tool_timing_violations_under_client_delay(monkeypatch):
     check = tool_check(monkeypatch, limits={"min_samples": 2, "latency_ms": 5})
     assert_reasons(check, "client_delayed",
                    sentence="Client scheduling delay prevents attributing timing violations to the endpoint.",
-                   request_ids=["r1", "r2"])
+                   violations=2)

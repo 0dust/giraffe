@@ -887,6 +887,31 @@ class _Run:
             return rc.reason("run_stopped", stop_kind=kind)
         return None
 
+    def halt_reason(self, target: str):
+        """The reason form of ``stop_reason(target)``: this target's endpoint abort, else the latched stop cause.
+
+        Reads state only (no latching, no events); None when ``stop_reason(target)`` would be falsy.
+        """
+        if self.endpoint_health[target]["abort_reason"]:
+            return self.endpoint_abort_reasons.get(target)
+        return self.stop_cause_reason(target) if self.stop_cause is not None else None
+
+    def halt_kind(self, target: str) -> str:
+        """The stop-kind form of ``halt_reason(target)``, for a per-target reason's ``stop_kind`` / ``stopped_by``.
+
+        endpoints_unresponsive when this target's endpoint aborted, else the latched kind, else none. Reads state only.
+        """
+        if self.endpoint_health[target]["abort_reason"]:
+            return states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
+        return self.stop_cause.kind if self.stop_cause is not None else "none"
+
+    def refusal_reason(self, target: str):
+        """The reason form of ``not allowed(target)``, read after ``allowed()`` (which latches the budget stop)."""
+        halt = self.halt_reason(target)
+        if halt is not None:
+            return halt
+        return rc.reason("budget_limited") if self.remaining(target) == 0 else None
+
     def _check_endpoint_watchdog(self, target):
         health = self.endpoint_health[target]
         if (target in self._retired_endpoint_watchdogs or health["abort_reason"]
@@ -1742,17 +1767,20 @@ async def _restart(run: _Run, target: Target) -> bool:
         return False
     if not run.allowed(target.name):
         observation["reason"] = "No remaining run budget for restart and readiness"
-        run.restart_reasons[target.name] = rc.reason("budget_limited")
+        run.restart_reasons[target.name] = run.refusal_reason(target.name)
         return False
     process = None
     started = clock.monotonic()
+    deadline_bound = False  # the run's time limit, not the request timeout, bounds the hook wait
     try:
         process = await asyncio.create_subprocess_exec(
             *target.restart_command, stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
+        now = clock.monotonic()
+        deadline_bound = run.deadline - now <= run.config.request_timeout_seconds
         await asyncio.wait_for(process.wait(), min(run.config.request_timeout_seconds,
-                                                  max(.001, run.deadline-clock.monotonic())))
+                                                  max(.001, run.deadline-now)))
         observation["hook_ms"] = round((clock.monotonic()-started)*1000, 3)
         if process.returncode:
             observation["reason"] = f"Restart hook exited with status {process.returncode}"
@@ -1763,7 +1791,10 @@ async def _restart(run: _Run, target: Target) -> bool:
         return True
     except (OSError, TimeoutError) as exc:
         observation["reason"] = f"Restart hook did not complete ({type(exc).__name__})"
-        run.restart_reasons[target.name] = rc.reason("restart_hook_failed")
+        # A launch failure (OSError) or a wait cut by the request timeout is the hook's; a wait cut by the
+        # run's time limit is that limit's (the form stop_cause_reason gives a duration stop).
+        run.restart_reasons[target.name] = (rc.reason("time_limited") if isinstance(exc, TimeoutError) and deadline_bound
+                                            else rc.reason("restart_hook_failed"))
         return False
     finally:
         if process and process.returncode is None:
@@ -2038,11 +2069,18 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                 response_config = _response_config(config, initial=True)
                 initial_specs = builtin_fixtures(response_config)["short"]
                 if restart and restart["status"] == states.RESTART_HOOK_COMPLETED:
-                    ready_deadline = min(run.deadline, clock.monotonic() + config.readiness_timeout_seconds)
+                    readiness_end = clock.monotonic() + config.readiness_timeout_seconds
+                    ready_deadline = min(run.deadline, readiness_end)
+                    run_deadline_bound = run.deadline <= readiness_end
                     backoff = .1
                     initial = []
                     restart["health_polls"] = []
-                    while clock.monotonic() < ready_deadline and not run.stop_reason(target.name):
+                    ended = "time"  # which exit ended readiness: time, stop, or the probe's record
+                    record = None
+                    while clock.monotonic() < ready_deadline:
+                        if run.stop_reason(target.name):
+                            ended = "stop"
+                            break
                         try:
                             async with asyncio.timeout_at(ready_deadline):
                                 ready = await client.ready(ready_deadline)
@@ -2058,15 +2096,26 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                 record.check_ids = [name for name in ("access", "serving", "first_output")
                                                     if name in enabled]
                                 initial = [record]
+                            ended = "probe"
                             break
                         await asyncio.sleep(min(backoff, max(0, ready_deadline-clock.monotonic())))
                         backoff = min(5, backoff * 2)
                     restart["status"] = states.RESTART_READY if initial else states.RESTART_BLOCKED
                     restart["readiness_ms"] = round((clock.monotonic()-restart.pop("started_monotonic"))*1000, 3)
                     if restart["status"] == states.RESTART_BLOCKED:
-                        restart["reason"] = "No successful inference within readiness budget"
-                        run.restart_reasons[target.name] = rc.reason("restart_not_ready")
                         run.stop_reason(target.name)
+                        restart["reason"] = "No successful inference within readiness budget"
+                        # Labelled by the exit that ended readiness, read after the stop_reason call above.
+                        halt = run.halt_reason(target.name)
+                        hard = halt is not None and (bool(run.endpoint_health[target.name]["abort_reason"])
+                                                     or run.stop_cause.kind not in states.STOP_SOFT_KINDS)
+                        if ended == "stop" or ended == "time" and run_deadline_bound:
+                            label = halt
+                        elif ended == "probe" and (record is None or request_outcome(record) == "cancelled"):
+                            label = halt if hard else None  # cut in flight or not sent: the run's hard cause
+                        else:
+                            label = None  # the probe ran and did not succeed, or readiness's own time ran out
+                        run.restart_reasons[target.name] = label or rc.reason("restart_not_ready")
                         return
                 else:
                     await run.group(target, client, initial_specs, "initial", count=1)
@@ -2487,6 +2536,12 @@ def _timing_violations(records, limits, *, unfinished=False):
     return failures
 
 
+def _position_names(labels):
+    """The fact positions named by near-limit ``size/input/position`` labels, once each, in fixture order."""
+    named = {label.rsplit("/", 1)[-1] for label in labels}
+    return [position for position in rc.CONTEXT_POSITIONS if position in named]
+
+
 def _missing_timing(records, limits):
     missing = set()
     for record in records:
@@ -2506,6 +2561,23 @@ def _missing_timing(records, limits):
             and not any(r.generation_tokens_per_second is not None for r in records)):
         missing.add("generation_tokens_per_second")
     return sorted(missing)
+
+
+def _window_phase(records: list[RequestRecord]) -> str | None:
+    """The one ``rc.ANSWER_WINDOWS`` window of ``records``; None when they span several.
+
+    A scenario without a window, or no records at all, is a labelling gap (``rc._violation``): no phase.
+    """
+    phases = set()
+    for record in records:
+        if record.scenario not in rc.ANSWER_WINDOWS:
+            rc._violation(f"Scenario {record.scenario!r} has no answer window")
+            return None
+        phases.add(rc.ANSWER_WINDOWS[record.scenario])
+    if not phases:
+        rc._violation("A window phase was asked for a reason with no records behind it")
+        return None
+    return phases.pop() if len(phases) == 1 else None
 
 
 def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> list[dict]:
@@ -2674,8 +2746,13 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         elif observations["restart"] and observations["restart"]["status"] == states.RESTART_BLOCKED:
             # No reason sentence: _restart was interrupted before any branch, so readiness is unavailable.
             unavailable = "reason" not in observations["restart"]
+            # The stop monitor cancels _restart for this target's endpoint abort or a stop other than the request
+            # budget (_Run.monitor); a latched cause is never replaced except the soft budget.
+            interrupted = (run.endpoint_abort_reasons.get(target.name) if run.endpoint_health[target.name]["abort_reason"]
+                           else run.stop_cause_reason(target.name) if run.reason and run.reason != states.STOP_REQUEST_BUDGET
+                           else rc.reason("restart_not_ready"))
             status, summary, why = "blocked", observations["restart"].get("reason", "Restart readiness unavailable"), rc.lead(
-                rc.reason("restart_not_ready") if unavailable else run.restart_reasons.get(target.name), [])
+                interrupted if unavailable else run.restart_reasons.get(target.name), [])
         elif observations.get("client_error"):
             status, summary, why = "blocked", observations["client_error"], rc.lead(
                 run.client_error_reasons.get(target.name), [])
@@ -2694,10 +2771,12 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                        if window.get("end_scrape_fresh") is False else
                        rc.reason("gpu_observation_window_incomplete", window_seconds=float(window["elapsed_seconds"]))]
         elif not records and check_id == "context" and observations.get("context_calibration", {}).get("status") == "unavailable":
-            # The last preparation's code (local_tokenizer / _context_fixtures), when it recorded one.
+            # The last preparation's code (local_tokenizer / _context_fixtures), when a positive branch set it;
+            # tokenizer_unavailable is local_tokenizer's seed, written before any outcome is known, so it is omitted.
             code = (observations["context_calibration"].get("preparations") or [{}])[-1].get("reason_code")
             status, summary, why = ("inconclusive", "Context preparation unavailable: " + observations["context_calibration"]["reason"],
-                                    [rc.reason("context_preparation_unavailable", calibration_code=code) if code
+                                    [rc.reason("context_preparation_unavailable", calibration_code=code)
+                                     if code and code != "tokenizer_unavailable"
                                      else rc.reason("context_preparation_unavailable")])
             metrics.update(calibration=observations["context_calibration"], declared_context_limit=config.context_limit,
                            near_limit_coverage=False, observed_max_input_tokens=None)
@@ -2788,7 +2867,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 status, summary = "inconclusive", "Client scheduling delay prevents attributing observed timing violations to the endpoint."
                 metrics["reason_code"] = "client_delayed"
                 metrics["unattributed_timing_violations"] = violations
-                why = [rc.reason("client_delayed", request_ids=violations)]
+                why = [rc.reason("client_delayed", violations=len(violations))]
             elif violations:
                 status, summary = "fail", "Observed request timing exceeded a configured limit."
                 metrics["violations"] = violations
@@ -2920,7 +2999,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                  evidenced_overlap=metrics["evidenced_overlap"])]
             elif check_id == "context" and near_missed:
                 status, summary, why = ("fail", f"Near-limit recall missed the fact at position(s): {', '.join(near_missed)}.",
-                                        [rc.reason("near_limit_recall_missed", positions=near_missed)])
+                                        [rc.reason("near_limit_recall_missed", positions=_position_names(near_missed))])
             elif check_id == "context" and rejected:
                 status, summary = "inconclusive", ("server rejected a context prompt without calibrated size evidence below the safety margin "
                                                    "(70% estimated, 85% server-reported); the declared context_limit remains unverified.")
@@ -2957,10 +3036,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                          rc.reason("near_limit_unverified", context_limit=config.context_limit)])
             elif check_id == "context" and near_unverified:
                 status, summary, why = ("inconclusive", f"Near-limit recall was not verified at position(s): {', '.join(near_unverified)}.",
-                                        [rc.reason("near_limit_unverified", positions=near_unverified, context_limit=config.context_limit,
+                                        [rc.reason("near_limit_unverified", positions=_position_names(near_unverified), context_limit=config.context_limit,
                                                    observed_max_input_tokens=metrics["observed_max_input_tokens"])
                                          if metrics["observed_max_input_tokens"] is not None else
-                                         rc.reason("near_limit_unverified", positions=near_unverified,
+                                         rc.reason("near_limit_unverified", positions=_position_names(near_unverified),
                                                    context_limit=config.context_limit)])
             else:
                 summary = correctness_sentence(metrics["correct"], metrics["scored"], limits.min_correctness,
@@ -3036,14 +3115,15 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 why = [rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, code) for code, _ in facts]
                 metrics["output_cap_violations"] = bad_caps
                 metrics["failed_limit_requests"] = failed_limits
-            elif not cancelled or not all(r.status == "cancelled" and any(
+            elif unexercised := [*(["client_disconnect"] if not cancelled or not all(r.status == "cancelled" and any(
                                               value is not None and 0 <= value <= (
                                                   r.client_cancelled_ms if r.client_cancelled_ms is not None else r.elapsed_ms)
                                               for value in (r.first_output_ms, r.first_reasoning_ms))
                                               and r.client_cancelled_at_ns is not None and r.finish_reason is None
-                                              and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) or not probes:
+                                              and (r.generation_chunks or r.answer_chunks) >= run.config.effective_check("cancellation")["cancel_after_chunks"] for r in cancelled) else []),
+                                 *(["followup"] if not probes else [])]:
                 status, summary, cause = "inconclusive", "Client disconnect or follow-up inference could not be exercised.", "not_exercised"
-                why = [rc.reason("client_disconnect_not_exercised")]
+                why = [rc.reason("client_disconnect_not_exercised", unexercised=unexercised)]
             elif any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
                 status, summary, cause = "inconclusive", "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified.", "reasoning_budget"
                 why = [rc.reason("reasoning_budget_exhausted", fixture="followup")]
@@ -3056,7 +3136,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 why = [rc.reason("reasoning_budget_exhausted", fixture="stop") if spent else rc.reason("stop_unverified")]
             elif unverified_caps:
                 status, summary, cause = "inconclusive", "Output token usage or a usable token bound is missing; output cap compliance is unverified.", "usage_missing"
-                why = [rc.reason("usage_missing", request_ids=unverified_caps)]
+                why = [rc.reason("usage_missing", count=len(unverified_caps))]
             elif delayed:
                 status, summary, cause = "inconclusive", "follow-up delayed after cancellation; server may still be generating cancelled requests.", "followup_delayed"
                 why = [rc.reason("followup_delayed", baseline_ms=before, followup_ms=after, threshold_ms=threshold)]
@@ -3102,8 +3182,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if answers_wrong and status != "fail" and config.stream:
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
                 mechanism_why = why
+                # Always replaced by the answer overlay below, which derives the phase.
                 status, summary, why = ("fail", "Answers after client cancellation failed their fixtures.",
-                                        [rc.reason("correctness_below_limit", phase="after_cancellation")])
+                                        [rc.reason("correctness_below_limit")])
         elif check_id == "recovery":
             sustained = [r for r in records if r.scenario == "sustained"]
             probes = [r for r in records if r.scenario == "recovery"]
@@ -3164,11 +3245,16 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 why = [rc.mapped_reason(rc.RECOVERY_FACT_REASONS, code) for code, _ in facts]
             elif metrics["reasoning_budget_exhausted"]:
                 status, summary, cause = "inconclusive", "Reasoning exhausted the output budget before an answer; recovery is unverified.", "reasoning_budget"
-                why = [rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"], phase="recovery")]
+                # The counted requests (the outcome _stats counts) can be in any of the check's windows.
+                phase = _window_phase([r for r in records if request_outcome(r) == "budget_exhausted"])
+                why = [rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"], phase=phase)
+                       if phase else rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"])]
             elif metrics["cancelled"]:
                 status, summary, cause = "inconclusive", "Sustained or recovery requests were cancelled by the run deadline or a stop; recovery was not fully observed.", "unfinished"
                 metrics["reason_code"] = "cancelled"
-                why = [rc.reason("cancelled", cancelled=metrics["cancelled"], phase="recovery")]
+                phase = _window_phase([r for r in records if request_outcome(r) == "cancelled"])
+                why = [rc.reason("cancelled", cancelled=metrics["cancelled"], phase=phase) if phase
+                       else rc.reason("cancelled", cancelled=metrics["cancelled"])]
             elif accuracy is None or metrics["unscored_completions"]:
                 status, summary, cause = "inconclusive", "Some baseline, sustained or recovery answers lack a local correctness score.", "unscored_answers"
                 why = [rc.reason("missing_judgments", scored=metrics["scored"], unscored=metrics["unscored_completions"])]
@@ -3176,7 +3262,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                         limits.min_output_tokens_per_second, limits.recovery_max_ratio)):
                 status, summary, cause = "inconclusive", "Client scheduling delay prevents attributing sustained and recovery timing to the endpoint.", "client_delayed"
                 metrics["reason_code"] = "client_delayed"
-                why = [rc.reason("client_delayed", phase="recovery")]
+                # The timing-quality flag covers the baseline and recovery windows together: no phase.
+                why = [rc.reason("client_delayed")]
             elif _missing_timing(probes, limits):
                 metrics["missing_timing_metrics"] = _missing_timing(probes, limits)
                 status, summary, cause = "inconclusive", "Configured recovery limits cannot be checked with available timing or token measurements.", "missing_timing"
@@ -3198,14 +3285,22 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if answers_wrong and status != "fail":
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
                 mechanism_why = why
+                # Always replaced by the answer overlay below, which derives the phase.
                 status, summary, why = ("fail", "Repeated traffic or light-load recovery failed correctness or configured limits.",
-                                        [rc.reason("correctness_below_limit", phase="recovery")])
+                                        [rc.reason("correctness_below_limit")])
         if run.pack_specs and check_id == "correctness" and check_id in run.config.checks:
             pack = _pack_results(run, target)
             metrics["request_pack"] = pack
             if pack["control_status"] == "fail" and status != "blocked":
-                status, summary, why = ("fail", pack_verdict_text(pack, "control_fail"),
-                                        [rc.reason("correctness_below_limit", phase="pack_serial")])
+                # _pack_results' two failing predicates over its record set: a request error fails a
+                # case whatever is scored, so it leads; a scored miss follows.
+                fixtures = {spec.fixture_id for spec in run.pack_specs}
+                quiet = [r for r in all_records if r.scenario == "pack_control" and r.fixture_id in fixtures]
+                errored = any(request_outcome(r) in states.REQUEST_OUTCOME_ERRORS for r in quiet)
+                missed = any(request_outcome(r) == "ok" and r.score is False for r in quiet)
+                status, summary, why = ("fail", pack_verdict_text(pack, "control_fail"), [
+                    *([rc.reason("requests_failed", phase="pack_serial")] if errored else []),
+                    *([rc.reason("correctness_below_limit", phase="pack_serial")] if missed else [])])
             elif pack["control_status"] != "pass" and status == "pass":
                 status, summary, why = ("inconclusive", pack_verdict_text(pack, "control_incomplete"),
                                         [rc.reason("pack_coverage_incomplete", phase="serial")])
@@ -3234,12 +3329,14 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                                           "cause": metrics.get("mechanism_cause")}
             if answer_failures:
                 ordinary_records = answered
-                problems = []
+                problems, behind = [], {}  # behind: each problem's records, which set its phase
                 if mechanism["status"] != "fail":  # A failed mechanism already names its own faults.
-                    if any(request_outcome(r) in states.REQUEST_OUTCOME_ERRORS for r in ordinary_records):
+                    if errors := [r for r in ordinary_records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]:
                         problems.append("request_errors")
-                    if check_id == "recovery" and not saturated and _timing_violations(ordinary_records, limits):
+                        behind["request_errors"] = errors
+                    if check_id == "recovery" and not saturated and (slow := _timing_violations(ordinary_records, limits)):
                         problems.append("timing_exceeded")
+                        behind["timing_exceeded"] = [r for r in ordinary_records if r.id in set(slow)]
                 kind = answer_attribution(answer_failures, mechanism, problems)
                 metrics.update(answer_failures=answer_failures, answer_misses=misses(answered),
                                answer_verdict={"kind": kind, "mechanism": mechanism, "problems": problems})
@@ -3248,11 +3345,18 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 detail = "\n".join(parts)
                 # Same status, new sentence (enum-verdict decision 3): the answer cause leads unless the
                 # mechanism itself failed; an unverified mechanism follows it; problems precede it.
-                answer = rc.reason("correctness_below_limit", answer_kind=kind,
-                                   phase="after_cancellation" if check_id == "cancellation" else "recovery")
+                # Each phase is the window of the records behind that reason (_answer_failures' misses).
+                phase = _window_phase([r for r in answered if r.score is False])
+                answer = (rc.reason("correctness_below_limit", answer_kind=kind, phase=phase) if phase
+                          else rc.reason("correctness_below_limit", answer_kind=kind))
+
+                def problem(code):
+                    phase = _window_phase(behind[code])
+                    return (rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code, phase=phase) if phase
+                            else rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code))
                 why = ([answer] if kind != "mechanism" else [*mechanism_why, answer] if mechanism["status"] == "fail"
                        else [answer, *mechanism_why] if mechanism["status"] != "pass"
-                       else [*(rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code) for code in problems), answer])
+                       else [*(problem(code) for code in problems), answer])
         if check_id == "cancellation" and "cancellation_results" in metrics and "answer_verdict" not in metrics:
             outcomes = metrics["cancellation_results"]
             summary = (f"Server stopped: {outcomes['server_stopped']['status']}; "

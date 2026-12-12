@@ -1614,7 +1614,7 @@ def score_group(settings, point, group, records, labels=None):
             "missing_case_coverage",
             "An active saved question lacks scored evidence in this result group.",
             rc.reason("missing_case_coverage",
-                      case_ids=[case for case, count in group["case_coverage"].items() if count == 0]),
+                      count=sum(1 for count in group["case_coverage"].values() if count == 0)),
         )
     if group["missing_timing"]:
         return result(
@@ -2442,8 +2442,7 @@ def _carried_reason(run, target, code, members):
 # Cause codes whose reason is not the bare LOAD_POINT_REASONS code: params from the run, or the
 # reason labelled where the condition's group (score_group) or comparison (assess_point) decided it.
 _GROUP_REASONS = {
-    "run_stopped": lambda run, target, code, members: rc.reason(
-        "run_stopped", stop_kind=run.stop_cause.kind if run.stop_cause is not None else "none"),
+    "run_stopped": lambda run, target, code, members: rc.reason("run_stopped", stop_kind=run.halt_kind(target.name)),
     "context_exceeded": lambda run, target, code, members: rc.reason(
         "context_exceeded", context=(run.observations[target.name].get("load_test") or {}).get(
             "context_windows", {}).get(target.name)),

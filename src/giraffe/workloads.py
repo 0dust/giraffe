@@ -918,14 +918,16 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                     "fail",
                     "Required tool fixture failed; declared choice, text and calls must pass. "
                     "No tools were executed.",
-                    [rc.reason("tool_fixture_failed", failed_components=failed_components, failed_cases=failed_cases,
+                    [rc.reason("tool_fixture_failed", failed_components=failed_components, count=len(failed_cases),
                                conversation_reasons=conversation_reasons)
                      if conversation_reasons else
-                     rc.reason("tool_fixture_failed", failed_components=failed_components, failed_cases=failed_cases)],
+                     rc.reason("tool_fixture_failed", failed_components=failed_components, count=len(failed_cases))],
                 )
             elif any(r.score is None for r in auto) or any(session["status"] == "inconclusive" for session in conversations):
+                # A refused turn is persisted as "budget_exhausted" for any refusal; the reason states run_refused.
                 conversation_reasons = list(dict.fromkeys(
-                    session["reason"] for session in conversations if session["status"] == "inconclusive"))
+                    "run_refused" if session["reason"] == "budget_exhausted" else session["reason"]
+                    for session in conversations if session["status"] == "inconclusive"))
                 status, summary, why = (
                     "inconclusive", "Tool fixture evaluation could not establish correctness. See component outcomes.",
                     [rc.reason("tool_evaluation_unverified", conversation_reasons=conversation_reasons)
@@ -934,8 +936,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 status, summary, why = (
                     "inconclusive",
                     "Tool fixture coverage unfinished. Legacy forced selection is separate diagnostic evidence.",
-                    [rc.reason("tool_coverage_incomplete", missing_cases=[
-                        f"{case['fixture_id']}/{case['mode']}" for case in metrics["missing_cases"]])],
+                    [rc.reason("tool_coverage_incomplete", count=len(metrics["missing_cases"]))],
                 )
         assessed = (
             records
@@ -1065,7 +1066,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 status, summary, why = (
                     "inconclusive",
                     "Client scheduling delay prevents attributing timing violations to the endpoint.",
-                    [rc.reason("client_delayed", request_ids=timing)],
+                    [rc.reason("client_delayed", violations=len(timing))],
                 )
             elif not saturated:
                 status, summary, why = ("fail", "Workload exceeded configured timing limits.",

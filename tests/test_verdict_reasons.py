@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import importlib
 import json
 import logging
 import re
@@ -80,20 +81,25 @@ def _check(status, reasons=(), check_id="baseline"):
     (_check("blocked", [Reason(code="made_up")]), "unregistered code 'made_up'"),
     (_check("fail", [rc.reason("internal_error")]), "'internal_error' does not allow status 'fail'"),
     (_check("inconclusive", [rc.reason("error_threshold_reached")]), "lacks required param 'max_errors'"),
-    (_check("inconclusive", [rc.reason("not_dispatched", url="http://x")]), "undeclared param 'url'"),
-    (_check("inconclusive", [rc.reason("not_dispatched", count=True)]), "param 'count' is not a finite int"),
-    (_check("inconclusive", [rc.reason("endpoint_unresponsive", silence_seconds=float("nan"),
-                                       consecutive_failures=1)]), "param 'silence_seconds' is not a finite float"),
-    (_check("blocked", [rc.reason("client_setup_failed", setup_cause="exception text")]),
+    (_check("inconclusive", [Reason(code="not_dispatched", params={"url": "http://x"})]), "undeclared param 'url'"),
+    (_check("inconclusive", [Reason(code="not_dispatched", params={"count": True})]), "param 'count' is not a finite int"),
+    (_check("inconclusive", [Reason(code="endpoint_unresponsive", params={
+        "silence_seconds": float("nan"), "consecutive_failures": 1})]), "param 'silence_seconds' is not a finite float"),
+    (_check("blocked", [Reason(code="client_setup_failed", params={"setup_cause": "exception text"})]),
      "param 'setup_cause' has a value outside its vocabulary"),
-    (_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError", "KeyError"])]),
+    (_check("fail", [Reason(code="endpoint_unavailable", params={"error_classes": ["ConnectError", "KeyError"]})]),
      "param 'error_classes' has a value outside its vocabulary"),
-    (_check("inconclusive", [rc.reason("baseline_check_not_covered", missing_checks="serving")]),
+    (_check("inconclusive", [Reason(code="baseline_check_not_covered", params={"missing_checks": "serving"})]),
      "param 'missing_checks' is not a finite list[str]"),
-    (_check("inconclusive", [rc.reason("baseline_partially_comparable", reason_codes=["invented"], missing_checks=[])]),
+    (_check("inconclusive", [Reason(code="baseline_partially_comparable",
+                                     params={"reason_codes": ["invented"], "missing_checks": []})]),
      "param 'reason_codes' has a value outside its vocabulary"),
+    (_check("fail", [Reason(code="endpoint_unavailable", params={"error_classes": ["ConnectError", "ConnectError"]})]),
+     "param 'error_classes' repeats an item"),
+    (_check("inconclusive", [Reason(code="baseline_check_not_covered", params={"missing_checks": ["no_such_check"]})]),
+     "param 'missing_checks' has a value outside its vocabulary"),
     # Later entries are context: registered and well-formed, status not checked.
-    (_check("blocked", [rc.reason("internal_error"), rc.reason("time_limited", planned=1.5)]),
+    (_check("blocked", [rc.reason("internal_error"), Reason(code="time_limited", params={"planned": 1.5})]),
      "'time_limited' param 'planned' is not a finite int"),
 ])
 def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
@@ -1088,9 +1094,11 @@ def test_every_mapping_table_maps_to_registered_codes_with_declared_params():
     ("rc.reason('blocked_before_start', blocker='disk_full')", "blocked_before_start blocker ['disk_full'] is outside"),
     ("rc.reason('endpoint_unavailable', error_classes=['ConnectError', 'KeyError'])",
      "endpoint_unavailable error_classes ['KeyError'] is outside its vocabulary"),
-    ("rc.reason('baseline_check_not_covered', missing_checks=['x'])\n"
+    ("rc.reason('baseline_check_not_covered', missing_checks=['serving'])\n"
      "rc.reason('baseline_partially_comparable', reason_codes=['invented'], missing_checks=[])",
      "baseline_partially_comparable reason_codes ['invented'] is outside its vocabulary"),
+    ("rc.reason('baseline_check_not_covered', missing_checks=['x'])",
+     "baseline_check_not_covered missing_checks ['x'] is outside its vocabulary"),
 ])
 def test_call_gate_fails_for_each_bad_call(source, problem):
     problems = call_problems("m.py", source)
@@ -1298,11 +1306,57 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
     assert snapshot["backend_unverified"][3]["backend_cause"] == [
-        "capacity_release_only", "probes_unverified", "runtime_unconfirmed", "runtime_unsupported",
-        "target_not_same_host", "termination_unconfirmed", "trace_not_configured", "trace_unreadable",
-        "verification_interrupted"]
+        "capacity_release_only", "load_record_not_in_log", "probes_incomplete", "probes_unverified",
+        "runtime_not_single_slot", "runtime_unconfirmed", "runtime_unrecognized", "runtime_unsupported",
+        "single_slot_not_declared", "target_address_not_in_log", "target_not_same_host", "termination_unconfirmed",
+        "trace_not_configured", "trace_too_large", "trace_unreadable", "verification_interrupted"]
+    assert snapshot["client_disconnect_not_exercised"] == [["inconclusive"], {"unexercised": "list[str]"}, {}, {
+        "unexercised": ["client_disconnect", "followup"]}]
+    assert snapshot["context_preparation_unavailable"][3] == {"calibration_code": [
+        "context_window_exceeded", "input_sizing_unavailable"]}
     assert snapshot["baseline_nothing_comparable"][3] == {
-        "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"]}
+        "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"],
+        "missing_checks": "models.CHECK_NAMES"}
+    assert snapshot["baseline_partially_comparable"][3] == {
+        "reason_codes": "BASELINE_REASON_CODES", "missing_checks": "models.CHECK_NAMES"}
+    assert snapshot["baseline_check_not_covered"][3] == {"missing_checks": "models.CHECK_NAMES"}
+    assert snapshot["client_delayed"] == [["blocked", "inconclusive"], {}, {"violations": "int", "phase": "str"}, {
+        "phase": ["continuity", "drain_window", "post_removal", "recovery"]}]
+    assert snapshot["usage_missing"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code in ("near_limit_recall_missed", "near_limit_unverified"):
+        assert snapshot[code][3] == {"positions": ["beginning", "end", "middle"]}
+    assert "failed_cases" not in snapshot["correctness_below_limit"][2]
+    # Workloads: open configured case lists and per-request ids are counts; user ids are Giraffe's own closed set.
+    assert snapshot["tool_fixture_failed"][1:3] == [{"failed_components": "list[str]", "count": "int"},
+                                                    {"conversation_reasons": "list[str]"}]
+    assert snapshot["tool_coverage_incomplete"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code, param in (("noisy_neighbor_interference_failed", "user_ids"), ("user_criteria_failed", "user_id"),
+                        ("followup_failed", "user_id")):
+        assert snapshot[code][3] == {param: "multi_user.SIMULATED_USER_IDS"}, code
+    # A conversation the run refused (tool_conversations writes "budget_exhausted" for any refusal) is run_refused.
+    assert "run_refused" in rc.TOOL_CONVERSATION_REASONS and "budget_exhausted" not in rc.TOOL_CONVERSATION_REASONS
+    from giraffe import caps, multi_user
+    assert multi_user.SIMULATED_USER_IDS == {f"user-{index:02d}" for index in range(1, caps.MAX_SIMULATED_USERS + 1)}
+    # Answer-overlay windows (rc.ANSWER_WINDOWS): phase optional on requests_failed, row-local window sets.
+    assert snapshot["requests_failed"] == [["fail"], {}, {"phase": "str", "failed": "int", "measured": "int",
+                                                          "strict": "bool"}, {"phase": [
+        "after_cancellation", "baseline", "context", "continuity", "drain_window", "output_limit", "pack_serial",
+        "post_removal", "recovery", "sustained"]}]
+    assert snapshot["correctness_below_limit"][3]["phase"] == [
+        "after_cancellation", "baseline", "output_limit", "pack_repeat", "pack_serial", "recovery", "sustained"]
+    for code in ("timing_limit_exceeded", "reasoning_budget_exhausted", "cancelled"):
+        assert snapshot[code][3]["phase"] == ["baseline", "continuity", "drain_window", "post_removal", "recovery",
+                                              "sustained"], code
+    # A restart refused or cut by the run carries the run's own cause on a blocked check (_Run.halt_reason).
+    for code in ("run_stopped_by_user", "time_limited", "memory_limit_reached", "error_threshold_reached",
+                 "endpoint_unresponsive", "run_stopped"):
+        assert snapshot[code][0] == ["blocked", "inconclusive"], code
+    assert rc.ANSWER_WINDOWS == {
+        "cancellation_baseline": "baseline", "cancellation_probe": "after_cancellation", "limits": "output_limit",
+        "stop_control": "output_limit", "backend_cancel_control": "after_cancellation",
+        "backend_cancel_followup": "after_cancellation", "recovery_baseline": "baseline", "sustained": "sustained",
+        "recovery": "recovery"}
+    assert rc.MAX_REASON_STR_CHARS == 256
     assert rc.VERDICT_REASON_MAPS == {
         "CANCELLATION_FACT_REASONS": {"output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
                                       "limit_requests_failed": ("requests_failed", {"phase": "output_limit"}),
@@ -1311,8 +1365,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                   "sustained_errors": ("error_rate_exceeded", {"phase": "sustained"}),
                                   "probe_errors": ("requests_failed", {"phase": "recovery"}),
                                   "probe_timing": ("timing_limit_exceeded", {"phase": "recovery"})},
-        "ANSWER_PROBLEM_REASONS": {"request_errors": ("requests_failed", {"phase": "answers"}),
-                                   "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"})},
+        "ANSWER_PROBLEM_REASONS": {"request_errors": "requests_failed",
+                                   "timing_exceeded": "timing_limit_exceeded"},
         "LOAD_POINT_REASONS": {
             "budget_limited": "budget_limited", "time_limited": "time_limited", "run_stopped": "run_stopped",
             "client_delay": "client_delayed", "incomplete_delivery": "incomplete_delivery", "cancelled": "cancelled",
@@ -1343,13 +1397,20 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
     assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
+    # Saved request-pack case ids are user data: the reason counts the uncovered cases (group["case_coverage"]).
+    assert snapshot["missing_case_coverage"] == [["blocked", "inconclusive"], {"count": "int"}, {}, {}]
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES
                for spec in rc.VERDICT_REASONS.values())
     for spec in rc.VERDICT_REASONS.values():
         for value in spec.values.values():
-            assert isinstance(value, frozenset) or isinstance(getattr(states, value), (dict, frozenset, set))
+            if isinstance(value, str):
+                module, _, name = value.rpartition(".")
+                source = importlib.import_module(f"giraffe.{module or 'states'}")
+                assert isinstance(getattr(source, name), (dict, frozenset, set)) and rc._allowed(value)
+            else:
+                assert isinstance(value, frozenset)
 
 
 # --- PR 2 sites: overlays after the ladder (runner._checks) -------------------------------------
@@ -2016,3 +2077,409 @@ def test_failure_summary_passes_reasons_through(tmp_path):
     saved = json.loads((tmp_path / "summary.json").read_text())
     assert "reasons" not in saved["checks"][0]
     assert saved["checks"][1]["reasons"] == [{"code": "internal_error", "params": {}}]
+
+
+# --- A reason cannot grow with the run (the fallback summary copies reasons whole) ---------------
+
+def _delayed_first_output(slow):
+    """The first_output ladder with ``slow`` violations, each inside a client scheduling delay (client_delayed)."""
+    import uuid
+    from giraffe import runner
+    from giraffe.models import Limits, RunConfig
+    from giraffe.timing import TimingHealth
+    from tests.test_check_intent_round2_core import record
+    configured = RunConfig(targets=[dict(name="t", url="http://local", model="m")], checks=["first_output"],
+                           limits=Limits(first_output_ms=10_000))
+    run = runner._Run(configured, None, None)
+    run.timing_health = TimingHealth(0)
+    run.records = [record(uuid.uuid4().hex, check_ids=["first_output"], timing_start_ms=i * 30_000,
+                          completed_ms=i * 30_000 + 21_000, elapsed_ms=21_000, first_output_ms=20_000 if i else 1,
+                          last_output_ms=20_001, stream_end_ms=21_000) for i in range(slow + 1)]
+    run.timing_health.windows.extend(dict(start_ms=i * 30_000 + 1, end_ms=i * 30_000 + 15_000, lag_ms=14_949)
+                                     for i in range(1, slow + 1))
+    checks = runner._checks(run, configured.targets[0])
+    first = next(check for check in checks if check.id == "first_output")
+    assert first.reasons[0].code == "client_delayed" and len(first.metrics["unattributed_timing_violations"]) == slow
+    return checks, run.records
+
+
+def _usage_missing_cancellation(caps):
+    """The cancellation ladder with ``caps`` output-cap replies that carry no usage (usage_missing)."""
+    import uuid
+    from giraffe import runner
+    from tests.test_ladder_reasons import record
+    from tests.test_runner import config
+    common = dict(check="cancellation", target="service")
+    records = [
+        record("cancel", scenario="client_cancel", status="cancelled", valid=False, first_output_ms=1.0,
+               client_cancelled_ms=5.0, client_cancelled_at_ns=1, answer_chunks=5, **common),
+        record("probe", scenario="cancellation_probe", output="ok", score=True, **common),
+        record("control", scenario="limits", fixture_id="limits.stop_control.v1", output="blue [END] green", **common),
+        record("stop", scenario="limits", fixture_id="limits.stop.v1", output="blue", finish_reason="stop", **common),
+        *(record(uuid.uuid4().hex, scenario="limits", fixture_id="limits.output_cap.v1", output="",
+                 finish_reason="stop", requested_max_tokens=8, **common) for _ in range(caps))]
+    run = runner._Run(config(checks=["cancellation"]), None, None)
+    run.records = records
+    checks = runner._checks(run, run.config.targets[0])
+    assert next(check for check in checks if check.id == "cancellation").reasons[0].code == "usage_missing"
+    return checks, records
+
+
+def _failure_summary(checks, records, directory):
+    from giraffe.models import RunReport
+    from giraffe.reporting import save_failure_summary
+    report = RunReport(run_id="r", started_at="now", finished_at="now", overall="inconclusive", manifest={},
+                       checks=checks, requests=records)
+    return save_failure_summary(report, directory, OSError(28, "No space left on device"))
+
+
+def test_failure_summary_of_400_delayed_requests_fits_a_nearly_full_disk(tmp_path, monkeypatch):
+    """Review sequence: 400 violating request ids, and the disk takes no file over 8 KiB; main saved this summary."""
+    import errno
+    from giraffe import reporting, storage
+    checks, records = _delayed_first_output(400)
+    write = reporting._atomic_write_chunks
+
+    def nearly_full(path, chunks):
+        chunks = list(chunks)
+        if path.name == "summary.json" and sum(len(chunk.encode()) for chunk in chunks) > 8 * 1024:
+            raise OSError(errno.ENOSPC, "No space left on device", str(path))
+        return write(path, chunks)
+    monkeypatch.setattr(reporting, "_atomic_write_chunks", nearly_full)
+    message = _failure_summary(checks, records, tmp_path)
+    assert message.endswith("a summary was saved."), message
+    assert storage.read_json_object(tmp_path / "summary.json")["summary_saved"] is True
+
+
+@pytest.mark.parametrize("build", [_delayed_first_output, _usage_missing_cancellation],
+                         ids=["client_delayed", "usage_missing"])
+def test_failure_summary_does_not_grow_with_offending_requests(build, tmp_path):
+    """The fallback summary of 20 and of 2,000 offending requests differ only in their numbers."""
+    encoded = []
+    for count in (20, 2_000):
+        directory = tmp_path / str(count)
+        directory.mkdir()
+        assert _failure_summary(*build(count), directory).endswith("a summary was saved.")
+        encoded.append(re.sub(rb"\d+", b"0", (directory / "summary.json").read_bytes()))
+    assert encoded[0] == encoded[1]
+
+
+# --- R1: a reason's size is bounded by the registry alone ------------------------------------
+
+def unbounded_list_params(registry) -> list[str]:
+    """M1: every ``list[str]`` param, required or optional, declares a closed vocabulary."""
+    return [f"{code}.{name} is a list with no closed vocabulary: declare values={{'{name}': <frozenset, a giraffe.states "
+            f"set name, or a dotted \"module.NAME\">}}, or carry a count (int) instead of the list"
+            for code, spec in registry.items() for name, kind in {**spec.required, **spec.optional}.items()
+            if kind == "list[str]" and name not in spec.values]
+
+
+def test_every_list_param_declares_a_closed_vocabulary():
+    assert unbounded_list_params(rc.VERDICT_REASONS) == []
+
+
+def test_list_param_gate_names_the_row_and_what_it_must_declare(monkeypatch):
+    monkeypatch.setitem(rc.VERDICT_REASONS, "open_list", rc.ReasonSpec(frozenset({"inconclusive"}),
+                                                                       optional={"ids": "list[str]"}))
+    assert unbounded_list_params(rc.VERDICT_REASONS) == [
+        "open_list.ids is a list with no closed vocabulary: declare values={'ids': <frozenset, a giraffe.states set "
+        "name, or a dotted \"module.NAME\">}, or carry a count (int) instead of the list"]
+
+
+def reason_construction_problems(module: str, source: str) -> list[str]:
+    """M3a: ``rc.reason`` is the one constructor of a ``Reason`` in ``src/``.
+
+    An aliased import of ``Reason`` from the models module is reported, and each alias counts as ``Reason`` for
+    the call forms; an unaliased import used only in annotations is allowed.
+    """
+    tree = ast.parse(source)
+    names, problems = {"Reason"}, []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == "models":
+            for alias in node.names:
+                if alias.name == "Reason" and alias.asname:
+                    names.add(alias.asname)
+                    problems.append((node.lineno, f"{module}:{node.lineno}: import Reason without an alias"))
+
+    def named_reason(node):
+        return (isinstance(node, ast.Name) and node.id in names) or (
+            isinstance(node, ast.Attribute) and node.attr == "Reason")
+    problems += [(node.lineno, f"{module}:{node.lineno}: build a Reason with rc.reason")
+                 for node in ast.walk(tree) if isinstance(node, ast.Call) and (
+                     named_reason(node.func) or (isinstance(node.func, ast.Attribute)
+                                                 and node.func.attr in {"model_validate", "model_construct"}
+                                                 and named_reason(node.func.value)))]
+    return [problem for _, problem in sorted(problems)]
+
+
+def test_reasons_are_built_only_by_the_one_constructor():
+    problems = []
+    for path in sorted(SRC.rglob("*.py")):
+        if path.name != "reason_codes.py":
+            problems += reason_construction_problems(path.name, path.read_text(encoding="utf-8"))
+    assert problems == []
+
+
+def test_constructor_gate_reports_each_construction_form():
+    source = ("from giraffe.models import Reason\nfrom giraffe import models\nReason(code='x')\n"
+              "models.Reason(code='x')\nReason.model_validate({'code': 'x'})\nReason.model_construct(code='x')\n"
+              "rc.reason('internal_error')\n")
+    assert reason_construction_problems("m.py", source) == [
+        f"m.py:{line}: build a Reason with rc.reason" for line in (3, 4, 5, 6)]
+
+
+def test_constructor_gate_reports_an_aliased_import_and_calls_through_the_alias():
+    source = ("from .models import Reason as R\nfrom giraffe.models import Reason as Why\nR(code='x')\n"
+              "Why.model_validate({'code': 'x'})\nR.model_construct(code='x')\n")
+    assert reason_construction_problems("m.py", source) == [
+        "m.py:1: import Reason without an alias", "m.py:2: import Reason without an alias",
+        *(f"m.py:{line}: build a Reason with rc.reason" for line in (3, 4, 5))]
+    # An unaliased import used only in an annotation (backend_cancellation.server_stop_result) is allowed.
+    assert reason_construction_problems("m.py", "from giraffe.models import Reason\ndef f() -> Reason | None: ...\n") == []
+
+
+@pytest.mark.parametrize(("build", "code", "params"), [
+    (lambda: rc.reason("endpoint_unavailable", error_classes=["ConnectError", "KeyError"]),
+     "endpoint_unavailable", {"error_classes": ["ConnectError"]}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes=["ConnectError", "SSLError", "ConnectError"]),
+     "endpoint_unavailable", {"error_classes": ["ConnectError", "SSLError"]}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes=("ConnectError",)), "endpoint_unavailable", {}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes={"ConnectError"}), "endpoint_unavailable", {}),
+    (lambda: rc.reason("endpoint_unavailable", error_classes="ConnectError"), "endpoint_unavailable", {}),
+    (lambda: rc.reason("client_delayed", violations=["r1", "r2"]), "client_delayed", {}),
+    (lambda: rc.reason("strict_consistency_violated", scope="within_level", scenario="u" * 10_000),
+     "strict_consistency_violated", {"scope": "within_level"}),
+    (lambda: rc.reason("followup_failed", user_id="user-33"), "followup_failed", {}),
+    (lambda: rc.reason("client_setup_failed", setup_cause="exception text"), "client_setup_failed", {}),
+    (lambda: rc.reason("not_dispatched", url="http://x", count=2), "not_dispatched", {"count": 2}),
+    (lambda: rc.reason("made_up", count=1), "made_up", {}),
+    (lambda: rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, "output_cap", violations=[1]), "output_cap_exceeded", {}),
+], ids=["outside-vocabulary-item", "repeated-item", "tuple", "set", "str-for-list", "list-for-int",
+        "over-long-str", "outside-vocabulary-user-id", "outside-vocabulary-str", "undeclared", "unregistered", "mapped"])
+def test_the_constructor_keeps_only_params_its_row_allows(build, code, params, monkeypatch, caplog):
+    with pytest.raises(AssertionError, match=re.escape(repr(code))):
+        build()
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        built = build()
+    assert (built.code, built.params) == (code, params)
+    assert len(caplog.records) == 1
+
+
+def test_the_constructor_never_changes_its_argument_and_keeps_conforming_params(monkeypatch, caplog):
+    given = ["ConnectError", "KeyError", "ConnectError"]
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    with caplog.at_level(logging.WARNING, logger="giraffe.reason_codes"):
+        built = rc.reason("endpoint_unavailable", error_classes=given)
+    assert given == ["ConnectError", "KeyError", "ConnectError"]
+    assert built.params["error_classes"] == ["ConnectError"] and built.params["error_classes"] is not given
+    caplog.clear()
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
+    longest = rc.reason("strict_consistency_violated", scope="within_level", scenario="u" * rc.MAX_REASON_STR_CHARS)
+    assert longest.params == {"scope": "within_level", "scenario": "u" * rc.MAX_REASON_STR_CHARS}
+    assert rc.reason("followup_failed", user_id="user-32").params == {"user_id": "user-32"}
+    assert rc.reason("baseline_check_not_covered", missing_checks=["serving", "first_output"]).params == {
+        "missing_checks": ["serving", "first_output"]}
+    # A list that already conforms is still copied: the reason never shares the caller's list.
+    conforming = ["serving", "first_output"]
+    kept = rc.reason("baseline_check_not_covered", missing_checks=conforming).params["missing_checks"]
+    assert kept == ["serving", "first_output"] and kept is not conforming
+    assert caplog.records == []
+
+
+# --- A reason states only what its site has established: four static gates ----------------------
+# Each lists today's sites with why each is a single window / single failure / run-level fact; a new site fails
+# until it is derived from its records or listed here with its justification, and a listed site that is gone fails.
+
+def _owners(tree):
+    """Each node's innermost enclosing ``def`` / ``class`` qualname ('' at module level)."""
+    owner = {}
+
+    def walk(node, name):
+        for child in ast.iter_child_nodes(node):
+            inner = (f"{name}.{child.name}" if name else child.name) if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else name
+            owner[child] = inner
+            walk(child, inner)
+    walk(tree, "")
+    return owner
+
+
+def _rc_calls(tree, names=("reason", "mapped_reason")):
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in names
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "rc"):
+            yield node, node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else None
+
+
+def _ancestors(tree, node):
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    while node in parents:
+        node = parents[node]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            return
+        yield node
+
+
+def fixed_phase_sites(sources):
+    """(file, function, code, phase) -> count, for every reason call with a string-literal ``phase=``."""
+    from collections import Counter
+    found = Counter()
+    for name, text in sources.items():
+        tree = ast.parse(text)
+        owner = _owners(tree)
+        for call, code in _rc_calls(tree):
+            for keyword in call.keywords:
+                if keyword.arg == "phase" and isinstance(keyword.value, ast.Constant):
+                    found[(name, owner.get(call), code, keyword.value.value)] += 1
+    return dict(found)
+
+
+def fixed_phase_rows(maps):
+    """(map, key, phase) for every map row whose params fix a ``phase``."""
+    return {(name, key, row[1]["phase"]) for name, table in maps.items() for key, row in table.items()
+            if isinstance(row, tuple) and "phase" in row[1]}
+
+
+def except_reason_sites(sources):
+    """(file, function, code) -> count, for every reason call lexically inside an ``except`` handler."""
+    from collections import Counter
+    found = Counter()
+    for name, text in sources.items():
+        tree = ast.parse(text)
+        owner = _owners(tree)
+        for call, code in _rc_calls(tree):
+            if any(isinstance(node, ast.ExceptHandler) for node in _ancestors(tree, call)):
+                found[(name, owner.get(call), code)] += 1
+    return dict(found)
+
+
+def refusal_sites(sources):
+    """``budget_limited`` built lexically under a test that calls ``allowed(``: forbidden outright."""
+    def calls_allowed(test):
+        return any(isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", None)) == "allowed"
+                   for node in ast.walk(test))
+    found = []
+    for name, text in sources.items():
+        tree = ast.parse(text)
+        for call, code in _rc_calls(tree, ("reason",)):
+            if code == "budget_limited" and any(isinstance(node, (ast.If, ast.IfExp, ast.While)) and calls_allowed(node.test)
+                                                for node in _ancestors(tree, call)):
+                found.append(f"{name}:{call.lineno}")
+    return found
+
+
+def stop_cause_reads(sources):
+    """(file, function, attribute read on it or '') -> count, for every read of a ``stop_cause`` attribute outside
+    ``_Run`` and ``stop_cause.py``: the run-wide cause, which a per-target label must not take as its own."""
+    from collections import Counter
+    found = Counter()
+    for name, text in sources.items():
+        if name == "stop_cause.py":
+            continue
+        tree = ast.parse(text)
+        owner = _owners(tree)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr == "stop_cause":
+                # A read with no enclosing function (a module-level table of lambdas) is keyed by its line.
+                where = owner.get(node) or f"<module>:{node.lineno}"
+                if name == "runner.py" and (where == "_Run" or where.startswith("_Run.")):
+                    continue
+                outer = parents.get(node)
+                read = outer.attr if isinstance(outer, ast.Attribute) and outer.value is node else ""
+                found[(name, where, read)] += 1
+    return dict(found)
+
+
+def _sources():
+    return {path.relative_to(SRC).as_posix(): path.read_text(encoding="utf-8") for path in sorted(SRC.rglob("*.py"))}
+
+
+# G-phase: (file, function, code, phase): (count, why its records are in one window).
+FIXED_PHASES = {
+    ("runner.py", "_checks", "requests_failed", "context"): (
+        1, "the context check's own records: every request of that check is a context prompt"),
+    ("runner.py", "_checks", "missing_timing", "recovery"): (1, "_missing_timing over probes only (scenario recovery)"),
+    ("runner.py", "_checks", "requests_failed", "pack_serial"): (
+        1, "pack_control records of this target's pack_specs fixtures: the serial pack only"),
+    ("runner.py", "_checks", "correctness_below_limit", "pack_serial"): (1, "the same serial pack_control records"),
+    ("runner.py", "_checks", "pack_coverage_incomplete", "serial"): (1, "control_status: the serial pack only"),
+    ("runner.py", "_checks", "correctness_below_limit", "pack_repeat"): (
+        1, "loaded_status from _cannot_meet_correctness: the loaded repeat only"),
+    ("runner.py", "_checks", "pack_coverage_incomplete", "repeat"): (1, "loaded_status: the loaded repeat only"),
+}
+# G-phase map rows: (map, key, phase): why every consumer of that key feeds it one window.
+FIXED_PHASE_ROWS = {
+    ("CANCELLATION_FACT_REASONS", "limit_requests_failed", "output_limit"): "failed_limits: limits/stop_control records",
+    ("RECOVERY_FACT_REASONS", "baseline_errors", "baseline"): "recovery_baseline records only",
+    ("RECOVERY_FACT_REASONS", "sustained_errors", "sustained"): "sustained records only",
+    ("RECOVERY_FACT_REASONS", "probe_errors", "recovery"): "probes only (scenario recovery)",
+    ("RECOVERY_FACT_REASONS", "probe_timing", "recovery"): "_timing_violations over probes only",
+}
+# G-except: (file, function, code): (count, the single failure it labels).
+EXCEPT_REASONS = {
+    ("backend_cancellation.py", "exercise", "backend_unverified"): (
+        2, "the evidence open failure: TraceUnusable.cause, or trace_unreadable for OSError"),
+    ("backend_cancellation.py", "exercise", "unmapped_cause"): (1, "an untyped ValueError: a labelling gap (_violation)"),
+    ("runner.py", "_restart", "time_limited"): (1, "a TimeoutError of a wait the run deadline bounded"),
+    ("runner.py", "_restart", "restart_hook_failed"): (1, "a launch failure, or a wait the request timeout bounded"),
+}
+# G-stopkind: (file, function, attribute): (count, why it is a run-level fact, not a per-target label).
+STOP_CAUSE_READS = {
+    ("runner.py", "_run_suite", "kind"): (
+        3, "run-wide: the memory overlay (a run-wide memory stop only) and the run's verdict_reason"),
+    ("runner.py", "_run_suite", ""): (5, "run-wide: the report's stop_cause field, verdict_reason and run_finished"),
+    ("runner.py", "_target", "kind"): (
+        1, "readiness: whether the run's latched cause is a hard one, read only when halt_reason came from it "
+           "(this target's own endpoint abort is tested first)"),
+}
+
+
+def test_every_fixed_phase_is_listed_with_why_its_records_are_in_one_window():
+    assert fixed_phase_sites(_sources()) == {key: count for key, (count, _) in FIXED_PHASES.items()}
+    assert fixed_phase_rows(rc.VERDICT_REASON_MAPS) == set(FIXED_PHASE_ROWS)
+
+
+def test_every_reason_built_in_an_except_handler_is_listed_with_the_failure_it_labels():
+    assert except_reason_sites(_sources()) == {key: count for key, (count, _) in EXCEPT_REASONS.items()}
+
+
+def test_no_refusal_is_labelled_budget_limited_under_an_allowed_test():
+    assert refusal_sites(_sources()) == []
+
+
+def test_every_read_of_the_run_wide_stop_cause_outside_the_run_is_listed():
+    assert stop_cause_reads(_sources()) == {key: count for key, (count, _) in STOP_CAUSE_READS.items()}
+
+
+def test_the_four_gates_report_planted_violations():
+    planted = {"scratch.py": (
+        "def label(run, target, records):\n"
+        "    why = rc.reason('requests_failed', phase='sustained')\n"
+        "    again = rc.mapped_reason(TABLE, 'x', phase='sustained')\n"
+        "    try:\n"
+        "        pass\n"
+        "    except ValueError:\n"
+        "        why = rc.reason('trace_unreadable')\n"
+        "    if not run.allowed(target):\n"
+        "        why = rc.reason('budget_limited')\n"
+        "    why = rc.reason('budget_limited') if run.allowed(target) else why\n"
+        "    kind = run.stop_cause.kind\n"
+        "    cause = run.stop_cause\n")}
+    assert fixed_phase_sites(planted) == {("scratch.py", "label", "requests_failed", "sustained"): 1,
+                                          ("scratch.py", "label", None, "sustained"): 1}
+    assert fixed_phase_rows({"TABLE": {"x": ("requests_failed", {"phase": "sustained"}), "y": "requests_failed"}}) == {
+        ("TABLE", "x", "sustained")}
+    assert except_reason_sites(planted) == {("scratch.py", "label", "trace_unreadable"): 1}
+    assert refusal_sites(planted) == ["scratch.py:9", "scratch.py:10"]
+    assert stop_cause_reads(planted) == {("scratch.py", "label", "kind"): 1, ("scratch.py", "label", ""): 1}
+    # A second identical fixed-phase call is counted, so it does not pass unseen.
+    doubled = {"m.py": "def f():\n    rc.reason('a', phase='p')\n    rc.reason('a', phase='p')\n"}
+    assert fixed_phase_sites(doubled) == {("m.py", "f", "a", "p"): 2}
+    # The run itself and stop_cause.py read the cause freely; a nested function inside _Run is still the run.
+    inside = {"runner.py": "class _Run:\n    def halt(self):\n        return self.stop_cause.kind\n",
+              "stop_cause.py": "def f(run):\n    return run.stop_cause\n"}
+    assert stop_cause_reads(inside) == {}
+    table = {"load.py": "REASONS = {\n    'stopped': lambda run: run.stop_cause.kind,\n}\n"}
+    assert stop_cause_reads(table) == {("load.py", "<module>:2", "kind"): 1}

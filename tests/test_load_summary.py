@@ -224,7 +224,7 @@ def test_seeded_poisson_budget_admits_all_arrivals_and_fixed_work_for_each_targe
 
 @pytest.mark.parametrize(("reason_code", "cause", "remedy", "label"), [
     ("missing_case_coverage", "saved questions lack scored responses",
-     "Lengthen load_test.schedule.duration_seconds", rc.reason("missing_case_coverage", case_ids=["q1"])),
+     "Lengthen load_test.schedule.duration_seconds", rc.reason("missing_case_coverage", count=1)),
     ("incomplete_delivery", "scheduled requests were not delivered",
      "Reduce the offered rates or raise --simultaneous-limit",
      rc.reason("incomplete_delivery", not_sent=2, local_drops=2, late_arrivals=0, not_offered=0)),
