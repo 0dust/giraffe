@@ -86,27 +86,30 @@ def test_loopback_targets(url, expected):
     assert resources.is_loopback_url(url) is expected
 
 
-def _tracker(local=("a", "b"), groups=None, in_flight=None, **kwargs):
-    counts = in_flight if in_flight is not None else {}
-    return resources.HostMemoryTracker(groups or {name: "local" for name in local}, local,
-                                       lambda name: counts.get(name, 0), **kwargs), counts
+def _tracker(local=("a", "b"), spans=None, readings=(), **kwargs):
+    """A tracker with synthetic request spans and ``(t0, reading)`` readings, as offsets from the run start."""
+    tracker = resources.HostMemoryTracker(local, 0.0, **kwargs)
+    tracker.spans = {name: [list(span) for span in rows] for name, rows in (spans or {}).items()}
+    tracker.readings = [(t0, t0 + .001, reading) for t0, reading in readings]
+    return tracker
+
+
+def _ram(used, total=10, definition="d"):
+    return {"ram": {"total_bytes": total, "used_bytes": used, "definition": definition}, "swap": None}
 
 
 def test_tracker_window_keeps_peak_capacity_and_coverage():
-    tracker, _ = _tracker()
-    window = tracker.windows["a"]
-    window.add({"ram": {"total_bytes": 10, "used_bytes": 4, "definition": "d"}, "swap": None}, "t0", 0.0)
-    window.add({"ram": {"total_bytes": 12, "used_bytes": 7, "definition": "d"}, "swap": None}, "t1", 1.0)
-    window.add({"ram": {"total_bytes": 9, "used_bytes": 5, "definition": "d"}, "swap": None}, "t2", 2.0)
+    tracker = _tracker(spans={"a": [(0, 3.5)]}, readings=[
+        (0.0, _ram(4)), (1.0, _ram(7, 12)), (2.0, _ram(5, 9)), (4.0, _ram(99))])
     record = tracker.record("a")
     assert record["ram"] == {"definition": "d", "unit": "bytes", "start_used_bytes": 4, "peak_used_bytes": 7,
                              "peak_total_bytes": 12, "end_used_bytes": 5, "samples": 3, "attempted": 3,
                              "coverage_complete": True}
     assert record["swap"]["state"] == "not_measured"
     assert record["window"]["elapsed_seconds"] == 2.0
-    assert tracker.record("b")["ram"] == {"state": "not_measured",
-                                          "reason": "No reading was taken during this target's requests."}
-    window.add({"ram": None, "swap": None}, "t3", 3.0)
+    assert tracker.record("b")["ram"] == {
+        "state": "not_measured", "reason": "No host reading started while this target's requests were in flight."}
+    tracker.readings.append((3.0, 3.001, {"ram": None, "swap": None}))
     assert tracker.record("a")["ram"]["coverage_complete"] is False
 
 
@@ -179,12 +182,28 @@ def _host_snapshot(body, elapsed, *, period=5.0, phase="short", cfg=None):
                               "reported_host_identities": sorted(h for h in hosts if h)}}
 
 
+SPANS = [[0, 100]]
+
+
+def _telemetry(*snapshots, failed=(), stopped_at=1000, **extra):
+    """serving_telemetry with a host scrape ledger: one saved attempt per snapshot, plus attempts at
+    the ``failed`` offsets that were cancelled before they were saved."""
+    attempts = [{"elapsed_seconds": snap["host"]["elapsed_seconds"], "snapshot": index} for index, snap in enumerate(snapshots)]
+    attempts += [{"elapsed_seconds": offset} for offset in failed]
+    return {"snapshots": list(snapshots), "host_scrape_attempts": sorted(attempts, key=lambda a: a["elapsed_seconds"]),
+            "host_sampling_stopped_at": stopped_at, **extra}
+
+
+def _summary(data, spans=SPANS):
+    return telemetry.host_memory_from_snapshots(data, spans)
+
+
 def test_exporter_swap_families_are_parsed_and_optional():
     snapshot = _host_snapshot(_node_body(), 0)["host"]
     assert {"host_swap_total", "host_swap_free"} <= {s["family"] for s in snapshot["samples"]}
-    without = _host_snapshot(_node_body(swap=None), 0)["host"]
-    assert without["missing_families"] == []
-    summary = telemetry.host_memory_from_snapshots({"snapshots": [{"host": without}]})
+    without = _host_snapshot(_node_body(swap=None), 0)
+    assert without["host"]["missing_families"] == []
+    summary = _summary(_telemetry(without))
     assert summary["ram"]["peak_used_bytes"] == 20 * GIB
     assert summary["swap"]["state"] == "not_measured"
 
@@ -196,18 +215,17 @@ def test_many_core_exporter_keeps_ram_and_swap_and_still_caps_cpu():
                 "host_identity"} & set(snapshot["truncated_families"])
     assert sum(s["family"] == "host_cpu_seconds" for s in snapshot["samples"]) == 128
     assert snapshot["reported_host_identities"] == ["gpu-node-1"]
-    # The allowance is bounded: a federated body cannot bypass the cap with many memory series.
-    federated = "\n".join(f'node_memory_MemTotal_bytes{{instance="{i}"}} 1' for i in range(200))
-    parsed = telemetry.parse(_node_body(cores=32) + "\n" + federated,
-                             Target(name="t", model="m", url="http://x"), RunConfig(targets=[Target(name="t", model="m", url="http://x")]), host=True)
-    assert sum(s["family"] == "host_ram_total" for s in parsed["samples"]) == 1
-    assert "host_ram_total" in parsed["truncated_families"]
+    # Even a flood across all five protected families cannot multiply the shared series budget.
+    parsed = _host_snapshot(_node_body(cores=32) + "\n" + _node_body(cores=0, nodename="second"), 0)["host"]
+    assert len(parsed["samples"]) == 128 + 5
+    assert set(parsed["truncated_families"]) == {s["family"] for s in parsed["samples"]}
+    assert sum(s["family"] == "host_cpu_seconds" for s in parsed["samples"]) == 128
 
 
 def test_exporter_summary_start_peak_end_over_fresh_scrapes():
     snapshots = [_host_snapshot(_node_body(ram=(32 * GIB, avail), swap=(4 * GIB, free)), elapsed)
                  for elapsed, avail, free in ((0, 22 * GIB, 4 * GIB), (5, 10 * GIB, 2 * GIB), (10, 14 * GIB, 3 * GIB))]
-    summary = telemetry.host_memory_from_snapshots({"snapshots": snapshots})
+    summary = _summary(_telemetry(*snapshots))
     assert summary["source"] == "node_exporter" and summary["host"]["label"] == "gpu-node-1"
     assert summary["window"]["interval_seconds"] == 5.0 and summary["window"]["elapsed_seconds"] == 10
     assert summary["ram"] == {"definition": "linux-memtotal-minus-memavailable", "unit": "bytes",
@@ -224,6 +242,7 @@ def _record(ram_peak, swap_peak=None, *, definition="macos-app-wired-compressed"
                 "coverage_complete": samples == attempted}
     return {"scope": "host-wide", "source": source, "host": {"label": label, "os": "macOS"},
             "window": {"definition": "this target's requests", "interval_seconds": interval,
+                       "requests": 9, "cut_requests": 0, "workload": {},
                        **({"overlapping_targets": True} if overlapped else {})},
             "ram": metric(ram_peak, definition) if ram_peak is not None else {"state": "not_measured", "reason": "x"},
             "swap": metric(swap_peak, "macos-vm-swapusage") if swap_peak is not None else {"state": "not_measured", "reason": "x"}}
@@ -283,7 +302,7 @@ async def test_target_shorter_than_the_interval_is_measured(monkeypatch, fake_cl
     monkeypatch.setattr(resources, "host_memory", lambda: _reading(next(used)))
     report = await runner.run_suite(config())
     record = report.observations["targets"]["service"]["host_memory"]
-    # Request starts and finishes wake the reader, so a run shorter than the interval still has readings.
+    # Opening a request span wakes the reader even for a run shorter than the interval.
     assert record["ram"]["samples"] >= 1 and record["ram"]["coverage_complete"]
 
 
@@ -351,85 +370,157 @@ async def test_target_without_requests_is_not_measured(monkeypatch, fake_client)
         "Not measured in either run: no requests were sent for this target")
 
 
-def _scrapes(*rows, phase="short"):
-    """rows: (elapsed, available GiB, nodename) or None for a failed scrape."""
-    snapshots = []
-    for index, row in enumerate(rows):
-        if row is None:
-            snapshots.append({"phase": phase, "elapsed_seconds": index,
-                              "host": {"phase": phase, "status": "connection_failure", "samples": []}})
-            continue
-        elapsed, available, node = row
-        snapshots.append(_host_snapshot(_node_body(ram=(32 * GIB, available * GIB), nodename=node), elapsed, phase=phase))
-    return {"snapshots": snapshots}
+def _scrapes(*rows, phase="short", **extra):
+    """rows: (elapsed, available GiB, nodename), or None for an attempt cancelled before it was saved."""
+    snapshots = [_host_snapshot(_node_body(ram=(32 * GIB, row[1] * GIB), nodename=row[2]), row[0], phase=phase)
+                 for row in rows if row is not None]
+    return _telemetry(*snapshots, failed=[index for index, row in enumerate(rows) if row is None], **extra)
 
 
 def test_failed_in_window_scrapes_make_coverage_incomplete():
-    """F3: baseline 3 of 3 scrapes, current 1 of 3 -> no peak difference."""
-    baseline = telemetry.host_memory_from_snapshots(_scrapes((0, 10, "n"), (5, 12, "n"), (10, 14, "n")))
-    current = telemetry.host_memory_from_snapshots(_scrapes((0, 22, "n"), None, None))
+    """Round 2: baseline 3 of 3 scrapes, current 1 of 3 -> no peak difference."""
+    baseline = _summary(_scrapes((0, 10, "n"), (5, 12, "n"), (10, 14, "n")))
+    current = _summary(_scrapes((0, 22, "n"), None, None))
     row = resources.host_memory_comparison(current, baseline)["metrics"]["ram"]
     assert row["difference_bytes"] is None
     assert row["reason"] == "Incomplete coverage (baseline 3 of 3, current 1 of 3 readings)"
     assert baseline["ram"]["coverage_complete"] and not current["ram"]["coverage_complete"]
 
 
+def test_cancelled_scrape_still_counts_as_a_due_attempt():
+    """F3: both runs began two scrapes in the window; teardown cancelled the current run's second one before it
+    was saved. That is 1 of 2, not "1 of 1, complete" with a -12 GiB difference."""
+    baseline = _summary(_scrapes((0, 2, "n"), (1, 20, "n")))
+    current = _summary(_scrapes((0, 14, "n"), None))
+    assert (current["ram"]["samples"], current["ram"]["attempted"], current["ram"]["coverage_complete"]) == (1, 2, False)
+    row = resources.host_memory_comparison(current, baseline)["metrics"]["ram"]
+    assert row["difference_bytes"] is None
+    assert row["reason"] == "Incomplete coverage (baseline 2 of 2, current 1 of 2 readings)"
+
+
 def test_exporter_host_identity_must_stay_the_same():
-    """F4: node A then node B is not a growth of 10 GiB."""
-    summary = telemetry.host_memory_from_snapshots(_scrapes((0, 22, "node-a"), (5, 12, "node-b")))
+    """Round 2: node A then node B is not a growth of 10 GiB."""
+    summary = _summary(_scrapes((0, 22, "node-a"), (5, 12, "node-b")))
     assert summary["ram"] == {"state": "not_measured", "reason": "Host identity changed between scrapes."}
-    mixed = _host_snapshot(_node_body() + '\nnode_uname_info{nodename="node-b",sysname="Linux"} 1', 0)
+    mixed = _host_snapshot(_node_body() + '\nnode_uname_info{nodename="node-b",sysname="Linux"} 1', 1)
     assert "host_identity" in mixed["host"]["truncated_families"]
-    one_good = _scrapes((0, 22, "node-a"))
-    one_good["snapshots"].append(mixed)
-    partial = telemetry.host_memory_from_snapshots(one_good)
+    one_good = _scrapes((0, 22, "gpu-node-1"))
+    partial = _summary(_telemetry(one_good["snapshots"][0], mixed))
     assert (partial["ram"]["samples"], partial["ram"]["attempted"], partial["ram"]["coverage_complete"]) == (1, 2, False)
 
 
-def test_only_scrapes_while_requests_ran_count_and_stopped_scrapes_are_ignored():
-    """S3: start/end/idle scrapes are outside; gateway deferred phases are inside; run-stopped is ignored."""
-    data = _scrapes((0, 2, "n"))
-    data["snapshots"][0]["phase"] = "start"
-    for elapsed, phase, available in ((1, "short", 20), (2, "between phases", 1), (3, "gateway_access", 18),
-                                      (4, "end", 1), (5, "short", 0)):
-        data["snapshots"].append(_host_snapshot(_node_body(ram=(32 * GIB, available * GIB), nodename="n"), elapsed, phase=phase))
-    data["snapshots"][-1]["host"] = {"phase": "short", "status": "run_stopped", "samples": []}
-    summary = telemetry.host_memory_from_snapshots(data)
+def test_ram_and_swap_from_different_nodes_are_both_not_measured():
+    """F8: RAM from node A and swap from node B never appear as "Measured on node-b"."""
+    ram_only = _host_snapshot(_node_body(swap=None, nodename="node-a"), 0)
+    swap_only = _host_snapshot("\n".join(line for line in _node_body(nodename="node-b").splitlines()
+                                        if "MemTotal" not in line and "MemAvailable" not in line), 1)
+    summary = _summary(_telemetry(ram_only, swap_only))
+    for metric in ("ram", "swap"):
+        assert summary[metric] == {"state": "not_measured", "reason": "Host identity changed between scrapes."}
+    assert summary["host"]["label"] == "configured host exporter"
+
+
+@pytest.mark.parametrize("same_scrape", [True, False])
+def test_host_metrics_cannot_mix_labels_even_without_uname(same_scrape):
+    ram = 'node_memory_MemTotal_bytes{instance="a"} 30\nnode_memory_MemAvailable_bytes{instance="a"} 15'
+    swap = 'node_memory_SwapTotal_bytes{instance="b"} 10\nnode_memory_SwapFree_bytes{instance="b"} 5'
+    bodies = [ram + "\n" + swap] if same_scrape else [ram, swap]
+    summary = _summary(_telemetry(*(_host_snapshot(body, i) for i, body in enumerate(bodies))))
+    assert all(summary[metric]["state"] == "not_measured" for metric in ("ram", "swap"))
+    assert "reported_node" not in summary["host"]
+
+
+def test_uname_must_agree_with_memory_series_on_shared_labels():
+    body = ('node_uname_info{nodename="gpu",instance="a"} 1\n'
+            'node_memory_MemTotal_bytes{instance="b"} 30\nnode_memory_MemAvailable_bytes{instance="b"} 15')
+    summary = _summary(_telemetry(_host_snapshot(body, 0)))
+    assert summary["ram"]["state"] == "not_measured"
+    assert "reported_node" not in summary["host"]
+
+
+def test_only_in_window_reported_node_counts_for_overlap():
+    data = _scrapes((0, 1, "before"), (1, 2, "during"), (2, 3, "after"))
+    assert _summary(data, spans=[[1, 2]])["host"]["reported_node"] == "during"
+    no_name = _host_snapshot(_node_body().rsplit("\n", 1)[0], 0)
+    fallback = _summary(_telemetry(no_name))
+    assert "reported_node" not in fallback["host"]
+    assert fallback["ram"]["coverage_complete"]
+
+
+async def test_periodic_host_attempt_starts_when_the_host_coroutine_runs(monkeypatch):
+    """A request opens after scheduling the scrape, before the host coroutine actually runs."""
+    import asyncio
+
+    target = Target(name="service", model="m", url="http://server", host_metrics_url="http://node/metrics")
+    run = runner._Run(config(targets=[target]), None, None)
+    stop = asyncio.Event()
+    now = run.start
+
+    def advance():
+        nonlocal now
+        now += 1
+
+    async def runtime(*args, **kwargs):
+        return {"elapsed_seconds": 0}
+
+    async def host(*args):
+        advance()
+        stop.set()
+        return _host_snapshot(_node_body(), 1)["host"]
+
+    monkeypatch.setattr(telemetry.clock, "monotonic", lambda: now)
+    monkeypatch.setattr(telemetry, "_scrape_runtime", runtime)
+    monkeypatch.setattr(telemetry, "_scrape_host", host)
+    asyncio.get_running_loop().call_soon(advance)
+    await telemetry.sample_during(run, target, stop_event=stop)
+    data = run.observations[target.name]["serving_telemetry"]
+    assert data["host_scrape_attempts"] == [{"elapsed_seconds": 1, "snapshot": 0}]
+    assert _summary(data, spans=[[1, 2]])["ram"]["coverage_complete"]
+
+
+def test_only_attempts_that_started_inside_a_span_are_due():
+    """A2': start, idle and end scrapes are outside the target's request spans."""
+    data = _telemetry(*(_host_snapshot(_node_body(ram=(32 * GIB, available * GIB)), elapsed)
+                        for elapsed, available in ((0, 2), (1, 20), (2, 1), (3, 18), (5, 0))))
+    summary = _summary(data, spans=[[.5, 1.5], [2.5, 4]])
     assert (summary["ram"]["start_used_bytes"], summary["ram"]["peak_used_bytes"]) == (12 * GIB, 14 * GIB)
     assert summary["ram"]["coverage_complete"] and summary["ram"]["samples"] == 2
-    none = telemetry.host_memory_from_snapshots({"snapshots": data["snapshots"][:1]})
+    none = _summary(data, spans=[[5.5, 6]])
     assert none["ram"]["reason"] == "No host scrape ran while this target's requests were in flight."
 
 
-def _capped(data, *, requests, in_flight=0):
-    return data | {"sample_limit_reached": True, "requests_at_sample_limit": requests,
-                   "in_flight_at_sample_limit": in_flight}
-
-
-def test_sample_cap_inside_the_window_is_incomplete_with_the_remedy():
-    """E1: a cap hit while requests ran, or before later requests, voids the window; after the last request it does not."""
-    capped = _capped(_scrapes((0, 10, "n"), (12, 12, "n")), requests=4, in_flight=1)
-    summary = telemetry.host_memory_from_snapshots(capped, 4)
-    assert not summary["ram"]["coverage_complete"]
-    complete = telemetry.host_memory_from_snapshots(_scrapes((0, 10, "n"), (12, 12, "n")))
-    row = resources.host_memory_comparison(summary, complete)["metrics"]["ram"]
+def test_requests_after_host_sampling_stopped_are_incomplete():
+    """B2': the last span must end by the time host sampling stopped; the cap reason names the remedy."""
+    early = _summary(_scrapes((0, 10, "n"), (1, 12, "n"), stopped_at=2), spans=[[0, 5]])
+    complete = _summary(_scrapes((0, 10, "n"), (1, 12, "n"), stopped_at=6), spans=[[0, 5]])
+    assert complete["ram"]["coverage_complete"] and not early["ram"]["coverage_complete"]
+    row = resources.host_memory_comparison(early, complete)["metrics"]["ram"]
     assert row["difference_bytes"] is None
-    assert row["reason"] == ("Incomplete coverage in the current run: sample limit reached after 12 s; "
-                             "raise metrics_max_samples or metrics_interval_seconds.")
-    after = _capped(_scrapes((0, 10, "n"), (12, 12, "n")), requests=4)
-    after["snapshots"].append(_host_snapshot(_node_body(), 13, phase="between phases"))
-    assert telemetry.host_memory_from_snapshots(after, 4)["ram"]["coverage_complete"]
+    assert row["reason"] == "Incomplete coverage in the current run: requests ran after host sampling stopped."
+    capped = _summary(_scrapes((0, 10, "n"), (12, 12, "n"), stopped_at=12.2, sample_limit_reached=True), spans=[[0, 20]])
+    assert resources.host_memory_comparison(capped, complete)["metrics"]["ram"]["reason"] == (
+        "Incomplete coverage in the current run: sample limit reached after 12 s; "
+        "raise metrics_max_samples or metrics_interval_seconds.")
+    # A cap hit after the target's last request does not void a fully scraped window.
+    after = _summary(_scrapes((0, 10, "n"), (12, 12, "n"), stopped_at=30, sample_limit_reached=True), spans=[[0, 20]])
+    assert after["ram"]["coverage_complete"]
 
 
-def test_sample_cap_in_an_idle_gap_before_more_requests_is_incomplete():
-    """E1 (reviewer repro): the cap lands on a "between phases" scrape, then the target sends more requests."""
-    data = _capped(_scrapes((0, 22, "n")), requests=3)
-    data["snapshots"].append(_host_snapshot(_node_body(ram=(32 * GIB, 22 * GIB), nodename="n"), 1, phase="between phases"))
-    current = telemetry.host_memory_from_snapshots(data, 9)
-    baseline = telemetry.host_memory_from_snapshots(_scrapes((0, 22, "n"), (1, 2, "n")), 9)
-    row = resources.host_memory_comparison(current, baseline)["metrics"]["ram"]
-    assert row["difference_bytes"] is None and "sample limit reached" in row["reason"]
-    assert "metrics_max_samples" in row["reason"]
+def test_two_labeled_ram_pairs_keep_the_single_run_reading_but_are_not_compared():
+    """F7: main summed labeled RAM pairs into one reading; the comparison needs one series per family."""
+    body = "\n".join(f'node_memory_{name}_bytes{{numa="{node}"}} {value}' for node in (0, 1)
+                     for name, value in (("MemTotal", 16 * GIB), ("MemAvailable", 6 * GIB)))
+    body += '\nnode_uname_info{nodename="n",sysname="Linux"} 1'
+    snapshots = [_host_snapshot(body, elapsed) for elapsed in (0, 1)]
+    cfg = RunConfig(targets=[Target(name="t", model="m", url="http://x")], metrics_max_series=1)
+    over_limit = _host_snapshot(body, 0, cfg=cfg)["host"]
+    assert "host_ram_available" in over_limit["truncated_families"]
+    assert telemetry._derive_host([over_limit], True)["host_ram_used_bytes"]["value"] is None
+    rows = telemetry._derive_host([snap["host"] for snap in snapshots], True)
+    assert (rows["host_ram_total_bytes"]["value"], rows["host_ram_used_bytes"]["value"]) == (32 * GIB, 20 * GIB)
+    summary = _summary(_telemetry(*snapshots))
+    assert summary["ram"] == {"state": "not_measured",
+                              "reason": "The host exporter returned no fresh matching RAM samples."}
 
 
 @pytest.mark.realtime(reason="the host memory thread and telemetry sampling run in real time")
@@ -503,26 +594,46 @@ def test_capacity_shown_is_the_one_at_the_peak():
     from giraffe.summary_text import host_memory_comparison_lines
     snapshots = [_host_snapshot(_node_body(swap=(total * GIB, free * GIB)), elapsed)
                  for elapsed, total, free in ((0, 8, 3), (5, 8, 1), (10, 4, 1))]
-    record = telemetry.host_memory_from_snapshots({"snapshots": snapshots})
+    record = _summary(_telemetry(*snapshots))
     lines = host_memory_comparison_lines(resources.host_memory_comparison(record, record))
     assert "current 5 GiB → 7 GiB of 8 GiB (+2 GiB)" in lines[1]
 
 
-def test_overlap_comes_from_concurrent_dispatch_in_one_host_group():
-    """S4: only a start while another target of the same host has requests in flight is overlap."""
-    groups = {"a": "local", "b": "local", "x": "http://gpu:9100/metrics", "y": "http://gpu:9100/metrics", "z": "other"}
-    tracker, counts = _tracker(local=("a", "b"), groups=groups)
-    counts.update(a=1)
-    tracker.request_started("a")
-    tracker.request_finished("a")
-    counts.clear()
-    tracker.request_started("b")  # sequential: a finished before b dispatched, even within 0.2 s
-    counts.update(x=1, z=1)
-    tracker.request_started("y")  # shares x's exporter
-    assert tracker.overlapped == {"x", "y"}
-    counts.update(a=1)
-    tracker.request_started("b")
-    assert tracker.overlapped == {"a", "b", "x", "y"}
+def test_spans_intersect_only_when_requests_were_in_flight_together():
+    assert resources.spans_intersect([[0, 1]], [[.5, 2]])
+    assert not resources.spans_intersect([[0, 1]], [[1, 2]])  # B dispatched as A finished: sequential
+    assert resources.spans_intersect([[0, None]], [[5, 6]])
+    assert not resources.spans_intersect([[1, 1]], [[0, 2]])
+    assert not resources.spans_intersect([[0, 2]], [[1, 1]])
+    assert resources.spans_intersect([[0, 1], [3, 4]], [[1, 2], [3, None]])
+    assert not resources.in_spans(2, [[0, 1], [3, None]])
+    assert resources.in_spans(0, [[0, 1]]) and not resources.in_spans(1, [[0, 1]])
+
+
+def test_sequential_target_never_inherits_the_next_targets_peak():
+    """F2: A used 10 GiB in both runs; only B rose to 50 GiB. A delayed read during B is never A's."""
+    spans = {"a": [(0, 1)], "b": [(1, 2)]}
+
+    def records(b_used):
+        tracker = _tracker(spans=spans, readings=[(.5, _reading(10 * GIB)), (1.05, _reading(b_used)),
+                                                  (1.5, _reading(b_used))])
+        return tracker.record("a"), tracker.record("b")
+    (base_a, base_b), (cur_a, cur_b) = records(10 * GIB), records(50 * GIB)
+    assert resources.host_memory_comparison(cur_a, base_a)["metrics"]["ram"]["difference_bytes"] == 0
+    assert resources.host_memory_comparison(cur_b, base_b)["metrics"]["ram"]["difference_bytes"] == 40 * GIB
+    assert cur_a["ram"]["samples"] == 1 and cur_a["ram"]["coverage_complete"]
+
+
+def test_tracker_never_inherits_a_peak_from_a_read_crossing_a_boundary():
+    # A's second request and B both start during the read. Only C ran continuously.
+    tracker = _tracker(spans={"a": [(0, 1), (1.1, 2)], "b": [(1, 2)], "c": [(0, 2)]},
+                       local=("a", "b", "c"))
+    tracker.readings = [(.5, .6, _ram(2)), (.9, 1.2, _ram(9)), (1.5, 2, _ram(3))]
+    a, b, c = (tracker.record(name)["ram"] for name in ("a", "b", "c"))
+    assert (a["samples"], a["attempted"], a["peak_used_bytes"]) == (2, 3, 3)
+    assert not a["coverage_complete"]
+    assert (b["samples"], b["attempted"], b["peak_used_bytes"]) == (1, 1, 3)
+    assert b["coverage_complete"] and c["coverage_complete"] and c["peak_used_bytes"] == 9
 
 
 def test_overlap_state_must_match_for_a_difference():
@@ -531,24 +642,22 @@ def test_overlap_state_must_match_for_a_difference():
     assert row["reason"] == "Other targets ran during this target's requests in the current run"
     both = resources.host_memory_comparison(_record(18 * GIB, overlapped=True), _record(21 * GIB, overlapped=True))
     assert both["metrics"]["ram"]["difference_bytes"] == -3 * GIB
+    assert both["metrics"]["ram"]["note"] == "Host-wide peaks include other targets that ran at the same time."
 
 
-@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
-def test_thread_credits_only_activity_and_survives_idle_gaps(monkeypatch):
-    """S2: idle gaps are not attempted readings, so a load test with pauses keeps complete coverage."""
+@pytest.mark.realtime(reason="the host memory thread reads in real time")
+def test_thread_reads_only_while_local_requests_are_in_flight(monkeypatch):
+    """Idle gaps are neither read nor due, so a load test with pauses keeps complete coverage."""
     import time
     reads = []
     monkeypatch.setattr(resources, "host_memory", lambda: reads.append(1) or _reading(20 * GIB))
-    tracker, counts = _tracker(local=("a",), interval=.02, min_spacing=.01)
-    tracker.start()
+    tracker = resources.HostMemoryTracker(["a"], resources.clock.monotonic(), interval=.02).start()
     try:
         time.sleep(.1)
-        assert not reads  # nothing in flight, nothing flagged
+        assert not reads  # nothing in flight
         for _ in range(3):
-            counts["a"] = 1
             tracker.request_started("a")
             time.sleep(.05)
-            counts["a"] = 0
             tracker.request_finished("a")
             time.sleep(.1)
         idle = len(reads)
@@ -557,51 +666,50 @@ def test_thread_credits_only_activity_and_survives_idle_gaps(monkeypatch):
     finally:
         tracker.stop()
     record = tracker.record("a")
-    assert record["ram"]["samples"] == record["ram"]["attempted"] == len(reads) >= 3
+    assert len(tracker.spans["a"]) == 3
+    assert record["ram"]["samples"] == record["ram"]["attempted"] >= 3
     assert record["ram"]["coverage_complete"]
 
 
-def test_stop_takes_the_last_reading_woken_by_a_final_finish(monkeypatch):
-    monkeypatch.setattr(resources, "host_memory", lambda: _reading(20 * GIB))
-    tracker, _ = _tracker(local=("a",), interval=60)
-    tracker.start()
-    tracker.request_finished("a")
-    tracker.stop()
-    assert tracker.record("a")["ram"]["samples"] == 1
-
-
-# Code-review round 1 addendum (E2, F1-F3).
-
-
-@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
-async def test_run_stopped_before_the_targets_requests_finished_has_no_peak_difference(monkeypatch, fake_client):
-    """E2: a user stop after 3 of 9 requests is not compared with a full baseline."""
+@pytest.mark.realtime(reason="the host memory thread reads in real time")
+async def test_thread_stop_counts_pending_attempt_and_drops_only_its_late_value(monkeypatch):
     import asyncio
-    state = {"n": 0, "stop": None}
-    original = fake_client.execute
+    import threading
+    import time
+    started, release = threading.Event(), threading.Event()
 
-    async def execute(self, spec, **kwargs):
-        state["n"] += 1
-        if state["stop"] is not None and state["n"] >= 3:
-            state["stop"].set()
-        return await original(self, spec, **kwargs)
-    monkeypatch.setattr(fake_client, "execute", execute)
-    monkeypatch.setattr(resources, "host_memory", lambda: _reading((10 + min(state["n"], 20)) * GIB))
-    baseline = await runner.run_suite(config(samples=8, concurrency=1))
-    state["n"], state["stop"] = 0, asyncio.Event()
-    current = await runner.run_suite(config(samples=8, concurrency=1), stop_event=state["stop"])
-    assert current.observations["targets"]["service"]["host_memory"]["window"]["stopped_early"]
-    assert "stopped_early" not in baseline.observations["targets"]["service"]["host_memory"]["window"]
-    row = compare_baseline(current, baseline).baseline["targets"][0]["host_memory"]["metrics"]["ram"]
-    assert row["difference_bytes"] is None and row["current"] is not None
-    assert row["reason"] == "The current run stopped before this target's requests finished."
+    def slow():
+        started.set()
+        release.wait(5)
+        return _reading(50 * GIB)
+
+    monkeypatch.setattr(resources, "host_memory", slow)
+    tracker = resources.HostMemoryTracker(["a"], resources.clock.monotonic(), interval=60)
+    tracker.request_started("a")
+    first = tracker.spans["a"][0][0]
+    tracker.readings.append((first, first, _reading(10 * GIB)))
+    tracker.start()
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        tracker.request_finished("a")
+        began = time.monotonic()
+        tracker.stop()
+        assert time.monotonic() - began < .05
+        ram = tracker.record("a")["ram"]
+        assert (ram["samples"], ram["attempted"], ram["peak_used_bytes"]) == (1, 2, 10 * GIB)
+        assert not ram["coverage_complete"]
+        await asyncio.wait_for(tracker.close(timeout=.01), .5)
+    finally:
+        release.set()
+        await tracker.close()
+    assert tracker.record("a")["ram"] == ram
 
 
 def test_each_sides_own_not_measured_reason_is_shown():
     """F1: the identity change (or any other cause) is visible in the comparison, not a bare 'not measured'."""
     from giraffe.summary_text import host_memory_comparison_lines
-    baseline = telemetry.host_memory_from_snapshots(_scrapes((0, 22, "a"), (1, 20, "a")))
-    current = telemetry.host_memory_from_snapshots(_scrapes((0, 22, "a"), (1, 12, "b")))
+    baseline = _summary(_scrapes((0, 22, "a"), (1, 20, "a")))
+    current = _summary(_scrapes((0, 22, "a"), (1, 12, "b")))
     lines = host_memory_comparison_lines(resources.host_memory_comparison(current, baseline))
     assert "comparison unavailable: not measured in the current run: host identity changed between scrapes" in lines[0]
     remote = resources.not_measured_host_memory("Remote target without a host exporter.")
@@ -626,7 +734,7 @@ async def test_target_absent_from_the_baseline_is_named_as_such(monkeypatch, fak
 def test_one_reading_is_singular():
     """F3: "1 reading", in the CLI lines (the run view shares the wording; see test_ui_report_additions)."""
     from giraffe.summary_text import host_memory_comparison_lines
-    record = telemetry.host_memory_from_snapshots(_scrapes((0, 22, "n")))
+    record = _summary(_scrapes((0, 22, "n")))
     assert host_memory_comparison_lines(resources.host_memory_comparison(record, record))[-1].endswith(", 1 reading.")
 
 
@@ -644,7 +752,7 @@ async def test_skipped_coverage_in_complete_runs_keeps_the_peak_difference(monke
     """E2' (a): prefix prompts over context_limit=512 are skipped, not stopped; the runs still compare."""
     current, baseline = await _two_runs(monkeypatch, checks=["access", "serving", "prefix"], samples=3,
                                         max_duration_seconds=20)
-    assert "stopped_early" not in current.observations["targets"]["service"]["host_memory"]["window"]
+    assert current.observations["targets"]["service"]["host_memory"]["window"]["cut_requests"] == 0
     row = compare_baseline(current, baseline).baseline["targets"][0]["host_memory"]["metrics"]["ram"]
     assert row["difference_bytes"] == -10 * GIB
 
@@ -656,3 +764,343 @@ async def test_equal_request_budget_below_the_plan_keeps_the_peak_difference(mon
     assert current.observations["stop_cause"]["kind"] == "request_budget"
     row = compare_baseline(current, baseline).baseline["targets"][0]["host_memory"]["metrics"]["ram"]
     assert row["difference_bytes"] == -10 * GIB
+
+
+# Round-3 owner scenarios on PR 312 (F2-F9) and the agreed plan's added cases.
+
+
+def _ram_row(current, baseline, name="service"):
+    entry = next(row for row in compare_baseline(current, baseline).baseline["targets"] if row["target"] == name)
+    return entry["host_memory"]["metrics"]["ram"]
+
+
+def _stop_on(monkeypatch, fake_client, state, when):
+    """Set ``state["stop"]`` when ``when(n, spec)`` holds as the n-th request starts; host RAM is 30 GiB, 20 GiB after
+    ``state["current"]``."""
+    original = fake_client.execute
+
+    async def execute(self, spec, **kwargs):
+        state["n"] += 1
+        if state.get("stop") is not None and when(state["n"], spec):
+            state["stop"].set()
+        return await original(self, spec, **kwargs)
+    monkeypatch.setattr(fake_client, "execute", execute)
+    monkeypatch.setattr(resources, "host_memory", lambda: _reading((20 if state.get("stop") else 30) * GIB))
+
+
+async def _baseline_then_stopped(monkeypatch, fake_client, when, state=None, **settings):
+    """A full baseline, then a run stopped when ``when(n, spec)`` holds; ``state["total"]`` is the baseline count."""
+    import asyncio
+    state = {} if state is None else state
+    state["n"] = 0
+    _stop_on(monkeypatch, fake_client, state, when)
+    baseline = await runner.run_suite(config(**settings))
+    state.update(total=state["n"], n=0, stop=asyncio.Event())
+    current = await runner.run_suite(config(**settings), stop_event=state["stop"])
+    return current, baseline, state["total"]
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_stop_during_request_2_of_9_withholds_the_difference(monkeypatch, fake_client):
+    """Cancel while the second request is still running."""
+    monkeypatch.setattr(fake_client, "delay", .15)  # longer than the 50 ms stop monitor interval
+    current, baseline, _ = await _baseline_then_stopped(monkeypatch, fake_client, lambda n, spec: n == 2,
+                                                        samples=8, concurrency=1)
+    row = _ram_row(current, baseline)
+    assert row["difference_bytes"] is None and row["current"] is not None
+    assert row["reason"] == "The current run stopped while this target's requests were in flight."
+    assert baseline.observations["targets"]["service"]["host_memory"]["window"]["requests"] == 9
+    assert current.observations["targets"]["service"]["host_memory"]["window"]["cut_requests"] == 1
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_unequal_request_budgets_withhold_the_difference(monkeypatch, fake_client):
+    """F5b: --max-requests 3 against --max-requests 5 covers different portions of the workload."""
+    monkeypatch.setattr(resources, "host_memory", lambda: _reading(30 * GIB))
+    baseline = await runner.run_suite(config(samples=8, max_requests=3))
+    current = await runner.run_suite(config(samples=8, max_requests=5))
+    row = _ram_row(current, baseline)
+    assert row["difference_bytes"] is None
+    assert row["reason"] == ("The runs covered different portions of this target's workload "
+                             "(baseline 3 requests, current 5).")
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_stop_during_final_telemetry_after_all_requests_keeps_the_difference(monkeypatch, fake_client):
+    """F5c: every request completed; a stop during the end-of-target scrape is not an early stop."""
+    import asyncio
+    state = {"stop": None}
+    monkeypatch.setattr(resources, "host_memory", lambda: _reading((20 if state["stop"] else 30) * GIB))
+    original = runner._metrics
+
+    async def metrics(run, target, phase):
+        if phase == "end" and state["stop"] is not None:
+            state["stop"].set()
+            await asyncio.sleep(.2)  # the run monitor latches the user stop
+        return await original(run, target, phase)
+    monkeypatch.setattr(runner, "_metrics", metrics)
+    baseline = await runner.run_suite(config(samples=4))
+    state["stop"] = asyncio.Event()
+    current = await runner.run_suite(config(samples=4), stop_event=state["stop"])
+    assert current.observations["stop_cause"]["kind"] == "user"
+    assert _ram_row(current, baseline)["difference_bytes"] == -10 * GIB
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_stop_while_the_last_3_correctness_requests_run_withholds_the_difference(monkeypatch, fake_client):
+    """Every request was sent (nothing unsent), but the stop cancelled the ones in flight."""
+    monkeypatch.setattr(fake_client, "delay", .2)
+    state = {}
+    current, baseline, total = await _baseline_then_stopped(
+        monkeypatch, fake_client, lambda n, spec: n == state["total"], state, checks=["correctness"], concurrency=4)
+    row = _ram_row(current, baseline)
+    assert row["difference_bytes"] is None
+    assert row["reason"] == "The current run stopped while this target's requests were in flight."
+    window = current.observations["targets"]["service"]["host_memory"]["window"]
+    assert window["requests"] == total and window["cut_requests"] >= 3
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_stop_during_a_load_window_withholds_the_difference(monkeypatch, fake_client):
+    import asyncio
+    from tests.test_runner import load_config
+    state = {"n": 0}
+    _stop_on(monkeypatch, fake_client, state, lambda n, spec: n == 5)
+    baseline = await runner.run_suite(load_config(rate=40, duration=.5))
+    state.update(n=0, stop=asyncio.Event())
+    current = await runner.run_suite(load_config(rate=40, duration=.5), stop_event=state["stop"])
+    row = _ram_row(current, baseline)
+    assert row["difference_bytes"] is None
+    assert row["reason"].startswith(("The current run stopped while", "The runs covered different portions"))
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_equal_budget_load_and_time_limited_sustained_runs_keep_the_difference(monkeypatch, fake_client):
+    from tests.test_runner import load_config
+    used = {"value": 30 * GIB}
+    monkeypatch.setattr(resources, "host_memory", lambda: _reading(used["value"]))
+    settings = dict(rate=40, duration=.1, checks=["load", "recovery"], max_requests=60)
+    baseline = await runner.run_suite(load_config(**settings))
+    used["value"] = 20 * GIB
+    current = await runner.run_suite(load_config(**settings))
+    assert _ram_row(current, baseline)["difference_bytes"] == -10 * GIB
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_intentional_cancellations_keep_the_difference(monkeypatch, fake_client):
+    """The cancellation check cancels requests on purpose; that is not a stop."""
+    current, baseline = await _two_runs(monkeypatch, checks=["cancellation"])
+    assert current.observations["targets"]["service"]["host_memory"]["window"]["cut_requests"] == 0
+    assert _ram_row(current, baseline)["difference_bytes"] == -10 * GIB
+
+
+def _deferred_gateway_probes(monkeypatch, state, count=3):
+    """Deferred gateway access probes for every target, after all main phases; host RAM is 24 GiB while they run.
+"""
+    from giraffe import gateway_access
+    from giraffe.fixtures import builtin_fixtures
+    monkeypatch.setattr(gateway_access, "deferred_for_shared_targets", lambda config: True)
+    monkeypatch.setattr(gateway_access, "configured_probe_count", lambda config, target: count)
+
+    async def execute(run, target, client):
+        state["deferred"] = True
+        await run.group(target, client, builtin_fixtures(run.config)["short"], "gateway_access", count=count,
+                        checks=["gateway_access"])
+    monkeypatch.setattr(gateway_access, "execute", execute)
+
+
+@pytest.mark.realtime(reason="the host memory thread credits readings in real time")
+async def test_local_sampling_includes_deferred_gateway_requests(monkeypatch, fake_client):
+    state = {"deferred": False, "used": 10 * GIB}
+    monkeypatch.setattr(resources, "host_memory", lambda: _reading(24 * GIB if state["deferred"] else state["used"]))
+    _deferred_gateway_probes(monkeypatch, state)
+    baseline = await runner.run_suite(config(samples=3))
+    state.update(deferred=False, used=20 * GIB)
+    current = await runner.run_suite(config(samples=3))
+    row = _ram_row(current, baseline)
+    assert row["baseline"]["peak_used_bytes"] == row["current"]["peak_used_bytes"] == 24 * GIB
+    assert row["difference_bytes"] == 0
+
+
+@pytest.mark.realtime(reason="exporter scrapes stop before deferred gateway probes")
+async def test_remote_deferred_requests_after_exporter_stop_preclude_peak_difference(monkeypatch, fake_client):
+    from giraffe.summary_text import host_memory_comparison_lines
+    state = {"deferred": False}
+    _deferred_gateway_probes(monkeypatch, state)
+    monkeypatch.setattr(fake_client, "delay", .13)
+    target = Target(name="service", model="m", url="http://remote:8000", host_metrics_url="http://gpu-node:9100/metrics")
+    cfg = config(targets=[target], samples=2, metrics_interval_seconds=.1)
+    _exporter(monkeypatch, cfg, used=20)
+    baseline = await runner.run_suite(cfg)
+    assert state["deferred"]
+    state["deferred"] = False
+    _exporter(monkeypatch, cfg, used=10)
+    current = await runner.run_suite(cfg)
+    assert state["deferred"]
+    comparison = compare_baseline(current, baseline).baseline["targets"][0]["host_memory"]
+    ram = comparison["metrics"]["ram"]
+    assert ram["baseline"]["peak_used_bytes"] == 20 * GIB
+    assert ram["current"]["peak_used_bytes"] == 10 * GIB
+    for row in comparison["metrics"].values():
+        assert not row["current"]["coverage_complete"]
+        assert row["difference_bytes"] is None
+        assert "after host sampling stopped" in row["reason"]
+    assert "after host sampling stopped" in host_memory_comparison_lines(comparison)[0]
+
+
+def test_saved_early_stop_still_precludes_a_difference():
+    old = _record(20 * GIB)
+    old["window"]["stopped_early"] = True
+    assert resources.host_memory_comparison(old, old)["metrics"]["ram"]["difference_bytes"] is None
+
+
+def test_mixed_saved_versions_explain_missing_coverage():
+    old = _record(20 * GIB)
+    del old["window"]["workload"], old["window"]["requests"]
+    row = resources.host_memory_comparison(_record(18 * GIB), old)["metrics"]["ram"]
+    assert row["difference_bytes"] is None
+    assert "lacks request coverage" in row["reason"]
+
+
+def test_timed_windows_compare_request_counts_only_when_shortened():
+    def work(sent, cut):
+        return runner._host_workload({"conditions": [
+            {"condition": {"id": "load"}, "sent": sent, "planned_kind": "duration",
+             "load_point_result": {"cut_short": cut}}]})
+    assert work(3, False) == work(5, False)
+    assert work(3, True) != work(5, True)
+    assert work(3, True) != work(3, False)
+
+
+@pytest.mark.realtime(reason="load arrivals and host sampler run in real time")
+async def test_unequal_load_budgets_withhold_difference(monkeypatch, fake_client):
+    from tests.test_runner import load_config
+    monkeypatch.setattr(resources, "host_memory", lambda: _reading(30 * GIB))
+    baseline = await runner.run_suite(load_config(rate=40, duration=1, max_requests=3))
+    current = await runner.run_suite(load_config(rate=40, duration=1, max_requests=5))
+    row = _ram_row(current, baseline)
+    assert row["difference_bytes"] is None
+    assert "different portions" in row["reason"]
+
+
+def _exporter(monkeypatch, cfg, nodename="gpu-node-1", *, used=20):
+    """Fake runtime and node_exporter scrapes with configurable host memory."""
+    from giraffe import clock, states
+
+    async def runtime(run, target, phase, *, force=False):
+        return {"phase": phase, "collected_at": telemetry.stamp(), "elapsed_seconds": clock.monotonic() - run.start,
+                "samples": [], "status": states.TELEMETRY_ENDPOINT_ABSENT, "reason": "absent", "attempted": True}
+
+    async def host(run, target, phase):
+        started = clock.monotonic() - run.start
+        snapshot = _host_snapshot(_node_body(ram=(32 * GIB, (32 - used) * GIB), nodename=nodename), 0, phase=phase, cfg=cfg)["host"]
+        return snapshot | {"elapsed_seconds": started}
+    monkeypatch.setattr(telemetry, "_scrape_runtime", runtime)
+    monkeypatch.setattr(telemetry, "_scrape_host", host)
+
+
+@pytest.mark.realtime(reason="telemetry sampling runs in real time")
+@pytest.mark.parametrize("alias", ["gpu-node", "localhost"])
+async def test_exporter_url_aliases_of_one_node_are_one_host_for_overlap(monkeypatch, fake_client, alias):
+    """F6: a DNS name and an IP alias report the same node; concurrent requests in the current run only are overlap."""
+    monkeypatch.setattr(fake_client, "delay", .3)
+    targets = [Target(name="a", model="m", url="http://10.0.0.7:8000", host_metrics_url=f"http://{alias}:9100/metrics"),
+               Target(name="b", model="m", url="http://10.0.0.7:8001", host_metrics_url="http://10.0.0.7:9100/metrics")]
+    sequential = config(targets=targets, metrics_interval_seconds=.1)
+    _exporter(monkeypatch, sequential)
+    baseline = await runner.run_suite(sequential)
+    current = await runner.run_suite(config(targets=targets, metrics_interval_seconds=.1, overlap_models=True))
+    for name in ("a", "b"):
+        row = _ram_row(current, baseline, name)
+        assert row["difference_bytes"] is None
+        assert row["reason"] == "Other targets ran during this target's requests in the current run"
+        assert "overlapping_targets" not in baseline.observations["targets"][name]["host_memory"]["window"]
+        assert current.observations["targets"][name]["host_memory"]["window"]["overlapping_targets"] is True
+
+
+@pytest.mark.realtime(reason="telemetry sampling runs in real time")
+@pytest.mark.parametrize("blocked", ["host", "runtime"])
+async def test_teardown_accounts_for_inflight_exporter_work(monkeypatch, fake_client, blocked):
+    """A blocked runtime cannot discard a completed host read. A blocked host counts as missing."""
+    import asyncio
+    target = Target(name="service", model="m", url="http://10.0.0.7:8000", host_metrics_url="http://gpu-node:9100/metrics")
+    cfg = config(targets=[target], metrics_interval_seconds=.1)
+    _exporter(monkeypatch, cfg)
+    active = asyncio.Event()
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+    attempts = 0
+    original = getattr(telemetry, "_scrape_" + blocked)
+
+    async def delayed(run, target, phase, **kwargs):
+        nonlocal attempts
+        if active.is_set() and phase != "end":
+            attempts += 1
+        if attempts == 2 and phase != "end":
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
+        return await original(run, target, phase, **kwargs)
+
+    execute = fake_client.execute
+
+    async def hold_request(self, spec, **kwargs):
+        active.set()
+        await asyncio.wait_for(started.wait(), 2)
+        return await execute(self, spec, **kwargs)
+
+    monkeypatch.setattr(telemetry, "_scrape_" + blocked, delayed)
+    monkeypatch.setattr(fake_client, "execute", hold_request)
+    report = await asyncio.wait_for(runner.run_suite(cfg), 5)
+    assert cancelled.is_set()
+    observation = report.observations["targets"]["service"]
+    ram = observation["host_memory"]["ram"]
+    if blocked == "host":
+        assert ram["samples"] >= 1
+        assert ram["attempted"] == ram["samples"] + 1
+        assert ram["coverage_complete"] is False
+    else:
+        assert ram["samples"] >= 2
+        assert ram["peak_used_bytes"] == 20 * GIB and ram["coverage_complete"]
+
+
+@pytest.mark.realtime(reason="telemetry sampling runs in real time")
+async def test_teardown_does_not_wait_for_a_long_scrape_interval(monkeypatch, fake_client):
+    import time
+    target = Target(name="service", model="m", url="http://10.0.0.7:8000", host_metrics_url="http://gpu-node:9100/metrics")
+    cfg = config(targets=[target], metrics_interval_seconds=60)
+    _exporter(monkeypatch, cfg)
+    began = time.monotonic()
+    report = await runner.run_suite(cfg)
+    assert time.monotonic() - began < 10
+    assert report.observations["targets"]["service"]["serving_telemetry"]["host_sampling_stopped_at"] < 10
+
+
+@pytest.mark.realtime(reason="measures event-loop stalls while the host memory thread reads in real time")
+async def test_sampler_shutdown_never_blocks_the_event_loop(monkeypatch, fake_client):
+    """F9: a 300 ms host read must not stall an unrelated 10 ms heartbeat at run end."""
+    import asyncio
+    import time
+
+    def slow_read():
+        time.sleep(.3)
+        return _reading(20 * GIB)
+    monkeypatch.setattr(resources, "host_memory", slow_read)
+    gaps, done = [], asyncio.Event()
+
+    async def heartbeat():
+        last = time.monotonic()
+        while not done.is_set():
+            await asyncio.sleep(.01)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+    beat = asyncio.create_task(heartbeat())
+    try:
+        await runner.run_suite(config(samples=4))
+    finally:
+        done.set()
+        await beat
+    assert max(gaps) < .15, max(gaps)

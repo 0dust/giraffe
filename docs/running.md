@@ -371,18 +371,25 @@ Each target's **Deployment** section in the Runs UI, `giraffe run --baseline` an
 peak, of the capacity at that peak) for the baseline and current runs. If
 `targets[].host_metrics_url` is set, Giraffe uses the node_exporter scrapes taken
 while that target's requests ran, also for an SSH-forwarded or other local port.
-Otherwise a local target (`localhost` or a loopback address) is sampled on the
-machine running Giraffe, on macOS and Linux, about once per second and at request
-starts and finishes; a remote target without an exporter is not measured. Only
-readings taken while the target's requests ran count: restarts, preparation, idle
-time and scoring are outside, and a target that sent no requests is not measured.
-RAM and swap are compared independently. A peak difference appears only when both
-runs used the same source, definition, unit, window and interval, every reading in
-the window succeeded (one fresh series from one host for an exporter), and other
-targets on the same host ran alongside in both runs or in neither. If an exporter
-reaches its sample limit during a target's requests, raise `metrics_max_samples`
-or `metrics_interval_seconds`. Host memory counts every process on that host,
-separately from Giraffe's own memory, and never changes the comparison outcome.
+Otherwise Giraffe samples a local target on macOS or Linux when a request
+window opens and roughly once per second while requests are in flight. A local
+target uses `localhost` or a loopback address. A remote target without an
+exporter has no host measurements.
+
+A reading is due if it starts while the target has requests in flight. A local
+read must also finish in that same window. Restarts, preparation, idle time and
+scoring are outside the window. Local sampling includes deferred gateway probes.
+If requests run after exporter sampling stops, Giraffe shows the available
+measurements and withholds the peak difference. If the exporter hit its sample
+limit, raise `metrics_max_samples` or `metrics_interval_seconds`.
+
+Giraffe compares RAM and swap independently. A peak difference requires matching
+sources, definitions, units, windows and intervals. Both runs must cover the
+same portion of the workload without an interrupted request. Every reading due
+must succeed, with one fresh series per gauge from a single host for exporters.
+Other targets on the same host must overlap in both runs or neither. Host
+memory includes all processes on that host. It is separate from Giraffe's own
+memory and never changes the comparison outcome.
 
 **Show** filters measurements by **All measurements**, **With warnings**, or
 **Without warnings**. A result without warnings can still be a regression.

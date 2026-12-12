@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import ctypes
 import os
 import sys
 import threading
-import time
-from datetime import datetime, timezone
+from bisect import bisect_right
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+from operator import itemgetter
 from pathlib import Path
 from typing import Callable
+
+from . import clock
 
 
 SAMPLING = "about once per second; short spikes between samples can be missed"
@@ -156,7 +161,6 @@ LOCAL_HOST_LABEL = "Machine running Giraffe"
 LOCAL_SOURCE = "giraffe-local-sampler"
 LOCAL_WINDOW = "this target's requests"
 HOST_METRICS = ("ram", "swap")
-HOST_MIN_SPACING = .2  # seconds between readings woken by request starts and finishes
 
 
 def _host_reading(total, used, definition):
@@ -286,6 +290,37 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+def _span_at(offset, spans):
+    """Find the half-open span containing an offset in the sorted, disjoint request spans."""
+    index = bisect_right(spans, offset, key=itemgetter(0)) - 1
+    if index >= 0:
+        start, end = spans[index]
+        if end is None or offset < end:
+            return start, end
+    return None
+
+
+def in_spans(offset, spans) -> bool:
+    return _span_at(offset, spans) is not None
+
+
+def spans_intersect(left, right) -> bool:
+    """Scan two ordered span lists once, advancing past the earlier end each time."""
+    i = j = 0
+    while i < len(left) and j < len(right):
+        a, b = left[i]
+        c, d = right[j]
+        b = float("inf") if b is None else b
+        d = float("inf") if d is None else d
+        if max(a, c) < min(b, d):
+            return True
+        if b <= d:
+            i += 1
+        else:
+            j += 1
+    return False
+
+
 class _HostWindow:
     """Readings credited to one target: start, peak (with the capacity at that reading) and end per metric."""
 
@@ -294,12 +329,12 @@ class _HostWindow:
         self.attempted = 0
         self.first = self.last = None
 
-    def add(self, reading, at, elapsed):
+    def add(self, reading, offset):
         self.attempted += 1
-        self.first = self.first or (at, elapsed)
-        self.last = (at, elapsed)
+        self.first = self.first if self.first is not None else offset
+        self.last = offset
         for metric in HOST_METRICS:
-            value = reading.get(metric)
+            value = (reading or {}).get(metric)
             row = self.metrics[metric]
             if not value or (row and row["definition"] != value["definition"]):
                 continue
@@ -314,47 +349,56 @@ class _HostWindow:
             row["end_used_bytes"] = used
             row["samples"] += 1
 
+    def metric(self, metric, reason, coverage_reason=None):
+        """Complete coverage: every attempt due in the window succeeded for this metric."""
+        row = self.metrics[metric]
+        if row is None:
+            return {"state": "not_measured", "reason": reason}
+        result = {**row, "attempted": self.attempted,
+                  "coverage_complete": row["samples"] == self.attempted and coverage_reason is None}
+        if coverage_reason is not None:
+            result["coverage_reason"] = coverage_reason
+        return result
+
 
 class HostMemoryTracker:
-    """Host RAM and swap read on a dedicated thread, never in the RSS guardrail or on the event loop.
+    """Request spans for every target, and host RAM and swap read on a dedicated thread for local targets.
 
-    Request hooks only flag the target and wake the thread. Each reading is credited to the local
-    targets with requests in flight at read time or since the previous reading. ``overlapped`` holds
-    targets that dispatched while another target of the same host group had requests in flight.
+    Request hooks record merged in-flight intervals as offsets from the run origin and wake the
+    reader. An attempt is due if it starts in a target's span. Its value is usable only if it also
+    finishes in that span. Stopping freezes the log without waiting for an outstanding OS read.
     """
 
-    def __init__(self, groups: dict[str, str], local, in_flight: Callable[[str], int], *,
-                 interval: float = 1.0, min_spacing: float = HOST_MIN_SPACING):
-        self.groups = dict(groups)
-        self.interval, self.min_spacing = interval, min_spacing
-        self.windows = {name: _HostWindow() for name in local}
-        self.overlapped: set[str] = set()
-        self._in_flight = in_flight
-        self._active: set[str] = set()
-        self._lock = threading.Lock()
+    def __init__(self, local, origin: float, *, interval: float = 1.0):
+        self.local = frozenset(local)
+        self.origin, self.interval = origin, interval
+        self.spans: dict[str, list[list]] = {}
+        self.requests, self.cut = Counter(), Counter()
+        self.readings: list[tuple[float, float | None, dict | None]] = []
+        self._reading_lock = threading.Lock()  # publication and stop only, never held during a host read
+        self._open = Counter()
+        self._local_open = 0
         self._wake, self._stop = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
 
     def request_started(self, name: str):
-        group = self.groups.get(name)
-        if group is None:
-            return
-        for other, other_group in self.groups.items():
-            if other != name and other_group == group and self._in_flight(other) > 0:
-                self.overlapped.update((name, other))
-        self._activity(name)
+        self.requests[name] += 1
+        if not self._open[name]:
+            self.spans.setdefault(name, []).append([clock.monotonic() - self.origin, None])
+            if name in self.local:
+                self._local_open += 1
+                self._wake.set()
+        self._open[name] += 1
 
     def request_finished(self, name: str):
-        self._activity(name)
-
-    def _activity(self, name):
-        if name in self.windows:
-            with self._lock:
-                self._active.add(name)
-            self._wake.set()
+        self._open[name] -= 1
+        if not self._open[name]:
+            self.spans[name][-1][1] = clock.monotonic() - self.origin
+            if name in self.local:
+                self._local_open -= 1
 
     def start(self):
-        if self.windows:
+        if self.local:
             if sys.platform == "darwin":
                 try:
                     _macos_library()  # load libSystem now, not during the first request
@@ -365,47 +409,65 @@ class HostMemoryTracker:
         return self
 
     def stop(self):
-        """Stop after one last reading for targets active since the previous one."""
-        self._stop.set()
+        """Freeze pending attempts as failed. A late read must never change an emitted report."""
+        with self._reading_lock:
+            self._stop.set()
         self._wake.set()
-        if self._thread:
-            self._thread.join()
+
+    async def close(self, timeout: float = 1.0):
+        """Bound both the join and any wait for the executor to start it."""
+        self.stop()
+        if self._thread is not None and self._thread.is_alive():
+            try:
+                async with asyncio.timeout(timeout):
+                    await asyncio.to_thread(self._thread.join, timeout)
+            except TimeoutError:
+                pass  # the daemon can finish later without changing the frozen log
 
     def _poll(self):
-        last = None
-        while True:
+        while not self._stop.is_set():
             self._wake.wait(self.interval)
-            if last is not None:
-                self._stop.wait(max(0.0, self.min_spacing - (time.monotonic() - last)))
-            stopping = self._stop.is_set()
             self._wake.clear()
-            with self._lock:
-                credited = self._active | {name for name in self.windows if self._in_flight(name) > 0}
-                self._active = set()
-            if credited:
-                reading = host_memory()
-                last = time.monotonic()
-                at = datetime.now(timezone.utc).isoformat()
-                for name in credited:
-                    self.windows[name].add(reading, at, last)
-            if stopping:
-                return
+            with self._reading_lock:
+                if self._stop.is_set():
+                    return
+                if not self._local_open:
+                    continue
+                t0 = clock.monotonic() - self.origin
+                self.readings.append((t0, None, None))
+            reading = host_memory()
+            t1 = clock.monotonic() - self.origin
+            with self._reading_lock:
+                if self._stop.is_set():
+                    return
+                self.readings[-1] = (t0, t1, reading)
 
     def record(self, name: str) -> dict:
-        window = self.windows[name]
+        spans = self.spans.get(name, [])
+        window = _HostWindow()
+        incomplete = None
+        for t0, t1, reading in self.readings:
+            span = _span_at(t0, spans)
+            if span is None:
+                continue
+            if t1 is None or (span[1] is not None and t1 > span[1]):
+                incomplete = "A host reading did not finish within the same request window."
+                reading = None
+            window.add(reading, t0)
+        now, offset_now = datetime.now(timezone.utc), clock.monotonic() - self.origin
+
+        def wall(offset):
+            return (now - timedelta(seconds=offset_now - offset)).isoformat()
         result = {"scope": "host-wide", "source": LOCAL_SOURCE,
                   "host": {"label": LOCAL_HOST_LABEL, "os": host_os()},
                   "window": {"definition": LOCAL_WINDOW, "interval_seconds": self.interval,
-                             "elapsed_seconds": (window.last[1] - window.first[1]) if window.first else None,
-                             "started_at": window.first[0] if window.first else None,
-                             "finished_at": window.last[0] if window.last else None}}
-        reason = ("No reading was taken during this target's requests." if window.first is None
+                             "elapsed_seconds": (window.last - window.first) if window.attempted else None,
+                             "started_at": wall(window.first) if window.attempted else None,
+                             "finished_at": wall(window.last) if window.attempted else None}}
+        reason = ("No host reading started while this target's requests were in flight." if not window.attempted
                   else "Not measured on this platform or the measurement failed.")
         for metric in HOST_METRICS:
-            row = window.metrics[metric]
-            # Complete coverage: every reading credited to this target succeeded for this metric.
-            result[metric] = ({**row, "attempted": window.attempted, "coverage_complete": row["samples"] == window.attempted}
-                              if row else {"state": "not_measured", "reason": reason})
+            result[metric] = window.metric(metric, incomplete or reason, incomplete)
         return result
 
 
@@ -417,6 +479,8 @@ def not_measured_host_memory(reason: str) -> dict:
 HOST_MEMORY_INTERPRETATION = ("Host-wide memory includes every process on that host, including Giraffe when the "
                               "target is local. It is context and does not change the comparison outcome.")
 SAVED_BEFORE_HOST_MEMORY = "{} run was saved before host memory was recorded; rerun it."
+HOST_MEMORY_OVERLAP_NOTE = "Host-wide peaks include other targets that ran at the same time."
+HOST_MEMORY_CAPACITY_NOTE = "Different hosts or capacity: compare the totals before reading the difference."
 
 
 def _measured(record, metric):
@@ -460,14 +524,29 @@ def _not_measured(baseline, current, metric, old, new):
     return f"Not measured in the {side} run" + (f": {reason}" if reason else "")
 
 
-def _stopped_early(record):
-    return bool((record.get("window") or {}).get("stopped_early"))
+def _window(record):
+    return record.get("window") or {}
+
+
+def _workload_reason(baseline, current):
+    """Why the two runs did not cover the same portion of this target's workload, if they did not."""
+    for side, record in (("baseline", baseline), ("current", current)):
+        if _window(record).get("stopped_early"):  # saved reports predating per-request stop evidence
+            return f"The {side} run stopped before this target's requests finished."
+        if _window(record).get("cut_requests"):
+            return f"The {side} run stopped while this target's requests were in flight."
+    if ("workload" in _window(baseline)) != ("workload" in _window(current)):
+        return "One run lacks request coverage information. Rerun it to compare host memory."
+    if _window(baseline).get("workload") != _window(current).get("workload"):
+        return (f"The runs covered different portions of this target's workload (baseline "
+                f"{_window(baseline).get('requests')} requests, current {_window(current).get('requests')}).")
+    return None
 
 
 def host_memory_comparison(current, baseline, *, current_target=True, baseline_target=True) -> dict:
     """Baseline and current host RAM and swap, compared independently. A peak difference needs the
-    same source, definition, unit, window and interval, complete coverage, both runs finishing the
-    target's requests and the same overlap state on both sides. Descriptive only.
+    same source, definition, unit, window and interval, no request cut by a stop on either side, the
+    same portion of the workload, complete coverage and the same overlap state. Descriptive only.
 
     ``*_target`` is False when that report has no observations for this target at all."""
     current = current if isinstance(current, dict) else None
@@ -486,9 +565,8 @@ def host_memory_comparison(current, baseline, *, current_target=True, baseline_t
             row["reason"] = f"Different measurement definitions ({old['definition']} vs {new['definition']})"
         elif _sampling(baseline) != _sampling(current):
             row["reason"] = "Different sampling sources or windows"
-        elif _stopped_early(baseline) or _stopped_early(current):
-            side = "current" if _stopped_early(current) else "baseline"
-            row["reason"] = f"The {side} run stopped before this target's requests finished."
+        elif reason := _workload_reason(baseline, current):
+            row["reason"] = reason
         elif not (old.get("coverage_complete") is True and new.get("coverage_complete") is True):
             row["reason"] = _coverage_reason(old, new)
         elif _overlapped(baseline) != _overlapped(current):
@@ -497,8 +575,10 @@ def host_memory_comparison(current, baseline, *, current_target=True, baseline_t
         else:
             row["difference_bytes"] = new["peak_used_bytes"] - old["peak_used_bytes"]
             hosts = [(record.get("host") or {}).get("label") for record in (baseline, current)]
+            notes = [HOST_MEMORY_OVERLAP_NOTE] if _overlapped(current) else []
             if hosts[0] != hosts[1] or old.get("peak_total_bytes") != new.get("peak_total_bytes"):
-                row["note"] = "Different hosts or capacity: compare the totals before reading the difference."
+                notes.append(HOST_MEMORY_CAPACITY_NOTE)
+            row["note"] = " ".join(notes) or None
         metrics[metric] = row
     return {"baseline": baseline, "current": current, "metrics": metrics,
             "interpretation": HOST_MEMORY_INTERPRETATION}

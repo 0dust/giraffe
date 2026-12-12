@@ -238,8 +238,7 @@ async def test_existing_sampler_keeps_lifecycle_after_configuration_history_fill
     observations = {"serving_telemetry": {"snapshots": [], "collection_gaps_seconds": []},
                     "deployment_history": []}
     run = SimpleNamespace(config=config, observations={"local": observations}, active={},
-                          start=time.monotonic(), deadline=time.monotonic() + 5, stop=asyncio.Event(),
-                          counts={}, inflight=SimpleNamespace(counts={}))
+                          start=time.monotonic(), deadline=time.monotonic() + 5, stop=asyncio.Event())
     calls = []
 
     async def scrape(run, target, phase):
