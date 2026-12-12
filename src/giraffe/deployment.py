@@ -566,6 +566,23 @@ async def _read_runtime_route(target, config, route, *, deadline=None, stop=None
             return await _read(client, url, limit=limit)
 
 
+OLLAMA_VERSION_ROUTE = "/api/version"
+
+
+def ollama_version(info):
+    """Ollama's /api/version body: its version string; anything else is unknown."""
+    version = info.get("version") if isinstance(info, dict) else None
+    return version if isinstance(version, str) and version else None
+
+
+async def read_ollama_version(target, config, *, deadline=None, stop=None):
+    """One GET of /api/version within the run budget; None when it fails or reports no version."""
+    try:
+        return ollama_version(await _read_runtime_route(target, config, OLLAMA_VERSION_ROUTE, deadline=deadline, stop=stop))
+    except (_RunStopped, TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError, OSError):
+        return None
+
+
 async def model_residency(target, config, *, deadline=None, stop=None):
     """Observe residency without issuing an inference request."""
     result = unknown_residency(target, "Residency discovery is not enabled for this runtime.")
@@ -940,12 +957,12 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
                 if deployment.discovery != "none":
                     client.headers.update(_headers(target))
                     if deployment.discovery == "ollama":
-                        version = await _read(client, origin + "/api/version")
+                        version = ollama_version(await _read(client, origin + OLLAMA_VERSION_ROUTE))
                         model = await _read(
                             client, origin + "/api/show", body={"model": target.model}
                         )
                         reported = {
-                            "runtime": {"engine": "ollama", "version": version.get("version")},
+                            "runtime": {"engine": "ollama", "version": version},
                             "model": {
                                 "quantization": model.get("details", {}).get("quantization_level")
                             },

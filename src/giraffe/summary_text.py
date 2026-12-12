@@ -289,8 +289,11 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
     """Same rows as ``renderPrefillResults`` in static/run-view.mjs; its tooltips become indented lines."""
     from .prefill import first_answer_text
 
-    sources = {"llamacpp.timings": "llama.cpp timings · per request", "llamacpp.metrics": "llama.cpp /metrics · server-wide",
-               "mtplx.latest": "MTPLX latest request"}
+    sources = data.get("sources") or {}
+
+    def source(row: dict) -> str:
+        return (sources.get(row["source"]) or {}).get("label") or row["source"] or "—"
+
     lines: list[SectionLine] = []
     for entry in data.get("lengths", []):
         length = entry["requested_input_tokens"]
@@ -304,7 +307,7 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
                 rate = (f"{number(row['median_tokens_per_second'])} tok/s median · " if condition == "cold" else "")
                 lines.append((0, f"{scope}: {rate}{row['n']} of {row['planned']} samples · input "
                                  f"{number(row['input_tokens_median'])} tokens (new {number(row['processed_tokens_median'])}"
-                                 f" / cached {number(row['cached_tokens_median'])}){first} · {sources[row['source']]}"))
+                                 f" / cached {number(row['cached_tokens_median'])}){first} · {source(row)}"))
                 if condition == "cache_hit":
                     lines.append((1, f"Engine rate on the repeat: {number(row['median_tokens_per_second'])} tok/s; "
                                      f"prompt time {number(row['prompt_ms_median'], 1)} ms."))
@@ -314,16 +317,18 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
         if aggregate := entry.get("aggregate"):
             value = (f"{number(aggregate['tokens_per_second'])} tok/s" if aggregate["state"] == states.PREFILL_MEASURED
                      else f"Unavailable · {aggregate['reason']}")
-            lines.append((0, f"Server-wide · {length:,} tokens: {value} · {sources[aggregate['source']]}; "
+            lines.append((0, f"Server-wide · {length:,} tokens: {value} · {source(aggregate)}; "
                              "includes other traffic; never compared"))
+            lines.extend((1, note) for note in aggregate.get("notes", []))
     if receipt := data.get("latest_receipt"):
         value = (f"{number(receipt['tokens_per_second'])} tok/s" if receipt["state"] == states.PREFILL_MEASURED
                  else f"Unavailable · {receipt['reason']}")
-        lines.append((0, f"Latest request on the server: {value} · {sources[receipt['source']]}; "
+        lines.append((0, f"Latest request on the server: {value} · {source(receipt)}; "
                          "not linked to these requests; never compared"))
     builds = f" · build {', '.join(data['builds'])}" if data.get("builds") else ""
-    lines.append((0, f"Definition {data['definition']['id']} · Engine {data['engine_label']} "
-                     f"· version {data.get('engine_version')}{builds}"))
+    version = (f"{data['engine_version']} ({data['engine_version_source']})" if data.get("engine_version")
+               else "not reported")
+    lines.append((0, f"Definition {data['definition']['id']} · Engine {data['engine_label']} · version {version}{builds}"))
     return titled("Prompt processing speed", target), lines
 
 

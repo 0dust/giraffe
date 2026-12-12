@@ -12,7 +12,7 @@ from giraffe.conditions import condition_for
 from giraffe.display_format import number
 from giraffe.models import PrefillEvidence, RequestRecord, RunConfig
 from giraffe.planning import request_plan
-from giraffe.prefill import cache_state, classify, first_answer_text
+from giraffe.prefill import SERVER_MISSING, cache_state, classify, first_answer_text
 from giraffe.reporting import compare_baseline, comparison_summary
 from giraffe.runner import run_suite
 from giraffe.summary_model import build_run_summary
@@ -85,22 +85,28 @@ def test_missing_engine_timing_is_unavailable_and_never_fails(monkeypatch):
     report, = runs(monkeypatch, plan(timings=None))
     result = check(report, "prefill")
     assert result.status == "inconclusive"
-    assert result.summary == ("1,024 tokens: unavailable (no engine timing in 3 of 3) · "
-                              "2,048 tokens: unavailable (no engine timing in 3 of 3)")
+    # The fake's /metrics is vLLM's: the reason names vLLM's missing per-request timing.
+    assert result.summary == ("1,024 tokens: unavailable (vLLM reports no per-request prefill timing) · "
+                              "2,048 tokens: unavailable (vLLM reports no per-request prefill timing)")
     assert report.overall != "fail" and not check(report, "prefill").required
     cold = lengths(report)[1024]["conditions"]["cold"]
     assert cold["median_tokens_per_second"] is None and cold["excluded"] == {"no_engine_timing": 3}
-    assert lengths(report)[1024]["aggregate"] is None
+    # The fake's /metrics is vLLM's, without the request prefill histograms: a labelled Unavailable row.
+    aggregate = lengths(report)[1024]["aggregate"]
+    assert (aggregate["source"], aggregate["state"]) == ("vllm.metrics", "unavailable")
+    assert aggregate["reason"] == SERVER_MISSING["vllm.metrics"]
 
 
 def test_a_different_identified_engine_is_not_qualified(monkeypatch):
-    report, untimed = runs(monkeypatch, plan(target={"metrics_profile": "ollama"}),
-                           plan(timings=None, target={"metrics_profile": "ollama"}))
+    target = {"metrics_profile": "sglang"}
+    report, untimed = runs(monkeypatch, plan(timings={**LLAMACPP, "build": "fp_other"}, target=target),
+                           plan(timings=None, target=target))
     cold = lengths(report)[1024]["conditions"]["cold"]
     assert cold["state"] == "unavailable" and cold["excluded"] == {"unqualified_engine": 3}
-    assert "Response carried a timings field; engine identified as ollama." in cold["notes"]
+    assert "Response carried a timings field; engine identified as sglang." in cold["notes"]
+    assert (cold["source"], cold["scope"]) == (None, None)
     metrics = check(report, "prefill").metrics["prefill"]
-    assert metrics["engine"] == "ollama" and metrics["builds"] == []
+    assert metrics["engine"] == "sglang" and metrics["builds"] == [] and metrics["sources"] == {}
     # The timings field is saved as reported, without claiming it came from llama.cpp.
     saved = [r.model_dump(mode="json")["prefill"] for r in report.requests if "prefill" in r.check_ids]
     assert saved and all(evidence["source"] is None for evidence in saved)
@@ -108,6 +114,7 @@ def test_a_different_identified_engine_is_not_qualified(monkeypatch):
     text = [line for _, line in terminal_lines(report)[1]]
     assert not any("llama.cpp timings" in line or "build" in line for line in text)
     assert lengths(untimed)[1024]["conditions"]["cold"]["excluded"] == {"no_engine_timing": 3}
+    assert lengths(untimed)[1024]["conditions"]["cold"]["reason"] == "no engine timing in 3 of 3"
 
 
 def test_other_checks_do_not_keep_engine_timings(monkeypatch):
@@ -162,14 +169,15 @@ def test_known_context_window_skips_a_length_before_sending(monkeypatch):
 
 
 def record(planned="unique", *, processed=1000, cached=0, duration=50., reported=None, usage=None, **fields):
+    """A llama.cpp response: raw timings with prompt_n new tokens and cache_n reused."""
     reported = processed / (duration / 1000) if reported is None else reported
     values = {"status": "completed", "valid": True, "http_status": 200, **fields}
     return RequestRecord(
         id="r", target="local", fixture_id="prefill.1024.v1", scenario="prefill_cold_1024", check_ids=["prefill"],
         started_at="2026-12-01T00:00:00Z", input_tokens=processed + cached if usage is None else usage,
         workload={"planned_cache": planned},
-        prefill=PrefillEvidence(processed_tokens=processed, cached_tokens=cached, duration_ms=duration,
-                                reported_tokens_per_second=reported), **values)
+        prefill=PrefillEvidence(prompt_n=processed, cache_n=cached, prompt_ms=duration, prompt_per_second=reported),
+        **values)
 
 
 @pytest.mark.parametrize(("value", "expected"), [
@@ -181,7 +189,7 @@ def record(planned="unique", *, processed=1000, cached=0, duration=50., reported
     (record(reported=20000 * 1.009), ("cold", None)),
     (record(usage=1001), (None, "inconsistent_timing")),
     (record().model_copy(update={"input_tokens": None}), (None, "inconsistent_timing")),
-    (record().model_copy(update={"prefill": PrefillEvidence(processed_tokens=1000)}), (None, "inconsistent_timing")),
+    (record().model_copy(update={"prefill": PrefillEvidence(prompt_n=1000)}), (None, "inconsistent_timing")),
     (record().model_copy(update={"prefill": None}), (None, "no_engine_timing")),
     (record(status="failed", http_status=500), (None, "failed")),
     # Giraffe stopped or never sent these; the server reported nothing.
@@ -192,6 +200,13 @@ def record(planned="unique", *, processed=1000, cached=0, duration=50., reported
 ])
 def test_prefill_v1_classification(value, expected):
     assert classify(value, "llamacpp")[:2] == expected
+    interpreted = classify(value, "llamacpp")[3]
+    # The interpreter fills the normalized fields from llama.cpp's raw timings only for a consistent response.
+    assert (interpreted is not None) == (expected[0] is not None or expected[1] == "partial_reuse")
+    if interpreted:
+        raw = value.prefill
+        assert interpreted == {"source": "llamacpp.timings", "processed_tokens": raw.prompt_n,
+                               "cached_tokens": raw.cache_n, "duration_ms": raw.prompt_ms}
     if value.prefill is not None:
         value = value.model_copy(update={"prefill": value.prefill.model_copy(update={"build": "b1-17701e48d"})})
     assert classify(value, None)[:2] == expected
@@ -209,14 +224,15 @@ def test_classification_rejects_other_engines():
 
 @pytest.mark.parametrize(("build", "expected"), [
     ("b1-17701e48d", ("cold", None)), (None, (None, "unqualified_engine")),
-    ("fp_ollama", (None, "unqualified_engine")), ("b9999-fake", (None, "unqualified_engine")),
+    # Ollama's own marker identifies Ollama, whose version must then be qualified.
+    ("fp_ollama", (None, "unqualified_version")), ("b9999-fake", (None, "unqualified_engine")),
 ])
-def test_unidentified_engine_needs_a_llamacpp_build_marker(build, expected):
+def test_unidentified_engine_needs_a_build_marker(build, expected):
     value = record().model_copy(update={"prefill": record().prefill.model_copy(update={"build": build})})
     assert classify(value, None)[:2] == expected
-    if expected[1]:
+    if expected[1] == "unqualified_engine":
         assert classify(value, None)[2] == ("Response carried a timings field, but neither the target "
-                                            "nor the response identified llama.cpp.")
+                                            "nor the response identified llama.cpp or Ollama.")
 
 
 def test_conflicting_engine_declarations_need_a_llamacpp_build_marker(monkeypatch):
@@ -227,14 +243,14 @@ def test_conflicting_engine_declarations_need_a_llamacpp_build_marker(monkeypatc
 
 
 def test_other_engines_without_timings_report_no_engine_timing():
-    # Ollama returns llama.cpp-style timings with system_fingerprint fp_ollama; without them nothing was timed.
-    assert classify(record(), "ollama") == (
-        None, "unqualified_engine", "Response carried a timings field; engine identified as ollama.")
-    assert classify(record().model_copy(update={"prefill": None}), "ollama") == (None, "no_engine_timing", None)
+    assert classify(record(), "vllm") == (
+        None, "unqualified_engine", "Response carried a timings field; engine identified as vllm.", None)
+    assert classify(record().model_copy(update={"prefill": None}), "ollama") == (None, "no_engine_timing", None, None)
 
 
 @pytest.mark.parametrize(("raw", "expected"), [
     ({"prompt_n": 10, "cache_n": 2, "prompt_ms": 5, "prompt_per_second": 2000.0}, (10, 2, 5., 2000.)),
+    ({"prompt_n": 3553, "prompt_ms": 463, "prompt_per_second": 7674.0}, (3553, None, 463., 7674.)),
     ({"prompt_n": "10", "cache_n": True, "prompt_ms": float("nan"), "prompt_per_second": -1}, None),
     ({"prompt_n": 10}, (10, None, None, None)),
 ])
@@ -242,8 +258,11 @@ def test_client_reads_engine_timings_strictly(raw, expected):
     from giraffe.client import _prefill_evidence
 
     evidence = _prefill_evidence(raw, "b1")
-    fields = ("processed_tokens", "cached_tokens", "duration_ms", "reported_tokens_per_second")
+    fields = ("prompt_n", "cache_n", "prompt_ms", "prompt_per_second")
     assert (None if evidence is None else tuple(getattr(evidence, name) for name in fields)) == expected
+    # Parsing keeps the raw fields only; classification interprets them.
+    assert evidence is None or (evidence.source, evidence.processed_tokens, evidence.cached_tokens,
+                                evidence.duration_ms) == (None, None, None, None)
     record_json = record().model_copy(update={"prefill": None}).model_dump(mode="json")
     assert "prefill" not in record_json
 
@@ -438,7 +457,7 @@ def test_client_stall_makes_the_first_answer_row_inconclusive(monkeypatch):
     (record().model_copy(update={"prefill": None, "cached_prompt_tokens": 100}), ("uncached", "usage")),
     (record().model_copy(update={"prefill": None, "cached_prompt_tokens": 800, "input_tokens": 1054}), ("cached", "usage")),
     (record(cached_prompt_tokens=800, usage=1054), ("conflicting", "timings+usage")),
-    (record().model_copy(update={"prefill": PrefillEvidence(processed_tokens=1000)}), ("unknown", None)),
+    (record().model_copy(update={"prefill": PrefillEvidence(prompt_n=1000)}), ("unknown", None)),
     (record().model_copy(update={"prefill": None, "cached_prompt_tokens": 2000}), ("unknown", None)),
     (record().model_copy(update={"prefill": None}), ("unknown", None)),
 ])
@@ -475,10 +494,10 @@ def reclassify(record, **update):
 # Engine timings say nothing was cached, usage says 800 of 1,054 tokens were; or the timings omit cached tokens
 # (inconsistent_timing) and usage alone reports 800 of 1,054. Either way this is no cold first answer.
 CACHED_ANSWERS = {
-    "conflicting": lambda r: {"prefill": r.prefill.model_copy(update={"processed_tokens": 1054, "cached_tokens": 0,
-                                                                      "duration_ms": 52.7}),
+    "conflicting": lambda r: {"prefill": r.prefill.model_copy(update={"prompt_n": 1054, "cache_n": 0, "prompt_ms": 52.7,
+                                                                      "prompt_per_second": 20000.}),
                               "cached_prompt_tokens": 800},
-    "usage_cached": lambda r: {"prefill": r.prefill.model_copy(update={"cached_tokens": None}),
+    "usage_cached": lambda r: {"prefill": r.prefill.model_copy(update={"cache_n": None}),
                                "cached_prompt_tokens": 800},
 }
 
@@ -562,11 +581,13 @@ def test_terminal_rows_match_the_stored_measurements(monkeypatch):
     cold = lengths(missing)[1024]["conditions"]["cold"]
     assert (cold["n"], cold["first_output_n"], cold["first_output_median_ms"]) == (0, 3, pytest.approx(5.5))
     _, lines = terminal_lines(missing)
+    # The fake's /metrics is vLLM's: the reason names vLLM's missing per-request timing.
     assert lines[:2] == [
-        (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3 · first answer 5.5 ms"),
+        (0, "Cold · 1,024 tokens: Unavailable · vLLM reports no per-request prefill timing. · first answer 5.5 ms"),
         (1, "First answer over 3 responses; 0 with cache counts confirming a cold prompt are compared with a baseline.")]
     assert check(missing, "prefill").metrics["prefill"]["engine_source"] is None
-    assert lines[-1] == (0, "Definition prefill-v1 · Engine Not identified · version not reported")
+    # The fake answers /api/version; the reading names a version, never an engine.
+    assert lines[-1] == (0, "Definition prefill-v1 · Engine Not identified · version 0.30.0 (reported)")
 
 
 @pytest.mark.realtime(reason="executes the run view in a Node subprocess")
@@ -596,7 +617,7 @@ assert.ok(html.includes(%s));
 assert.doesNotMatch(unavailable,/llama\.cpp timings|Build /);
 assert.match(html,/<td>Cold<\/td>.*1,023 \/ 31<button[^>]*aria-label="About Cached tokens"/);
 assert.match(html,/llama\.cpp timings · per request/);
-assert.match(unavailable,/no engine timing in 3 of 3/);
+assert.match(unavailable,/vLLM reports no per-request prefill timing\./);
 assert.equal(phaseName('prefill_cold_8192'),'Cold · 8,192 tokens');
 const row={check:'prefill',metric:'prefill_tokens_per_second',scenario:'prefill_cold_2048',scenario_label:'Cold · 2,048 tokens'};
 assert.equal(comparisonMetricLabel(row),'Prefill rate');
@@ -611,10 +632,12 @@ def test_terminal_and_run_view_show_one_engine_label(monkeypatch):
     for report, label in zip(reports, labels):
         assert terminal_lines(report)[1][-1][1].startswith(f"Definition prefill-v1 · Engine {label} · version ")
     checks = json.dumps([check(report, "prefill").model_dump(mode="json") for report in reports])
+    # The fake without timings answers /api/version, which names a version but no engine.
+    versions = ["not reported", "not reported", "0.30.0 (reported)"]
     run_render_checks(r'''
-const checks=%s,labels=%s;
-checks.forEach((check,i)=>assert.ok(renderCheck(check,report([check])).includes(`${labels[i]} · not reported`),labels[i]));
-''' % (checks, json.dumps(labels)))
+const checks=%s,labels=%s,versions=%s;
+checks.forEach((check,i)=>assert.ok(renderCheck(check,report([check])).includes(`${labels[i]} · ${versions[i]}`),labels[i]));
+''' % (checks, json.dumps(labels), json.dumps(versions)))
 
 
 @pytest.mark.realtime(reason="runs the CLI against a socket endpoint and mounts the exported page in Node")
@@ -645,3 +668,307 @@ def test_exported_report_shows_the_terminal_rows(tmp_path):
                 f" · first answer {number(condition['first_output_median_ms'], 1)} ms") in terminal
     assert check(report, "prefill").status == "pass"
     assert states.PREFILL_MEASURED == cold["state"]
+
+
+OLLAMA = {"engine": "ollama", "preamble": 30}
+VLLM = {"engine": "vllm", "preamble": 30}
+
+
+def raw_records(report, length, scenario="cold"):
+    return [r for r in report.requests if r.scenario == f"prefill_{scenario}_{length}"]
+
+
+def test_ollama_timings_give_ollamas_documented_rate(monkeypatch):
+    # Discovery reads the version and the fake's 2,048-token context window.
+    report, = runs(monkeypatch, plan(timings=OLLAMA, settings={"input_tokens": [1024, 1536]},
+                                     target={"deployment": {"discovery": "ollama"}}))
+    result = check(report, "prefill")
+    metrics = result.metrics["prefill"]
+    assert result.status == "pass" and result.summary == "1,024 tokens: measured · 1,536 tokens: measured"
+    assert (metrics["engine"], metrics["engine_version"], metrics["engine_version_source"]) == ("ollama", "0.40.17", "reported")
+    assert metrics["builds"] == [] and set(metrics["sources"]) == {"ollama.timings"}
+    assert metrics["sources"]["ollama.timings"]["versions"][0] == "0.40.17"
+    for length, entry in lengths(report).items():
+        cold, hit = entry["conditions"]["cold"], entry["conditions"]["cache_hit"]
+        assert (cold["state"], cold["n"], cold["source"], cold["scope"]) == ("measured", 3, "ollama.timings", "per_request")
+        records = raw_records(report, length)
+        # Ollama's rate: (usage.prompt_tokens - cached_tokens) / prompt_ms, never its whole-prompt prompt_n / prompt_ms.
+        rates = [(r.input_tokens - r.cached_prompt_tokens) / (r.prefill.prompt_ms / 1000) for r in records]
+        assert all(r.cached_prompt_tokens > 0 and r.prefill.prompt_n == r.input_tokens and r.prefill.cache_n is None
+                   for r in records)
+        assert cold["median_tokens_per_second"] == pytest.approx(sorted(rates)[1])
+        assert cold["median_tokens_per_second"] != pytest.approx(
+            sorted(r.prefill.prompt_n / (r.prefill.prompt_ms / 1000) for r in records)[1], rel=.01)
+        assert {r.prefill.source for r in records} == {"ollama.timings"}
+        # Ollama's cached share comes from usage alone and confirms the cold first answers.
+        assert {(r.workload["prefill_cache"], r.workload["prefill_cache_source"]) for r in records} == {("uncached", "usage")}
+        assert cold["first_output_verified_n"] == 3
+        assert any(note.startswith("Ollama reports prompt time in whole milliseconds; at ") for note in cold["notes"])
+        assert entry["aggregate"] is None
+        # The repeat took under a millisecond: a qualified cache hit with no engine rate.
+        assert (hit["state"], hit["n"], hit["median_tokens_per_second"], hit["prompt_ms_median"]) == ("measured", 1, None, 0)
+    text = [line for _, line in terminal_lines(report)[1]]
+    assert text[0].endswith(" · Ollama timings · per request")
+    assert text[-1] == "Definition prefill-v1 · Engine Ollama · version 0.40.17 (reported)"
+    assert any(line.startswith("Engine rate on the repeat: — tok/s") for line in text)
+
+
+@pytest.mark.parametrize(("timings", "target", "expected"), [
+    # Default configuration: the version is read once from /api/version; the fingerprint identifies Ollama.
+    (OLLAMA, {}, ("measured", "0.40.17", "reported", None)),
+    ({**OLLAMA, "api_version": None}, {}, ("unavailable", None, None,
+     "Ollama version unknown: /api/version reported no version. Set deployment.runtime.version to the running "
+     "version; checked versions: 0.40.17–0.40.22.")),
+    ({**OLLAMA, "api_version": "0.39.0"}, {}, ("unavailable", "0.39.0", "reported",
+     "Ollama 0.39.0 has not been checked; checked versions: 0.40.17–0.40.22.")),
+    ({**OLLAMA, "api_version": None}, {"deployment": {"runtime": {"version": "v0.40.18"}}},
+     ("measured", "0.40.18", "configured", None)),
+])
+def test_ollama_version_qualifies_the_timings(monkeypatch, timings, target, expected):
+    report, = runs(monkeypatch, plan(timings=timings, target=target, settings={"input_tokens": [1024]}))
+    metrics = check(report, "prefill").metrics["prefill"]
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert (cold["state"], metrics["engine_version"], metrics["engine_version_source"]) == expected[:3]
+    if expected[3]:
+        assert cold["excluded"] == {"unqualified_version": 3} and cold["notes"] == [expected[3]]
+        assert cold["reason"] == "engine version not qualified in 3 of 3"
+        assert {r.prefill.source for r in raw_records(report, 1024)} == {None}
+
+
+def test_a_gateway_target_sends_no_version_read(monkeypatch):
+    async def scenario():
+        with SimEndpoint(timings=OLLAMA) as endpoint:
+            values = config(endpoint, checks=["prefill"], prefill={"input_tokens": [1024], "cold_repeats": 3}).model_dump(mode="json")
+            values["targets"][0]["route"] = "gateway"
+            return await run_suite(RunConfig.model_validate(values)), endpoint.api_version_reads
+    report, reads = run_virtual(monkeypatch, scenario(), exporter=True)
+    assert reads == 0
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["excluded"] == {"unqualified_version": 3}
+    assert cold["notes"][0].startswith("Ollama version unknown: the target is behind a gateway, so /api/version was not read.")
+
+
+def test_ollama_context_shift_stops_that_length_and_longer_ones(monkeypatch):
+    # Ollama shortens an over-long prompt without an error; an unchecked version still stops the longer lengths.
+    report, = runs(monkeypatch, plan(timings={**OLLAMA, "context": 1500, "api_version": "0.39.0"},
+                                     settings={"input_tokens": [1024, 2048, 4096]}))
+    entries = lengths(report)
+    assert entries[1024]["conditions"]["cold"]["excluded"] == {"unqualified_version": 3}
+    cold = entries[2048]["conditions"]["cold"]
+    assert cold["excluded"] == {"context_truncated": 1, "not_sent": 2} and cold["first_output_n"] == 0
+    assert cold["notes"] == ["Ollama counted 750 input tokens for a prompt prepared as ~2,048 tokens. Ollama shortens "
+                             "prompts longer than its context window (num_ctx / OLLAMA_CONTEXT_LENGTH) without an error."]
+    assert entries[4096]["conditions"]["cold"]["excluded"] == {"not_sent": 3}
+    assert entries[4096]["conditions"]["cold"]["reason"] == "Not sent: a smaller prompt came back shortened."
+    assert not [r for r in report.requests if r.workload.get("prefill_length") == 4096]
+    assert len([r for r in report.requests if r.workload.get("prefill_length") == 2048]) == 1
+
+
+CACHED = "usage.prompt_tokens_details.cached_tokens"
+CHECKED = {"version": "0.40.22", "provenance": "reported"}
+
+
+def ollama_record(planned="unique", *, total=1054, cached=31, prompt_ms=51., prompt_n=None, cache_source=CACHED, **fields):
+    """An Ollama response: prompt_n and usage.prompt_tokens count the whole prompt; usage carries cached tokens."""
+    values = {"status": "completed", "valid": True, "http_status": 200, "input_tokens": total,
+              "cached_prompt_tokens": cached, "cache_source": cache_source, **fields}
+    return RequestRecord(
+        id="r", target="local", fixture_id="prefill.1024.v1", scenario="prefill_cold_1024", check_ids=["prefill"],
+        started_at="2026-12-01T00:00:00Z", workload={"planned_cache": planned, "local_input_tokens": 1024},
+        prefill=PrefillEvidence(prompt_n=total if prompt_n is None else prompt_n, prompt_ms=prompt_ms,
+                                prompt_per_second=1.0, build="fp_ollama"), **values)
+
+
+@pytest.mark.parametrize(("value", "expected"), [
+    (ollama_record(), ("cold", None, None)),
+    # Ollama's own prompt_per_second is derived from the same fields and is not checked again.
+    (ollama_record("repeat", cached=1053, prompt_ms=0.), ("cache_hit", None, None)),
+    (ollama_record(cached=None, cache_source=None), (None, "inconsistent_timing",
+     "Engine omitted usage.prompt_tokens, usage.prompt_tokens_details.cached_tokens or timings.prompt_ms.")),
+    (ollama_record(prompt_n=1000), (None, "inconsistent_timing", "Engine reported timings.prompt_n 1,000; usage.prompt_tokens is 1,054.")),
+    (ollama_record(prompt_ms=None), (None, "inconsistent_timing",
+     "Engine omitted usage.prompt_tokens, usage.prompt_tokens_details.cached_tokens or timings.prompt_ms.")),
+    (ollama_record(prompt_ms=0.), (None, "inconsistent_timing", "Engine reported 0 ms prompt time for 1,023 new tokens.")),
+    (ollama_record(cached=1054), (None, "inconsistent_timing", "Engine reported 1,054 cached of 1,054 prompt tokens.")),
+    (ollama_record(cached=200), (None, "partial_reuse", None)),
+    (ollama_record(total=900), (None, "context_truncated",
+     "Ollama counted 900 input tokens for a prompt prepared as ~1,024 tokens. Ollama shortens prompts longer than its "
+     "context window (num_ctx / OLLAMA_CONTEXT_LENGTH) without an error.")),
+])
+def test_ollama_classification(value, expected):
+    condition, exclusion, detail, interpreted = classify(value, None, CHECKED)
+    assert (condition, exclusion, detail) == expected
+    if condition:
+        assert interpreted == {"source": "ollama.timings", "processed_tokens": value.input_tokens - value.cached_prompt_tokens,
+                               "cached_tokens": value.cached_prompt_tokens, "duration_ms": value.prefill.prompt_ms}
+    # Truncation needs no qualified version; the timing checks do.
+    unchecked = classify(value, "ollama", {"version": "0.41.0", "provenance": "reported"})
+    assert unchecked[1] == ("context_truncated" if exclusion == "context_truncated" else "unqualified_version")
+
+
+def test_a_declared_engine_conflicting_with_the_ollama_fingerprint_is_not_qualified():
+    assert classify(ollama_record(), "llamacpp", CHECKED)[1:3] == (
+        "unqualified_engine", "Response system_fingerprint fp_ollama names a different engine than the identified llamacpp.")
+    llamacpp = record().model_copy(update={"prefill": record().prefill.model_copy(update={"build": "b1-17701e48d"})})
+    assert classify(llamacpp, "ollama", CHECKED)[1] == "unqualified_engine"
+    assert classify(ollama_record(), "ollama", CHECKED)[0] == "cold"
+
+
+def test_ollama_rows_compare_with_an_ollama_baseline_only(monkeypatch):
+    baseline, current, llamacpp = runs(monkeypatch, plan(timings=OLLAMA), plan(timings=OLLAMA), plan())
+    result = compare_baseline(current, baseline)
+    assert ("Cold · 1,024 tokens", "prefill_tokens_per_second", "pass") in rows(result)
+    changed = compare_baseline(current, llamacpp).baseline["targets"][0]
+    rate = next(row for row in changed["comparisons"] if row["metric"] == "prefill_tokens_per_second")
+    assert rate["status"] == "inconclusive"
+    assert "measurement_definition_changed" in {warning["code"] for warning in rate["warnings"]}
+
+
+def vllm_plan(timings=VLLM, **values):
+    return plan(timings=timings, target={"metrics_profile": "vllm-v1"}, **values)
+
+
+def test_vllm_shows_a_labelled_server_wide_row_per_length(monkeypatch):
+    report, baseline = runs(monkeypatch, vllm_plan(), vllm_plan())
+    result = check(report, "prefill")
+    metrics = result.metrics["prefill"]
+    assert result.status == "inconclusive" and metrics["engine"] == "vllm"
+    assert set(metrics["sources"]) == {"vllm.metrics"}
+    reason = "vLLM reports no per-request prefill timing."
+    assert result.summary == ("1,024 tokens: unavailable (vLLM reports no per-request prefill timing) · server-wide 20,000 tok/s · "
+                              "2,048 tokens: unavailable (vLLM reports no per-request prefill timing) · server-wide 20,000 tok/s")
+    for length, entry in lengths(report).items():
+        cold, hit, aggregate = entry["conditions"]["cold"], entry["conditions"]["cache_hit"], entry["aggregate"]
+        assert (cold["state"], cold["n"], cold["reason"], hit["reason"]) == ("unavailable", 0, reason, reason)
+        assert (aggregate["source"], aggregate["scope"], aggregate["state"]) == ("vllm.metrics", "server_wide", "measured")
+        # New (uncached) tokens over summed prefill seconds, not vllm:prompt_tokens_total.
+        records = raw_records(report, length)
+        assert aggregate["requests_delta"] == 3 and aggregate["notes"] == []
+        assert aggregate["token_delta"] < sum(r.input_tokens for r in records)
+        assert aggregate["tokens_per_second"] == pytest.approx(20000)
+    # Never compared: no prefill rate row, and the aggregate adds no cold sample.
+    compared = compare_baseline(report, baseline)
+    assert not any(metric == "prefill_tokens_per_second" and status != "inconclusive" for _, metric, status in rows(compared))
+    text = [line for _, line in terminal_lines(report)[1]]
+    assert ("Server-wide · 1,024 tokens: 20,000 tok/s · vLLM /metrics · server-wide · summed request prefill time; "
+            "includes other traffic; never compared") in text
+
+
+def test_vllm_server_wide_row_needs_the_histograms(monkeypatch):
+    old, = runs(monkeypatch, vllm_plan({**VLLM, "kv_computed": False}, settings={"input_tokens": [1024]}))
+    aggregate = lengths(old)[1024]["aggregate"]
+    assert aggregate["state"] == "unavailable" and aggregate["reason"] == SERVER_MISSING["vllm.metrics"]
+
+    async def scenario():
+        with SimEndpoint(timings=VLLM) as endpoint:
+            endpoint.metrics_status = 404
+            values = config(endpoint, checks=["prefill"], prefill={"input_tokens": [1024], "cold_repeats": 3}).model_dump(mode="json")
+            values["targets"][0]["deployment"] = {"runtime": {"engine": "vllm"}}
+            return await run_suite(RunConfig.model_validate(values))
+    unscraped = run_virtual(monkeypatch, scenario(), exporter=True)
+    aggregate = lengths(unscraped)[1024]["aggregate"]
+    assert (aggregate["source"], aggregate["state"], aggregate["reason"]) == (
+        "vllm.metrics", "unavailable", "vLLM /metrics was not scraped.")
+
+
+@pytest.mark.parametrize(("lag", "expected"), [
+    ({"lag": 1}, ("measured", 3, None)),
+    ({"lag": 1, "lag_scrapes": 99}, ("unavailable", 2, "The server had recorded 2 of 3 of these requests.")),
+])
+def test_vllm_late_observations_get_one_late_scrape(monkeypatch, lag, expected):
+    # vLLM observes a request when it finishes; the first reading misses the newest cold request.
+    report, = runs(monkeypatch, vllm_plan({**VLLM, **lag}, settings={"input_tokens": [1024]}))
+    aggregate = lengths(report)[1024]["aggregate"]
+    assert (aggregate["state"], aggregate["requests_delta"], aggregate["reason"]) == expected
+    phases = [snap["phase"] for snap in report.observations["targets"]["local"]["serving_telemetry"]["snapshots"]]
+    assert phases.count("prefill_1024_late") == 1
+
+
+def test_a_stop_during_the_late_wait_names_the_stop(monkeypatch):
+    import asyncio
+    import math
+    from types import SimpleNamespace
+
+    from giraffe import prefill
+
+    def snapshot(count, phase):
+        labels = {"model_name": "m", "engine": "0"}
+        samples = [{"family": family, "labels": labels, "value": value, "stale": False}
+                   for family, value in (("prefill_computed_tokens_sum", count * 1000), ("prefill_seconds_sum", count * .05),
+                                         ("prefill_computed_tokens_count", count), ("prefill_seconds_count", count))]
+        return {"status": "available", "samples": samples, "elapsed_seconds": count + 1, "phase": phase}
+
+    async def scrape(_run, _target, phase):
+        return snapshot(2, phase)
+
+    monkeypatch.setattr(prefill, "_scrape", scrape)
+    run = SimpleNamespace(stop=asyncio.Event(), deadline=math.inf)
+    run.stop.set()
+    row = run_virtual(monkeypatch, prefill._server_aggregate(run, None, "vllm.metrics", True, snapshot(0, "before"), 3, 1024))
+    assert (row["state"], row["reason"]) == ("unavailable", "The run stopped before this length's server-wide reading.")
+    extra = prefill._server_rate("vllm.metrics", snapshot(0, "before"), snapshot(5, "after"), 3)
+    assert (extra["state"], extra["notes"]) == ("measured", ["Includes 2 other finished requests."])
+    unequal = snapshot(5, "after")
+    unequal["samples"][2]["value"] = 4
+    assert prefill._server_rate("vllm.metrics", snapshot(0, "before"), unequal, 3)["reason"] == (
+        "The server's prefill time and computed-token histograms counted different requests (5 and 4) during this length.")
+
+
+def test_vllm_prefill_histograms_map_in_the_v1_profile_only():
+    from giraffe.telemetry import LEGACY, V1, parse
+
+    names = ("vllm:request_prefill_time_seconds_sum", "vllm:request_prefill_time_seconds_count",
+             "vllm:request_prefill_kv_computed_tokens_sum", "vllm:request_prefill_kv_computed_tokens_count")
+    assert all(name in V1 and name not in LEGACY for name in names)
+    endpoint = FakeEndpoint(timings=VLLM)
+    body = endpoint.metrics_text + endpoint._vllm_prefill_metrics()
+    settings = RunConfig(targets=[{"name": "a", "url": "http://localhost:1/v1", "model": "m"}])
+    target = settings.targets[0]
+    parsed = parse(body, target, settings)
+    assert parsed["profile"] == "vllm-v1" and {"prefill_seconds_sum", "prefill_computed_tokens_count"} <= {
+        sample["family"] for sample in parsed["samples"]}
+    # Profile detection of existing exporters is unchanged.
+    assert parse(endpoint.metrics_text, target, settings)["profile"] == "vllm-v1"
+    legacy = body + 'vllm:gpu_cache_usage_perc{model_name="m"} 0.5\n'
+    assert parse(legacy, target, settings)["profile"] == "vllm-legacy"
+    assert not {"prefill_seconds_sum"} & {sample["family"] for sample in parse(legacy, target, settings)["samples"]}
+
+
+@pytest.mark.realtime(reason="executes the run view in a Node subprocess")
+def test_renderers_read_source_labels_from_the_result(monkeypatch):
+    ollama, vllm = runs(monkeypatch, plan(timings=OLLAMA, settings={"input_tokens": [1024]}),
+                        vllm_plan(settings={"input_tokens": [1024]}))
+    for report, source in ((ollama, "ollama.timings"), (vllm, "vllm.metrics")):
+        check(report, "prefill").metrics["prefill"]["sources"][source]["label"] = f"Renamed {source}"
+        assert any(f"Renamed {source}" in line for _, line in terminal_lines(report)[1])
+    checks = json.dumps([check(report, "prefill").model_dump(mode="json") for report in (ollama, vllm)])
+    run_render_checks(r'''
+const [ollama,vllm]=%s;
+const o=renderCheck(ollama,report([ollama])),v=renderCheck(vllm,report([vllm]));
+assert.match(o,/Renamed ollama\.timings/);assert.match(v,/Renamed vllm\.metrics/);
+assert.match(v,/New \(uncached\) prompt tokens over summed per-request prefill time/);
+assert.match(o,/Ollama · 0\.40\.17 \(reported\)/);
+assert.match(v,/<td>Cold<\/td><td>Unavailable<button/);
+''' % checks)
+
+
+def test_undeclared_vllm_gets_the_vllm_reason(monkeypatch):
+    # Default run against vLLM: the profile is detected from /metrics, no engine is declared.
+    report, = runs(monkeypatch, plan(timings=VLLM, settings={"input_tokens": [1024]}))
+    entry = lengths(report)[1024]
+    assert check(report, "prefill").metrics["prefill"]["engine"] is None
+    assert entry["aggregate"]["source"] == "vllm.metrics" and entry["aggregate"]["state"] == "measured"
+    for condition in ("cold", "cache_hit"):
+        assert entry["conditions"][condition]["reason"] == "vLLM reports no per-request prefill timing."
+
+
+def test_declared_llamacpp_without_its_metrics_shows_no_server_wide_row(monkeypatch):
+    async def scenario():
+        with SimEndpoint(timings=LLAMACPP) as endpoint:
+            endpoint.metrics_status = 404
+            values = config(endpoint, checks=["prefill"], prefill={"input_tokens": [1024], "cold_repeats": 3}).model_dump(mode="json")
+            values["targets"][0]["deployment"] = {"runtime": {"engine": "llamacpp"}}
+            return await run_suite(RunConfig.model_validate(values))
+    report = run_virtual(monkeypatch, scenario(), exporter=True)
+    entry = lengths(report)[1024]
+    assert entry["conditions"]["cold"]["state"] == "measured" and entry["aggregate"] is None

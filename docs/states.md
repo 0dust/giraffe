@@ -510,14 +510,16 @@ A request that is not a cold or cache-hit sample records one exclusion in `workl
 | --- | --- |
 | `no_engine_timing` | The response had no engine prompt-processing timing. |
 | `unqualified_engine` | The response carried timings, but Giraffe identified a server engine whose timing fields are not qualified. |
-| `inconsistent_timing` | Timing fields were incomplete, their rate disagreed with the reported rate by more than 1%, or usage prompt tokens differed from new plus cached tokens. |
+| `unqualified_version` | The response carried Ollama timings, but the Ollama version was unknown or has not been checked. |
+| `inconsistent_timing` | Timing or usage fields were incomplete or disagreed: for llama.cpp, the rate differed from the reported rate by more than 1% or usage prompt tokens differed from new plus cached tokens; for Ollama, `timings.prompt_n` differed from usage prompt tokens or a cold prompt reported 0 ms. |
 | `partial_reuse` | Cached tokens were above 10% of a unique prompt or below 50% of an exact repeat. |
 | `failed` | The request did not complete with HTTP 200. |
 | `context_rejected` | The server rejected the prompt for context length. |
+| `context_truncated` | Ollama counted more than 10% fewer input tokens than were sent. Ollama shortens prompts longer than its context window without an error. |
 | `window_exceeded` | The prepared prompt plus output cap exceeded the known context window, so it was not sent. |
-| `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or earlier rejection stopped the length. |
+| `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or an earlier rejected or shortened prompt stopped the length. |
 
-Each record also stores its cached share in `workload.prefill_cache`, from qualified engine timings and from `usage.prompt_tokens_details.cached_tokens`, independent of whether the engine rate qualified; `workload.prefill_cache_source` names the sources (`timings`, `usage` or `timings+usage`) and is absent when there are none:
+Each record also stores its cached share in `workload.prefill_cache`, from qualified engine timings (llama.cpp's `cache_n`; Ollama's timings carry no cached count, so its share comes from usage) and from `usage.prompt_tokens_details.cached_tokens`, independent of whether the engine rate qualified; `workload.prefill_cache_source` names the sources (`timings`, `usage` or `timings+usage`) and is absent when there are none:
 
 | Value | Meaning |
 | --- | --- |

@@ -1,5 +1,5 @@
 config_version: 2
-# Prompt processing speed on llama.cpp: the engine's own prefill rate at each prompt length.
+# Prompt processing speed on llama.cpp or Ollama: the engine's own prefill rate at each prompt length.
 # Edit the endpoint and served model ID before running. Start llama-server with --metrics
 # to also see its server-wide rate; that row is shown, never compared.
 # Prompt processing speed alone never fails a run, so this run is inconclusive (exit 2):
@@ -10,6 +10,11 @@ targets:
     model: replace-with-served-model-id
     metrics_profile: llamacpp
     metrics_url: http://127.0.0.1:9931/metrics
+  # Ollama: Giraffe reads its version from /api/version; only checked versions give a rate.
+  # - name: ollama
+  #   url: http://127.0.0.1:11434/v1
+  #   model: replace-with-ollama-model
+  #   deployment: {discovery: ollama}
 checks: [prefill]
 prefill:
   input_tokens: [2048, 8192]

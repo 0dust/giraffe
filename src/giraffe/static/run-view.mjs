@@ -612,7 +612,7 @@ export function renderGatewayAttributionResults(metrics){
 // Same rows as summary_text._prefill. Explanations stay in info buttons.
 export function renderPrefillResults(p){
   if(!p?.lengths?.length)return '';
-  const sources={'llamacpp.timings':'llama.cpp timings · per request','llamacpp.metrics':'llama.cpp /metrics · server-wide','mtplx.latest':'MTPLX latest request'};
+  const source=id=>p.sources?.[id]||{},sourceLabel=id=>id?escape(source(id).label||id):'—';
   const tokens=value=>`${number(value)} tokens`;
   const rows=p.lengths.flatMap(entry=>{
     const length=entry.requested_input_tokens;
@@ -624,14 +624,14 @@ export function renderPrefillResults(p){
       const rate=condition==='cold'?`${number(row.median_tokens_per_second)} tok/s`:'—';
       const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${number(row.median_tokens_per_second)} tok/s for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
       const help=[repeat,notes].filter(Boolean).join(' ');
-      return `<tr><td>${tokens(length)}</td><td>${label}</td><td>${rate}${infoHelp(key,`${label} · ${tokens(length)}`,help)}</td><td>${number(row.n)} of ${number(row.planned)}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}${condition==='cold'?infoHelp(`${key}-cached`,'Cached tokens','Tokens the engine reported reusing from its cache, such as chat-template tokens before the unique first line.'):''}</td><td>${first}</td><td>${row.source?escape(sources[row.source]||row.source):'—'}</td></tr>`;
+      return `<tr><td>${tokens(length)}</td><td>${label}</td><td>${rate}${infoHelp(key,`${label} · ${tokens(length)}`,help)}</td><td>${number(row.n)} of ${number(row.planned)}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}${condition==='cold'?infoHelp(`${key}-cached`,'Cached tokens','Tokens the engine reported reusing from its cache, such as chat-template tokens before the unique first line.'):''}</td><td>${first}</td><td>${sourceLabel(row.source)}</td></tr>`;
     });
     const aggregate=entry.aggregate;
-    if(aggregate)out.push(`<tr><td>${tokens(length)}</td><td>Server-wide</td><td>${aggregate.state==='measured'?`${number(aggregate.tokens_per_second)} tok/s`:'Unavailable'}${infoHelp(`prefill-${length}-server`,`Server-wide · ${tokens(length)}`,aggregate.state==='measured'?'Prompt tokens over prompt seconds counted by the server during this length\'s cold requests. Includes any other traffic; never compared.':aggregate.reason)}</td><td>—</td><td>—</td><td>—</td><td>—</td><td>${escape(sources[aggregate.source])}</td></tr>`);
+    if(aggregate)out.push(`<tr><td>${tokens(length)}</td><td>Server-wide</td><td>${aggregate.state==='measured'?`${number(aggregate.tokens_per_second)} tok/s`:'Unavailable'}${infoHelp(`prefill-${length}-server`,`Server-wide · ${tokens(length)}`,aggregate.state==='measured'?source(aggregate.source).help:aggregate.reason,(aggregate.notes||[]).length?`<p>${escape(aggregate.notes.join(' '))}</p>`:'')}</td><td>—</td><td>—</td><td>—</td><td>—</td><td>${sourceLabel(aggregate.source)}</td></tr>`);
     return out;
   });
   const receipt=p.latest_receipt;
-  if(receipt)rows.push(`<tr><td>—</td><td>Latest request</td><td>${receipt.state==='measured'?`${number(receipt.tokens_per_second)} tok/s`:'Unavailable'}${infoHelp('prefill-latest','Latest request on the server',receipt.state==='measured'?'The server\'s latest completed request, not linked to these requests; never compared.':receipt.reason)}</td><td>—</td><td>—</td><td>—</td><td>—</td><td>${escape(sources[receipt.source])}</td></tr>`);
+  if(receipt)rows.push(`<tr><td>—</td><td>Latest request</td><td>${receipt.state==='measured'?`${number(receipt.tokens_per_second)} tok/s`:'Unavailable'}${infoHelp('prefill-latest','Latest request on the server',receipt.state==='measured'?source(receipt.source).help:receipt.reason)}</td><td>—</td><td>—</td><td>—</td><td>—</td><td>${sourceLabel(receipt.source)}</td></tr>`);
   return `<div class="metric-table"><h3>Prompt processing by length</h3><table><thead><tr><th>Length</th><th>Cache condition</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 export function comparisonLoadLabel(point) {
@@ -1208,7 +1208,7 @@ function renderCheck(check,report) {
   }else if(check.id==='prefill'){
     const p=m.prefill||{},lengths=p.lengths||[];
     metrics.push(metric('Lengths measured',`${lengths.filter(entry=>entry.conditions.cold.state==='measured').length} / ${lengths.length}`,'Cold samples from the engine\'s own timings'));
-    metrics.push(metric('Engine',`${p.engine_label} · ${p.engine_version||'not reported'}`,`${p.builds?.length?`Build ${p.builds.join(', ')} · `:''}Definition ${p.definition?.id||'unknown'}`));
+    metrics.push(metric('Engine',`${p.engine_label} · ${p.engine_version?`${p.engine_version} (${p.engine_version_source})`:'not reported'}`,`${p.builds?.length?`Build ${p.builds.join(', ')} · `:''}Definition ${p.definition?.id||'unknown'}`));
   }else if(['context','correctness','json'].includes(check.id)){
     metrics.push(metric('Known answers correct',`${m.correct ?? 0} / ${m.scored ?? 0}`,`Required accuracy: ${number((limits.min_correctness ?? 1)*100,1)}%`));
     metrics.push(metric('Completed responses',`${m.completed ?? 0} / ${m.attempted ?? 0}`,'Completion and correctness are distinct'));

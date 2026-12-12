@@ -2361,16 +2361,19 @@ class GatewayResponseEvidence(PersistedModel):
 
 
 class PrefillEvidence(PersistedModel):
-    # One response's engine-reported prompt processing, as reported (llama.cpp timings: prompt_n newly
-    # processed, cache_n reused from cache, prompt_ms, prompt_per_second). Invalid fields are None, never coerced.
-    # None until classification qualifies the engine: a timings field alone does not identify llama.cpp.
-    source: Literal["llamacpp.timings"] | None = None
-    scope: Literal["per_request"] = "per_request"
+    # One response's engine-reported prompt processing. Raw: the response's timings fields and system_fingerprint
+    # as reported; a field of the wrong type is None, never coerced. Interpreted: classification fills source and
+    # the newly processed and cached tokens and duration through that source's interpreter, before persistence;
+    # all stay None while no source qualifies (a timings field alone identifies no engine).
+    source: Literal["llamacpp.timings", "ollama.timings"] | None = None
     processed_tokens: int | None = Field(default=None, ge=0)
     cached_tokens: int | None = Field(default=None, ge=0)
     duration_ms: float | None = Field(default=None, ge=0)
-    reported_tokens_per_second: float | None = Field(default=None, ge=0)
-    # Response system_fingerprint (llama.cpp sends its build), when the response carried one.
+    prompt_n: int | None = Field(default=None, ge=0)
+    cache_n: int | None = Field(default=None, ge=0)
+    prompt_ms: float | None = Field(default=None, ge=0)
+    prompt_per_second: float | None = Field(default=None, ge=0)
+    # Response system_fingerprint (llama.cpp sends its build, Ollama fp_ollama), when the response carried one.
     build: str | None = None
 
 
