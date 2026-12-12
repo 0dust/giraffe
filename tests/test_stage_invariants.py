@@ -352,11 +352,10 @@ def _row_18(monkeypatch):
 
 
 def _row_19(monkeypatch):
-    # C4 sends 0.8–1.3 s; the 1.45 s deadline cancels its requests mid-drain.
-    config = _load_config({"concurrent": {"enabled": True, "levels": [2, 4]}, "constant": {"enabled": True}, "rates": [10]})
-    config.load_test.schedule.duration_seconds = .5
-    config.max_duration_seconds = 1.45
-    return _suite(monkeypatch, config, load=True, delay=.4)
+    # C4 sends 1.6–2.6 s; the 2.9 s deadline cancels its requests mid-drain.
+    config = _load_config({"concurrent": {"enabled": True, "levels": [2, 4]}, "constant": {"enabled": True}, "rates": [10]},
+                          max_duration_seconds=2.9)
+    return _suite(monkeypatch, config, load=True, delay=.8)
 
 
 EXECUTED = {"1 load concurrency levels": _row_1, "2 load request budget": _row_2_budget, "2 load deadline": _row_2_deadline,
@@ -383,7 +382,7 @@ def test_executor_rows_hold_every_stage_invariant(monkeypatch, row):
         assert "load: agrees" in outcomes.values(), outcomes
     if row.startswith("19"):
         drain = rows[-1]
-        assert drain["kind"] == "drain" and drain["start_ms"] < drain["end_ms"] == 1450, drain
+        assert drain["kind"] == "drain" and drain["start_ms"] < drain["end_ms"] == 2900, drain
         stage = next(s for s in stages if len(rows) - 1 in s["schedule_indices"])
         records = {r.id: r for r in value.requests}
         assert any(r.status == "cancelled" for r in records.values() if str(stage["stage_id"]) in _identities([r])), "cut mid-drain"
@@ -513,6 +512,64 @@ def test_row_15_stage_ends_at_its_drain_after_the_last_completion():
 
 def _summary(value, window_id):
     return build_performance(value, window=window_id)["targets"][0]["summaries"][window_id]
+
+
+def _close_rates(monkeypatch):
+    config = _load_config({"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [5, 5.000001]})
+    return _suite(monkeypatch, config, load=True)
+
+
+def test_distinct_arrival_rates_keep_separate_stages_and_load_points(monkeypatch):
+    value = _close_rates(monkeypatch)
+    first, second = _stages(value)
+    assert first["cohort_id"] == second["cohort_id"]
+    assert first["stage_id"].endswith("_r5") and first["stage_id"] != second["stage_id"]
+    assert (first["label"], second["label"]) == ("5 requests/s", "5.000001 requests/s")
+    assert (first["request_count"], second["request_count"]) == (5, 6)
+    assert [outcome for _, outcome in assert_stage_invariants(value)] == ["load: agrees"] * 2
+
+
+def test_saved_rounded_stage_ids_use_the_recorded_arrival_rate(monkeypatch):
+    from giraffe.reporting import compare_baseline
+
+    value = _close_rates(monkeypatch)
+    value = compare_baseline(value, value.model_copy(deep=True))
+    first, second = _stages(value)
+    # Older writers rounded both IDs to _r5 but recorded the exact rates on
+    # requests, schedule rows and load points. The last dispatch is at cutoff.
+    value.requests[-1].dispatch_ms = second["sending_end_ms"]
+    value.performance["performance_schema"] = 2
+    saved = RunReport.model_validate_json(value.model_dump_json().replace(second["stage_id"], first["stage_id"]))
+    first, second = _stages(saved)
+    for stage, indices in ((first, range(5)), (second, range(5, 11))):
+        summary = _summary(saved, stage["id"])
+        assert stage["request_count"] == len(indices)
+        assert summary["request_row_indices"] == list(indices)
+        assert _value(summary, "request_throughput")[0] == pytest.approx(len(indices) / stage["duration_s"])
+        ledger, = _value(summary, "drops")[0]
+        assert ledger["scheduled"] == len(indices)
+        capacity, = _value(summary, "baseline_capacity")[0]
+        assert capacity["current"]["rate"] == saved.requests[indices.start].load_point["rate"]
+
+
+def test_pooled_legacy_load_evidence_is_not_attributed_to_either_stage(monkeypatch):
+    # Reproduce the old writer before the Load check recomputes its results.
+    test_points = load_test.test_points
+
+    def rounded_points(settings):
+        points = test_points(settings)
+        points[1]["id"] = points[0]["id"]
+        return points
+
+    monkeypatch.setattr(load_test, "test_points", rounded_points)
+    value = _close_rates(monkeypatch)
+    points = next(check.metrics["points"] for check in value.checks if check.id == "load")
+    assert points[0]["request_ids"] == points[1]["request_ids"]
+    for stage, count in zip(_stages(value), (5, 6), strict=True):
+        summary = _summary(value, stage["id"])
+        assert _value(summary, "attempted")[0] == count
+        assert _value(summary, "drops")[0] is None
+        assert _value(summary, "latency_attainment")[0] is None
 
 
 def test_row_16_zero_width_rows_draw_no_band_but_still_pair(monkeypatch):

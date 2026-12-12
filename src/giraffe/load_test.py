@@ -59,7 +59,7 @@ from giraffe.overlap import (
 )
 from giraffe.timing import configured_metrics, qualified_violations, run_quality
 from giraffe.traffic import (
-    AUTHORITATIVE_TERMINATION_REASONS, ScheduleObservation, arrival_schedule, run_stage,
+    AUTHORITATIVE_TERMINATION_REASONS, ScheduleObservation, arrival_schedule, load_rate_text, run_stage,
 )
 
 LOAD_TITLES = {
@@ -314,7 +314,7 @@ def test_points(settings):
             suffix = (
                 f"c{traffic['level']}"
                 if traffic["level"]
-                else f"r{traffic['rate']:g}"
+                else f"r{load_rate_text(traffic['rate'])}"
                 if traffic["rate"]
                 else "only"
             )
@@ -510,7 +510,7 @@ def point_traffic_label(point):
         + (
             f" · concurrency {level}"
             if level
-            else f" · {point['rate']:g} requests/second"
+            else f" · {load_rate_text(point['rate'])} requests/second"
             if isinstance(point.get("rate"), (int, float)) and point["rate"]
             else ""
         )

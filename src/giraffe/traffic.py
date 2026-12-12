@@ -22,6 +22,15 @@ AUTHORITATIVE_TERMINATION_REASONS = {
 }
 
 
+def load_rate_text(rate: float) -> str:
+    """Round-trip the configured rate in load point IDs and their labels.
+
+    Six significant digits (:g) can give distinct stages the same ID.
+    Keep the compact spelling of integer rates, e.g. r5 rather than r5.0.
+    """
+    return str(rate).removesuffix(".0")
+
+
 class ScheduleObservation:
     """Record scheduler intent, independently of admission or actual occupancy.
 

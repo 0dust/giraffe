@@ -20,9 +20,10 @@ from . import states
 from .availability import action_commands, window_check_ids
 from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
+from .traffic import load_rate_text
 
 # Bump whenever a derived metric definition changes: stored summaries of another version are recomputed.
-PERFORMANCE_SCHEMA = 3
+PERFORMANCE_SCHEMA = 4
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -257,16 +258,24 @@ def _identities(records):
             (row.scenario, row.condition_id, (row.load_point or {}).get("point_id")) if value}
 
 
-def _stage_population(group, window):
+def _rates_match(left, right):
+    """Older load IDs could collide. Use the unrounded rate when both sides kept it."""
+    return left is None or right is None or left == right
+
+
+def _stage_population(group, sending):
     """Requests the scheduler admitted to one stage, dispatched or not.
 
     Transport dispatch follows local preparation, so a request the stage admitted
     while sending can reach transport at or after its sending end. Every producer
     names its stage id in the request identity (load concurrency scenario/point,
-    load arrival point, multi-user window, scale-down condition), and stage ids are
-    unique within a run, so ownership is the record's identity only.
+    load arrival point, multi-user window, scale-down condition). Only load
+    arrivals have one configured rate per point. A multi-user stage can span
+    multiple activation rates.
     """
-    return [r for r in group if str(window["stage_id"]) in _identities([r])]
+    rate = sending.get("intended_rate_rps") if sending.get("check_id") == "load" else None
+    return [r for r in group if str(sending["stage_id"]) in _identities([r])
+            and _rates_match(rate, (r.load_point or {}).get("rate"))]
 
 
 def _cohort_schedule(group, observation):
@@ -328,7 +337,7 @@ def _cohort_stages(group, indices, stages, observed_end):
         if right is None:
             continue
         # Owned requests count even when every one reached transport after sending ended.
-        population = _stage_population(group, {"stage_id": first["stage_id"]})
+        population = _stage_population(group, first)
         if not population:
             continue
         finish = (drain["end_ms"] if drain is not None and drain.get("end_ms") is not None else
@@ -374,8 +383,9 @@ def _step_labelled(rows):
 def _stage_label(stage):
     if stage.get("intended_concurrency") is not None:
         return f"C{stage['intended_concurrency']:g}"
-    if stage.get("intended_rate_rps") is not None:
-        return f"{stage['intended_rate_rps']:g} requests/s"
+    if (rate := stage.get("intended_rate_rps")) is not None:
+        label = load_rate_text(rate) if stage.get("check_id") == "load" else f"{rate:g}"
+        return f"{label} requests/s"
     return str(stage.get("pattern") or "Recorded stage").replace("_", " ").capitalize()
 
 
@@ -445,10 +455,13 @@ def _window_summary(report, target, window, records, series, observation):
     start, end = window["start_ms"], window["end_ms"]
     duration = (end-start) / 1000 if start is not None and end is not None and end > start else None
     stage = window["kind"] == "stage"
+    schedule = observation.get("schedule_transitions", [])
+    owned = [index for index in window.get("schedule_indices", []) if index < len(schedule)]
     # A stage is the work its scheduler admitted while sending, followed through
     # its own drain, so rates divide that work by sending + drain seconds.
     if stage:
-        population = _stage_population(records, window)
+        first = next((schedule[i] for i in owned if schedule[i]["stage_id"] == window["stage_id"]), None)
+        population = _stage_population(records, first) if first else []
         finished = [r for r in population if r.completed_ms is not None]
     else:
         population = records
@@ -656,8 +669,6 @@ def _window_summary(report, target, window, records, series, observation):
                              ("arrival_completion", "arrival_elapsed_ms", "Arrival-to-completion latency")):
         dist(key, [getattr(r, field) for r in population], label, source="Recorded client scheduler/request timestamps; not server queue time")
     # Copies only: persisted schedule rows are never relabelled.
-    schedule = observation.get("schedule_transitions", [])
-    owned = [index for index in window.get("schedule_indices", []) if index < len(schedule)]
     # Idle steps go before step labelling, so a stage left with one active step
     # keeps the producer label, as it would without the idle step.
     transitions = [row for row in _step_labelled([schedule[index] for index in owned if not _idle(schedule[index])])
@@ -720,6 +731,37 @@ def _window_summary(report, target, window, records, series, observation):
             "timing_quality": quality}
 
 
+def _load_point_rates(load_points):
+    rates = defaultdict(set)
+    for point in load_points:
+        if point.get("point_id"):
+            rates[point["point_id"]].add(point.get("rate"))
+    return rates
+
+
+def _matches_load_point(point, rates):
+    return any(_rates_match(point.get("rate"), rate) for rate in rates.get(point.get("id"), ()))
+
+
+def _unpooled_points(points):
+    """Old Load summaries could count the same requests at two rounded rates.
+
+    When the same ID's ledgers share requests, neither point's aggregates
+    describe its own stage. Request-derived measurements remain available.
+    """
+    counts = Counter(p.get("id") for p in points)
+    seen = defaultdict(set)
+    pooled = set()
+    for point in points:
+        key = point.get("id")
+        if counts[key] > 1:
+            ids = point.get("request_ids") or []
+            if not seen[key].isdisjoint(ids):
+                pooled.add(key)
+            seen[key].update(ids)
+    return [p for p in points if p.get("id") not in pooled]
+
+
 def _bind_existing(report, target, window, records, observation, put):
     """Expose existing qualification, never infer capacity from observed rates."""
     checks = [c for c in report.checks if c.target == target]
@@ -729,8 +771,8 @@ def _bind_existing(report, target, window, records, observation, put):
     user_window = next((value for value in user_summary.get("windows", [])
                         if value.get("phase") == "measurement" and value.get("id") == cohort), {})
     load = by_id.get("load", observation.get("load_test", {}))
-    point_ids = {(row.load_point or {}).get("point_id") for row in records}
-    points = [p for p in load.get("points", []) if str(p.get("id")) in point_ids]
+    rates = _load_point_rates(row.load_point for row in records if row.load_point)
+    points = [p for p in _unpooled_points(load.get("points", [])) if _matches_load_point(p, rates)]
     if points:
         delivery = [{key: p.get(key) for key in ("id", "scheduled", "dispatched", "not_sent", "local_drops", "late_drops", "not_offered", "window_reason", "reason", "reason_code")}
                     for p in points]
@@ -993,7 +1035,7 @@ def _baseline_rows(report, target, window, records, put):
         point = row.get("load_point") or {}
         fields = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
         return bool(point) and any(
-            (point["point_id"] == other.get("point_id") if point.get("point_id")
+            (point["point_id"] == other.get("point_id") and _rates_match(point.get("rate"), other.get("rate")) if point.get("point_id")
              else all(point.get(key) == other.get(key) for key in fields))
             and point.get("shape") == other.get("shape")
             and point.get("phase") == other.get("phase")
@@ -1018,9 +1060,9 @@ def _baseline_rows(report, target, window, records, put):
             samples=len(qualified), state="measured" if qualified else ("no_baseline" if baseline is None else "insufficient_evidence"),
             reason=None if qualified else ("No baseline attached." if baseline is None else "No comparable qualified baseline population for this scope."),
             evidence=rows, comparable=bool(qualified), qualification=qualification)
-    point_ids = {point.get("point_id") for point in load_points}
+    rates = _load_point_rates(load_points)
     capacity = [r for r in entry.get("load_test", {}).get("points", [])
-                if (r.get("current") or {}).get("id") in point_ids
+                if _matches_load_point(r.get("current") or {}, rates)
                 and (r.get("acceptance_change") in {"gained", "lost", "unchanged_accepted", "unchanged_not_accepted"}
                      or ("acceptance_change" not in r and r.get("status") in {"pass", "fail"}))]
     put("baseline_capacity", capacity or None, "Accepted capacity change", "tested load", "Existing qualified tested-load baseline; not inferred saturation",
@@ -1069,7 +1111,7 @@ def _window_catalog(name, records, observation):
                       workload_label=descriptor["label"], cohort_check=descriptor["check"],
                       check_ids=sorted(window_check_ids({}, group)), stage_count=len(found),
                       stage_labels=[stage["label"] for stage in found], stages_description=changes,
-                      schedule_indices=indices,
+                      schedule_indices=[index for stage in found for index in stage["rows"]],
                       start_ms=start, end_ms=end, duration_s=(end-start)/1000 if start is not None and end is not None else None,
                       request_count=len(group), dispatch_count=sum(r.dispatch_ms is not None for r in group),
                       completion_count=sum(r.completed_ms is not None for r in group), includes_startup=True, includes_drain=True,
