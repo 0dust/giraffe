@@ -620,6 +620,17 @@ def _main(argv: list[str] | None = None) -> int:
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
+        if args.command == "idle-unload":
+            from giraffe.idle_unload import format_result, observe
+
+            result = observe(args.state_file, model=args.model, idle_timeout=args.idle_timeout,
+                             observe_for=args.observe_for, min_release_bytes=args.min_release_bytes)
+            exit_code = states.EXIT_CODES[result["outcome"]]
+            if json_output:
+                emit(result["outcome"], exit_code, result=result)
+            else:
+                print(format_result(result))
+            return exit_code
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,

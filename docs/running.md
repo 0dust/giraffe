@@ -570,6 +570,95 @@ an install hint; automatic resolution silently falls back to built-in sizing.
 The UI verifies a typed **Token ID / tokenizer** before continuing. **Automatic**
 and **builtin** need no setup check; Automatic resolves when the run starts.
 
+## Verify idle unloading
+
+Use `giraffe idle-unload` when your model controller can publish its own residency
+and request activity to a local file. Giraffe reads only that file. It skips
+preflight, discovery and inference, so even a gateway that counts status checks
+as traffic sees no requests from the check.
+
+Stop other clients and probes, start the publisher below, then load the model
+with one request. Wait for a fresh snapshot showing the request finished.
+Start the command while the model is still loaded and **before** the idle timeout.
+
+```sh
+giraffe idle-unload --state-file ./chat.json --model chat \
+  --idle-timeout 60 --observe-for 75 --output-format json
+```
+
+Both times are whole seconds **since the last completion**, including time before
+Giraffe started. Here the expected unload window is 60 through 75 seconds,
+inclusive. Allow time for the controller's timer and teardown. Choose
+`1 <= idle-timeout < observe-for <= 86400`. Giraffe waits for the first sample
+covering the end, allowing up to two extra seconds for delivery. JSON includes
+the outcome, exit code and a `result` with the timing, source and reason.
+See [command outcomes](states.md#idle-unload-command-outcomes).
+
+### Publish model state
+
+**Publish every half second**, including after unload. Samples more than
+two seconds old, gaps over two seconds and future timestamps invalidate the
+check. Use a private local directory, one writer and the same clock as Giraffe.
+
+Adapt this POSIX example to your controller's in-memory state. Take one coherent
+reading under the same lock that protects admission, completion and lifecycle
+events. On Windows, use `giraffe.run_files.replace_run_file(pending, path)`
+in place of `pending.replace(path)` to handle concurrent readers.
+
+```python
+import json
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+def publish(state, path=Path("chat.json")):
+    with state.lock:
+        snapshot = {
+            "model": state.model,
+            "load_id": state.load_id,
+            "observed_at_ms": time.time_ns() // 1_000_000,
+            "idle_since_ms": state.last_completion_ms,
+            "idle_activity_count": state.idle_activity_count,
+            "activity_count": state.activity_count,
+            "in_flight": state.in_flight,
+            "resident": state.resident,
+            "unloaded_at_ms": state.unloaded_at_ms,
+        }
+    with TemporaryDirectory(dir=path.parent) as directory:
+        pending = Path(directory) / "snapshot"
+        pending.write_text(json.dumps(snapshot, allow_nan=False), encoding="utf-8")
+        pending.replace(path)
+```
+
+Publish one regular file of at most 16 KiB with exactly these fields and, if
+needed, the pair below. Each timestamp is an integer Unix time in milliseconds.
+
+- `model` is the exact model name. Give each load a unique string `load_id`
+  that survives unload and changes on reload or controller restart. Clear
+  the previous idle timestamp and counter snapshot on each new load. Wait
+  for a request to finish on that load before establishing a new idle start.
+- Increment `activity_count` on **every** admission or timer reset, including
+  gateway probes between samples. Track active requests in `in_flight`.
+- When a request finishes and `in_flight` reaches zero, record `idle_since_ms`
+  and copy `activity_count` into `idle_activity_count` under the same lock.
+  Keep this copy fixed until the next such completion. Both counters must be
+  positive integers and equal from the first sample through the last. This
+  catches even a timer reset between completion and Giraffe's first read.
+- `resident` is a boolean from the runtime. Keep `unloaded_at_ms` null while
+  loaded, then record the actual unload completion time. A live process can
+  outlast its model. If you lack these events or complete traffic coverage,
+  this source is unsuitable. Never refresh timestamps on cached telemetry.
+
+To verify GPU memory release as well, add `--min-release-bytes 1073741824`
+for a 1 GiB minimum drop from the initial to the closing sample. Include a
+stable string `process_id` identifying the dedicated serving process incarnation
+(e.g. PID plus start time) and its nonnegative integer `process_gpu_bytes` in
+every sample. Whole-device totals cannot establish this drop. GPU memory
+can keep changing until the closing sample, including during the two-second
+delivery allowance. Only the unload event has to fall inside the configured
+window. Without this option the result covers residency alone. Neither
+observation proves why the model unloaded.
+
 ## Scale-down continuity
 
 Use `examples/scale-down.yaml` for an existing endpoint with at least two replica

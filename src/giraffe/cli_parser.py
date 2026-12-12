@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -74,6 +75,16 @@ class ArgumentParser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def local_state_file(value: str) -> Path:
+    # Check the raw argument before Path normalizes URL and UNC separators.
+    path = Path(value)
+    if not value.strip() or value.replace("\\", "/").startswith("//") or (
+        not path.drive and re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", value.lstrip())
+    ):
+        raise argparse.ArgumentTypeError("provide a local file path without a URL scheme or network share")
+    return path
+
+
 def nonnegative(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -124,6 +135,19 @@ def parser() -> argparse.ArgumentParser:
     app.add_argument("--version", action="version", version=__version__)
     commands = app.add_subparsers(dest="command", required=True)
     commands.add_parser("describe", help="Print checks, defaults and the full configuration schema as JSON")
+    idle = commands.add_parser("idle-unload", help="Observe idle unloading without contacting the service",
+                               description="Read live local snapshots of an already loaded model. "
+                                           "Both times count from the last completed request.")
+    idle.add_argument("--state-file", type=local_state_file, required=True, metavar="PATH",
+                      help="Local JSON snapshot refreshed by the model controller")
+    idle.add_argument("--model", required=True, help="Exact model identifier in the snapshot")
+    idle.add_argument("--idle-timeout", type=int, required=True, metavar="SECONDS",
+                      help="Expected idle timeout in whole seconds (at least 1)")
+    idle.add_argument("--observe-for", type=int, required=True, metavar="SECONDS",
+                      help="End of the idle window, later than the timeout and at most 86400 seconds")
+    idle.add_argument("--min-release-bytes", type=int, metavar="BYTES",
+                      help="Also require a drop of at least this many process GPU bytes")
+    idle.add_argument("--output-format", choices=["text", "json"], default="text")
     marker = commands.add_parser("mark-scale-down", help="Mark an external replica removal in an active run")
     marker.add_argument("run_dir", type=Path)
     marker.add_argument("--event-id", required=True)

@@ -347,6 +347,10 @@ diagnostic stages and RAM measurements. JSON reports retain those measurements.
 
 Results are **pass**, **fail**, **inconclusive**, **skipped** or **blocked**. Missing delivery or measurement evidence stays inconclusive. Inspect the request evidence before attributing a failure to your inference server.
 
+To check whether a model unloads on schedule without waking it, use
+[`giraffe idle-unload`](https://github.com/0dust/giraffe/blob/main/docs/running.md#verify-idle-unloading)
+with a live local snapshot from your model controller.
+
 ## Documentation
 
 [Documentation index](https://github.com/0dust/giraffe/blob/main/docs/README.md) — detailed guides in the same repository:
