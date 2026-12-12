@@ -156,6 +156,12 @@ async def _latch_budget(run):
     run.budget_used = run.config.max_requests
 
 
+async def _latch_budget_then_user(run):
+    while run.reserve_offer("service"):
+        pass
+    run.stop.set()
+
+
 async def _latch_quota(run):
     run.budget_used = run.budget_counts["service"] = run.quotas["service"]
 
@@ -180,6 +186,8 @@ REFUSALS = {
     "endpoint_then_user": (_latch_endpoint_then_user, {"max_requests": None, **ENDPOINT}, [OTHER], None),
     "request_budget": (_latch_budget, {}, [], rc.reason("budget_limited")),
     "target_quota": (_latch_quota, {"max_requests": 10}, [OTHER], rc.reason("budget_limited")),
+    # The budget is spent through reserve_offer, then the user stops: the stop cause wins over budget_limited.
+    "budget_then_user": (_latch_budget_then_user, {"max_requests": 2}, [], rc.reason("run_stopped_by_user")),
 }
 
 
