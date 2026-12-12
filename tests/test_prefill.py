@@ -74,6 +74,7 @@ def test_llamacpp_timings_give_a_cold_and_cache_hit_rate_per_length(monkeypatch,
     assert len(records) == 8 and {r.workload["prefill_definition"] for r in records} == {"prefill-v1"}
     assert {r.requested_input_tokens for r in records} == {1024, 2048}
     assert all(r.prefill.build == "b9999-0123abc" and r.prefill.cached_tokens is not None for r in records)
+    assert {r.model_dump(mode="json")["prefill"]["source"] for r in records} == {"llamacpp.timings"}
     repeat = next(r for r in records if r.scenario == "prefill_cache_hit_1024")
     assert repeat.workload["planned_cache"] == "repeat" and repeat.workload["prefill_condition"] == "cache_hit"
     assert condition_for("prefill_cold_8192")["label"] == "Cold · 8,192 tokens"
@@ -100,6 +101,9 @@ def test_a_different_identified_engine_is_not_qualified(monkeypatch):
     assert "Response carried a timings field; engine identified as ollama." in cold["notes"]
     metrics = check(report, "prefill").metrics["prefill"]
     assert metrics["engine"] == "ollama" and metrics["builds"] == []
+    # The timings field is saved as reported, without claiming it came from llama.cpp.
+    saved = [r.model_dump(mode="json")["prefill"] for r in report.requests if "prefill" in r.check_ids]
+    assert saved and all(evidence["source"] is None for evidence in saved)
     # No measured row: no llama.cpp source or build is shown.
     text = [line for _, line in terminal_lines(report)[1]]
     assert not any("llama.cpp timings" in line or "build" in line for line in text)
@@ -132,6 +136,20 @@ def test_context_rejection_stops_that_length_and_longer_ones(monkeypatch):
     assert len(rejected) == 1 and rejected[0].check_ids == ["prefill"]
     assert check(report, "prefill").status == "inconclusive"
     assert check(report, "serving").status == "skipped"
+
+
+def test_prefill_timeouts_do_not_fail_serving(monkeypatch):
+    # Only the long prefill prompts outlast the 3 s request timeout; Serving's short prompts answer at once.
+    # Six consecutive silent timeouts also exceed the endpoint watchdog (5 failures, 5 s silence).
+    async def scenario():
+        with SimEndpoint(timings=LLAMACPP, response_delay=lambda p: 10 if len(p["messages"][-1]["content"]) > 2000 else 0) as endpoint:
+            return await run_suite(config(endpoint, checks=["serving", "prefill"],
+                                          prefill={"input_tokens": [1024], "cold_repeats": 5}, unresponsive_for_seconds=5))
+    report = run_virtual(monkeypatch, scenario(), exporter=True)
+    assert check(report, "serving").status == "pass" and not report.observations.get("stop_reason")
+    timed_out = [r for r in report.requests if r.scenario.startswith("prefill_")]
+    assert timed_out and all(r.check_ids == ["prefill"] and r.status == "timeout" for r in timed_out)
+    assert lengths(report)[1024]["conditions"]["cold"]["excluded"] == {"failed": 5}
 
 
 def test_known_context_window_skips_a_length_before_sending(monkeypatch):
@@ -252,8 +270,8 @@ def test_selecting_the_check_adds_defaults_and_plans_twelve_requests():
     preview = request_plan(selected)
     assert [(row["id"], row["requests_per_target"]) for row in preview["rows"]] == [("prefill", 12)]
     assert preview["warnings"] == [
-        "Prompt processing speed: 8,192-token prompts plus the 8-token output cap exceed the a server's "
-        "4,096-token context window. Giraffe will not send them."]
+        "Prompt processing speed: 8,192-token prompts plus the 8-token output cap may exceed the a server's "
+        "4,096-token context window. Giraffe skips a length only if its prepared prompt plus the output cap exceeds the window."]
     few = request_plan(RunConfig(**values, checks=["prefill"], prefill={"input_tokens": [2048], "cold_repeats": 2}))
     assert few["warnings"] == ["Prompt processing speed: prefill.cold_repeats=2 is below min_samples=5; "
                                "each median rests on fewer samples."]
@@ -350,6 +368,28 @@ def test_prefill_input_work_change_beyond_ten_percent_is_not_comparable(monkeypa
     assert ("input_work_changed" in {w["code"] for w in rate.get("warnings", [])}) == (expected == "inconclusive")
 
 
+def test_client_stall_makes_the_first_answer_row_inconclusive(monkeypatch):
+    # Giraffe's own event loop stalled during three cold responses: the engine rate is unchanged.
+    baseline, current = runs(monkeypatch, plan(), plan())
+    windows = []
+    for index, record in enumerate(current.requests):
+        if record.scenario == "prefill_cold_1024":
+            start = record.timing_start_ms if record.timing_start_ms is not None else record.dispatch_ms
+            windows.append({"start_ms": start, "end_ms": start + 500, "lag_ms": 500})
+            current.requests[index] = record.model_copy(update={"first_output_ms": record.first_output_ms + 500,
+                                                               "elapsed_ms": record.elapsed_ms + 500,
+                                                               "completed_ms": record.completed_ms + 500})
+    current.observations["client_timing_health"] = {"schema_version": 1, "windows": windows}
+    target = compare_baseline(current, baseline).baseline["targets"][0]
+    row = {row["metric"]: row for row in target["comparisons"] if row["scenario"] == "prefill_cold_1024"}
+    assert row["prefill_tokens_per_second"]["status"] == "pass"
+    first = row["first_output_ms"]
+    assert first["status"] == "inconclusive" and first["timing_quality"]["Current"]["status"] == "client_delayed"
+    message = next(w["message"] for w in first["warnings"] if w["code"] == "client_delayed")
+    assert message.startswith("Current client scheduling delay overlaps 3/3 requests for this metric")
+    assert message.endswith("Some waiting time may come from Giraffe, so endpoint timing attribution is uncertain.")
+
+
 def terminal_lines(report):
     summary = build_run_summary(report)
     section = next(section for section in summary.sections if section.kind == "prefill")
@@ -369,8 +409,11 @@ def test_terminal_rows_match_the_stored_measurements(monkeypatch):
     assert text[3] == ("Server-wide · 1,024 tokens: 20,000 tok/s · llama.cpp /metrics · server-wide; "
                        "includes other traffic; never compared")
     assert text[-1] == "Definition prefill-v1 · engine not identified · version not reported · build b9999-0123abc"
+    # Without engine timing the client-observed first answer of the three cold requests is still shown.
+    cold = lengths(missing)[1024]["conditions"]["cold"]
+    assert (cold["n"], cold["first_output_n"], cold["first_output_median_ms"]) == (0, 3, pytest.approx(5.5))
     _, lines = terminal_lines(missing)
-    assert lines[0] == (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3")
+    assert lines[0] == (0, "Cold · 1,024 tokens: Unavailable · no engine timing in 3 of 3 · first answer 5.5 ms")
     assert lines[-1] == (0, "Definition prefill-v1 · engine not identified · version not reported")
 
 
@@ -392,6 +435,8 @@ assert.match(html,/Lengths measured/);assert.doesNotMatch(html,/More measurement
 assert.equal(keyMetric(measured),'2 / 2 lengths measured');
 const unavailable=renderCheck(missing,report([missing]));
 assert.match(unavailable,/<td>Cold<\/td><td>Unavailable<button/);
+assert.match(unavailable,/<td>5\.5 ms<button[^>]*aria-label="About Time to first answer · Cold · 1,024 tokens"/);
+assert.match(unavailable,/Client-observed time over 3 responses, measured independently of the engine rate\./);
 assert.doesNotMatch(unavailable,/llama\.cpp timings|Build /);
 assert.match(html,/<td>Cold<\/td>.*1,023 \/ 31<button[^>]*aria-label="About Cached tokens"/);
 assert.match(html,/llama\.cpp timings · per request/);

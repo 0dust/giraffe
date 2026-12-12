@@ -295,8 +295,10 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
     _progress(run, target, scenario, "running", tokenizer=tokenizer, target_tokens=target_tokens)
     failures = getattr(run, "_tokenizer_unavailable", {})
     run._tokenizer_unavailable = failures
-    if tokenizer in failures:
-        result["reason"] = failures[tokenizer]
+    # A per-call timeout under a named allowance is specific to its prompts; other pools keep the tokenizer.
+    timeout_key = tokenizer if allowance is None else (tokenizer, allowance)
+    if (failed := next((key for key in (tokenizer, timeout_key) if key in failures), None)) is not None:
+        result["reason"] = failures[failed]
         _progress(run, target, scenario, "unavailable", reason=result["reason"])
         return result
     process = None
@@ -384,7 +386,7 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s {budget_name} budget; no inference calibration was sent."
         else:
             result["reason"] = f"Local tokenizer preparation exceeded {PREPARATION_TIMEOUT_SECONDS:g}s; no inference calibration was sent."
-            failures[tokenizer] = result["reason"]
+            failures[timeout_key] = result["reason"]
     except (TokenizerUnavailable, OSError, ValueError, KeyError) as exc:
         result["reason"] = str(exc)
         failures[tokenizer] = result["reason"]

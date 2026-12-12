@@ -98,6 +98,13 @@ def prefill_requests(config, filler_chars_by_length: dict[int, int], *, nonce=la
             for request in length_requests(config, length, filler_chars_by_length[length], nonce=nonce)]
 
 
+def timings_source(evidence, engine: str | None) -> str | None:
+    """``llamacpp.timings`` when the target identifies llama.cpp, or, with no engine identified, the build marker does."""
+    if engine in QUALIFIED_ENGINES or (engine is None and LLAMACPP_BUILD.match(evidence.build or "")):
+        return "llamacpp.timings"
+    return None
+
+
 def classify(record, engine: str | None) -> tuple[str | None, str | None, str | None]:
     """Return (condition, exclusion, detail) for one terminal prefill record under ``prefill-v1``."""
     from giraffe.request_outcome import request_outcome
@@ -114,11 +121,10 @@ def classify(record, engine: str | None) -> tuple[str | None, str | None, str | 
     evidence = record.prefill
     if evidence is None:
         return None, "no_engine_timing", None
-    if engine is not None and engine not in QUALIFIED_ENGINES:
-        return None, "unqualified_engine", f"Response carried a timings field; engine identified as {engine}."
-    if engine is None and not LLAMACPP_BUILD.match(evidence.build or ""):
-        return None, "unqualified_engine", ("Response carried a timings field, but neither the target "
-                                            "nor the response identified llama.cpp.")
+    if timings_source(evidence, engine) is None:
+        return None, "unqualified_engine", (
+            f"Response carried a timings field; engine identified as {engine}." if engine is not None else
+            "Response carried a timings field, but neither the target nor the response identified llama.cpp.")
     processed, cached = evidence.processed_tokens, evidence.cached_tokens
     duration, reported = evidence.duration_ms, evidence.reported_tokens_per_second
     if None in (processed, cached, duration, reported) or processed <= 0 or duration <= 0:
@@ -194,7 +200,7 @@ async def execute(run, target, client):
     from giraffe.check_verdicts import server_engine
     from giraffe.concurrent_load import context_window
     from giraffe.local_tokenizer import prepare_messages
-    from giraffe.runner import _check_config, _serving_failure
+    from giraffe.runner import _check_config
 
     config = _check_config(run.config, "prefill")
     settings = config.prefill
@@ -208,16 +214,14 @@ async def execute(run, target, client):
 
     def finalize(record):
         # Runs before the record is persisted, so the journal and report carry one classification.
-        condition, exclusion, detail = classify(record, server_engine(run, target))
+        engine = server_engine(run, target)
+        condition, exclusion, detail = classify(record, engine)
+        if record.prefill is not None:
+            record.prefill.source = timings_source(record.prefill, engine)
         record.workload.update(prefill_condition=condition, prefill_exclusion=exclusion,
                                prefill_definition=DEFINITION_ID)
         if detail:
             record.workload["prefill_detail"] = detail
-        if exclusion == "context_rejected":
-            # Our prompt size, not a serving failure.
-            if _serving_failure(record, record.scenario):
-                run.errors -= 1
-            record.check_ids = ["prefill"]
 
     stopped = None
     try:
@@ -281,8 +285,20 @@ def _rate(record):
     return evidence.processed_tokens / (evidence.duration_ms / 1000)
 
 
+def first_answer_rows(rows, condition):
+    """Answered requests of a condition with a client-observed first answer, whatever their engine timing.
+
+    Known cache reuse on a unique prompt is left out: it is not a cold first answer."""
+    from giraffe.request_outcome import request_outcome
+
+    return [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]
+            and request_outcome(r) == "ok" and r.first_output_ms is not None
+            and r.workload.get("prefill_exclusion") != "partial_reuse"]
+
+
 def _condition(rows, condition, planned, entry):
     planned_rows = [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]]
+    answered = first_answer_rows(rows, condition)
     qualified = [r for r in planned_rows if r.workload.get("prefill_condition") == condition]
     excluded = Counter(r.workload.get("prefill_exclusion") or "partial_reuse"
                        for r in planned_rows if r.workload.get("prefill_condition") != condition)
@@ -299,7 +315,7 @@ def _condition(rows, condition, planned, entry):
         "processed_tokens_median": _median([e.processed_tokens for e in evidence]),
         "cached_tokens_median": _median([e.cached_tokens for e in evidence]),
         "prompt_ms_median": _median([e.duration_ms for e in evidence]),
-        "first_output_median_ms": _median([r.first_output_ms for r in qualified]),
+        "first_output_median_ms": _median([r.first_output_ms for r in answered]), "first_output_n": len(answered),
         "excluded": dict(excluded), "reason": None, "notes": [],
         "request_ids": [r.id for r in planned_rows],
     }

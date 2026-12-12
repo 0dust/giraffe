@@ -296,14 +296,14 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
         for condition, label in (("cold", "Cold"), ("cache_hit", "Cache hit")):
             row = entry["conditions"][condition]
             scope = f"{label} · {length:,} tokens"
+            first = f" · first answer {number(row['first_output_median_ms'], 1)} ms" if row["first_output_n"] else ""
             if row["state"] == states.PREFILL_UNAVAILABLE:
-                lines.append((0, f"{scope}: Unavailable · {row['reason'] or 'no qualified sample'}"))
+                lines.append((0, f"{scope}: Unavailable · {row['reason'] or 'no qualified sample'}{first}"))
             else:
                 rate = (f"{number(row['median_tokens_per_second'])} tok/s median · " if condition == "cold" else "")
                 lines.append((0, f"{scope}: {rate}{row['n']} of {row['planned']} samples · input "
                                  f"{number(row['input_tokens_median'])} tokens (new {number(row['processed_tokens_median'])}"
-                                 f" / cached {number(row['cached_tokens_median'])}) · first answer "
-                                 f"{number(row['first_output_median_ms'], 1)} ms · {sources[row['source']]}"))
+                                 f" / cached {number(row['cached_tokens_median'])}){first} · {sources[row['source']]}"))
                 if condition == "cache_hit":
                     lines.append((1, f"Engine rate on the repeat: {number(row['median_tokens_per_second'])} tok/s; "
                                      f"prompt time {number(row['prompt_ms_median'], 1)} ms."))

@@ -235,6 +235,11 @@ def _stress(scenario):
                             "cancellation_probe", "cancellation_baseline"})
 
 
+def _timeout_exempt(scenario):
+    # Response timeouts on stress traffic and long prefill prompts are not serving errors or endpoint failures.
+    return _stress(scenario) or scenario.startswith(("prefill_cold_", "prefill_cache_hit_"))
+
+
 def _ordinary_rate_limit_scope(scenario: str) -> bool:
     return (not _stress(scenario) and not scenario.startswith(("scale_down_", "backend_cancel_"))
             and scenario not in {"readiness", "performance_evidence_probe", "deadline_probe", "pack_loaded"})
@@ -253,7 +258,7 @@ def _serving_failure(record, scenario):
             and outcome == "failed" and (record.http_status is None or record.http_status < 400)
             and record.error_code == rc.NO_ANSWER_OUTPUT):
         return False
-    if _stress(scenario) and (outcome == "timeout" or _context_rejection(record)):
+    if _timeout_exempt(scenario) and (outcome == "timeout" or _context_rejection(record)):
         return False
     return True
 
@@ -1550,7 +1555,7 @@ class _Run:
                         and (record.response_body_bytes or record.chunks or record.output or record.reasoning)):
                     self.endpoint_response(target.name)
                 if (token is not None and not readiness and not evidence_probe and record.http_status != 429
-                        and no_response_failure(record, include_timeouts=not _stress(spec.scenario))
+                        and no_response_failure(record, include_timeouts=not _timeout_exempt(spec.scenario))
                         and not intentional and timeout_override is None
                         and deadline_override is None and spec.cancel_after_ms is None
                         and spec.cancel_after_chunks is None and not self.stop.is_set()

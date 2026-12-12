@@ -633,6 +633,19 @@ def _timing_quality(report, target, records, metrics):
                    legacy_max_lag_ms=report.observations.get("generator_max_lag_ms", 0))
 
 
+def _client_delay_text(label, quality):
+    if quality["scope"] == "legacy_run_maximum":
+        delay = (f"{label} recorded a run-wide maximum client scheduling delay of "
+                 f"{quality['max_overlapping_lag_ms']:.0f} ms (threshold {quality['threshold_ms']:.0f} ms). "
+                 "Request-level overlap was not recorded; the legacy fallback conservatively qualifies all samples.")
+    else:
+        delay = (f"{label} client scheduling delay overlaps "
+                 f"{quality['affected_requests']}/{quality['total_requests']} requests for this metric "
+                 f"(maximum overlapping delay {quality['max_overlapping_lag_ms']:.0f} ms; "
+                 f"threshold {quality['threshold_ms']:.0f} ms).")
+    return delay + " Some waiting time may come from Giraffe, so endpoint timing attribution is uncertain."
+
+
 def _valid_completion(record: RequestRecord, check: str | None) -> bool:
     if check == "multi_user":
         return _user_valid_completion(record)
@@ -1796,7 +1809,7 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
     Cache-hit, server-wide and latest-request rows are shown in each run, never compared.
     Error rate covers every planned unique prompt at a length, failed ones included.
     """
-    from .prefill import COLD, INPUT_TOKEN_TOLERANCE
+    from .prefill import COLD, INPUT_TOKEN_TOLERANCE, first_answer_rows
 
     checks = [next((check for check in run.checks if check.id == "prefill" and check.target == target), None)
               for run in (report, baseline)]
@@ -1847,9 +1860,10 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
         conditions = [cold_condition(summary, length) for summary in summaries]
         definition_changed = (summaries[0].get("definition") != summaries[1].get("definition")
                               or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
+        answered = [first_answer_rows(cohort, COLD) for cohort in cohorts]
         values = {
             "prefill_tokens_per_second": [[rate(r) for r in records] for records in cold],
-            "first_output_ms": [[r.first_output_ms for r in records if r.first_output_ms is not None] for records in cold],
+            "first_output_ms": [[r.first_output_ms for r in records] for records in answered],
             "error_rate": [_metric_values(records, check="prefill")["error_rate"] for records in cohorts],
         }
         rate_status = None
@@ -1874,6 +1888,13 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
                     warnings.append({"code": "timing_version",
                                      "message": "Client timing measurement boundaries differ; rerun the baseline."})
+            if metric == "first_output_ms":
+                # Client-observed time; the engine rate row does not depend on client scheduling.
+                row["timing_quality"] = quality = {
+                    label: _timing_quality(run, target, records, ("first_output_ms",))
+                    for label, run, records in (("Current", report, answered[0]), ("Baseline", baseline, answered[1]))}
+                warnings.extend({"code": "client_delayed", "message": _client_delay_text(label, q)}
+                                for label, q in quality.items() if q["status"] == "client_delayed")
             if warnings:
                 row["status"] = "inconclusive"
                 if initial_uncertainty:
@@ -1881,8 +1902,9 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 row["reason"] = " ".join(warning["message"] for warning in warnings)
             if metric == "prefill_tokens_per_second":
                 rate_status = row["status"]  # final status, after definition and input-work warnings
+            evidence = {"error_rate": cohorts[0], "first_output_ms": answered[0]}.get(metric, cold[0])
             row.update(check="prefill", scenario=scenario, scenario_label=label, warnings=warnings,
-                       evidence_ids=[record.id for record in (cohorts[0] if metric == "error_rate" else cold[0])])
+                       evidence_ids=[record.id for record in evidence])
             rows.append(row)
     return rows
 
@@ -2704,24 +2726,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                     warn("load_not_delivered", message, preserve_failure=label == "Current")
                         quality = {"Current": _timing_quality(report, name, current_samples, (timing_metric,)),
                                    "Baseline": _timing_quality(baseline, name, old_samples, (timing_metric,))}
-                        delayed_runs = [label for label, item in quality.items() if item["status"] == "client_delayed"]
                         row["timing_quality"] = quality
-                        if delayed_runs:
-                            for label in delayed_runs:
-                                q = quality[label]
-                                if q["scope"] == "legacy_run_maximum":
-                                    delay = (f"{label} recorded a run-wide maximum client scheduling delay of "
-                                             f"{q['max_overlapping_lag_ms']:.0f} ms "
-                                             f"(threshold {q['threshold_ms']:.0f} ms). "
-                                             "Request-level overlap was not recorded; the legacy fallback "
-                                             "conservatively qualifies all samples.")
-                                else:
-                                    delay = (f"{label} client scheduling delay overlaps "
-                                             f"{q['affected_requests']}/{q['total_requests']} requests for this metric "
-                                             f"(maximum overlapping delay {q['max_overlapping_lag_ms']:.0f} ms; "
-                                             f"threshold {q['threshold_ms']:.0f} ms).")
-                                warn("client_delayed", delay + " Some waiting time may come from Giraffe, "
-                                     "so endpoint timing attribution is uncertain.")
+                        for label, q in quality.items():
+                            if q["status"] == "client_delayed":
+                                warn("client_delayed", _client_delay_text(label, q))
                         if check == "load" and timing_metric in {"latency_ms", "first_output_ms"}:
                             completed_counts = [sum(request_outcome(r) == "ok" for r in cohort)
                                                 for cohort in (current_records, old_records)]
