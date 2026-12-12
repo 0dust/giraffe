@@ -289,6 +289,8 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
         "server_log": "unused", "samples": 1}})
     rows = []
     class Tail:
+        has_more = False
+
         def __init__(self, *args):
             pass
 

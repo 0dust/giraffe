@@ -154,6 +154,20 @@ def test_tail_ignores_prior_rows_handles_partial_writes_and_rejects_rotation(tmp
         tail.read()
 
 
+def test_tail_drains_only_the_bytes_available_at_the_start_of_a_poll(tmp_path):
+    path = tmp_path / "traces"
+    path.touch()
+    tail = TraceTail(str(path))
+    path.write_bytes(b'{"id":1}\n' * 7500)
+    first = tail.read()
+    assert tail.has_more
+    with path.open("ab") as sink:
+        sink.write(b'{"id":2}\n')
+    assert first + tail.read() == [{"id": 1}] * 7500
+    assert not tail.has_more
+    assert tail.read() == [{"id": 2}]
+
+
 def test_tail_rejects_unbounded_records_and_malformed_json(tmp_path):
     path = tmp_path / "traces"
     path.touch()

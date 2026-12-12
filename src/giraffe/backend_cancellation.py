@@ -218,7 +218,7 @@ def _probe_stop(record: RequestRecord, chunks: int) -> dict:
     return {"status": "inconclusive", "reason": "incomplete", "summary": "Generation was not observably cancelled after answer chunks."}
 
 
-def followup_sent(record: RequestRecord | None) -> bool:
+def request_sent(record: RequestRecord | None) -> bool:
     """A cancellation can leave a retained request record even before transport entry."""
     return record is not None and not record.not_dispatched and record.sent is not False
 
@@ -240,6 +240,22 @@ def _health(record: RequestRecord | None) -> str:
     if outcome == "not_dispatched" or (outcome in {"cancelled", "intentional_stop"} and not record.client_cancelled_at_ns):
         return "interrupted"  # Only a probe's own cut after the trigger chunks records a client cancel time.
     return "ok"
+
+
+def _record_probe(evidence: dict, record: RequestRecord, control: RequestRecord | None, chunks: int) -> dict:
+    """Retain the same evidence whether the generation returned or its task was cancelled."""
+    stop = _probe_stop(record, chunks)
+    probe = {"request_id": record.id, "server_request_id": record.server_request_id,
+             "status": "inconclusive", "reason": stop["summary"], "server_stop": stop,
+             "followup_id": None, "followup_valid": False}
+    health = _health(record)
+    if health in {"failure", "budget"}:
+        probe[health] = "generation"
+    if control:
+        probe["control_id"] = control.id
+    evidence["attempted"] += 1
+    evidence["probes"].append(probe)
+    return probe
 
 
 def _within_window(row: dict, runtime: str, monotonic_end_ns: int, wall_end_ns: int) -> bool:
@@ -319,27 +335,25 @@ async def exercise(run, target, client, fixtures) -> None:
                 break
             try:
                 tail.read()  # Discard completed reference admissions before this probe.
+                while tail.has_more and not run.stop.is_set() and clock.monotonic() < run.deadline:
+                    await asyncio.sleep(0)
+                    tail.read()
             except (OSError, ValueError):
                 evidence["interrupted"] = "trace_unavailable"
                 break
         started = clock.time_ns()
-        record = await run.request(target, client, spec)
-        if record is None:
+        try:
+            record = await run.request(target, client, spec)
+        except asyncio.CancelledError as exc:
+            record = getattr(exc, "giraffe_record", None)
+            if request_sent(record):
+                probe = _record_probe(evidence, record, control, options["cancel_after_chunks"])
+                probe["interrupted_by"] = run.stop_reason(target.name)
+            raise
+        if not request_sent(record):
             break
-        evidence["attempted"] += 1
-        stop = _probe_stop(record, options["cancel_after_chunks"])
-        probe = {"request_id": record.id, "server_request_id": record.server_request_id,
-                 "status": "inconclusive", "reason": stop["summary"], "server_stop": stop,
-                 "followup_id": None, "followup_valid": False}
-        health = _health(record)
-        if health == "failure":
-            probe["failure"] = "generation"
-        elif health == "budget":
-            probe["budget"] = "generation"
-        evidence["probes"].append(probe)
-        if control:
-            probe["control_id"] = control.id
-        if health == "interrupted":
+        probe = _record_probe(evidence, record, control, options["cancel_after_chunks"])
+        if _health(record) == "interrupted":
             probe["interrupted_by"] = run.stop_reason(target.name)
             break
 
@@ -350,11 +364,11 @@ async def exercise(run, target, client, fixtures) -> None:
             except asyncio.CancelledError as exc:
                 # The runner retains the terminal record before propagating task cancellation.
                 followup = getattr(exc, "giraffe_record", None)
-                if followup_sent(followup):
+                if request_sent(followup):
                     probe["followup_id"] = followup.id
                 probe["interrupted_by"] = run.stop_reason(target.name)
                 raise
-            if followup_sent(followup):
+            if request_sent(followup):
                 probe["followup_id"] = followup.id
             followup_health = _health(followup) if probe["followup_id"] else "interrupted"
             probe["followup_valid"] = followup_health == "ok"
@@ -391,16 +405,21 @@ async def exercise(run, target, client, fixtures) -> None:
             trace_end_ns = round(trace_end * 1e9)
             wall_end_ns = clock.time_ns() + round(options["trace_wait_seconds"] * 1e9)
             deadline = min(run.deadline, trace_end)
-            ended, polled = None, False
+            ended, polled, final_poll = None, False, False
             native_rows = []
             try:
                 while True:
                     if run.stop.is_set():
                         ended = "stopped"
                         break
-                    if clock.monotonic() >= run.deadline:
+                    now = clock.monotonic()
+                    if now >= run.deadline:
                         ended = "run_deadline"
                         break
+                    # A snapshot started before expiry can finish afterwards. In that
+                    # case there may still be in-window appends beyond its end.
+                    if not tail.has_more:
+                        final_poll = now >= trace_end
                     polled = True
                     try:
                         rows = tail.read()
@@ -415,8 +434,7 @@ async def exercise(run, target, client, fixtures) -> None:
                     if now >= run.deadline:
                         ended = "run_deadline"
                         break
-                    expired = now >= trace_end
-                    if expired:
+                    if now >= trace_end:
                         rows = [row for row in rows if _within_window(row, runtime, trace_end_ns, wall_end_ns)]
                     match = None
                     if runtime == "ollama":
@@ -427,6 +445,9 @@ async def exercise(run, target, client, fixtures) -> None:
                             probe["reason"] = "Interleaved Ollama runner admissions make correlation ambiguous."
                             probe["server_stop"] = {"status": "inconclusive", "reason": "no_matching_trace", "summary": probe["reason"]}
                             break
+                        if tail.has_more:  # A later admission in this snapshot can invalidate the pair.
+                            await asyncio.sleep(0)
+                            continue
                         if (control and control.observed_model == record.observed_model
                                 and control.output.startswith(record.output)):
                             match = evaluate_slot_reuse(native_rows, started, record.client_cancelled_at_ns, options["cleanup_seconds"], control)
@@ -453,7 +474,10 @@ async def exercise(run, target, client, fixtures) -> None:
                             probe["server_stop"] = {"status": match["status"], "reason": match["code"], "summary": match["reason"]}
                         evidence["completed"] += 1
                         break
-                    if expired:
+                    if tail.has_more:
+                        await asyncio.sleep(0)
+                        continue
+                    if final_poll:
                         ended = "expired"
                         break
                     await asyncio.sleep(min(.1, max(0, deadline - clock.monotonic())))

@@ -119,7 +119,7 @@ def test_v5_cancellation_counts_reasoning_generation(monkeypatch, separate):
         parts = [ev(reasoning="hm") if separate else ev("<think>hm"), .002,
                  ev(reasoning=" more") if separate else ev(" more"), .5, ev("answer"), ev(finish="stop"), DONE]
         install(monkeypatch, lambda payload: parts)
-        config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+        config = cancellation_config()
         spec = RequestSpec(fixture_id="cancel", scenario="client_cancel", check_ids=["cancellation"],
             messages=[], cancel_after_chunks=2)
         from giraffe.client import LLMClient
@@ -136,6 +136,11 @@ def test_v5_cancellation_counts_reasoning_generation(monkeypatch, separate):
     run_load_virtual(monkeypatch, virtual_body())
 
 
+def cancellation_config():
+    # The synthetic records below include one ordinary follow-up.
+    return cfg(checks=["cancellation"], test_options={"cancellation": {"samples": 1, "cancel_after_chunks": 2}})
+
+
 def cancellation_records(cancel=None):
     return [cancel or record("cancel", scenario="client_cancel", check_ids=["cancellation"], status="cancelled",
                 valid=False, finish_reason=None, client_cancelled_at_ns=1, generation_chunks=2,
@@ -149,12 +154,15 @@ def cancellation_records(cancel=None):
 
 
 def test_v5_generation_evidence_must_precede_cancellation():
-    config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+    config = cancellation_config()
     run = runner._Run(config, None, None)
     run.records = cancellation_records()
     run.records[0].first_reasoning_ms = 4
+    run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
     assert result.status == "inconclusive"
+    assert result.metrics["cancellation_results"]["client_cancelled"]["reason"] == "not_exercised"
+    assert result.metrics["cancellation_results"]["followup"]["status"] == "pass"
 
 
 @pytest.mark.parametrize("separate", [False, True])
@@ -279,7 +287,7 @@ def test_v11_zero_reasoning_tokens_are_unknown_with_reasoning(monkeypatch, separ
 
 @pytest.mark.parametrize("usage, expected", [(3, "fail"), (8, "pass"), (9, "fail")])
 def test_v12_budget_caps_still_require_consistent_usage(usage, expected):
-    config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+    config = cancellation_config()
     run = runner._Run(config, None, None)
     cap = record("cap", scenario="limits", fixture_id="limits.output_cap.v1", check_ids=["cancellation"],
         valid=False, output="", reasoning="thinking", finish_reason="length", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",

@@ -1651,12 +1651,6 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         calibration = sum(row["requests_per_target"] or 0 for row in rows if row["id"] == "load_calibration")
         coverage_counts = {target: math.ceil(planned_counts.get(target, count + calibration + server_counts.get(target, 0)))
                            for target, count in known_counts.items()}
-        if planned_counts and "recovery" in selected:
-            # Raising the quota to cover the probes may enable a previously omitted warm-up.
-            for target, bound in server_counts.items():
-                if bound and not eligible[target] and coverage_counts[target] > warmup_threshold[target]:
-                    coverage_counts[target] += 1
-    required = required_cap(coverage_counts)
 
     compatibility_quotas, compatibility_attempts = {}, {}
     gateway_rows = [row for row in rows if row["id"] in SHARED_BASELINE_EXCLUDED_WORKLOADS]
@@ -1679,9 +1673,15 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 if quota is not None:
                     compatibility_attempts[target.name] = min(MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS,
                                                               max(0, quota - compatibility_floor))
-    compatibility_limit = required_cap(coverage_counts | compatibility_quotas) if compatibility_quotas else None
-    attribution_limit = compatibility_limit if any(attribution_counts[target] for target in compatibility_quotas) else None
-    required = max(required, compatibility_limit or 0)
+    suggested_counts = coverage_counts | compatibility_quotas
+    if "recovery" in selected and any(server_counts.values()):
+        # The new quota can enable a previously omitted warm-up. Include gateway retries
+        # before checking the threshold, even when sustained traffic has no fixed count.
+        for target, count in suggested_counts.items():
+            if not eligible[target] and count > warmup_threshold[target]:
+                suggested_counts[target] += 1
+    required = required_cap(suggested_counts)
+    attribution_limit = required if any(attribution_counts[target] for target in compatibility_quotas) else None
 
     request_warnings = []
     affected_targets = []
@@ -1760,6 +1760,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
             "planned_total": planned_total, "planned_counts": planned_counts, "known_counts": known_counts,
             "known": known, "known_total": known_total, "estimated_total": estimated_total,
             "adaptive_estimates": adaptive_estimates, "exact_limit": exact_limit,
+            "suggested_limit": required if affected_targets and any(server_counts.values()) else None,
             "attribution_limit": attribution_limit, "quotas": quotas, "evaluator": evaluator,
             "request_count_label": request_count_label, "pack_selected": pack_selected,
             "minimum_reserved": known + (minimum_reservation(config.load_test) if load_plan else 0)}
@@ -1776,6 +1777,7 @@ def count_plan(config: RunConfig | ConfigDraft, *,
             **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
             "minimum_reserved_per_target": state["minimum_reserved"],
             "required_request_limit": state["exact_limit"],
+            **({"suggested_request_limit": state["suggested_limit"]} if state["suggested_limit"] else {}),
             "conservative_requests_per_target": state["estimated_total"],
             "adaptive_estimates": state["adaptive_estimates"],
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {})}
@@ -1859,5 +1861,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "request_warnings": request_warnings, "request_limit": config.max_requests, "memory_limit_bytes": config.max_memory_mb * 1024**2,
             "memory_limit_label": "Maximum memory (RAM growth during this run)",
             "required_request_limit": exact_limit,
+            **({"suggested_request_limit": state["suggested_limit"]} if state["suggested_limit"] else {}),
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {}),
             "target_quotas": quotas, "rows": rows, "evaluator": evaluator, "warnings": warnings}

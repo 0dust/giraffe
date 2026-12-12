@@ -122,17 +122,27 @@ class TraceTail:
             raise ValueError("trace evidence must be a regular file of at most 16 MiB")
         self.identity = (info.st_dev, info.st_ino)
         self.offset = info.st_size
+        self.snapshot_end = self.offset
         self.pending = b""
+
+    @property
+    def has_more(self) -> bool:
+        """Bytes left in this poll's snapshot, excluding concurrent appends."""
+        return self.offset < self.snapshot_end
 
     def read(self) -> list[dict]:
         with self.path.open("rb") as source:
             info = os.fstat(source.fileno())
-            if (info.st_dev, info.st_ino) != self.identity or info.st_size < self.offset:
+            if (info.st_dev, info.st_ino) != self.identity or info.st_size < self.snapshot_end:
                 raise ValueError("trace file rotated or truncated")
             if info.st_size > MAX_FILE_BYTES:
                 raise ValueError("trace file exceeded the 16 MiB limit")
+            if not self.has_more:
+                self.snapshot_end = info.st_size
             source.seek(self.offset)
-            data = source.read(64 * 1024)
+            data = source.read(min(64 * 1024, self.snapshot_end - self.offset))
+            if not data and self.has_more:
+                raise ValueError("trace file truncated during read")
             self.offset += len(data)
         lines = (self.pending + data).split(b"\n")
         self.pending = lines.pop()

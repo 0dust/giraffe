@@ -6,8 +6,8 @@ section can never contradict the overall verdict.
 """
 from __future__ import annotations
 
-from .backend_cancellation import (PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, followup_sent,
-                                   followup_state, reply_finished)
+from .backend_cancellation import (PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, followup_state,
+                                   reply_finished, request_sent)
 from .check_verdicts import cancellation_pass
 from .request_outcome import request_outcome
 from . import states
@@ -87,7 +87,7 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
     their follow-up are inference health, not server stop. A probe whose follow-up the run ended
     or never sent leaves follow-up inference after it unverified (``followup_state``).
     """
-    outcomes = [request_outcome(r) for r in probes if followup_sent(r)]
+    outcomes = [request_outcome(r) for r in probes if request_sent(r)]
     probe_errors = any(outcome in states.REQUEST_OUTCOME_ERRORS for outcome in outcomes)
     missing = max(0, planned - len(outcomes))
     backend_failed = followup_failures(backend)

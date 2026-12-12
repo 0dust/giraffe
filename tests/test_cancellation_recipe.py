@@ -4,7 +4,7 @@ from collections import Counter
 
 import pytest
 
-from giraffe import planning
+from giraffe import planning, runner
 from giraffe.cancellation_recipe import BACKEND_STEP, RecipeStep, cancellation_recipe, probe_runtime
 from giraffe.conditions import planned_conditions
 from giraffe.fixtures import builtin_fixtures
@@ -122,7 +122,6 @@ def backend_config(**changes):
 
 
 def test_trace_budget_suggestion_covers_both_probes_and_followups(tmp_path, monkeypatch):
-    from giraffe import runner
     from tests.test_sglang_cancellation import trace_client
 
     path = tmp_path / "trace.jsonl"
@@ -168,6 +167,30 @@ def test_budget_includes_recovery_warmup_if_the_suggestion_enables_it(samples, r
     corrected = planning.request_plan(config.model_copy(update={"max_requests": required}))
     assert corrected["planned_total"] == required
     assert not corrected["request_warnings"]
+
+
+@pytest.mark.parametrize("sustained_seconds", [0, 1])
+@pytest.mark.parametrize("remote_first,required", [(None, 24), (False, 47), (True, 48)])
+def test_probe_budget_accounts_for_gateway_allowance_before_recovery_warmup(sustained_seconds, remote_first, required):
+    from tests.test_gateway_policy import configuration
+
+    config = configuration(users=[dict(identity="limited", requests=2, rpm=1),
+                                  dict(identity="peer", requests=2, rpm=2)])
+    local = config.targets[0].model_copy(update={"url": "http://localhost:8000/v1", "metrics_profile": "vllm-v1"})
+    targets = [local]
+    if remote_first is not None:
+        remote = config.targets[0].model_copy(update={"name": "remote"})
+        targets.insert(0 if remote_first else 1, remote)
+    settings = RunConfig(targets=targets, checks=["cancellation", "recovery", "gateway_policy"],
+                         gateway_policy=config.gateway_policy, concurrency=2, max_requests=1,
+                         test_options={"cancellation": {"samples": 2, "trace_file": "trace.jsonl"},
+                                       "recovery": {"samples": 2, "sustained_seconds": sustained_seconds}})
+    warning = next(w for w in planning.request_plan(settings)["request_warnings"] if w["kind"] == "incomplete_coverage")
+    assert warning["actions"][0]["value"] == required
+    assert runner._budget_remediation(settings, "cancellation")["minimum"] == required
+    assert f"to at least {required}" in runner._budget_guidance(settings)
+    corrected = planning.request_plan(settings.model_copy(update={"max_requests": required}))
+    assert all(w["kind"] != "incomplete_coverage" for w in corrected["request_warnings"])
 
 
 async def test_backend_stage_sends_at_most_its_recipe_count(tmp_path):

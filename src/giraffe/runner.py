@@ -2966,7 +2966,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             status, summary, cause = sections_of.cancellation_verdict(sections, metrics, config.stream)
             answers_wrong = sections["answer"]["status"] == "fail"
             metrics["mechanism_cause"] = cause
-            if cause == "followup_not_run" and check_id in run.unfinished[target.name]:
+            missing_first_followup = (cause == "not_exercised" and sections["client_cancelled"]["status"] == "pass"
+                                      and sections["followup"]["reason"] == "not_run")
+            if check_id in run.unfinished[target.name] and (cause == "followup_not_run" or missing_first_followup):
                 # Use the run's actual stop cause for user, duration and request-budget guidance.
                 metrics["reason_code"] = "unfinished"
             if answers_wrong and status != "fail" and config.stream:
@@ -3220,14 +3222,19 @@ def _deadline_remediation(config):
     return action
 
 
+def _suggested_budget(config, plan):
+    # Use the same per-target allowances as the preview, without making a bounded plan exact.
+    return plan.get("suggested_request_limit") or plan["required_request_limit"] or max(
+        plan["known_total"], (plan["conservative_requests_per_target"]
+                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+
+
 def _budget_remediation(config, check_id):
     if check_id == "load":
         return {"action": "set_limit", "limit": "max_duration", "clear": "max_requests"}
     from .planning import count_plan
     plan = count_plan(config)
-    planned = plan["required_request_limit"] or max(
-        plan["known_total"], (plan["conservative_requests_per_target"]
-                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+    planned = _suggested_budget(config, plan)
     if check_id == "gateway_attribution":
         planned = max(planned, plan.get("attribution_request_limit", 0))
     return {"action": "set_limit", "limit": "max_requests",
@@ -3250,9 +3257,7 @@ def _budget_guidance(config, check_id=None):
     if check_id == "load":
         return ("Allow the configured Load test sending windows, local preparation, and outstanding request timeouts; "
                 "set the request limit (Maximum requests) using observed throughput. Duration-based requests have no fixed count.")
-    planned = plan["required_request_limit"] or max(
-        plan["known_total"], (plan["conservative_requests_per_target"]
-                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+    planned = _suggested_budget(config, plan)
     amount = f"to at least {max(planned, config.max_requests + 1)}"
     return (f"Raise max_requests (or --max-requests) {amount}, "
             f"or select fewer checks. The plan has {plan['known_total']} known planned requests; adaptive traffic may need more.")

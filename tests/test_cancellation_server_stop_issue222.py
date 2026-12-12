@@ -780,6 +780,8 @@ def _scripted_exercise(monkeypatch, runtime, *, trace_wait=0.5, **script):
     run.before_wait = "followup" if runtime == "ollama" else "probe"
 
     class Tail:  # Ollama's first read discards the reference's admission; only probe-wait reads count.
+        has_more = False
+
         def __init__(self, *args):
             self.reads = 0
 
@@ -969,7 +971,11 @@ def test_final_poll_respects_the_trace_window_even_when_the_loop_wakes_late(monk
                 def publish():
                     # A stalled reader wakes at 25 ms, after the writer publishes its row.
                     loop.now += (receipt_ms - 10) / 1000
-                    path.write_text(json.dumps(row) + "\n")
+                    # A single export can span multiple 64 KiB reads. Split the matching
+                    # line across a read boundary behind unrelated requests.
+                    other = json.dumps(row | {"request_id": "unrelated"}) + "\n"
+                    prefix = other * (65536 // len(other) - 1)
+                    path.write_bytes((prefix.ljust(65536 - 8, " ") + json.dumps(row) + "\n").encode())
                     loop.now += (25 - receipt_ms) / 1000
 
                 loop.call_later(.01, publish)
@@ -1041,7 +1047,7 @@ def _sweep_run(monkeypatch, tmp_path, *, max_requests=None, stop_at=None, deadli
     return result, sent
 
 
-@pytest.mark.parametrize("scenario", ["cancellation_probe", "backend_cancel_followup"])
+@pytest.mark.parametrize("scenario", ["cancellation_probe", "backend_cancel", "backend_cancel_followup"])
 @pytest.mark.parametrize("user_stop", [True, False])
 def test_interrupted_followup_counts_every_sent_request(monkeypatch, tmp_path, scenario, user_stop):
     from tests.test_sglang_cancellation import trace_client
@@ -1055,7 +1061,7 @@ def test_interrupted_followup_counts_every_sent_request(monkeypatch, tmp_path, s
 
         async def execute(self, spec, **kwargs):
             self.ordinary += spec.scenario == "cancellation_probe"
-            if spec.scenario == scenario and (scenario == "backend_cancel_followup" or self.ordinary == 2):
+            if spec.scenario == scenario and (scenario != "cancellation_probe" or self.ordinary == 2):
                 if user_stop:
                     stop.set()
                 await asyncio.sleep(10)
@@ -1067,17 +1073,34 @@ def test_interrupted_followup_counts_every_sent_request(monkeypatch, tmp_path, s
                              "samples": 2 if scenario == "cancellation_probe" else 1, "trace_file": str(path)}})
     report = run_virtual(monkeypatch, runner.run_suite(settings, stop_event=stop))
     result = check(report, "cancellation", "local")
-    requests = [r for r in report.requests if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+    requests = [r for r in report.requests if r.scenario in {"cancellation_probe", scenario}]
     assert [r.status for r in requests if r.sent] == ["completed", "cancelled"]
     sections = result.metrics["cancellation_results"]
     followup = sections["followup"]
     assert followup["status"] == result.status == "inconclusive"
-    assert (followup["completed"], followup["attempted"], followup["not_run"]) == (1, 2, 0)
+    if scenario == "backend_cancel":
+        assert (followup["completed"], followup["attempted"], followup["not_run"]) == (1, 1, 1)
+        assert sections["server_stopped"]["attempted"] == 1
+        probe, = result.metrics["backend_cancellation"]["probes"]
+        assert probe["request_id"] == requests[-1].id and "trace_wait" not in probe
+        assert probe["interrupted_by"] == report.abort_reason
+        assert not any(r.scenario == "backend_cancel_followup" for r in report.requests)
+    else:
+        assert (followup["completed"], followup["attempted"], followup["not_run"]) == (1, 2, 0)
     if scenario == "backend_cancel_followup":
         assert result.metrics["backend_cancellation"]["probes"][0]["followup_id"] == requests[-1].id
         assert sections["server_stopped"]["status"] == "pass"
     assert ("Stopped by you" if user_stop else "Run deadline reached") in result.summary
     assert "request budget" not in result.summary
+
+
+@pytest.mark.parametrize("limit,summary", [("stop_at", "Stopped by you"), ("max_requests", "Request budget reached")])
+def test_run_ended_after_client_cancel_before_first_followup(monkeypatch, tmp_path, limit, summary):
+    result, _ = _sweep_run(monkeypatch, tmp_path, **{limit: 5})
+    sections = result.metrics["cancellation_results"]
+    assert sections["client_cancelled"]["status"] == "pass"
+    assert sections["followup"]["reason"] == "not_run" and sections["followup"]["attempted"] == 0
+    assert result.summary.startswith(summary)
 
 
 def _panel_agrees(results):
