@@ -102,7 +102,8 @@ CLIENT_SETUP_ERROR_CODES: frozenset[str] = frozenset({API_KEY_ENV_NOT_SET, HEADE
 
 
 # --- Verdict reasons: ``CheckResult.reasons`` -------------------------------------------------
-# ``reasons[0]`` is the cause the check's final summary states; later entries are context.
+# ``reasons[0]`` is the cause that set the verdict; it matches the check's final summary wherever that
+# sentence states an established cause. Later entries are context.
 # Each code labels existing branches. A scalar param is a count, limit, duration, boolean,
 # closed-vocabulary string or a single Giraffe- or config-defined identifier of at most
 # MAX_REASON_STR_CHARS characters (never URLs, paths, exception text, server text or model
@@ -239,7 +240,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Answers: context, correctness, json (incl. request-pack overrides), cancellation, recovery.
     "requests_failed": ReasonSpec(frozenset({FAIL}), required={"phase": "str"}, optional={
         "failed": "int", "measured": "int", "strict": "bool"}, values={"phase": frozenset({
-            "context", "output_limit", "baseline", "recovery", "answers", "continuity", "drain_window", "post_removal"})}),
+            "context", "output_limit", "baseline", "recovery", "answers", "continuity", "drain_window", "post_removal",
+            "pack_serial"})}),
     "missing_judgments": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
         "scored": "int", "unscored": "int", "attempted": "int", "completed": "int", "phase": "str"},
         values={"phase": WINDOW_PHASES}),

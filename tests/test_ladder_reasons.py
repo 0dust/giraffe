@@ -434,6 +434,68 @@ def test_pack_repeat_answers_failed(monkeypatch, client):
                    sentence="answers failed the per-case correctness limit.")
 
 
+HTTP_500 = dict(status="failed", valid=False, http_status=500, error_code="http_error_status", error="HTTP 500")
+WRONG = dict(output="wrong")
+
+
+def _pack_replies(monkeypatch, client, rules, **settings):
+    """Every target's correctness check of a request-pack run, replies changed per (target, scenario, fixture)."""
+    from tests.test_runner import _pack_config
+    from tests.virtual_clock import run_virtual
+    execute = client.execute
+
+    async def changed(self, spec, **kwargs):
+        result = await execute(self, spec, **kwargs)
+        for (target, scenario, fixture), fields in rules.items():
+            if self.target.name == target and spec.scenario == scenario and fixture in spec.fixture_id:
+                for name, value in fields.items():
+                    setattr(result, name, value)
+        return result
+    monkeypatch.setattr(client, "execute", changed)
+    report = run_virtual(monkeypatch, runner.run_suite(_pack_config(**({"checks": ["correctness"], "concurrency": 1}
+                                                                        | settings))))
+    return {c.target: c for c in report.checks if c.id == "correctness"}
+
+
+def test_pack_serial_request_error_alone_is_a_request_failure(monkeypatch, client):
+    """A serial HTTP 500 fails the case although every scored answer is right: the request failure is the cause."""
+    check = _pack_replies(monkeypatch, client, {("service", "pack_control", "alpha"): HTTP_500})["service"]
+    assert check.status == "fail"
+    assert_reasons(check, "requests_failed", phase="pack_serial", sentence="One request at a time: request-pack answers failed.")
+    assert [r.code for r in check.reasons] == ["requests_failed"]
+
+
+def test_pack_serial_scored_miss_alone_is_a_correctness_failure(monkeypatch, client):
+    check = _pack_replies(monkeypatch, client, {("service", "pack_control", "beta"): WRONG})["service"]
+    assert_reasons(check, "correctness_below_limit", phase="pack_serial", sentence="One request at a time: request-pack answers failed.")
+    assert check.reasons == [rc.reason("correctness_below_limit", phase="pack_serial")]
+
+
+def test_pack_serial_request_error_and_scored_miss_name_both_request_failure_first(monkeypatch, client):
+    check = _pack_replies(monkeypatch, client, {("service", "pack_control", "alpha"): HTTP_500,
+                                                ("service", "pack_control", "beta"): WRONG})["service"]
+    assert_reasons(check, "requests_failed", phase="pack_serial", sentence="One request at a time: request-pack answers failed.")
+    assert check.reasons == [rc.reason("requests_failed", phase="pack_serial"),
+                             rc.reason("correctness_below_limit", phase="pack_serial")]
+
+
+def test_pack_repeat_request_error_alone_leaves_the_repeat_pass_unscored(monkeypatch, client):
+    """Sibling: a loaded request error never fails the repeat pass, so no request-failure reason is needed there."""
+    check = _pack_replies(monkeypatch, client, {("service", "pack_loaded", "alpha"): HTTP_500})["service"]
+    assert check.metrics["request_pack"]["loaded_status"] == "inconclusive"
+    assert_reasons(check, "missing_judgments", sentence="Some fixtures have no complete, locally scored answer.")
+
+
+def test_pack_serial_request_error_on_another_target_leaves_this_targets_miss_alone(monkeypatch, client):
+    from giraffe.models import Target
+    targets = [Target(name=name, model="local", url=f"http://localhost:{port}")
+               for name, port in (("service", 1234), ("other", 1235))]
+    checks = _pack_replies(monkeypatch, client, {("service", "pack_control", "beta"): WRONG,
+                                                 ("other", "pack_control", "alpha"): HTTP_500}, targets=targets)
+    assert checks["service"].reasons == [rc.reason("correctness_below_limit", phase="pack_serial")]
+    assert checks["other"].reasons == [rc.reason("requests_failed", phase="pack_serial")]
+
+
 # --- cancellation -------------------------------------------------------------------------------
 
 def suite(monkeypatch, client, check_id, change=None, **settings):

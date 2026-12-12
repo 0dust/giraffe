@@ -3200,8 +3200,15 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             pack = _pack_results(run, target)
             metrics["request_pack"] = pack
             if pack["control_status"] == "fail" and status != "blocked":
-                status, summary, why = ("fail", pack_verdict_text(pack, "control_fail"),
-                                        [rc.reason("correctness_below_limit", phase="pack_serial")])
+                # _pack_results' two failing predicates over its record set: a request error fails a
+                # case whatever is scored, so it leads; a scored miss follows.
+                fixtures = {spec.fixture_id for spec in run.pack_specs}
+                quiet = [r for r in all_records if r.scenario == "pack_control" and r.fixture_id in fixtures]
+                errored = any(request_outcome(r) in states.REQUEST_OUTCOME_ERRORS for r in quiet)
+                missed = any(request_outcome(r) == "ok" and r.score is False for r in quiet)
+                status, summary, why = ("fail", pack_verdict_text(pack, "control_fail"), [
+                    *([rc.reason("requests_failed", phase="pack_serial")] if errored else []),
+                    *([rc.reason("correctness_below_limit", phase="pack_serial")] if missed else [])])
             elif pack["control_status"] != "pass" and status == "pass":
                 status, summary, why = ("inconclusive", pack_verdict_text(pack, "control_incomplete"),
                                         [rc.reason("pack_coverage_incomplete", phase="serial")])
