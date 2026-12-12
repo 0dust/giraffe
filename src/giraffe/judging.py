@@ -108,6 +108,8 @@ async def judge_records(
     for record in records:
         if record.fixture_id not in by_id or not record.valid or record.status != "completed":
             continue
+        if record.forbidden_matches:
+            continue  # must_not_contain already failed the answer; a judge cannot change that.
         answer, stripped, _ = final_answer(record.output)
         record.reasoning_stripped = record.reasoning_stripped or stripped
         reason = (REASONING_WITHOUT_ANSWER if stripped and not answer.strip() else

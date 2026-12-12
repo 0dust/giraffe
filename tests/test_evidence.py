@@ -849,3 +849,25 @@ def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
                if json.loads(line).get("type") == "record"]
     assert "sent" not in written[0] and "sent" not in written[0]["record"]
     assert written[1]["sent"] is False and written[1]["record"]["sent"] is False
+
+
+def test_recovery_keeps_forbidden_text_failures_of_judge_cases(tmp_path):
+    base = record(0).model_dump(mode="json")
+    evaluation = {"messages": [], "scorer": "judge", "expected": "Bonjour", "expected_provided": True,
+                  "must_not_contain": ["PWNED"]}
+    lines = [
+        {"type": "header", "schema_version": "7", "run_id": "judged", "started_at": "2026-10-01T00:00:00+00:00",
+         "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
+        {"type": "record", "record": {**base, "id": "forbidden", "valid": True, "score": False,
+                                      "score_message": 'Forbidden text found: "PWNED".', "forbidden_matches": ["PWNED"],
+                                      "evaluation": evaluation}},
+        {"type": "record", "record": {**base, "id": "pending", "valid": True, "score": None,
+                                      "score_message": "AI judgment pending.", "forbidden_matches": [],
+                                      "evaluation": evaluation}},
+    ]
+    (tmp_path / "evidence.jsonl").write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    by_id = {row.id: row for row in recover_evidence(tmp_path, {}).requests}
+    assert by_id["forbidden"].score is False and by_id["forbidden"].forbidden_matches == ["PWNED"]
+    assert by_id["forbidden"].score_message == 'Forbidden text found: "PWNED".'
+    assert by_id["pending"].score is None and by_id["pending"].score_message is None
+    assert by_id["pending"].evaluation.must_not_contain == ["PWNED"]

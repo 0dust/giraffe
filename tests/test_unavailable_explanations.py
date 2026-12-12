@@ -1216,3 +1216,20 @@ def test_unrecorded_client_preparation_names_failed_requests_not_giraffe_version
         assert "Giraffe version" not in row["reason"] + row["action"]
     measured = summary(issue_report(client_preparation_ms=2))["metrics"]["client_preparation"]
     assert measured["value"] is not None
+
+
+def test_forbidden_only_cases_are_scored_checks_in_scoring_facts():
+    forbidding = EvaluationEvidence(messages=[], scorer="none", must_not_contain=["SECRET-FORBIDDEN"])
+    truncated = scoring_record(evaluation=forbidding, judgement=None, score_message=TRUNCATED_ANSWER)
+    facts = scoring_facts(truncated)
+    assert facts["forbidden"] is True and "SECRET-" not in json.dumps(facts)
+    row = scoring_gap(scoring_context([truncated, truncated]), "correctness")
+    assert "cut off" in row.reason and "no expected" not in row.reason
+    dropped = truncated.model_copy(update={"evaluation": None, "workload": {"_scoring": facts}})
+    assert scoring_gap(SimpleNamespace(good=[dropped, dropped], config={}, run_stop=None), "correctness") == row
+    plain = scoring_record(evaluation=EvaluationEvidence(messages=[], scorer="none"), judgement=None,
+                           score_message="No semantic scorer.")
+    assert scoring_facts(plain)["forbidden"] is False
+    assert "no expected" in scoring_gap(scoring_context([plain, plain]), "correctness").reason
+    assert scoring_facts(truncated.model_copy(update={"evaluation": None, "workload": {
+        "_scoring": {**facts, "forbidden": "yes"}}}))["forbidden"] is False

@@ -234,8 +234,13 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
                 "contains": "Case-sensitive text after normalizing whitespace, with alphanumeric boundaries; does not validate the full answer. Preview warns when expected text occurs in the case messages.",
                 "json": "JSON schema validation and, when supplied, structural equality to the complete expected JSON value; numeric representations compare equally, booleans remain distinct.",
                 "judge": "Reference-answer AI correctness after traffic, excluding inline reasoning, reasoning-only outputs and truncated answers; complete panel strict majority, ties/errors unscored.",
-                "none": "Traffic only; never counts as correct or qualifies full-pack correct capacity.",
+                "none": "Traffic only; never counts as correct or qualifies full-pack correct capacity, unless the case sets must_not_contain.",
             },
+            "must_not_contain": ("Optional list of texts the final answer must not contain, with any scorer except tool and label. "
+                                 "Case-insensitive after normalizing whitespace; a match joins neighbouring characters only when both are "
+                                 "ASCII letters or digits. A match fails the case before the scorer runs, and AI judges skip it. "
+                                 "With scorer none it is the only check; a clean answer cut off at the output cap is unscored. "
+                                 "exact/contains cases whose expected answer contains a listed text are rejected."),
             "input_retention_notice": INPUT_RETENTION_NOTICE,
         },
     }

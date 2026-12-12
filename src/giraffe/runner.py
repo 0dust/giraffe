@@ -2583,7 +2583,7 @@ def _pack_results(run: _Run, target: Target) -> dict:
         if preparation_reason and case["loaded"]["status"] == "pass":
             case["loaded"].update(status="inconclusive", reason=preparation_reason)
     coverage = bool(cases) and all(case["quiet"]["scored"] >= 1 for case in cases)
-    all_scored = all(spec.scorer != "none" for spec in run.pack_specs)
+    all_scored = all(spec.answer_checked for spec in run.pack_specs)
     control_status = ("fail" if any(case["quiet"]["status"] == "fail" for case in cases)
                       else "pass" if coverage and all_scored
                           and all(case["quiet"]["status"] == "pass" for case in cases) else "inconclusive")
@@ -2857,7 +2857,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             elif check_id == "context" and rejected:
                 status, summary = "inconclusive", ("server rejected a context prompt without calibrated size evidence below the safety margin "
                                                    "(70% estimated, 85% server-reported); the declared context_limit remains unverified.")
-            elif check_id == "correctness" and run.pack_specs and any(spec.scorer == "none" for spec in run.pack_specs):
+            elif check_id == "correctness" and run.pack_specs and not all(spec.answer_checked for spec in run.pack_specs):
                 metrics["reason_code"] = "scoring_disabled"
                 status, summary = "inconclusive", "Some request-pack cases have scoring disabled; answer correctness cannot be established."
             elif metrics["completed"] != metrics["attempted"] or metrics["scored"] < metrics["completed"] or not metrics["scored"]:
@@ -3429,10 +3429,12 @@ def _verdict_summary(check, config, records, budget, engine=None):
                 f"{row['fixture_id']} ({row['failed']}/{row['scored']})" for row in failures) + "."
     if check.status == "fail" or answer_failed:
         mismatch = next((r for r in records if r.score is False and r.evaluation
-                         and r.evaluation.expected_provided), None)
+                         and (r.forbidden_matches or r.evaluation.expected_provided)), None)
         if mismatch:
-            from .fixtures import excerpt_lines, record_answer_difference
-            difference = record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected)[0]
+            from .fixtures import excerpt_lines, forbidden_message, record_answer_difference
+            # A forbidden-text failure never compared the expected answer, so it has no diff to show.
+            difference = (" " + forbidden_message(mismatch) if mismatch.forbidden_matches else
+                          record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected)[0])
             if check.detail is not None:
                 check.detail = (check.detail + "\n" + excerpt_lines(difference)).strip()
             else:

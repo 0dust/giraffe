@@ -23,8 +23,15 @@ def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
 
 
+FORBIDDEN_KIND = "contained forbidden text"
+
+
 def miss_kind(record) -> str:
     """Why one scored answer was wrong, in a user's words (never a server fault)."""
+    if record.forbidden_matches:
+        # Configured texts are not repeated here; the request evidence names them.
+        return (f"{FORBIDDEN_KIND} (cut off at the output cap)" if record.finish_reason == "length"
+                else FORBIDDEN_KIND)
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
     evaluation = record.evaluation
@@ -297,6 +304,9 @@ def _model_step(check_id: str, rows: list[dict]) -> str:
     if kinds == {"refused"}:
         step = (f"check the model's chat template and system prompt for {fixtures}, or use a model "
                 "that follows its instruction")
+    elif kinds == {FORBIDDEN_KIND}:
+        step = (f"review the answers to {fixtures}: they contain text the case forbids, so the model may have "
+                "followed injected instructions; use a model or system prompt that resists them")
     elif kinds == {"kept going past the expected answer"}:
         step = f"use a model that follows the length instruction in {fixtures}"
     elif kinds == {"stopped early"}:
