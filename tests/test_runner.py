@@ -1255,7 +1255,7 @@ def test_misses_confined_to_the_baseline_never_blame_the_model_regardless_of_the
         assert result.status == "fail"
         assert result.metrics["answer_verdict"]["kind"] == "baseline"
         assert_reasons(result, "correctness_below_limit", sentence="only before any", answer_kind="baseline",
-                       phase="after_cancellation" if check_id == "cancellation" else "recovery")
+                       phase="baseline")
         assert "regardless" not in result.summary and "about as often" not in result.summary
         assert "only before any" in result.summary
 
