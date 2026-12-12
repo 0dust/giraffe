@@ -52,7 +52,16 @@ def report(requests, checks=None, retention="failures"):
     (b'{"message":"upstream unavailable"}', None, "upstream unavailable"),
     (b'"plain JSON string"', None, "plain JSON string"),
     (b'{"code":500,"data":{"error":"nested"}}', None, None),
-    (b'[{"error":"list"}]', None, None),
+    (b'[{"error":{"message":"Gemini quota exceeded"}}]', None, "Gemini quota exceeded"),  # Gemini
+    (b'[{"error":"one"},{"error":"two"}]', None, None),
+    (b'{"statusCode":400,"message":"model qwen not loaded","error":"Bad Request"}', None,
+     "model qwen not loaded"),  # NestJS / Spring
+    (b'{"error":{"message":"dict message"},"message":"top level"}', None, "dict message"),
+    (b'data: {"error":{"message":"first"}}\n\ndata: [DONE]\n\n', None, "first"),
+    (b'event: error\ndata: {"detail":[{"msg":"Field required","input":"PROMPT"}]}\n\n', None, "Field required"),
+    (b'event: error\ndata: PROMPT as plain text\n\n', None, None),
+    ("model \u202eloaded\u2066 not\u200b found".encode(), "text/plain", "model loaded not found"),
+    (b'{"error":"bad \\ud83d surrogate"}', None, "bad \ufffd surrogate"),
     (b'{"error": "unterminated', None, None),
     (b'\xef\xbb\xbf{"detail":[{"msg":"Field required","input":"echo"}]}', None, "Field required"),
     (b'data: {"error":{"message":"stream setup failed"}}', None, "stream setup failed"),
@@ -90,6 +99,36 @@ def test_credentials_and_masked_keys_are_redacted(text):
         assert secret not in message
 
 
+@pytest.mark.parametrize("text,expected", [
+    ("Invalid api key: please check", "Invalid api key: please check"),
+    ("Token: expired", "Token: expired"),
+    ("Authentication Error, API Key = sk-...wxyz", "Authentication Error, [redacted]"),
+    ("Key Hash (Token)=0123456789abcdef", "[redacted]"),
+])
+def test_labelled_keys_need_a_credential_length_value(text, expected):
+    assert server_error_message(text.encode(), "text/plain") == expected
+
+
+def test_huge_json_message_is_bounded_before_redaction():
+    secret = "Zq9-straddling-credential-value"
+    body = json.dumps({"error": "x " * 4090 + secret + " tail" * 1_000_000}).encode()
+    message = server_error_message(body, None, secrets=[secret])
+    assert len(message) == MAX_SERVER_MESSAGE_CHARS and "Zq9" not in message
+
+
+def test_sent_credentials_are_redacted_bare_after_any_scheme_and_percent_encoded():
+    from giraffe.client import _credential_values
+
+    target = Target(name="local", url="http://server", model="m", headers_env={"X-Custom-Auth": "CUSTOM_AUTH"})
+    values = _credential_values(target, httpx.Headers({"Authorization": "Basic dXNlcjpwYXNz/w==",
+                                                      "X-Custom-Auth": "Api-Key q9 custom/secret+value"}))
+    assert {"dXNlcjpwYXNz/w==", "dXNlcjpwYXNz%2Fw%3D%3D", "q9 custom/secret+value"} <= set(values)
+    assert "Accept" not in " ".join(values)
+    message = server_error_message(b'{"error":"bad token dXNlcjpwYXNz%2Fw%3D%3D for dXNlcjpwYXNz/w=="}', None,
+                                   secrets=values)
+    assert message == "bad token [redacted] for [redacted]"
+
+
 def test_exact_sent_credentials_without_known_prefix_are_redacted():
     message = server_error_message(b'{"error":"key Zq9-custom-credential-77 is not allowed"}', None,
                                    secrets=["Zq9-custom-credential-77"])
@@ -125,6 +164,21 @@ def test_non_2xx_keeps_status_error_and_adds_sanitized_message(monkeypatch):
     assert (result.status, result.error, result.error_code) == ("failed", "HTTP 500", rc.HTTP_ERROR_STATUS)
     assert result.server_message == f"{TESTER_MESSAGE} (key [redacted])"
     assert "Zq9-target-api-key-777" not in result.model_dump_json()
+
+
+def test_headers_env_credential_echoed_by_the_server_is_redacted(monkeypatch):
+    monkeypatch.setenv("CUSTOM_AUTH", "Zq9customHeaderValue42")
+    mock_http(monkeypatch, lambda request: httpx.Response(403, json={
+        "error": f"header {request.headers['X-Custom-Auth']} is not allowed"}))
+    target = Target(name="local", url="http://server", model="m", headers_env={"X-Custom-Auth": "CUSTOM_AUTH"})
+
+    async def scenario():
+        async with LLMClient(target, RunConfig(targets=[target], stream=False)) as client:
+            return await client.execute(RequestSpec(fixture_id="short", scenario="initial", check_ids=["access"],
+                                                    messages=[{"role": "user", "content": "Say OK"}]))
+
+    result = run_virtual(monkeypatch, scenario())
+    assert result.server_message == "header [redacted] is not allowed"
 
 
 def test_identity_request_never_carries_a_message(monkeypatch):
@@ -243,6 +297,9 @@ def test_lines_select_failed_evidence_of_non_passing_checks_and_dedupe():
         "Server said (HTTP 500): model failed to load ×2", "Server said (HTTP 503): CUDA out of memory",
         "Server said (HTTP 500): distinct 0", "2 more server messages in the request evidence."]
     assert server_error_lines(report(rows, [checks[1]])) == {}
+    # One failing check among a record's checks selects it.
+    assert server_error_lines(report([record(check_ids=["serving", "access"])], checks))["local"]["entries"][0][
+        "message"] == "model failed to load"
     assert server_error_lines(report([record(server_message=None)])) == {}
 
 
@@ -265,13 +322,13 @@ def test_cold_start_readiness_failure_shows_the_server_message(monkeypatch):
     assert server_error_text(server_error_lines(result)["local"]) == [f"Server said (HTTP 500): {TESTER_MESSAGE}"]
 
 
-def access_failure(monkeypatch, tmp_path, retention="failures"):
+def access_failure(monkeypatch, tmp_path, retention="failures", body=None):
     """The alpha tester's case: Ollama answers every inference with HTTP 500 and its own error text."""
     from giraffe.reporting import write_report
     from giraffe.runner import run_suite
 
     mock_http(monkeypatch, lambda request: httpx.Response(404) if request.method == "GET"
-              else httpx.Response(500, json={"error": TESTER_MESSAGE}))
+              else httpx.Response(500, content=body) if body else httpx.Response(500, json={"error": TESTER_MESSAGE}))
     target = Target(name="local", url="http://server", model="qwen3")
     config = RunConfig(targets=[target], checks=["access"], retention=retention, stream=False, metrics=False,
                        max_duration_seconds=10, request_timeout_seconds=2)
@@ -322,6 +379,27 @@ def test_json_output_of_a_failed_run_never_carries_the_message(tmp_path, monkeyp
                  "--json", "--output", str(tmp_path / "cli")]) != 0
     captured = capsys.readouterr()
     assert json.loads(captured.out)["outcome"] and TESTER_MESSAGE not in captured.out
+
+
+def test_targets_are_selected_independently():
+    rows = [record(0), record(1, target="other", server_message="behind a passing check")]
+    checks = [CheckResult(id="access", target="local", title="Access", status="fail", summary="failed"),
+              CheckResult(id="access", target="other", title="Access", status="pass", summary="ok"),
+              CheckResult(id="serving", target="other", title="Serving", status="fail", summary="failed")]
+    assert list(server_error_lines(report(rows, checks))) == ["local"]
+
+
+def test_surrogate_message_survives_report_terminal_and_web_response(tmp_path, monkeypatch, capsys):
+    from giraffe.preflight import PreflightError
+    from giraffe.terminal_summary import print_run_summary
+    from giraffe.web import ConnectionTestFailed
+
+    saved, path = access_failure(monkeypatch, tmp_path, body=b'{"error":"bad \\ud83d byte"}')
+    assert any(row.server_message == "bad \ufffd byte" for row in saved.requests)
+    print_run_summary(saved, path, None)
+    assert "Server said (HTTP 500): bad \ufffd byte" in capsys.readouterr().out
+    response = ConnectionTestFailed(PreflightError("HTTP 500", server_message=saved.requests[0].server_message)).response()
+    assert json.loads(response.body)["server_message"] == "bad \ufffd byte"
 
 
 def test_retention_none_run_shows_and_saves_no_message(tmp_path, monkeypatch, capsys):

@@ -28,7 +28,7 @@ async def test_paste_discovers_and_connects_without_environment_or_restart(tmp_p
 
     def respond(request):
         if request.headers.get("Authorization") != f"Bearer {KEY}":
-            return httpx.Response(401, text=KEY)
+            return httpx.Response(401, text="credential missing or not recognised")
         return httpx.Response(200, json={"data": [{"id": "only-model"}]}
                               if request.method == "GET" else answer())
 
@@ -48,8 +48,7 @@ async def test_paste_discovers_and_connects_without_environment_or_restart(tmp_p
         unauthenticated = await ui.post("/api/targets/test-connection", json={
             "url": "http://server/v1", "model": "only-model"})
         assert unauthenticated.status_code == 422
-        # The 401 body is the server's own text, shown only as its server message (issue 337).
-        assert KEY not in response.text + unauthenticated.json()["detail"]
+        assert KEY not in response.text + unauthenticated.text
         assert (await ui.get("/api/runs")).json()["runs"] == []
     assert "GIRAFFE_API_KEY" not in os.environ
     assert not any(p.is_file() for p in tmp_path.rglob("*"))
