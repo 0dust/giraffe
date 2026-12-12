@@ -1266,6 +1266,7 @@ def measurements(run, target, settings, point, records, shape):
     # Any cancellation makes load evidence inconclusive, including intentional stops.
     cancelled = [r for r in rows if r.status == "cancelled"]
     scored = [r for r in valid if r.score is not None]
+    forbidden = Counter(r.fixture_id for r in scored if r.forbidden_matches)
     offers = [o for o in point.get("offers", []) if o["shape"] == shape]
     local = sum(o.get("outcome") == "dropped_local" for o in offers)
     late = sum(o.get("outcome") == "dropped_late" for o in offers)
@@ -1388,7 +1389,8 @@ def measurements(run, target, settings, point, records, shape):
         # Per-fixture scoring evidence, used to attribute wrong answers whatever the condition's status.
         fixtures=[{"fixture": f, "scored": sum(r.fixture_id == f for r in scored),
                    "wrong": sum(r.fixture_id == f and r.score is False for r in scored),
-                   "refused": sum(r.fixture_id == f and _refused_miss(r) for r in scored)}
+                   "refused": sum(r.fixture_id == f and _refused_miss(r) for r in scored),
+                   **({"forbidden": forbidden[f]} if forbidden[f] else {})}
                   for f in sorted({r.fixture_id for r in scored}, key=lambda f: (f is None, str(f)))],
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100
@@ -1892,10 +1894,6 @@ async def execute(run, target, client):
         "context_note": "Unknown endpoint context limits are not inferred from client Context length settings.",
     }
     run.observations[target.name]["load_test"] = observation
-    if run.config.custom_fixtures:
-        from giraffe.fixtures import load_custom_fixtures
-
-        run.load_custom_specs = load_custom_fixtures(run.config.custom_fixtures)
     cache = {}
     for point in points:
         for phase in ("baseline", "probe") if point["type"] == "interference" else (None,):
@@ -2442,6 +2440,20 @@ def _cause_remedy(run, target, code, members, detail, attribution):
                 if run.config.retention == "none"
                 else "Review the recorded responses in the affected conditions for the model's refusal messages."
             )
+        # The comparison above may name only the baseline. Report hits from the actual
+        # failing conditions and only for the fixtures assigned to this cause.
+        affected = [row for point in members for group in point.get("groups", [])
+                    for row in group.get("fixtures", [])
+                    if attribution[id(point)].get(row["fixture"])
+                    and attribution[id(point)][row["fixture"]].kind == detail]
+        forbidden = sum(row.get("forbidden", 0) for row in affected)
+        if forbidden:
+            wrong = sum(row["wrong"] for row in affected)
+            cause += f"; forbidden text appeared in {forbidden} of {wrong} wrong answers in the affected conditions"
+            step = ("Review the matched must_not_contain terms and rerun with response retention to inspect the replies."
+                    if run.config.retention == "none" else
+                    "Check the matched must_not_contain terms against the prompt and each affected reply.")
+            remedy = step if forbidden == wrong else f"{remedy} {step}"
     if code == "budget_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
         minimum, unknown = _minimum_request_budget(run)
         if unknown == "schedule_overflow":

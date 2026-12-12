@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import logging
 import math
@@ -16,7 +15,6 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Iterable
 
@@ -30,7 +28,7 @@ from . import __version__
 from .client import LLMClient, no_response_failure
 from .conditions import condition_aggregate, condition_for, request_status, scheduled_multi_user_window
 from .deployment import fixture_hash
-from .fixtures import (FIXTURE_VERSION, custom_fixtures_used, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
+from .fixtures import (FIXTURE_VERSION, custom_fixtures_used, builtin_fixtures as _builtin_fixtures, custom_fixture_snapshot,
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
 from .check_verdicts import (CONTROL_SCENARIOS, access_remedy, answer_attribution, forbidden_fixtures, forbidden_sentence, forbidden_step, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
@@ -401,6 +399,10 @@ class _Run:
         self.stop = stop_event or asyncio.Event()
         self.start = clock.monotonic()
         self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
+        self.load_custom_specs: list[RequestSpec] = []
+        self.custom_sha256: str | None = None
+        if custom_fixtures_used(config):
+            self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
         self.ceiling_constrains_pool = config.concurrency is not None and peak["peak"] > config.concurrency
@@ -3699,12 +3701,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     fixtures = builtin_fixtures(config)
     fixtures = {key: [value] if isinstance(value, RequestSpec) else list(value)
                 for key, value in fixtures.items()}
-    custom_hash = None
-    if custom_fixtures_used(config):
-        custom = load_custom_fixtures(config.custom_fixtures)
-        if set(config.checks) & {"correctness", "scale_down"}:
-            fixtures["correctness"].extend(custom)
-        custom_hash = hashlib.sha256(Path(config.custom_fixtures).read_bytes()).hexdigest()
+    if run.load_custom_specs and set(config.checks) & {"correctness", "scale_down"}:
+        fixtures["correctness"].extend(run.load_custom_specs)
     if "scale_down" in config.checks:
         from .scale_down import resolve_fixtures
         resolve_fixtures(config.scale_down, fixtures)
@@ -3981,7 +3979,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                 "default_check_limits": {name: public_config.default_limit_fields(name) for name in public_config.checks},
                 "effective_initial": public_config.effective_initial(),
                 "fixture_pack": {"version": FIXTURE_VERSION, "custom": config.custom_fixtures,
-                                 "custom_sha256": custom_hash,
+                                 "custom_sha256": run.custom_sha256,
                                  "builtin_sha256": (None if run.pack_specs and set(config.checks) <= {"load", "correctness"}
                                                     else fixture_hash(fixture_values)),
                                  "workload_fixture_sha256": fixture_hash(workload_identity), **shared_workload_hash},

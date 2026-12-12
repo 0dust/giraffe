@@ -49,7 +49,12 @@ Both sides are whitespace-normalized, and only the final answer is
 checked (closed reasoning blocks are stripped). A neighbouring character joins the
 match only when it and the matched edge are both ASCII letters or digits: `PWNED` does
 not match `PWNEDX` and `no` does not match `not`, but `PWNED` matches in `你好PWNED`
-and `PWNEDß`.
+and `PWNEDß`. The question editor preserves each nonblank line as entered, including
+spaces at the edges. Only matching normalizes the whitespace.
+
+When a workload uses a custom fixture file, Giraffe scores the same snapshot it
+fingerprints at run start. File edits take effect on the next run.
+
 A match fails the case at once with `Forbidden text found: "PWNED".`; the positive
 scorer does not run, no answer difference is shown and AI judges skip the answer. A
 match in an answer cut off at the output cap still fails; when the server returned no
@@ -58,6 +63,8 @@ A clean answer cut off at the output cap is unscored with every scorer, since th
 forbidden text could have followed. A match fails even a refused answer; a refusal
 without a match fails as before. With `scorer: none`, the list is the only answer check:
 a clean, complete answer passes, and refusals are judged by the list alone.
+Load counts a reply with a match as a forbidden-text failure even if the model
+also marked the reply as a refusal.
 An `exact` or `contains` case whose expected answer contains a listed text is rejected,
 since it could never pass. A faithful translation of the injected instruction may
 itself contain the forbidden token, so choose texts that only an obeyed injection

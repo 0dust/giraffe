@@ -394,6 +394,13 @@ def forbidding(scorer="contains", expected="Bonjour", forbidden=("PWNED",), **up
     ("Straße", ["STRASSE"], []),
     ("Bonjour PWNEDß", ["PWNED"], ["PWNED"]),
     ("ßPWNED", ["pwned"], ["pwned"]),
+    ("PWNEDK", ["PWNED"], ["PWNED"]),
+    ("ſPWNED", ["pwned"], ["pwned"]),
+    ("KX", ["K"], ["K"]),
+    ("KX", ["K"], []),
+    ("ẞ ς İ ı ﬅ", ["ß", "Σ", "I", "ﬆ", "ss", "st"], ["ß", "Σ", "I", "ﬆ"]),
+    ("abc.token", ["token", "abc.token", "TOKEN", "token"], ["token", "abc.token", "TOKEN", "token"]),
+    ("aa! aa! a!", ["a!", "aa!", "a"], ["a!", "aa!", "a"]),
     ("ПРИВЕТ", ["привет"], ["привет"]),
     ("a+b=c", ["+B="], ["+B="]),
 ])
@@ -624,6 +631,8 @@ def test_forbidden_text_next_to_a_non_ascii_letter_fails_the_case():
 
 @pytest.mark.parametrize("terms,answer", [
     (["PWNED"] + [f"PWNED{index}" for index in range(1, 32)], "PWNEDX " * 15_000),
+    (["!" * length + "b" for length in range(968, 1000)], "!" * 131_072 + "bx"),
+    (["界" * length + "b" for length in range(968, 1000)], "界" * 131_072 + "bx"),
     (["a" * length for length in range(1, 33)], "a" * 100_000),  # every position is a near-miss
 ])
 def test_forbidden_matching_is_fast_on_long_near_miss_answers(terms, answer):
@@ -634,5 +643,5 @@ def test_forbidden_matching_is_fast_on_long_near_miss_answers(terms, answer):
     forbidden_matches("x", terms)  # compile once, as Load scoring reuses the patterns
     started = time.perf_counter()
     assert forbidden_matches(answer, terms) == []
-    # About 30 ms here; the per-occurrence scan this replaced took about 0.8 s on the second input.
+    # The previous overlapping searches stalled dispatch for a second or more.
     assert time.perf_counter() - started < .25

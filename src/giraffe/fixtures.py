@@ -13,8 +13,9 @@ import json
 import os
 import re
 import unicodedata
-from collections import Counter
+from collections import Counter, deque
 from pathlib import Path
+from string import ascii_letters, digits
 from typing import Any
 
 from jsonschema import SchemaError, ValidationError
@@ -394,15 +395,51 @@ def _contains(actual: str, expected: str) -> bool:
     return False
 
 
-@functools.lru_cache(maxsize=256)
-def _forbidden_patterns(forbidden: tuple[str, ...]) -> tuple[re.Pattern, ...]:
-    """One compiled pattern per term; Load scoring reuses them instead of recompiling per answer."""
-    def pattern(term: str) -> re.Pattern:
+_ASCII_WORD = frozenset(ascii_letters + digits)
+
+
+def _case_key(char: str) -> str:
+    # A fold is one trie key per input character, so ß matches ẞ but never two separate s's.
+    # Python's Unicode ignore-case matching groups both dotted and dotless I with i.
+    return "i" if char in "İı" else char.casefold()
+
+
+@functools.lru_cache(maxsize=4)
+def _forbidden_patterns(
+    forbidden: tuple[str, ...],
+) -> tuple[list[dict[str, int]], list[int], list[list[tuple[int, int]]]]:
+    """Build an Aho-Corasick trie so overlapping prefixes cost one pass over the reply.
+
+    Cache only a few recent lists. Each can have up to 32,000 characters.
+    """
+    edges: list[dict[str, int]] = [{}]
+    fallback = [0]
+    matches: list[list[tuple[int, int]]] = [[]]
+    for index, term in enumerate(forbidden):
         needle = _normalized(term)
-        left = r"(?<![A-Za-z0-9])" if needle[:1].isascii() and needle[:1].isalnum() else ""
-        right = r"(?![A-Za-z0-9])" if needle[-1:].isascii() and needle[-1:].isalnum() else ""
-        return re.compile(left + re.escape(needle) + right, re.IGNORECASE)
-    return tuple(pattern(term) for term in forbidden)
+        state = 0
+        for char in needle:
+            key = _case_key(char)
+            if key not in edges[state]:
+                edges[state][key] = len(edges)
+                edges.append({})
+                fallback.append(0)
+                matches.append([])
+            state = edges[state][key]
+        matches[state].append((index, len(needle)))
+
+    # Link each prefix to its longest proper suffix that is also a prefix.
+    pending = deque(edges[0].values())
+    while pending:
+        state = pending.popleft()
+        for key, child in edges[state].items():
+            suffix = fallback[state]
+            while suffix and key not in edges[suffix]:
+                suffix = fallback[suffix]
+            fallback[child] = edges[suffix].get(key, 0)
+            matches[child].extend(matches[fallback[child]])
+            pending.append(child)
+    return edges, fallback, matches
 
 
 def forbidden_matches(answer: str, forbidden: list[str]) -> list[str]:
@@ -415,8 +452,24 @@ def forbidden_matches(answer: str, forbidden: list[str]) -> list[str]:
     since a missed match would be a silent pass.
     """
     text = _normalized(answer)
-    return [term for term, pattern in zip(forbidden, _forbidden_patterns(tuple(forbidden)), strict=True)
-            if pattern.search(text)]
+    edges, fallback, matches = _forbidden_patterns(tuple(forbidden))
+    found = set()
+    state = 0
+    for end, char in enumerate(text, 1):
+        key = _case_key(char)
+        while state and key not in edges[state]:
+            state = fallback[state]
+        state = edges[state].get(key, 0)
+        if not matches[state] or (char in _ASCII_WORD and end < len(text) and text[end] in _ASCII_WORD):
+            continue
+        for index, length in matches[state]:
+            start = end - length
+            if start and text[start - 1] in _ASCII_WORD and text[start] in _ASCII_WORD:
+                continue
+            found.add(index)
+        if len(found) == len(forbidden):
+            break
+    return [term for index, term in enumerate(forbidden) if index in found]
 
 
 FORBIDDEN_FOUND = "Forbidden text found:"
@@ -1115,7 +1168,11 @@ def custom_fixtures_used(config: RunConfig) -> bool:
 
 
 def load_custom_fixtures(path: str) -> list[RequestSpec]:
-    """Read a local JSON list of RequestSpec objects with convenient defaults.
+    return custom_fixture_snapshot(path)[0]
+
+
+def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
+    """Read and fingerprint a single snapshot of the custom JSON request list.
 
     Required fields are fixture_id, messages and scorer. Exact/contains scorers
     require a non-empty string expected answer; JSON requires an inline schema.
@@ -1124,7 +1181,8 @@ def load_custom_fixtures(path: str) -> list[RequestSpec]:
     Explicit request token budgets and timeouts are independent of suite defaults.
     """
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = Path(path).read_bytes()
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Cannot read custom fixtures {path!r}: {error}") from error
     if not isinstance(data, list) or not data:
@@ -1172,4 +1230,4 @@ def load_custom_fixtures(path: str) -> list[RequestSpec]:
             fixtures.append(spec)
         except (ValueError, TypeError, SchemaError, ModelValidationError) as error:
             raise ValueError(f"Custom fixture {index}: {error}") from error
-    return fixtures
+    return fixtures, hashlib.sha256(raw).hexdigest()

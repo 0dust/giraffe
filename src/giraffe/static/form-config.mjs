@@ -504,11 +504,10 @@ export function datasetCaseFromValues(previous, values) {
   } else if (item.scorer !== 'none') item.expected = expected;
   const rubric = String(values.get('example_rubric') || '').trim();
   if (item.scorer === 'judge' && rubric) item.rubric = rubric;
-  const forbiddenText = String(values.get('example_must_not_contain') || '').replace(/\r\n?/g, '\n');
-  // An untouched field keeps the saved texts exactly, so saving changes neither the assertion nor its fingerprint.
-  const unchanged = previous?.must_not_contain && forbiddenText === previous.must_not_contain.join('\n');
-  const forbidden = unchanged ? structuredClone(previous.must_not_contain)
-    : forbiddenText.split('\n').map(text => text.trim()).filter(Boolean);
+  // Keep each nonblank line verbatim, even when a different term changes. Match Python's
+  // whitespace set here since JavaScript trim() would discard a literal U+FEFF.
+  const forbidden = String(values.get('example_must_not_contain') || '').split(/\r\n?|\n/)
+    .filter(text => /[^\p{White_Space}\u001c-\u001f]/u.test(text));
   if (forbidden.length) item.must_not_contain = forbidden;
   else delete item.must_not_contain;
   item.weight = numeric(values.get('example_weight'), 'Example weight');
