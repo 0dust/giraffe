@@ -30,7 +30,7 @@ def test_cleanup_preserves_unrecovered_crash_evidence(tmp_path, summary):
         "id": directory.name, "run_id": directory.name, "state": "running",
         "started_at": "2020-01-01T00:00:00Z", "heartbeat_at": "2020-01-01T00:00:00Z",
         "owner_host": socket.gethostname(), "owner_pid": 2147483647}))
-    (directory / "evidence.jsonl").write_text('{"type":"header","schema_version":"7"}\n')
+    (directory / "evidence.jsonl").write_text('{"type":"header","schema_version":"8"}\n')
     if summary:
         (directory / "summary.json").write_text('{}')
     assert not cleanup_plan(tmp_path, keep_latest=0)["candidates"]
@@ -49,7 +49,7 @@ def test_cleanup_rechecks_journal_protection_after_preview(tmp_path):
     (directory / ".web.json").write_text(json.dumps({
         "id": directory.name, "run_id": directory.name, "state": "interrupted",
         "started_at": "2020-01-01T00:00:00Z"}))
-    (directory / "evidence.jsonl").write_text('{"type":"header","schema_version":"7"}\n')
+    (directory / "evidence.jsonl").write_text('{"type":"header","schema_version":"8"}\n')
     assert not apply_cleanup(tmp_path, [directory.name], keep_latest=0)["deleted"]
 
 

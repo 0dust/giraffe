@@ -818,7 +818,7 @@ def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
     base = record(0).model_dump(mode="json")
     base.pop("sent", None)
     lines = [
-        {"type": "header", "schema_version": "7", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
+        {"type": "header", "schema_version": "8", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
          "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
         {"type": "record", "record": {**base, "id": "legacy-missing", "http_status": 200, "valid": True}},
         {"type": "record", "sent": None, "record": {**base, "id": "envelope-null"}},

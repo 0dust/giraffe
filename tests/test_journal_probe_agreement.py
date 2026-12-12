@@ -32,9 +32,9 @@ CASES = {
     "truncated_header": lambda h, r: h[:20],
     "record_only": lambda h, r: r + "\n",
     "empty": lambda h, r: "",
-    "older_schema_header": lambda h, r: h.replace('"schema_version":"7"', '"schema_version":"6"') + "\n" + r + "\n",
-    "header_without_schema": lambda h, r: h.replace('"schema_version":"7",', "") + "\n" + r + "\n",
-    "invalid_header_then_record": lambda h, r: '{"type":"header","schema_version":"7","manifest":"x"}\n' + r + "\n",
+    "older_schema_header": lambda h, r: h.replace('"schema_version":"8"', '"schema_version":"7"') + "\n" + r + "\n",
+    "header_without_schema": lambda h, r: h.replace('"schema_version":"8",', "") + "\n" + r + "\n",
+    "invalid_header_then_record": lambda h, r: '{"type":"header","schema_version":"8","manifest":"x"}\n' + r + "\n",
     "record_then_header": lambda h, r: r + "\n" + h + "\n",
 }
 # Only a journal that starts with a current-schema header is usable as a whole.
@@ -58,5 +58,5 @@ def test_writer_header_carries_the_report_schema(tmp_path):
     from giraffe.models import CURRENT_SCHEMA
 
     header, record = lines(tmp_path)
-    assert '"schema_version":"7"' in header and json.loads(header)["schema_version"] == CURRENT_SCHEMA == "7"
+    assert '"schema_version":"8"' in header and json.loads(header)["schema_version"] == CURRENT_SCHEMA == "8"
     assert json.loads(record)["type"] == "record"

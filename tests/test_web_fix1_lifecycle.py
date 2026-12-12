@@ -12,7 +12,7 @@ from tests.test_web import browser, config, finished, report, start, successful_
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 # An intact (recoverable) journal starts with a header line; an empty one is not (#8).
-INTACT_JOURNAL = '{"type":"header","schema_version":"7"}\n'
+INTACT_JOURNAL = '{"type":"header","schema_version":"8"}\n'
 
 
 @pytest.mark.parametrize("boundary,expected_requests", [("before_dispatch", 1), ("in_flight", 2)])
