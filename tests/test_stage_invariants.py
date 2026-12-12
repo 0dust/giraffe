@@ -56,8 +56,12 @@ def _value(summary, key):
 
 
 def assert_stage_invariants(value, *, partial=False):
-    """I1–I8 for every target and cohort; ``partial`` keeps I1–I4 (I8)."""
+    """I1–I8 for every target and cohort; ``partial`` keeps I1–I4 (I8).
+
+    Returns how I5 treated each stage window: ``(window id, outcome)``.
+    """
     observations = value.observations.get("targets", {})
+    outcomes = []
     for name in dict.fromkeys(r.target for r in value.requests if r.identity is None):
         target = build_performance(value, target=name)["targets"][0]
         rows = observations.get(name, {}).get("schedule_transitions", [])
@@ -118,7 +122,7 @@ def assert_stage_invariants(value, *, partial=False):
                         assert ratio is None
                     else:
                         assert ratio == pytest.approx(rate / own, rel=1e-9)
-                _assert_load_table(value, name, window, summary, population)
+                outcomes.append((window["id"], _assert_load_table(value, name, window, summary, population)))
             # I3: disjoint populations; each record naming a present stage is in exactly that stage.
             for left in members:
                 for right in members:
@@ -133,31 +137,49 @@ def assert_stage_invariants(value, *, partial=False):
                     assert inside == [], (records[number].id, inside)
     if not partial:
         _assert_round_trip(value)
+    return outcomes
 
 
 def _assert_load_table(value, name, window, summary, population):
     """I5: load stages agree with the load table; ledgers equal the check's."""
     checks = {c.id: c.metrics for c in value.checks if c.target == name}
-    points = [p for p in checks.get("load", {}).get("points", []) if str(p.get("id")) == str(window["stage_id"])]
+    load_points = checks.get("load", {}).get("points", [])
+    points = [p for p in load_points if str(p.get("id")) == str(window["stage_id"])]
     drops = summary["metrics"]["drops"]["value"]
     if points:
         point, = points
+        assert point.get("pattern") != "interference" and not point.get("interference")
         assert drops == [{key: point.get(key) for key in LEDGER}]
         shapes = {(r.load_point or {}).get("shape") for r in population}
         groups = [g for g in point.get("groups", []) if g.get("shape") in shapes]
         all_valid = population and all(request_outcome(r) == "ok" for r in population)
         full_usage = all(r.output_tokens is not None for r in population)
-        if len(groups) == 1 and all_valid and full_usage and point.get("pattern") != "interference" and not point.get("interference"):
-            group, = groups
-            completed = sum(r.status == "completed" for r in population)
-            assert group["completed_requests_per_second"] * group["throughput_window_seconds"] == pytest.approx(completed)
-            assert _value(summary, "request_throughput")[0] == pytest.approx(group["completed_requests_per_second"])
-            assert _value(summary, "output_throughput")[0] == pytest.approx(group["aggregate_output_tokens_per_second"])
-        return
+        if not (len(groups) == 1 and all_valid and full_usage):
+            return "load: not comparable"
+        group, = groups
+        completed = sum(r.status == "completed" for r in population)
+        assert group["completed_requests_per_second"] * group["throughput_window_seconds"] == pytest.approx(completed)
+        assert _value(summary, "request_throughput")[0] == pytest.approx(group["completed_requests_per_second"])
+        assert _value(summary, "output_throughput")[0] == pytest.approx(group["aggregate_output_tokens_per_second"])
+        # Average/peak concurrency are measured while sending, as the Load table's in-flight.
+        assert _value(summary, "average_concurrency")[0] == pytest.approx(group["client_mean_inflight"])
+        assert _value(summary, "peak_concurrency")[0] == group["client_peak_inflight"]
+        return "load: agrees"
+    named = {str((r.load_point or {}).get("point_id")) for r in population if r.load_point}
+    interference = [p for p in load_points if str(p.get("id")) in named]
+    if interference:
+        # Interference phases own ``<point>.<phase>`` stages; the Load table reports
+        # the point (both phases) as one row, so there is no per-stage agreement.
+        point, = interference
+        assert point.get("pattern") == "interference" and point.get("interference"), point.get("id")
+        assert str(window["stage_id"]).startswith(str(point["id"]) + "."), window["stage_id"]
+        return "load: interference phase"
     user = checks.get("multi_user", {}).get("multi_user", {})
     user_window = next((w for w in user.get("windows", []) if w.get("phase") == "measurement" and w.get("id") == window["cohort_id"]), None)
     if user_window is not None and user_window.get("offer_accounting"):
         assert drops == [{"id": window["cohort_id"], **user_window["offer_accounting"]}]
+        return "multi-user ledger"
+    return "no check"
 
 
 def _assert_round_trip(value):
@@ -186,9 +208,9 @@ def _assert_round_trip(value):
 
 # Drivers ---------------------------------------------------------------------
 
-def _suite(monkeypatch, config, *, load):
+def _suite(monkeypatch, config, *, load, delay=DELAY):
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
-    monkeypatch.setattr(FakeClient, "delay", DELAY)
+    monkeypatch.setattr(FakeClient, "delay", delay)
     drive = run_load_virtual if load else run_virtual
     return drive(monkeypatch, runner.run_suite(config))
 
@@ -265,7 +287,7 @@ def _row_6(monkeypatch):
         config = configuration("short_during_long")
         run = runner._Run(config, None, None)
         await load_test.execute(run, config.targets[0], StreamingClient())
-        return _assembled(run, config)
+        return _assembled(run, config, [load_test.result(run, config.targets[0])])
     return run_virtual(monkeypatch, scenario())
 
 
@@ -312,11 +334,38 @@ def _row_11(monkeypatch):
     return run_virtual(monkeypatch, scenario())
 
 
+def _row_16(monkeypatch):
+    return _suite(monkeypatch, _load_config({"concurrent": {"enabled": True, "levels": [1, 2, 4]}, "constant": {"enabled": True}, "rates": [5, 10]}), load=True)
+
+
+def _row_17(monkeypatch):
+    # Latency far above the offer period: the arrival stage drains for longer than
+    # it sends at its end, so sending-only and sending + drain concurrency differ.
+    return _suite(monkeypatch, _load_config({"concurrent": {"enabled": True, "levels": [3]}, "constant": {"enabled": True}, "rates": [10]}),
+                  load=True, delay=.45)
+
+
+def _row_18(monkeypatch):
+    # Every user activates late, so the first activation step offers 0 requests/s.
+    return _suite(monkeypatch, _user_config(duration_seconds=.5, arrivals={"requests_per_second": 20, "activations": {"user-01": .1, "user-02": .25}}),
+                  load=False)
+
+
+def _row_19(monkeypatch):
+    # C4 sends 0.8–1.3 s; the 1.45 s deadline cancels its requests mid-drain.
+    config = _load_config({"concurrent": {"enabled": True, "levels": [2, 4]}, "constant": {"enabled": True}, "rates": [10]})
+    config.load_test.schedule.duration_seconds = .5
+    config.max_duration_seconds = 1.45
+    return _suite(monkeypatch, config, load=True, delay=.4)
+
+
 EXECUTED = {"1 load concurrency levels": _row_1, "2 load request budget": _row_2_budget, "2 load deadline": _row_2_deadline,
             "3 load arrival constant": _row_3, "4 load bursts": _row_4, "5 load mixed": _row_5,
             "6 interference short_during_long": _row_6, "7 multi-user activations": _row_7,
             "8 multi-user activations + bursts": _row_8, "9 multi-user recovery": _row_9,
-            "10 scale-down follow-up": _row_10, "11 interrupted multi-user activation": _row_11}
+            "10 scale-down follow-up": _row_10, "11 interrupted multi-user activation": _row_11,
+            "16 three levels mixed concurrency/arrival": _row_16, "17 arrival long drain": _row_17,
+            "18 all-late multi-user activations": _row_18, "19 deadline mid-drain": _row_19}
 
 
 @pytest.mark.parametrize("row", EXECUTED)
@@ -329,7 +378,18 @@ def test_executor_rows_hold_every_stage_invariant(monkeypatch, row):
         # Latency rule. Scale-down cancels follow-ups at its completion allowance and
         # the interrupted window closes a zero-length drain, so neither drains here.
         assert any(r.get("kind") == "drain" and r["end_ms"] > r["start_ms"] for r in rows), "latency rule: non-zero drains"
-    assert_stage_invariants(value)
+    outcomes = dict(assert_stage_invariants(value))
+    if row.startswith(("1 ", "3 ", "16", "17")):
+        assert "load: agrees" in outcomes.values(), outcomes
+    if row.startswith("19"):
+        drain = rows[-1]
+        assert drain["kind"] == "drain" and drain["start_ms"] < drain["end_ms"] == 1450, drain
+        stage = next(s for s in stages if len(rows) - 1 in s["schedule_indices"])
+        records = {r.id: r for r in value.requests}
+        assert any(r.status == "cancelled" for r in records.values() if str(stage["stage_id"]) in _identities([r])), "cut mid-drain"
+    if row.startswith("6"):
+        # The interference skip is explicit: both phases are interference stages.
+        assert set(outcomes.values()) == {"load: interference phase"}, outcomes
     if row.startswith(("7", "11")):
         # The P3 case: activation steps share one drain and are one stage.
         stage, = [s for s in stages if len(s["schedule_indices"]) > 1]
@@ -437,3 +497,101 @@ def test_row_15_stage_ends_at_its_drain_after_the_last_completion():
     metrics = build_performance(value, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
     assert metrics["request_throughput"]["value"] == pytest.approx(2 / 1.5)
     assert not math.isclose(stage["end_ms"], max(r.completed_ms for r in records))
+
+
+def _summary(value, window_id):
+    return build_performance(value, window=window_id)["targets"][0]["summaries"][window_id]
+
+
+def test_row_16_zero_width_rows_draw_no_band_but_still_pair(monkeypatch):
+    # F4: the constant 5 requests/s stage closes a zero-width drain strictly inside
+    # the full window; it pairs with its stage but is not a chart band.
+    value = _row_16(monkeypatch)
+    rows = value.observations["targets"][value.requests[0].target]["schedule_transitions"]
+    target = build_performance(value)["targets"][0]
+    full, = [w for w in target["windows"] if w["kind"] == "full"]
+    inside = [index for index, row in enumerate(rows)
+              if row["end_ms"] <= row["start_ms"] and full["start_ms"] < row["start_ms"] < full["end_ms"]]
+    assert inside, "the three-level run records a zero-width row inside the full window"
+    assert all(any(index in w["schedule_indices"] for w in target["windows"] if w["kind"] == "stage") for index in inside)
+    bands = _summary(value, full["id"])["schedule_intervals"]
+    assert [(b["stage_id"], b["label"]) for b in bands] == [(r["stage_id"], r["label"]) for r in rows if r["end_ms"] > r["start_ms"]]
+    assert all(b["end_elapsed_s"] > b["elapsed_s"] for b in bands)
+
+
+def test_row_18_all_late_activations_omit_the_idle_step(monkeypatch):
+    # F3: nobody is due before the first activation, so the 0 requests/s step is
+    # not part of any label, offered rate or band, and no time is negative.
+    value = _row_18(monkeypatch)
+    rows = value.observations["targets"][value.requests[0].target]["schedule_transitions"]
+    assert rows[0]["intended_rate_rps"] == 0 and min(r.dispatch_ms for r in value.requests) > rows[0]["start_ms"]
+    target = build_performance(value)["targets"][0]
+    stage, = [w for w in target["windows"] if w["kind"] == "stage"]
+    full, = [w for w in target["windows"] if w["kind"] == "full" and w["cohort_id"] == stage["cohort_id"]]
+    assert stage["label"] == "20 requests/s → 40 requests/s"
+    assert full["stage_labels"] == [stage["label"]]
+    # The idle step stays in the stage: it starts at the first row and sends over it.
+    assert stage["schedule_indices"][0] == 0 and stage["start_ms"] == rows[0]["start_ms"]
+    for window in target["windows"]:
+        assert "–" in window["selection_label"] and "(-" not in window["selection_label"], window["selection_label"]
+    for window in (stage, full):
+        summary = _summary(value, window["id"])
+        assert summary["metrics"]["offered_rate"]["value"] == [20, 40]
+        assert [b["label"] for b in summary["schedule_intervals"]] == ["20 requests/s", "40 requests/s", "Drain"]
+
+
+def test_per_in_flight_divides_by_own_sending_and_drain_occupancy():
+    # R1: shown Average concurrency covers sending only (as the Load table);
+    # per-in-flight keeps the stage's own sending + drain occupancy.
+    records = [_load_record("a", 0, 600), _load_record("b", 300, 1200)]
+    value = _hand(records, [_row(POINT, "concurrency", 0, 1000), _row(POINT + ".drain", "drain", 1000, 1500)])
+    stage, = _stages(value)
+    metrics = _summary(value, stage["id"])["metrics"]
+    own = concurrency_series(records, 0, 1500)["average"]
+    assert (own, metrics["average_concurrency"]["value"]) == (1.0, 1.3)
+    throughput = metrics["output_throughput"]["value"]
+    assert metrics["output_per_in_flight"]["value"] == pytest.approx(throughput / own)
+    assert metrics["output_per_in_flight"]["value"] != pytest.approx(throughput / metrics["average_concurrency"]["value"])
+    assert "sending + drain" in metrics["output_per_in_flight"]["source"]
+
+
+def test_per_in_flight_without_a_value_reports_no_samples():
+    # F2: no input tokens, so no total throughput and no total per-in-flight ratio.
+    records = [_load_record("a", 0, 600), _load_record("b", 300, 1200)]
+    value = _hand(records, [_row(POINT, "concurrency", 0, 1000), _row(POINT + ".drain", "drain", 1000, 1500)])
+    assert all(r.input_tokens is None for r in records)
+    for window in build_performance(value)["targets"][0]["windows"]:
+        metrics = _summary(value, window["id"])["metrics"]
+        assert metrics["total_per_in_flight"]["value"] is None
+        assert metrics["total_per_in_flight"]["sample_count"] == 0, window["id"]
+        assert metrics["output_per_in_flight"]["sample_count"] == 2, window["id"]
+
+
+@pytest.mark.parametrize(("gap", "paired"), [(1, True), (1.5, False)])
+def test_drain_pairs_only_within_one_millisecond_of_the_sending_end(gap, paired):
+    # T2: a drain starting 1.5 ms after the sending end is not this stage's drain.
+    records = [_load_record("a", 0, 600), _load_record("b", 300, 1200)]
+    value = _hand(records, [_row(POINT, "concurrency", 0, 1000), _row(POINT + ".drain", "drain", 1000 + gap, 1500)])
+    stage, = _stages(value)
+    assert stage["schedule_indices"] == ([0, 1] if paired else [0])
+    assert stage["end_ms"] == (1500 if paired else 1200)
+    if paired:
+        # The harness pairing clause assumes producer rows (drain at the sending end).
+        assert_stage_invariants(value, partial=True)
+
+
+def test_unnamed_row_overlapping_a_stage_never_becomes_a_stage():
+    # T3: ownership is identity only. A row no record names, overlapping this
+    # stage's dispatches in time, is neither a stage nor a source of requests.
+    other = POINT[:-1] + "8"
+    records = [_load_record("a", 0, 600), _load_record("b", 300, 1200), _load_record("c", 500, 900)]
+    rows = [_row(POINT, "concurrency", 0, 1000), _row(POINT + ".drain", "drain", 1000, 1500),
+            _row(other, "concurrency", 200, 800, 8), _row(other + ".drain", "drain", 800, 900, 8)]
+    value = _hand(records, rows)
+    assert any(200 <= r.dispatch_ms <= 800 for r in records)
+    target = build_performance(value)["targets"][0]
+    stage, = _stages(value)
+    full, = [w for w in target["windows"] if w["kind"] == "full"]
+    assert (stage["stage_id"], stage["request_count"], stage["schedule_indices"]) == (POINT, 3, [0, 1])
+    assert (full["stage_count"], full["schedule_indices"]) == (1, [0, 1])
+    assert_stage_invariants(value, partial=True)

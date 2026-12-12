@@ -311,7 +311,8 @@ def test_stage_counts_its_dispatches_through_its_own_drain_once():
     metrics=summary(value,window=stage["id"])["metrics"]
     assert metrics["request_throughput"]["value"] == 2
     assert metrics["dispatch_rate"]["value"] == 4
-    assert metrics["average_concurrency"]["value"] == 1.25
+    # Measured while sending (0–500 ms), as the Load table's in-flight.
+    assert metrics["average_concurrency"]["value"] == 1.5
     assert sum(b["count"] for b in summary(value, window=stage["id"])["completion_buckets"]["buckets"]) == 2
 
 
@@ -353,6 +354,23 @@ def test_stored_performance_is_reused_only_at_the_current_schema(schema):
     assert loaded._stored_derived is (schema == PERFORMANCE_SCHEMA)
     assert default == (987 if schema == PERFORMANCE_SCHEMA else explicit)
     assert loaded.performance["performance_schema"] == PERFORMANCE_SCHEMA
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_schema_2_summary_from_before_one_stage_model_is_recomputed(monkeypatch):
+    # Schema 2 summaries counted each activation step as a stage; this PR's stage
+    # model changes stored summaries, so a schema-2 copy is stale and recomputed.
+    from tests.test_stage_invariants import _row_7
+
+    raw = _row_7(monkeypatch).model_dump(mode="json")
+    target = raw["performance"]["targets"][0]
+    window = target["default_window"]
+    assert target["summaries"][window]["window"]["stage_count"] == 1
+    raw["performance"]["performance_schema"] = 2
+    target["summaries"][window]["window"]["stage_count"] = 2
+    loaded = RunReport.model_validate(raw)
+    assert loaded._stored_derived is False
+    assert build_performance(loaded)["targets"][0]["summaries"][window]["window"]["stage_count"] == 1
 
 
 def test_single_token_arrivals_have_no_grouping_detail_and_exclusions_name_reasons():
@@ -760,7 +778,10 @@ def test_overlapping_stage_throughput_per_in_flight_uses_its_own_occupancy():
     workload = concurrency_series(value.requests, stage["start_ms"], stage["end_ms"])["average"]
     stage_average = concurrency_series(own, stage["start_ms"], stage["end_ms"])["average"]
     assert workload > stage_average
-    assert metrics["average_concurrency"]["value"] == pytest.approx(workload)
+    # Shown Average concurrency covers sending only, as the Load table's in-flight;
+    # the chart keeps the whole stage window.
+    sending = concurrency_series(value.requests, stage["start_ms"], stage["sending_end_ms"])["average"]
+    assert metrics["average_concurrency"]["value"] == pytest.approx(sending)
     assert result["actual_concurrency"]["average"] == pytest.approx(workload)
     for prefix in ("output", "total"):
         assert metrics[prefix+"_per_in_flight"]["value"] == pytest.approx(metrics[prefix+"_throughput"]["value"] / stage_average)

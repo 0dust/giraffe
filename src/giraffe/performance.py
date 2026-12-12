@@ -22,7 +22,7 @@ from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
 
 # Bump whenever a derived metric definition changes: stored summaries of another version are recomputed.
-PERFORMANCE_SCHEMA = 2
+PERFORMANCE_SCHEMA = 3
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -333,11 +333,21 @@ def _cohort_stages(group, indices, stages, observed_end):
             continue
         finish = (drain["end_ms"] if drain is not None and drain.get("end_ms") is not None else
                   max([right, *(row.completed_ms for row in population if row.completed_ms is not None)]))
-        steps = [_stage_label(stages[index]) for index in sending_rows]
+        steps = ([_stage_label(stages[index]) for index in sending_rows if not _idle(stages[index])]
+                 or [_stage_label(stages[index]) for index in sending_rows])
         result.append(dict(rows=rows, sending_rows=sending_rows, stage_id=first["stage_id"], left=left, right=right,
                            drain=drain, finish=finish, population=population,
                            label=" → ".join(dict.fromkeys(steps)), steps=steps))
     return result
+
+
+def _idle(row):
+    """A sending step whose intended arrival rate is 0: nobody was due to send.
+
+    Labels, offered rates and chart copies omit it; ``schedule_indices`` keep it,
+    so the stage still starts at its first row and its sending seconds include it.
+    """
+    return row.get("kind") != "drain" and row.get("intended_rate_rps") == 0
 
 
 def _step_labelled(rows):
@@ -607,24 +617,28 @@ def _window_summary(report, target, window, records, series, observation):
          "Output rate per request", "tok/s", "Answer tokens / whole request latency; distinct from streaming generation pace")
     empty = dict(points=[], peak=None, average=None, sample_count=0)
     occupancy = concurrency_series(records, start, end) if start is not None and end is not None else empty
-    # The workload-wide chart, peak and average are context: other stages'
-    # requests can still be in flight. Per-in-flight ratios divide this stage's
-    # throughput by this stage's own occupancy.
+    # The workload-wide chart covers the whole stage window (its drain tail
+    # included). A stage's peak and average are measured while it was sending,
+    # over this workload's requests, as the Load table's in-flight. Per-in-flight
+    # ratios divide this stage's throughput by its own occupancy over sending +
+    # drain, the same window as that throughput.
+    sending_occupancy = (concurrency_series(records, start, window["sending_end_ms"]) if start is not None else empty) if stage else occupancy
     own_occupancy = (concurrency_series(population, start, end) if start is not None and end is not None else empty) if stage else occupancy
     for key, label in (("peak", "Peak concurrency"), ("average", "Average concurrency")):
-        put(key+"_concurrency", occupancy[key], label, "requests",
-            "This workload's request lifetimes clipped to the stage window, including other stages' requests still in flight; time weighted average"
-            if stage else "Request lifetimes clipped to window; time weighted average", samples=occupancy["sample_count"])
+        put(key+"_concurrency", sending_occupancy[key], label, "requests",
+            "This workload's requests in flight while this stage was sending, as the Load table's in-flight; time weighted average"
+            if stage else "Request lifetimes clipped to window; time weighted average", samples=sending_occupancy["sample_count"])
     config = report.manifest.get("config", {})
     put("configured_ceiling", config.get("concurrency"), "Configured ceiling", "requests", "Configuration; never used as intended concurrency",
         reason=None if config.get("concurrency") is not None else "Not set.", action=None if config.get("concurrency") is not None else "Optionally set Simultaneous limit.")
     for prefix in ("output", "total"):
         rate = metrics[prefix+"_throughput"]["value"]
-        put(prefix+"_per_in_flight", rate/own_occupancy["average"] if rate is not None and own_occupancy["average"] else None,
-            prefix.capitalize()+" throughput per in-flight request", "tok/s/request",
-            "Stage token throughput / time-weighted average of this stage's own requests in flight; not individual generation speed"
+        ratio = rate/own_occupancy["average"] if rate is not None and own_occupancy["average"] else None
+        put(prefix+"_per_in_flight", ratio, prefix.capitalize()+" throughput per in-flight request", "tok/s/request",
+            "Stage token throughput / time-weighted average of this stage's own requests in flight over sending + drain; "
+            "Average concurrency covers sending only, as in the Load table; not individual generation speed"
             if stage else "Window token throughput / time-weighted average concurrency; not individual generation speed",
-            samples=own_occupancy["sample_count"])
+            samples=own_occupancy["sample_count"] if ratio is not None else 0)
     health = report.observations.get("client_timing_health", {})
     quality = qualify(population, health, threshold(population), legacy_max_lag_ms=report.observations.get("generator_max_lag_ms", 0))
     put("timing_quality", quality, "Latency samples affected", "requests", "Existing overlapping client timing qualification")
@@ -645,10 +659,13 @@ def _window_summary(report, target, window, records, series, observation):
     schedule = observation.get("schedule_transitions", [])
     owned = [index for index in window.get("schedule_indices", []) if index < len(schedule)]
     transitions = [row for row in _step_labelled([schedule[index] for index in owned])
-                   if start is not None and row.get("start_ms", math.inf) < end
+                   if not _idle(row) and start is not None and row.get("start_ms", math.inf) < end
                    and (row.get("end_ms") if row.get("end_ms") is not None else end) > start]
+    # Closed zero-width rows stay in schedule_indices (a drain still pairs) but
+    # draw no chart band; open live rows still draw.
     intended = [{**row, "elapsed_s": (max(start, row["start_ms"])-start)/1000,
-                 "end_elapsed_s": (min(end, row["end_ms"] if row.get("end_ms") is not None else end)-start)/1000} for row in transitions]
+                 "end_elapsed_s": (min(end, row["end_ms"] if row.get("end_ms") is not None else end)-start)/1000}
+                for row in transitions if row.get("end_ms") is None or row["end_ms"] > row["start_ms"]]
     put("sampled_concurrency", list(dict.fromkeys(row["intended_concurrency"] for row in transitions if row.get("intended_concurrency") is not None and row.get("kind") != "drain")) or None,
         "Sampled concurrency", "requests", "Recorded schedule transitions only")
     rates = list(dict.fromkeys(row["intended_rate_rps"] for row in transitions if row.get("intended_rate_rps") is not None and row.get("kind") != "drain"))
@@ -1055,7 +1072,10 @@ def _window_catalog(name, records, observation):
                       request_count=len(group), dispatch_count=sum(r.dispatch_ms is not None for r in group),
                       completion_count=sum(r.completed_ms is not None for r in group), includes_startup=True, includes_drain=True,
                       population="One comparable workload across its recorded load stages; preparation, shapes, sources and control/probe roles remain separate.")
-        _window_labels(window, start)
+        # Label times share one origin per cohort, so a stage that started before
+        # the first dispatch (nobody due yet) never shows a negative time.
+        origin = min([value for value in (start, *(stage["left"] for stage in found)) if value is not None], default=None)
+        _window_labels(window, origin)
         windows.append(window)
         # Live runs: a stage appears once its row is closed or a cohort request has
         # completed after its start; staged multi-user windows (activations, bursts)
@@ -1072,7 +1092,7 @@ def _window_catalog(name, records, observation):
                 includes_drain=True,
                 population="Requests this stage's scheduler admitted while sending, followed to completion through its own drain; "
                            "per-in-flight ratios use this stage's own occupancy, the concurrency chart counts this workload's requests in flight.")
-            _window_labels(item, start)
+            _window_labels(item, origin)
             windows.append(item)
     if not windows:
         window = dict(id="full", target=name, kind="full", label="Full request window", cohort_id="empty", start_ms=None,
