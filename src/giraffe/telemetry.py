@@ -146,9 +146,9 @@ HOST = {
     "node_uname_info": ("host_identity", "gauge", "info"),
 }
 # Single-series host gauges stay readable when per-CPU counters fill metrics_max_series on
-# many-core hosts. The small per-family allowance keeps a federated exporter under the cap.
+# many-core hosts. One series per family: a second one (another node) truncates that family.
 HOST_UNCAPPED_FAMILIES = {"host_ram_total", "host_ram_available", "host_swap_total", "host_swap_free", "host_identity"}
-HOST_UNCAPPED_SERIES = 8
+HOST_UNCAPPED_SERIES = 1
 LINE = re.compile(
     r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+([-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?)(?:\s+(\d+(?:\.\d+)?))?\s*$"
 )
@@ -516,8 +516,10 @@ def parse(body, target, config, *, host=False):
                 if name in OPTIONAL_SPEC_DECODE:
                     invalid_families.add(family)
                 continue
-            exempt = host and family in HOST_UNCAPPED_FAMILIES and uncapped[family] < HOST_UNCAPPED_SERIES
-            if not exempt and len(samples) - uncapped.total() >= config.metrics_max_series:
+            exempt = host and family in HOST_UNCAPPED_FAMILIES
+            # Extra series of an exempt family truncate only that family, never the shared budget.
+            if (uncapped[family] >= HOST_UNCAPPED_SERIES if exempt
+                    else len(samples) - uncapped.total() >= config.metrics_max_series):
                 truncated_families.add(family)
                 continue
             if name in OPTIONAL_SPEC_DECODE:
@@ -718,6 +720,9 @@ async def sample_during(run, target, *, stop_event: asyncio.Event):
     while not stop_event.is_set() and not run.stop.is_set() and clock.monotonic() < run.deadline:
         if len(data["snapshots"]) >= run.config.metrics_max_samples - 1:
             data["sample_limit_reached"] = True
+            # Host memory coverage: did this target send or run requests after scraping stopped?
+            data["requests_at_sample_limit"] = run.counts.get(target.name, 0)
+            data["in_flight_at_sample_limit"] = run.inflight.counts.get(target.name, 0)
             lifecycle_limit_reached()
             return
         phase = (
@@ -1378,44 +1383,74 @@ def _derive_host(snapshots, configured):
     return rows
 
 
-def host_memory_from_snapshots(serving_telemetry):
-    """Host RAM and swap start, peak and end over this target's fresh, label-matched node_exporter scrapes.
+# Snapshot phases outside a target's requests; any other phase names its active scenarios.
+OUTSIDE_REQUEST_PHASES = {"start", "end", "between phases", "not collected"}
 
-    Same record shape and comparison path as the local sampler in ``resources``.
+
+def host_memory_from_snapshots(serving_telemetry, requests_sent=0):
+    """Host RAM and swap start, peak and end over node_exporter scrapes taken while this target's requests ran.
+
+    Same record shape and comparison path as the local sampler in ``resources``. Coverage is complete
+    when every in-window scrape gave one fresh series from one host and no sample cap cut the window:
+    the cap cuts it when requests were in flight at the cap or more were sent afterwards.
     """
     from .resources import HOST_METRICS
-    hosts = [snap["host"] for snap in (serving_telemetry or {}).get("snapshots", [])
-             if isinstance(snap, dict) and isinstance(snap.get("host"), dict)]
+    data = serving_telemetry or {}
+    snapshots = [snap for snap in data.get("snapshots", []) if isinstance(snap, dict)]
+    hosts = [snap["host"] for snap in snapshots
+             if snap.get("phase") not in OUTSIDE_REQUEST_PHASES and isinstance(snap.get("host"), dict)
+             and snap["host"].get("status") != states.TELEMETRY_RUN_STOPPED]
+    capped_at = None
+    if data.get("sample_limit_reached") and "requests_at_sample_limit" in data and (
+            data.get("in_flight_at_sample_limit") or requests_sent > data["requests_at_sample_limit"]):
+        before_cap = [snap for snap in snapshots if snap.get("phase") != "end"]
+        capped_at = (before_cap[-1].get("elapsed_seconds") if before_cap else None) or 0
     families = {"ram": ("host_ram_total", "host_ram_available", "linux-memtotal-minus-memavailable"),
                 "swap": ("host_swap_total", "host_swap_free", "linux-swaptotal-minus-swapfree")}
-    labels = sorted({name for host in hosts for name in host.get("reported_host_identities") or []}
-                    or {host["host_identity"] for host in hosts if host.get("host_identity")})
     periods = sorted({host["collection_period_seconds"] for host in hosts if "collection_period_seconds" in host})
     elapsed = [host["elapsed_seconds"] for host in hosts if isinstance(host.get("elapsed_seconds"), (int, float))]
-    result = {"scope": "host-wide", "source": "node_exporter",
-              "host": {"label": ", ".join(labels) or "configured host exporter", "os": None},
-              "window": {"definition": "periodic node_exporter scrapes during this target's run",
+    result = {"scope": "host-wide", "source": "node_exporter", "host": {"label": "configured host exporter", "os": None},
+              "window": {"definition": "node_exporter scrapes while this target's requests ran",
                          "interval_seconds": periods[0] if len(periods) == 1 else None,
                          "elapsed_seconds": max(elapsed) - min(elapsed) if elapsed else None,
                          "started_at": hosts[0].get("collected_at") if hosts else None,
                          "finished_at": hosts[-1].get("collected_at") if hosts else None}}
     for metric in HOST_METRICS:
         total_family, free_family, definition = families[metric]
-        readings = []
+        readings, identity, changed = [], None, False
         for host in hosts:
             fresh = _fresh_families(host, [total_family, free_family])
-            if not fresh or fresh[total_family].keys() != fresh[free_family].keys():
+            nodes = host.get("reported_host_identities") or [host.get("host_identity")]
+            # One host, one total and one free series; a scrape mixing nodes is a failed reading.
+            if (not fresh or len(nodes) != 1 or "host_identity" in (host.get("truncated_families") or [])
+                    or len(fresh[total_family]) != 1 or fresh[total_family].keys() != fresh[free_family].keys()):
                 continue
-            if not all(0 <= fresh[free_family][key] <= value for key, value in fresh[total_family].items()):
+            (labels, total), = fresh[total_family].items()
+            free = fresh[free_family][labels]
+            if not 0 <= free <= total:
                 continue
-            total = int(sum(fresh[total_family].values()))
-            readings.append((total, total - int(sum(fresh[free_family].values()))))
-        if not readings:
-            result[metric] = {"state": "not_measured",
-                              "reason": f"The host exporter returned no fresh matching {metric.upper() if metric == 'ram' else metric} samples."}
+            if identity is None:
+                identity = (nodes[0], labels)
+            elif identity != (nodes[0], labels):
+                changed = True
+                break
+            readings.append((int(total), int(total - free)))
+        if changed:
+            result[metric] = {"state": "not_measured", "reason": "Host identity changed between scrapes."}
             continue
-        result[metric] = {"definition": definition, "unit": "bytes", "total_bytes": readings[-1][0],
-                          "total_changed": len({total for total, _ in readings}) > 1,
-                          "start_used_bytes": readings[0][1], "peak_used_bytes": max(used for _, used in readings),
-                          "end_used_bytes": readings[-1][1], "samples": len(readings)}
+        if not readings:
+            result[metric] = {"state": "not_measured", "reason": (
+                "No host scrape ran while this target's requests were in flight." if not hosts else
+                f"The host exporter returned no fresh matching {metric.upper() if metric == 'ram' else metric} samples.")}
+            continue
+        result["host"]["label"] = identity[0] or result["host"]["label"]
+        peak = max(range(len(readings)), key=lambda index: readings[index][1])
+        result[metric] = {"definition": definition, "unit": "bytes",
+                          "start_used_bytes": readings[0][1], "peak_used_bytes": readings[peak][1],
+                          "peak_total_bytes": readings[peak][0], "end_used_bytes": readings[-1][1],
+                          "samples": len(readings), "attempted": len(hosts),
+                          "coverage_complete": len(readings) == len(hosts) and capped_at is None}
+        if capped_at is not None:
+            result[metric]["coverage_reason"] = (f"Sample limit reached after {capped_at:.0f} s; raise "
+                                                 "metrics_max_samples or metrics_interval_seconds.")
     return result

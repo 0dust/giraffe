@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Iterable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -44,7 +45,8 @@ from .timeout_warning import TimeoutWatch, format_timeout_warning
 from .request_outcome import count_outcomes, preparation_failure_reason, request_outcome
 from .stats import percentile
 from .local_tokenizer import TokenizerUnavailable
-from .resources import HostMemoryTracker, PhaseSampler, SAMPLING, is_loopback_url, not_measured_host_memory, peak_rss_bytes
+from .resources import (HostMemoryTracker, PhaseSampler, SAMPLING, is_loopback_url, not_measured_host_memory,
+                        peak_rss_bytes)
 from .timing import TimingHealth, configured_metrics, exceeded_unfinished, qualified_violations, run_quality
 from .models import (
     INTERNAL_CHECK_NAMES as CHECK_NAMES, CHECK_NAMES as PUBLIC_CHECK_NAMES,
@@ -470,6 +472,7 @@ class _Run:
         self.max_lag_ms = 0.0
         self.timing_health = TimingHealth(self.start)
         self.inflight = _InflightPeaks()
+        self.host_tracker = None
         self.conditions = {}
         from .conditions import planned_conditions
         self.planned_condition_ids = {(row["target"], row["condition_id"]) for row in planned_conditions(config)}
@@ -797,6 +800,14 @@ class _Run:
         if len(self.config.targets) == 1 and ordinary:
             return self.gateway_limit_phase()
         return nullcontext()
+
+    def host_activity(self, name, *, started):
+        """Request start/finish hook for host memory: flags and wakes only, never reads."""
+        if self.host_tracker is not None:
+            try:
+                (self.host_tracker.request_started if started else self.host_tracker.request_finished)(name)
+            except Exception:
+                logger.debug("Host memory hook failed", exc_info=True)
 
     def memory_sample(self, rss, unfinished=None):
         if self.memory_sampling_done:
@@ -1297,6 +1308,7 @@ class _Run:
                 self.counts[target.name] += 1
                 self.active[key] += 1
                 self.peak[key] = max(self.peak[key], self.active[key])
+                self.host_activity(target.name, started=True)
                 try:
                     if on_start:
                         on_start()
@@ -1419,6 +1431,7 @@ class _Run:
                 if token is not None:
                     self.active[key] -= 1
                     overlap = self.inflight.finish(target.name, token)
+                    self.host_activity(target.name, started=False)
                 if pending_start is not None:
                     # An immediate transport result must still emit its start
                     # before the terminal progress event.
@@ -3582,6 +3595,8 @@ async def run_suite(config: RunConfig, *, progress: Callable[[dict], None] | Non
             raise
         finally:
             sampler.detach()
+            if getattr(sampler, "run", None) is not None and sampler.run.host_tracker is not None:
+                sampler.run.host_tracker.stop()
             if hasattr(sampler, "run"):
                 sampler.run.memory_sampling_done = True
                 control = getattr(sampler.run, "scale_down_control", None)
@@ -3613,6 +3628,17 @@ async def _stop_judging(evaluation, run):
             "ties": 0, "judge_calls_total": len(records) * len(run.config.judging.judges),
             "judge_calls_completed": len(votes), "judge_calls_errors": sum(v.status == "error" for v in votes),
             "duration_seconds": None, "stop_reason": "cancelled"}
+
+
+LOCAL_HOST_GROUP = "machine running Giraffe"
+
+
+def _host_group(target) -> str | None:
+    """Targets in one group share a host for overlap: one exporter URL, or loopback targets without one."""
+    if target.host_metrics_url:
+        parts = urlsplit(target.host_metrics_url.strip())
+        return f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path.rstrip('/')}"
+    return LOCAL_HOST_GROUP if is_loopback_url(target.url) else None
 
 
 async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, on_scale_down_control=None, preflight_counts=None) -> RunReport:
@@ -3665,40 +3691,20 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     loop = asyncio.get_running_loop()
     run.rss_at_start_bytes = sampler.initial_rss_bytes
     samples = []
-    host_tracker = HostMemoryTracker([target.name for target in config.targets if is_loopback_url(target.url)],
-                                    sampler.interval)
-    def running(name):
-        task = run.target_tasks.get(name)
-        return task is not None and not task.done()
     def consume_samples():
         with sampler._lock:
             pending, samples[:] = samples[:], []
-        for rss, unfinished, host in pending:
+        for rss, unfinished in pending:
             run.memory_sample(rss, unfinished)
-            if host is not None:
-                try:
-                    host_tracker.add(host)
-                except Exception:
-                    logger.debug("Host memory aggregation failed", exc_info=True)
-    def host_boundary(name):
-        # One reading at each end of a target's requests, so a target shorter than the interval is measured.
-        if name not in host_tracker.windows:
-            return
-        try:
-            consume_samples()  # earlier queued readings first, so start/peak/end stay in time order
-            tagged = host_tracker.tag(lambda other: other == name or running(other), _now(), clock.monotonic() - run.start)
-            if tagged is not None:
-                host_tracker.add(tagged)
-        except Exception:
-            logger.debug("Host memory reading failed", exc_info=True)
     def sampled(rss):
-        try:
-            host = host_tracker.tag(running, _now(), clock.monotonic() - run.start)
-        except Exception:
-            logger.debug("Host memory reading failed", exc_info=True)
-            host = None
-        samples.append((rss, tuple(run.pending_checks), host))
+        samples.append((rss, tuple(run.pending_checks)))
         loop.call_soon_threadsafe(consume_samples)
+    # Source per target: a configured exporter wins (also for forwarded ports); else a loopback
+    # target is read on this machine; else host memory is not measured.
+    host_groups = {target.name: _host_group(target) for target in config.targets if _host_group(target)}
+    run.host_tracker = HostMemoryTracker(
+        host_groups, [name for name, group in host_groups.items() if group == LOCAL_HOST_GROUP],
+        lambda name: run.inflight.counts.get(name, 0), interval=sampler.interval).start()
     with sampler._lock:
         sampler.on_sample = sampled
     run.emit("run_started")
@@ -3747,10 +3753,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     async def attribute(target):
         await _deferred_attribution(run, target, deferred=cross_target_attribution)
 
+    # Host memory: whether each target's last task ended before any hard stop (not the request budget).
+    ended_before_stop = {}
+
     async def target_task(target, execute):
         task = asyncio.create_task(execute(target))
         run.target_tasks[target.name] = task
-        host_boundary(target.name)
         try:
             await task
         except asyncio.CancelledError:
@@ -3758,7 +3766,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                 raise
             run.unfinished[target.name].update(config.checks)
         finally:
-            host_boundary(target.name)
+            ended_before_stop[target.name] = run.stop_cause is None or run.stop_cause.kind in states.STOP_SOFT_KINDS
 
     def start_targets(execute):
         if config.overlap_models:
@@ -3820,7 +3828,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         for target in config.targets:
             record_unstarted(run, target)
     inference_duration = clock.monotonic() - run.start
-    host_tracker.stopped = True
+    run.host_tracker.stop()  # one last reading at most; judging and scoring are never credited
     sampler.set_phase("scoring")
     consume_samples()
     run.inference_finished = True
@@ -3928,11 +3936,22 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             warnings.append(pack_schedule_note(repeat))
     from .telemetry import host_memory_from_snapshots
     for target in config.targets:
-        run.observations[target.name]["host_memory"] = (
-            host_tracker.record(target.name) if target.name in host_tracker.windows
-            else host_memory_from_snapshots(run.observations[target.name].get("serving_telemetry"))
-            if target.host_metrics_url else not_measured_host_memory(
-                "Remote target without a host exporter; this machine's memory is not the inference host's."))
+        if not run.counts.get(target.name):
+            record = not_measured_host_memory("No requests were sent for this target.")
+        elif target.host_metrics_url:
+            record = host_memory_from_snapshots(run.observations[target.name].get("serving_telemetry"),
+                                                run.counts[target.name])
+        elif target.name in run.host_tracker.windows:
+            record = run.host_tracker.record(target.name)
+        else:
+            record = not_measured_host_memory(
+                "Remote target without a host exporter; this machine's memory is not the inference host's.")
+        if target.name in run.host_tracker.overlapped and "window" in record:
+            record["window"]["overlapping_targets"] = True
+        if "window" in record and (run.endpoint_health[target.name]["abort_reason"]
+                                   or not ended_before_stop.get(target.name, True)):
+            record["window"]["stopped_early"] = True  # a stop or abort cut this target's planned requests short
+        run.observations[target.name]["host_memory"] = record
     observations = {"resources": {
                         "sampled_peak_rss_bytes": dict(sampler.peaks),
                         "rss_at_start_bytes": run.rss_at_start_bytes,

@@ -130,7 +130,7 @@ def _host_memory_side(row: dict | None) -> str:
     if not row:
         return "not measured"
     start, peak = row["start_used_bytes"], row["peak_used_bytes"]
-    return f"{memory_size(start)} → {memory_size(peak)} of {memory_size(row['total_bytes'])} ({_signed_size(peak - start)})"
+    return f"{memory_size(start)} → {memory_size(peak)} of {memory_size(row['peak_total_bytes'])} ({_signed_size(peak - start)})"
 
 
 def _host_memory_source(record: dict | None) -> str | None:
@@ -146,7 +146,7 @@ def _host_memory_source(record: dict | None) -> str | None:
     readings = max(record[metric].get("samples") or 0 for metric in HOST_MEMORY_LABELS if isinstance(record.get(metric), dict))
     overlapped = "; targets overlapped" if window.get("overlapping_targets") else ""
     return (f"measured on {label} by {HOST_MEMORY_SOURCES.get(record.get('source'), record.get('source'))}; "
-            f"window: {window.get('definition') or 'not recorded'}{every}, {number(readings)} readings{overlapped}.")
+            f"window: {window.get('definition') or 'not recorded'}{every}, {number(readings)} reading{'' if readings == 1 else 's'}{overlapped}.")
 
 
 def host_memory_comparison_lines(comparison: dict | None) -> list[str]:
@@ -154,8 +154,9 @@ def host_memory_comparison_lines(comparison: dict | None) -> list[str]:
     if not comparison:
         return []
     rows = comparison.get("metrics") or {}
-    if all(rows.get(metric, {}).get("reason") == "Not measured in either run" for metric in HOST_MEMORY_LABELS):
-        return ["Host memory comparison unavailable: not measured in either run."]
+    reasons = {(rows.get(metric) or {}).get("reason") or "" for metric in HOST_MEMORY_LABELS}
+    if len(reasons) == 1 and (reason := reasons.pop()).startswith("Not measured in either run"):
+        return [f"Host memory comparison unavailable: {reason[:1].lower()}{reason[1:]}."]
     lines = []
     for metric, label in HOST_MEMORY_LABELS.items():
         row = rows.get(metric) or {}

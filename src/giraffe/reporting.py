@@ -2288,8 +2288,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         configuration_diff = deployment_diff(current_deployment, old_deployment)
         placement = placement_comparison((current_deployment or {}).get("model_placement"),
                                          (old_deployment or {}).get("model_placement"))
-        host_memory = host_memory_comparison(report.observations.get("targets", {}).get(name, {}).get("host_memory"),
-                                             baseline.observations.get("targets", {}).get(name, {}).get("host_memory"))
+        current_observed = report.observations.get("targets", {}).get(name)
+        baseline_observed = baseline.observations.get("targets", {}).get(name)
+        host_memory = host_memory_comparison((current_observed or {}).get("host_memory"),
+                                             (baseline_observed or {}).get("host_memory"),
+                                             current_target=current_observed is not None,
+                                             baseline_target=baseline_observed is not None)
         consistency_changes = []
         for check in report.checks:
             if check.target == name and check.id == "consistency":

@@ -1299,10 +1299,10 @@ def test_model_placement_block_matches_the_run_page(monkeypatch, tmp_path):
 
 def test_baseline_section_shows_host_memory_like_the_comparison_page(monkeypatch, tmp_path):
     from giraffe.ci_output import write_summary_md
-    from giraffe.resources import host_memory_comparison
     from giraffe.summary_text import host_memory_comparison_lines
     from tests.test_ui_report_additions import (HOST_MEMORY_COMPARISON, HOST_MEMORY_COMPARISON_LINES,
-                                                HOST_MEMORY_OVERLAP_SOURCE_LINES, HOST_MEMORY_UNMEASURED_LINES)
+                                                HOST_MEMORY_OVERLAP_SOURCE_LINES, HOST_MEMORY_UNMEASURED,
+                                                HOST_MEMORY_UNMEASURED_LINES)
     current = HOST_MEMORY_COMPARISON["current"]
     overlapped = {**HOST_MEMORY_COMPARISON, "current": {**current, "window": {**current["window"], "overlapping_targets": True}}}
     assert host_memory_comparison_lines(overlapped)[-2:] == HOST_MEMORY_OVERLAP_SOURCE_LINES
@@ -1316,9 +1316,10 @@ def test_baseline_section_shows_host_memory_like_the_comparison_page(monkeypatch
     markdown = tmp_path / "summary.md"
     write_summary_md(value, markdown, tmp_path / "report.json")
     assert all(line in markdown.read_text() for line in HOST_MEMORY_COMPARISON_LINES)
-    value.baseline["targets"][0]["host_memory"] = host_memory_comparison(None, None)
+    value.baseline["targets"][0]["host_memory"] = HOST_MEMORY_UNMEASURED
     text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
-    assert f"    {HOST_MEMORY_UNMEASURED_LINES[0]}" in text
+    assert HOST_MEMORY_UNMEASURED_LINES[0] in " ".join(text.split())
+    assert f"    {HOST_MEMORY_UNMEASURED_LINES[0][:40]}" in text
 
 
 def test_baseline_section_shows_both_placements_like_the_comparison_page(monkeypatch):

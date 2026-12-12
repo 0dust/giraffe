@@ -366,15 +366,23 @@ Answer lengths are observations, not better/worse judgments.
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.
 
-Each target's **Deployment** section, and the CLI comparison, show host-wide RAM
-and swap used (start → peak) for the baseline and current runs. For a local
-target (`localhost` or a loopback address) Giraffe samples the machine it runs
-on about once per second while that target's requests run, on macOS and Linux;
-for a remote target it uses `targets[].host_metrics_url` (node_exporter). RAM
-and swap are compared independently, and a peak difference appears only when
-both runs used the same source, definition and sampling window. Host memory
-counts every process on that host, separately from Giraffe's own memory, and
-never changes the comparison outcome.
+Each target's **Deployment** section in the Runs UI, `giraffe run --baseline` and
+`giraffe compare` (text and `--output-format json`) show host-wide RAM and swap used (start →
+peak, of the capacity at that peak) for the baseline and current runs. If
+`targets[].host_metrics_url` is set, Giraffe uses the node_exporter scrapes taken
+while that target's requests ran, also for an SSH-forwarded or other local port.
+Otherwise a local target (`localhost` or a loopback address) is sampled on the
+machine running Giraffe, on macOS and Linux, about once per second and at request
+starts and finishes; a remote target without an exporter is not measured. Only
+readings taken while the target's requests ran count: restarts, preparation, idle
+time and scoring are outside, and a target that sent no requests is not measured.
+RAM and swap are compared independently. A peak difference appears only when both
+runs used the same source, definition, unit, window and interval, every reading in
+the window succeeded (one fresh series from one host for an exporter), and other
+targets on the same host ran alongside in both runs or in neither. If an exporter
+reaches its sample limit during a target's requests, raise `metrics_max_samples`
+or `metrics_interval_seconds`. Host memory counts every process on that host,
+separately from Giraffe's own memory, and never changes the comparison outcome.
 
 **Show** filters measurements by **All measurements**, **With warnings**, or
 **Without warnings**. A result without warnings can still be a regression.
