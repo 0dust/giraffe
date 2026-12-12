@@ -69,10 +69,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "7"
+CURRENT_SCHEMA = "8"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7"})
 
 
 def _schema_text(value: Any) -> str | None:

@@ -410,7 +410,7 @@ def _window_summary(report, target, window, records, series, observation):
     event_records = [r for r in population if getattr(r, "timing_schema", 0) >= 1]
     gaps = [gap for r in event_records for gap in (getattr(r, "read_gaps_ms", None) or [])]
     reasoning_gaps = [gap for r in event_records for gap in (getattr(r, "reasoning_read_gaps_ms", None) or [])]
-    dist("answer_read_gap", gaps, "Answer read gaps", source="Gaps between separate answer network reads on every reply; ITL uses the same gaps only on replies whose token counts are proven")
+    dist("answer_read_gap", gaps, "Answer read gaps", source="Gaps between answer network reads with visible text, on every reply; not token ITL")
     dist("reasoning_read_gap", reasoning_gaps, "Reasoning read gaps", source="Gaps between separate reasoning network reads; not token ITL")
     maximum_gaps = gaps + [r.max_stream_gap_ms for r in good if r.max_stream_gap_ms is not None]
     put("longest_stream_pause", max(maximum_gaps, default=None), "Longest stream pause", "ms",
@@ -430,7 +430,7 @@ def _window_summary(report, target, window, records, series, observation):
          "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
     itl = [gap for r in modern for gap in (r.itl_ms or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
-    dist("itl", itl, "Inter-token latency (ITL)", "ms", "Gaps between answer arrivals (network reads) whose token counts are proven by streamed logprobs and usage; tokens that arrive together form one arrival")
+    dist("itl", itl, "Inter-token latency (ITL)", "ms", "Gaps between answer arrivals (network reads, including whitespace-only reads) with token counts proven by streamed logprobs and usage; tokens that arrive together form one arrival")
     metrics["itl"]["capability_evidence"] = dict(evidence_states)
     metrics["itl"]["exclusion_reasons"] = dict(timing_exclusions)
     for key, prop in (("answer_read_gap", "read_gaps_ms"), ("reasoning_read_gap", "reasoning_read_gaps_ms"), ("itl", "itl_ms")):

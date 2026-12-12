@@ -337,6 +337,22 @@ async def test_one_streamed_token_and_unstreamed_stop_have_no_interval(monkeypat
     assert record.tpot_direct_ms is None and record.itl_ms is None
 
 
+def test_whitespace_only_read_is_an_itl_arrival_but_not_an_answer_read_gap(monkeypatch):
+    from giraffe.models import RunReport
+    from giraffe.performance import build_performance
+    record = streamed(monkeypatch, [(.1, sse({"content": "A"}, tokens=["A"])),
+        (.2, sse({"content": " "}, tokens=[" "])), (.4, sse({"content": "B"}, tokens=["B"])),
+        (.5, sse(finish="stop", usage={"completion_tokens": 3})), (.6, b"data: [DONE]\n\n")])
+    assert record.read_gaps_ms == pytest.approx([300])
+    assert record.itl_ms == pytest.approx([100, 200])
+    report = RunReport(run_id="r", started_at="2026-01-01T00:00:00Z", finished_at="2026-01-01T00:00:01Z",
+        overall="inconclusive", manifest={"config": {"targets": [{"name": record.target}]}}, requests=[record])
+    target = build_performance(report)["targets"][0]
+    metrics = target["summaries"][target["default_window"]]["metrics"]
+    assert "with visible text" in metrics["answer_read_gap"]["source"]
+    assert "including whitespace-only reads" in metrics["itl"]["source"]
+
+
 async def test_whitespace_generated_content_precedes_useful_output(monkeypatch):
     record, _ = await execute(monkeypatch, [(.1, sse({"content": " "})),
         (.4, sse({"content": "A"})), (.5, sse(finish="stop")), (.6, b"data: [DONE]\n\n")])

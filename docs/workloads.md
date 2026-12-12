@@ -490,6 +490,10 @@ usage. Tokens received in one client network read form one arrival.
   per arrival. Tokens that arrive together are one arrival, never a 0 ms gap;
   when arrivals hold several tokens, the ITL details give the average tokens
   per arrival.
+- **Answer read gaps** skip whitespace-only reads, while ITL counts a
+  whitespace-only read that carries proven tokens as an arrival: reads `A`, a
+  space and `B` at 100, 200 and 400 ms give one 300 ms read gap and ITL gaps of
+  100 and 200 ms.
 
 `vllm bench serve` records one gap per streamed chunk, and SGLang
 `bench_serving` divides a chunk's gap by its new tokens when speculative

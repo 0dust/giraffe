@@ -141,7 +141,7 @@ async def test_run_start_does_not_wait_for_recovery_parse(tmp_path, monkeypatch)
             'heartbeat_at': web._now()}
     write_metadata(directory, meta)
     # Recovery parses only a run with an intact journal (a header line; empty is not, #8).
-    (directory / 'evidence.jsonl').write_text('{"type":"header","schema_version":"7"}\n')
+    (directory / 'evidence.jsonl').write_text('{"type":"header","schema_version":"8"}\n')
     assert run_alive(directory, meta)  # Fresh heartbeat defers startup recovery.
     entered, release, exited = threading.Event(), threading.Event(), threading.Event()
     original_recover = web.recover_evidence
