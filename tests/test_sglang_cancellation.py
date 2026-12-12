@@ -208,6 +208,8 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
     ("generation_error", "fail"), ("generation_timeout", "fail"),
     pytest.param("followup_budget", "inconclusive",
                  marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
+    pytest.param("budget_copy_miss", "inconclusive",
+                 marks=pytest.mark.realtime(reason="tails a real SGLang trace file, like the baselined modes")),
 ])
 async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
     path = tmp_path / "traces.jsonl"
@@ -231,6 +233,8 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                           else str(spec.expected or "answer") if spec.scorer != "none" else "1 2")
                 if mode == "answer_mismatch" and spec.scenario == "cancellation_probe":
                     output = "Wrong follow-up answer"
+                if mode == "budget_copy_miss" and spec.scenario in {"cancellation_baseline", "cancellation_probe"}:
+                    output = "Wrong answer before and after cancellation"  # The model's miss, not cancellation's.
                 return RequestRecord(id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
                     check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
                     status=status, valid=status == "completed", output=output, output_tokens=1,
@@ -289,7 +293,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
     monkeypatch.setattr(runner, "LLMClient", Client)
     config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny",
                                      metrics_profile="sglang")], checks=["cancellation"],
-                       max_requests=8 if mode in {"budget", "late_budget"} else 20, max_duration_seconds=2,
+                       max_requests=8 if mode in {"budget", "budget_copy_miss", "late_budget"} else 20, max_duration_seconds=2,
                        test_options={"cancellation": {"backend_verification": "required", "samples": 1, "trace_file": str(path),
                            "cleanup_seconds": .001 if mode in {"late", "late_budget"} else 1, "trace_wait_seconds": .02}})
     report = await runner.run_suite(config)
@@ -316,20 +320,30 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
         followup = check.metrics["cancellation_results"]["followup"]
-        assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed"
+        assert followup["status"] == "fail" and followup["label"] == "Follow-up request failed, copy score passed"
+        assert followup["summary"] == "1 of 1 backend follow-up requests failed."
         assert check.metrics["mechanism_cause"] == "backend_failed"
     if mode == "budget":  # The run budget ran out after the verified abort, before the backend follow-up.
         assert backend["probes"][0]["followup_unsent"]
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
         followup = check.metrics["cancellation_results"]["followup"]
-        assert followup["status"] == "inconclusive" and followup["label"] == "Some follow-ups not completed"
+        assert followup["status"] == "inconclusive"
+        assert followup["label"] == "Some follow-ups not completed, copy score passed"
         assert followup["summary"] == "1 backend follow-up was not sent; inference after cancellation is unverified."
+    if mode == "budget_copy_miss":  # Review round 3: the unsent follow-up and the model's miss are both shown.
+        assert backend["probes"][0]["followup_unsent"]
+        assert check.metrics["mechanism_cause"] == "backend_unverified"
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert followup["status"] == "inconclusive" and followup["copy_cause"] == "model"
+        assert followup["label"] == "Some follow-ups not completed, copy score failed"
+        assert followup["summary"].startswith("1 backend follow-up was not sent; inference after cancellation is "
+                                              "unverified; the model answered short.code.v2 wrong")
     if mode == "followup_budget":
         assert backend["status"] == "inconclusive" and check.metrics["mechanism_cause"] == "reasoning_budget"
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
         followup = check.metrics["cancellation_results"]["followup"]
-        assert followup["status"] == "inconclusive" and followup["label"] == "Reply received, no scored answer"
-        assert followup["summary"] == "1 of 2 follow-ups ran out of output budget before an answer."
+        assert followup["status"] == "inconclusive" and followup["label"] == "Reply without an answer, copy score passed"
+        assert followup["summary"] == "1 backend follow-up ran out of output budget before an answer."
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
         assert check.metrics["cancellation_results"]["followup"]["status"] == "pass"
