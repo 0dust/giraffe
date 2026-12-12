@@ -472,6 +472,18 @@ def test_row_13_live_snapshot_never_raises_and_holds_for_present_stages(at_ms):
     assert_stage_invariants(snapshot, partial=True)
 
 
+def test_row_13_open_live_sending_row_still_draws_its_band():
+    # B2: only closed zero-width rows are left off the chart; an open row draws to now.
+    first = POINT.replace("c2", "c1")
+    records = [_load_record("a", 0, 500, first), _load_record("b", 200, 1100, first)]
+    rows = [_row(first, "concurrency", 0, 1000, 1), _row(first + ".drain", "drain", 1000, 1100, 1)]
+    snapshot = _live(_hand(records, rows), 700)
+    assert snapshot.observations["targets"][snapshot.requests[0].target]["schedule_transitions"][0]["end_ms"] is None
+    stage, = _stages(snapshot)
+    bands = _summary(snapshot, stage["id"])["schedule_intervals"]
+    assert len(bands) == 1 and bands[0]["end_elapsed_s"] > bands[0]["elapsed_s"], bands
+
+
 def test_row_14_zero_length_named_sending_row_is_a_stage():
     records = [_load_record("a", 0, 500), _load_record("b", None, None, status="failed", valid=False)]
     rows = [_row(POINT, "concurrency", 1000, 1000), _row(POINT + ".drain", "drain", 1000, 1000)]
@@ -534,6 +546,9 @@ def test_row_18_all_late_activations_omit_the_idle_step(monkeypatch):
     assert stage["schedule_indices"][0] == 0 and stage["start_ms"] == rows[0]["start_ms"]
     for window in target["windows"]:
         assert "–" in window["selection_label"] and "(-" not in window["selection_label"], window["selection_label"]
+    # The full window and its stage share one origin: the earlier stage start.
+    assert f"({(full['start_ms'] - stage['start_ms']) / 1000:,.2f}–" in full["selection_label"], full["selection_label"]
+    assert full["start_ms"] > stage["start_ms"]
     for window in (stage, full):
         summary = _summary(value, window["id"])
         assert summary["metrics"]["offered_rate"]["value"] == [20, 40]
@@ -595,3 +610,29 @@ def test_unnamed_row_overlapping_a_stage_never_becomes_a_stage():
     assert (stage["stage_id"], stage["request_count"], stage["schedule_indices"]) == (POINT, 3, [0, 1])
     assert (full["stage_count"], full["schedule_indices"]) == (1, [0, 1])
     assert_stage_invariants(value, partial=True)
+
+
+def test_idle_step_does_not_change_the_band_label_of_a_one_step_stage():
+    # An idle (0 requests/s) step is dropped before step labelling, so a stage
+    # left with one active step keeps the producer label, as without the idle step.
+    from tests.test_performance import record, report as make_report
+    window = "multi_user_2_arrivals"
+
+    def request(identifier, start, end):
+        return record(identifier, start=start, end=end).model_copy(update=dict(
+            scenario=window, condition_id=window, check_ids=["multi_user"], output_tokens=5,
+            workload={"window_id": window, "role": "arrivals"}))
+
+    def row(start, end, rate, kind="arrival_rate"):
+        return dict(stage_id=window + (".drain" if kind == "drain" else ""), check_id="multi_user", kind=kind,
+                    label="Drain" if kind == "drain" else "arrivals", pattern="steady_with_bursts",
+                    start_ms=start, end_ms=end, intended_concurrency=None, intended_rate_rps=rate)
+
+    bands = {}
+    for name, rows in (("idle first", [row(0, 100, 0), row(100, 200, 20), row(200, 300, 0, "drain")]),
+                       ("no idle", [row(0, 200, 20), row(200, 300, 0, "drain")])):
+        value = make_report([request("a", 120, 150), request("b", 150, 260)],
+                            observations={"targets": {"t": {"schedule_transitions": rows}}})
+        stage, = _stages(value)
+        bands[name] = [band["label"] for band in _summary(value, stage["id"])["schedule_intervals"]]
+    assert bands["idle first"] == bands["no idle"] == ["arrivals", "Drain"], bands

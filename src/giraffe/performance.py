@@ -658,8 +658,10 @@ def _window_summary(report, target, window, records, series, observation):
     # Copies only: persisted schedule rows are never relabelled.
     schedule = observation.get("schedule_transitions", [])
     owned = [index for index in window.get("schedule_indices", []) if index < len(schedule)]
-    transitions = [row for row in _step_labelled([schedule[index] for index in owned])
-                   if not _idle(row) and start is not None and row.get("start_ms", math.inf) < end
+    # Idle steps go before step labelling, so a stage left with one active step
+    # keeps the producer label, as it would without the idle step.
+    transitions = [row for row in _step_labelled([schedule[index] for index in owned if not _idle(schedule[index])])
+                   if start is not None and row.get("start_ms", math.inf) < end
                    and (row.get("end_ms") if row.get("end_ms") is not None else end) > start]
     # Closed zero-width rows stay in schedule_indices (a drain still pairs) but
     # draw no chart band; open live rows still draw.
