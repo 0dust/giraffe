@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .live_progress import LiveProgress
 
-from . import states
+from . import reason_codes as rc, states
 
 REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken", "rich")
 
@@ -861,7 +861,7 @@ def _main(argv: list[str] | None = None) -> int:
             if html_path is None and args.run_dir.is_dir():
                 html_path = companion_html(json_path)
             _ci_outputs(report, args, json_path, html_path, directory)
-            _print_result(report, json_path, html_path, {}, directory=directory)
+            _print_result(report, json_path, html_path, {}, directory=directory, verbose=args.verbose)
             if deferred:
                 raise deferred[0]  # exit 4 after every output above was written
             return 0
@@ -998,12 +998,8 @@ def _main(argv: list[str] | None = None) -> int:
 
             guard = open_file_guard(config, raise_limit=True)
             if guard["errors"]:
-                message = guard["errors"][0]["msg"]
-                _say(f"giraffe: {message}")
-                _blocked_outputs(config, args, directory, message)
-                if json_output:
-                    emit("blocked", states.EXIT_CODE_BLOCKED, message=message, errors=guard["errors"])
-                return states.EXIT_CODE_BLOCKED
+                return _blocked_before_start(config, args, directory, emit if json_output else None,
+                                             "open_file_limit", guard["errors"][0]["msg"], errors=guard["errors"])
             warnings.extend(item["msg"] for item in guard["warnings"])
             for item in guard["warnings"]:
                 _warn(item["msg"])
@@ -1011,11 +1007,8 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             asyncio.run(ensure_tokenizers(config))
         except TokenizerUnavailable as error:
-            _say(f"giraffe: {error}")
-            _blocked_outputs(config, args, directory, str(error))
-            if json_output:
-                emit("blocked", states.EXIT_CODE_BLOCKED, message=str(error))
-            return states.EXIT_CODE_BLOCKED
+            return _blocked_before_start(config, args, directory, emit if json_output else None,
+                                         "tokenizer_unavailable", str(error))
         # Explicit identity probes must not spend or require shared credentials
         # before measuring their own gateway policy and attribution evidence.
         from giraffe.identities import gateway_identities_only
@@ -1043,19 +1036,15 @@ def _main(argv: list[str] | None = None) -> int:
             blocked = asyncio.run(preflight())
             if blocked:
                 target, message = blocked
-                _say(f"giraffe: preflight failed for {target}: {message}")
-                _blocked_outputs(config, args, directory, message)
-                if json_output:
-                    emit("blocked", states.EXIT_CODE_BLOCKED, target=target, message=message)
-                return states.EXIT_CODE_BLOCKED
+                return _blocked_before_start(config, args, directory, emit if json_output else None,
+                                             "preflight_failed", message, target=target)
         if args.command == "run" and not args.skip_preflight and "load" in config.checks:
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
             config._preflight_context_windows = windows
             plan = request_plan(config, observations=load_observations(runs_root, config), context_windows=windows)
         planning_warnings = plan["warnings"]
-        for warning in planning_warnings:
-            _warn(warning)
+        _announce_plan_warnings(plan, verbose=getattr(args, "verbose", None))
         warnings = planning_warnings + warnings
         directory.mkdir(parents=True, exist_ok=True)
         started_at = datetime.now(timezone.utc).isoformat()
@@ -1324,19 +1313,33 @@ def _main(argv: list[str] | None = None) -> int:
         return failure([{"loc": [], "message": str(error), "type": type(error).__name__}])
 
 
-def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Path, reason: str) -> None:
-    """Export CI evidence for a valid configuration blocked before suite traffic."""
-    if not (getattr(args, "junit", None) or getattr(args, "summary_md", None)):
-        return
+def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory: Path, emit, blocker: str,
+                          message: str, *, target: str | None = None, errors: list[dict] | None = None) -> int:
+    """End a valid configuration that a guard blocked before suite traffic; every output carries one reason.
+
+    ``blocker`` names the guard (``blocked_before_start.blocker``). The stderr line, the CI files
+    (``--junit``, ``--summary-md``) and the ``--json`` object (``emit``; None without ``--json``)
+    all state ``message``; the preflight guard adds its ``target``, the open-file guard its ``errors``.
+    """
     from giraffe.models import CheckResult
+    reason = rc.reason("blocked_before_start", blocker=blocker)
     now = datetime.now(timezone.utc).isoformat()
     report = RunReport(run_id=directory.name, started_at=now, finished_at=now, overall="blocked",
-                       abort_reason=reason, manifest={
+                       abort_reason=message, manifest={
                            "config": config.model_dump(mode="json"), "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
-                       checks=[CheckResult(id=check, target=target.name, title=CHECK_NAMES[check],
-                                           status="blocked", summary=reason)
-                               for target in config.targets for check in config.checks])
+                       checks=[CheckResult(id=check, target=item.name, title=CHECK_NAMES[check],
+                                           status="blocked", summary=message, reasons=[reason])
+                               for item in config.targets for check in config.checks])
+    for check in report.checks:
+        rc.check_reasons(check, labelled=True)
+    _say(f"giraffe: preflight failed for {target}: {message}" if blocker == "preflight_failed"
+         else f"giraffe: {message}")
     _ci_outputs(report, args, None, None, None)
+    if emit is not None:
+        emit("blocked", states.EXIT_CODE_BLOCKED, **({"target": target} if target is not None else {}),
+             message=message, **({"errors": errors} if errors is not None else {}),
+             reasons=[reason.model_dump(mode="json")])
+    return states.EXIT_CODE_BLOCKED
 
 
 def _ci_outputs(report: RunReport, args: argparse.Namespace, json_path: Path | None, html_path: Path | None,
@@ -1414,6 +1417,19 @@ def _console():
 
 def _warn(message: str) -> None:
     _console().warn(message)
+
+
+def _announce_plan_warnings(plan: dict, *, verbose: bool | None) -> None:
+    """Pre-run warnings; each check's timing allowance stays out of the way unless asked for, with one hint per run.
+
+    ``verbose`` is None for commands without a --verbose flag: no details and no hint to add a flag they lack."""
+    details = {notice["msg"]: notice["details"] for notice in plan.get("time_warnings", []) if notice.get("details")}
+    for warning in plan["warnings"]:
+        _warn(warning)
+        if verbose and warning in details:
+            _console().note(details[warning])
+    if verbose is False and any(warning in details for warning in plan["warnings"]):
+        _console().write(["Add --verbose to list each check's timing allowance."])
 
 
 def _say(message: str) -> None:

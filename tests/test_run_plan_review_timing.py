@@ -91,7 +91,9 @@ def test_conversation_allowance_counts_all_batches_once():
     assert summary["total_seconds"] == phase["total_seconds"] == 3600
     assert len([item for item in plan["time_timeline"] if item["id"] == "sessions"]) == 12
     risk, = plan["time_warnings"]
-    assert "3,600 s in total" in risk["msg"]
+    # A total beyond the 1,000 s limit is a possibility in details, never stated as a duration.
+    assert "3,600" not in risk["msg"] + " ".join(risk["details"])
+    assert any("could run past the 1,000 s limit only if" in line for line in risk["details"])
     assert "300 s in total" not in risk["msg"]
     assert risk["check_time_summaries"] == plan["check_time_summaries"]
 
@@ -112,7 +114,9 @@ def test_recovery_total_retains_equal_before_and_after_probe_groups():
     assert summary["configured_seconds"] == 5
     assert summary["total_seconds"] == 4205
     risk, = plan["time_warnings"]
-    assert "4,205 s in total" in risk["msg"]
+    assert "4,205" not in risk["msg"] + " ".join(risk["details"])
+    assert any("configured schedule; its request and wait allowances could take it past the 1,000 s limit" in line
+               for line in risk["details"])
 
 
 @pytest.mark.parametrize("limit,exceeds", [(100, True), (180, False), (181, False), (1000, False)])

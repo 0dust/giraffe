@@ -22,7 +22,7 @@ from urllib.parse import SplitResult
 
 from pydantic import ValidationError
 
-from . import states
+from . import reason_codes as rc, states
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
@@ -1135,12 +1135,17 @@ def _load_not_delivered(point):
                               and point.get("load_qualified") is False)))
 
 
+def _server_limited_text(point):
+    # Same wording as the load verdict; a saved report cannot name the engine.
+    from .check_verdicts import delivery_phrase
+    return (f"{delivery_phrase(point.get('delivery_cause'), point.get('server_evidenced_concurrency'))} "
+            f"at {point['level']} requested concurrent requests")
+
+
 def _server_limited_load(point):
-    return bool(_load_not_delivered(point) and point.get("pattern") == "concurrent"
-                and point.get("level") and point.get("server_evidenced_concurrency") is not None
-                and point.get("client_mean_inflight") is not None
-                and point["client_mean_inflight"] >= .9 * point["level"]
-                and 0 < point["server_evidenced_concurrency"] < point["level"]
+    # Same evidence rule as the load verdict (load_test.delivery_cause).
+    from .load_test import SERVER_LIMITED
+    return bool(_load_not_delivered(point) and point.get("delivery_cause") in SERVER_LIMITED
                 and not point.get("concurrency_reason"))
 
 
@@ -1250,7 +1255,7 @@ def _compare_load_tests(
         return text
 
     def server_reason(point):
-        return f"streamed output evidenced peak overlap of {point['server_evidenced_concurrency']} against {point['level']} requested concurrent requests"
+        return _server_limited_text(point)
 
     current_points, old_points = points(current), points(old)
     for cohort in dict.fromkeys([*old_points, *current_points]):
@@ -2596,7 +2601,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                 point = load_points[label].get(records[0].load_point.get("point_id"), records[0].load_point)
                                 if _load_not_delivered(point):
                                     if _server_limited_load(point):
-                                        message = f"{label} streamed output evidenced peak overlap of {point['server_evidenced_concurrency']} against {point['level']} requested concurrent requests; requested load was not evidenced, so the timing populations differ."
+                                        message = f"{label}: {_server_limited_text(point)}; requested load was not evidenced, so the timing populations differ."
                                     else:
                                         detail = point.get("concurrency_reason") or point.get("reason") or "Client occupancy or stream concurrency evidence is insufficient."
                                         message = f"{label} requested concurrency was not delivered or evidenced; {detail} Server queueing is not established."
@@ -2696,9 +2701,20 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             _comparison_reason(target_reasons, target_details, "Automatic scale-down comparison is unsupported: separate external removals are not interchangeable traffic measurements.",
                                "scale_down_unsupported")
         verdict_reasons = access_reasons if access_only and current_access else target_reasons
+        verdict_details = _comparison_reason_details(verdict_reasons, target_details, user_details)
+        reason_codes = list(dict.fromkeys(detail["code"] for detail in verdict_details))
+        # The three "Nothing comparable" branches below; the lists are empty where their sentence names none.
+        nothing_comparable = (rc.reason("baseline_nothing_comparable", reason_codes=reason_codes,
+                                        missing_checks=missing_checks, load_reason_code="no_accepted_baseline")
+                              if (load_tests or {}).get("reason_code") == "no_accepted_baseline" else
+                              rc.reason("baseline_nothing_comparable", reason_codes=reason_codes,
+                                        missing_checks=missing_checks))
         if failures or load_failures:
             status = "fail"
             summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
+            baseline_reasons = [rc.reason("baseline_regression", metric_regressions=len(failures),
+                                 load_regressions=len(load_failures), baseline_run_id=baseline.run_id,
+                                 uncompared_reason_codes=reason_codes)]
             if load_failures:
                 summary += f" {len(load_failures)} previously acceptable tested load(s) now fail."
             if verdict_reasons:
@@ -2707,12 +2723,19 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             status = "inconclusive"
             prefix = ("Nothing comparable between the runs. " if not assessed and not point_count
                       else "Baseline comparison is inconclusive: ")
+            baseline_reasons = ([nothing_comparable]
+                       if not assessed and not point_count else
+                       [rc.reason("baseline_partially_comparable", reason_codes=reason_codes,
+                                  missing_checks=missing_checks)])
             summary = prefix + " ".join(verdict_reasons)
             if missing_checks:
                 summary += " No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif missing_checks:
             status = "inconclusive"
             prefix = "Nothing comparable between the runs. " if not assessed and not point_count else ""
+            baseline_reasons = ([nothing_comparable]
+                       if not assessed and not point_count else
+                       [rc.reason("baseline_check_not_covered", missing_checks=missing_checks)])
             summary = prefix + "No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif (load_tests is not None and load_tests["status"] == "inconclusive"
               and load_tests.get("reason_code") != "no_accepted_baseline"):
@@ -2720,11 +2743,18 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             # preservation of a different, previously accepted load level.
             status = "inconclusive"
             summary = load_tests["reason"]
+            acceptance_counts = load_tests.get("summary_counts", {})
+            baseline_reasons = [rc.reason("baseline_load_acceptance_unverified",
+                                 not_established_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_CURRENT, 0),
+                                 not_tested_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_TESTED_IN_CURRENT, 0),
+                                 work_changed=acceptance_counts.get(states.LOAD_ACCEPTANCE_WORK_CHANGED, 0))]
         elif not assessed and not point_count:
             status = "inconclusive"
             summary = "Nothing comparable between the runs."
+            baseline_reasons = [nothing_comparable]
         else:
             status = "pass"
+            baseline_reasons = []
             measurements = ([f"{len(assessed)} comparable metric(s)"] if assessed else [])
             if point_count:
                 measurements.append(f"{point_count} comparable acceptance point(s)")
@@ -2743,7 +2773,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         entry = {"target": name, "status": status, "summary": summary, "reasons": verdict_reasons,
                  "load_exclusions": load_exclusions,
                  "observed_outputs": observed_outputs,
-                 "reason_details": _comparison_reason_details(verdict_reasons, target_details, user_details),
+                 "reason_details": verdict_details,
                  "client_delayed_runs": saturated_runs,
                  "generator_saturated_runs": saturated_runs,
                  "identity_changes": identity_changes, "configuration_diff": configuration_diff,
@@ -2766,7 +2796,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                      "baseline_run_id": baseline.run_id},
             evidence_ids=list(dict.fromkeys(rid for row in failures + load_failures
                                             for rid in row["evidence_ids"])),
+            reasons=baseline_reasons,
         ))
+        rc.check_reasons(result.checks[-1])
     baseline_checks = [check for check in result.checks if check.id == "baseline"]
     comparison["status"] = overall_status(baseline_checks)
     comparison["comparability"] = states.worst_baseline_comparability([
@@ -2798,14 +2830,16 @@ def _retained(report: RunReport) -> RunReport:
         result.checks = []
         for check in report.checks:
             summary = _without_answer_excerpts(check.summary)
+            # The detail layer carries the same Expected/received excerpts as a summary can.
+            detail = _without_answer_excerpts(check.detail) if check.detail else check.detail
             scenarios = check.metrics.get("scenarios", {})
             changed = {name: {**scenario, "summary": _without_answer_excerpts(scenario["summary"])}
                        for name, scenario in scenarios.items()
                        if _without_answer_excerpts(scenario["summary"]) != scenario["summary"]}
             metrics = ({**check.metrics, "scenarios": {**scenarios, **changed}}
                        if changed else check.metrics)
-            result.checks.append(check.model_copy(update={"summary": summary, "metrics": metrics})
-                                 if summary != check.summary or changed else check)
+            result.checks.append(check.model_copy(update={"summary": summary, "detail": detail, "metrics": metrics})
+                                 if summary != check.summary or detail != check.detail or changed else check)
     failed_evidence = {rid for check in result.checks if check.status in {"fail", "blocked", "inconclusive"}
                        for rid in check.evidence_ids}
     result.requests = []
@@ -3008,25 +3042,31 @@ def _storage_limited(report: RunReport, limit: int) -> None:
 
 
 def _without_answer_excerpts(text: str) -> str:
-    return re.sub(r' Expected: "(?:[^"\\]|\\.)*"; received: "(?:[^"\\]|\\.)*"\.', '', text)
+    from .fixtures import without_answer_excerpts
+    return without_answer_excerpts(text)
 
 
 def connection_summary(records: list[RequestRecord], url: str) -> str | None:
     # Connectivity diagnosis uses observed transport failures, not the server-error denominator.
     attempted = [r for r in records if r.status != "cancelled"]
-    classes = ("ConnectError", "ConnectTimeout", "SSLError", "ConnectionError",
-               "ConnectionRefusedError", "ProxyError", "UnsupportedProtocol")
+    classes = rc.CONNECTION_ERROR_CLASSES
     errors = []
     for record in attempted:
-        error = next((name for name in classes if name in (record.error or "")), None)
-        if error is None and "connection refused" in (record.error or "").lower():
-            error = "ConnectionRefusedError"
+        error = next((name for name in classes if name in (record.exception_class or "")), None)
         if record.http_status is not None or record.status != "failed" or error is None:
             return None
         errors.append(error)
     if not errors:
         return None
     return f"Could not connect to {url} ({', '.join(dict.fromkeys(errors))}); no checks could run"
+
+
+def connection_error_classes(records: list[RequestRecord]) -> list[str]:
+    """The transport classes a ``connection_summary`` sentence names, in its order."""
+    return list(dict.fromkeys(name for record in records if record.status != "cancelled"
+                              for name in [next((name for name in rc.CONNECTION_ERROR_CLASSES
+                                                 if name in (record.exception_class or "")), None)]
+                              if name is not None))
 
 
 def _multi_user_scenario_export(window: dict[str, Any]) -> dict[str, Any]:
@@ -3316,7 +3356,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome"}
     core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
-    scope_fields = {"scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
+    # Checks that reuse one request sample record the same measurement; merge them like other scopes.
+    scope_fields = {"check", "scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
     # A scope names each part once, and the target only when the run has several.
     configured = [item.get("name") for item in (report.manifest.get("config") or {}).get("targets") or []]
     multi_target = len(set(configured) | {target.get("target") for target in baseline.get("targets", [])} - {None}) > 1
@@ -3391,7 +3432,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
         selected.extend(ordered[:3 - len(selected)])
         if len(selected) == 3:
             break
-    result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - len(selected)))
+    shown = len(selected) + sum(row.get("other_scopes", 0) for row in selected)
+    result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
     return result
 
 
@@ -3500,6 +3542,45 @@ def request_count_lines(report: RunReport, *, grouped: bool = True) -> list[str]
         reasons = [f"{format_number(count)} {labels[reason]}{'s' if count != 1 else ''}"
                    for reason, count in counts["budget_exempt_by_reason"].items() if count]
         lines.append("Exempt: " + ", ".join(reasons))
+    return lines
+
+
+def request_count_summary(report: RunReport) -> str:
+    """The one request number a reader needs, ``Requests: 1,561 sent`` (``renderRequestCounts`` in run-view.mjs).
+
+    The limit, exempt and saved-observation counts are in ``request_count_breakdown``."""
+    counts = known_request_counts(report.observations.get("request_counts"))
+    if counts is None:
+        return request_count_lines(report)[0]
+    return (f"Requests: {_format_number(counts['sent'])} sent"
+            + (" (recovered; may be incomplete)" if counts.get("complete") is False else ""))
+
+
+def request_count_breakdown(report: RunReport) -> list[str]:
+    """Each secondary request count with what it means; empty when counts were not recorded."""
+    counts = known_request_counts(report.observations.get("request_counts"))
+    if counts is None:
+        return []
+    labels = {states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT: "connection preflight",
+              states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS: "readiness probe after a restart"}
+    exempt = ", ".join(f"{_format_number(count)} {labels[reason]}"
+                       for reason, count in counts["budget_exempt_by_reason"].items() if count)
+    lines = [f"{_format_number(counts['budget_counted'])} counted toward Maximum requests: the requests the limit charges.",
+             f"{_format_number(counts['budget_exempt'])} exempt from the limit"
+             + (f" ({exempt})" if exempt else "") + ": setup requests the limit does not charge.",
+             f"{_format_number(counts['saved_observations'])} saved in report.json: the measurement requests you can inspect; "
+             "setup probes are not saved."]
+    if counts.get("budget_counted_unsent", 0):
+        lines.append(f"{_format_number(counts['budget_counted_unsent'])} counted but not sent: scheduled requests that "
+                     "used the limit without reaching the endpoint.")
+    targets = counts.get("targets") or {}
+    if len(targets) > 1:
+        # Several endpoints: each one's own counts (``targetCounts`` in run-view.mjs).
+        for name, item in targets.items():
+            unsent = (f" · {_format_number(item['budget_counted_unsent'])} counted but not sent"
+                      if item.get("budget_counted_unsent") else "")
+            lines.append(f"{_format_number(item['sent'])} sent to {name}: {_format_number(item['budget_counted'])} counted · "
+                         f"{_format_number(item['budget_exempt'])} exempt · {_format_number(item['saved_observations'])} saved{unsent}.")
     return lines
 
 
@@ -3686,7 +3767,9 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
                "checks": [{"id": check.id, "target": check.target, "title": check.title[:MAX_FAILURE_SUMMARY_TITLE_CHARS],
                            "status": check.status, "summary": (
                                text if len(text := _without_answer_excerpts(check.summary)) <= MAX_FAILURE_SUMMARY_CHARS
-                               else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]")}
+                               else text[:MAX_FAILURE_SUMMARY_CHARS] + " … [truncated]"),
+                           **({"reasons": [item.model_dump(mode="json") for item in check.reasons]}
+                              if check.reasons else {})}
                           for check in report.checks]}
     try:
         _atomic_write(directory / "summary.json", json.dumps(summary, ensure_ascii=False, separators=(",", ":")))

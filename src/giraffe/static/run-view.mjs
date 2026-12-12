@@ -148,13 +148,54 @@ export function answerExcerpt(value) {
   const text=value===undefined?'Not recorded':typeof value==='string'?value:JSON.stringify(value);
   return text.length>130?`<details class="answer-excerpt"><summary>${escape(text.slice(0,130))}…</summary><pre>${escape(text)}</pre></details>`:escape(text);
 }
+// The difference the scorer recorded for a failed exact answer: UTF-16 offsets into the saved
+// expected text and output, so every view marks exactly what the terminal reports. Null when the
+// texts were not saved or no longer match the recorded lengths.
+export function storedAnswerDiff(record) {
+  const diff=record.answer_diff,expected=record.evaluation?.expected,output=record.output;
+  if(!diff||typeof expected!=='string'||typeof output!=='string')return null;
+  // Saved evidence may be edited or come from another version: any doubt falls back to the plain view.
+  const offset=(text,value)=>Number.isSafeInteger(value)&&value>=0&&value<=text.length
+    &&!(value>0&&value<text.length&&/[\uD800-\uDBFF]/.test(text[value-1])&&/[\uDC00-\uDFFF]/.test(text[value]));
+  const side=(value,text)=>value&&value.length===text.length&&['start','end','context_start','context_end'].every(key=>offset(text,value[key]))
+    &&value.context_start<=value.start&&value.start<=value.end&&value.start<=value.context_end;
+  const spans=Array.isArray(diff.received_spans)?diff.received_spans:[];
+  const spansOk=spans.every((span,index)=>Array.isArray(span)&&span.length===2&&offset(output,span[0])&&offset(output,span[1])&&span[0]<=span[1]&&(!index||spans[index-1][1]<=span[0]));
+  if(!['stopped','continued','changed','empty'].includes(diff.kind)||typeof diff.summary!=='string'||!side(diff.expected,expected)||!side(diff.received,output)||!spansOk)return null;
+  return {diff,expected,output,spans};
+}
+const answerDiffGap=(diff,side)=>side==='Expected'?(diff.kind==='continued'?'Expected ends here':'Expected has nothing here'):diff.kind==='empty'?'Empty answer':diff.kind==='stopped'?'Received ends here':'Received has nothing here';
+// One side with its difference marked. `spans` are the parts of the text the scorer compared:
+// the preview shows only those, and text between them (reasoning) is never marked. Marker words
+// come from CSS generated content, which screen readers announce but copying leaves out.
+export function markedAnswer(text,side,label,diff,{preview=false,spans=null}={}) {
+  const from=preview?side.context_start:0,until=preview?side.context_end:text.length,pieces=[];
+  let at=from;
+  for(const [a,b] of spans?.length?spans:[[0,text.length]]){
+    const start=Math.max(a,from),end=Math.min(b,until);if(end<=start)continue;
+    if(!preview&&start>at)pieces.push([at,start,false]);
+    pieces.push([start,end,true]);at=end;
+  }
+  if(!preview&&at<until)pieces.push([at,until,false]);
+  const gap=`<mark class="answer-diff-mark answer-diff-gap" data-gap="${escape(answerDiffGap(diff,label))}"></mark>`;
+  let html='',gapShown=side.end>side.start;
+  for(const [start,end,compared] of pieces){
+    if(!gapShown&&compared&&side.start<end){
+      const at=Math.max(start,side.start);html+=escape(text.slice(start,at))+gap;gapShown=true;html+=escape(text.slice(at,end));continue;
+    }
+    const markStart=Math.max(start,side.start),markEnd=Math.min(end,side.end);
+    html+=compared&&markStart<markEnd?`${escape(text.slice(start,markStart))}<mark class="answer-diff-mark" data-side="${escape(label)}">${escape(text.slice(markStart,markEnd))}</mark>${escape(text.slice(markEnd,end))}`:escape(text.slice(start,end));
+  }
+  if(!gapShown)html+=gap;
+  return `${preview&&side.more_before?'…':''}${html}${preview&&(side.more_after||side.end>until)?'…':''}`;
+}
 export function metric(label,value,detail=''){return `<div class="metric"><dt>${escape(label)}</dt><dd>${escape(value)}</dd>${detail?`<small>${escape(detail)}</small>`:''}</div>`;}
 export function renderGpuSnapshots(snapshots){return snapshots.map(snapshot=>`<div class="metric-table"><h3>${escape(human(snapshot.phase))} <span class="hint">${date(snapshot.collected_at)}</span></h3>${snapshot.reason?`<p class="hint" style="margin:12px 0">${escape(snapshot.reason)}</p>`:''}${snapshot.unavailable?.length?`<p class="hint" style="margin:12px 0">Unavailable: ${snapshot.unavailable.map(human).map(escape).join(', ')}</p>`:''}${snapshot.samples?.length?`<table><thead><tr><th>Metric</th><th>Value</th><th>Freshness</th></tr></thead><tbody>${snapshot.samples.map(s=>`<tr><td>${escape(s.name)}<small>${escape(s.labels)}</small></td><td class="mono">${number(s.value,3)}</td><td>${s.stale?'Stale':s.age_seconds==null?'Scrape only':`${number(s.age_seconds,1)}s old`}</td></tr>`).join('')}</tbody></table>`:''}</div>`).join('');}
 export function loadAcceptanceChangeLabel(change, status) {
   if(change===undefined)return `Recorded: ${human(status||'inconclusive')}`;
   return ({gained:'Newly accepted',lost:'Lost',unchanged_accepted:'Still accepted',unchanged_not_accepted:'Still not accepted',not_established_in_baseline:'Not established in baseline',accepted_baseline_not_established:'Accepted now; not established in baseline',not_established_in_current:'Not established in current',not_established:'Not established',not_tested_in_baseline:'Not tested in baseline',not_tested_in_current:'Not tested in current',work_changed:'Requested work changed'})[change]||human(change||'inconclusive');
 }
-export function isProbe(r){return ['client_cancel','client_deadline','deadline_probe'].includes(r.scenario)||/intentional cancellation/i.test(r.error || '');}
+export function isProbe(r){return ['client_cancel','client_deadline','deadline_probe'].includes(r.scenario)||r.error_code==='intentional_cancellation';}
 export function comparisonOutputs(target) {
   if(target.observed_outputs)return target.observed_outputs;
   const seen=new Set(),rows=[];
@@ -605,6 +646,18 @@ export function infoHelp(name,label,help,details='') {
   const id=`field-${name}`;
   return `<button type="button" class="field-info" id="${escape(id)}-info" popovertarget="${escape(id)}-help" aria-label="About ${escape(label)}" aria-describedby="${escape(id)}-help-text"><span aria-hidden="true">i</span></button><div id="${escape(id)}-help" class="field-help" popover="auto" data-help-for="${escape(id)}-info" role="note"><strong>${escape(label)}</strong><p id="${escape(id)}-help-text">${escape(help)}</p>${details}</div>`;
 }
+// A limitation of the verdict, labelled and kept apart from it; the next step sits behind the info button.
+// A check's detail layer: one fact per line, "- " lines as a list under their lead (detail_lines in summary_model.py).
+export function detailBody(text) {
+  const rows=String(text||'').split('\n').map(line=>line.replace(/\s+/g,' ').trim()).filter(Boolean);let html='',items=[];
+  const flush=()=>{if(items.length)html+=`<ul>${items.map(item=>`<li>${escape(item)}</li>`).join('')}</ul>`;items=[];};
+  for(const row of rows){if(row.startsWith('- '))items.push(row.slice(2));else{flush();html+=`<p>${escape(row)}</p>`;}}
+  flush();return html;
+}
+export function renderCaveat(check,key) {
+  const caveat=check.caveat;if(!caveat?.label)return '';
+  return `<p class="hint finding-check-caveat"><strong>Caveat · ${escape(caveat.label)}</strong> ${escape(caveat.text||'')} ${infoHelp(`caveat-${String(key).replace(/[^\w-]/g,'-')}`,caveat.label,caveat.next_step||'')}</p>`;
+}
 export const comparisonSections=[['answers','Answers & correctness'],['timing','Response timing'],['delivery','Request completion'],['gateway-access-decisions','Gateway access decisions'],['gateway-attribution-outcomes','Gateway attribution outcomes'],['gateway-policy-outcomes','Gateway policy outcomes']];
 export function resultActions(report,{completePass=false,savedBaseline=null}={}) {
   const failed=report.checks.filter(c=>c.id!=='baseline'&&['fail','blocked'].includes(c.status));
@@ -927,22 +980,66 @@ function renderPackResults(pack) {
   return `<div class="traffic-summary"><h3>Request-pack answers by pass</h3><p class="hint">Missing scored completions are insufficient evidence.</p>${pack.control_status?`<p>${escape(first)} ${badge(pack.control_status)}</p>`:''}</div><div class="metric-table"><table><thead><tr><th>Case</th><th>${escape(first)}</th><th>${escape(repeat)}</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 function reportConfig(report){return report?.manifest?.config || source.detail?.config || {};}
+const issueOrder=['fail','blocked','inconclusive'],attentionOrder=[...issueOrder,'not finished'];
+// Why the run stopped, in a few words (stop_label in summary_model.py); the full reason stays in Details.
+const stopLabels={user:'stopped by you',cancelled:'run cancelled',duration:'time limit reached',request_budget:'request limit reached',error_threshold:'error limit reached',rate_limit:'rate limit reached',endpoints_unresponsive:'endpoint stopped responding',memory:'memory limit reached'};
+const stopReasonKinds={'cancelled by user':'user','run cancelled':'cancelled','maximum run duration reached':'duration','maximum request budget reached':'request_budget','error threshold reached':'error_threshold','rate limit threshold reached':'rate_limit'};
+function stopLabel(report){return stopLabels[report.observations?.stop_cause?.kind||stopReasonKinds[report.abort_reason]]||'run stopped';}
+const stoppedReasonCodes=['unfinished','cancelled','run_stopped','budget_limited','time_limited'];
+// Inconclusive only because the run stopped before it finished (unfinished_by_stop in summary_model.py).
+function unfinishedByStop(check,report){return Boolean(report.abort_reason)&&check.status==='inconclusive'&&stoppedReasonCodes.includes(check.metrics?.reason_code);}
+// [group, check] for every check keeping the run from passing, failed first (_attention in summary_model.py).
+function attention(report) {
+  const rows=[];
+  for(const check of report.checks){
+    if(check.id==='baseline')continue;
+    if(check.status==='fail')rows.push(['fail',check]);
+    else if(check.required!==false&&issueOrder.includes(check.status))rows.push([unfinishedByStop(check,report)?'not finished':check.status,check]);
+  }
+  return rows.map((row,index)=>({row,index})).sort((a,b)=>attentionOrder.indexOf(a.row[0])-attentionOrder.indexOf(b.row[0])||a.index-b.index).map(item=>item.row);
+}
+// Checks that ran and need attention (run_issues in summary_model.py).
+function runIssues(report){return attention(report).filter(([group])=>group!=='not finished').map(([,check])=>check);}
+function issueCounts(rows) {
+  const parts=[];
+  for(const group of attentionOrder){const count=rows.filter(([g])=>g===group).length,word=group==='fail'?'failed':group;if(count)parts.push(parts.length?`${count} ${word}`:`${count} ${count===1?'check':'checks'} ${word}`);}
+  return parts.join(', ');
+}
+function correctCount(check){const m=check.metrics||{};return m.scored&&Number.isFinite(m.correct)&&m.correct<m.scored?`${m.correct} of ${m.scored} correct`:'';}
+function checkName(check){return checkGuide[check.id]?.name || check.title;}
+function multiTarget(report){const configured=(reportConfig(report).targets||[]).map(t=>t?.name).filter(Boolean);return (configured.length?configured:[...new Set(report.checks.map(c=>c.target))]).length>1;}
+function namedCheck(check,report){return `${multiTarget(report)?`${check.target} · `:''}${checkName(check)}`;}
+function countedRows(report){const rows=attention(report);if(!rows.some(([group])=>group!=='not finished'))return null;if(report.abort_reason&&!rows.some(([group])=>group==='fail'))return null;return rows.length>1?rows:null;}
+const connectionSummary=summary=>/could not connect|no checks could run/i.test(summary);
+// The run-detail headline speaks for the whole run (run_headline in summary_model.py).
 function mainFinding(report) {
   if(userStopped(report))return 'Stopped by you';
   if(report.abort_reason==='run cancelled')return 'Stopped';
-  const summary=reportSummary(report);if(/could not connect|no checks could run/i.test(summary))return shortReason(summary).summary;
-  const checks=report.checks.filter(c=>c.id!=='baseline'),failed=checks.find(c=>c.status==='fail');
+  const summary=reportSummary(report);if(connectionSummary(summary))return shortReason(summary).summary;
+  const checks=report.checks.filter(c=>c.id!=='baseline');
   if(!checks.length)return 'No checks ran';
-  if(failed){if(failed.metrics?.scored&&failed.metrics.correct<failed.metrics.scored)return `${checkGuide[failed.id]?.name || failed.title}: ${failed.metrics.correct} of ${failed.metrics.scored} correct`;return `${checkGuide[failed.id]?.name || failed.title} failed`;}
+  const rows=countedRows(report);if(rows)return issueCounts(rows);
+  const only=runIssues(report)[0];
+  if(only&&(only.status==='fail'||!report.abort_reason)){
+    if(only.status==='fail'){const correct=correctCount(only);return correct?`${namedCheck(only,report)}: ${correct}`:`${namedCheck(only,report)} failed`;}
+    return `${namedCheck(only,report)} is ${only.status}`;
+  }
   if(report.abort_reason)return 'Run stopped with partial results';
-  const interrupted=report.observations?.resources?.memory_interrupted_checks || [];
-  const uncertain=checks.find(c=>c.required!==false&&['blocked','inconclusive'].includes(c.status)&&!(c.required===false&&interrupted.some(item=>item.target===c.target&&item.id===c.id)));
-  if(uncertain)return `${checkGuide[uncertain.id]?.name || uncertain.title} is ${uncertain.status}`;
   if(report.baseline?.status==='fail')return 'A material regression was detected';
   if(checks.some(c=>c.required!==false&&c.status==='skipped'&&!unselectedCheck(c,report)))return 'Some selected checks did not run';
   if(checks.length&&checks.every(c=>c.status==='skipped'))return 'No checks ran';
   if((report.baseline?.acceptance?.current||report.overall)==='pass')return 'Selected acceptance checks passed';
   return 'Review the recorded acceptance results';
+}
+// Names the checks a counted or stopped-run headline is about (headline_detail in summary_model.py).
+function headlineDetail(report) {
+  if(userStopped(report)||report.abort_reason==='run cancelled'||connectionSummary(reportSummary(report)))return '';
+  const rows=countedRows(report)||(report.abort_reason&&!runIssues(report).some(c=>c.status==='fail')?attention(report):[]);
+  return attentionOrder.map(group=>{
+    const names=rows.filter(([g])=>g===group).map(([,c])=>{const correct=correctCount(c);return `${namedCheck(c,report)}${correct?` (${correct})`:''}`;});
+    const label=group==='fail'?'Failed':group==='not finished'?`Not finished (${stopLabel(report)})`:group[0].toUpperCase()+group.slice(1);
+    return names.length?`${label}: ${names.join(', ')}`:'';
+  }).filter(Boolean).join(' · ');
 }
 function unselectedCheck(check,report) {
   if(check.status!=='skipped')return false;
@@ -981,7 +1078,10 @@ function timingFailureReason(record,check,report,violations) {
 }
 function inlineAnswerRequests(check,report) {
   if(check.status==='pass'||unselectedCheck(check,report))return [];
-  return findingRequests(check,report).filter(r=>r.score===false||r.evaluation||r.evaluation_error||['correctness','json','context','tools'].includes(check.id)).slice(0,3);
+  const violations=checkViolationIds(check,report),rows=findingRequests(check,report).filter(r=>r.score===false||r.evaluation||r.evaluation_error||['correctness','json','context','tools'].includes(check.id));
+  // A failed check lists its failing requests; passing ones appear only when nothing failed per request.
+  const failing=rows.filter(r=>isFailingRequest(r,violations));
+  return (failing.length?failing:rows).slice(0,3);
 }
 function responseSavingNote(record,report) {
   const text=record.output||'',calls=record.tool_calls||[],policy=reportConfig(report).retention||'failures';
@@ -1005,6 +1105,8 @@ function requestAnswerDifference(record) {
   const received=tool?.expected_calls!=null?{...(record.output?{text:record.output}:{}),tool_calls:record.tool_calls||[]}:record.tool_calls?.length&&!record.output?record.tool_calls:record.output;
   const note=responseSavingNote(record,source.detail?.report),hasBody=Boolean(record.output||record.tool_calls?.length);
   const body=hasBody?answerExcerpt(received)+(note?`<small class="hint">${escape(note)}</small>`:''):`<span class="hint">${escape(note||(record.output===undefined?'Open request for response evidence':record.status==='completed'?'Empty response':'No response recorded'))}</span>`;
+  const exact=storedAnswerDiff(record);
+  if(exact&&(hasBody||exact.diff.kind==='empty'))return `<span class="answer-difference"><span><strong>Expected:</strong> <span class="answer-diff-text">${markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff,{preview:true})}</span></span><span><strong>Received:</strong> <span class="answer-diff-text">${markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{preview:true,spans:exact.spans})}</span>${note?`<small class="hint">${escape(note)}</small>`:''}</span>${exact.diff.summary?`<small class="answer-diff-summary">${escape(exact.diff.summary)}</small>`:''}</span>`;
   return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span></span>`;
 }
 function renderLoadAcceptance(targets,sectionPrefix='results') {
@@ -1032,14 +1134,26 @@ function renderLogprobResults(value) {
   const cohorts=[...(value.conditions || []),...(value.cross_conditions || [])];
   return `<section class="tool-evaluation"><h3>Token probability consistency · ${escape(value.status)}</h3><p>${escape(value.interpretation)}</p><p>Tolerance: ${escape(value.tolerance ?? 'diagnostic')} logprob units · ${number(value.repetitions)} rounds · ${number(value.priming_rounds)} priming rounds</p><div class="metric-table"><table><thead><tr><th>Condition</th><th>Coverage</th><th>Maximum difference</th><th>Token divergence / top-k changes</th><th>Outcome</th></tr></thead><tbody>${cohorts.map(c=>`<tr><td>${(c.levels || [c.level]).map(level=>escape(testLabel({scenario:`consistency_c${level}_${c.shape}`}))).join(' vs ')}</td><td>${c.issued_requests ?? '—'} / ${c.planned_requests ?? '—'} requests<small>${number(c.compared_token_pairs)} token pairs</small></td><td>${escape(c.max_absolute_delta ?? 'unknown')}</td><td>${number(c.token_divergences)} / ${number(c.top_k_membership_changes)}</td><td>${escape(c.status)}</td></tr>`).join('')}</tbody></table></div>${cohorts.flatMap(c=>c.examples || []).map(e=>`<p>${escape(e.kind)} at position ${number(e.position)} · ${escape(e.absolute_delta ?? 'unknown')} ${e.request_ids.map(id=>`<button class="text-button" data-request="${escape(id)}">${escape(requestName(id))}</button>`).join(' ')}</p>`).join('')}</section>`;
 }
+function targetCounts(item){return `${number(item.budget_counted)} counted · ${number(item.budget_exempt)} exempt · ${number(item.saved_observations)} saved${item.budget_counted_unsent?` · ${number(item.budget_counted_unsent)} counted but not sent`:''}.`;}
 function renderRequestCounts(report,detail=null) {
   const counts=bestKnownCounts(report,detail) || report.observations?.request_counts || detail?.summary?.request_counts;
   if(!counts)return '<p class="hint">Requests: not recorded for this report</p>';
   const saved=`${number(counts.saved_observations)} saved ${counts.saved_observations===1?'observation':'observations'}`;
   if(counts.available===false&&counts.complete===false&&Number.isSafeInteger(counts.saved_observations)&&counts.saved_observations>=0)return `<p class="hint">Requests: counts unavailable for this recovered run · ${saved}</p>`;
   if(!knownCounts(counts))return '<p class="hint">Requests: not recorded for this report</p>';
-  const help='Sent counts inference requests sent to the endpoint (including attempts that failed to connect). Counted requests use the shared request limit, including scheduled requests that can use budget without being sent to the endpoint. The connection preflight and readiness probe after a cold-start restart are exempt. Saved observations are measurement requests present in report.json, even if their evidence journal entry was dropped. Readiness and performance evidence setup probes are excluded.';
-  return `<p class="hint">Requests: ${number(counts.sent)} sent · ${number(counts.budget_counted)} counted toward the limit · ${number(counts.budget_exempt)} exempt · ${saved}${counts.budget_counted_unsent?` · ${number(counts.budget_counted_unsent)} counted but not sent`:""}${counts.complete===false?" (recovered; may be incomplete)":""} ${infoHelp('request_counts','Request counts',help)}</p>`;
+  const exempt={preflight:'connection preflight',restart_readiness:'readiness probe after a restart'};
+  const exemptReasons=Object.entries(counts.budget_exempt_by_reason||{}).filter(([,value])=>value).map(([reason,value])=>`${number(value)} ${exempt[reason]||human(reason)}`).join(', ');
+  // The other counts with what each means (request_count_breakdown in reporting.py).
+  const rows=[[counts.budget_counted,'counted toward Maximum requests','the requests the limit charges.'],
+    [counts.budget_exempt,`exempt from the limit${exemptReasons?` (${exemptReasons})`:''}`,'setup requests the limit does not charge.'],
+    [counts.saved_observations,'saved in report.json','the measurement requests you can inspect; setup probes are not saved.'],
+    ...(counts.budget_counted_unsent?[[counts.budget_counted_unsent,'counted but not sent','scheduled requests that used the limit without reaching the endpoint.']]:[])];
+  const list=items=>`<dl class="request-count-breakdown">${items.map(([value,label,meaning])=>`<div><dt>${number(value)}</dt><dd><span>${escape(label)}</span>${escape(meaning[0].toUpperCase()+meaning.slice(1))}</dd></div>`).join('')}</dl>`;
+  // Several endpoints: each one's own counts (request_count_breakdown in reporting.py).
+  const targets=Object.entries(counts.targets||{});
+  const perTarget=targets.length>1?`<p class="request-count-target">By endpoint</p>${list(targets.map(([name,item])=>[item.sent,`sent to ${name}`,targetCounts(item)]))}`:'';
+  const details=list(rows)+perTarget;
+  return `<p class="hint">Requests: ${number(counts.sent)} sent${counts.complete===false?" (recovered; may be incomplete)":""} ${infoHelp('request_counts','Request counts','Sent counts every inference request sent to the endpoint, including attempts that failed to connect.',details)}</p>`;
 }
 function requestWithEvidence(record) {return viewState.findingEvidence.id===source.detail?.id?viewState.findingEvidence.records.get(record.id)||record:record;}
 function requestQuestion(record,report) {
@@ -1049,6 +1163,11 @@ function requestQuestion(record,report) {
   const content=[...messages].reverse().find(message=>message.role==='user')?.content;
   const text=(typeof content==='string'?content:Array.isArray(content)?content.filter(part=>part.type==='text').map(part=>part.text).join(' '):value.prompt || '').replace(/\s+/g,' ').trim();
   return text?text.slice(0,80)+(text.length>80?'…':''):`Open request ${value.fixture_id||value.id||''}`.trim();
+}
+function findingOutcome(record,report) {
+  const value=requestWithEvidence(record);
+  const [status,label]=value.score===false?['fail','Incorrect']:value.score===true?['pass','Correct']:isFailingRequest(value)?['fail',value.status==='completed'?'Failed':human(value.status||'failed')]:['skipped','Unscored'];
+  return `<span class="status ${status} finding-outcome">${escape(label)}</span>`;
 }
 function renderInlineAnswer(record,report,{loading=true}={}) {
   const fetched=viewState.findingEvidence.id===source.detail?.id?viewState.findingEvidence.records.get(record.id):null;
@@ -1474,10 +1593,16 @@ function renderGuidance(report,detail) {
     if(counted==null)return '<p class="result-guidance">Partial results below.</p>';
     return `<p class="result-guidance">${planned==null?`${number(counted)} requests counted`:`${number(counted)} of ${number(planned)} planned requests counted`}. Partial results below.</p>`;
   }
-  const reason=report.checks.find(c=>c.id!=='baseline'&&['fail','blocked','inconclusive'].includes(c.status));
-  const raw=reportSummary(report) || report.abort_reason || reason?.summary || resultGuidance(report),text=shortReason(raw);
+  // Under the headline, the same thing the headline is about: the checks it counts, or the one it names.
+  const named=headlineDetail(report),reason=runIssues(report)[0];
+  const raw=named || reportSummary(report) || report.abort_reason || reason?.summary || resultGuidance(report),text=named?{summary:named,rest:''}:shortReason(raw);
   const stopped=Object.entries(report.observations?.target_abort_reasons||{}).filter(([,item])=>typeof item==='string'&&item&&item!==report.abort_reason).map(([target,item])=>`Target stopped: ${target} — ${item}`);
-  const extra=[text.rest,report.abort_reason&&!raw.includes(report.abort_reason)?`Run stopped: ${report.abort_reason}`:'',...stopped].filter(Boolean);
+  const savedSummary=named?reportSummary(report):'';
+  const cancelled=report.abort_reason==='run cancelled';  // the bare "Stopped" headline: the line under it says why
+  const extra=[text.rest,savedSummary,report.abort_reason&&!cancelled&&!raw.includes(report.abort_reason)&&!savedSummary.includes(report.abort_reason)?`Run stopped: ${report.abort_reason}`:'',...stopped].filter(Boolean);
+  if(text.summary===mainFinding(report))text.summary='';  // the headline already says it (a connection failure)
+  if(cancelled&&text.summary.replace(/\.+$/,'').toLowerCase()===report.abort_reason)text.summary='';  // only the reason itself: say it once
+  if(cancelled&&!text.summary.toLowerCase().includes(report.abort_reason))text.summary=`Stopped: ${report.abort_reason}.${text.summary?` ${text.summary}`:''}`;
   return `${text.summary?`<p class="result-guidance">${escape(text.summary)}</p>`:''}${extra.length?`<details class="finding-reason"><summary>Details</summary>${extra.map(part=>`<p>${escape(part)}</p>`).join('')}</details>`:''}`;
 }
 const reportSections=[['overview','Performance overview',null],['scenarios','By scenario',null],['timing','Request timing',null],['throughput','Throughput & capacity','throughput_capacity'],['delivery','Load delivery','delivery'],['outcomes','Outcomes & quality','outcomes'],['tokens','Workload & tokens','token_accounting'],['effects','Conversations & workload effects','conversations'],['server','Server observations','server'],['baseline','Baseline comparison','baseline']];
@@ -1732,6 +1857,12 @@ function handlePerformanceChange(event) {
   if(event.target.id!=='performance-concurrency-stage')return false;
   const view=performancePlotView('concurrency');view.zoom=event.target.value;view.index=null;hidePerformanceTooltip();env.rerender();return true;
 }
+// Client TTFT is first useful output by definition when the window had no reasoning (same_value_as in performance.py).
+function sameValueAs(metrics,key) {
+  if(key!=='client_ttft'||metrics?.first_reasoning?.state!=='not_applicable')return null;
+  const value=metrics?.client_ttft?.value;
+  return value!=null&&value===metrics?.first_useful_output?.value?'first useful output':null;
+}
 function renderPerformance() {
   const {data,target,window,summary}=selectedPerformance(),scope=JSON.stringify([source.detail?.id,target?.target,window?.id]);
   if(viewState.performancePlotScope!==scope){viewState.performancePlotScope=scope;viewState.performancePlotViews.clear();}
@@ -1745,7 +1876,7 @@ function renderPerformance() {
     const timingDistributionKeys=['answer_streaming','completion_tail','answer_read_gap','reasoning_read_gap'];
     const tokenDistributionKeys=Object.keys(summary.distributions||{}).filter(key=>key.endsWith('_length'));
     const seconds=new Set(['response_latency','first_useful_output','answer_streaming','completion_tail','client_ttft','first_reasoning','server_ttft']);
-    const kpis=(summary.kpis||[]).map(key=>performanceCard(metrics[key],key,{availability:summary.availability,seconds:seconds.has(key),note:key==='output_throughput'?(metrics.completion_throughput?.semantically_identical_to_answer?'Answer and completion rates match for this usage.':'Answer tokens / matching window; completion may also include reasoning.'):key==='generation_pace'?'Median · answer streaming only':''})).join('');
+    const kpis=(summary.kpis||[]).map(key=>performanceCard(metrics[key],key,{availability:summary.availability,seconds:seconds.has(key),note:key==='output_throughput'?(metrics.completion_throughput?.semantically_identical_to_answer?'Answer and completion rates match for this usage.':'Answer tokens / matching window; completion may also include reasoning.'):key==='generation_pace'?'Median · answer streaming only':sameValueAs(metrics,key)?`Median · same as ${sameValueAs(metrics,key)}: no reasoning in this window`:''})).join('');
     body=`<section id="performance-overview" class="performance-section performance-overview"><p class="performance-window-description"><span class="performance-target-label">${escape(target.identity?.model||target.target)}</span> · ${escape(window?.description||measurementLabel(window))}${!window?.description?` · ${elapsed(window?.duration_s)}${window?.includes_startup?' · includes first-request startup':''}${window?.includes_drain?' · includes drain':''}`:''}</p>${target.scope_note?`<p class="hint performance-scope-note">${escape(target.scope_note)}</p>`:''}${availabilityNote([...(summary.kpis||[]).map(key=>metrics[key]),...distributionRows(timingKeys)])}<div class="performance-kpis">${kpis}</div>${performanceDistributions(summary,timingKeys,'All timing percentiles & definitions',{showNote:false})}</section>`;
     body+=scenarioSection();
     const timingSeries=[['response_latency_ms','Response latency','var(--text-2)'],['before_first_useful_output_ms','Before first useful output','var(--unknown)'],['answer_streaming_ms','Answer streaming time','var(--accent)'],['completion_tail_ms','Completion time (tail)','var(--pass)'],['client_ttft_ms','Client TTFT','var(--chart-ttft)']].map(([key,label,color])=>({key,label,color,scale:.001,unit:'s'}));
@@ -1861,7 +1992,7 @@ function renderChecks(report) {
   const item=c=>{
     const key=`${c.target}:${c.id}`,excerpts=inlineAnswerRequests(c,report);
     const reason=shortReason(c.summary);
-    return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${reason.rest?`<details><summary>Details</summary><p>${escape(reason.rest)}</p></details>`:''}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small></div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
+    return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${reason.rest||c.detail?`<details><summary>Details</summary>${reason.rest?`<p>${escape(reason.rest)}</p>`:''}${detailBody(c.detail)}</details>`:''}${renderCaveat(c,key)}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small>${findingOutcome(r,report)}</div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
   };
   const available=checkGroups.flatMap(group=>group.checks).filter(id=>!source.bootstrap?.checks||source.bootstrap.checks.some(check=>check.id===id));
   const configured=reportConfig(report).checks;
@@ -1959,8 +2090,12 @@ function renderEvaluationEvidence(record,report) {
   }
   const expected=evidence.scorer==='json'?JSON.stringify(evidence.expected,null,2):String(evidence.expected ?? '');
   const purpose=evidence.scorer==='none'&&typeof evidence.expected?.purpose==='string'?evidence.expected.purpose:null;
-  const schema=evidence.schema ?? evidence.schema_;
-  return `<h3 id="request-input-messages" tabindex="-1">Input messages</h3>${(evidence.messages || []).map(message=>`<h4>${escape(message.role)}</h4><div class="body-output"><pre>${escape(message.content)}</pre></div>`).join('')}<h3>Answer check</h3><p>${escape(answerChecks[evidence.scorer] || evidence.scorer)}</p>${evidence.scorer==='json'?'<p class="hint">JSON accepts one complete Markdown code fence; surrounding prose is rejected. Expected values are compared structurally.</p>':''}${evidence.scorer==='none'?(purpose?`<h3>Purpose</h3><p>${escape(purpose)}</p>`:''):`<h3>Expected answer</h3>${evidence.expected_provided?`<div class="body-output"><pre>${escape(expected)}</pre></div>`:'<p class="hint">No expected answer configured.</p>'}`}${evidence.rubric?`<h3>Judge rubric</h3><div class="body-output"><pre>${escape(evidence.rubric)}</pre></div>`:''}${schema!=null?`<details><summary>JSON schema</summary><pre>${escape(JSON.stringify(schema,null,2))}</pre></details>`:''}`;
+  const schema=evidence.schema ?? evidence.schema_,exact=record.evaluation===evidence&&storedAnswerDiff(record);
+  return `<h3 id="request-input-messages" tabindex="-1">Input messages</h3>${(evidence.messages || []).map(message=>`<h4>${escape(message.role)}</h4><div class="body-output"><pre>${escape(message.content)}</pre></div>`).join('')}<h3>Answer check</h3><p>${escape(answerChecks[evidence.scorer] || evidence.scorer)}</p>${evidence.scorer==='json'?'<p class="hint">JSON accepts one complete Markdown code fence; surrounding prose is rejected. Expected values are compared structurally.</p>':''}${evidence.scorer==='none'?(purpose?`<h3>Purpose</h3><p>${escape(purpose)}</p>`:''):`<h3>Expected answer</h3>${evidence.expected_provided?`<div class="body-output"><pre>${exact?markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff):escape(expected)}</pre></div>`:'<p class="hint">No expected answer configured.</p>'}`}${evidence.rubric?`<h3>Judge rubric</h3><div class="body-output"><pre>${escape(evidence.rubric)}</pre></div>`:''}${schema!=null?`<details><summary>JSON schema</summary><pre>${escape(JSON.stringify(schema,null,2))}</pre></details>`:''}`;
+}
+function renderAnswerDiff(exact) {
+  if(!exact)return '';
+  return `<section class="answer-diff" aria-labelledby="answer-diff-title"><h3 id="answer-diff-title">Where the answers differ</h3>${exact.diff.summary?`<p>${escape(exact.diff.summary)}</p>`:''}<dl class="answer-diff-lines"><dt>Expected</dt><dd>${markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff,{preview:true})}</dd><dt>Received</dt><dd>${markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{preview:true,spans:exact.spans})}</dd></dl></section>`;
 }
 function conditionEvidenceIdentityText(context) {
   const width=Math.max(4,String(context.total||context.number).length);
@@ -2002,9 +2137,9 @@ async function openRequest(id) {
   }
   if(!r)return;
   const evidenceReport=report||{requests:detail.live_requests||[],manifest:{config:detail.config}};
-  const retention=reportConfig(evidenceReport).retention || 'failures';
+  const retention=reportConfig(evidenceReport).retention || 'failures',exact=storedAnswerDiff(r);
   // Render a full record only after the explicit inspection action; compact rows stay compact.
-  dialog.innerHTML=`<div class="dialog-head"><div><div class="eyebrow">Request evidence</div><h2 id="request-title">${escape(testLabel(r,evidenceReport))}</h2><p class="hint">${escape(conditionInfo(r,evidenceReport).purpose)}</p></div><button class="button ghost" data-action="close-dialog" aria-label="Close request evidence">✕</button></div><div class="dialog-body">${renderRequestEvidenceContext(r,evidenceReport,conditionContext)}${renderRequestTermination(r)}<div class="statline"><span class="pill">${escape(r.target)}</span><span>Response: ${escape(r.status)}</span>${r.score===false?badge('fail','Incorrect answer'):r.score===true?badge('pass','Correct answer'):'<span class="dim">Answer unscored</span>'}</div>${isProbe(r)?'<div class="notice" style="margin-top:20px">This request is an intentional cancellation or deadline probe. Its transport status alone does not indicate a failed suite check.</div>':''}${optionalProbeRejection(r)?`<div class="notice" style="margin-top:20px">Unsupported optional capability: the endpoint rejected <code>${escape(optionalProbeRejection(r))}</code> (HTTP ${r.http_status}). This setup probe is not a serving failure${optionalProbeRejection(r)==='stream_options'?'.':'; per-token timing stays unavailable.'}</div>`:''}${r.error?`<div class="notice ${isProbe(r)||optionalProbeRejection(r)?'':'error'}" style="margin-top:20px">${escape(r.error)}</div>`:''}${r.score_message&&!(r.score_message==='No semantic scorer.'&&requestEvaluation(r,evidenceReport)?.scorer==='none'&&!requestEvaluation(r,evidenceReport)?.tool_expectation)?`<p class="hint" style="margin-top:18px">${escape(r.score_message)}</p>`:''}${renderToolEvaluation(r)}<div class="request-comparison"><section>${renderEvaluationEvidence(r,evidenceReport)}</section><section><h3>Actual answer <span class="hint">${number(r.output_chars)} recorded characters</span></h3><div class="body-output">${r.output?`<pre>${escape(r.output)}</pre>`:r.output_chars>0?`<p class="body-not-retained">Body not retained (retention: ${escape(retention)}). Measurements and scoring are preserved.</p>`:'<p class="body-not-retained">No answer text was recorded for this request.</p>'}</div>${renderLogprobEvidence(r)}${renderActualToolCalls(r)}</section></div>${renderResponseEvents(r)}${renderJudgement(r.judgement)}<details class="request-timing"><summary>Timing & transport details</summary><dl class="metrics-grid" style="margin-top:24px">${r.traffic_rate_rps!=null?metric('Arrival rate',`${number(r.traffic_rate_rps,2)} requests/s`,r.traffic_class || '')+metric('Local dispatch delay',ms(r.dispatch_lag_ms),'Measured from planned arrival; not server queue time'):''}${metric('Elapsed',ms(r.elapsed_ms))}${metric('First answer',ms(r.first_output_ms))}${metric('Last answer',ms(r.last_output_ms))}${metric('First reasoning',ms(r.first_reasoning_ms))}${metric('Longest stream gap',ms(r.max_stream_gap_ms))}${metric('Input / output tokens',`${r.load_point&&r.input_tokens==null?'not reported':number(r.input_tokens)} / ${r.load_point&&r.output_tokens==null?'not reported':number(r.output_tokens)}`,'Server-reported usage')}${metric('HTTP / finish reason',`${r.http_status ?? '—'} / ${r.finish_reason || '—'}`)}</dl></details><details class="request-reasoning"><summary>Reasoning output</summary><div class="body-output">${r.reasoning?`<pre>${escape(r.reasoning)}</pre>`:`<p class="body-not-retained">${retention==='all'?'No reasoning text was recorded.':'No reasoning body retained. This does not establish whether the model reasoned.'}</p>`}</div></details><p class="hint" style="margin-top:18px">${r.valid?'Valid non-empty completion':'Completion not validated'} · ${r.stream?'Streaming':'Non-streaming'} · ${r.stream_terminated?'Stream termination observed':'Stream termination not recorded'}</p></div><div class="dialog-footer"><button class="button" data-action="close-dialog">${$('#test-dialog')?.open?'Back to test details':'Close'}</button></div>`;
+  dialog.innerHTML=`<div class="dialog-head"><div><div class="eyebrow">Request evidence</div><h2 id="request-title">${escape(testLabel(r,evidenceReport))}</h2><p class="hint">${escape(conditionInfo(r,evidenceReport).purpose)}</p></div><button class="button ghost" data-action="close-dialog" aria-label="Close request evidence">✕</button></div><div class="dialog-body">${renderRequestEvidenceContext(r,evidenceReport,conditionContext)}${renderRequestTermination(r)}<div class="statline"><span class="pill">${escape(r.target)}</span><span>Response: ${escape(r.status)}</span>${r.score===false?badge('fail','Incorrect answer'):r.score===true?badge('pass','Correct answer'):'<span class="dim">Answer unscored</span>'}</div>${isProbe(r)?'<div class="notice" style="margin-top:20px">This request is an intentional cancellation or deadline probe. Its transport status alone does not indicate a failed suite check.</div>':''}${optionalProbeRejection(r)?`<div class="notice" style="margin-top:20px">Unsupported optional capability: the endpoint rejected <code>${escape(optionalProbeRejection(r))}</code> (HTTP ${r.http_status}). This setup probe is not a serving failure${optionalProbeRejection(r)==='stream_options'?'.':'; per-token timing stays unavailable.'}</div>`:''}${r.error?`<div class="notice ${isProbe(r)||optionalProbeRejection(r)?'':'error'}" style="margin-top:20px">${escape(r.error)}</div>`:''}${r.score_message&&!exact&&!(r.score_message==='No semantic scorer.'&&requestEvaluation(r,evidenceReport)?.scorer==='none'&&!requestEvaluation(r,evidenceReport)?.tool_expectation)?`<p class="hint" style="margin-top:18px">${escape(r.score_message)}</p>`:''}${renderToolEvaluation(r)}${renderAnswerDiff(exact)}<div class="request-comparison"><section>${renderEvaluationEvidence(r,evidenceReport)}</section><section><h3>Actual answer <span class="hint">${number(r.output_chars)} recorded characters</span></h3><div class="body-output">${r.output?`<pre>${exact?markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{spans:exact.spans}):escape(r.output)}</pre>`:r.output_chars>0?`<p class="body-not-retained">Body not retained (retention: ${escape(retention)}). Measurements and scoring are preserved.</p>`:'<p class="body-not-retained">No answer text was recorded for this request.</p>'}</div>${renderLogprobEvidence(r)}${renderActualToolCalls(r)}</section></div>${renderResponseEvents(r)}${renderJudgement(r.judgement)}<details class="request-timing"><summary>Timing & transport details</summary><dl class="metrics-grid" style="margin-top:24px">${r.traffic_rate_rps!=null?metric('Arrival rate',`${number(r.traffic_rate_rps,2)} requests/s`,r.traffic_class || '')+metric('Local dispatch delay',ms(r.dispatch_lag_ms),'Measured from planned arrival; not server queue time'):''}${metric('Elapsed',ms(r.elapsed_ms))}${metric('First answer',ms(r.first_output_ms))}${metric('Last answer',ms(r.last_output_ms))}${metric('First reasoning',ms(r.first_reasoning_ms))}${metric('Longest stream gap',ms(r.max_stream_gap_ms))}${metric('Input / output tokens',`${r.load_point&&r.input_tokens==null?'not reported':number(r.input_tokens)} / ${r.load_point&&r.output_tokens==null?'not reported':number(r.output_tokens)}`,'Server-reported usage')}${metric('HTTP / finish reason',`${r.http_status ?? '—'} / ${r.finish_reason || '—'}`)}</dl></details><details class="request-reasoning"><summary>Reasoning output</summary><div class="body-output">${r.reasoning?`<pre>${escape(r.reasoning)}</pre>`:`<p class="body-not-retained">${retention==='all'?'No reasoning text was recorded.':'No reasoning body retained. This does not establish whether the model reasoned.'}</p>`}</div></details><p class="hint" style="margin-top:18px">${r.valid?'Valid non-empty completion':'Completion not validated'} · ${r.stream?'Streaming':'Non-streaming'} · ${r.stream_terminated?'Stream termination observed':'Stream termination not recorded'}</p></div><div class="dialog-footer"><button class="button" data-action="close-dialog">${$('#test-dialog')?.open?'Back to test details':'Close'}</button></div>`;
   if(!dialog.open)dialog.showModal();
 }
 function handleReportNavigationClick(event) {
@@ -2035,7 +2170,10 @@ function handleReportSelectionClick(event) {
   const check=event.target.closest('[data-check]');if(check){
     // Keep the user's place: the list keeps its scroll, the clicked check stays marked, and the page only moves enough to show its details.
     const list=$('.check-list'),listScroll=list?.scrollTop || 0;
-    viewState.selectedCheck=check.dataset.check;viewState.failingRequestsOnly=false;viewState.checkNavigatorOpen=false;env.patch($('#result-content'),renderChecks(source.detail.report||summaryReport(source.detail)));
+    // Clicking the open check again closes it; any other check opens instead.
+    const key=check.dataset.check,closing=viewState.selectedCheck===key;
+    viewState.selectedCheck=closing?null:key;viewState.failingRequestsOnly=false;viewState.checkNavigatorOpen=false;env.patch($('#result-content'),renderChecks(source.detail.report||summaryReport(source.detail)));
+    if(closing){const nextList=$('.check-list');if(nextList)nextList.scrollTop=listScroll;$$('[data-check]').find(node=>node.dataset.check===key)?.focus({preventScroll:true});return true;}
     const disclosure=$('.check-detail')?.closest('details');if(disclosure)disclosure.open=true;
     const nextList=$('.check-list');if(nextList)nextList.scrollTop=listScroll;
     const detail=$('.check-detail'),top=detail?.getBoundingClientRect?.().top;
@@ -2176,5 +2314,5 @@ function handleDialogCancel(event) {
   if(event.target.id==='request-dialog'){event.preventDefault();closeRequestEvidence();return true;}
   return false;
 }
-return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
+return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,headlineDetail,runIssues,unfinishedByStop,stopLabel,sameValueAs,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
 }

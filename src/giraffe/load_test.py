@@ -12,9 +12,19 @@ from decimal import Decimal
 import math
 import random
 from giraffe import clock
+from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.stats import median, percentile
 
+from giraffe.check_verdicts import (
+    STREAMING_OFF_REMEDY,
+    UNATTRIBUTED,
+    delivery_phrase,
+    engine_subject,
+    overlap_evidence,
+    parallel_remedy,
+    remedy_engine,
+)
 from giraffe.concurrent_load import (
     OutputProgress,
     _distribution,
@@ -40,6 +50,7 @@ from giraffe.models import (
 )
 from giraffe.overlap import (
     _delays,
+    MIN_OVERLAP_MS,
     _overlap,
     answer_window,
     peak_evidenced_concurrency,
@@ -978,7 +989,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
     for record in records:
         if record.status == "cancelled":
             if record.termination_reason not in AUTHORITATIVE_TERMINATION_REASONS:
-                record.error = reason or "overall run deadline reached"
+                record.error, record.error_code, record.exception_class = (
+                    reason or "overall run deadline reached", rc.LOAD_STAGE_CANCELLED, None)
             record.load_point["cancellation_reason"] = record.error
     if extended and sending_end > end:
         point["window_extension"] = {
@@ -1367,6 +1379,11 @@ def measurements(run, target, settings, point, records, shape):
         scored=len(scored),
         correct=sum(r.score is True for r in scored),
         refused=sum(r.score is False and r.refused for r in scored),
+        # Per-fixture scoring evidence, used to attribute wrong answers whatever the condition's status.
+        fixtures=[{"fixture": f, "scored": sum(r.fixture_id == f for r in scored),
+                   "wrong": sum(r.fixture_id == f and r.score is False for r in scored),
+                   "refused": sum(r.fixture_id == f and r.score is False and r.refused for r in scored)}
+                  for f in sorted({r.fixture_id for r in scored}, key=lambda f: (f is None, str(f)))],
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100
         if scored
@@ -1621,11 +1638,7 @@ def score_group(settings, point, group, records):
                 "An answer ended before the required long-output coverage; length alone is not endpoint failure.",
             )
     if point["pattern"] == "concurrent" and not point.get("load_qualified"):
-        return result(
-            "inconclusive",
-            "load_not_delivered",
-            "Requested maintained concurrency was not exercised with sufficient occupancy and streamed overlap.",
-        )
+        return result("inconclusive", "load_not_delivered", delivery_reason(point))
     if (
         point["type"] != "interference"
         and c.max_first_answer_ms is None
@@ -1661,6 +1674,10 @@ def assess_point(run, target, settings, point, records):
             and average >= 0.9 * point["level"]
         ),
     )
+    if point["pattern"] == "concurrent":
+        point["delivery_evidence"] = delivery_evidence(run, target, settings, point, records)
+        point["delivery_cause"] = (None if point["load_qualified"] else delivery_cause(
+            point, run.config.stream, run.config.concurrency))
     weights = settings.workloads.mixed.weights() if point["type"] == "mixed" else {}
     point["observed_mix"] = {
         s: {
@@ -1977,11 +1994,11 @@ async def execute(run, target, client):
 
 
 def _minimum_request_budget(run):
-    from .planning import request_plan
+    from .planning import count_plan
     selected = test_points(run.config.load_test)
     if any(point["pattern"] in {"concurrent", "interference"} for point in selected):
         return None, "duration_based"
-    plan = request_plan(run.config.model_copy(update={"max_requests": None}))
+    plan = count_plan(run.config.model_copy(update={"max_requests": None}))
     fixed = [row for row in plan["rows"] if not row["id"].startswith("load_")]
     if any(row["requests_per_target"] is None for row in fixed):
         return None, "unknown_request_count"
@@ -2000,6 +2017,189 @@ def _result_reason(points, status):
               and window_cause(point.get("preparation_reason")) == "time_limited"
               else point.get("reason_code") for point in deciding]
     return Counter(causes).most_common(1)[0][0] if causes else None
+
+
+SERVER_LIMITED = ("serialised", "server_limited")
+
+
+def _stalled_ms(run, start, end):
+    if start is None or end is None or end <= start:
+        return 0.0
+    return sum(max(0.0, min(b, end) - max(a, start)) for a, b in scheduling_delay_windows(run).windows)
+
+
+def _same_shape_single(run, target, point):
+    observation = run.observations.get(target.name, {}).get("load_test") or {}
+    return next((other for other in observation.get("points", [])
+                 if other is not point and other.get("pattern") == "concurrent" and other.get("level") == 1
+                 and other.get("type") == point.get("type") and other.get("shape") == point.get("shape")
+                 and bool(other.get("bursts")) == bool(point.get("bursts"))
+                 and (other.get("delivery_evidence") or {}).get("first_answer_p50_ms") is not None), None)
+
+
+def delivery_evidence(run, target, settings, point, records):
+    """Evidence for why maintained concurrency was or was not reached.
+
+    Answers that never overlap are not enough on their own: short or single-chunk
+    answers, client stalls and timeouts also hide overlap. A queueing server must
+    also make each request wait behind the ones ahead, so first-answer time at N
+    concurrent grows by about (N/k - 1) one-request latencies over the
+    same-shape 1-concurrent condition.
+    """
+    level = point.get("level") or 1
+    valid = [r for r in records if r.valid and r.stream and r.first_output_ms is not None
+             and r.elapsed_ms]
+    streams = [r for r in valid if (r.answer_chunks or 0) >= 2 and r.last_output_ms is not None
+               and r.last_output_ms - r.first_output_ms >= 2 * MIN_OVERLAP_MS]
+    start, end = point.get("sending_start_ms"), point.get("sending_end_ms")
+    window = (end - start) if start is not None and end is not None and end > start else None
+    evidence = {
+        "valid_streamed": len(valid),
+        "multi_chunk_streams": len(streams),
+        "required_streams": max(2 * level, settings.pass_criteria.min_valid_responses),
+        "first_answer_p50_ms": median([r.first_output_ms for r in valid]),
+        "completion_p50_ms": median([r.elapsed_ms for r in valid]),
+        "window_ms": window,
+        "stalled_fraction": _stalled_ms(run, start, end) / window if window else 0.0,
+        "backend_ids": len({r.backend_id for r in records if r.backend_id}),
+    }
+    baseline = _same_shape_single(run, target, point) if level > 1 else None
+    if baseline is not None:
+        base = baseline["delivery_evidence"]
+        evidence.update(baseline_first_answer_p50_ms=base["first_answer_p50_ms"],
+                        baseline_completion_p50_ms=base["completion_p50_ms"])
+    return evidence
+
+
+def delivery_cause(point, stream, limit=None):
+    """Why a maintained-concurrency condition did not reach its level.
+
+    ``serialised``/``server_limited`` are claimed only with full client occupancy,
+    enough multi-chunk streams, no client stall, overlap capped below the level
+    and queue-wait growth against the 1-concurrent baseline. Anything else is a
+    client-side cause or an unknown cause naming the missing evidence.
+    """
+    level, average = point.get("level"), point.get("client_mean_inflight")
+    peak = point.get("server_evidenced_concurrency") or 0
+    e = point.get("delivery_evidence") or {}
+    if not stream:
+        return "no_stream"
+    if limit is not None and limit < level:
+        return "client_limit"
+    if e.get("stalled_fraction", 0) > 0.1:
+        return "client_stalled"
+    if average is None or average < 0.9 * level:
+        window, latency = e.get("window_ms"), e.get("completion_p50_ms")
+        if window and latency and window < 3 * latency:
+            return "window_short"
+        return "client_unknown"
+    if e.get("multi_chunk_streams", 0) < e.get("required_streams", 2 * level) or peak < 1:
+        return "few_streams"
+    if peak >= level:
+        return "client_unknown"
+    if e.get("baseline_first_answer_p50_ms") is None or not e.get("baseline_completion_p50_ms"):
+        return "no_baseline"
+    expected = 0.5 * (level / peak - 1) * e["baseline_completion_p50_ms"]
+    if (e.get("first_answer_p50_ms") or 0) - e["baseline_first_answer_p50_ms"] < expected:
+        return "no_queue_growth"
+    return "serialised" if peak == 1 else "server_limited"
+
+
+def _overlap_text(level, peak):
+    """Measured overlap; "did not overlap" only when no two streamed answers did."""
+    return "answers did not overlap" if (peak or 0) <= 1 else f"at most {peak} of {level} answers overlapped"
+
+
+def _ms(value):
+    return f"{value:,.0f} ms" if isinstance(value, (int, float)) else "unknown"
+
+
+def delivery_reason(point):
+    """Per-condition sentence; the check summary uses the same causes."""
+    level, peak = point.get("level"), point.get("server_evidenced_concurrency")
+    e = point.get("delivery_evidence") or {}
+    cause = point.get("delivery_cause")
+    if cause in SERVER_LIMITED:
+        return (f"{delivery_phrase(cause, peak, 'The endpoint')}: {overlap_evidence(level, peak)}, "
+                f"and first answers took {_ms(e.get('first_answer_p50_ms'))} "
+                f"(median) against {_ms(e.get('baseline_first_answer_p50_ms'))} at 1 concurrent.")
+    return {
+        "no_stream": "Streaming is off, so overlapping answers could not be observed.",
+        "client_limit": f"The client simultaneous limit is below {level}, so {level} requests could not be kept open.",
+        "client_stalled": (f"The client was stalled for {e.get('stalled_fraction', 0):.0%} of the window, "
+                           "so the server's concurrency is unknown."),
+        "window_short": (f"The sending window ({_ms(e.get('window_ms'))}) was shorter than three answers "
+                         f"({_ms(e.get('completion_p50_ms'))} each), so {level} requests were not kept open."),
+        "few_streams": (f"Cause unknown: {e.get('multi_chunk_streams', 0)} of {e.get('required_streams', '?')} "
+                        "needed multi-chunk streamed answers were received, too few to show whether answers overlapped."),
+        "no_baseline": (f"Cause unknown: {_overlap_text(level, peak)}, but no 1-concurrent condition of the same shape "
+                        "was available to show requests waiting in a queue."),
+        "no_queue_growth": (f"Cause unknown: {_overlap_text(level, peak)}, but first-answer time did not grow with the "
+                            "number of requests ahead, so a server queue is not shown."),
+    }.get(cause, f"Cause unknown: the client kept {point.get('client_mean_inflight') or 0:.1f} of {level} requests "
+                 "open on average without a recorded client stall, limit or short window.")
+
+
+def point_short_label(point):
+    """Shape and traffic as in live progress, e.g. ``Short input / short output · 4 concurrent``."""
+    from giraffe.conditions import condition_display_name
+    shape = condition_display_name(point["id"]) if point.get("shape") else LOAD_TITLES[point["type"]]
+    return f"{shape} · {_traffic_short(point)}"
+
+
+def _traffic_short(point):
+    if point["pattern"] == "concurrent" and point.get("level"):
+        return f"{point['level']} concurrent"
+    if isinstance(point.get("rate"), (int, float)) and point["rate"]:
+        return f"{point['rate']:g} req/s · {point['pattern'].capitalize()}"
+    return point_traffic_label(point)
+
+
+def _named_conditions(points):
+    """``4 concurrent: Short input / short output, Long input / short output``."""
+    groups = {}
+    for point in points:
+        shape, _, traffic = point_short_label(point).partition(" · ")
+        groups.setdefault(traffic, []).append(shape)
+    return "; ".join(f"{traffic}: {', '.join(shapes)}" if traffic else ", ".join(shapes)
+                     for traffic, shapes in groups.items())
+
+
+def _delivery_cause_remedy(run, target, cause, members):
+    level = max(point["level"] for point in members)
+    peak = max((point.get("server_evidenced_concurrency") or 0) for point in members)
+    if cause in SERVER_LIMITED:
+        # Name the engine only for a direct server Giraffe identified; a gateway, several
+        # backends or an unknown server get the neutral subject and no engine setting.
+        engine = remedy_engine(run, target, members)
+        lower = f", or lower load_test.patterns.concurrent.levels to {peak}," if peak > 1 else ""
+        remedy = parallel_remedy(engine, level, lower)
+        cause_text = f"{delivery_phrase(cause, peak, engine_subject(engine))}, so {level} concurrent was never reached"
+        return (cause_text if engine else f"{cause_text} ({UNATTRIBUTED})"), remedy
+    window = max(((p.get("delivery_evidence") or {}).get("completion_p50_ms") or 0) for p in members)
+    # Level and peak are maxima over the group; pair them only when every condition measured the same.
+    measured = {(point["level"], point.get("server_evidenced_concurrency") or 0) for point in members}
+    overlap = (_overlap_text(level, peak) if len(measured) == 1 or peak <= 1
+               else "answers overlapped less than requested")
+    return {
+        "no_stream": ("streaming is off, so concurrent answers could not be observed",
+                      STREAMING_OFF_REMEDY),
+        "client_limit": (f"the client simultaneous limit is below {level}",
+                         f"Raise --simultaneous-limit (concurrency) to at least {level} and rerun."),
+        "client_stalled": ("the client was stalled during the window, so server concurrency is unknown",
+                           "Rerun on a less busy machine."),
+        "window_short": (f"the sending window was too short to keep {level} requests open",
+                         f"Lengthen load_test.schedule.duration_seconds to at least {max(1, math.ceil(window * 10 / 1000))} s "
+                         "or lower the selected concurrency levels."),
+        "few_streams": ("cause unknown, too few multi-chunk streamed answers to show whether answers overlapped",
+                        "Use longer streamed answers (load_test.profile output tokens) or an endpoint that streams "
+                        "tokens as they are generated, then rerun."),
+        "no_baseline": (f"{overlap} but the cause is unknown without a 1-concurrent condition of the same shape",
+                        "Add 1 to load_test.patterns.concurrent.levels and rerun."),
+        "no_queue_growth": (f"{overlap} but first-answer time did not grow with queue position, so the cause is unknown",
+                            "Inspect the per-request timings of these conditions before changing server settings."),
+    }.get(cause, (f"the client kept fewer than {level} requests open for an unidentified reason",
+                  "Inspect the per-request timings of these conditions and rerun."))
 
 
 def _result_remediation(run, points, status):
@@ -2021,53 +2221,197 @@ def _result_remediation(run, points, status):
     return {"action": "review_check", "check": "load", "code": code or "incomplete"}
 
 
-def _result_summary(run, target, points, status, settings, *, include_remedy=True):
-    if status == "pass":
-        return f"{len(points)} of {len(points)} load conditions passed."
-    deciding = [point for point in points if point["status"] == status]
-    code = _result_reason(points, status)
+_DESCRIPTIONS = {
+    "budget_limited": ("request budget reached", None),
+    "time_limited": ("run deadline reached", "Increase --max-duration (max_duration_seconds) to cover all selected sending windows and request timeouts, or select fewer rates."),
+    "client_delay": ("client scheduling delay", "Reduce the offered load or run the client on a less busy machine."),
+    "incomplete_delivery": ("scheduled requests were not delivered", "Reduce the offered rates or raise --simultaneous-limit to deliver the selected traffic."),
+    "cancelled": ("requests were cancelled", "Complete the selected sending windows and allow requests to finish."),
+    "input_not_calibrated": ("input preparation unavailable", "Configure an available tokenizer in targets[].tokenizer."),
+    "insufficient_responses": ("too few valid responses", "Lengthen load_test.schedule.duration_seconds to collect load_test.pass_criteria.min_valid_responses per result group."),
+    "missing_judgments": ("answer judgments missing", "Configure answer scorers and collect the required scored responses."),
+    "missing_case_coverage": ("saved questions lack scored responses", "Lengthen load_test.schedule.duration_seconds to exercise every selected saved question."),
+    "missing_timing": ("required timing measurements missing", "Enable streaming and use an endpoint that reports the required timing and token usage."),
+    "cached_input": ("long input was mostly cached", "Use uncached long inputs to exercise the selected workload."),
+    "insufficient_coverage": ("required token coverage not exercised", "Use saved questions and output budgets that reach the selected load_test.profile token targets."),
+    "input_not_verified": ("input token coverage not verified", "Use questions in the selected input size classes and an endpoint that reports input token usage."),
+    "measure_only": ("no latency acceptance limit configured", "Set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config to establish accepted capacity."),
+    "comparison": ("comparison workload not sufficiently exercised", "Complete both comparison windows with verified input sizes and overlapping short streams."),
+    "context_exceeded": ("request exceeds the endpoint context window", "Reduce load_test.profile input or output token targets to fit the endpoint context window."),
+    "calibration_failed": ("input preparation failed", "Correct the input preparation failure recorded in the affected conditions."),
+    "error_rate": ("endpoint error allowance exceeded", "Correct the endpoint errors recorded in the affected conditions."),
+    "output_cap": ("endpoint exceeded the requested output cap", "Configure the endpoint to respect the requested output cap."),
+    "correctness": ("the model answered wrong", "Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun."),
+    "timing": ("response timing limit exceeded", "Reduce the offered load or adjust load_test.pass_criteria to the required service target."),
+}
+_USER_STOP_CODES = {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}
+
+
+def _point_code(point):
+    if (point.get("reason_code") == "input_not_calibrated"
+            and window_cause(point.get("preparation_reason")) == "time_limited"):
+        return "time_limited"
+    return point.get("reason_code")
+
+
+_LOAD_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concurrent, then check the server's "
+                "batching and parallel-request settings and rerun.")
+_SERIAL_REMEDY = ("Compare a failing request at {} with the same prompt at 1 concurrent and check how the server "
+                  "handles queued requests, then rerun.")
+_COMPARE_REMEDY = "Compare a failing request at {} with the same prompt at 1 concurrent, then rerun."
+
+
+def _workload(point, points):
+    return [p for p in points if (p.get("type"), p.get("workload")) == (point.get("type"), point.get("workload"))]
+
+
+def _unloaded(point):
+    return point.get("pattern") == "concurrent" and point.get("level") == 1
+
+
+def _load_label(point):
+    """``4 concurrent`` or ``2 req/s``."""
+    if point.get("pattern") == "concurrent" and point.get("level"):
+        return f"{point['level']} concurrent"
+    if isinstance(point.get("rate"), (int, float)) and point["rate"]:
+        return f"{point['rate']:g} req/s"
+    return point_traffic_label(point)
+
+
+def _missed_loaded(point, points, fixture, deciding):
+    """[(condition, counts)] for every loaded condition where the fixture missed, the deciding one first."""
+    missed = [(p, c) for p in _workload(point, points) if not _unloaded(p)
+              for c in [_fixture_counts([p]).get(fixture)] if c and c["wrong"]]
+    return sorted(missed, key=lambda pc: pc[0] is not deciding)
+
+
+def _fixture_counts(points):
+    """{fixture: {"scored", "wrong", "refused"}} summed over the given conditions' groups."""
+    counts = {}
+    for p in points:
+        for group in p.get("groups", []):
+            for row in group.get("fixtures", []):
+                total = counts.setdefault(row["fixture"], {"scored": 0, "wrong": 0, "refused": 0})
+                for key in total:
+                    total[key] += row.get(key, 0)
+    return counts
+
+
+def _overlap_kind(point, points):
+    """"queued", "overlapped" or "unknown": whether this condition's requests actually overlapped."""
+    peak = point.get("server_evidenced_concurrency") or 0
+    if point.get("delivery_cause") == "serialised" or (
+            point.get("pattern") == "constant" and peak <= 1
+            and any(p.get("pattern") == "concurrent" and p.get("delivery_cause") == "serialised" for p in points)):
+        return "queued"
+    return "overlapped" if peak >= 2 else "unknown"
+
+
+def _attribution(point, points, fixture):
+    """(class, counts at 1 concurrent, deciding loaded condition, its counts) for one fixture in one workload.
+
+    The baseline is the fixture's counts at 1 concurrent from every scored condition, whatever its
+    status. Each loaded condition is compared with it separately; one is clearly worse with at least
+    3 misses, at least twice the baseline rate and at least 3 misses above it. Classes: "unchecked"
+    (never scored at 1 concurrent), "overlapped" / "queued" / "unknown" (a condition was clearly worse,
+    by its overlap evidence), "not_load" (wrong at 1 concurrent and not clearly worse under load),
+    "open" (right at 1 concurrent, a few misses under load).
+    """
+    same = _workload(point, points)
+    base = _fixture_counts([p for p in same if _unloaded(p)]).get(fixture)
+    if not base or not base["scored"]:
+        return "unchecked", None, None, None
+    rate = base["wrong"] / base["scored"]
+    loaded = [(p, c) for p in same if not _unloaded(p)
+              for c in [_fixture_counts([p]).get(fixture)] if c and c["scored"] and c["wrong"]]
+    worse = [(p, c) for p, c in loaded if c["wrong"] >= 3 and c["wrong"] / c["scored"] >= 2 * rate
+             and c["wrong"] - c["scored"] * rate >= 3]
+    if worse:
+        p, c = max(worse, key=lambda pc: pc[1]["wrong"] - pc[1]["scored"] * rate)
+        return _overlap_kind(p, points), base, p, c
+    if base["wrong"] or not loaded:
+        return "not_load", base, None, None
+    p, c = max(loaded, key=lambda pc: pc[1]["wrong"] / pc[1]["scored"])
+    return "open", base, p, c
+
+
+def _correctness_kinds(point, points):
+    """{class: [fixture, ...]} for the fixtures this condition answered wrong (see ``_attribution``)."""
+    own = _fixture_counts([point])
+    kinds = {}
+    for fixture in [f for f, c in own.items() if c["wrong"]] or [None]:
+        kinds.setdefault(_attribution(point, points, fixture)[0], []).append(fixture)
+    return kinds
+
+
+_CORRECTNESS_TAILS = {
+    "overlapped": ", so concurrent load may be the cause",
+    "unknown": ", so load may be the cause",
+    "queued": ", where the server queued the requests and ran them one at a time, so the cause is open",
+    "open": ", too few misses to tie them to load, so the cause is open",
+}
+
+
+def _correctness_cause(members, points, detail):
+    """(cause, loaded labels, refusals) for one correctness class, from each fixture's own counts."""
+    rows, seen = [], set()
+    for point in members:
+        for fixture in _correctness_kinds(point, points).get(detail, []):
+            key = (point.get("type"), point.get("workload"), fixture)
+            if key not in seen:
+                seen.add(key)
+                rows.append((fixture, point, *_attribution(point, points, fixture)[1:]))
+    # Refusals count only in the conditions the sentence names.
+    refused = wrong = 0
+    for fixture, point, base, loaded, counts in rows:
+        same = _workload(point, points)
+        loads = [p for p, _ in _missed_loaded(point, points, fixture, loaded)] if loaded else []
+        named = [p for p in same if (p in loads or _unloaded(p) if loaded else
+                                     _unloaded(p) if detail == "not_load" else not _unloaded(p))]
+        row = _fixture_counts(named).get(fixture, {})
+        refused, wrong = refused + row.get("refused", 0), wrong + row.get("wrong", 0)
+    refusal = f"model refusals accounted for {refused} of {wrong} wrong answers" if refused else ""
+    fixtures = [f for f, *_ in rows if f is not None]
+    labels = " and ".join(dict.fromkeys(_load_label(loaded) for *_, loaded, _ in rows if loaded))
+    many = len(fixtures) > 3
+    names = ", ".join(fixtures[:3]) + (f" and {len(fixtures) - 3} more" if many else "")
+    if detail == "not_load" and not many:
+        names = "; ".join((f"{f}, " if f is not None else "") + f"{b['wrong']} of {b['scored']}" for f, _, b, *_ in rows)
+    if detail in ("unchecked", "not_load") or many:
+        inner = "; ".join(x for x in (names, refusal) if x)
+        inner = f" ({inner})" if inner else ""
+        cause = {"unchecked": f"the model answered wrong under load{inner}; it was not checked at 1 concurrent",
+                 "not_load": f"the model answered wrong at 1 concurrent too{inner}, so load is not the cause",
+                 "open": f"answers were right at 1 concurrent and wrong at {labels}{inner}"}.get(
+            detail, f"answers were wrong more often at {labels} than at 1 concurrent{inner}")
+        return cause + _CORRECTNESS_TAILS.get(detail, ""), labels, refused
+    parts = []
+    for fixture, _, base, loaded, counts in rows:
+        name = f" ({fixture})" if fixture is not None else ""
+        at = " and ".join(f"{c['wrong']} of {c['scored']} at {_load_label(p)}"
+                          for p, c in _missed_loaded(point, points, fixture, loaded)) + name
+        parts.append(f"answers were wrong in {base['wrong']} of {base['scored']} at 1 concurrent but {at}"
+                     if base["wrong"] else f"answers were right at 1 concurrent ({base['scored']} of {base['scored']}) "
+                     + ("and" if detail == "open" else "but") + f" wrong in {at}")
+    return ("; ".join(parts) + _CORRECTNESS_TAILS[detail] + (f"; {refusal}" if refusal else ""),
+            labels, refused)
+
+
+def _cause_remedy(run, target, code, members, detail=None, points=()):
     if code == "internal_error":
-        error = next(point["execution_error"] for point in deciding if point.get("execution_error"))
-        return f"{len(deciding)} of {len(points)} load conditions blocked: {error}"
-    descriptions = {
-        "budget_limited": ("request budget reached", None),
-        "time_limited": ("run deadline reached", "Increase --max-duration (max_duration_seconds) to cover all selected sending windows and request timeouts, or select fewer rates."),
-        "client_delay": ("client scheduling delay", "Reduce the offered load or run the client on a less busy machine."),
-        "incomplete_delivery": ("scheduled requests were not delivered", "Reduce the offered rates or raise --simultaneous-limit to deliver the selected traffic."),
-        "cancelled": ("requests were cancelled", "Complete the selected sending windows and allow requests to finish."),
-        "input_not_calibrated": ("input preparation unavailable", "Configure an available tokenizer in targets[].tokenizer."),
-        "insufficient_responses": ("too few valid responses", "Lengthen load_test.schedule.duration_seconds to collect load_test.pass_criteria.min_valid_responses per result group."),
-        "missing_judgments": ("answer judgments missing", "Configure answer scorers and collect the required scored responses."),
-        "missing_case_coverage": ("saved questions lack scored responses", "Lengthen load_test.schedule.duration_seconds to exercise every selected saved question."),
-        "missing_timing": ("required timing measurements missing", "Enable streaming and use an endpoint that reports the required timing and token usage."),
-        "cached_input": ("long input was mostly cached", "Use uncached long inputs to exercise the selected workload."),
-        "insufficient_coverage": ("required token coverage not exercised", "Use saved questions and output budgets that reach the selected load_test.profile token targets."),
-        "input_not_verified": ("input token coverage not verified", "Use questions in the selected input size classes and an endpoint that reports input token usage."),
-        "load_not_delivered": ("requested concurrency not exercised", "Lengthen load_test.schedule.duration_seconds or lower the selected concurrency levels."),
-        "measure_only": ("no latency acceptance limit configured", "Set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config to establish accepted capacity."),
-        "comparison": ("comparison workload not sufficiently exercised", "Complete both comparison windows with verified input sizes and overlapping short streams."),
-        "context_exceeded": ("request exceeds the endpoint context window", "Reduce load_test.profile input or output token targets to fit the endpoint context window."),
-        "calibration_failed": ("input preparation failed", "Correct the input preparation failure recorded in the affected conditions."),
-        "error_rate": ("endpoint error allowance exceeded", "Correct the endpoint errors recorded in the affected conditions."),
-        "output_cap": ("endpoint exceeded the requested output cap", "Configure the endpoint to respect the requested output cap."),
-        "correctness": ("answer correctness below the requirement", "Correct the answers or scoring configuration recorded in the affected conditions."),
-        "timing": ("response timing limit exceeded", "Reduce the offered load or adjust load_test.pass_criteria to the required service target."),
-    }
-    if (run.reason == states.STOP_CANCELLED_BY_USER and status == "inconclusive"
-            and code in {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}):
-        cause, remedy = "stopped by you", None
-    else:
-        cause, remedy = descriptions.get(code, (
-            "run stopped before sufficient evidence was collected",
-            "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
-        ))
+        return next(p["execution_error"] for p in members if p.get("execution_error")), None
+    if (run.reason == states.STOP_CANCELLED_BY_USER and code in _USER_STOP_CODES
+            and all(p["status"] == "inconclusive" for p in members)):
+        return "stopped by you", None
+    cause, remedy = _DESCRIPTIONS.get(code, (
+        "run stopped before sufficient evidence was collected",
+        "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
+    ))
     if code == "correctness":
-        groups = [group for point in deciding for group in point.get("groups", [])
-                  if group.get("reason_code") == "correctness"]
-        refused = sum(group.get("refused", 0) for group in groups)
+        cause, labels, refused = _correctness_cause(members, points, detail)
+        remedy = {"overlapped": _LOAD_REMEDY, "queued": _SERIAL_REMEDY,
+                  "unknown": _COMPARE_REMEDY, "open": _COMPARE_REMEDY}.get(detail, remedy).format(labels)
         if refused:
-            wrong = sum(group["scored"] - group["correct"] for group in groups)
-            cause += f" (model refusals accounted for {refused} of {wrong} wrong answers)"
             remedy = (
                 "Rerun with response retention enabled to inspect the model's refusal messages."
                 if run.config.retention == "none"
@@ -2088,18 +2432,113 @@ def _result_summary(run, target, points, status, settings, *, include_remedy=Tru
     elif code == "time_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
         from .runner import _deadline_guidance
         remedy = _deadline_guidance(run.config)
+    return cause, remedy
+
+
+def _cause_groups(points):
+    """Non-passing conditions grouped by their own cause, in condition order.
+
+    A condition that also never reached its concurrency because the server
+    queued requests is listed under that cause too, even when another check
+    (timing, correctness) decided its status.
+    """
+    groups = {}
+    for point in points:
+        if point["status"] == "pass":
+            continue
+        code = _point_code(point)
+        key = ((code, point.get("delivery_cause")) if code == "load_not_delivered"
+               else (code, point.get("execution_error")) if code == "internal_error"
+               else (code, None))
+        for key in ([(code, kind) for kind in _correctness_kinds(point, points)] if code == "correctness" else [key]):
+            groups.setdefault(key, []).append(point)
+        if code != "load_not_delivered" and point.get("delivery_cause") in SERVER_LIMITED:
+            groups.setdefault(("load_not_delivered", point["delivery_cause"]), []).append(point)
+    return groups
+
+
+def _join_remedies(remedies):
+    parts = []
+    for index, remedy in enumerate(dict.fromkeys(r for r in remedies if r)):
+        remedy = remedy.rstrip(".")
+        if index and remedy[:2].istitle():
+            remedy = remedy[0].lower() + remedy[1:]
+        parts.append(remedy)
+    return "; ".join(parts) + "." if parts else None
+
+
+def _result_text(run, target, points, status, settings):
+    """(summary, finding, detail) for the load check.
+
+    The visible verdict is two sentences: the failing count with the leading cause,
+    then that cause's next step. Each cause once, with the failing conditions it explains
+    listed under it, and the other next steps go to ``detail`` (UI Details, terminal --verbose).
+    """
+    if status == "pass":
+        text = f"{len(points)} of {len(points)} load conditions passed."
+        return text, text, None
+    failing = [point for point in points if point["status"] != "pass"]
+    counts = Counter(point["status"] for point in failing)
+    labels = {"fail": "fail", "blocked": "blocked", "inconclusive": "unfinished"}
+    if len(counts) == 1:
+        head = f"{len(failing)} of {len(points)} load conditions {labels.get(status, status)}"
+    else:
+        head = (f"{len(failing)} of {len(points)} load conditions did not pass ("
+                + ", ".join(f"{counts[k]} {labels[k]}" for k in labels if counts.get(k)) + ")")
+    groups = []
+    for (code, detail), members in _cause_groups(points).items():
+        if code == "load_not_delivered":
+            cause, remedy = _delivery_cause_remedy(run, target, detail, members)
+        else:
+            cause, remedy = _cause_remedy(run, target, code, members, detail, points)
+        groups.append({"code": code, "detail": detail, "members": members, "cause": cause, "remedy": remedy})
+    if len(groups) == 1 and groups[0]["code"] == "internal_error":
+        text = f"{head}: {groups[0]['cause']}"
+        return text, text, None
+    # A queueing server leads only for conditions it left unfinished; a condition that failed a
+    # criterion (correctness, errors) is led by that criterion, and the queueing stays a detail.
+    # When the check failed, only failed conditions (a criterion) lead; unfinished ones stay in Details.
+    def _explained(group):
+        return [p for p in group["members"] if (group["code"] != "load_not_delivered"
+                or _point_code(p) == "load_not_delivered") and (status != "fail" or p["status"] == "fail")]
+    # A few scattered misses under load ("open") never lead over another cause's failed criterion.
+    failed = any(p["status"] == "fail" for g in groups if (g["code"], g["detail"]) != ("correctness", "open")
+                 for p in _explained(g))
+    leading = next((g for g in groups if g["detail"] in SERVER_LIMITED and _explained(g)),
+                   max(groups, key=lambda g: (not (failed and (g["code"], g["detail"]) == ("correctness", "open")),
+                                              len(_explained(g)), g["detail"] in ("overlapped", "queued", "unknown"))))
+    finding = (f"{head}: {leading['cause']}." if len(groups) == 1
+               else f"{head}; leading cause ({len(_explained(leading))} of {len(failing)}): {leading['cause']}.")
+    remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"] and _explained(g)), None)
     measure_only = settings.pass_criteria.max_first_answer_ms is None and settings.pass_criteria.max_completion_ms is None
     unscored = any(group.get("unscored", 0) for p in points for group in p.get("groups", []))
-    if status == "inconclusive" and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
+    if counts.get("inconclusive") and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
         additions = []
-        if measure_only:
+        if measure_only and not any(g["code"] == "measure_only" for g in groups):
             additions.append("set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config")
         if unscored:
             additions.append("configure scorers for unscored answers")
-        remedy = (remedy.rstrip(".") + "; " if remedy else "") + " and ".join(additions) + "."
-    label = "unfinished" if status == "inconclusive" else status
-    summary = f"{len(deciding)} of {len(points)} load conditions {label}: {cause}."
-    return summary + (" " + remedy if include_remedy and remedy else "")
+        if additions:
+            remedy = (remedy.rstrip(".") + "; " if remedy else "") + " and ".join(additions) + "."
+    summary = finding + (" " + remedy if remedy else "")
+    # One line per cause (stated once), each failing condition it explains listed under it, even when one
+    # cause explains them all: the finding only counts them. A condition with several causes appears under each.
+    lines = []
+    for group in [leading, *(g for g in groups if g is not leading)]:
+        cause = group["cause"]
+        lines.append(cause[:1].upper() + cause[1:] + ":")
+        lines.extend("- " + point_short_label(point) for point in failing
+                     if any(member is point for member in group["members"]))
+    detail = "\n".join(lines)
+    others = _join_remedies(g["remedy"] for g in groups if g["remedy"] and g["remedy"] != leading["remedy"])
+    if others:
+        detail += "\nOther next steps: " + others
+    return summary, finding, detail
+
+
+def _result_summary(run, target, points, status, settings, *, include_remedy=True):
+    summary, finding, _ = _result_text(run, target, points, status, settings)
+    return summary if include_remedy else finding
 
 
 def result(run, target):
@@ -2157,7 +2596,7 @@ def result(run, target):
             row["value"] = max(row["value"], value)
     observation["highest_accepted"] = list(accepted.values())
     status = aggregate([p["status"] for p in observation["points"]])
-    summary = _result_summary(run, target, observation["points"], status, settings)
+    summary, finding, detail = _result_text(run, target, observation["points"], status, settings)
     for point in observation["points"]:
         if point.get("window_extension_note"):
             summary += " " + point["window_extension_note"]
@@ -2170,7 +2609,8 @@ def result(run, target):
         status=status,
         required=True,
         summary=summary,
-        finding_summary=_result_summary(run, target, observation["points"], status, settings, include_remedy=False),
+        finding_summary=finding,
+        detail=detail,
         remediation=_result_remediation(run, observation["points"], status),
         metrics=observation,
         evidence_ids=[r.id for r in run.records if r.target == target.name and r.load_point],

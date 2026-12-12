@@ -8,7 +8,7 @@ window instead. Client in-flight counts alone cannot establish either claim.
 from __future__ import annotations
 
 import math
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from itertools import groupby
 
@@ -127,6 +127,61 @@ def max_evidenced_overlap(records, others, delay_windows=()):
                 if delta == -1:
                     active, chosen, other = active - 1, chosen - is_selected, other - is_other
     return maximum
+
+
+def overlap_flags(records, others, delay_windows=()):
+    """Per record, keyed by ``id()``: True when its response overlapped another same-target response outside
+    scheduling delays (as ``max_evidenced_overlap([record], ...) >= 2``), False when it has unstalled streamed
+    evidence and overlapped none, None without that evidence. One sort per target, not one sweep per record."""
+    delays, pieces, segments = _delays(delay_windows), {}, defaultdict(list)
+    for key, record in ({id(r): r for r in others} | {id(r): r for r in records}).items():
+        window = output_window(record)
+        if window is None:
+            continue
+        # Closed intervals, as the sweep trims each end by the margin; one record's pieces never touch.
+        pieces[key] = [(start, end - MIN_OVERLAP_MS) for start, end in _unstalled(window, delays)]
+        segments[record.target].extend(pieces[key])
+    bounds = {target: (sorted(start for start, _ in items), sorted(end for _, end in items))
+              for target, items in segments.items()}
+    flags = {}
+    for record in records:
+        parts = pieces.get(id(record))
+        if not parts:
+            flags[id(record)] = None
+            continue
+        starts, ends = bounds[record.target]
+        # Intervals meeting [start, end]: those starting by its end, less those ending before its start; less itself.
+        flags[id(record)] = any(bisect_right(starts, end) - bisect_left(ends, start) > 1 for start, end in parts)
+    return flags
+
+
+def solo_flags(records, others):
+    """Per record, keyed by ``id()``: True only when its whole lifetime (dispatch to completion) intersects no other
+    same-target request's lifetime. Unknown lifetimes, its own or another same-target request's, never count as solo."""
+    def lifetime(record):
+        start, end = getattr(record, "dispatch_ms", None), getattr(record, "completed_ms", None)
+        if start is None or end is None or not (math.isfinite(start) and math.isfinite(end)) or end < start:
+            return None
+        return start, end
+
+    spans, unknown = defaultdict(list), defaultdict(int)
+    for record in ({id(r): r for r in others} | {id(r): r for r in records}).values():
+        span = lifetime(record)
+        if span is None:
+            unknown[record.target] += 1
+        else:
+            spans[record.target].append(span)
+    bounds = {target: (sorted(s for s, _ in items), sorted(e for _, e in items)) for target, items in spans.items()}
+    flags = {}
+    for record in records:
+        span = lifetime(record)
+        if span is None or unknown[record.target]:
+            flags[id(record)] = False
+            continue
+        starts, ends = bounds[record.target]
+        # Lifetimes strictly intersecting [start, end]: starting before its end, less those ending by its start.
+        flags[id(record)] = bisect_left(starts, span[1]) - bisect_right(ends, span[0]) <= 1
+    return flags
 
 
 def peak_evidenced_concurrency(records, delay_windows=()):
