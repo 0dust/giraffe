@@ -1129,7 +1129,9 @@ for(const check of checks){
 }
 `);
 """.replace("CHECKS", json.dumps(checks).replace("\\", "\\\\").replace("`", "\\`").replace("${", "\\${"))
-    result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
+    # The full sweep exceeds Linux's single-argument limit when passed to node -e.
+    result = subprocess.run([node, "--input-type=module", "-"], input=script,
+                            capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
 
 
