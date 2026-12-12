@@ -1515,6 +1515,45 @@ def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch)
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("cap_violation", [False, True])
+def test_ollama_reference_budget_exhaustion_preserves_limit_verdict(client, monkeypatch, tmp_path, cap_violation):
+    path = tmp_path / "server.log"
+    path.write_text('Listening on 127.0.0.1:11435\nmsg=load request="{Operation:commit Parallel:1 KvSize:1024}"\n')
+    target = Target(name="service", url="http://127.0.0.1:11435/v1", model="tiny", metrics_profile="ollama",
+                    deployment={"serving": {"parallelism": 1, "exclusive": True}})
+    options = {"backend_verification": "required", "server_log": str(path), "samples": 1, "max_output_tokens": 72}
+    original = client.execute
+
+    async def exhaust_reference(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        if spec.scenario == "backend_cancel_control":
+            record.output, record.valid, record.finish_reason = "", False, "length"
+            record.first_output_ms, record.answer_chunks = None, 0
+            record.completion_tokens = record.output_tokens = spec.max_tokens
+            record.error_code = "reasoning_budget_exhausted"
+        if cap_violation and spec.fixture_id.startswith("limits.output_cap"):
+            record.completion_tokens = spec.max_tokens + 1
+        return record
+
+    monkeypatch.setattr(client, "execute", exhaust_reference)
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["cancellation"], test_options={"cancellation": options})))
+    result = check(report, "cancellation")
+    assert [r.scenario for r in report.requests if r.scenario.startswith("backend_")] == ["backend_cancel_control"]
+    backend = result.metrics["backend_cancellation"]
+    probe, = backend["probes"]
+    assert probe["stage"] == "reference"
+    assert probe["status"] == backend["status"] == "inconclusive"
+    assert result.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
+    if cap_violation:
+        assert (result.status, result.metrics["mechanism_cause"]) == ("fail", "output_cap")
+    else:
+        assert (result.status, result.metrics["mechanism_cause"]) == ("inconclusive", "reasoning_budget")
+        assert "reference" in result.summary.lower()
+        assert "raise test_options.cancellation.max_output_tokens above 72" in result.summary
+        assert "aborts cancelled requests" not in result.summary
+
+
 def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
     async def scenario():
         original = client.execute

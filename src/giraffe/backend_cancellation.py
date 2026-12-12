@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from giraffe import clock
 from giraffe.models import RequestRecord
+from giraffe.request_outcome import request_outcome
+from giraffe.states import REQUEST_OUTCOME_ERRORS
 from giraffe.sglang_traces import TraceTail
 
 CHECK = "cancellation"
@@ -142,11 +144,18 @@ async def exercise(run, target, client, fixtures) -> None:
             control = await run.request(target, client, control_spec)
             if control is None:
                 break
-            if not control.valid:
+            outcome = request_outcome(control)
+            if outcome != "ok":
+                if outcome in REQUEST_OUTCOME_ERRORS:
+                    status, reason = "fail", "Uncancelled reference inference failed before the cancellation probe."
+                elif outcome == "budget_exhausted":
+                    status, reason = "inconclusive", "Reasoning exhausted the reference output budget before an answer."
+                else:
+                    status, reason = "inconclusive", "The reference request did not complete before the cancellation probe."
                 evidence["attempted"] += 1
+                evidence["reference_outcome"] = outcome
                 evidence["probes"].append({"request_id": control.id, "control_id": control.id,
-                    "stage": "reference", "status": "fail",
-                    "reason": "Uncancelled reference inference failed before the cancellation probe."})
+                    "stage": "reference", "status": status, "reason": reason})
                 break
             try:
                 tail.read()  # Discard completed reference admissions before this probe.
@@ -222,6 +231,8 @@ async def exercise(run, target, client, fixtures) -> None:
     statuses = [probe["status"] for probe in evidence["probes"]]
     if "fail" in statuses:
         evidence.update(status="fail", summary="Backend cancellation or follow-up inference failed; inspect probe evidence.")
+    elif "reference_outcome" in evidence:
+        evidence["summary"] = evidence["probes"][-1]["reason"]
     elif len(statuses) == options["samples"] and all(status == "pass" for status in statuses):
         summary = ("Every probe reused the exclusive Ollama runner slot within the deadline with less cache growth than its capped reference; native abort reason is unavailable."
                    if runtime == "ollama" else

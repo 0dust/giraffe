@@ -2994,7 +2994,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if backend["status"] == "fail":
                 status, summary, cause = "fail", "Backend cancellation or follow-up inference failed.", "backend_failed"
             elif status == "pass" and backend["status"] in {"inconclusive", "blocked"}:
-                status, summary, cause = backend["status"], backend["summary"], "backend_unverified"
+                status, summary = backend["status"], backend["summary"]
+                cause = "reasoning_budget" if backend.get("reference_outcome") == "budget_exhausted" else "backend_unverified"
             elif status == "pass" and backend["status"] == "pass":
                 summary = cancellation_pass(metrics, "pass")
                 if server_stop["status"] != "pass":

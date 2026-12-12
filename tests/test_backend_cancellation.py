@@ -133,7 +133,17 @@ def test_vllm_scheduler_observer_only_writes_after_native_cache_release(monkeypa
     monkeypatch.delitem(sys.modules, "giraffe.vllm_cancellation_hooks", raising=False)
 
 
-async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tmp_path):
+@pytest.mark.parametrize("reference,expected", [
+    (control(valid=False, status="failed"), "fail"),
+    (control(valid=False, status="timeout"), "fail"),
+    (control(valid=False), "fail"),
+    (control(valid=False, error_code="reasoning_budget_exhausted"), "inconclusive"),
+    (control(valid=False, status="failed", error_code="no_answer_output", reasoning="thinking"), "inconclusive"),
+    (control(valid=False, status="cancelled"), "inconclusive"),
+    (control(valid=False, status="timeout", intentional=True), "inconclusive"),
+    (control(valid=False, status="failed", not_dispatched=True), "inconclusive"),
+])
+async def test_unusable_ollama_reference_stops_before_cancellation(tmp_path, reference, expected):
     from giraffe.backend_cancellation import exercise
     from giraffe.fixtures import builtin_fixtures
     from giraffe.models import RunConfig
@@ -154,11 +164,14 @@ async def test_failed_ollama_reference_fails_without_dispatching_cancellation(tm
 
         async def request(self, target, client, spec):
             self.calls.append(spec)
-            return control(valid=False, status="failed")
+            return reference
 
     run = Run()
     run.config = config
     await exercise(run, target, None, builtin_fixtures(config))
     assert len(run.calls) == 1 and run.calls[0].cancel_after_chunks is None
     evidence = run.observations["local"]["backend_cancellation"]
-    assert evidence["status"] == "fail" and evidence["probes"][0]["stage"] == "reference"
+    probe, = evidence["probes"]
+    assert probe["stage"] == "reference" and probe["control_id"] == reference.id
+    assert evidence["status"] == probe["status"] == expected
+    assert evidence["attempted"] == 1 and evidence["completed"] == 0
