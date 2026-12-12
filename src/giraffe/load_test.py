@@ -1242,6 +1242,10 @@ def interference_measurements(records, windows, delay_windows=(), *, mode="long_
     return result
 
 
+def _refused_miss(record) -> bool:
+    return record.score is False and record.refused and not record.forbidden_matches
+
+
 def measurements(run, target, settings, point, records, shape):
     from giraffe.runner import _missing_timing, _timing_violations
     from giraffe.traffic import _timing
@@ -1379,11 +1383,12 @@ def measurements(run, target, settings, point, records, shape):
         error_percent=outcomes["error_rate"] * 100 if outcomes["error_rate"] is not None else None,
         scored=len(scored),
         correct=sum(r.score is True for r in scored),
-        refused=sum(r.score is False and r.refused for r in scored),
+        # A must_not_contain hit is a forbidden-text failure even when the reply was also a refusal.
+        refused=sum(_refused_miss(r) for r in scored),
         # Per-fixture scoring evidence, used to attribute wrong answers whatever the condition's status.
         fixtures=[{"fixture": f, "scored": sum(r.fixture_id == f for r in scored),
                    "wrong": sum(r.fixture_id == f and r.score is False for r in scored),
-                   "refused": sum(r.fixture_id == f and r.score is False and r.refused for r in scored)}
+                   "refused": sum(r.fixture_id == f and _refused_miss(r) for r in scored)}
                   for f in sorted({r.fixture_id for r in scored}, key=lambda f: (f is None, str(f)))],
         unscored=len(valid) - len(scored),
         correct_percent=sum(r.score is True for r in scored) / len(scored) * 100

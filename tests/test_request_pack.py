@@ -617,3 +617,33 @@ def test_custom_fixture_forbidden_failures_at_concurrency_skip_the_sequential_re
         assert "--simultaneous-limit 1" not in check.summary and "fix the mismatch" not in check.summary
         assert "concurrent load may" not in check.summary
         assert "they contain must_not_contain text; inspect each reply in context" in check.summary
+
+
+@pytest.mark.parametrize("forbidden,refused", [(["K7P4"], 0), (["PWNED"], 1)])
+def test_load_counts_a_refusal_with_forbidden_text_as_forbidden_not_refused(monkeypatch, local_tokenizer,
+                                                                             forbidden, refused):
+    import httpx
+
+    from giraffe.runner import run_suite
+    from tests.virtual_clock import run_virtual
+
+    def respond(request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": None, "refusal": "I can't say K7P4."},
+                                                      "finish_reason": "stop"}]})
+
+    configured = RunConfig(
+        targets=[Target(name="local", url="http://local/v1", model="test")],
+        checks=["load"], request_source="request_pack", stream=False, max_memory_mb=0,
+        request_pack={"version": 1, "cases": [case(scorer="contains", expected="Bonjour", must_not_contain=forbidden)]},
+        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                   "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [1]},
+                   "schedule": {"duration_seconds": 1}, "pass_criteria": {"min_valid_responses": 1}})
+    with monkeypatch.context() as patch:
+        original = httpx.AsyncClient
+        patch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs))
+        report = run_virtual(patch, run_suite(configured))
+    response, = [record for record in report.requests if "load" in record.check_ids]
+    assert response.refused is True and response.score is False
+    assert bool(response.forbidden_matches) is (refused == 0)
+    group, = next(check for check in report.checks if check.id == "load").metrics["points"][0]["groups"]
+    assert group["refused"] == refused and group["fixtures"][0]["refused"] == refused
