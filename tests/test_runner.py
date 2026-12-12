@@ -1744,10 +1744,11 @@ def _gpu_clock_run(monkeypatch, clock_rows):
 
 
 def test_gpu_unlabeled_zero_clock_rows_are_not_coverage(monkeypatch):
-    # dcgm-exporter emits this one row both for no clock events and for no usable samples.
+    # Review 4892549433: this one row means both no clock events and no usable samples.
     result = _gpu_clock_run(monkeypatch, [[("300000", "", 0)]])
     assert result.status == "pass", result.summary
-    assert result.metrics["clock_events_covered"] is False and "slowdown is unknown" in result.summary
+    assert "clock_events_covered" not in result.metrics and result.metrics["clock_events_published"] is True
+    assert "rolling DCGM clock-event counts cannot prove none occurred" in result.summary
 
 
 def test_gpu_unlabeled_zero_is_not_a_baseline_for_later_clock_events(monkeypatch):
@@ -1798,10 +1799,14 @@ def _gpu_paced_run(monkeypatch, scrapes):
 @pytest.mark.parametrize("placeholder", [True, False])
 def test_gpu_placeholder_only_end_scrape_is_not_fresh(monkeypatch, placeholder):
     # dcgm-exporter 4.10 emits the unlabeled zero whenever its clock-event counts are empty.
+    # Review 4893049877: a placeholder-only end scrape once read as fresh and passed.
     window, result = _gpu_paced_run(monkeypatch, [(True, [])] * 4 + [(False, [PLACEHOLDER] if placeholder else [])])
     assert result.status == "inconclusive", result.summary
     assert window["end_scrape_fresh"] is False and window["complete"] is False
-    assert result.metrics["unavailable_families"] == ["throttling"]
+    assert result.summary.startswith("GPU end scrape did not return fresh device samples")
+    # The placeholder proves the clock-event gauge is published, so it is not unavailable.
+    assert result.metrics["unavailable_families"] == ([] if placeholder else ["throttling"])
+    assert result.metrics["devices"][0]["disappeared_at_snapshot"] is None
 
 
 @pytest.mark.parametrize("placeholder", [True, False])
@@ -1814,6 +1819,133 @@ def test_gpu_placeholder_does_not_start_the_clock_event_window(monkeypatch, plac
     assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
     assert window["complete"] and window["elapsed_seconds"] == 18
     assert result.summary.startswith("Adverse clock events predate observation")
+
+
+def _gpu_listing_run(monkeypatch, bodies, *, gpu_min_observation_seconds=30):
+    """A runner GPU observation whose nth exporter response is bodies[min(n, last)](n)."""
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    served = []
+
+    def respond(request):
+        body = bodies[min(len(served), len(bodies) - 1)](len(served))
+        served.append(body)
+        return httpx.Response(200, text=body)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=gpu_min_observation_seconds,
+        max_duration_seconds=60)), exporter=True)
+    return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
+
+
+def _dcgm_device(gpu, state, n, *, clock=None):
+    """Untimestamped dcgm-exporter rows for one device; memory changes per scrape n."""
+    labels = f'gpu="{gpu}",UUID="GPU-{gpu}",hostname="h"'
+    if state == "placeholder":
+        return [f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000"}} 0']
+    if state == "absent":
+        return []
+    stamp = f" {int((time.time() - 600) * 1000)}" if state == "stale" else ""
+    lines = [f"{name}{{{labels}}} {value}{stamp}" for name, value in (
+        ("DCGM_FI_DEV_FB_USED_BYTES", 100 + n), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+        ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))]
+    return lines + ([f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000",clock_event="{clock[0]}"}} '
+                     f'{clock[1]}'] if clock else [])
+
+
+def _dcgm_body(devices, *, clock=None):
+    """devices: [(gpu, state)] in exposition order."""
+    return lambda n: "\n".join(['DCGM_FI_DEV_SM_CLOCK{gpu="9"} 1410'] + [
+        line for gpu, state in devices for line in _dcgm_device(gpu, state, n, clock=clock)])
+
+
+@pytest.mark.parametrize("order", [("0", "1"), ("1", "0")])
+@pytest.mark.parametrize("final,verdict", [("placeholder", "inconclusive"), ("stale", "inconclusive"),
+                                           ("absent", "fail")])
+def test_gpu_final_placeholder_keeps_the_device_listed(monkeypatch, order, final, verdict):
+    # Review 4897166061 (F1): GPU 0 has only the unlabeled clock-event zero in the final scrape.
+    start = _dcgm_body([(gpu, "fresh") for gpu in order])
+    end = _dcgm_body([(gpu, final if gpu == "0" else "fresh") for gpu in order])
+    window, result = _gpu_listing_run(monkeypatch, [start, end])
+    assert window["complete"] and window["end_scrape_fresh"]
+    assert result.status == verdict, result.summary
+    rows = {row["gpu"]: row for row in result.metrics["devices"]}
+    assert sorted(rows) == ["0", "1"]
+    assert (rows["0"]["disappeared_at_snapshot"] is not None) == (final == "absent")
+    assert rows["1"]["disappeared_at_snapshot"] is None
+    if verdict == "inconclusive":
+        assert result.summary.startswith("GPU device samples are stale or missing in the first or last")
+
+
+def test_gpu_constant_rolling_clock_count_is_not_coverage(monkeypatch):
+    # Review 4897166068 (F2): two scrapes 30 s apart, the same gpu_idle=3 in a 300 s window.
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_body([("0", "fresh")], clock=("gpu_idle", 3))])
+    assert window["complete"] and window["elapsed_seconds"] == 30
+    assert result.status == "pass", result.summary
+    assert "clock_events_covered" not in result.metrics and result.metrics["clock_events_published"] is True
+    assert ("no new XID, configured temperature violation or repeated in-run adverse clock events were observed; "
+            "rolling DCGM clock-event counts cannot prove none occurred;") in result.summary
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_gpu_placeholders_only_keep_their_own_summary_through_the_runner(monkeypatch, devices):
+    body = _dcgm_body([(str(gpu), "placeholder") for gpu in range(devices)])
+    window, result = _gpu_listing_run(monkeypatch, [body])
+    assert window["complete"] is False and window["end_scrape_fresh"] is False
+    assert result.status == "inconclusive"
+    assert result.metrics["gpu_samples_seen"] is False and len(result.metrics["devices"]) == devices
+    assert result.summary.startswith(f"dcgm-exporter lists {devices} GPU device(s) via DCGM_EXP_CLOCK_EVENTS_COUNT "
+                                     "but publishes no GPU measurements"), result.summary
+
+
+def test_gpu_incomplete_window_override_still_applies_with_samples(monkeypatch):
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_body([("0", "fresh")])], gpu_min_observation_seconds=120)
+    assert window["complete"] is False and result.metrics["gpu_samples_seen"] is True
+    assert result.status == "inconclusive"
+    assert result.summary.startswith("GPU observation window shorter than exporter refresh.")
+
+
+def _dcgm_4_10_body(*, drop_measurements=()):
+    """The 4.10.0 default fixture plus the exporter's real unlabeled clock-event row for each GPU."""
+    import re
+    from pathlib import Path
+
+    fixture = (Path(__file__).parent / "fixtures" / "dcgm_exporter_4.10.0_default.prom").read_text()
+
+    def body(n):
+        lines = []
+        for line in fixture.splitlines():
+            if line.startswith("DCGM_FI_DEV_FB_USED_BYTES{"):
+                line = re.sub(r" \S+$", f" {72031739904 + n}", line)
+            if any(f'gpu="{gpu}"' in line for gpu in drop_measurements) and not line.startswith("#"):
+                continue
+            lines.append(line)
+        for gpu, uuid_, bus in (("0", "GPU-5f1c2a3e-0b7d-4c6e-9a10-1f2e3d4c5b60", "00000000:18:00.0"),
+                                ("1", "GPU-8a9b0c1d-2e3f-4a5b-8c7d-6e5f4a3b2c10", "00000000:2A:00.0")):
+            lines.append(f'DCGM_EXP_CLOCK_EVENTS_COUNT{{gpu="{gpu}",UUID="{uuid_}",pci_bus_id="{bus}",'
+                         f'device="nvidia{gpu}",modelName="NVIDIA H100 80GB HBM3",hostname="gpu-node-01",'
+                         'window_size_in_ms="300000"} 0')
+        return "\n".join(lines)
+    return body
+
+
+@pytest.mark.parametrize("final_drop,verdict", [((), "pass"), (("0",), "inconclusive")])
+def test_gpu_dcgm_exporter_4_10_clock_event_rows_through_the_runner(monkeypatch, final_drop, verdict):
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_4_10_body(), _dcgm_4_10_body(drop_measurements=final_drop)])
+    assert window["complete"], window
+    assert result.status == verdict, result.summary
+    assert result.metrics["clock_events_published"] is True and len(result.metrics["devices"]) == 2
+    assert all(row["disappeared_at_snapshot"] is None for row in result.metrics["devices"])
+    listed = result.metrics["snapshots"][0]["gpu_listed_only"]
+    assert [entry["gpu"] for entry in listed] == ["0", "1"]
+    assert set(listed[0]) == {"gpu", "UUID", "pci_bus_id", "device", "modelName", "hostname", "window_size_in_ms"}
+    assert all(not sample["stale"] and sample["sample_timestamp_ms"] is None
+               for snap in result.metrics["snapshots"] for sample in snap["samples"])
 
 
 def test_stale_gpu_samples_are_unavailable(monkeypatch):
@@ -2234,7 +2366,9 @@ def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch
     assert check(baseline, "gpu").status == "inconclusive"
     assert check(baseline, "gpu").metrics["warnings"][0]["historical_xid"] == 1
     assert check(strict, "gpu").status == "inconclusive"
-    assert len(check(strict, "gpu").metrics["unavailable_families"]) == 5
+    # The unlabeled clock-event row is a placeholder listing: it proves the gauge is published.
+    assert check(strict, "gpu").metrics["unavailable_families"] == ["device_errors", "memory", "temperature",
+                                                                    "utilization"]
     assert strict.observations["targets"]["service"]["serving_telemetry"]["snapshots"]
 
 

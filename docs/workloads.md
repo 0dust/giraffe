@@ -1080,14 +1080,26 @@ Two or more such samples of `hw_slowdown`, `sw_thermal`, `hw_thermal` or
 window change, cannot be attributed and is inconclusive, even if it later drops to
 zero. Inside the observation means from about one exporter collect interval before
 the first GPU scrape. On runs longer than the window, two single samples about one
-window apart can read as one. Other `clock_event` values are informational. The
-exporter writes one unlabeled zero row both when no clock events occurred and when
-it had no usable samples, so Giraffe ignores that row, as if it were absent. Without
-the series, with only that row (as on a healthy GPU with no clock events in the
-window), or when clock-event scrapes miss a device or are further apart than the
-window, the check can still pass and says slowdown is unknown
-(`clock_events_covered: false`). If `targets[].deployment.hardware.gpu_count`
-declares more devices than observed, coverage is inconclusive.
+window apart can read as one. Other `clock_event` values are informational. Giraffe
+never claims clock-event coverage: the exporter skips blank and invalid samples, so
+rolling counts cannot prove that no clock events occurred. A pass says either that
+no repeated in-run adverse clock events were observed, or, for devices without the
+series, that slowdown is not monitored (`clock_events_published`: `true`, `false`
+or `"partial"`).
+
+The exporter writes one unlabeled zero row both when no clock events occurred and
+when it had no usable samples. Giraffe treats that row as a listing, not a
+measurement: it names the device, so the device is not absent and gets a report
+row, and a scrape with only such rows still counts for absence and as the last GPU
+scrape. It never makes a device fresh, never starts the observation window or a
+device's first scrape, and adds no clock-event count. A device listed only by that
+row in the last GPU scrape is inconclusive, not "disappeared"; one missing from it
+entirely fails. A GPU that leaves the bus keeps emitting this row (the exporter's
+watch list is fixed at start), so with clock events enabled it reads as
+inconclusive, not "disappeared". If every scrape has only such rows, the check is
+inconclusive and says the exporter lists devices but publishes no GPU
+measurements. If `targets[].deployment.hardware.gpu_count` declares more devices
+than observed, coverage is inconclusive.
 `limits.gpu_max_temperature_c` optionally fails a device above the limit in at
 least two snapshots (not twice within one snapshot); stale/invalid samples do not
 count. Without a limit, `max_temperature_c` is a measurement only. Unpublished

@@ -177,33 +177,55 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     devices cannot be enumerated from this endpoint; declared counts bound coverage.
     Every device must be fresh in the first and last GPU scrape; final or
     consecutive absences from complete GPU scrapes establish disappearance.
+    A placeholder listing (``gpu_listed_only``) names a device without measuring it: it
+    counts only for device identity, absence, the last bound and clock-event publication.
     """
     devices, series, alerts = {}, defaultdict(list), []
     temperatures = defaultdict(dict)
     # XID history per (device, metric): exporters may attach err_code/err_msg labels.
     xids = defaultdict(lambda: defaultdict(set))
     presence = defaultdict(dict)
+    # Scrapes where a device was named only by a placeholder; kept out of presence so
+    # every sample rule (first scrape, XID history, clock attribution) is unchanged.
+    listed = defaultdict(set)
     counts = defaultdict(lambda: defaultdict(list))
-    successful, truncated = [], set()
+    # successful: scrapes with a GPU sample; scraped: scrapes with any GPU row, listed or sampled.
+    successful, scraped, truncated = [], [], set()
+    clock_published = set()
     warnings = []
     completed = 0
+
+    def device_entry(labels):
+        key = _gpu_device(labels)
+        devices.setdefault(key, {"families": set(), "timestamped": set(), "changing": False,
+                                 "gpu": labels.get("gpu"), "hostname": labels.get("hostname", ""),
+                                 "unknown_identity": key[0] != "uuid" and key[-1] is None})
+        return key, devices[key]
+
     for index, snap in enumerate(snapshots):
         if snap.get("status") not in states.TELEMETRY_USABLE_STATUSES:
             continue
         samples = [s for s in snap.get("samples", []) if s["family"] in GPU_FAMILIES]
+        placeholders = snap.get("gpu_listed_only") or []
         if _families_truncated(snap, GPU_FAMILIES):
             truncated.add(index)
-        if not samples:
+        if not samples and not placeholders:
             continue
         completed += 1
+        scraped.append(index)
+        for labels in placeholders:
+            key, _ = device_entry(labels)
+            listed[key].add(index)
+            clock_published.add(key)
+        if not samples:
+            continue
         successful.append(index)
         for sample in samples:
             labels, family, value = sample.get("labels", {}), sample["family"], sample["value"]
-            key = _gpu_device(labels)
-            device = devices.setdefault(key, {"families": set(), "timestamped": set(), "changing": False,
-                                               "gpu": labels.get("gpu"), "hostname": labels.get("hostname", ""),
-                                               "unknown_identity": key[0] != "uuid" and key[-1] is None})
+            key, device = device_entry(labels)
             presence[key].setdefault(index, False)
+            if family == "throttling":
+                clock_published.add(key)
             timestamp = sample.get("sample_timestamp_ms")
             age = sample.get("age_seconds")
             if timestamp is not None and age is None:
@@ -234,7 +256,7 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     for (key, name, _), values in series.items():
         if any(a[0] != b[0] and a[1] != b[1] for a, b in zip(values, values[1:])):
             devices[key]["changing"] = True
-    clock_alerts, clock_warnings, informational, clock_covered = _clock_events(
+    clock_alerts, clock_warnings, informational = _clock_events(
         devices, counts, presence, successful, truncated, snapshots)
     alerts += clock_alerts
     warnings += clock_warnings
@@ -266,13 +288,16 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
                                "value": max(values.values()), "snapshots": above,
                                "reasons": ["temperature exceeded configured limit in repeated snapshots"]})
     rows, disappeared = [], False
-    bounds = {successful[0], successful[-1]} if successful else set()
+    # The first bound needs a GPU sample, so placeholder-only warm-up scrapes are skipped;
+    # the last bound is the final scrape with any GPU row.
+    bounds = {successful[0], scraped[-1]} if successful else set(scraped[-1:])
     for key, device in sorted(devices.items(), key=lambda item: str(item[0])):
         seen = presence[key]
-        # A truncated scrape cannot prove a device was absent.
-        absent = [i for i in successful if i > min(seen) and i not in seen and i not in truncated]
-        gone = next((i for pos, i in enumerate(successful) if i in absent and
-                     (pos == len(successful) - 1 or pos and successful[pos - 1] in absent)), None)
+        named = set(seen) | listed.get(key, set())
+        # A truncated scrape cannot prove a device was absent; a listed device is not absent.
+        absent = [i for i in scraped if i > min(named) and i not in named and i not in truncated]
+        gone = next((i for pos, i in enumerate(scraped) if i in absent and
+                     (pos == len(scraped) - 1 or pos and scraped[pos - 1] in absent)), None)
         if absent and gone is None:
             warnings.append({"gpu": device["gpu"], "hostname": device["hostname"], "snapshots": absent,
                              "reason": "GPU device transiently absent from a GPU scrape; returned on the next scrape."})
@@ -291,12 +316,14 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
                      "disappeared_at_snapshot": gone,
                      "freshness": "values changed across scrapes" if device["changing"] else
                      "source timestamps" if not unknown else "unknown"})
-    unavailable = sorted({f for device in devices.values() for f in GPU_FAMILIES - device["families"]}
-                         if devices else GPU_FAMILIES)
+    unavailable = sorted({f for key, device in devices.items() for f in GPU_FAMILIES - device["families"]
+                          if not (f == "throttling" and listed.get(key))} if devices else GPU_FAMILIES)
+    published = bool(devices) and clock_published >= devices.keys()
+    published = published or ("partial" if clock_published else False)
     metrics = {"attempted": len(snapshots), "completed": completed, "snapshots": snapshots,
                "unavailable_families": unavailable, "devices": rows, "alerts": alerts,
                "warnings": warnings, "informational_clock_events": informational,
-               "clock_events_covered": clock_covered,
+               "clock_events_published": published, "gpu_samples_seen": bool(successful),
                "coverage": "Published GPU labels only; devices absent from all scrapes cannot be discovered.",
                "metrics_max_age_seconds": max_age_seconds}
     observed_count = sum(row["identity_verified"] and row["fresh_in_first_and_last_snapshot"]
@@ -318,10 +345,13 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
         return metrics, "inconclusive", "GPU telemetry was truncated; retained devices cannot establish complete coverage; " + qualifier
     if not rows and not any(snap.get("status") in states.TELEMETRY_USABLE_STATUSES for snap in snapshots):
         return metrics, "inconclusive", "No GPU telemetry scrape succeeded; " + qualifier
+    required = ", ".join(name for name, entry in GPU.items() if entry[0] in GPU_REQUIRED_FAMILIES)
+    if rows and not metrics["gpu_samples_seen"]:
+        return metrics, "inconclusive", (f"dcgm-exporter lists {len(rows)} GPU device(s) via {CLOCK_EVENTS_METRIC} "
+                                         f"but publishes no GPU measurements ({required}); " + qualifier)
     if not rows:
-        return metrics, "inconclusive", ("No dcgm-exporter GPU series found (" + ", ".join(
-            name for name, entry in GPU.items() if entry[0] in GPU_REQUIRED_FAMILIES) +
-            "); Giraffe reads dcgm-exporter 4.9.0 or newer; " + qualifier)
+        return metrics, "inconclusive", ("No dcgm-exporter GPU series found (" + required +
+                                         "); Giraffe reads dcgm-exporter 4.9.0 or newer; " + qualifier)
     if isinstance(gpu_count, int) and not isinstance(gpu_count, bool) and observed_count < gpu_count:
         return metrics, "inconclusive", f"GPU telemetry covers {observed_count} devices, fewer than the declared {gpu_count}; " + qualifier
     if any(not row["fresh_in_first_and_last_snapshot"] for row in rows):
@@ -329,12 +359,13 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     if any(row["missing_families"] or row["unknown_freshness_families"] or
            not row["identity_verified"] for row in rows):
         return metrics, "inconclusive", "GPU observations lack per-device coverage or freshness evidence; " + qualifier
-    if clock_covered:
-        return metrics, "pass", ("Fresh GPU telemetry covers every observed device; the exporter reported no new XID, "
-                                 "repeated adverse clock events or configured temperature violations; " + qualifier)
-    return metrics, "pass", ("Fresh GPU telemetry covers every observed device without new XID or configured temperature "
-                             "violations; clock events (DCGM_EXP_CLOCK_EVENTS_COUNT) did not cover every device and "
-                             "scrape gap, so slowdown is unknown; " + qualifier)
+    observed = "Fresh GPU telemetry covers every observed device; no new XID"
+    if published is True:
+        return metrics, "pass", (observed + ", configured temperature violation or repeated in-run adverse clock "
+                                 "events were observed; rolling DCGM clock-event counts cannot prove none occurred; " + qualifier)
+    return metrics, "pass", (observed + " or configured temperature violation was observed; slowdown is not monitored "
+                             + ("on any device" if published is False else "on devices without clock events") +
+                             f": {CLOCK_EVENTS_METRIC} is not in dcgm-exporter's default counters; " + qualifier)
 
 
 def _clock_window(raw):
@@ -351,11 +382,10 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
     A count covers DCGM samples in the trailing window W, so only rises between known snapshots
     with one W, or counts read at least W after the device's first scrape, are in-run evidence.
     """
-    alerts, warnings, informational, covered = [], [], {}, bool(devices)
+    alerts, warnings, informational = [], [], {}
     for key, device in devices.items():
         seen = [i for i in successful if presence[key].get(i)]
         if not seen:
-            covered = False
             continue
         span = [i for i in successful if seen[0] <= i <= seen[-1]]
         elapsed = {i: snapshots[i].get("elapsed_seconds", 0) for i in span}
@@ -374,10 +404,6 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
                         "max_value": value, "snapshots": []})
                     entry["max_value"] = max(entry["max_value"], value)
                     entry["snapshots"] += [] if i in entry["snapshots"] else [i]
-        windows = {window for window, _ in known.values()}
-        if len(known) < len(span) or len(windows) != 1 or any(
-                elapsed[b] - elapsed[a] > next(iter(windows)) for a, b in zip(span, span[1:])):
-            covered = False
         identity = {"gpu": device["gpu"], "hostname": device["hostname"]}
         for event, reason in GPU_CLOCK_EVENTS.items():
             rises = late = baseline = 0
@@ -404,7 +430,7 @@ def _clock_events(devices, counts, presence, successful, truncated, snapshots):
             elif extent:
                 warnings.append({**identity, "clock_event": event, "value": extent, "snapshots": sorted(involved),
                                  "reason": "One adverse clock-event sample during observation; not repeated."})
-    return alerts, warnings, list(informational.values()), covered
+    return alerts, warnings, list(informational.values())
 
 
 def _metrics_headers(target):
@@ -570,6 +596,8 @@ def parse(body, target, config, *, host=False):
     )
     mapping = HOST if host else profile | GPU
     samples, recognized, truncated_families, invalid_families = [], 0, set(), set()
+    # Device labels of dcgm-exporter's unlabeled clock-event rows: listed, never measured.
+    listed = []
     lines = body.splitlines()
     passes = (False, True) if mapping.keys() & OPTIONAL_SPEC_DECODE.keys() else (False,)
     for optional in passes:
@@ -595,10 +623,9 @@ def parse(body, target, config, *, host=False):
                     invalid_families.add(family)
                 continue
             # dcgm-exporter emits one unlabeled clock-event zero both for no events and for no
-            # usable samples; it is a placeholder, not a measurement.
-            if name == CLOCK_EVENTS_METRIC and "clock_event" not in dict(LABEL.findall(raw_labels or "")):
-                continue
-            if len(samples) >= config.metrics_max_series:
+            # usable samples; it is a placeholder that names the device, not a measurement.
+            placeholder = name == CLOCK_EVENTS_METRIC and "clock_event" not in dict(LABEL.findall(raw_labels or ""))
+            if len(listed if placeholder else samples) >= config.metrics_max_series:
                 truncated_families.add(family)
                 continue
             if name in OPTIONAL_SPEC_DECODE:
@@ -617,6 +644,9 @@ def parse(body, target, config, *, host=False):
                 if len(value) > MAX_METRICS_LABEL_CHARS:
                     truncated_families.add(family)
                 labels[key] = value[:MAX_METRICS_LABEL_CHARS]
+            if placeholder:
+                listed.append(sanitize(labels))
+                continue
             timestamp = float(raw_time) if raw_time else None
             age = time.time() - timestamp / 1000 if timestamp is not None else None
             max_age = (config.effective_check("gpu")["metrics_max_age_seconds"]
@@ -663,6 +693,7 @@ def parse(body, target, config, *, host=False):
         "series_limit_reached": bool(truncated_families),
         "truncated_families": sorted(truncated_families),
         "invalid_families": sorted(invalid_families),
+        **({"gpu_listed_only": listed} if listed else {}),
         "mapping": "node_exporter" if host else target.metrics_profile,
         "profile": "node_exporter" if host else target.metrics_profile,
         "profile_source": "observed exact metric names" if detected else "configured profile",
@@ -1306,11 +1337,15 @@ def derive_server_metrics(data, *, host_configured=False):
             "running": "requests", "waiting": "requests", "cache_occupancy": "fraction",
             "prefix_hit_rate": "fraction", "memory": "bytes", "utilization": "ratio",
             "temperature": "celsius", "throttling": "count", "device_errors": "code"}[family]
+        # dcgm-exporter's unlabeled clock-event row proves the gauge is published, without samples.
+        listed = family == "throttling" and any(snap.get("gpu_listed_only") for snap in snapshots)
         metrics[family] = _derived(max((s["value"] for s in samples), default=None), unit,
             "Maximum fresh runtime-reported gauge sample; server-wide", samples=len(samples),
-            eligible=len(snapshots), reason=None if samples else f"The exporter returned no fresh {family} samples.",
+            eligible=len(snapshots), reason=None if samples else (
+                f"dcgm-exporter publishes {CLOCK_EVENTS_METRIC} but reported no clock-event samples." if listed
+                else f"The exporter returned no fresh {family} samples."),
             cause="data_missing" if not samples else None,
-            action=None if samples else "Check the exporter exposes this gauge for your hardware/runtime.",
+            action=None if samples or listed else "Check the exporter exposes this gauge for your hardware/runtime.",
             aggregation="Maximum across observed samples/replicas, not sum or time-weighted mean.")
     host_snapshots = [snap.get("host", {"status": "missing", "elapsed_seconds": snap.get("elapsed_seconds", 0)})
                       for snap in snapshots]
