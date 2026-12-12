@@ -91,3 +91,61 @@ def test_guard_accepts_managed_tasks_threads_and_client_patch(pytester):
             await asyncio.to_thread(lambda: None)
     """)
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("source", [
+    # A workload task that contains its exceptions.
+    """
+        import asyncio
+        from giraffe import states
+        async def test_violation():
+            async def swallowing():
+                try:
+                    states.check_offer_transition("dropped_local", "started")
+                except Exception:
+                    pass
+            await asyncio.create_task(swallowing())
+    """,
+    # Fixture teardown, after the test body passed.
+    """
+        import pytest
+        from giraffe import states
+        @pytest.fixture
+        def late():
+            yield
+            states.check_multi_user_offer_outcome("new")
+        def test_violation(late):
+            pass
+    """,
+    # A leaked task's cancellation handler, run by loop cleanup after the body.
+    """
+        import asyncio
+        from giraffe import states
+        async def test_violation():
+            async def handler():
+                try:
+                    await asyncio.sleep(600)
+                except asyncio.CancelledError:
+                    states.check_gateway_policy_outcome("new", "pass")
+                    raise
+            asyncio.create_task(handler())
+            await asyncio.sleep(0)
+    """,
+])
+def test_guard_fails_on_unconsumed_strict_violation(pytester, source):
+    result = guarded_run(pytester, source)
+    result.assert_outcomes(passed=1, errors=1)
+    result.stdout.fnmatch_lines(["*Undeclared state writes*", "*Undeclared *"])
+
+
+def test_guard_accepts_consumed_strict_violation(pytester):
+    result = guarded_run(pytester, """
+        from giraffe import states
+        def test_consumed():
+            states.check_offer_transition("dropped_local", "started")
+            assert states.STRICT_VIOLATIONS
+            states.STRICT_VIOLATIONS.clear()
+        def test_next_starts_clean():
+            assert states.STRICT_VIOLATIONS == []
+    """)
+    result.assert_outcomes(passed=2)

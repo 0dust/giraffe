@@ -2302,8 +2302,6 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                            if name == target.name and (phase == states.CHECK_PHASE_INFERENCE or not gateway_deadline))
         raise
     except Exception as exc:
-        if states.STRICT_TRANSITIONS and isinstance(exc, states.OfferTransitionError):
-            raise
         _target_error(run, target, enabled, exc)
 
     finally:

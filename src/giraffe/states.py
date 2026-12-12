@@ -9,6 +9,8 @@ from .availability import CAUSES
 logger = logging.getLogger(__name__)
 # Tests turn this on so undeclared lifecycle states and comparison reasons fail instead of logging.
 STRICT_TRANSITIONS = False
+# Undeclared offer, policy, access and multi-user writes seen under STRICT_TRANSITIONS; the test fixture fails on them.
+STRICT_VIOLATIONS: list[str] = []
 
 
 # Check / run verdict: report.json overall/checks[].status and CLI JSON outcome (models.Status).
@@ -550,14 +552,20 @@ CONDITION_STOP_REASONS: Final = (CONDITION_STOP_RUN, CONDITION_STOP_TIME_LIMIT,
 CONDITION_STOP_REASON_MARKERS: Final = ("run stopped", "time limit", "request budget", "cancelled", "aborted")
 
 
+def _undeclared(message: str) -> None:
+    # These guards run inside workload tasks that contain exceptions on purpose,
+    # so tests record the violation and fail at teardown instead of raising.
+    logger.warning(message)
+    if STRICT_TRANSITIONS:
+        STRICT_VIOLATIONS.append(message)
+
+
 def check_gateway_policy_outcome(qualification: str, status: str) -> None:
     """Flag an undeclared qualification or qualification/status pair."""
     if status in GATEWAY_POLICY_STATUSES.get(qualification, ()):
         return
     message = f"Undeclared gateway policy outcome: {qualification!r} / {status!r}"
-    if STRICT_TRANSITIONS:
-        raise AssertionError(message)
-    logger.warning(message)
+    _undeclared(message)
 
 
 def check_gateway_access_observation(observed: str, reason: str) -> None:
@@ -565,9 +573,7 @@ def check_gateway_access_observation(observed: str, reason: str) -> None:
     if observed in GATEWAY_ACCESS_OBSERVATIONS and reason in GATEWAY_ACCESS_REASONS:
         return
     message = f"Undeclared gateway access observation: {observed!r} / {reason!r}"
-    if STRICT_TRANSITIONS:
-        raise AssertionError(message)
-    logger.warning(message)
+    _undeclared(message)
 
 
 def gateway_access_case_status(expected: str, observed: str) -> str:
@@ -576,14 +582,8 @@ def gateway_access_case_status(expected: str, observed: str) -> str:
     if status is not None:
         return status
     message = f"Undeclared gateway access case: expected {expected!r}, observed {observed!r}"
-    if STRICT_TRANSITIONS:
-        raise AssertionError(message)
-    logger.warning(message)
+    _undeclared(message)
     return "inconclusive" if observed == GATEWAY_ACCESS_UNVERIFIED else "pass" if observed == expected else "fail"
-
-
-class OfferTransitionError(AssertionError):
-    """A strict offer-guard failure, distinct from request callback assertions."""
 
 
 def check_offer_transition(old: str, new: str) -> None:
@@ -591,9 +591,7 @@ def check_offer_transition(old: str, new: str) -> None:
     if new in OFFER_TRANSITIONS.get(old, ()):
         return
     message = f"Undeclared offer transition: {old!r} -> {new!r}"
-    if STRICT_TRANSITIONS:
-        raise OfferTransitionError(message)
-    logger.warning(message)
+    _undeclared(message)
 
 
 def check_multi_user_offer_outcome(outcome: str) -> None:
@@ -601,9 +599,7 @@ def check_multi_user_offer_outcome(outcome: str) -> None:
     if outcome in MULTI_USER_OFFER_OUTCOMES:
         return
     message = f"Undeclared multi-user offer outcome: {outcome!r}"
-    if STRICT_TRANSITIONS:
-        raise AssertionError(message)
-    logger.warning(message)
+    _undeclared(message)
 
 
 def run_transition_allowed(current: str | None, new: str) -> bool:

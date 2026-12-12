@@ -233,7 +233,6 @@ async def run_stage(
     reasons = []
     peak = 0
     execution_errors = 0
-    strict_errors: list[states.OfferTransitionError] = []
     discard_through = -math.inf if explicit else -1.0
     stalls: list[tuple[float, float]] = []
     interrupted = overflow
@@ -376,9 +375,7 @@ async def run_stage(
                 records.append((index, record))
             elif explicit:
                 drop(index, states.OFFER_NOT_OFFERED)
-        except Exception as exc:
-            if states.STRICT_TRANSITIONS and isinstance(exc, states.OfferTransitionError):
-                raise
+        except Exception:
             # Backend normally records exceptions. Keep a truthful failure if a
             # callback unexpectedly escapes without leaking transport text.
             execution_errors += 1
@@ -390,14 +387,6 @@ async def run_stage(
         # coroutine starts; a coroutine finalizer alone can leak that slot.
         release()
         tasks.discard(task)
-        # Leave production exceptions unretrieved so asyncio still reports them.
-        if states.STRICT_TRANSITIONS and not task.cancelled() and (error := task.exception()) is not None:
-            if isinstance(error, states.OfferTransitionError):
-                strict_errors.append(error)
-            else:
-                # exception() marked it retrieved; restore asyncio's report.
-                task.get_loop().call_exception_handler(
-                    {"message": "Task exception was never retrieved", "exception": error, "future": task})
 
     try:
         if not overflow:
@@ -420,11 +409,7 @@ async def run_stage(
                 if active >= traffic.max_in_flight or not try_acquire():
                     drop(index, states.OFFER_DROPPED_LOCAL)
                     continue
-                try:
-                    states.check_offer_transition(outcomes[index], states.OFFER_DISPATCHING)
-                except states.OfferTransitionError:
-                    release()
-                    raise
+                states.check_offer_transition(outcomes[index], states.OFFER_DISPATCHING)
                 outcomes[index] = states.OFFER_DISPATCHING
                 task = asyncio.create_task(dispatch(index, kind, offset))
                 tasks.add(task)
@@ -473,9 +458,6 @@ async def run_stage(
                     reasons.append("Traffic stage cancelled.")
                     interrupted = True
         intent.finish(clock.monotonic())
-
-    if strict_errors:
-        raise strict_errors[0]
 
     # A task cancelled before its coroutine starts still consumed an offer.
     for index, outcome in enumerate(outcomes):

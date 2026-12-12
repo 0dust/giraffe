@@ -299,6 +299,41 @@ async def test_policy_denials_and_missing_configuration_do_not_fail_shared_key_a
     assert all("access" not in r.check_ids for r in report.requests if r.identity)
 
 
+def test_undeclared_access_reason_is_recorded_and_run_suite_matches_production(monkeypatch, local_tokenizer):
+    from giraffe import gateway_access, states
+    from giraffe.runner import run_suite
+    from tests.strict_helpers import take_violations
+    from tests.virtual_clock import run_virtual
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.setenv("DENY_KEY", "deny-secret")
+    original = httpx.AsyncClient
+    def handler(req):
+        if req.headers.get("authorization") == "Bearer deny-secret":
+            return httpx.Response(401, json={"error": {"type": "token_not_found_in_db"}})
+        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]})
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+    observation = gateway_access.observation
+    monkeypatch.setattr(gateway_access, "observation", lambda record: (observation(record)[0], "new_reason"))
+
+    async def outcome():
+        report = await run_suite(config())
+        check = next(c for c in report.checks if c.id == "gateway_access")
+        cases = [{k: v for k, v in row.items() if k != "request_id"} for row in check.metrics["gateway_access"]["cases"]]
+        return report.overall, report.abort_reason, [(c.id, c.status) for c in report.checks], cases
+
+    async def scenario():
+        strict = await outcome()
+        violations = take_violations()
+        monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+        return strict, violations, await outcome()
+
+    strict, violations, production = run_virtual(monkeypatch, scenario())
+    assert violations and all("'new_reason'" in v for v in violations)
+    assert strict[0] not in {"blocked", "internal_error"} and strict[1] is None
+    assert {row["reason"] for row in strict[3]} == {"new_reason"}
+    assert production == strict
+
+
 async def test_expected_allow_but_recognized_denial_fails(monkeypatch):
     from giraffe.gateway_access import execute, result, observation
     monkeypatch.setenv("ALLOW_KEY", "allow-secret")

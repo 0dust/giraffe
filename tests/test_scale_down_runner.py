@@ -530,35 +530,16 @@ def test_stale_final_polls_keep_existing_cleanup_boundaries(monkeypatch, stop_at
         assert observed['snapshots'] == observed['sample_limit'], observed
 
 
-def test_strict_offer_transition_error_surfaces_after_cleanup(monkeypatch):
+def test_strict_offer_violation_is_recorded_and_run_suite_matches_production(monkeypatch, tmp_path):
     from tests.virtual_clock import run_virtual
-    run_virtual(monkeypatch, _strict_offer_transition_error_scenario(monkeypatch))
+    run_virtual(monkeypatch, _strict_offer_violation_run_suite_scenario(monkeypatch, tmp_path))
 
 
-async def _strict_offer_transition_error_scenario(monkeypatch):
-    from giraffe import states
-    from giraffe.scale_down import execute
-    monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
-    monkeypatch.setitem(states.OFFER_TRANSITIONS, 'dispatching',
-                        frozenset(states.OFFER_TRANSITIONS['dispatching']) - {'started'})
-    run, target, client, fixtures, _ = make_run()
-    with pytest.raises(states.OfferTransitionError):
-        await execute(run, target, client, fixtures)
-    assert run.slots.qsize() == run.slots.maxsize
-    assert run.scale_down_control.status()['phase'] == 'finished'
-
-
-def test_strict_offer_transition_error_escapes_run_suite(monkeypatch, tmp_path):
-    from tests.virtual_clock import run_virtual
-    run_virtual(monkeypatch, _strict_offer_transition_error_escapes_run_suite_scenario(monkeypatch, tmp_path))
-
-
-async def _strict_offer_transition_error_escapes_run_suite_scenario(monkeypatch, tmp_path):
+async def _strict_offer_violation_run_suite_scenario(monkeypatch, tmp_path):
     monkeypatch.setattr('tests.test_scale_down_runner.time', seam_time())
     import json
     from giraffe import runner, states, telemetry
-    monkeypatch.setitem(states.OFFER_TRANSITIONS, 'dispatching',
-                        frozenset(states.OFFER_TRANSITIONS['dispatching']) - {'started'})
+    from tests.strict_helpers import take_violations
     run, target, _, fixtures, _ = make_run()
     path = tmp_path / 'fixtures.json'
     path.write_text(json.dumps([spec.model_dump(by_alias=True) | {'check_ids': ['scale_down']}
@@ -576,7 +557,19 @@ async def _strict_offer_transition_error_escapes_run_suite_scenario(monkeypatch,
     monkeypatch.setattr(runner, 'LLMClient', Client)
     monkeypatch.setattr(runner, '_metrics', no_metrics)
     monkeypatch.setattr(telemetry, 'scrape', no_metrics)
-    controls = []
-    with pytest.raises(states.OfferTransitionError):
-        await runner.run_suite(cfg, on_scale_down_control=controls.append)
-    assert len(controls) == 1 and controls[0].phase == 'finished'
+
+    async def outcome():
+        controls = []
+        report = await runner.run_suite(cfg, on_scale_down_control=controls.append)
+        check, = (check for check in report.checks if check.id == 'scale_down')
+        followups = sum(record.scenario == 'scale_down_followup' for record in report.requests)
+        return check.status, [control.phase for control in controls], followups
+
+    control = await outcome()
+    assert take_violations() == []
+    monkeypatch.setitem(states.OFFER_TRANSITIONS, 'dispatching',
+                        frozenset(states.OFFER_TRANSITIONS['dispatching']) - {'started'})
+    assert await outcome() == control
+    violations = take_violations()
+    assert violations and set(violations) == {"Undeclared offer transition: 'dispatching' -> 'started'"}
+    assert control[1] == ['finished'] and control[2] > 0

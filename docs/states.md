@@ -277,9 +277,11 @@ against the multi-user subset. Counts preserve `planned = offered + not_offered`
 `offered = dispatched + dropped_local + dropped_late + unissued`. Traffic's `dispatching`
 folding is deliberately not used for multi-user accounting.
 
-Guards warn in production and raise under `STRICT_TRANSITIONS` in tests. Traffic
-propagates strict offer-guard failures (`OfferTransitionError`, an `AssertionError`)
-from its dispatch tasks after releasing slots; callback assertions keep their existing failure counts.
+The gateway policy, gateway access, traffic and multi-user guards always log a warning.
+Under `STRICT_TRANSITIONS` in tests they also record the violation, and the test fails
+when it ends; the run itself behaves as in production. These guards run inside workload
+tasks that contain exceptions on purpose, so raising there would change the run instead
+of failing the test.
 The declarations and sorted JSON-serialisable mappings appear in `describe()`.
 
 ## Check phases

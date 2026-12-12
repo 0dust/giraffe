@@ -11,6 +11,7 @@ import pytest
 from giraffe import gateway_access, gateway_policy, multi_user, reason_codes as rc, states, traffic
 from giraffe.models import GatewayAccessCase
 from tests.clock_helpers import seam_time
+from tests.strict_helpers import take_violations
 from tests.test_gateway_policy import configuration, exercise
 from tests.test_traffic import SPEC, Harness, profile, summary
 from tests.virtual_clock import run_virtual
@@ -151,13 +152,16 @@ def test_identity_case_reasons_are_the_request_error_codes():
     (states.check_multi_user_offer_outcome, ("started",)),
     (states.check_multi_user_offer_outcome, ("new",)),
 ])
-def test_guards_raise_in_tests_and_warn_in_production(guard, args, monkeypatch, caplog):
+def test_guards_record_in_tests_and_warn_in_production(guard, args, monkeypatch, caplog):
     assert states.STRICT_TRANSITIONS
-    with pytest.raises(AssertionError, match="Undeclared"):
-        guard(*args)
+    strict = guard(*args)
+    violation, = take_violations()
+    assert violation.startswith("Undeclared") and violation in caplog.text
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
-    guard(*args)
-    assert "Undeclared" in caplog.text
+    caplog.clear()
+    assert guard(*args) == strict
+    assert violation in caplog.text
+    assert take_violations() == []
 
 
 @pytest.mark.parametrize("expected,observed,status", [
@@ -197,22 +201,32 @@ def test_unavailable_policy_pair(settings):
 
 def test_policy_finalization_checks_the_pair(monkeypatch):
     monkeypatch.setattr(states, "GATEWAY_POLICY_UNAVAILABLE", "new_qualification")
-    with pytest.raises(AssertionError, match="Undeclared gateway policy outcome"):
-        gateway_policy.summarize(None, {}, [])
+    strict = gateway_policy.summarize(None, {}, [])
+    violation, = take_violations()
+    assert violation.startswith("Undeclared gateway policy outcome: 'new_qualification'")
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    assert gateway_policy.summarize(None, {}, []) == strict
 
 
 @pytest.mark.parametrize("field,value", [("observed", "new_observation"), ("reason", "new_reason")])
-def test_access_finalization_checks_unrun_rows(field, value):
+def test_access_finalization_checks_unrun_rows(field, value, monkeypatch):
     from giraffe.runner import _Run
     from tests.test_gateway_access import config
 
-    cfg = config()
-    run = _Run(cfg, None, None)
-    row = gateway_access._row(cfg.gateway_access.cases[0])
-    row[field] = value
-    run.observations["proxy"]["gateway_access"] = {"cases": [row]}
-    with pytest.raises(AssertionError, match="Undeclared gateway access observation"):
-        gateway_access.result(run, cfg.targets[0])
+    def finalize():
+        cfg = config()
+        run = _Run(cfg, None, None)
+        row = gateway_access._row(cfg.gateway_access.cases[0])
+        row[field] = value
+        run.observations["proxy"]["gateway_access"] = {"cases": [row]}
+        return gateway_access.result(run, cfg.targets[0])
+
+    strict = finalize()
+    violations = take_violations()
+    assert violations and all(v.startswith("Undeclared gateway access") for v in violations)
+    assert any(repr(value) in v for v in violations)
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+    assert finalize() == strict
 
 
 def test_production_access_finalization_accepts_rows_without_reason(monkeypatch):
@@ -352,9 +366,10 @@ def test_traffic_folding_is_separate_from_multi_user_accounting():
 
 @pytest.mark.parametrize("old,new", [("dispatching", "started"), ("started", "not_offered"),
                                     ("started", "cancelled"), ("cancelled", "not_offered")])
-def test_strict_traffic_guard_errors_escape_dispatch_tasks(monkeypatch, old, new):
+def test_strict_traffic_records_dispatch_task_guard_violations(monkeypatch, old, new):
     transitions = {key: value - {new} if key == old else value for key, value in states.OFFER_TRANSITIONS.items()}
     monkeypatch.setattr(states, "OFFER_TRANSITIONS", transitions)
+    results, violations = {}, []
 
     async def scenario():
         async def execute(*_):
@@ -362,18 +377,24 @@ def test_strict_traffic_guard_errors_escape_dispatch_tasks(monkeypatch, old, new
                 raise asyncio.CancelledError
             return None
 
-        with pytest.raises(AssertionError, match="Undeclared offer transition"):
-            await traffic.run_stage(
+        for strict in (True, False):
+            monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
+            results[strict] = summary(await traffic.run_stage(
                 traffic=traffic.ExplicitTrafficStage(duration_seconds=.08, max_in_flight=1,
                                                     scheduler_lag_tolerance_ms=10),
-                rate_rps=1, stage_index=0,
+                    rate_rps=1, stage_index=0,
                 execute=execute, reserve_offer=lambda: True, try_acquire=lambda: True,
                 release=lambda: None, stop_reason=lambda: None,
                 deadline=asyncio.get_running_loop().time() + 5,
                 schedule_override=[(0, "short")], spec_factory=lambda _: SPEC,
-                check_id="traffic", scenario="traffic")
+                check_id="traffic", scenario="traffic"))
+            if strict:
+                violations.extend(take_violations())
 
     run_virtual(monkeypatch, scenario())
+    assert f"Undeclared offer transition: {old!r} -> {new!r}" in violations
+    assert all(v.startswith("Undeclared offer transition") for v in violations)
+    assert results[True] == results[False]
 
 
 @pytest.mark.parametrize("error", [AssertionError, RuntimeError])
@@ -395,8 +416,9 @@ def test_production_traffic_preserves_callback_failure_counts(monkeypatch, error
     run_virtual(monkeypatch, scenario())
 
 
-def test_production_traffic_does_not_retrieve_escaped_dispatch_exception(monkeypatch):
-    monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
+@pytest.mark.parametrize("strict", [False, True])
+def test_production_traffic_does_not_retrieve_escaped_dispatch_exception(monkeypatch, strict):
+    monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
 
     async def scenario():
         monkeypatch.setattr("tests.test_traffic.time", seam_time())
@@ -443,11 +465,10 @@ def test_docs_cover_all_new_values():
 def test_declared_policy_pairs_are_the_only_accepted_pairs():
     for qualification, allowed in POLICY_PAIRS.items():
         for status in states.CHECK_STATUSES:
-            if status in allowed:
-                states.check_gateway_policy_outcome(qualification, status)
-            else:
-                with pytest.raises(AssertionError, match="Undeclared gateway policy outcome"):
-                    states.check_gateway_policy_outcome(qualification, status)
+            states.check_gateway_policy_outcome(qualification, status)
+            expected = [] if status in allowed else [
+                f"Undeclared gateway policy outcome: {qualification!r} / {status!r}"]
+            assert take_violations() == expected
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -459,15 +480,26 @@ def test_multi_user_finalization_checks_its_own_subset(monkeypatch):
     monkeypatch.setattr(states, "MULTI_USER_OFFER_OUTCOMES",
                         tuple(value for value in states.MULTI_USER_OFFER_OUTCOMES if value != "dispatched"))
 
+    results, violations = {}, []
+
     async def scenario():
-        cfg = arrival_settings()
-        run = _Run(cfg, None, None)
-        target = cfg.targets[0]
-        with pytest.raises(AssertionError, match="Undeclared multi-user offer outcome: 'dispatched'"):
+        for strict in (True, False):
+            monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
+            cfg = arrival_settings()
+            run = _Run(cfg, None, None)
+            target = cfg.targets[0]
             await multi_user.execute(run, target, FakeClient(target, cfg))
-        assert run.slots.qsize() == cfg.concurrency
+            assert run.slots.qsize() == cfg.concurrency
+            # Request ids and virtual-clock float noise differ between runs; the accounting must not.
+            results[strict] = len(run.records), [
+                (window["offer_accounting"], [offer["outcome"] for offer in window["offers"]])
+                for window in run.observations[target.name]["multi_user"]["windows"]]
+            if strict:
+                violations.extend(take_violations())
 
     run_virtual(monkeypatch, scenario())
+    assert violations and set(violations) == {"Undeclared multi-user offer outcome: 'dispatched'"}
+    assert results[True] == results[False]
 
 
 def test_strict_traffic_preserves_callback_assertion_accounting(monkeypatch):
@@ -488,20 +520,25 @@ def test_strict_traffic_preserves_callback_assertion_accounting(monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-def test_strict_offer_guard_before_task_creation_releases_slot(monkeypatch):
+def test_strict_offer_guard_before_task_creation_records_and_restores_slot(monkeypatch):
     transitions = {key: value - {"dispatching"} if key == "not_offered" else value
                    for key, value in states.OFFER_TRANSITIONS.items()}
     monkeypatch.setattr(states, "OFFER_TRANSITIONS", transitions)
+    results, violations = {}, []
 
     async def scenario():
         monkeypatch.setattr("tests.test_traffic.time", seam_time())
-        harness = Harness()
-        with pytest.raises(AssertionError, match="Undeclared offer transition"):
-            await harness.run(schedule_override=[(0, "short")])
-        assert harness.available == harness.slots
-        assert harness.starts == []
+        for strict in (True, False):
+            monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
+            harness = Harness()
+            # Harness.run asserts every slot was released.
+            results[strict] = await harness.run(schedule_override=[(0, "short")]), len(harness.starts)
+            if strict:
+                violations.extend(take_violations())
 
     run_virtual(monkeypatch, scenario())
+    assert "Undeclared offer transition: 'not_offered' -> 'dispatching'" in violations
+    assert results[True] == results[False]
 
 
 def test_strict_traffic_still_reports_unretrieved_dispatch_exception(monkeypatch):
@@ -532,5 +569,50 @@ def test_strict_traffic_still_reports_unretrieved_dispatch_exception(monkeypatch
             loop.set_exception_handler(None)
         assert [context["exception"] for context in reported] == [error]
         assert reported[0]["message"] == "Task exception was never retrieved"
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_strict_traffic_keeps_cleanup_retrieved_dispatch_exception_quiet(monkeypatch):
+    # The drain deadline cancels a live dispatch whose drop callback then raises;
+    # cleanup gathers that task, so asyncio has nothing to report, as in production.
+    assert states.STRICT_TRANSITIONS
+
+    async def scenario():
+        reported = []
+        loop = asyncio.get_running_loop()
+        loop.set_exception_handler(lambda _, context: reported.append(context))
+        tasks = []
+        create_task = asyncio.create_task
+
+        def tracked(coroutine):
+            task = create_task(coroutine)
+            tasks.append(task)
+            return task
+
+        async def execute(*_):
+            await asyncio.sleep(600)
+
+        def broken_drop():
+            raise RuntimeError("drop callback failed")
+
+        monkeypatch.setattr(asyncio, "create_task", tracked)
+        try:
+            evidence = await traffic.run_stage(
+                traffic=traffic.ExplicitTrafficStage(duration_seconds=.08, max_in_flight=1,
+                                                    scheduler_lag_tolerance_ms=10, drain_timeout_seconds=.05),
+                rate_rps=1, stage_index=0,
+                execute=execute, reserve_offer=lambda: True, try_acquire=lambda: True,
+                release=lambda: None, stop_reason=lambda: None,
+                deadline=asyncio.get_running_loop().time() + 5,
+                schedule_override=[(0, "short")], spec_factory=lambda _: SPEC,
+                check_id="traffic", scenario="traffic", on_drop=broken_drop)
+            await asyncio.sleep(0)
+        finally:
+            loop.set_exception_handler(None)
+        assert evidence.drain_expired
+        task, = tasks
+        assert isinstance(task.exception(), RuntimeError)
+        assert reported == []
 
     run_virtual(monkeypatch, scenario())
