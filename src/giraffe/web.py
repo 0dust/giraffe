@@ -61,7 +61,7 @@ from giraffe.configuration_errors import configuration_errors as _configuration_
 from giraffe.capabilities import capabilities
 from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, condition_aggregate, planned_conditions
 from giraffe.deployment import probe_context_windows, safe_config
-from giraffe.fixtures import CUSTOM_FIXTURE_CHECKS, load_custom_fixtures
+from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
 from giraffe.latency import load_observations
 from giraffe.models import ConfigDraft, CleanupCriteria, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker
 from giraffe.models import known_request_counts, unavailable_request_counts
@@ -2942,7 +2942,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if config.restart_target and config.restart_target != body.restart_target:
                 raise HTTPException(422, "Restart targets must match")
             config = config.model_copy(update={"restart_target": body.restart_target})
-        if config.custom_fixtures and set(config.checks) & CUSTOM_FIXTURE_CHECKS:
+        if custom_fixtures_used(config):
             try:
                 load_custom_fixtures(config.custom_fixtures)
             except (OSError, ValueError, ValidationError) as exc:

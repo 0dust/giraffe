@@ -1102,8 +1102,16 @@ def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tu
                              finish_reason=record.finish_reason, output_tokens=tokens), None
 
 
-# Checks whose requests come from a custom fixture file: its hash and validation follow these.
-CUSTOM_FIXTURE_CHECKS = frozenset({"correctness", "scale_down", "load", "multi_user"})
+def custom_fixtures_used(config: RunConfig) -> bool:
+    """Whether a selected workload sends the custom fixture file's requests; its hash and validation follow this.
+
+    Correctness, scale-down and Load always use the file. Multi-user uses it only for shaped traffic,
+    never for fixed conversations.
+    """
+    checks = set(config.checks)
+    return bool(config.custom_fixtures) and bool(
+        checks & {"correctness", "scale_down", "load"}
+        or ("multi_user" in checks and config.multi_user is not None and not config.multi_user.conversations))
 
 
 def load_custom_fixtures(path: str) -> list[RequestSpec]:
