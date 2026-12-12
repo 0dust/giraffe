@@ -1783,7 +1783,7 @@ class RunConfig(Model):
     sustained_seconds: float = Field(default=5, ge=0)
     stop_after_errors: int = Field(default=20, ge=1)
     unresponsive_after_failures: int | None = Field(default=5, ge=0,
-        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress timeouts do not count.")
+        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress and prompt processing speed timeouts do not count.")
     unresponsive_for_seconds: float = Field(default=45, gt=0,
         description="Minimum seconds without response body data before the target stops (default 45s; 5 failures). Body bytes, including error bodies and partial streams, reset the policy; headers alone do not.")
     checks: list[str] = Field(default_factory=lambda: list(DEFAULT_CHECKS))
@@ -2363,7 +2363,8 @@ class GatewayResponseEvidence(PersistedModel):
 class PrefillEvidence(PersistedModel):
     # One response's engine-reported prompt processing, as reported (llama.cpp timings: prompt_n newly
     # processed, cache_n reused from cache, prompt_ms, prompt_per_second). Invalid fields are None, never coerced.
-    source: Literal["llamacpp.timings"] = "llamacpp.timings"
+    # None until classification qualifies the engine: a timings field alone does not identify llama.cpp.
+    source: Literal["llamacpp.timings"] | None = None
     scope: Literal["per_request"] = "per_request"
     processed_tokens: int | None = Field(default=None, ge=0)
     cached_tokens: int | None = Field(default=None, ge=0)

@@ -1392,8 +1392,8 @@ def _count_state(config: RunConfig | ConfigDraft, *,
             if too_long:
                 warnings.append(
                     f"Prompt processing speed: {', '.join(f'{length:,}' for length in too_long)}-token prompts plus the "
-                    f"{settings.max_tokens}-token output cap exceed the {target.name} server's {window['value']:,}-token "
-                    "context window. Giraffe will not send them.")
+                    f"{settings.max_tokens}-token output cap may exceed the {target.name} server's {window['value']:,}-token "
+                    "context window. Giraffe skips a length only if its prepared prompt plus the output cap exceeds the window.")
 
     load_plan = load_time_plan(config.load_test) if "load" in selected else {}
     load_warnings = []
