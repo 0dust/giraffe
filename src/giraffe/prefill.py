@@ -16,11 +16,14 @@ import uuid
 from collections import Counter
 
 from giraffe import clock, states
+from giraffe.display_format import number
 from giraffe.models import CheckResult, RequestSpec
 
 COLD, CACHE_HIT = "cold", "cache_hit"
 CONDITIONS = (COLD, CACHE_HIT)
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
+# The cache band that confirms each condition (records' workload.prefill_cache).
+CONDITION_CACHE = {COLD: "uncached", CACHE_HIT: "cached"}
 CONDITION_LABELS = {COLD: "Cold", CACHE_HIT: "Cache hit"}
 # Any threshold change must change the definition id: stored classifications are the source of truth.
 DEFINITION_ID = "prefill-v1"
@@ -204,6 +207,37 @@ def _ollama_timings(record, evidence):
 
 INTERPRETERS = {"llamacpp.timings": _llamacpp_timings, "ollama.timings": _ollama_timings}
 
+def cache_band(fraction: float) -> str:
+    """The definition's cache bands: at most 10% cached is uncached, at least 50% cached, otherwise partial."""
+    if fraction <= THRESHOLDS["cold_max_cached_fraction"]:
+        return "uncached"
+    return "cached" if fraction >= THRESHOLDS["cache_hit_min_cached_fraction"] else "partial"
+
+
+# A per-request source's own cache counts in its raw timings, as (cached, new); Ollama's timings carry none
+# (its cached tokens are usage's, read below as the usage source).
+TIMINGS_CACHE = {"llamacpp.timings": lambda evidence: (evidence.cache_n, evidence.prompt_n)}
+
+
+def cache_state(record, engine: str | None) -> tuple[str, str | None]:
+    """Return (state, source): the cached share from qualified engine timings and from usage, independent of rate validity.
+
+    Present sources in different bands are ``conflicting``; no source is ``unknown``. A rate-qualified sample
+    can be conflicting here, since its rate reads timings only; first answers need every source to agree."""
+    bands = {}
+    evidence = record.prefill
+    reader = TIMINGS_CACHE.get(timings_source(evidence, engine)) if evidence is not None else None
+    cached, new = reader(evidence) if reader else (None, None)
+    if isinstance(cached, int) and isinstance(new, int) and cached + new > 0:
+        bands["timings"] = cache_band(cached / (cached + new))
+    cached, total = record.cached_prompt_tokens, record.input_tokens
+    if isinstance(cached, int) and isinstance(total, int) and 0 <= cached <= total and total > 0:
+        bands["usage"] = cache_band(cached / total)
+    if not bands:
+        return "unknown", None
+    agreed = set(bands.values())
+    return (agreed.pop() if len(agreed) == 1 else "conflicting"), "+".join(bands)
+
 
 def classify(record, engine: str | None, engine_version: dict | None = None):
     """Return (condition, exclusion, detail, interpreted) for one terminal prefill record under ``prefill-v1``.
@@ -250,15 +284,29 @@ def classify(record, engine: str | None, engine_version: dict | None = None):
         return None, "inconsistent_timing", interpreted, None
     processed, cached, duration = interpreted
     fields = {"source": source, "processed_tokens": processed, "cached_tokens": cached, "duration_ms": duration}
-    fraction = cached / (processed + cached)
-    planned = record.workload.get("planned_cache")
-    if planned == "unique" and fraction <= THRESHOLDS["cold_max_cached_fraction"]:
-        if not duration:
-            return None, "inconsistent_timing", f"Engine reported 0 ms prompt time for {processed:,} new tokens.", None
-        return COLD, None, None, fields
-    if planned == "repeat" and fraction >= THRESHOLDS["cache_hit_min_cached_fraction"]:
-        return CACHE_HIT, None, None, fields
-    return None, "partial_reuse", None, fields
+    band, planned = cache_band(cached / (processed + cached)), record.workload.get("planned_cache")
+    condition = next((c for c in CONDITIONS if PLANNED_CACHE[c] == planned and CONDITION_CACHE[c] == band), None)
+    if condition is None:
+        return None, "partial_reuse", None, fields
+    if condition == COLD and not duration:
+        return None, "inconsistent_timing", f"Engine reported 0 ms prompt time for {processed:,} new tokens.", None
+    return condition, None, None, fields
+
+
+def classification(record, engine: str | None, engine_version: dict | None = None) -> dict:
+    """Workload fields stored on each prefill record when it arrives, before persistence; the record's evidence
+    gains its source's interpreted fields here too, so both are written in one place."""
+    condition, exclusion, detail, interpreted = classify(record, engine, engine_version)
+    if interpreted:
+        record.prefill = record.prefill.model_copy(update=interpreted)
+    cache, source = cache_state(record, engine)
+    fields = {"prefill_condition": condition, "prefill_exclusion": exclusion, "prefill_definition": DEFINITION_ID,
+              "prefill_cache": cache}
+    if source:
+        fields["prefill_cache_source"] = source
+    if detail:
+        fields["prefill_detail"] = detail
+    return fields
 
 
 def _telemetry_profile(run, target):
@@ -400,13 +448,7 @@ async def execute(run, target, client):
 
     def finalize(record):
         # Runs before the record is persisted, so the journal and report carry one classification.
-        condition, exclusion, detail, interpreted = classify(record, server_engine(run, target), data["engine"])
-        if interpreted:
-            record.prefill = record.prefill.model_copy(update=interpreted)
-        record.workload.update(prefill_condition=condition, prefill_exclusion=exclusion,
-                               prefill_definition=DEFINITION_ID)
-        if detail:
-            record.workload["prefill_detail"] = detail
+        record.workload.update(classification(record, server_engine(run, target), data["engine"]))
 
     stopped = None
     try:
@@ -474,19 +516,30 @@ def _rate(record):
     return evidence.processed_tokens / (evidence.duration_ms / 1000) if evidence.duration_ms else None
 
 
-def first_answer_rows(rows, condition):
+def first_answer_rows(rows, condition, *, verified=False):
     """Answered requests of a condition with a client-observed first answer, whatever their engine timing.
 
-    Known cache reuse on a unique prompt, and a prompt the server shortened, are left out: neither is a
-    first answer for this length and condition."""
+    Cache counts that contradict the condition (another band, or sources that disagree) are left out: such a
+    response is not a cold or cache-hit first answer. ``verified`` keeps only responses whose cache counts confirm
+    the condition, the cohort a baseline compares; the display also keeps responses with no cache counts. A prompt the
+    server shortened is not a first answer for its length either."""
     from giraffe.request_outcome import request_outcome
 
+    allowed = {CONDITION_CACHE[condition]} | (set() if verified else {"unknown"})
     return [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]
             and request_outcome(r) == "ok" and r.first_output_ms is not None
-            and r.workload.get("prefill_exclusion") not in {"partial_reuse", "context_truncated"}]
+            and r.workload.get("prefill_cache") in allowed
+            and r.workload.get("prefill_exclusion") != "context_truncated"]
 
 
-def _condition(rows, condition, planned, entry, server):
+def first_answer_text(condition: str, row: dict) -> str:
+    """The first-answer cohort sentence, an indented terminal line and the UI's first-answer tooltip."""
+    compared = (f"{number(row['first_output_verified_n'])} with cache counts confirming a cold prompt are compared "
+                "with a baseline" if condition == COLD else "cache-hit timing is never compared")
+    return f"First answer over {number(row['first_output_n'])} responses; {compared}."
+
+
+def _condition(rows, condition, planned, entry, server=None):
     planned_rows = [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]]
     answered = first_answer_rows(rows, condition)
     qualified = [r for r in planned_rows if r.workload.get("prefill_condition") == condition]
@@ -508,6 +561,7 @@ def _condition(rows, condition, planned, entry, server):
         "cached_tokens_median": _median([e.cached_tokens for e in evidence]),
         "prompt_ms_median": _median([e.duration_ms for e in evidence]),
         "first_output_median_ms": _median([r.first_output_ms for r in answered]), "first_output_n": len(answered),
+        "first_output_verified_n": len(first_answer_rows(rows, condition, verified=True)),
         "excluded": dict(excluded), "reason": None, "notes": [],
         "request_ids": [r.id for r in planned_rows],
     }
@@ -544,8 +598,6 @@ def length_label(length: int) -> str:
 
 
 def summary_text(lengths) -> str:
-    from giraffe.display_format import number
-
     parts = []
     for entry in lengths:
         cold, aggregate = entry["conditions"][COLD], entry["aggregate"]
@@ -560,7 +612,7 @@ def summary_text(lengths) -> str:
 
 
 def result(run, target):
-    from giraffe.check_verdicts import server_engine
+    from giraffe.check_verdicts import ENGINE_NAMES, server_engine
 
     settings = run.config.prefill
     data = run.observations[target.name].get("prefill") or {"lengths": [], "latest_receipt": None, "engine": None}
@@ -585,12 +637,20 @@ def result(run, target):
     # A build is llama.cpp's own fingerprint on its qualified timings, never another engine's marker.
     builds = sorted({r.prefill.build for r in records
                      if r.prefill is not None and r.prefill.source == "llamacpp.timings" and r.prefill.build})
+    engine_source = None
+    if engine is None and any(LLAMACPP_BUILD.match(build) for build in builds):
+        # Plain llama-server declares nothing; its own build marker on qualified samples identifies it.
+        engine, engine_source = "llamacpp", "build_marker"
+    # One display label for the terminal and the UI.
+    engine_label = ("Not identified" if engine is None else ENGINE_NAMES.get(engine, engine)
+                    + (" (build marker)" if engine_source == "build_marker" else ""))
     rows = [row for entry in lengths for row in (*entry["conditions"].values(), entry["aggregate"] or {})]
     used = dict.fromkeys(row["source"] for row in [*rows, data.get("latest_receipt") or {}] if row.get("source"))
     sources = {source: {key: list(value) if isinstance(value, tuple) else value
                         for key, value in PREFILL_SOURCES[source].items() if key in SOURCE_FIELDS} for source in used}
     metrics = {"prefill": {
         "definition": {"id": DEFINITION_ID, "thresholds": dict(THRESHOLDS)}, "engine": engine,
+        "engine_source": engine_source, "engine_label": engine_label,
         "engine_version": version.get("version"), "engine_version_source": version.get("provenance"),
         "builds": builds, "sources": sources, "lengths": lengths, "latest_receipt": data.get("latest_receipt"),
     }}

@@ -1118,7 +1118,14 @@ class LLMClient:
                     # Some endpoints attach a mixed reasoning/answer token batch
                     # to the reasoning delta. Count only exact, unambiguous text
                     # matches; observed tokens do not establish final usage.
-                    if answer and not reasoning and token_text == answer:
+                    # Speculative decoding can accept the stop token in the answer's last step: vLLM
+                    # lists its logprob but omits its text, and usage counts it. The trailing stop
+                    # entry may render as "" or as special-token text (e.g. "<|im_end|>"), so test
+                    # for it before the exact join; otherwise an empty stop entry would be counted.
+                    if (answer and not reasoning and choice.get("finish_reason") == "stop"
+                            and "".join(part["token"] for part in token_parts[:-1]) == answer):
+                        tokens = len(token_parts) - 1
+                    elif answer and not reasoning and token_text == answer:
                         tokens = len(token_parts)
                     elif reasoning and not answer and token_text == reasoning:
                         reasoning_token_count = len(token_parts)

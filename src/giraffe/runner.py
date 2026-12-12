@@ -33,7 +33,7 @@ from .deployment import fixture_hash
 from .fixtures import (FIXTURE_VERSION, builtin_fixtures as _builtin_fixtures, load_custom_fixtures,
                        score_response, traffic_fixtures, deterministic_options, reasoning_budget, TRUNCATED_ANSWER)
 from .identities import gateway_identities_only
-from .check_verdicts import (CONTROL_SCENARIOS, answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
+from .check_verdicts import (CONTROL_SCENARIOS, access_remedy, answer_attribution, answer_remedy, answer_verdict, cancellation_pass, concurrency_caveat,
                              correctness_sentence, remedy_engine, load_pass, mechanism_remedy, miss_kind, misses, misses_text, parallel_remedy,
                              recovery_pass, serving_pass, timing_pass)
 from .overlap import NEEDS_STREAM, max_evidenced_overlap, overlap_flags, scheduling_delay_windows, solo_flags
@@ -3482,6 +3482,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = _output_budget_guidance(config, records, check.id)
     elif check.status == "inconclusive" and any(r.score is None and r.score_message == TRUNCATED_ANSWER for r in records):
         remedy = _output_budget_guidance(config, records, check.id)
+    elif check.id == "access" and check.status == "inconclusive" and (advice := access_remedy(records)):
+        remedy = advice + ", then rerun"
     elif reason == "insufficient_timing_samples":
         setting = "samples (or --samples)" + (" and any test_options.generation.samples override" if check.id == "generation" else "")
         remedy = (f"set {setting} to at least {limits.min_samples}, "
@@ -3564,7 +3566,9 @@ def _verdict_summary(check, config, records, budget, engine=None):
             "sessions": "complete each configured session mode with at least two overlapping streamed conversations and inspect any wrong recall answers",
             "consistency": "inspect differing answers and token probabilities, verify deterministic serving settings and rerun the same shapes and concurrency levels",
             "tools": "inspect the tool protocol and argument outcomes, enable the server's tool parser and correct the configured tool contract, then rerun",
-        }.get(check.id, "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
+        }.get("serving" if check.id == "access" and check.status == "inconclusive" and not any(
+            r.status == "failed" and r.http_status is None for r in records) else check.id,
+              "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
     return (summary.rstrip(".") + ". To conclude, " + remedy[:1].lower() + remedy[1:].rstrip(".") + "."
             if remedy.strip() else summary)
 

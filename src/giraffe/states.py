@@ -391,6 +391,8 @@ PREFILL_STATES: Final = (PREFILL_MEASURED, PREFILL_UNAVAILABLE)
 PREFILL_EXCLUSIONS: Final = ("no_engine_timing", "unqualified_engine", "unqualified_version", "inconsistent_timing",
                              "partial_reuse", "failed", "context_rejected", "context_truncated", "window_exceeded",
                              "not_sent")
+# Cached share of each prefill record from engine timings and usage: records' workload.prefill_cache.
+PREFILL_CACHE_STATES: Final = ("uncached", "partial", "cached", "conflicting", "unknown")
 
 # Condition aggregate: report conditions and condition_summary.aggregate_status.
 CONDITION_AGGREGATE_WAITING: Final = "waiting"
@@ -571,6 +573,7 @@ def describe() -> dict:
         "telemetry_snapshot_statuses": list(TELEMETRY_SNAPSHOT_STATUSES),
         "gateway_attribution_states": list(GATEWAY_ATTRIBUTION_STATES),
         "prefill_states": list(PREFILL_STATES), "prefill_exclusions": list(PREFILL_EXCLUSIONS),
+        "prefill_cache_states": list(PREFILL_CACHE_STATES),
         "condition_aggregate_statuses": list(CONDITION_AGGREGATE_STATUSES),
         "connection_usable_statuses": sorted(CONNECTION_USABLE_STATUSES),
         "telemetry_discovery_statuses": list(TELEMETRY_DISCOVERY_STATUSES),

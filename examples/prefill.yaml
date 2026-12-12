@@ -2,6 +2,8 @@ config_version: 2
 # Prompt processing speed on llama.cpp or Ollama: the engine's own prefill rate at each prompt length.
 # Edit the endpoint and served model ID before running. Start llama-server with --metrics
 # to also see its server-wide rate; that row is shown, never compared.
+# Prompt processing speed alone never fails a run, so this run is inconclusive (exit 2):
+# add `serving`, or compare with `--baseline`, to get a verdict.
 targets:
   - name: llamacpp
     url: http://127.0.0.1:9931/v1

@@ -477,6 +477,32 @@ extend the measured interval or add tokens to its numerator. Large batches with
 valid counts can establish an average pace, but not individual token arrival
 times or smooth streaming.
 
+### ITL and direct TPOT
+
+Both need streamed logprobs that account for every answer token and match
+usage. Tokens received in one client network read form one arrival.
+
+- **Direct TPOT** is `(last answer arrival - first answer arrival) / (answer
+  tokens - tokens in the first arrival)`. With logprob counts it equals the
+  TPOT estimate, except when the leading or trailing answer read is
+  whitespace-only.
+- **ITL** is the gap in milliseconds between consecutive arrivals, one sample
+  per arrival. Tokens that arrive together are one arrival, never a 0 ms gap;
+  when arrivals hold several tokens, the ITL details give the average tokens
+  per arrival.
+- **Answer read gaps** skip whitespace-only reads, while ITL counts a
+  whitespace-only read that carries proven tokens as an arrival: reads `A`, a
+  space and `B` at 100, 200 and 400 ms give one 300 ms read gap and ITL gaps of
+  100 and 200 ms.
+
+`vllm bench serve` records one gap per streamed chunk, and SGLang
+`bench_serving` divides a chunk's gap by its new tokens when speculative
+decoding is on. Giraffe records one gap per network read, so its ITL can differ
+from both. With speculative decoding, vLLM can accept the stop token in the
+answer's last step: its logprob is listed but its text is not streamed. When
+that event finishes with `stop`, Giraffe leaves out that last entry and handles
+usage as for an unstreamed stop token (below).
+
 ### Token-count sources
 
 Giraffe uses the first source available for a response and records it as
@@ -535,9 +561,14 @@ generation pace, while their saved timing and total usage remain readable.
 
 ## Prompt processing speed
 
-Select `prefill` to see how fast the engine reads prompts of each length. It is an
-optional observation and never changes the run verdict. See
-[examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
+Select `prefill` to see how fast the engine reads prompts of each length. The check
+itself is an observation: it never fails the run, and without `--baseline` a run that
+selects only observations is inconclusive (exit 2). Its requests still count toward
+Access and Serving like other traffic: HTTP, connection and protocol failures are errors
+there, except response timeouts and context-length rejections, and they count toward
+`stop_after_errors`. With `--baseline`, a slower prefill rate or first answer, or a higher
+error rate (which includes timeouts and rejections), fails the Baseline check and so the
+run. See [examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
 
 ```yaml
 checks: [prefill]
@@ -552,9 +583,7 @@ preparation allowance, separate from the other checks'), sends
 `cold_repeats` prompts that differ only in their first line, then one exact repeat
 of the last, one request at a time. The default sends 12 requests. A length whose
 prompt plus output cap exceeds the known context window is not sent. A context-length
-rejection stops that length and the longer ones. Response timeouts and context-length
-rejections do not count as serving errors; other HTTP and protocol failures count toward
-Serving and `stop_after_errors`, as for other checks.
+rejection stops that length and the longer ones.
 
 The rate is the engine's own, read from the streamed response; Giraffe never derives it
 from time to first answer, which is reported beside it. Each response is classified once
@@ -615,10 +644,17 @@ Known limitations: Ollama `:cloud` models run remotely and are not distinguished
 local ones. The vLLM legacy (V0) metrics profile has no qualified prefill histograms.
 
 Against a baseline, each length compares the cold rate (higher is better), cold time
-to first answer and the error rate across all unique prompts. A changed definition,
-source, scope or cold-sample availability makes the row inconclusive, as does a median
-engine-reported input token count or median newly processed token count of the cold
-samples that differs by more than 10% from the baseline. Cache-hit, server-wide and latest-request rows are never
+to first answer and the error rate across all unique prompts. Time to first answer is
+compared only on answered responses whose cache counts (engine timings and
+`usage.prompt_tokens_details.cached_tokens`) confirm a cold prompt; responses without
+cache counts are shown but not compared. A changed definition, source, scope or
+cold-sample availability makes the row inconclusive, as does a median engine-reported
+input token count or median newly processed token count that differs by more than 10%
+from the baseline, over the cold samples for the rate and over the compared responses
+for time to first answer. A higher error rate fails the Baseline check on its own, even
+when failed prompts leave too few cold samples to compare the rate; without a comparable
+rate an unchanged error rate is inconclusive, and time to first answer is compared only
+beside a comparable rate. Cache-hit, server-wide and latest-request rows are never
 compared. Adding or changing the `prefill` block changes the run settings, so record a
 new baseline first. To compare a server flag such as llama-server `--batch-size` or
 `--ubatch-size`, keep the Giraffe configuration identical and change only the server.
