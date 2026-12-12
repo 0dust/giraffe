@@ -1627,15 +1627,29 @@ def test_list_param_gate_names_the_row_and_what_it_must_declare(monkeypatch):
 
 
 def reason_construction_problems(module: str, source: str) -> list[str]:
-    """M3a: ``rc.reason`` is the one constructor of a ``Reason`` in ``src/``."""
+    """M3a: ``rc.reason`` is the one constructor of a ``Reason`` in ``src/``.
+
+    An aliased import of ``Reason`` from the models module is reported, and each alias counts as ``Reason`` for
+    the call forms; an unaliased import used only in annotations is allowed.
+    """
+    tree = ast.parse(source)
+    names, problems = {"Reason"}, []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[-1] == "models":
+            for alias in node.names:
+                if alias.name == "Reason" and alias.asname:
+                    names.add(alias.asname)
+                    problems.append((node.lineno, f"{module}:{node.lineno}: import Reason without an alias"))
+
     def named_reason(node):
-        return (isinstance(node, ast.Name) and node.id == "Reason") or (
+        return (isinstance(node, ast.Name) and node.id in names) or (
             isinstance(node, ast.Attribute) and node.attr == "Reason")
-    return [f"{module}:{node.lineno}: build a Reason with rc.reason"
-            for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call) and (
-                named_reason(node.func) or (isinstance(node.func, ast.Attribute)
-                                            and node.func.attr in {"model_validate", "model_construct"}
-                                            and named_reason(node.func.value)))]
+    problems += [(node.lineno, f"{module}:{node.lineno}: build a Reason with rc.reason")
+                 for node in ast.walk(tree) if isinstance(node, ast.Call) and (
+                     named_reason(node.func) or (isinstance(node.func, ast.Attribute)
+                                                 and node.func.attr in {"model_validate", "model_construct"}
+                                                 and named_reason(node.func.value)))]
+    return [problem for _, problem in sorted(problems)]
 
 
 def test_reasons_are_built_only_by_the_one_constructor():
@@ -1652,6 +1666,16 @@ def test_constructor_gate_reports_each_construction_form():
               "rc.reason('internal_error')\n")
     assert reason_construction_problems("m.py", source) == [
         f"m.py:{line}: build a Reason with rc.reason" for line in (3, 4, 5, 6)]
+
+
+def test_constructor_gate_reports_an_aliased_import_and_calls_through_the_alias():
+    source = ("from .models import Reason as R\nfrom giraffe.models import Reason as Why\nR(code='x')\n"
+              "Why.model_validate({'code': 'x'})\nR.model_construct(code='x')\n")
+    assert reason_construction_problems("m.py", source) == [
+        "m.py:1: import Reason without an alias", "m.py:2: import Reason without an alias",
+        *(f"m.py:{line}: build a Reason with rc.reason" for line in (3, 4, 5))]
+    # An unaliased import used only in an annotation (backend_cancellation.server_stop_result) is allowed.
+    assert reason_construction_problems("m.py", "from giraffe.models import Reason\ndef f() -> Reason | None: ...\n") == []
 
 
 @pytest.mark.parametrize(("build", "code", "params"), [
@@ -1693,6 +1717,10 @@ def test_the_constructor_never_changes_its_argument_and_keeps_conforming_params(
     assert longest.params == {"user_id": "u" * rc.MAX_REASON_STR_CHARS}
     assert rc.reason("baseline_check_not_covered", missing_checks=["serving", "first_output"]).params == {
         "missing_checks": ["serving", "first_output"]}
+    # A list that already conforms is still copied: the reason never shares the caller's list.
+    conforming = ["serving", "first_output"]
+    kept = rc.reason("baseline_check_not_covered", missing_checks=conforming).params["missing_checks"]
+    assert kept == ["serving", "first_output"] and kept is not conforming
     assert caplog.records == []
 
 
