@@ -166,6 +166,23 @@ def test_terminal_and_ci_show_each_workload_right_after_the_checks(monkeypatch):
     assert md[heading + 13].startswith("### Performance")
 
 
+def test_narrow_terminal_wraps_key_results_between_parts_never_inside_one(monkeypatch):
+    result = load_check(monkeypatch, evidence_by_level={4: evidence()})
+    summary = build_run_summary(report([check("access", "pass"), result], overall=result.status))
+    for width in (60, 72, 80, 100):
+        term = Terminal(Stream())
+        term.width = width
+        lines = term.render(summary_lines(summary, term)).splitlines()
+        start = lines.index("Load test workloads")
+        body = lines[start + 1:lines.index("", start)]
+        words = [word for line in body for word in line.split()]
+        assert len(body) > 9 and "req/s" in words and "ms" in words
+        for line in body:
+            assert line.split()[0] not in ("req/s", "ms", "1.5×", "2.00×", "3.75×"), (width, line)
+        for part in ("Long input → Short output 2 req/s", "during a long answer 1,800 ms", "slowdown 2.00×"):
+            assert any(part in line for line in body), (width, part)
+
+
 def test_a_single_workload_leaves_its_finding_to_the_check_row(monkeypatch):
     result = load_check(monkeypatch, mixed=False, interference=None,
                         statuses={"load_primary_combinations_short_short_concurrent_c4": ("fail", "error_rate")})

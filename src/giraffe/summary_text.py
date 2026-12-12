@@ -69,10 +69,14 @@ def load_workloads_title(summary: RunSummary, target: str) -> str:
     return titled("Load test workloads", target if summary.multi else "")
 
 
+def key_result_items(line: dict) -> list[str]:
+    """Each ``name value`` part of a ``load_test`` key result."""
+    return [" ".join(filter(None, (item["name"], item["value_text"]))) for item in line["items"]]
+
+
 def key_result_text(line: dict) -> str:
     """``Label: name value · name value``, the words of ``load_test`` key results (the UI emphasises each value)."""
-    return f"{line['label']}: " + " · ".join(" ".join(filter(None, (item["name"], item["value_text"])))
-                                            for item in line["items"])
+    return f"{line['label']}: " + " · ".join(key_result_items(line))
 
 
 def load_workload_lines(workloads: list[dict]) -> list[SectionLine]:
