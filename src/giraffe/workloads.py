@@ -924,8 +924,10 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                      rc.reason("tool_fixture_failed", failed_components=failed_components, count=len(failed_cases))],
                 )
             elif any(r.score is None for r in auto) or any(session["status"] == "inconclusive" for session in conversations):
+                # A refused turn is persisted as "budget_exhausted" for any refusal; the reason states run_refused.
                 conversation_reasons = list(dict.fromkeys(
-                    session["reason"] for session in conversations if session["status"] == "inconclusive"))
+                    "run_refused" if session["reason"] == "budget_exhausted" else session["reason"]
+                    for session in conversations if session["status"] == "inconclusive"))
                 status, summary, why = (
                     "inconclusive", "Tool fixture evaluation could not establish correctness. See component outcomes.",
                     [rc.reason("tool_evaluation_unverified", conversation_reasons=conversation_reasons)

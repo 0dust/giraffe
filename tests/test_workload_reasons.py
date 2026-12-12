@@ -591,6 +591,17 @@ def test_tool_evaluation_unverified_names_the_conversation_reason(monkeypatch):
                    conversation_reasons=["truncated"])
 
 
+def test_a_conversation_the_run_refused_is_named_as_refused_not_as_a_spent_budget(monkeypatch):
+    """The session keeps its persisted value; the reason states only that the run refused the next turn."""
+    check = tool_check(monkeypatch, max_requests=1, limits=LENIENT,
+                       tool_checks={"conversations": [CONVERSATION], "modes": ["complete"]})
+    assert [(session["status"], session["reason"]) for session in check.metrics["conversations"]] == [
+        ("inconclusive", "budget_exhausted")]
+    assert_reasons(check, "tool_evaluation_unverified",
+                   sentence="Tool fixture evaluation could not establish correctness. See component outcomes.",
+                   conversation_reasons=["run_refused"])
+
+
 def test_tool_coverage_incomplete_names_the_missing_cases(monkeypatch):
     check = tool_check(monkeypatch, max_requests=1)
     assert_reasons(check, "tool_coverage_incomplete",

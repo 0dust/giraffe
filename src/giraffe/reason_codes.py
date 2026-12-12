@@ -144,16 +144,19 @@ REPEAT_LABELS = frozenset({"Repeat requests", "One request at a time (repeat)", 
 CONTEXT_POSITIONS = ("beginning", "middle", "end")
 TIMING_METRICS = frozenset({"first_output_ms", "stream_gap_ms", "generation_tokens_per_second", "latency_ms"})
 # workloads.execute_conversation: why a conversation stopped (one per stop_reason branch), and
-# not_started when the sessions workload left no observation.
+# not_started when the sessions workload left no observation. run_limit: the run refused the next turn (any stop,
+# deadline or allowance); it does not say which.
 SESSION_STOPS = frozenset({"not_started", "run_limit", "measurement_window_closed", "input_not_prepared",
                            "history_over_context", "reasoning_budget_exhausted", "turn_failed",
                            "context_budget_reached", "interrupted"})
 CONSISTENCY_SCOPES = frozenset({"within_level", "cross_level"})
 TOOL_FAILED_COMPONENTS = frozenset({"choice", "arguments", "task", "protocol", "calls", "content",
                                     "request_error", "conversation"})
-# tool_conversations session reasons (a record status for an excluded, non-failed outcome).
+# tool_conversations session reasons (a record status for an excluded, non-failed outcome). run_refused states the
+# session value "budget_exhausted", which tool_conversations writes whenever the run refuses the next turn (any stop,
+# deadline or allowance); it does not say which.
 TOOL_CONVERSATION_REASONS = frozenset({
-    "not_started", "budget_exhausted", "history_limit", "unverified", "repeated_satisfied_call", "truncated",
+    "not_started", "run_refused", "history_limit", "unverified", "repeated_satisfied_call", "truncated",
     "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
     "expected_calls", "reasoning_without_answer", "completed", "final_answer_mismatch", "failed", "timeout",
     "cancelled"})

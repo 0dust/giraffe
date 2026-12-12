@@ -1050,6 +1050,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
     for code, param in (("noisy_neighbor_interference_failed", "user_ids"), ("user_criteria_failed", "user_id"),
                         ("followup_failed", "user_id")):
         assert snapshot[code][3] == {param: "multi_user.SIMULATED_USER_IDS"}, code
+    # A conversation the run refused (tool_conversations writes "budget_exhausted" for any refusal) is run_refused.
+    assert "run_refused" in rc.TOOL_CONVERSATION_REASONS and "budget_exhausted" not in rc.TOOL_CONVERSATION_REASONS
     from giraffe import caps, multi_user
     assert multi_user.SIMULATED_USER_IDS == {f"user-{index:02d}" for index in range(1, caps.MAX_SIMULATED_USERS + 1)}
     # Answer-overlay windows (rc.ANSWER_WINDOWS): phase optional on requests_failed, row-local window sets.
