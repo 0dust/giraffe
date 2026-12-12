@@ -155,7 +155,6 @@ def observation(record):
 
 
 def _row(case):
-    states.check_gateway_access_observation(states.GATEWAY_ACCESS_UNVERIFIED, states.GATEWAY_ACCESS_REASON_NOT_RUN)
     return {**case.model_dump(), "observed": states.GATEWAY_ACCESS_UNVERIFIED,
             "status": states.gateway_access_case_status(case.expected, states.GATEWAY_ACCESS_UNVERIFIED),
             "reason": states.GATEWAY_ACCESS_REASON_NOT_RUN, "http_status": None, "request_id": None}
@@ -165,7 +164,6 @@ def _record_case(row, record):
     if request_outcome(record) == "not_dispatched":
         reason = (row["reason"] if row["reason"] in _IDENTITY_FAILURE_REASONS
                   else states.GATEWAY_ACCESS_REASON_REQUEST_NOT_DISPATCHED)
-        states.check_gateway_access_observation(states.GATEWAY_ACCESS_UNVERIFIED, reason)
         row.update(status=states.gateway_access_case_status(row["expected"], states.GATEWAY_ACCESS_UNVERIFIED),
                    observed=states.GATEWAY_ACCESS_UNVERIFIED, reason=reason,
                    http_status=None, request_id=record.id)
