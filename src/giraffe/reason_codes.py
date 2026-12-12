@@ -206,7 +206,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "no_applicable_requests_completed": ReasonSpec(frozenset({INCONCLUSIVE})),
     "reasoning_budget_exhausted": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
         "count": "int", "fixture": "str", "phase": "str"}, values={"fixture": frozenset({"followup", "stop"}),
-                                                                  "phase": WINDOW_PHASES}),
+                                                                  "phase": WINDOW_PHASES | {"baseline", "sustained"}}),
     "rate_limited": ReasonSpec(frozenset({INCONCLUSIVE}), required={"rate_limited": "int"}),
     "error_rate_exceeded": ReasonSpec(frozenset({FAIL}), optional={
         "error_rate": "float", "max_error_rate": "float", "phase": "str", "rate_limited": "int"},
@@ -223,7 +223,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "no_evaluated_requests": ReasonSpec(frozenset({INCONCLUSIVE})),
     # Timing: first_output, generation (and recovery).
     "timing_limit_exceeded": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), optional={
-        "violations": "int", "qualified": "bool", "phase": "str"}, values={"phase": WINDOW_PHASES}),
+        "violations": "int", "qualified": "bool", "phase": "str"},
+        values={"phase": WINDOW_PHASES | {"baseline", "sustained"}}),
     "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"violations": "int", "phase": "str"},
                                  values={"phase": WINDOW_PHASES}),
     "missing_acceptance_limit": ReasonSpec(frozenset({INCONCLUSIVE})),
@@ -238,19 +239,21 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "measure": "str", "samples": "int", "min_samples": "int"},
         values={"measure": frozenset({"generation_rate", "stream_gaps"})}),
     # Answers: context, correctness, json (incl. request-pack overrides), cancellation, recovery.
-    "requests_failed": ReasonSpec(frozenset({FAIL}), required={"phase": "str"}, optional={
-        "failed": "int", "measured": "int", "strict": "bool"}, values={"phase": frozenset({
-            "context", "output_limit", "baseline", "recovery", "answers", "continuity", "drain_window", "post_removal",
-            "pack_serial"})}),
+    # phase is omitted when the failed requests span several windows (the answer overlay).
+    "requests_failed": ReasonSpec(frozenset({FAIL}), optional={
+        "phase": "str", "failed": "int", "measured": "int", "strict": "bool"}, values={"phase": frozenset({
+            "context", "output_limit", "baseline", "recovery", "continuity", "drain_window", "post_removal",
+            "pack_serial", "sustained", "after_cancellation"})}),
     "missing_judgments": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
         "scored": "int", "unscored": "int", "attempted": "int", "completed": "int", "phase": "str"},
         values={"phase": WINDOW_PHASES}),
     "cancelled": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"cancelled": "int", "phase": "str"},
-                            values={"phase": WINDOW_PHASES}),
+                            values={"phase": WINDOW_PHASES | {"baseline", "sustained"}}),
     "correctness_below_limit": ReasonSpec(frozenset({FAIL}), optional={
         "correct": "int", "scored": "int", "min_correctness": "float", "phase": "str", "attribution": "str",
         "answer_kind": "str"}, values={
-        "phase": frozenset({"pack_serial", "pack_repeat", "after_cancellation", "recovery"}),
+        "phase": frozenset({"pack_serial", "pack_repeat", "after_cancellation", "recovery", "baseline", "sustained",
+                            "output_limit"}),
         "attribution": frozenset({"unchecked", "not_load", "open", "overlapped", "queued", "unknown"}),
         "answer_kind": frozenset({"model", "condition", "baseline", "uncertain", "uncontrolled", "mixed", "mechanism"})}),
     "missing_concurrent_answers": ReasonSpec(frozenset({INCONCLUSIVE}), required={"stream": "bool"}, optional={
@@ -325,10 +328,20 @@ RECOVERY_FACT_REASONS = {
     "probe_errors": ("requests_failed", {"phase": "recovery"}),
     "probe_timing": ("timing_limit_exceeded", {"phase": "recovery"}),
 }
-# check_verdicts.PROBLEMS: faults seen outside a passed mechanism, named before wrong answers.
+# check_verdicts.PROBLEMS: faults seen outside a passed mechanism, named before wrong answers. Bare codes:
+# runner._checks passes the phase of the records behind each problem (runner._window_phase), or none.
 ANSWER_PROBLEM_REASONS = {
-    "request_errors": ("requests_failed", {"phase": "answers"}),
-    "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"}),
+    "request_errors": "requests_failed",
+    "timing_exceeded": "timing_limit_exceeded",
+}
+# Request scenario -> window, for the records the cancellation and recovery answer overlays and the recovery
+# ladder read (runner._window_phase). baseline: the check's own control window, before any cancellation or
+# sustained traffic. client_cancel, client_deadline and backend_cancel are never read as answers.
+ANSWER_WINDOWS = {
+    "cancellation_baseline": "baseline", "cancellation_probe": "after_cancellation",
+    "limits": "output_limit", "stop_control": "output_limit",
+    "backend_cancel_control": "after_cancellation", "backend_cancel_followup": "after_cancellation",
+    "recovery_baseline": "baseline", "sustained": "sustained", "recovery": "recovery",
 }
 VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {
     "CANCELLATION_FACT_REASONS": CANCELLATION_FACT_REASONS,

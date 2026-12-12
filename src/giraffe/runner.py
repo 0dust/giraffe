@@ -2504,6 +2504,23 @@ def _missing_timing(records, limits):
     return sorted(missing)
 
 
+def _window_phase(records: list[RequestRecord]) -> str | None:
+    """The one ``rc.ANSWER_WINDOWS`` window of ``records``; None when they span several.
+
+    A scenario without a window, or no records at all, is a labelling gap (``rc._violation``): no phase.
+    """
+    phases = set()
+    for record in records:
+        if record.scenario not in rc.ANSWER_WINDOWS:
+            rc._violation(f"Scenario {record.scenario!r} has no answer window")
+            return None
+        phases.add(rc.ANSWER_WINDOWS[record.scenario])
+    if not phases:
+        rc._violation("A window phase was asked for a reason with no records behind it")
+        return None
+    return phases.pop() if len(phases) == 1 else None
+
+
 def _answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> list[dict]:
     failed = Counter(r.fixture_id for r in records if r.score is False)
     scored = Counter(r.fixture_id for r in records if r.score is not None)
@@ -3098,8 +3115,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if answers_wrong and status != "fail" and config.stream:
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
                 mechanism_why = why
+                # Always replaced by the answer overlay below, which derives the phase.
                 status, summary, why = ("fail", "Answers after client cancellation failed their fixtures.",
-                                        [rc.reason("correctness_below_limit", phase="after_cancellation")])
+                                        [rc.reason("correctness_below_limit")])
         elif check_id == "recovery":
             sustained = [r for r in records if r.scenario == "sustained"]
             probes = [r for r in records if r.scenario == "recovery"]
@@ -3160,11 +3178,16 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 why = [rc.mapped_reason(rc.RECOVERY_FACT_REASONS, code) for code, _ in facts]
             elif metrics["reasoning_budget_exhausted"]:
                 status, summary, cause = "inconclusive", "Reasoning exhausted the output budget before an answer; recovery is unverified.", "reasoning_budget"
-                why = [rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"], phase="recovery")]
+                # The counted requests (the outcome _stats counts) can be in any of the check's windows.
+                phase = _window_phase([r for r in records if request_outcome(r) == "budget_exhausted"])
+                why = [rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"], phase=phase)
+                       if phase else rc.reason("reasoning_budget_exhausted", count=metrics["reasoning_budget_exhausted"])]
             elif metrics["cancelled"]:
                 status, summary, cause = "inconclusive", "Sustained or recovery requests were cancelled by the run deadline or a stop; recovery was not fully observed.", "unfinished"
                 metrics["reason_code"] = "cancelled"
-                why = [rc.reason("cancelled", cancelled=metrics["cancelled"], phase="recovery")]
+                phase = _window_phase([r for r in records if request_outcome(r) == "cancelled"])
+                why = [rc.reason("cancelled", cancelled=metrics["cancelled"], phase=phase) if phase
+                       else rc.reason("cancelled", cancelled=metrics["cancelled"])]
             elif accuracy is None or metrics["unscored_completions"]:
                 status, summary, cause = "inconclusive", "Some baseline, sustained or recovery answers lack a local correctness score.", "unscored_answers"
                 why = [rc.reason("missing_judgments", scored=metrics["scored"], unscored=metrics["unscored_completions"])]
@@ -3172,7 +3195,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                         limits.min_output_tokens_per_second, limits.recovery_max_ratio)):
                 status, summary, cause = "inconclusive", "Client scheduling delay prevents attributing sustained and recovery timing to the endpoint.", "client_delayed"
                 metrics["reason_code"] = "client_delayed"
-                why = [rc.reason("client_delayed", phase="recovery")]
+                # The timing-quality flag covers the baseline and recovery windows together: no phase.
+                why = [rc.reason("client_delayed")]
             elif _missing_timing(probes, limits):
                 metrics["missing_timing_metrics"] = _missing_timing(probes, limits)
                 status, summary, cause = "inconclusive", "Configured recovery limits cannot be checked with available timing or token measurements.", "missing_timing"
@@ -3194,8 +3218,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             if answers_wrong and status != "fail":
                 metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
                 mechanism_why = why
+                # Always replaced by the answer overlay below, which derives the phase.
                 status, summary, why = ("fail", "Repeated traffic or light-load recovery failed correctness or configured limits.",
-                                        [rc.reason("correctness_below_limit", phase="recovery")])
+                                        [rc.reason("correctness_below_limit")])
         if run.pack_specs and check_id == "correctness" and check_id in run.config.checks:
             pack = _pack_results(run, target)
             metrics["request_pack"] = pack
@@ -3237,12 +3262,14 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                                                           "cause": metrics.get("mechanism_cause")}
             if answer_failures:
                 ordinary_records = answered
-                problems = []
+                problems, behind = [], {}  # behind: each problem's records, which set its phase
                 if mechanism["status"] != "fail":  # A failed mechanism already names its own faults.
-                    if any(request_outcome(r) in states.REQUEST_OUTCOME_ERRORS for r in ordinary_records):
+                    if errors := [r for r in ordinary_records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]:
                         problems.append("request_errors")
-                    if check_id == "recovery" and not saturated and _timing_violations(ordinary_records, limits):
+                        behind["request_errors"] = errors
+                    if check_id == "recovery" and not saturated and (slow := _timing_violations(ordinary_records, limits)):
                         problems.append("timing_exceeded")
+                        behind["timing_exceeded"] = [r for r in ordinary_records if r.id in set(slow)]
                 kind = answer_attribution(answer_failures, mechanism, problems)
                 metrics.update(answer_failures=answer_failures, answer_misses=misses(answered),
                                answer_verdict={"kind": kind, "mechanism": mechanism, "problems": problems})
@@ -3251,11 +3278,18 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 detail = "\n".join(parts)
                 # Same status, new sentence (enum-verdict decision 3): the answer cause leads unless the
                 # mechanism itself failed; an unverified mechanism follows it; problems precede it.
-                answer = rc.reason("correctness_below_limit", answer_kind=kind,
-                                   phase="after_cancellation" if check_id == "cancellation" else "recovery")
+                # Each phase is the window of the records behind that reason (_answer_failures' misses).
+                phase = _window_phase([r for r in answered if r.score is False])
+                answer = (rc.reason("correctness_below_limit", answer_kind=kind, phase=phase) if phase
+                          else rc.reason("correctness_below_limit", answer_kind=kind))
+
+                def problem(code):
+                    phase = _window_phase(behind[code])
+                    return (rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code, phase=phase) if phase
+                            else rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code))
                 why = ([answer] if kind != "mechanism" else [*mechanism_why, answer] if mechanism["status"] == "fail"
                        else [answer, *mechanism_why] if mechanism["status"] != "pass"
-                       else [*(rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code) for code in problems), answer])
+                       else [*(problem(code) for code in problems), answer])
         if check_id == "cancellation" and "cancellation_results" in metrics and "answer_verdict" not in metrics:
             outcomes = metrics["cancellation_results"]
             summary = (f"Server stopped: {outcomes['server_stopped']['status']}; "

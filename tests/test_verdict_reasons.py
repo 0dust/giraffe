@@ -801,6 +801,21 @@ def test_verdict_reasons_are_a_closed_snapshot():
     for code in ("near_limit_recall_missed", "near_limit_unverified"):
         assert snapshot[code][3] == {"positions": ["beginning", "end", "middle"]}
     assert "failed_cases" not in snapshot["correctness_below_limit"][2]
+    # Answer-overlay windows (rc.ANSWER_WINDOWS): phase optional on requests_failed, row-local window sets.
+    assert snapshot["requests_failed"] == [["fail"], {}, {"phase": "str", "failed": "int", "measured": "int",
+                                                          "strict": "bool"}, {"phase": [
+        "after_cancellation", "baseline", "context", "continuity", "drain_window", "output_limit", "pack_serial",
+        "post_removal", "recovery", "sustained"]}]
+    assert snapshot["correctness_below_limit"][3]["phase"] == [
+        "after_cancellation", "baseline", "output_limit", "pack_repeat", "pack_serial", "recovery", "sustained"]
+    for code in ("timing_limit_exceeded", "reasoning_budget_exhausted", "cancelled"):
+        assert snapshot[code][3]["phase"] == ["baseline", "continuity", "drain_window", "post_removal", "recovery",
+                                              "sustained"], code
+    assert rc.ANSWER_WINDOWS == {
+        "cancellation_baseline": "baseline", "cancellation_probe": "after_cancellation", "limits": "output_limit",
+        "stop_control": "output_limit", "backend_cancel_control": "after_cancellation",
+        "backend_cancel_followup": "after_cancellation", "recovery_baseline": "baseline", "sustained": "sustained",
+        "recovery": "recovery"}
     assert rc.MAX_REASON_STR_CHARS == 256
     assert rc.VERDICT_REASON_MAPS == {
         "CANCELLATION_FACT_REASONS": {"output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
@@ -810,8 +825,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                   "sustained_errors": ("error_rate_exceeded", {"phase": "sustained"}),
                                   "probe_errors": ("requests_failed", {"phase": "recovery"}),
                                   "probe_timing": ("timing_limit_exceeded", {"phase": "recovery"})},
-        "ANSWER_PROBLEM_REASONS": {"request_errors": ("requests_failed", {"phase": "answers"}),
-                                   "timing_exceeded": ("timing_limit_exceeded", {"phase": "recovery"})},
+        "ANSWER_PROBLEM_REASONS": {"request_errors": "requests_failed",
+                                   "timing_exceeded": "timing_limit_exceeded"},
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu"})
