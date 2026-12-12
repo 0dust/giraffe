@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from giraffe.answer_evaluation import correctness_reason_text, recheck_correctness
 from giraffe.cli import main
 from tests.test_runner import client as client
@@ -59,3 +61,39 @@ def test_correctness_api_keeps_unverified_concurrency_caveat(saved_run, no_endpo
         assert "concurrency" in result["caveat"].lower()
         assert result["caveat"] == recheck_correctness(saved, target="service", min_correctness=limit)["caveat"]
     assert _snapshot(tmp_path) == before
+
+
+@pytest.mark.realtime(reason="Run web worker through finalization and GC measurement on its own event loop")
+async def test_web_created_run_supports_both_rechecks(tmp_path, client, capsys):
+    from tests.test_web import browser, config, finished, start
+
+    values = config(checks=["first_output", "correctness"], samples=2, concurrency=1,
+                    limits={"first_output_ms": 800, "min_samples": 2, "min_correctness": 1},
+                    retention="none")
+    async with browser(tmp_path) as http:
+        identifier = await start(http, values)
+        assert (await finished(http, identifier))["state"] == "completed"
+        folder = tmp_path / identifier
+        before = _snapshot(folder)
+        path = folder / "report.json"
+        report = json.loads(path.read_bytes())
+        health = report["observations"]["client_timing_health"]
+        assert {"gc_pause_count", "gc_pause_total_ms", "gc_pause_max_ms"} <= health.keys()
+        criteria = (("first_output_ms", 900), ("min_correctness", .9))
+        for field, limit in criteria:
+            response = await http.post(f"/api/runs/{identifier}/recheck", json={"target": "local", field: limit})
+            assert response.status_code == 200, response.text
+            option = "--" + field.replace("_", "-")
+            assert main(["recheck", str(folder), option, str(limit), "--json"]) == 0
+            cli = json.loads(capsys.readouterr().out)
+            for side in ("original", "revised"):
+                assert response.json()[side]["status"] == cli[side]["status"] == "pass"
+        assert _snapshot(folder) == before
+
+        # Even a non-overlapping delay is part of the original scheduling evidence.
+        health["overflow_window"] = {"start_ms": 100000, "end_ms": 100200, "lag_ms": 150}
+        path.write_text(json.dumps(report))
+        for field, limit in criteria:
+            response = await http.post(f"/api/runs/{identifier}/recheck", json={"target": "local", field: limit})
+            assert response.status_code == 422
+            assert "evaluation inputs" in response.text

@@ -14,7 +14,7 @@ from .analysis_wire import validate_experiment_side
 from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
 from .load_observations import observe_load
-from .models import RunReport
+from .models import RunReport, known_request_counts
 from .performance import SPEC_DECODE_ROWS
 from .reporting import (
     _LOAD_POINT_FIELDS, _acceptance_status, _load_work_comparison, _recorded_url, compare_baseline,
@@ -117,8 +117,27 @@ def _load_records(report, target, point_id):
             and (record.load_point or {}).get("point_id") == point_id]
 
 
-def _same_endpoint_traffic(report, config, target, window):
-    """Compare work sent before or during this Load window on the same endpoint."""
+def _endpoint_preflights(report, targets, identities):
+    # CLI probes run in configured target order before *any* workload, even for
+    # targets measured later. Only the accounting snapshot retains these sends.
+    if "request_counts" not in report.observations:
+        return None
+    counts = known_request_counts(report.observations["request_counts"])
+    if not counts or not counts["complete"] or counts["targets"].keys() != targets.keys():
+        raise ValueError("Incomplete request counts")
+    key = states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT
+    by_target = {name: row["budget_exempt_by_reason"].get(key, 0) for name, row in counts["targets"].items()}
+    if sum(by_target.values()) != counts["budget_exempt_by_reason"].get(key, 0):
+        raise ValueError("Inconsistent preflight counts")
+    sent = Counter(record.target for record in report.requests if record.sent)
+    for name, identity in identities.items():
+        if counts["targets"][name]["sent"] != sent[name] + by_target[name] or (by_target[name] and not identity):
+            raise ValueError("Incomplete endpoint traffic")
+    return [(identity, by_target[name]) for name, identity in identities.items() if by_target[name]]
+
+
+def _same_endpoint_traffic(report, config, target, point_id, window):
+    """Compare earlier preparation and concurrent work, excluding the point being measured."""
     def origin(url):
         if url is None:
             return None
@@ -128,40 +147,54 @@ def _same_endpoint_traffic(report, config, target, window):
             return None
 
     targets = {_mapping(item).get("name"): _mapping(item) for item in config.get("targets") or []}
-    endpoint = origin(_recorded_url(targets.get(target, {}).get("url")))
-    peers = {}
+    endpoint = origin(_recorded_url(targets[target].get("url")))
+    identities = {}
     for name, peer in targets.items():
-        if name == target:
-            continue
         url = _recorded_url(peer.get("url"))
         peer_endpoint = origin(url)
-        if endpoint is None or peer_endpoint is None or peer_endpoint == endpoint:
-            peers[name] = (peer, url, peer_endpoint)
-    if not peers:
-        return Counter()
+        if endpoint is None or peer_endpoint is None:
+            identities[name] = None
+        elif peer_endpoint == endpoint:
+            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"))
+    preflights = _endpoint_preflights(report, targets, identities)
 
     start, seconds = window["sending_start_ms"], window["observation_seconds"]
     end = start + seconds * 1000 if start is not None and seconds is not None else None
-    work = Counter()
+    earlier, overlapping = [], Counter()
     for record in report.requests:
-        if record.target not in peers or record.sent is False:
+        if record.target not in identities or record.sent is False:
+            continue
+        point = _mapping(record.load_point)
+        if record.target == target and point.get("point_id") == point_id:
             continue
         dispatch, completion = record.dispatch_ms, record.completed_ms
         if end is None or dispatch is None or not math.isfinite(dispatch):
-            return None
+            raise ValueError("Unknown dispatch time")
         if dispatch >= end:
             continue
-        if endpoint is None or peers[record.target][2] is None or record.sent is None:
-            return None
-        if dispatch < start and (completion is None or not math.isfinite(completion)):
-            return None
-        phase = "before" if completion is not None and completion <= start else "overlapping"
-        peer, url, _ = peers[record.target]
-        point = _mapping(record.load_point)
+        identity = identities[record.target]
+        if identity is None or record.sent is None:
+            raise ValueError("Unknown endpoint traffic")
+        if dispatch < start and (completion is None or not math.isfinite(completion) or completion < dispatch):
+            raise ValueError("Unknown completion time")
         load = json.dumps({field: point.get(field) for field in _LOAD_POINT_FIELDS}, sort_keys=True)
-        work[(phase, record.target, url.path, peer.get("model"), record.scenario, load, record.fixture_id,
-              record.input_chars, record.requested_max_tokens, record.request_timeout_seconds, record.stream)] += 1
-    return work
+        work = (identity, record.scenario, load, record.fixture_id, record.input_chars,
+                record.requested_max_tokens, record.request_timeout_seconds, record.stream)
+        if completion is not None and completion <= start:
+            earlier.append((dispatch, completion, work))
+        else:
+            overlapping[work] += 1
+
+    # Reports may store rows in completion order. Preserve serial dispatches
+    # without assigning an order to concurrent requests, or comparing clock values.
+    batches = []
+    finish = -math.inf
+    for dispatch, completion, work in sorted(earlier, key=lambda row: row[0]):
+        if dispatch >= finish:
+            batches.append(Counter())
+        batches[-1][work] += 1
+        finish = max(finish, completion)
+    return preflights, (batches, overlapping)
 
 
 def _delta(a, b):
@@ -271,14 +304,19 @@ def _compare_pair(order, a, b, target, point_id):
         if a_obs.get("criteria") != b_obs.get("criteria"):
             reasons.append("The selected Load acceptance criteria differ.")
         try:
-            traffic_a = _same_endpoint_traffic(a_report, config_a, target, a_obs["window"])
-            traffic_b = _same_endpoint_traffic(b_report, config_b, target, b_obs["window"])
+            probes_a, traffic_a = _same_endpoint_traffic(a_report, config_a, target, point_id, a_obs["window"])
+            probes_b, traffic_b = _same_endpoint_traffic(b_report, config_b, target, point_id, b_obs["window"])
         except (KeyError, TypeError, ValueError, OverflowError):
-            traffic_a = traffic_b = None
-        if traffic_a is None or traffic_b is None:
-            reasons.append("Traffic from other targets at the selected endpoint could not be established.")
-        elif traffic_a != traffic_b:
-            reasons.append("Traffic from other targets at the selected endpoint differs before or during the Load window.")
+            reasons.append("Traffic at the selected endpoint could not be established.")
+        else:
+            if traffic_a != traffic_b:
+                reasons.append("Traffic at the selected endpoint differs before or during the Load window.")
+            elif probes_a is None and probes_b is None:
+                warnings.append("Neither report records inference preflight counts.")
+            elif probes_a is None or probes_b is None:
+                reasons.append("Preflight traffic at the selected endpoint could not be established.")
+            elif probes_a != probes_b:
+                reasons.append("Inference preflight traffic at the selected endpoint differs.")
     if (config_a.get("restart_target") == target) != (config_b.get("restart_target") == target):
         reasons.append("The selected target's restart preparation differs.")
     if (a_obs is not None and b_obs is not None and a_report.run_id != b_report.run_id

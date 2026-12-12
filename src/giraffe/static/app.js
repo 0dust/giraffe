@@ -3443,6 +3443,12 @@ function analysisDeltas(values) {
 }
 function loadCohortAnalysis(obs,previousReasons=[]) {
   const {counts={},coverage={},timing={},rates={},goodput={},window:recordedWindow={},outcomes={},lengths={},generation={}}=obs;
+  const generationIssues=[];
+  if(generation.count!==counts.valid)generationIssues.push('missing samples');
+  if(timing.generation_status==='client_delayed')generationIssues.push('client scheduling delay');
+  else if(timing.generation_status!=='qualified')generationIssues.push('timing evidence unavailable');
+  if(coverage.request_records_complete===false)generationIssues.push('incomplete request records');
+  const generationNote=generationIssues.length?` · ${generation.count?'raw only, ':''}${generationIssues.join(', ')}`:'';
   const reasons=[...new Set([obs.reason,goodput.reason])].filter(reason=>reason&&!previousReasons.includes(reason));
   return `${reasons.map(reason=>`<p class="hint">${escape(reason)}</p>`).join('')}${analysisMetrics([
     ['Scheduled',counts.scheduled],['Dispatched',counts.dispatched],['Sent',counts.sent],['Recorded',counts.recorded],
@@ -3451,7 +3457,8 @@ function loadCohortAnalysis(obs,previousReasons=[]) {
     ['Request records complete',coverage.request_records_complete],['Errors',outcomes.errors],['Error rate',outcomes.error_rate,{percent:true}],
     ['First answer p50 (ms)',timing.first_answer_p50_ms],['First answer p95 (ms)',timing.first_answer_p95_ms],
     ['Completion p50 (ms)',timing.completion_p50_ms],['Completion p95 (ms)',timing.completion_p95_ms],
-    ['Timing clock',timing.clock],['Generation p50 (tokens/s)',generation.p50],['Generation samples',generation.count],
+    ['Timing clock',timing.clock],[`Generation p50 (tokens/s)${generationNote}`,generation.p50],
+    ['Generation samples',counts.valid==null?generation.count:`${generation.count}/${counts.valid}`],
     ['Total output tokens',lengths.total_output_tokens],['Answer length p50 (tokens)',lengths.output_tokens?.p50],
     ['Completed requests/s',rates.completed_requests_per_second],['Output tokens/s',rates.aggregate_output_tokens_per_second],
     ['Correct, timely answers/s',goodput.value],['Goodput qualification',goodput.state&&human(goodput.state)],
@@ -3494,16 +3501,31 @@ function experimentSide(label,side,folder) {
 function experimentDeployment(diff) {
   if(!diff)return '';
   const launch=diff.launch_comparison||{};
-  const changes=(diff.fields||[]).filter(row=>row.change!=='no_observed_change');
+  const value=(input,unset)=>{
+    if(input==null&&unset)return 'not set';
+    if(input?.method&&input.num_speculative_tokens!=null){
+      const count=input.num_speculative_tokens;
+      return `${input.method}, ${count} speculative token${count===1?'':'s'}`;
+    }
+    return analysisValue(input);
+  };
+  const comparison=(a,b,change)=>`A ${value(a,change==='added')} → B ${value(b,change==='removed')}`;
+  const changes=(diff.fields||[]).filter(row=>row.change!=='no_observed_change').map(row=>{
+    const sources=['reported','declared','configured'].filter(source=>row.baseline?.[source]||row.current?.[source]);
+    const values=sources.map(source=>
+      `${source} · ${comparison(row.baseline?.[source]?.value,row.current?.[source]?.value)}`);
+    return [human(row.field),[human(row.change),...values].join(' · '),{wide:values.length>0}];
+  });
   return `<details><summary>Deployment evidence${diff.confounded?' · additional changes':''}</summary>
     ${analysisMetrics([
-      ...changes.map(row=>[human(row.field),human(row.change)]),
+      ...changes,
       ...(diff.continuity?[['A continuity',diff.continuity.baseline],['B continuity',diff.continuity.current]]:[]),
       ...(launch.status?[['Launch setting comparison',human(launch.status)]]:[]),
       ...(diff.unknown_fields?.length?[['Unknown fields',diff.unknown_fields.map(human).join(', '),{wide:true}]]:[]),
     ])}
     ${diff.interpretation?`<p class="hint">${escape(diff.interpretation)}</p>`:''}
-    ${(launch.settings||[]).map(row=>`<p>${escape(row.flag||row.label||row.setting||row.field)} · ${escape(human(row.change||row.status||'unavailable'))}${row.intended?' · intended change':''}</p>`).join('')}
+    ${(launch.settings||[]).map(row=>`<p>${escape([row.flag,row.source,human(row.change),
+      comparison(row.baseline,row.current,row.change),row.intended&&'intended change'].filter(Boolean).join(' · '))}</p>`).join('')}
     ${(launch.warnings||[]).map(message=>`<p class="hint">${escape(message)}</p>`).join('')}
   </details>`;
 }
@@ -3520,7 +3542,8 @@ function renderExperimentAnalysis(result,inputs) {
       <h4>Pair ${index+1} · ${pair.order==='BA'?'B then A':'A then B'} ${badge(pair.status,pair.status==='matched'?'Matched':'Invalid')}</h4>
       ${pair.reasons?.length?`<ul>${pair.reasons.map(reason=>`<li>${escape(reason)}</li>`).join('')}</ul>`:''}
       ${pair.warnings?.length?`<ul class="hint">${pair.warnings.map(warning=>`<li>${escape(warning)}</li>`).join('')}</ul>`:''}
-      ${pair.baseline?.status?`<p>Baseline comparison ${badge(pair.baseline.status)}${pair.baseline.point?.reason?` · ${escape(pair.baseline.point.reason)}`:''}</p>`:''}
+      ${pair.baseline?.status?`<p>Target baseline comparison ${badge(pair.baseline.status)}</p>`:''}
+      ${pair.baseline?.point?`<p>Selected Load point baseline comparison ${pair.baseline.point.status?badge(pair.baseline.point.status):'Unavailable'}${pair.baseline.point.reason?` · ${escape(pair.baseline.point.reason)}`:''}</p>`:''}
       ${pair.identity_changes?.length?`<p>Changed identity fields · ${escape(pair.identity_changes.map(human).join(', '))}</p>`:''}
       ${experimentDeployment(pair.deployment_differences)}
       ${pair.deltas?`<h5>Observed differences</h5>${analysisDeltas(pair.deltas)}`:'<p class="hint">Comparative differences unavailable.</p>'}

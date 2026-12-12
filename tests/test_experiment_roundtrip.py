@@ -8,7 +8,7 @@ import pytest
 import yaml
 
 from giraffe.cli import main
-from tests.sim_endpoint import SimEndpoint
+from tests.sim_endpoint import SimEndpoint, is_completion
 from tests.virtual_clock import run_virtual
 
 
@@ -36,7 +36,7 @@ def save_recipe_report(monkeypatch, tmp_path):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(asyncio, "run", simulated_run)
-    def save(name, arm, configure=None):
+    def save(name, arm, configure=None, *, skip_preflight=False):
         chunk_delay = .005 if arm == "off" else .020
         with SupportEndpoint(first_token_delay=.010, chunk_delay=chunk_delay) as endpoint:
             config = yaml.safe_load((examples / f"experiments-speculation-{arm}.yaml").read_text())
@@ -48,7 +48,8 @@ def save_recipe_report(monkeypatch, tmp_path):
                 configure(config)
             config_path = tmp_path / f"{name}.yaml"
             config_path.write_text(yaml.safe_dump(config))
-            assert main(["run", "--config", str(config_path), "--request-pack", str(pack),
+            options = ["--skip-preflight"] if skip_preflight else []
+            assert main(["run", *options, "--config", str(config_path), "--request-pack", str(pack),
                          "--output", name, "--no-html", "--quiet"]) == 0
             assert (tmp_path / name / "report.json").is_file()
     return save
@@ -126,6 +127,52 @@ def test_scored_recipe_rejects_changed_same_endpoint_traffic(save_recipe_report,
     assert pair["status"] == "invalid"
     assert pair["deltas"] is None
     assert pair["reasons"] == [
-        "Traffic from other targets at the selected endpoint differs before or during the Load window."
+        "Traffic at the selected endpoint differs before or during the Load window."
     ]
     assert pair["a"]["observation"]["counts"]["sent"] == pair["b"]["observation"]["counts"]["sent"] == 6
+
+
+@pytest.mark.parametrize(("case", "reason"), [
+    ("skip", "preflight"),
+    ("later-peer", "preflight"),
+    ("serial-order", "traffic"),
+    ("peer-version", "traffic"),
+    ("same-preparation", None),
+])
+def test_scored_recipe_checks_endpoint_preparation(save_recipe_report, capsys, monkeypatch, case, reason):
+    # Route versioned URLs to the simulator without changing the request sent by the client.
+    monkeypatch.setattr("tests.sim_endpoint.is_completion",
+                        lambda method, path: is_completion(method, path.partition("?")[0]))
+
+    def configure(config, changed):
+        config["load_test"]["schedule"]["duration_seconds"] = 3
+        config["load_test"]["pass_criteria"]["min_valid_responses"] = 4
+        targets = config["targets"]
+        selected, = targets
+        if case == "later-peer" and changed:
+            # Its workload starts too late to matter. Its preflight precedes every workload.
+            targets.append(dict(selected, name="later", model="later"))
+        elif case == "serial-order":
+            order = ("alpha", "beta") if changed else ("beta", "alpha")
+            targets[:0] = [dict(selected, name=name, model=name) for name in order]
+        elif case in ("peer-version", "same-preparation"):
+            version = "2025-01-01-preview" if changed and case == "peer-version" else "2024-02-01"
+            targets.insert(0, dict(selected, name="peer", url=selected["url"] + "?api-version=" + version))
+
+    # Isolate serial ordering and peer URLs from preflight differences.
+    skip = case not in ("skip", "later-peer")
+    save_recipe_report("a", "off", lambda c: configure(c, False), skip_preflight=skip)
+    save_recipe_report("b", "on", lambda c: configure(c, True), skip_preflight=skip or case == "skip")
+    capsys.readouterr()
+    assert main(["experiment", "--target", "vllm", "--point",
+                 "load_primary_combinations_short_short_constant_r2",
+                 "--pair", "AB", "a", "b", "--json"]) == 0
+    pair, = json.loads(capsys.readouterr().out)["pairs"]
+    if reason is None:
+        assert pair["status"] == "matched", pair["reasons"]
+        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-15)
+    else:
+        assert pair["status"] == "invalid", pair["deltas"]
+        assert any(reason in issue.lower() for issue in pair["reasons"])
+        assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None
+        assert "api-version" not in json.dumps(pair)

@@ -216,3 +216,52 @@ assert.equal($('[data-action="saved-recheck"]'),null);
 detail(report(checks),{state:'cancelled'});
 assert.equal($('[data-action="saved-recheck"]'),null);
 """, dom=True)
+
+
+def test_load_baseline_keeps_selected_point_reason_with_its_own_status():
+    run_render_checks(r"""
+const output=document.createElement('div');
+output.innerHTML=renderExperimentAnalysis({summary:{},pairs:[{
+  status:'matched',baseline:{status:'pass',point:{status:'inconclusive',reason:'<insufficient evidence>'}},
+}]},[{}]);
+const paragraphs=$$('p',output).map(p=>p.textContent);
+assert(paragraphs.some(p=>/Target baseline comparison .*Passed/.test(p)&&!p.includes('insufficient')));
+assert(paragraphs.some(p=>/Selected Load point baseline comparison .*Inconclusive.*<insufficient evidence>/.test(p)));
+assert.equal($('insufficient',output),null);
+""", dom=True)
+
+
+def test_generation_labels_distinguish_delayed_unknown_and_missing_samples():
+    run_render_checks(r"""
+const cohort=(status,count=1)=>loadCohortAnalysis({
+  counts:{valid:1},generation:{p50:count?23.2:null,count},
+  timing:{generation_status:status},coverage:{generation_timing_qualified:status==='qualified'},
+});
+assert.match(cohort('client_delayed'),/Generation p50 .*raw only.*client scheduling delay.*<\/dt><dd>23\.2<\/dd>/);
+assert.match(cohort('unknown'),/Generation p50 .*raw only.*timing evidence unavailable/);
+assert.match(cohort('qualified',0),/Generation p50 .*missing samples/);
+assert.doesNotMatch(cohort('qualified'),/raw only|missing samples/);
+""")
+
+
+def test_deployment_comparison_preserves_safe_values_and_source_for_each_side():
+    run_render_checks(r"""
+const output=document.createElement('div');
+output.innerHTML=experimentDeployment({
+  fields:[{field:'serving.max_num_seqs',change:'changed',baseline:{reported:{value:8}},current:{reported:{value:16}}}],
+  launch_comparison:{settings:[
+    {flag:'--max-num-seqs',source:'configured',baseline:8,current:16,change:'changed',intended:true},
+    {flag:'--speculative-config',source:'declared',current:{method:'<draft>',num_speculative_tokens:3},change:'added'},
+    {flag:'--speculative-config',source:'reported',baseline:{method:'ngram',num_speculative_tokens:1},change:'removed'},
+    {flag:'--enable-prefix-caching',source:'declared',baseline:false,current:true,change:'changed'},
+    {flag:'--dtype',source:'declared',current:'auto',change:'unverified'},
+  ]},
+});
+assert.match(output.textContent,/Serving.max num seqs.*reported.*A 8 → B 16/i);
+assert.match(output.textContent,/--max-num-seqs.*configured.*A 8 → B 16.*intended change/);
+assert.match(output.textContent,/--speculative-config.*A not set → B <draft>, 3 speculative tokens/);
+assert.match(output.textContent,/--speculative-config.*A ngram, 1 speculative token → B not set/);
+assert.match(output.textContent,/--dtype.*A Unavailable → B auto/);
+assert.match(output.textContent,/--enable-prefix-caching.*A No → B Yes/);
+assert.equal($('draft',output),null);
+""", dom=True)

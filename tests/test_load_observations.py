@@ -11,7 +11,7 @@ from tests.test_load_test_phase_a import config, record
 
 def make_report(
     *, point_id="point", target="local", run_id="run", pattern="concurrent",
-    work=None, sending=1.0, drain=0.0, level=1, limits=True, scheduled=None, mixed=False,
+    work=None, sending=1.0, drain=0.0, level=1, limits=True, scheduled=None, mixed=False, criteria=None,
 ):
     """Generate saved metrics with the production Load assessor and deterministic windows."""
     cfg = config()
@@ -22,6 +22,8 @@ def make_report(
     if not limits:
         cfg.load_test.pass_criteria.max_first_answer_ms = None
         cfg.load_test.pass_criteria.max_completion_ms = None
+    if criteria:
+        cfg.load_test.pass_criteria = cfg.load_test.pass_criteria.model_copy(update=criteria)
     run = _Run(cfg, None, None)
     point = next(point for point in load_points(cfg.load_test)
                  if point["type"] == ("mixed" if mixed else "combinations"))
@@ -269,13 +271,7 @@ def test_recomputed_timely_count_checks_retained_latency_against_limits():
 
 
 def test_completion_timing_is_qualified_even_when_only_first_answer_has_a_limit():
-    report = make_report(work=[{"elapsed_ms": 400, "completed_ms": 400}])
-    check, = report.checks
-    point, = check.metrics["points"]
-    group, = point["groups"]
-    criteria = check.metrics["effective_settings"]["pass_criteria"]
-    criteria["max_completion_ms"] = None
-    group["timing_quality"]["affected_metrics"] = {"first_output_ms": []}
+    report = make_report(work=[{"elapsed_ms": 400, "completed_ms": 400}], criteria={"max_completion_ms": None})
     report.observations["client_timing_health"] = {
         "schema_version": 1,
         "windows": [{"start_ms": 150, "end_ms": 350, "lag_ms": 150}],
@@ -297,13 +293,9 @@ def test_saved_timing_health_requalifies_goodput_for_each_configured_clock(limit
         "elapsed_ms": 400, "completed_ms": 400, "stream": True, "answer_reads": 2,
         "last_output_ms": 390, "first_read_output_tokens": 1, "last_read_output_tokens": 10,
         "max_stream_gap_ms": 388,
-    }])
-    check, = report.checks
-    point, = check.metrics["points"]
+    }], criteria={"max_completion_ms": None, limit: threshold})
+    point, = report.checks[0].metrics["points"]
     group, = point["groups"]
-    criteria = check.metrics["effective_settings"]["pass_criteria"]
-    criteria["max_completion_ms"] = None
-    criteria[limit] = threshold
     assert group["timing_quality"]["status"] == "qualified"
     assert observe(report)["goodput"]["value"] == 1
 

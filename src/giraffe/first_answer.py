@@ -8,8 +8,8 @@ from sys import float_info
 from typing import TypedDict
 
 from . import states
-from .check_verdicts import timing_pass
-from .models import CURRENT_SCHEMA, Limits, RequestRecord, RunReport
+from .check_verdicts import timing_pass, user_stop_summary
+from .models import CURRENT_SCHEMA, CheckResult, Limits, RequestRecord, RunReport
 from .request_outcome import preparation_failure_reason, request_outcome
 from .stats import percentile
 from .timing import exceeded_unfinished, qualified_violations, qualify
@@ -117,6 +117,36 @@ def first_answer_assessment_reason(status: str, summary: str, reason_code: str |
     return summary
 
 
+def recheck_user_stop(check: CheckResult, facts: FirstAnswerRunFacts, retained: int) -> str | None:
+    # Older reports bound an earlier finding, before finalization added the user stop.
+    # Reconstruct the sentence only for a verified interruption, never from free text.
+    if (check.status != "inconclusive" or not facts["unfinished"]
+            or facts["unfinished_cause"] != states.STOP_CANCELLED_BY_USER
+            or check.metrics.get("reason_code") not in ("unfinished", "insufficient_timing_samples", "cancelled")):
+        return None
+    if not check.reasons or check.reasons[0].code != "run_stopped_by_user":
+        raise ValueError("Missing user stop evidence.")
+    planned = check.reasons[0].params.get("planned")
+    if planned is not None and (type(planned) is not int or planned < 0):
+        raise ValueError("Invalid planned request count.")
+    reason = user_stop_summary(retained, planned)
+    if reason != check.summary:
+        raise ValueError("Saved evidence does not reproduce the user stop explanation.")
+    return reason
+
+
+def reassessment_health(health: dict) -> dict:
+    """Keep the original scheduling snapshot, excluding GC diagnostics added after evaluation."""
+    return {key: value for key, value in health.items()
+            if key not in {"gc_pause_count", "gc_pause_total_ms", "gc_pause_max_ms"}}
+
+
+def unique_evidence_ids(records: list[RequestRecord], requests: list[RequestRecord]) -> bool:
+    """Evidence links must resolve once across the whole report, including other targets."""
+    ids = {r.id for r in records}
+    return len(ids) == len(records) and sum(r.id in ids for r in requests) == len(ids)
+
+
 def first_answer_inputs(records: list[RequestRecord], facts: FirstAnswerRunFacts,
                         limit: float | None, min_samples: int, health: dict, threshold: float,
                         published_reason: str, *, version: int, run_id: str, target: str) -> str:
@@ -125,7 +155,7 @@ def first_answer_inputs(records: list[RequestRecord], facts: FirstAnswerRunFacts
         None if value is None else float(value) for value in (r.first_output_ms, r.elapsed_ms,
             r.timing_start_ms, r.dispatch_ms, r.completed_ms, r.scheduled_ms, r.dispatch_lag_ms)
     ]) for r in records]
-    payload = (measurements, facts, None if limit is None else float(limit), min_samples, health,
+    payload = (measurements, facts, None if limit is None else float(limit), min_samples, reassessment_health(health),
                float(threshold), published_reason)
     # Version 1 predated binding the evidence to its run and endpoint.
     if version != _LEGACY_REASSESSMENT_VERSION:
@@ -185,7 +215,7 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
     target_records = [r for r in report.requests if r.target == target]
     records = first_answer_records(target_records)
     ids = [r.id for r in records]
-    if ids != check.evidence_ids or len(ids) != len(set(ids)):
+    if ids != check.evidence_ids or not unique_evidence_ids(records, report.requests):
         raise _unavailable("recorded First answer evidence membership is missing or incompatible")
     if first_answer_preparation_failure(target_records) != facts["preparation_failure"]:
         raise _unavailable("required preparation evidence is missing or incompatible")
@@ -233,6 +263,7 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
             or any(old_metrics.get(key) != check.metrics.get(key) for key in
                    ("first_output_p95_ms", "completed", "reason_code", "violations", "unattributed_timing_violations"))):
         raise _unavailable("saved evidence does not reproduce the original First answer result")
+    published_reason = recheck_user_stop(check, facts, len(report.requests)) or published_reason
     revised, _, _ = evaluate(float(first_output_ms), precise_reason=first_output_ms != old["limit_ms"])
     if (revised["status"], revised["reason"]) == (old["status"], old["reason"]) and (
             revised["limit_ms"] == old["limit_ms"] or revised["status"] in {"inconclusive", "blocked"}):

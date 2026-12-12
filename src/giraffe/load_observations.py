@@ -56,22 +56,44 @@ def _members_match(ids, rows):
     return len(ids) == len(rows) == len(row_ids) and set(ids) == row_ids
 
 
+def _timestamps_consistent(start, end, sending, observation, completed):
+    # The writer stores run-relative timestamps in ms and durations in seconds.
+    tolerance_ms = 1e-3
+    if start is None:
+        if end is None:
+            return True  # No run-relative anchor was retained.
+        start = end - sending * 1000
+        if start < -tolerance_ms:
+            return False
+    elif end is not None and not math.isclose(end - start, sending * 1000, rel_tol=0, abs_tol=tolerance_ms):
+        return False
+    return all(
+        start - tolerance_ms <= row.completed_ms <= start + observation * 1000 + tolerance_ms
+        for row in completed or () if row.completed_ms is not None
+    )
+
+
 def _window(point, completed):
     sending = _number(point.get("delivered_window_seconds"))
     observation = _number(point.get("observation_seconds"))
     recorded_drain = _number(point.get("drain_seconds"))
+    start = _number(point.get("sending_start_ms"))
     end = _number(point.get("sending_end_ms"))
     drain = None
     if sending is not None and observation is not None and observation > 0 and observation >= sending:
         drain = observation - sending
-    consistent = drain is not None and (
-        point.get("drain_seconds") is None
-        or recorded_drain is not None and math.isclose(drain, recorded_drain, abs_tol=1e-6)
+    consistent = (
+        drain is not None
+        and (point.get("drain_seconds") is None
+             or recorded_drain is not None and math.isclose(drain, recorded_drain, abs_tol=1e-6))
+        and (point.get("sending_start_ms") is None or start is not None)
+        and (point.get("sending_end_ms") is None or end is not None)
+        and _timestamps_consistent(start, end, sending, observation, completed)
     )
-    finish = _completed_after(completed, end)
+    finish = _completed_after(completed, end) if consistent else None
     during_sending = len(completed) - finish if finish is not None else None
     return {
-        "sending_start_ms": _number(point.get("sending_start_ms")),
+        "sending_start_ms": start,
         "sending_seconds": sending,
         "drain_seconds": drain,
         "recorded_drain_seconds": recorded_drain,
@@ -164,15 +186,47 @@ def _timely_correct(rows, limits, *, arrival):
                for row in valid)
 
 
-def _required_timing_qualified(rows, saved_timing, limits):
+def _assessed_metrics(group):
+    quality = _object(group.get("timing_quality"))
+    affected = _object(quality.get("affected_metrics"))
+    if quality.get("status") == "qualified":
+        return affected
+    # A delayed assessment only clears other clocks if it identifies the affected one.
+    if quality.get("status") == "client_delayed" and any(isinstance(ids, list) and ids for ids in affected.values()):
+        return affected
+    return {}
+
+
+def _metric_status(rows, saved_timing, metrics, groups):
     health, delay_limit, max_lag = saved_timing
-    if limits is None or (health is None and max_lag is None):
-        return True
+    if health is not None or max_lag is not None:
+        result = qualify(rows, health, delay_limit, metrics, legacy_max_lag_ms=max_lag or 0)
+        if result["scope"] == "request_intervals" or max_lag is not None:
+            return {metric: "client_delayed" if ids else "qualified"
+                    for metric, ids in result["affected_metrics"].items()}
+
+    # The live assessor only checks configured clocks. An empty assessment
+    # can be qualified without establishing anything about these metrics.
+    assessments = [_assessed_metrics(group) for group in groups]
+    status = {}
+    for metric in metrics:
+        affected = [assessment.get(metric) for assessment in assessments]
+        if any(isinstance(ids, list) and ids for ids in affected):
+            status[metric] = "client_delayed"
+        elif affected and all(ids == [] for ids in affected):
+            status[metric] = "qualified"
+        else:
+            status[metric] = "unknown"
+    return status
+
+
+def _required_timing_qualified(rows, saved_timing, limits, group):
+    if limits is None:
+        return False
     # Use the same records and configured clocks as the live Load assessor.
     timing_rows = [row for row in rows if request_outcome(row) in {"ok", "timeout", "failed"}]
-    quality = qualify(timing_rows, health, delay_limit, configured_metrics(limits),
-                      legacy_max_lag_ms=max_lag or 0)
-    return quality["status"] == "qualified"
+    status = _metric_status(timing_rows, saved_timing, configured_metrics(limits), [group])
+    return all(value == "qualified" for value in status.values())
 
 
 def _goodput(groups, counts, recomputed, limits, seconds, timing_qualified):
@@ -203,17 +257,7 @@ def _goodput(groups, counts, recomputed, limits, seconds, timing_qualified):
     }
 
 
-def _metric_qualification(valid, saved_timing, fallback_qualified):
-    metrics = {"first_answer": "first_output_ms", "completion": "latency_ms",
-               "generation": "generation_tokens_per_second"}
-    health, delay_limit, max_lag = saved_timing
-    if health is None and max_lag is None:
-        return dict.fromkeys(metrics, fallback_qualified)
-    result = qualify(valid, health, delay_limit, tuple(metrics.values()), legacy_max_lag_ms=max_lag or 0)
-    return {field: not result["affected_metrics"][metric] for field, metric in metrics.items()}
-
-
-def _cohort(rows, *, arrival, quality_known, saved_timing, complete, scheduled, seconds, sending_end):
+def _cohort(rows, *, arrival, groups, saved_timing, complete, scheduled, seconds, sending_end):
     """Derive counts from scoped request records under the current Load definitions."""
     completed = [row for row in rows if row.status == "completed"]
     valid = [row for row in rows if request_outcome(row) == "ok"]
@@ -231,11 +275,15 @@ def _cohort(rows, *, arrival, quality_known, saved_timing, complete, scheduled, 
     first_known = sum(value is not None for value in first)
     elapsed_known = sum(bool(value) for value in elapsed)
     generation = _distribution(row.generation_tokens_per_second for row in valid)
-    qualified = _metric_qualification(valid, saved_timing, quality_known)
+    metrics = {"first_answer": "first_output_ms", "completion": "latency_ms",
+               "generation": "generation_tokens_per_second"}
+    status = _metric_status(valid, saved_timing, tuple(metrics.values()), groups)
+    qualified = {field: status[metric] == "qualified" for field, metric in metrics.items()}
     timing = {
         "clock": "planned arrival (includes dispatch delay)" if arrival else "dispatch",
         "quality": "qualified" if all(qualified.values()) else "unqualified_or_unknown",
         "qualified": qualified,
+        "generation_status": status["generation_tokens_per_second"],
         "raw_percentiles": {},
     }
     for field, values, known in (("first_answer", first, first_known), ("completion", elapsed, elapsed_known)):
@@ -333,10 +381,7 @@ def observe_load(report: RunReport, *, target: str, point_id: str) -> dict:
     seconds = window["observation_seconds"] if supported and window["consistent"] else None
     arrival = pattern != "concurrent"
     scheduled = _count(point.get("scheduled"))
-    quality_known = [_object(group.get("timing_quality")).get("status") == "qualified"
-                     for group in groups]
-    cohort = _cohort(rows, arrival=arrival, quality_known=bool(groups) and all(quality_known),
-                     saved_timing=saved_timing,
+    cohort = _cohort(rows, arrival=arrival, groups=groups, saved_timing=saved_timing,
                      complete=complete and supported, scheduled=scheduled, seconds=seconds,
                      sending_end=point.get("sending_end_ms"))
     delivery = _delivery(point, cohort["counts"])
@@ -348,10 +393,10 @@ def observe_load(report: RunReport, *, target: str, point_id: str) -> dict:
     group_results = []
     timely_correct = []
     required_timing = []
-    for group, qualified in zip(groups, quality_known, strict=True):
+    for group in groups:
         shape = group.get("shape")
         group_rows = rows_by_shape.get(shape, []) if isinstance(shape, str) else []
-        item = _cohort(group_rows, arrival=arrival, quality_known=qualified, saved_timing=saved_timing,
+        item = _cohort(group_rows, arrival=arrival, groups=[group], saved_timing=saved_timing,
                        complete=complete and supported, scheduled=_count(group.get("scheduled")),
                        seconds=seconds, sending_end=point.get("sending_end_ms"))
         item.update(shape=shape, status=group.get("status"), reason=group.get("reason"),
@@ -359,7 +404,7 @@ def observe_load(report: RunReport, *, target: str, point_id: str) -> dict:
                     timing_quality=group.get("timing_quality"), missing_timing=group.get("missing_timing"))
         group_results.append(item)
         timely_correct.append(_timely_correct(group_rows, limits, arrival=arrival) if complete and supported else None)
-        required_timing.append(_required_timing_qualified(group_rows, saved_timing, limits))
+        required_timing.append(_required_timing_qualified(group_rows, saved_timing, limits, group))
 
     # Point-level dispatch counts used len(records); group dispatch follows the
     # shared accounting rule. Show both instead of treating the gap as an error.

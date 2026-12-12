@@ -55,6 +55,7 @@ from .check_verdicts import (
     misses_text,
     parallel_remedy,
     remedy_engine,
+    user_stop_summary,
 )
 from .client import LLMClient
 from .conditions import (
@@ -1628,9 +1629,9 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             planned = plan["planned_total"]
             if planned is None:
                 planned = run.config.max_requests
-            check.summary = (f"Stopped by you after {len(run.records)} of {max(planned, len(run.records))} planned requests."
-                             if planned is not None else
-                             f"Stopped by you after {len(run.records)} requests. This duration-based workload has no fixed request count.")
+            check.summary = user_stop_summary(len(run.records), planned)
+            if check.id in {"first_output", "correctness"}:
+                check.finding_summary = check.summary
             # The sentence counts retained records; the reason counts charged sends, the plan's unit.
             sent = run.sent_total(charged=True)
             check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))

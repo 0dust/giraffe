@@ -9,7 +9,8 @@ from typing import TypedDict
 
 from . import states
 from .check_verdicts import correctness_sentence
-from .first_answer import TIMING_MEASUREMENT_VERSION, FirstAnswerRunFacts, passing_blocker
+from .first_answer import (TIMING_MEASUREMENT_VERSION, FirstAnswerRunFacts, passing_blocker,
+                           reassessment_health, recheck_user_stop, unique_evidence_ids)
 from .fixtures import without_answer_excerpts
 from .models import CURRENT_SCHEMA, Limits, RequestRecord, RunReport
 from .overlap import NEEDS_STREAM, max_evidenced_overlap
@@ -272,7 +273,7 @@ def _inputs(report_id: str, target_records: list[RequestRecord], records: list[R
                        for value in (r.timing_start_ms, r.first_output_ms, r.stream_end_ms)])
                     for r in target_records]
     scores = [(r.id, request_outcome(r), r.status, r.valid, r.http_status, r.score) for r in records]
-    payload = (report_id, target, measurements, scores, saved, limits, health, status, published_reason)
+    payload = (report_id, target, measurements, scores, saved, limits, reassessment_health(health), status, published_reason)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
                           .encode()).hexdigest()
 
@@ -351,7 +352,7 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
             or type(execution["evidenced_overlap"]) is not int or not 0 <= execution["evidenced_overlap"] <= 2):
         raise ValueError("Answer correctness execution facts are incomplete or invalid.")
     ids = [r.id for r in records]
-    if ids != check.evidence_ids or len(target_records) != len({r.id for r in target_records}):
+    if ids != check.evidence_ids or not unique_evidence_ids(target_records, report.requests):
         raise ValueError("Recorded Answer correctness evidence membership is missing or incompatible.")
     if target in report._invalid_correctness_record_targets or not _counts_consistent(records):
         raise ValueError("Recorded Answer correctness measurements or scores are missing or incompatible.")
@@ -388,8 +389,12 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
                    or old_metrics.get(key) != check.metrics.get(key) for key in verified)):
         raise ValueError("Saved evidence does not reproduce the original Answer correctness result.")
 
+    user_stop = recheck_user_stop(check, facts, len(report.requests))
+    published_reason = user_stop or published_reason
     new_limits = limits.model_copy(update={"min_correctness": float(min_correctness)})
     new_status, new_reason, new_metrics = _assess(records, new_limits, execution, facts, precise_reason=True)
+    if user_stop and (new_status, new_reason) == (old_status, old_reason):
+        new_reason = user_stop
     original = {"min_correctness": limits.min_correctness, **{key: old_metrics[key] for key in _COUNT_KEYS},
                 "status": old_status, "reason": published_reason, "evidence_ids": ids}
     revised = {"min_correctness": new_limits.min_correctness, **{key: new_metrics[key] for key in _COUNT_KEYS},

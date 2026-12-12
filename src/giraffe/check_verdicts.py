@@ -18,6 +18,12 @@ CONDITION = {"cancellation": "cancellation", "recovery": "sustained traffic"}
 MECHANISM = {"cancellation": "Cancellation", "recovery": "Recovery after load"}
 
 
+def user_stop_summary(retained: int, planned: int | None) -> str:
+    if planned is None:
+        return f"Stopped by you after {retained} requests. This duration-based workload has no fixed request count."
+    return f"Stopped by you after {retained} of {max(planned, retained)} planned requests."
+
+
 def _plain(value: float) -> str:
     return f"{value:,.0f}" if value >= 100 else f"{value:,.3g}"
 

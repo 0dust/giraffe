@@ -61,6 +61,23 @@ def _delta(value: float | None) -> str:
     return "unavailable" if value is None else f"{value:+.6g}"
 
 
+def _generation_heading(observation: dict) -> str:
+    heading = "Generation pace (tokens/s)"
+    count = observation["generation"]["count"]
+    reasons = []
+    if count != observation["counts"]["valid"]:
+        reasons.append("missing samples")
+    if observation["timing"]["generation_status"] == "client_delayed":
+        reasons.append("client scheduling delay")
+    elif observation["timing"]["generation_status"] != "qualified":
+        reasons.append("timing evidence unavailable")
+    if not observation["coverage"]["request_records_complete"]:
+        reasons.append("incomplete request records")
+    if reasons:
+        heading += " (" + ("raw only, " if count else "") + ", ".join(reasons) + ")"
+    return heading
+
+
 def _side_lines(label: str, side: dict) -> Iterator[str]:
     yield f"  {label} report: {side['path']} (run {_value(side['run_id'])})"
     yield f"    Run acceptance: {_value(side['acceptance'])}"
@@ -105,7 +122,7 @@ def _side_lines(label: str, side: dict) -> Iterator[str]:
         ("clock", "clock"),
     ))
     for heading, distribution, total in (
-        ("Generation pace (tokens/s)", observation["generation"], observation["counts"]["valid"]),
+        (_generation_heading(observation), observation["generation"], observation["counts"]["valid"]),
         ("Answer length (tokens)", observation["lengths"]["output_tokens"], observation["counts"]["completed"]),
     ):
         yield f"    {heading}: {distribution['count']}/{total} samples, " + _fields(distribution, (
@@ -169,17 +186,16 @@ def experiment_lines(result: dict) -> list[str]:
                     ("correct_fraction", "correct fraction"), ("error_rate", "error rate"),
                 )
             ))
-            if deltas.get("generation_p50_tokens_per_second") is None:
-                lines.append("  Generation pace comparison requires timing for every valid answer in both runs.")
         lines.extend(f"  {warning}" for warning in pair.get("warnings", []))
         if pair.get("identity_changes"):
             lines.append("  Observed identity changes: " + ", ".join(pair["identity_changes"]))
         if pair.get("baseline"):
             baseline = pair["baseline"]
-            point = baseline.get("point") or {}
-            reason = point.get("reason")
-            lines.append(f"  Baseline comparison: {_value(baseline.get('status'))}."
-                         + (f" {reason}" if reason else ""))
+            lines.append(f"  Target baseline comparison: {_value(baseline.get('status'))}.")
+            if point := baseline.get("point"):
+                reason = point.get("reason")
+                lines.append(f"  Selected Load point baseline comparison: {_value(point.get('status'))}."
+                             + (f" {reason}" if reason else ""))
         if pair.get("deployment_differences"):
             lines.extend(_deployment_lines(pair["deployment_differences"]))
         lines.extend(_side_lines("A", pair["a"]))

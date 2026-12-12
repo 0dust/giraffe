@@ -342,3 +342,50 @@ def test_revised_first_answer_reason_preserves_the_deciding_precision(saved_run)
     assert result["original"]["status"] == "fail"
     assert result["revised"]["status"] == "pass"
     assert "500.0004 ms ≤ 500.0005 ms" in result["revised"]["reason"]
+
+
+@pytest.mark.parametrize("legacy_version", [None, 1, 2])
+def test_user_stop_keeps_final_explanation_at_both_limits(saved_run, monkeypatch, legacy_version):
+    request = runner._Run.request
+
+    async def stop_after_initial(run, target, transport, spec, *args, **kwargs):
+        record = await request(run, target, transport, spec, *args, **kwargs)
+        if spec.scenario == "initial":
+            run.stop.set()
+        return record
+
+    monkeypatch.setattr(runner._Run, "request", stop_after_initial)
+    if legacy_version:
+        # Older reports hashed the finding captured before the stop wording was applied.
+        monkeypatch.setattr("giraffe.check_finalization.REASSESSMENT_VERSION", legacy_version)
+        checks = runner._checks
+
+        def early_finding(run, target):
+            results = checks(run, target)
+            selected = next(c for c in results if c.id == "first_output")
+            selected.finding_summary = "No applicable requests completed within the run budget."
+            return results
+
+        monkeypatch.setattr(runner, "_checks", early_finding)
+    _, saved, _ = saved_run(samples=4, original_limit=800)
+    check = first_answer_check(saved)
+    assert check.summary == "Stopped by you after 1 of 5 planned requests."
+    if not legacy_version:
+        assert check.finding_summary == check.summary
+    result = recheck(saved, 900)
+    for side in ("original", "revised"):
+        assert result[side]["status"] == "inconclusive"
+        assert result[side]["reason"] == check.summary
+
+    check.summary += " Expected: PRIVATE_PROMPT"
+    with pytest.raises(ValueError, match="stop explanation"):
+        recheck(saved, 900)
+
+
+@pytest.mark.parametrize("target", ["service", "other"])
+def test_first_answer_rejects_duplicate_id_outside_timing_cohort(saved_run, target):
+    _, saved, _ = saved_run(original_limit=800, targets=targets("service", "other"))
+    initial = next(r for r in saved.requests if r.scenario == "initial" and r.target == target)
+    initial.id = first_answer_check(saved).evidence_ids[0]
+    with pytest.raises(ValueError, match="evidence membership"):
+        recheck(saved, 900, "service")

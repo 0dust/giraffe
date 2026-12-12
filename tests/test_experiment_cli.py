@@ -9,6 +9,7 @@ from giraffe.cli import main
 from giraffe.cli_parser import load_report
 from giraffe.experiments import compare_pairs
 from giraffe.first_answer import recheck_first_answer
+from tests.test_experiments import _report, _save
 from tests.test_load_observations import make_report
 from tests.test_runner import client as client
 from tests.test_saved_first_answer import saved_run as saved_run
@@ -101,3 +102,45 @@ def test_experiment_cli_rejects_malformed_pair_arguments(pair, capsys):
     result = json.loads(capsys.readouterr().out)
     assert result["kind"] == "experiment" and result["outcome"] == "error"
     assert "--pair" in result["errors"][0]["message"]
+
+
+def test_experiment_cli_separates_target_and_selected_point_baseline(tmp_path, capsys):
+    a, b = _report("a", 0), _report("b", 1)
+    for run, elapsed in ((a, 20), (b, 1100)):
+        other = make_report(point_id="other", pattern="constant", drain=.2,
+                            work=[{"elapsed_ms": elapsed, "arrival_elapsed_ms": elapsed, "completed_ms": elapsed}] * 2)
+        run.checks[0].metrics["points"].extend(other.checks[0].metrics["points"])
+        run.requests.extend(other.requests)
+        run.overall = run.checks[0].status = other.checks[0].status
+
+    assert main(["experiment", "--target", "local", "--point", "point", "--pair", "AB",
+                 _save(tmp_path, a), _save(tmp_path, b)]) == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "Target baseline comparison: fail." in text
+    assert "Selected Load point baseline comparison: pass. This tested load remains accepted." in text
+
+
+def test_experiment_cli_distinguishes_delayed_generation_from_missing_samples(tmp_path, capsys):
+    paced = {"stream": True, "answer_reads": 2, "elapsed_ms": 400, "completed_ms": 400,
+             "last_output_ms": 390, "first_read_output_tokens": 1, "last_read_output_tokens": 10}
+    a, b = _report("a", 0, work=[paced]), _report("b", 1, work=[paced])
+    a.observations["client_timing_health"] = {"schema_version": 1, "windows": []}
+    b.observations["client_timing_health"] = {
+        "schema_version": 1, "windows": [{"start_ms": 150, "end_ms": 350, "lag_ms": 150}],
+    }
+    args = ["experiment", "--target", "local", "--point", "point", "--pair", "AB", _save(tmp_path, a)]
+    assert main([*args, _save(tmp_path, b)]) == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "median generation pace (tokens/s) unavailable" in text
+    assert "Generation pace comparison requires timing" not in text
+    before, after = text.split("B report:")
+    assert "1/1 samples" in before and "raw only" not in before
+    assert "1/1 samples" in after and "p50 23.1959" in after
+    assert "Generation pace (tokens/s) (raw only, client scheduling delay)" in after
+
+    c = _report("c", 2, work=[{**paced, "answer_reads": 1}])
+    c.observations["client_timing_health"] = a.observations["client_timing_health"]
+    assert main([*args, _save(tmp_path, c)]) == 0
+    text = " ".join(capsys.readouterr().out.split())
+    assert "0/1 samples" in text and "missing samples" in text
+    assert "client scheduling delay" not in text

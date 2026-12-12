@@ -3,11 +3,15 @@
 import re
 from typing import Annotated, Literal, get_args
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat, ValidationError, field_validator, model_validator
+from pydantic import (
+    AfterValidator, BaseModel, ConfigDict, Field, FiniteFloat, StrictBool, StrictInt,
+    ValidationError, ValidationInfo, field_validator, model_validator,
+)
 
 from .baselines import valid_identifier
-from .deployment import sanitize
+from .deployment import LAUNCH_DTYPES, REDACTED, sanitize
 from .fixtures import without_answer_excerpts
+from .launch_settings import SPECULATIVE_METHODS
 from .models import Model
 
 
@@ -128,6 +132,7 @@ class Timing(BaseModel):
     clock: str
     quality: str
     qualified: dict[str, bool]
+    generation_status: Literal["client_delayed", "unknown", "qualified"]
     raw_percentiles: Numbers
     first_answer_p50_ms: float | None
     first_answer_p95_ms: float | None
@@ -248,15 +253,75 @@ class ExperimentSide(BaseModel):
     serving_telemetry: ServerTelemetry | None
 
 
+DeploymentSource = Literal["configured", "reported", "declared"]
+_DEPLOYMENT_SOURCES = get_args(DeploymentSource)
+_PUBLIC_MEASUREMENTS = {
+    "serving.context_limit", "serving.max_num_seqs", "serving.max_num_batched_tokens",
+    "serving.gpu_memory_utilization", "serving.prefix_caching",
+    "hardware.gpu_count", "hardware.tensor_parallel", "hardware.pipeline_parallel",
+}
+Measurement = StrictBool | StrictInt | Annotated[FiniteFloat, Field(strict=True)]
+
+
+class DeploymentMeasurement(BaseModel):
+    value: Measurement
+
+
 class ChangedField(BaseModel):
     field: str
     change: str
+    baseline: dict[DeploymentSource, DeploymentMeasurement] | None = None
+    current: dict[DeploymentSource, DeploymentMeasurement] | None = None
+
+    @field_validator("baseline", "current", mode="before")
+    @classmethod
+    def public_measurements(cls, facts, info: ValidationInfo):
+        # Saved facts can also contain paths, scope, full argv and arbitrary configuration.
+        if (info.data.get("field") not in _PUBLIC_MEASUREMENTS
+                or info.data.get("change") == "no_observed_change" or not isinstance(facts, dict)):
+            return None
+        return {source: fact for source, fact in facts.items()
+                if source in _DEPLOYMENT_SOURCES and isinstance(fact, dict)
+                and type(fact.get("value")) in (bool, int, float)} or None
+
+
+class SpeculativeSetting(BaseModel):
+    method: str
+    num_speculative_tokens: StrictInt
+
+    @field_validator("method")
+    @classmethod
+    def known_method(cls, value):
+        if value not in SPECULATIVE_METHODS:
+            raise ValueError("Unknown speculation method")
+        return value
+
+
+SettingValue = Measurement | SpeculativeSetting | str | None
 
 
 class ChangedSetting(BaseModel):
     flag: str
     change: str
     intended: bool
+    source: DeploymentSource | None = None
+    baseline: SettingValue = None
+    current: SettingValue = None
+
+    @field_validator("source", mode="before")
+    @classmethod
+    def public_source(cls, value):
+        return value if value in _DEPLOYMENT_SOURCES else None
+
+    @field_validator("baseline", "current", mode="before")
+    @classmethod
+    def public_setting(cls, value, info: ValidationInfo):
+        # Only the launch parser's typed settings and recognized enums are public.
+        if isinstance(value, str):
+            return value if info.data.get("flag") == "--dtype" and value in LAUNCH_DTYPES else REDACTED
+        if isinstance(value, list):
+            return REDACTED
+        return value
 
 
 class LaunchComparison(BaseModel):
@@ -287,6 +352,7 @@ class Repeatability(BaseModel):
 
 
 class BaselinePoint(BaseModel):
+    status: str
     reason: PublicReason | None = None
 
 

@@ -108,6 +108,7 @@ def test_experiments_use_ba_order_and_keep_unavailable_goodput(tmp_path, no_endp
     cli = json.loads(capsys.readouterr().out)
     [pair], [reference] = result["pairs"], cli["pairs"]
     assert pair["order"] == reference["order"] == "BA"
+    assert pair["baseline"]["point"]["status"] == reference["baseline"]["point"]["status"]
     for key in ("deltas", "group_deltas", "reasons", "warnings", "repeatability"):
         assert pair[key] == reference[key]
     assert pair["deltas"]["correct_work_per_second"] is None
@@ -200,6 +201,74 @@ def test_saved_analysis_skips_live_report_even_if_a_file_exists(tmp_path):
     blocked, intact = response.json()["pairs"]
     assert blocked["status"] == "invalid" and intact["status"] == "matched"
     assert any("finish" in reason for reason in blocked["reasons"])
+
+
+@pytest.mark.parametrize(("code", "kind", "detail"), [
+    ([], "duration", "Inconclusive"),
+    ({}, "duration", "Inconclusive"),
+    ("time_limited", ["duration"], "Not finished (time limit reached)"),
+    ("time_limited", "duration", "Not finished (time limit reached)"),
+])
+def test_stopped_run_detail_uses_only_known_reason_codes(tmp_path, code, kind, detail):
+    report, path = _saved_load(tmp_path, "a", 0)
+    report.abort_reason = "maximum run duration reached"
+    report.observations["stop_cause"] = {"kind": kind, "text": report.abort_reason}
+    report.checks[0].status = "inconclusive"
+    report.checks[0].metrics["reason_code"] = code
+    path.write_text(report.model_dump_json())
+
+    response = _browser(tmp_path).get("/api/runs/a")
+    assert response.status_code == 200, response.text
+    saved = response.json()["report"]
+    assert saved["finding"]["headline"] == "Run stopped with partial results"
+    assert saved["finding"]["detail"].startswith(detail)
+    assert saved["checks"][0]["metrics"]["reason_code"] == code
+
+
+def test_experiment_preserves_public_deployment_values_only(tmp_path, capsys):
+    paths = []
+    for minute, (name, count) in enumerate((("a", 8), ("b", 16))):
+        report, path = _saved_load(tmp_path, name, minute)
+        paths.append(str(path))
+        arguments = ["vllm", "serve", "model", "--max-num-seqs", str(count),
+                     "--config", f"/Users/PRIVATE_CONFIG/{name}", "--host", f"PRIVATE_HOST_{name}"]
+        if minute:
+            arguments.extend(["--speculative-config", '{"method":"eagle3","num_speculative_tokens":3}'])
+        report.observations["targets"] = {"local": {"deployment": {
+            "intended_change": "serving.launch_arguments.--speculative-config",
+            "fields": {
+                "serving.launch_arguments": {"configured": {"value": arguments}},
+                "serving.max_num_seqs": {
+                    "reported": {"value": count, "scope": "PRIVATE_SCOPE"},
+                    "PRIVATE_SOURCE": {"value": count},
+                },
+                "serving.prefix_caching": {"configured": {"value": bool(minute)}},
+                "serving.context_limit": {"reported": {"value": f"PRIVATE_TEXT_{name}"}},
+                "serving.configuration": {"configured": {"value": {"prompt": f"PRIVATE_PROMPT_{name}"}}},
+            },
+        }}}
+        path.write_text(report.model_dump_json())
+
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    assert response.status_code == 200, response.text
+    pair, = response.json()["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    diff = pair["deployment_differences"]
+    changes = {row["flag"]: row for row in diff["launch_comparison"]["settings"]}
+    assert main(["experiment", "--target", "local", "--point", "point", "--pair", "AB", *paths, "--json"]) == 0
+    cli = json.loads(capsys.readouterr().out)["pairs"][0]["deployment_differences"]
+    for row in cli["launch_comparison"]["settings"]:
+        if row["flag"] in {"--max-num-seqs", "--speculative-config"}:
+            assert changes[row["flag"]] == row
+    assert changes["--max-num-seqs"]["baseline"] == 8
+    assert changes["--max-num-seqs"]["current"] == 16
+    assert changes["--speculative-config"]["current"] == {"method": "eagle3", "num_speculative_tokens": 3}
+    fields = {row["field"]: row for row in diff["fields"]}
+    assert fields["serving.max_num_seqs"]["baseline"] == {"reported": {"value": 8}}
+    assert fields["serving.max_num_seqs"]["current"] == {"reported": {"value": 16}}
+    assert fields["serving.prefix_caching"]["baseline"]["configured"]["value"] is False
+    assert "PRIVATE_" not in response.text
+    assert "vllm" not in response.text
 
 
 def test_saved_run_detail_omits_invalid_correct_count_from_failed_headline(tmp_path):

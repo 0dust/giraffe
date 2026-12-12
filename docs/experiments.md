@@ -165,11 +165,14 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
   the pair without a comparative delta. For example, if B delivers only 40
   of the 60 scheduled requests because the client could not keep up, a higher
   token rate alone leaves the comparison inconclusive.
-- Keep traffic from other targets consistent. For example, if another target
-  warms the same server in B alone, the comparison withholds the differences.
-  Giraffe checks recorded requests before and during the selected Load window
-  for targets with the same scheme, host and port. Check for shared hardware
-  behind different URLs and traffic from other clients separately.
+- Use `--skip-preflight` for both arms or neither. Even a target tested later
+  can warm the server during preflight. For targets sharing a scheme, host
+  and port, Giraffe withholds deltas when recorded inference preflights,
+  earlier workload order or traffic during the window differ. It checks
+  paths and API versions too. If both older reports lack preflight counts,
+  Giraffe warns and compares retained requests. Verify preflights yourself
+  in that case. Also check for other clients and shared hardware behind
+  different addresses, which the reports cannot rule out.
 - Recompute the observed rates from their counts and the point's sending
   time plus actual drain time. Look for completions during drain and changes in
   output lengths. At a fixed offered rate, both arms may finish all requests

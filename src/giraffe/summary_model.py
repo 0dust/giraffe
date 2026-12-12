@@ -169,13 +169,16 @@ def stop_label(report: RunReport) -> str:
     """The stop in a few words; the full reason stays in the details."""
     cause = report.observations.get("stop_cause")
     kind = cause.get("kind") if isinstance(cause, dict) else None
-    return STOP_LABELS.get(kind or states.STOP_REASON_KIND.get(report.abort_reason or ""), "run stopped")
+    if not isinstance(kind, str) or not kind:
+        kind = states.STOP_REASON_KIND.get(report.abort_reason or "")
+    return STOP_LABELS.get(kind, "run stopped")
 
 
 def unfinished_by_stop(check: CheckResult, report: RunReport) -> bool:
     """Inconclusive only because the run stopped before it finished (``unfinishedByStop`` in run-view.mjs)."""
+    code = check.metrics.get("reason_code")
     return (bool(report.abort_reason) and check.status == states.CHECK_INCONCLUSIVE
-            and check.metrics.get("reason_code") in STOPPED_REASON_CODES)
+            and isinstance(code, str) and code in STOPPED_REASON_CODES)
 
 
 def _attention(report: RunReport) -> list[tuple[str, CheckResult]]:

@@ -309,3 +309,30 @@ def test_recheck_reports_inherited_concurrency_caveat_for_both_verdicts(saved_ru
     assert result["caveat"] == caveat
     assert "unverified" not in result["revised"]["reason"]
     assert recheck_lines(result)[-1] == f"Caveat: {caveat}"
+
+
+def test_correctness_rejects_evidence_id_shared_with_another_target(saved_run):
+    _, saved, _ = saved_run(targets=targets("service", "other"))
+    other = next(r for r in saved.requests if r.target == "other")
+    other.id = check(saved, "correctness").evidence_ids[0]
+    with pytest.raises(ValueError, match="evidence membership"):
+        recheck(saved, .9, "service")
+
+
+def test_correctness_preserves_user_stop_at_changed_minimum(saved_run, monkeypatch):
+    request = runner._Run.request
+
+    async def stop_after_answer(run, *args, **kwargs):
+        record = await request(run, *args, **kwargs)
+        if record is not None:
+            run.stop.set()
+        return record
+
+    monkeypatch.setattr(runner._Run, "request", stop_after_answer)
+    _, saved, _ = saved_run(wrong=0, concurrency=1)
+    verdict = check(saved, "correctness")
+    assert verdict.summary == "Stopped by you after 1 of 10 planned requests."
+    result = recheck(saved, .9)
+    for side in ("original", "revised"):
+        assert result[side]["status"] == "inconclusive"
+        assert result[side]["reason"] == verdict.summary

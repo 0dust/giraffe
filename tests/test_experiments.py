@@ -42,6 +42,7 @@ def test_identical_repeated_runs_and_reversed_pair(tmp_path):
     }
     for pair in result["pairs"]:
         assert pair["status"] == "matched", pair["reasons"]
+        assert "Neither report records inference preflight counts." in pair["warnings"]
         assert pair["baseline"]["point"]["baseline_acceptance"] == "pass"
         changes = pair["deltas"]
         assert changes["completed_requests_per_second"] == changes["completion_p95_ms"] == 0
@@ -162,7 +163,7 @@ def test_peer_traffic_before_or_during_the_selected_window(
     else:
         assert pair["status"] == "invalid"
         assert pair["deltas"] is None
-        assert "Traffic from other targets at the selected endpoint differs before or during the Load window." in pair["reasons"]
+        assert "Traffic at the selected endpoint differs before or during the Load window." in pair["reasons"]
 
 
 @pytest.mark.parametrize("order", ["AB", "BA"])
@@ -341,3 +342,84 @@ def test_unqualified_generation_is_visible_without_a_delta(tmp_path):
     assert pair["b"]["observation"]["generation"]["count"] == 2
     assert pair["deltas"]["generation_p50_tokens_per_second"] is None
     assert pair["deltas"]["completed_requests_per_second"] == 0
+
+
+@pytest.mark.parametrize(("overlap", "reversed_dispatch", "matched"), [
+    (False, True, False),
+    (False, False, True),
+    (True, True, True),
+])
+def test_earlier_work_on_selected_target_uses_dispatch_order(tmp_path, overlap, reversed_dispatch, matched):
+    a, b = _report("a", 0), _report("b", 1)
+    for run in (a, b):
+        point, = run.checks[0].metrics["points"]
+        point.update(sending_start_ms=500, sending_end_ms=1500)
+        for row in run.requests:
+            row.dispatch_ms += 500
+            row.completed_ms += 500
+        prior = []
+        for index, name in enumerate(("alpha", "beta")):
+            slot = 1 - index if reversed_dispatch and run is b else index
+            start = 100 + slot * (10 if overlap else 100)
+            prior.append(run.requests[0].model_copy(update={
+                "id": name, "scenario": name, "fixture_id": name,
+                "load_point": {"point_id": name, "shape": "short_short"},
+                "dispatch_ms": start, "completed_ms": start + 20,
+            }))
+        # Persistence order alone says nothing about dispatch order.
+        run.requests[:0] = prior if run is a else reversed(prior)
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == ("matched" if matched else "invalid"), pair["reasons"]
+    assert (pair["deltas"] is not None) == matched
+
+
+def _with_preflights(run, *, peer_url, peer_first=False):
+    targets = run.manifest["config"]["targets"]
+    targets.insert(0 if peer_first else 1, dict(targets[0], name="peer", url=peer_url))
+    probe = dict(sent=1, budget_counted=0, budget_counted_unsent=0, saved_observations=0,
+                 budget_exempt=1, budget_exempt_by_reason={"preflight": 1})
+    local = dict(probe, sent=3, budget_counted=2, saved_observations=2)
+    run.observations["request_counts"] = dict(
+        local, available=True, complete=True, targets={"local": local, "peer": probe},
+        sent=4, budget_exempt=2, budget_exempt_by_reason={"preflight": 2},
+    )
+
+
+@pytest.mark.parametrize(("origin", "peer_first", "query", "status"), [
+    ("elsewhere", True, "?api-version=2024-02-01", "matched"),
+    ("unused", True, "", "invalid"),
+    ("unused", False, "?api-version=2024-02-01", "invalid"),
+    ("unused", False, "?token=PRIVATE_SECRET", "invalid"),
+])
+def test_preflights_use_configured_order_and_validated_endpoint(tmp_path, origin, peer_first, query, status):
+    a, b = _report("a", 0), _report("b", 1)
+    url = f"http://{origin}.test/v1"
+    _with_preflights(a, peer_url=url)
+    _with_preflights(b, peer_url=url + query, peer_first=peer_first)
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == status, pair["reasons"]
+    assert "PRIVATE_SECRET" not in json.dumps(pair)
+    if status == "invalid":
+        assert pair["deltas"] is None
+        assert any("traffic" in reason.lower() for reason in pair["reasons"])
+
+
+@pytest.mark.parametrize("missing", ["counts", "complete", "preflight", "requests"])
+def test_unverifiable_preparation_has_no_delta(tmp_path, missing):
+    a, b = _report("a", 0), _report("b", 1)
+    for run in (a, b):
+        _with_preflights(run, peer_url=run.manifest["config"]["targets"][0]["url"])
+    counts = b.observations["request_counts"]
+    if missing == "counts":
+        del b.observations["request_counts"]
+    elif missing == "complete":
+        counts["complete"] = False
+    elif missing == "preflight":
+        counts["budget_exempt_by_reason"].clear()
+    else:
+        counts["targets"]["peer"].update(sent=2, budget_counted=1)
+        counts.update(sent=5, budget_counted=3)
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is None
+    assert any("could not be established" in reason for reason in pair["reasons"])
