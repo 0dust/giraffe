@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from decimal import Decimal
 
 from .fixtures import final_answer, is_refusal
+from .models import RequestRecord
 from .request_outcome import request_outcome
 from .timeout_warning import REQUEST_TIMEOUT_REASONS, output_started, setting_label, timeout_setting
 
@@ -165,6 +166,23 @@ def fixture_attribution(row: dict) -> str:
     control = row["control_failed"] / row["control_scored"]
     condition = row["condition_failed"] / row["condition_scored"]
     return "model" if row["control_failed"] and control >= condition / 2 else "condition"
+
+
+def answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> list[dict]:
+    failed = Counter(r.fixture_id for r in records if r.score is False)
+    scored = Counter(r.fixture_id for r in records if r.score is not None)
+    control_failed = Counter(r.fixture_id for r in warm if r.score is False)
+    control_scored = Counter(r.fixture_id for r in warm if r.score is not None)
+    control_refused = Counter(r.fixture_id for r in warm if r.score is False and miss_kind(r) == "refused")
+    # Answers under the check's own condition, so control and condition miss rates can be compared.
+    controls = {r.id for r in warm}
+    condition_failed = Counter(r.fixture_id for r in records if r.score is False and r.id not in controls)
+    condition_scored = Counter(r.fixture_id for r in records if r.score is not None and r.id not in controls)
+    return [{"fixture_id": fixture, "failed": failed[fixture], "scored": scored[fixture],
+             "control_failed": control_failed[fixture], "control_scored": control_scored[fixture],
+             "control_refused": control_refused[fixture],
+             "condition_failed": condition_failed[fixture], "condition_scored": condition_scored[fixture]}
+            for fixture in sorted(failed)]
 
 
 def answer_attribution(failures: list[dict], mechanism: dict, problems: list[str]) -> str:
