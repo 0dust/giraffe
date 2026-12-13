@@ -6,10 +6,10 @@ import pytest
 pytest_plugins = ["pytester"]
 
 
-def guarded_run(pytester, source, *, cleanup=""):
+def guarded_run(pytester, *sources, cleanup="", **modules):
     pytester.makeconftest(Path(__file__).with_name("conftest.py").read_text() + cleanup)
     pytester.makeini("[pytest]\nasyncio_mode = auto\n")
-    pytester.makepyfile(source)
+    pytester.makepyfile(*sources, **modules)
     return pytester.runpytest_subprocess("-q", "-p", "no:cacheprovider", timeout=15)
 
 
@@ -91,3 +91,94 @@ def test_guard_accepts_managed_tasks_threads_and_client_patch(pytester):
             await asyncio.to_thread(lambda: None)
     """)
     result.assert_outcomes(passed=1)
+
+
+@pytest.mark.parametrize("source", [
+    # A workload task that contains its exceptions.
+    """
+        import asyncio
+        from giraffe import states
+        async def test_violation():
+            async def swallowing():
+                try:
+                    states.check_offer_transition("dropped_local", "started")
+                except Exception:
+                    pass
+            await asyncio.create_task(swallowing())
+    """,
+    # Fixture teardown, after the test body passed.
+    """
+        import pytest
+        from giraffe import states
+        @pytest.fixture
+        def late():
+            yield
+            states.check_multi_user_offer_outcome("new")
+        def test_violation(late):
+            pass
+    """,
+    # A leaked task's cancellation handler, run by loop cleanup after the body.
+    """
+        import asyncio
+        from giraffe import states
+        async def test_violation():
+            async def handler():
+                try:
+                    await asyncio.sleep(600)
+                except asyncio.CancelledError:
+                    states.check_gateway_policy_outcome("new", "pass")
+                    raise
+            asyncio.create_task(handler())
+            await asyncio.sleep(0)
+    """,
+])
+def test_guard_fails_on_unconsumed_strict_violation(pytester, source):
+    result = guarded_run(pytester, source)
+    result.assert_outcomes(passed=1, errors=1)
+    result.stdout.fnmatch_lines(["*Undeclared state writes*", "*Undeclared *"])
+
+
+def test_guard_accepts_consumed_strict_violation(pytester):
+    result = guarded_run(pytester, """
+        from giraffe import states
+        def test_consumed():
+            states.check_offer_transition("dropped_local", "started")
+            assert states.STRICT_VIOLATIONS
+            states.STRICT_VIOLATIONS.clear()
+        def test_next_starts_clean():
+            assert states.STRICT_VIOLATIONS == []
+    """)
+    result.assert_outcomes(passed=2)
+
+
+@pytest.mark.parametrize("scope", ["class", "module", "session"])
+def test_guard_reports_wider_fixture_violation_on_the_item_that_ran_it(pytester, scope):
+    # A module's finalizer must not be reported on the next module's clean test. A session
+    # finalizer runs in the last test's teardown, so that case has a single module.
+    later = {} if scope == "session" else {"test_b": "def test_b():\n    pass\n"}
+    result = guarded_run(pytester, test_a=f"""
+        import pytest
+        from giraffe import states
+        @pytest.fixture(scope={scope!r})
+        def late():
+            yield
+            states.check_gateway_access_observation("allow", "new_reason")
+        class TestA:
+            def test_a(self, late):
+                pass
+    """, **later)
+    result.assert_outcomes(passed=1 + len(later), errors=1)
+    result.stdout.fnmatch_lines(["*ERROR at teardown of TestA.test_a*", "*Undeclared state writes*"])
+
+
+def test_guard_keeps_a_teardown_failure_and_its_violations(pytester):
+    result = guarded_run(pytester, """
+        from giraffe import runner, states
+        class FakeClient:
+            pass
+        def test_both():
+            runner.LLMClient = FakeClient
+            states.check_gateway_access_observation("allow", "new_reason")
+    """)
+    result.assert_outcomes(passed=1, errors=1)
+    result.stdout.fnmatch_lines(["*Unrestored runner.LLMClient*", "*Undeclared state writes*", "*new_reason*"])

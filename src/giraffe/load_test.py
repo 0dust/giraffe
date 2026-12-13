@@ -1294,9 +1294,10 @@ def _measurements(settings, point, records, shape, *, timing, delays, eligible_p
     cancelled = [r for r in rows if r.status == "cancelled"]
     scored = [r for r in valid if r.score is not None]
     offers = [o for o in point.get("offers", []) if o["shape"] == shape]
-    local = sum(o.get("outcome") == "dropped_local" for o in offers)
-    late = sum(o.get("outcome") == "dropped_late" for o in offers)
-    not_offered = sum(o.get("outcome") in {"not_offered", "dispatching"} for o in offers)
+    # Offer fold: dispatching counts as not_offered; drop counts stay separate.
+    local = sum(o.get("outcome") == states.OFFER_DROPPED_LOCAL for o in offers)
+    late = sum(o.get("outcome") == states.OFFER_DROPPED_LATE for o in offers)
+    not_offered = sum(o.get("outcome") in {states.OFFER_NOT_OFFERED, states.OFFER_DISPATCHING} for o in offers)
     arrival = point["pattern"] not in {"concurrent", "interference"}
     unfinished = [r for r in rows if request_outcome(r) in {"timeout", "failed"}]
     quality = timing.quality([*valid, *unfinished], configured_metrics(limits))
@@ -1881,7 +1882,8 @@ def _calculate_point(settings, captured, records, *, timing, delays, stream, con
             "not_sent": sum(
                 o.get("burst_index") == i
                 and o.get("outcome")
-                in {"dropped_local", "dropped_late", "not_offered", "dispatching"}
+                in {states.OFFER_DROPPED_LOCAL, states.OFFER_DROPPED_LATE,
+                    states.OFFER_NOT_OFFERED, states.OFFER_DISPATCHING}
                 for o in point.get("offers", [])
             ),
             "spread_ms": max(r.dispatch_ms for r in rows) - min(r.dispatch_ms for r in rows)
