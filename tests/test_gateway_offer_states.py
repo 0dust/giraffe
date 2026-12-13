@@ -369,7 +369,7 @@ def test_traffic_folding_is_separate_from_multi_user_accounting():
 def test_strict_traffic_records_dispatch_task_guard_violations(monkeypatch, old, new):
     transitions = {key: value - {new} if key == old else value for key, value in states.OFFER_TRANSITIONS.items()}
     monkeypatch.setattr(states, "OFFER_TRANSITIONS", transitions)
-    results, violations = {}, []
+    results = {}
 
     async def scenario():
         async def execute(*_):
@@ -389,11 +389,9 @@ def test_strict_traffic_records_dispatch_task_guard_violations(monkeypatch, old,
                 schedule_override=[(0, "short")], spec_factory=lambda _: SPEC,
                 check_id="traffic", scenario="traffic"))
             if strict:
-                violations.extend(take_violations())
+                assert take_violations() == [f"Undeclared offer transition: {old!r} -> {new!r}"]
 
     run_virtual(monkeypatch, scenario())
-    assert f"Undeclared offer transition: {old!r} -> {new!r}" in violations
-    assert all(v.startswith("Undeclared offer transition") for v in violations)
     assert results[True] == results[False]
 
 
@@ -524,7 +522,7 @@ def test_strict_offer_guard_before_task_creation_records_and_restores_slot(monke
     transitions = {key: value - {"dispatching"} if key == "not_offered" else value
                    for key, value in states.OFFER_TRANSITIONS.items()}
     monkeypatch.setattr(states, "OFFER_TRANSITIONS", transitions)
-    results, violations = {}, []
+    results = {}
 
     async def scenario():
         monkeypatch.setattr("tests.test_traffic.time", seam_time())
@@ -534,10 +532,9 @@ def test_strict_offer_guard_before_task_creation_records_and_restores_slot(monke
             # Harness.run asserts every slot was released.
             results[strict] = await harness.run(schedule_override=[(0, "short")]), len(harness.starts)
             if strict:
-                violations.extend(take_violations())
+                assert take_violations() == ["Undeclared offer transition: 'not_offered' -> 'dispatching'"]
 
     run_virtual(monkeypatch, scenario())
-    assert "Undeclared offer transition: 'not_offered' -> 'dispatching'" in violations
     assert results[True] == results[False]
 
 
