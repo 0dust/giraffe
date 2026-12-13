@@ -2,10 +2,8 @@
 from collections import Counter
 
 
-JUDGE_ERRORS = frozenset({"timeout", "cancelled", "http_error", "request_failed", "truncated_response",
-                         "invalid_completion", "invalid_verdict", "phase_deadline", "not_evaluated",
-                         "client_initialization"})
 SCORERS = frozenset({"none", "exact", "contains", "choice", "json", "tool", "judge", "label"})
+
 def _score_message_code(message):
     from .fixtures import REASONING_WITHOUT_ANSWER, REFUSAL_SCORE_MESSAGE, TRUNCATED_ANSWER
     messages = {TRUNCATED_ANSWER: "truncated", REASONING_WITHOUT_ANSWER: "reasoning_only",
@@ -13,6 +11,12 @@ def _score_message_code(message):
                       "AI judge panel tied": "tied", "AI judge evaluation incomplete": "incomplete",
                       REFUSAL_SCORE_MESSAGE: "refused"}
     return messages.get(message)
+
+
+def _judge_error_category(error):
+    from .states import JUDGE_VOTE_ERROR_REASONS
+
+    return error if error in JUDGE_VOTE_ERROR_REASONS else "other"
 
 
 def _bounded(facts):
@@ -23,7 +27,7 @@ def _bounded(facts):
     return {"scorer": facts.get("scorer") if facts.get("scorer") in SCORERS else None,
             "expected": bool(facts.get("expected")),
             "judgement": facts.get("judgement") if facts.get("judgement") in {"pass", "fail", "inconclusive"} else None,
-            "judge_errors": sorted({error if error in JUDGE_ERRORS else "other" for error in errors if isinstance(error, str)}),
+            "judge_errors": sorted({_judge_error_category(error) for error in errors if isinstance(error, str)}),
             "judge_votes": max(0, min(votes, 8)) if isinstance(votes, int) else 0,
             "score_message_code": facts.get("score_message_code") if facts.get("score_message_code") in
                                   {"truncated", "reasoning_only", "pending", "invalid_request", "tied", "incomplete", "refused"} else None,
@@ -41,7 +45,7 @@ def scoring_facts(record) -> dict:
     return {"scorer": scorer if scorer in SCORERS else None,
             "expected": bool(evaluation and evaluation.expected_provided),
             "judgement": judgement.status if judgement else None,
-            "judge_errors": sorted({vote.error_category if vote.error_category in JUDGE_ERRORS else "other"
+            "judge_errors": sorted({_judge_error_category(vote.error_category)
                                     for vote in judgement.votes if vote.status == "error"}) if judgement else [],
             "judge_votes": len(judgement.votes) if judgement else 0,
             "score_message_code": _score_message_code(record.score_message),
@@ -79,6 +83,7 @@ def _cause(record, facts, config):
 
 def scoring_gap(f, check):
     """Explain the dominant recorded reason valid replies have no score."""
+    from . import states
     from .availability import Explanation
 
     facts = getattr(f, "scoring", None)
@@ -109,7 +114,7 @@ def scoring_gap(f, check):
     pending_action = "Rerun judging; check judging.max_duration_seconds allows the judge phase to finish."
     if stop:
         pending_action = run_stop_action(stop[0])
-    elif getattr(f, "report", None) and f.report.observations.get("judging", {}).get("stop_reason") == "phase_deadline":
+    elif getattr(f, "report", None) and f.report.observations.get("judging", {}).get("stop_reason") == states.JUDGING_STOP_PHASE_DEADLINE:
         pending_reason = f"{n} replies were never judged: the judge phase reached its duration limit."
         pending_action = "Raise judging.max_duration_seconds, then rerun."
     table = {
@@ -133,16 +138,25 @@ def scoring_gap(f, check):
         "invalid_reply": ("data_missing", f"{n} replies were invalid, so they could not be scored.", "Fix the failing requests first (see Outcomes)."),
         "unscored_other": ("unknown", f"Giraffe recorded no score for {n} valid replies and no scorer reason.", "Open the request evidence for this workload.")}
     if cause == "judge_error":
-        labels = {"timeout": "timed out", "cancelled": "cancelled", "truncated_response": "truncated",
-                  "invalid_completion": "invalid verdict", "invalid_verdict": "invalid verdict",
-                  "phase_deadline": "not run", "not_evaluated": "not run"}
+        labels = {
+            states.JUDGE_VOTE_ERROR_TIMEOUT: "timed out",
+            states.JUDGE_VOTE_ERROR_CANCELLED: "cancelled",
+            states.JUDGE_VOTE_ERROR_TRUNCATED_RESPONSE: "truncated",
+            states.JUDGE_VOTE_ERROR_INVALID_COMPLETION: "invalid verdict",
+            states.JUDGE_VOTE_ERROR_INVALID_VERDICT: "invalid verdict",
+            states.JUDGE_VOTE_ERROR_PHASE_DEADLINE: "not run",
+            states.JUDGE_VOTE_ERROR_NOT_EVALUATED: "not run",
+        }
         label = labels.get(category, "endpoint error")
-        actions = {"timeout": "Raise judging.request_timeout_seconds or judging.max_duration_seconds, then rerun.",
-                   "truncated_response": "Raise judging.max_output_tokens, then rerun.",
-                   "invalid_completion": "Use a judge model that answers with the required verdict JSON (judging.judges).",
-                   "invalid_verdict": "Use a judge model that answers with the required verdict JSON (judging.judges).",
-                   "phase_deadline": "Raise judging.max_duration_seconds, then rerun.",
-                   "not_evaluated": "Raise judging.max_duration_seconds, then rerun.", "cancelled": pending_action}
+        actions = {
+            states.JUDGE_VOTE_ERROR_TIMEOUT: "Raise judging.request_timeout_seconds or judging.max_duration_seconds, then rerun.",
+            states.JUDGE_VOTE_ERROR_TRUNCATED_RESPONSE: "Raise judging.max_output_tokens, then rerun.",
+            states.JUDGE_VOTE_ERROR_INVALID_COMPLETION: "Use a judge model that answers with the required verdict JSON (judging.judges).",
+            states.JUDGE_VOTE_ERROR_INVALID_VERDICT: "Use a judge model that answers with the required verdict JSON (judging.judges).",
+            states.JUDGE_VOTE_ERROR_PHASE_DEADLINE: "Raise judging.max_duration_seconds, then rerun.",
+            states.JUDGE_VOTE_ERROR_NOT_EVALUATED: "Raise judging.max_duration_seconds, then rerun.",
+            states.JUDGE_VOTE_ERROR_CANCELLED: pending_action,
+        }
         result = ("data_missing", f"{n} replies have no verdict because the judge call failed ({label}).",
                   actions.get(category, "Check the judge endpoint and credentials (judging.judges), then rerun."))
     else:

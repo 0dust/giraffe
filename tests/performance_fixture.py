@@ -58,7 +58,8 @@ def synthetic_report_1000():
         stages.append(dict(stage_id=condition, check_id="load", kind="concurrency", label=f"C{level}",
             start_ms=left*1000, end_ms=now*1000, intended_concurrency=level, intended_rate_rps=None))
     end = max(r.completed_ms for r in records)
-    stages.append(dict(stage_id="synthetic_drain", check_id="load", kind="drain", label="Drain",
+    # traffic.ScheduleObservation names a drain after the stage it drains.
+    stages.append(dict(stage_id=condition + ".drain", check_id="load", kind="drain", label="Drain",
         start_ms=now*1000, end_ms=end, intended_concurrency=0, intended_rate_rps=None))
     conditions = [dict(target="SYNTHETIC", condition={"id": f"synthetic_stage_{i}", "check": "load", "label": f"SYNTHETIC short input / variable output · {level} at once", "level": level},
         planned=budget, planned_kind="exact", status="finished", started=budget, completed=budget, failed=0, running=0)

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from giraffe import clock, outbound
+from giraffe import clock, outbound, reason_codes as rc
 from . import states
 from .caps import (
     MAX_DEPLOYMENT_HISTORY, MAX_METRICS_BODY_BYTES, MAX_METRICS_LABELS,
@@ -175,6 +175,7 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     devices cannot be enumerated from this endpoint; declared counts bound coverage.
     Every device must be fresh in the first and last GPU scrape; final or
     consecutive absences from complete GPU scrapes establish disappearance.
+    Returns the metrics, status, summary and the status's verdict reasons.
     """
     devices, series, alerts = {}, defaultdict(list), []
     temperatures = defaultdict(dict)
@@ -305,21 +306,28 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
                     "gpu_max_temperature_c": gpu_max_temperature_c})
     qualifier = "this is not device health certification."
     if disappeared:
-        return metrics, "fail", "GPU device disappeared during the run (final or consecutive successful GPU scrapes); " + qualifier
+        return (metrics, "fail", "GPU device disappeared during the run (final or consecutive successful GPU scrapes); " + qualifier,
+                [rc.reason("gpu_device_disappeared")])
     if alerts:
-        return metrics, "fail", "GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation; " + qualifier
+        return (metrics, "fail", "GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation; " + qualifier,
+                [rc.reason("gpu_device_errors", alerts=sorted({alert["family"] for alert in alerts}))])
     if any(warning.get("history_unknown") for warning in warnings):
-        return metrics, "inconclusive", "Initial XID history is unknown; cannot distinguish a historical XID from a new error; " + qualifier
+        return (metrics, "inconclusive", "Initial XID history is unknown; cannot distinguish a historical XID from a new error; " + qualifier,
+                [rc.reason("gpu_xid_history_unknown")])
     if truncated:
-        return metrics, "inconclusive", "GPU telemetry was truncated; retained devices cannot establish complete coverage; " + qualifier
+        return (metrics, "inconclusive", "GPU telemetry was truncated; retained devices cannot establish complete coverage; " + qualifier,
+                [rc.reason("gpu_telemetry_truncated")])
     if isinstance(gpu_count, int) and not isinstance(gpu_count, bool) and observed_count < gpu_count:
-        return metrics, "inconclusive", f"GPU telemetry covers {observed_count} devices, fewer than the declared {gpu_count}; " + qualifier
+        return (metrics, "inconclusive", f"GPU telemetry covers {observed_count} devices, fewer than the declared {gpu_count}; " + qualifier,
+                [rc.reason("gpu_coverage_short", observed=observed_count, declared=gpu_count)])
     if any(not row["fresh_in_first_and_last_snapshot"] for row in rows):
-        return metrics, "inconclusive", "GPU device samples are stale or missing in the first or last successful scrape; " + qualifier
+        return (metrics, "inconclusive", "GPU device samples are stale or missing in the first or last successful scrape; " + qualifier,
+                [rc.reason("gpu_samples_stale")])
     if not rows or any(row["missing_families"] or row["unknown_freshness_families"] or
                        not row["identity_verified"] for row in rows):
-        return metrics, "inconclusive", "GPU observations lack per-device coverage or freshness evidence; " + qualifier
-    return metrics, "pass", "Fresh GPU telemetry covers every observed device without new XID, repeated adverse slowdown or configured temperature violations; " + qualifier
+        return (metrics, "inconclusive", "GPU observations lack per-device coverage or freshness evidence; " + qualifier,
+                [rc.reason("gpu_coverage_unverified")])
+    return metrics, "pass", "Fresh GPU telemetry covers every observed device without new XID, repeated adverse slowdown or configured temperature violations; " + qualifier, []
 
 
 def _metrics_headers(target):

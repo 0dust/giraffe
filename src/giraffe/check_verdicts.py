@@ -7,14 +7,22 @@ here once.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from decimal import Decimal
 
 from .fixtures import WRONG_CHOICE, final_answer, is_refusal
+from .models import RequestRecord
 from .request_outcome import request_outcome
 from .timeout_warning import REQUEST_TIMEOUT_REASONS, output_started, setting_label, timeout_setting
 
 # What each check exercises, as "the miss does not depend on <condition>".
 CONDITION = {"cancellation": "cancellation", "recovery": "sustained traffic"}
 MECHANISM = {"cancellation": "Cancellation", "recovery": "Recovery after load"}
+
+
+def user_stop_summary(retained: int, planned: int | None) -> str:
+    if planned is None:
+        return f"Stopped by you after {retained} requests. This duration-based workload has no fixed request count."
+    return f"Stopped by you after {retained} of {max(planned, retained)} planned requests."
 
 
 def _plain(value: float) -> str:
@@ -106,9 +114,23 @@ def misses_text(rows: list[dict], scope: str = "") -> str:
     return "; ".join(parts)
 
 
-def correctness_sentence(correct: int, scored: int, required: float, what: str = "answers") -> str:
-    return (f"{correct} of {scored} {what} correct ({_percent(correct / scored)}; "
-            f"required {_percent(required)})" if scored else "")
+def _precise_percent(value: float) -> str:
+    return f"{Decimal(str(value)).scaleb(2).normalize():f}%"
+
+
+def correctness_sentence(correct: int, scored: int, required: float, what: str = "answers", *,
+                         precise: bool = False) -> str:
+    if not scored:
+        return ""
+    accuracy = correct / scored
+    measured = _percent(accuracy)
+    required_text = _percent(required)
+    if precise:
+        required_text = _precise_percent(required)
+        rounded = float(measured.removesuffix("%")) / 100
+        if (rounded < required) != (accuracy < required) or (rounded > required) != (accuracy > required):
+            measured = _precise_percent(accuracy)
+    return f"{correct} of {scored} {what} correct ({measured}; required {required_text})"
 
 
 def _cap(text: str) -> str:
@@ -146,6 +168,23 @@ def fixture_attribution(row: dict) -> str:
     control = row["control_failed"] / row["control_scored"]
     condition = row["condition_failed"] / row["condition_scored"]
     return "model" if row["control_failed"] and control >= condition / 2 else "condition"
+
+
+def answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> list[dict]:
+    failed = Counter(r.fixture_id for r in records if r.score is False)
+    scored = Counter(r.fixture_id for r in records if r.score is not None)
+    control_failed = Counter(r.fixture_id for r in warm if r.score is False)
+    control_scored = Counter(r.fixture_id for r in warm if r.score is not None)
+    control_refused = Counter(r.fixture_id for r in warm if r.score is False and miss_kind(r) == "refused")
+    # Answers under the check's own condition, so control and condition miss rates can be compared.
+    controls = {r.id for r in warm}
+    condition_failed = Counter(r.fixture_id for r in records if r.score is False and r.id not in controls)
+    condition_scored = Counter(r.fixture_id for r in records if r.score is not None and r.id not in controls)
+    return [{"fixture_id": fixture, "failed": failed[fixture], "scored": scored[fixture],
+             "control_failed": control_failed[fixture], "control_scored": control_scored[fixture],
+             "control_refused": control_refused[fixture],
+             "condition_failed": condition_failed[fixture], "condition_scored": condition_scored[fixture]}
+            for fixture in sorted(failed)]
 
 
 def answer_attribution(failures: list[dict], mechanism: dict, problems: list[str]) -> str:
@@ -498,7 +537,7 @@ def _count(metrics: dict) -> str:
     return f"{count} {'request' if count == 1 else 'requests'}"
 
 
-def timing_pass(check_id: str, metrics: dict, limits) -> str:
+def timing_pass(check_id: str, metrics: dict, limits, *, precise: bool = False) -> str:
     """What a timing check measured, against its limit; measured values alone when no limit is set."""
     rows = ([("first answer p95", metrics.get("first_output_p95_ms"), limits.first_output_ms, "ms", False)]
             if check_id == "first_output" else [
@@ -506,7 +545,10 @@ def timing_pass(check_id: str, metrics: dict, limits) -> str:
             ("longest stream pause", metrics.get("max_stream_gap_ms"), limits.stream_gap_ms, "ms", False),
             ("slowest generation pace", metrics.get("generation_tokens_per_second_min"),
              limits.min_output_tokens_per_second, "tokens/s", True)])
-    limited = [f"{name} {_plain(value)} {unit} {'≥' if minimum else '≤'} {_plain(allowed)} {unit} limit"
+    def number(value: float) -> str:
+        return str(value).removesuffix(".0") if precise else _plain(value)
+
+    limited = [f"{name} {number(value)} {unit} {'≥' if minimum else '≤'} {number(allowed)} {unit} limit"
                for name, value, allowed, unit, minimum in rows if value is not None and allowed is not None]
     if limited:
         return f"{_cap('; '.join(limited))} ({_count(metrics)})."
