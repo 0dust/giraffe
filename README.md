@@ -280,6 +280,9 @@ Missing GPU telemetry and missing or inactive prefix caching do not change the
 verdict. GPU hardware faults and an exceeded configured temperature limit can
 still fail the run. Prompt cache evidence never fails the run.
 
+For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)
+to measure how the same supplied reply scores across replays and model versions.
+
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)
 after supplying existing test identity environment references. Network failures
@@ -351,7 +354,7 @@ Results are **pass**, **fail**, **inconclusive**, **skipped** or **blocked**. Mi
 
 [Documentation index](https://github.com/0dust/giraffe/blob/main/docs/README.md) — detailed guides in the same repository:
 
-[Running & baselines](https://github.com/0dust/giraffe/blob/main/docs/running.md) · [Workloads & measurements](https://github.com/0dust/giraffe/blob/main/docs/workloads.md) · [Offline & Docker](https://github.com/0dust/giraffe/blob/main/docs/offline.md) · [Resource limits](https://github.com/0dust/giraffe/blob/main/docs/resources.md)
+[Running & baselines](https://github.com/0dust/giraffe/blob/main/docs/running.md) · [Experiments & saved rechecks](https://github.com/0dust/giraffe/blob/main/docs/experiments.md) · [Workloads & measurements](https://github.com/0dust/giraffe/blob/main/docs/workloads.md) · [Offline & Docker](https://github.com/0dust/giraffe/blob/main/docs/offline.md) · [Resource limits](https://github.com/0dust/giraffe/blob/main/docs/resources.md)
 
 ## Community
 

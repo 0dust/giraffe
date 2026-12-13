@@ -417,14 +417,14 @@ def _offer_plan(window, settings):
                 for user in window["users"]}
     offers.sort(key=lambda offer: (offer["offset_seconds"], priority[offer["user_id"]]))
     for index, offer in enumerate(offers):
-        offer.update(index=index, outcome="not_offered", offered=False, dispatched=False, request_id=None)
+        offer.update(index=index, outcome=states.OFFER_NOT_OFFERED, offered=False, dispatched=False, request_id=None)
     return offers
 
 
 def _offer_counts(offers):
     return {"planned": len(offers), "offered": sum(o["offered"] for o in offers),
             **{name: sum(o["outcome"] == name for o in offers) for name in
-               ("dispatched", "dropped_local", "dropped_late", "unissued", "not_offered")}}
+               states.MULTI_USER_OFFER_OUTCOMES}}
 
 
 def _arrival_transitions(sending, activations, per_user_rate, planned_seconds):
@@ -557,8 +557,10 @@ async def run_arrival_window(run, target, client, settings, load_settings, calib
     end = start + evidence.sending_seconds*1000
     for index, offer in enumerate(offers):
         raw = evidence.outcomes[index]
-        offer["outcome"] = ("dispatched" if offer["dispatched"] else raw if raw in {"dropped_local", "dropped_late"}
-                            else "unissued" if offer["offered"] else "not_offered")
+        offer["outcome"] = (states.OFFER_DISPATCHED if offer["dispatched"] else raw
+                            if raw in {states.OFFER_DROPPED_LOCAL, states.OFFER_DROPPED_LATE}
+                            else states.OFFER_UNISSUED if offer["offered"] else states.OFFER_NOT_OFFERED)
+        states.check_multi_user_offer_outcome(offer["outcome"])
         offer["scheduled_ms"] = start + offer["offset_seconds"]*1000
         offer["scheduler_lag_ms"] = evidence.offer_lags_ms[index]
     accounting = _offer_counts(offers)
@@ -731,7 +733,7 @@ async def execute(run, target, client):
                 if key not in calibration:
                     calibration[key] = await calibrate(run, target, client, load_settings, *key)
                     observation["calibrations"].append(calibration[key])
-                if calibration[key]["status"] not in {"calibrated"}:
+                if calibration[key]["status"] != states.TOKENIZER_CALIBRATION_CALIBRATED:
                     reason = calibration[key].get("reason") or "input preparation unavailable"
                     break
         sequences = {}
@@ -757,7 +759,7 @@ async def execute(run, target, client):
 
 
 def result(run, target):
-    from giraffe.multi_user_metrics import fairness_applies, summarize
+    from giraffe.multi_user_metrics import summarize
     from giraffe.overlap import scheduling_delay_windows
 
     observation = run.observations[target.name].get("multi_user")
@@ -782,6 +784,15 @@ def result(run, target):
             if (target.name, window["id"]) not in run.conditions:
                 _plan_condition(run, target, window)
             run.finish_condition(target.name, window["id"], reason=window["reason"], verdict=window["status"])
+    status, message = _verdict(summary, preparation_failure_reason(records))
+    return CheckResult(id="multi_user", target=target.name, title="Multi-user",
+                       status=status, summary=message, metrics={"multi_user": summary},
+                       evidence_ids=[r.id for r in records])
+
+
+def _verdict(summary, preparation_failure):
+    from giraffe.multi_user_metrics import fairness_applies
+
     status = summary["status"]
     if status == "measured":
         message = "Per-user delivery measured; no acceptance criteria selected."
@@ -818,9 +829,6 @@ def result(run, target):
         message = "Every measured user met the selected criteria over the common windows."
     else:
         message = "Per-user acceptance is inconclusive because required evidence is incomplete."
-    if status == "measured" and (reason := preparation_failure_reason(records)):
-        message += " " + reason
-    return CheckResult(id="multi_user", target=target.name, title="Multi-user",
-                       status="inconclusive" if status == "measured" else status,
-                       summary=message, metrics={"multi_user": summary},
-                       evidence_ids=[r.id for r in records])
+    if status == "measured" and preparation_failure:
+        message += " " + preparation_failure
+    return ("inconclusive" if status == "measured" else status), message
