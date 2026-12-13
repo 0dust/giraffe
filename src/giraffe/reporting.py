@@ -2217,7 +2217,8 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
 
 def _requires_cancellation_grading(run: RunReport) -> bool:
     config = run.manifest.get("config", {})
-    if "cancellation" not in config.get("checks", []):
+    checks = config.get("checks")
+    if not isinstance(checks, list) or "cancellation" not in checks:
         return False
     for recorded in (run.manifest.get("effective_checks"), config.get("test_options")):
         settings = recorded.get("cancellation") if isinstance(recorded, dict) else None
@@ -2237,7 +2238,8 @@ def _cancellation_grading(run: RunReport, target: str) -> str | None:
     grade, = rows
     stop, answer = results.get("server_stopped"), results[grade]
     if (isinstance(stop, dict) and stop.get("status") in (*states.CHECK_STATUSES, "unverified")
-            and isinstance(answer, dict) and answer.get("status") in states.CHECK_STATUSES):
+            and isinstance(answer, dict)
+            and answer.get("status") in (states.CHECK_PASS, states.CHECK_FAIL, states.CHECK_INCONCLUSIVE)):
         return grade
     return None
 
@@ -2454,8 +2456,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 cancellation_reason = "Cancellation grading is missing or invalid. Rerun the affected cancellation checks."
                 cancellation_side = _missing_side(current_grade, old_grade)
             elif current_grade != old_grade:
-                cancellation_reason = ("Cancellation verdict definitions differ. Rerun the baseline with separate "
-                                       "server-stop and follow-up grading.")
+                cancellation_side = "current" if current_grade == "answer" else "baseline"
+                cancellation_reason = (f"Cancellation verdict definitions differ. Rerun the {cancellation_side} run "
+                                       "with separate server-stop and follow-up grading.")
         load_tests = (_compare_load_tests(report, baseline, name, target_reasons)
                       if "load" not in non_verdict_checks else None)
         load_exclusions = []

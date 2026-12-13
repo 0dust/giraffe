@@ -721,10 +721,23 @@ def test_legacy_rate_reports_are_incomparable_with_new_generation_metrics():
     assert "Report schema versions differ." in result.baseline["targets"][0]["reasons"]
 
 
+@pytest.mark.parametrize("checks", [None, True, 1])
+def test_baseline_comparison_reports_invalid_saved_check_selection(checks):
+    current, previous = make_report(), make_report("baseline")
+    previous.manifest["config"]["checks"] = checks
+
+    result = compare_baseline(current, previous)
+
+    assert baseline_check(result).status == "inconclusive"
+    assert any(detail["code"] == "config_invalid" and detail["side"] == "baseline"
+               for detail in result.baseline["targets"][0]["reason_details"])
+
+
 @pytest.mark.parametrize("verification", ["required", "effective_required", "off"])
 @pytest.mark.parametrize("current_row,previous_row", [
-    ("followup", "answer"), (None, "answer"), ("followup", None),
+    ("followup", "answer"), ("answer", "followup"), (None, "answer"), ("followup", None),
     (None, None), ("invalid", "followup"), ("absent", "absent"),
+    ("blocked_followup", "followup"), ("skipped_followup", "followup"),
     ("answer", "answer"), ("followup", "followup"),
 ])
 def test_cancellation_comparison_requires_matching_grading(verification, current_row, previous_row):
@@ -756,6 +769,10 @@ def test_cancellation_comparison_requires_matching_grading(verification, current
                                 evidence_ids=[record.id for record in records])
             if grade == "invalid":
                 check.metrics["cancellation_results"] = {"server_stopped": {"status": "pass"}, "followup": None}
+            elif grade in {"blocked_followup", "skipped_followup"}:
+                check.metrics["cancellation_results"] = {
+                    "server_stopped": {"status": "pass"}, "followup": {"status": grade.split("_")[0]},
+                }
             elif grade:
                 check.metrics["cancellation_results"] = {
                     "server_stopped": {"status": "pass"}, grade: {"status": "pass"},
@@ -778,7 +795,9 @@ def test_cancellation_comparison_requires_matching_grading(verification, current
     assert all(row["check"] != "cancellation" for row in target["comparisons"])
     reason, = (detail for detail in target["reason_details"] if detail["code"] == "cancellation_grading_differs")
     if {current_row, previous_row} == {"answer", "followup"}:
-        assert "Cancellation verdict definitions differ" in reason["text"] and "follow-up grading" in reason["text"]
+        rerun = "current" if current_row == "answer" else "baseline"
+        assert reason["side"] == rerun
+        assert f"Rerun the {rerun}" in reason["text"] and "follow-up grading" in reason["text"]
     else:
         assert "Cancellation grading is missing" in reason["text"]
 
