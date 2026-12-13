@@ -11,6 +11,12 @@ from .stats import cannot_meet_correctness, request_stats
 from .timing import missing_timing, qualified_violations, timing_violations
 
 
+CONTEXT_PREPARATION_FAILURE_CODES = frozenset({
+    states.TOKENIZER_CALIBRATION_REASON_INPUT_SIZING_UNAVAILABLE,
+    states.TOKENIZER_CALIBRATION_REASON_CONTEXT_WINDOW_EXCEEDED,
+})
+
+
 def stress_scenario(scenario: str) -> bool:
     # Scheduled warmup traffic shares stress accounting with its measurement window.
     return (scenario.startswith(("context", "load_"))
@@ -191,7 +197,8 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
         status, summary, why = (
             "inconclusive", "Context preparation unavailable: " + calibration["reason"],
             [rc.reason("context_preparation_unavailable", calibration_code=code)
-             if code and code != "tokenizer_unavailable" else rc.reason("context_preparation_unavailable")])
+             if code and code != states.TOKENIZER_CALIBRATION_REASON_TOKENIZER_UNAVAILABLE
+             else rc.reason("context_preparation_unavailable")])
         metrics.update(calibration=calibration, declared_context_limit=context_limit,
                        near_limit_coverage=False, observed_max_input_tokens=None)
         return status, summary, metrics, None, why

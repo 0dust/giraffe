@@ -868,8 +868,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "trace_not_configured", "trace_too_large", "trace_unreadable", "verification_interrupted"]
     assert snapshot["client_disconnect_not_exercised"] == [["inconclusive"], {"unexercised": "list[str]"}, {}, {
         "unexercised": ["client_disconnect", "followup"]}]
-    assert snapshot["context_preparation_unavailable"][3] == {"calibration_code": [
-        "context_window_exceeded", "input_sizing_unavailable"]}
+    assert snapshot["context_preparation_unavailable"][3] == {
+        "calibration_code": "response_evaluation.CONTEXT_PREPARATION_FAILURE_CODES"}
+    calibration_codes = rc.VERDICT_REASONS["context_preparation_unavailable"].values["calibration_code"]
+    assert rc._allowed(calibration_codes) == {"context_window_exceeded", "input_sizing_unavailable"}
     assert snapshot["baseline_regression"] == [["fail"], {
         "metric_regressions": "int", "load_regressions": "int", "uncompared_reason_codes": "list[str]"},
         {"baseline_run_id": "str"}, {"uncompared_reason_codes": "BASELINE_REASON_CODES"}]

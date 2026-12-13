@@ -263,8 +263,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "configured_concurrency": "int", "evidenced_overlap": "int", "repeat_label": "str"},
         values={"repeat_label": REPEAT_LABELS}),
     "context_preparation_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"calibration_code": "str"},
-                                                  values={"calibration_code": frozenset({
-                                                      "context_window_exceeded", "input_sizing_unavailable"})}),
+                                                  values={"calibration_code":
+                                                          "response_evaluation.CONTEXT_PREPARATION_FAILURE_CODES"}),
     "context_rejected_below_limit": ReasonSpec(frozenset({FAIL}), required={"rejected_tokens": "int", "context_limit": "int"}),
     "near_limit_recall_missed": ReasonSpec(frozenset({FAIL}), required={"positions": "list[str]"},
                                            values={"positions": frozenset(CONTEXT_POSITIONS)}),
