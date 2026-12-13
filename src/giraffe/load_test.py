@@ -2017,14 +2017,18 @@ async def execute(run, target, client):
                     point["calibration_failure"] = next(
                         v["reason"] for v in cache.values() if v["status"] == "fail"
                     )
-                elif any(v["status"] in {"inconclusive", "unavailable"} for v in cache.values()):
+                elif any(v["status"] in {"inconclusive", states.TOKENIZER_CALIBRATION_UNAVAILABLE}
+                         for v in cache.values()):
                     point["input_not_calibrated"] = True
-                    point["preparation_reason"] = next(v["reason"] for v in cache.values() if v["status"] in {"inconclusive", "unavailable"})
+                    point["preparation_reason"] = next(
+                        v["reason"] for v in cache.values()
+                        if v["status"] in {"inconclusive", states.TOKENIZER_CALIBRATION_UNAVAILABLE}
+                    )
                 point["input_class_floors"] = {
                     variant: {size: value["input_tokens"] for (size, kind), value in cache.items()
-                              if kind == variant and value["status"] == "calibrated"
+                              if kind == variant and value["status"] == states.TOKENIZER_CALIBRATION_CALIBRATED
                               and value.get("token_count_scope") != "builtin_reference"
-                              and value["reason_code"] == "minimum_prompt_length"
+                              and value["reason_code"] == states.TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH
                               and value["input_tokens"] is not None}
                     for variant in ("short_answer", "long_output")
                 }

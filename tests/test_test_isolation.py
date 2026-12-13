@@ -182,3 +182,45 @@ def test_guard_keeps_a_teardown_failure_and_its_violations(pytester):
     """)
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines(["*Unrestored runner.LLMClient*", "*Undeclared state writes*", "*new_reason*"])
+
+
+def test_guard_attributes_undeclared_vote_error_to_judging_test(pytester):
+    # The subprocess runs in pytester's temporary directory. Stage its helper imports there.
+    tests_dir = Path(__file__).parent
+    pytester.makepyfile(
+        judging_helpers=(tests_dir / "test_judging.py").read_text(),
+        virtual_clock=(tests_dir / "virtual_clock.py").read_text(),
+    )
+    result = guarded_run(pytester, """
+        from giraffe import judging, states
+        from giraffe.scoring_facts import scoring_facts
+        from judging_helpers import configuration, fixture, record, response, transport
+        from virtual_clock import run_virtual
+
+        def test_invalid_vote_category(monkeypatch):
+            make_error = judging._error
+            monkeypatch.setattr(judging, "_error", lambda judge, category, observed_model=None:
+                                make_error(judge, "new_vote_error", observed_model))
+            clients = transport(monkeypatch, lambda request: response("invalid verdict"))
+            item = record()
+            summary = run_virtual(monkeypatch, judging.judge_records(configuration(), [item], [fixture()]))
+            assert summary["inconclusive_requests"] == summary["judge_calls_errors"] == 1
+            assert summary["scored_requests"] == 0 and summary["stop_reason"] is None
+            assert item.score is None and item.judgement.status == "inconclusive"
+            assert item.judgement.votes[0].error_category == "new_vote_error"
+            assert scoring_facts(item)["judge_errors"] == ["other"]
+            assert len(clients) == 1 and clients[0].is_closed
+
+        def test_later_judgement_is_clean(monkeypatch):
+            assert states.STRICT_VIOLATIONS == []
+            transport(monkeypatch, lambda request: response('{"verdict":true,"reason":"Equivalent."}'))
+            item = record()
+            summary = run_virtual(monkeypatch, judging.judge_records(configuration(), [item], [fixture()]))
+            assert summary["passed_requests"] == 1 and summary["judge_calls_errors"] == 0
+            assert item.score is True and item.judgement.status == "pass"
+    """)
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines([
+        "*ERROR at teardown of test_invalid_vote_category*",
+        "*Undeclared judge vote error reason: 'new_vote_error'*",
+    ])
