@@ -118,7 +118,7 @@ def test_v5_cancellation_counts_reasoning_generation(monkeypatch, separate):
         parts = [ev(reasoning="hm") if separate else ev("<think>hm"), .002,
                  ev(reasoning=" more") if separate else ev(" more"), .5, ev("answer"), ev(finish="stop"), DONE]
         install(monkeypatch, lambda payload: parts)
-        config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+        config = cfg(checks=["cancellation"], test_options={"cancellation": {"samples": 1, "cancel_after_chunks": 2}})
         spec = RequestSpec(fixture_id="cancel", scenario="client_cancel", check_ids=["cancellation"],
             messages=[], cancel_after_chunks=2)
         from giraffe.client import LLMClient
@@ -145,12 +145,28 @@ def cancellation_records(cancel=None):
 
 
 def test_v5_generation_evidence_must_precede_cancellation():
-    config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+    config = cfg(checks=["cancellation"], test_options={"cancellation": {"samples": 1, "cancel_after_chunks": 2}})
     run = runner._Run(config, None, None)
     run.records = cancellation_records()
     run.records[0].first_reasoning_ms = 4
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
     assert result.status == "inconclusive"
+    assert result.metrics["mechanism_cause"] == "not_exercised"
+
+
+def test_cancellation_missing_a_planned_followup_is_inconclusive():
+    config = cfg(checks=["cancellation"], test_options={"cancellation": {"samples": 2, "cancel_after_chunks": 2}})
+    run = runner._Run(config, None, None)
+    run.records = cancellation_records()
+    result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
+    assert result.status == "inconclusive"
+    assert result.metrics["reason_code"] == "unfinished"
+    followup = result.metrics["cancellation_results"]["followup"]
+    assert followup["status"] == "inconclusive"
+    assert followup["label"] == "Some follow-ups not completed, copy score passed"
+    assert followup["facts"] == ["client_unsent"]
+    assert "1 of 2 client follow-ups were not sent" in followup["summary"]
+    assert followup["replies_received"] == followup["replies_attempted"] == 1
 
 
 @pytest.mark.parametrize("separate", [False, True])
@@ -275,7 +291,7 @@ def test_v11_zero_reasoning_tokens_are_unknown_with_reasoning(monkeypatch, separ
 
 @pytest.mark.parametrize("usage, expected", [(3, "fail"), (8, "pass"), (9, "fail")])
 def test_v12_budget_caps_still_require_consistent_usage(usage, expected):
-    config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+    config = cfg(checks=["cancellation"], test_options={"cancellation": {"samples": 1, "cancel_after_chunks": 2}})
     run = runner._Run(config, None, None)
     cap = record("cap", scenario="limits", fixture_id="limits.output_cap.v1", check_ids=["cancellation"],
         valid=False, output="", reasoning="thinking", finish_reason="length", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",
