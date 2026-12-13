@@ -347,7 +347,18 @@ def test_cancellation_recovery_and_load_keep_order_and_evidence_scope(monkeypatc
             ("service", name) for name, count in ordered_counts.items() for _ in range(count)
         ]
         assert {row["condition_id"]: row["started"] for row in report.conditions} == ordered_counts
-        assert check(report, "cancellation").status == "pass"
+        cancellation = check(report, "cancellation")
+        sections = cancellation.metrics["cancellation_results"]
+        assert (cancellation.status, cancellation.metrics["mechanism_cause"]) == (
+            "inconclusive", "server_runtime_undeclared",
+        )
+        assert {name: section["status"] for name, section in sections.items()} == {
+            "client_cancelled": "pass", "output_limits": "pass", "followup": "pass",
+            "server_stopped": "inconclusive", "answer": "pass",
+        }
+        server_stop = sections["server_stopped"]
+        assert (server_stop["reason"], server_stop["attempted"]) == ("runtime_undeclared", 0)
+        assert not any(record.scenario.startswith("backend_cancel") for record in report.requests)
 
         warm_ids = [r.id for r in report.requests if r.scenario == "warm"]
         assert [r.id for r in first_answer_records(report.requests)] == warm_ids

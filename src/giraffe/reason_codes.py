@@ -208,8 +208,9 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "unfinished": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"no_records": "bool"}),
     "no_applicable_requests_completed": ReasonSpec(frozenset({INCONCLUSIVE})),
     "reasoning_budget_exhausted": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
-        "count": "int", "fixture": "str", "phase": "str"}, values={"fixture": frozenset({"followup", "stop"}),
-                                                                  "phase": WINDOW_PHASES | {"baseline", "sustained"}}),
+        "count": "int", "fixture": "str", "phase": "str"}, values={
+        "fixture": frozenset({"followup", "generation", "reference", "stop"}),
+        "phase": WINDOW_PHASES | {"baseline", "sustained"}}),
     "rate_limited": ReasonSpec(frozenset({INCONCLUSIVE}), required={"rate_limited": "int"}),
     "error_rate_exceeded": ReasonSpec(frozenset({FAIL}), optional={
         "error_rate": "float", "max_error_rate": "float", "phase": "str", "rate_limited": "int"},
@@ -291,10 +292,10 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "baseline_ms": "float", "followup_ms": "float", "threshold_ms": "float"}),
     "no_baseline_compare": ReasonSpec(frozenset({INCONCLUSIVE})),
     "no_stream": ReasonSpec(frozenset({INCONCLUSIVE})),
-    "backend_failed": ReasonSpec(frozenset({FAIL})),
-    # Set where backend_cancellation decides it; B only for the three runtime/host causes (runtime_unconfirmed,
-    # runtime_unrecognized, target_not_same_host). The open-failure causes come from TraceUnusable.cause.
-    "backend_unverified": ReasonSpec(frozenset({INCONCLUSIVE, BLOCKED}), required={"backend_cause": "str"},
+    "cap_not_run": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "followup_not_run": ReasonSpec(frozenset({INCONCLUSIVE})),
+    # The open-failure causes come from TraceUnusable.cause.
+    "backend_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"backend_cause": "str"},
                                      optional={"runtime": "str"}, values={
         "backend_cause": frozenset({"trace_not_configured", "runtime_unsupported", "runtime_unconfirmed",
                                     "runtime_unrecognized", "target_not_same_host", "trace_unreadable",
@@ -323,8 +324,9 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
 # A value is a code, or ``(code, fixed params)``.
-# The cancellation and recovery ladders' ``facts`` codes (runner._checks), in sentence order.
+# The cancellation and recovery ladders' ``facts`` codes, in sentence order.
 CANCELLATION_FACT_REASONS = {
+    "server_failed": "server_stop_failed",
     "output_cap": "output_cap_exceeded",
     "stop_ignored": "stop_ignored",
     "limit_requests_failed": ("requests_failed", {"phase": "output_limit"}),

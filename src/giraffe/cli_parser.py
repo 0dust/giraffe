@@ -11,6 +11,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -75,6 +76,16 @@ class ArgumentParser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def local_state_file(value: str) -> Path:
+    # Check the raw argument before Path normalizes URL and UNC separators.
+    path = Path(value)
+    if not value.strip() or value.replace("\\", "/").startswith("//") or (
+        not path.drive and re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", value.lstrip())
+    ):
+        raise argparse.ArgumentTypeError("provide a local file path without a URL scheme or network share")
+    return path
+
+
 def nonnegative(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -125,6 +136,18 @@ def parser() -> argparse.ArgumentParser:
     app.add_argument("--version", action="version", version=__version__)
     commands = app.add_subparsers(dest="command", required=True)
     commands.add_parser("describe", help="Print checks, defaults and the full configuration schema as JSON")
+    idle = commands.add_parser("idle-unload", help="Observe idle unloading without contacting the service",
+                               description="Read live local snapshots of an already loaded model. "
+                                           "Both times count from the last completed request.")
+    idle.add_argument("--state-file", type=local_state_file, required=True, metavar="PATH",
+                      help="Local JSON snapshot refreshed by the model controller")
+    idle.add_argument("--model", required=True, help="Exact model identifier in the snapshot")
+    idle.add_argument("--idle-timeout", type=int, required=True, metavar="SECONDS",
+                      help="Expected idle timeout in whole seconds (at least 1)")
+    idle.add_argument("--observe-for", type=int, required=True, metavar="SECONDS",
+                      help="End of the idle window, later than the timeout and at most 86400 seconds")
+    idle.add_argument("--min-release-bytes", type=int, metavar="BYTES",
+                      help="Also require a drop of at least this many process GPU bytes")
     score = commands.add_parser("score-reply", help="Measure token score drift for a fixed reply on vLLM",
                                 description="Replay a fixed continuation on a baseline and optional candidate vLLM target.")
     score.add_argument("--config", required=True, type=Path,
@@ -348,7 +371,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     experiment.add_argument("--pair", required=True, action="append", nargs=3,
                             metavar=("ORDER", "A_REPORT", "B_REPORT"),
                             help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
-    for command in (score, recheck, experiment):
+    for command in (idle, score, recheck, experiment):
         command.add_argument("--output-format", choices=["text", "json"], default="text",
                              help="Result format on stdout")
         command.add_argument("--json", action="store_const", const="json", dest="output_format",

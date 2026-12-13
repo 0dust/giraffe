@@ -455,7 +455,16 @@ is inconclusive; an emitted marker or suffix fails. Output caps check reported t
 usage when available, including consistency with `finish_reason: length`; a length
 finish reason also provides cap evidence when usage is absent. Follow-up requests
 check continued inference. Client disconnect still does not prove backend work
-stopped; the optional log/trace verification supplies separate evidence.
+stopped, so server stop is always checked separately; see
+[Running](running.md#server-stop-evidence).
+
+Results report five parts, each pass, fail or inconclusive with a reason: client
+cancelled, output cap and stop sequence, follow-up, server stopped, and answer.
+The overall verdict fails when any part fails. Otherwise it is inconclusive when any part
+is, including server stopped alone; the next step names what would let server stop be
+confirmed. One exception: without streaming (`stream: false` or `--no-stream`) nothing can
+be cancelled, so a failed answer part leaves the overall verdict inconclusive; a failed
+output limit or follow-up still fails it.
 
 Built-in correctness and JSON with effective check concurrency above one require
 observed overlap of at least two scored requests; otherwise they are inconclusive
@@ -602,13 +611,15 @@ generation pace, while their saved timing and total usage remain readable.
 Conversation fixtures, modes, generation options, schedules and seeds contribute
 to the workload fixture hash in the manifest, together with explicit versions in
 `src/giraffe/workload_versions.py`. The keys are `prefix`, `consistency`, `tools`,
-`fixed_sessions`, `session_plan`, `multi_user`, `gateway_access`, `gateway_policy`,
-`scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
+`cancellation`, `fixed_sessions`, `session_plan`, `multi_user`, `gateway_access`,
+`gateway_policy`, `scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
 version when server-visible requests or schedules change; source formatting does
 not affect identity. Each request builder has its own key. `prefix` covers Prefix
 requests; `consistency` covers ordinary Answer consistency, while its logprob path
 uses only `logprob`. `tools` covers single-response tool requests, including forced
 diagnostics; conversation-only tool checks use only `tool_conversations`.
+`cancellation` covers the Cancellation request workload. Its fingerprint also
+records the eligible target names and runtimes for server-stop probes.
 `multi_user` covers population assignment, execution windows and ordered arrival
 (and burst/recovery) offers, plus generated per-user requests. Every selected
 Multi-user run includes it, including conversations that share the population

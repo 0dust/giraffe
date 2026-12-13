@@ -23,7 +23,7 @@ import httpx
 
 from giraffe import clock
 
-from . import __version__, request_engine, states
+from . import __version__, host_memory, request_engine, states
 from . import reason_codes as rc
 from .answer_evaluation import (
     answer_overlap,
@@ -36,6 +36,7 @@ from .answer_evaluation import (
 )
 from .check_catalog import CHECK_CATALOG
 from .check_finalization import (
+    apply_cancellation_unfinished,
     apply_client_errors,
     apply_interruptions,
     apply_preparation_blockers,
@@ -45,6 +46,8 @@ from .check_verdicts import (
     access_remedy,
     answer_failures,
     answer_remedy,
+    cancellation_inconclusive_remedy,
+    cancellation_section_prefix,
     concurrency_caveat,
     load_pass,
     mechanism_remedy,
@@ -170,6 +173,14 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
     if "consistency" in config.checks and config.consistency and config.consistency.logprobs is None:
         versions["consistency"] = WORKLOAD_VERSIONS["consistency"]
     workload_identity = {"workload_versions": versions, "settings": workload_settings}
+    if "cancellation" in config.checks:
+        from .cancellation_recipe import probe_runtime
+
+        versions["cancellation"] = WORKLOAD_VERSIONS["cancellation"]
+        workload_identity["server_stop_targets"] = {
+            target.name: runtime for target in config.targets
+            if (runtime := probe_runtime(config, target)) is not None
+        }
     conversations = []
     if "sessions" in config.checks and config.sessions:
         conversations.append(config.sessions)
@@ -379,9 +390,8 @@ class _Run:
         self.memory_limit_reason = None
         self.endpoint_abort_reasons = {}
         self.client_error_reasons = {}
-        # Keep typed setup and backend causes alongside their observations.
+        # Store the restart cause alongside its observation.
         self.restart_reasons = {}
-        self.backend_cancellation_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -404,6 +414,9 @@ class _Run:
         self.max_lag_ms = 0.0
         self.timing_health = TimingHealth(self.start)
         self.inflight = _InflightPeaks()
+        self.host_tracker = None
+        self.host_requests_cut_by_cancellation = Counter()
+        self.suite_cancel_requested = None
         self.conditions = {}
         from .conditions import planned_conditions
         self.planned_condition_ids = {(row["target"], row["condition_id"])
@@ -453,6 +466,11 @@ class _Run:
         self.stop_cause = cause
         self.stop_cause_sink(asdict(cause))
         return True
+
+    def externally_cut_host_requests(self) -> dict[str, int]:
+        if self.stop_cause is not None and self.stop_cause.kind == states.STOP_KIND_CANCELLED:
+            return self.host_requests_cut_by_cancellation
+        return {}
 
     def _publish_request_counts(self):
         return request_engine.publish_request_counts(self)
@@ -1593,10 +1611,11 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 [r for r in all_records if r.scenario == "client_deadline"],
                 metrics, stream=config.stream,
                 cancel_after_chunks=run.config.effective_check("cancellation")["cancel_after_chunks"],
+                planned_samples=config.samples,
                 backend=observations.get("backend_cancellation", {
-                    "status": "unverified", "summary": "Backend verification was not enabled."}),
+                    "reason": "not_run", "attempted": 0, "probes": []}),
                 deadline_probe_ms=observations.get("deadline_probe_ms"),
-                warm=warm, backend_reason=run.backend_cancellation_reasons.get(target.name),
+                warm=warm,
             )
         elif check_id == "recovery":
             from .stress_evaluation import evaluate_recovery
@@ -1610,7 +1629,12 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             pack, control_reasons = _pack_results(run, target)
             metrics["request_pack"] = pack
             status, summary, why = pack_verdict(status, summary, pack, why, control_reasons, stream=config.stream)
-        if status == "pass" and check_id in run.unfinished[target.name]:
+        unfinished = check_id in run.unfinished[target.name]
+        if check_id == "cancellation":
+            if unfinished and "cancellation_results" in metrics:
+                status, summary, why = apply_cancellation_unfinished(status, summary, metrics, why)
+            summary = cancellation_section_prefix(metrics) + summary
+        elif unfinished and status == "pass":
             status, summary, why = ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
                                     [rc.reason("unfinished")])
             metrics["reason_code"] = "unfinished"
@@ -1718,14 +1742,19 @@ def _deadline_remediation(config):
     return action
 
 
+def _suggested_budget(config, plan):
+    # Use the same per-target allowances as the preview, without making a bounded plan exact.
+    return plan.get("suggested_request_limit") or plan["required_request_limit"] or max(
+        plan["known_total"], (plan["conservative_requests_per_target"]
+                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+
+
 def _budget_remediation(config, check_id):
     if check_id == "load":
         return {"action": "set_limit", "limit": "max_duration", "clear": "max_requests"}
     from .planning import count_plan
     plan = count_plan(config)
-    planned = plan["required_request_limit"] or max(
-        plan["known_total"], (plan["conservative_requests_per_target"]
-                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+    planned = _suggested_budget(config, plan)
     if check_id == "gateway_attribution":
         planned = max(planned, plan.get("attribution_request_limit", 0))
     return {"action": "set_limit", "limit": "max_requests",
@@ -1748,9 +1777,7 @@ def _budget_guidance(config, check_id=None):
     if check_id == "load":
         return ("Allow the configured Load test sending windows, local preparation, and outstanding request timeouts; "
                 "set the request limit (Maximum requests) using observed throughput. Duration-based requests have no fixed count.")
-    planned = plan["required_request_limit"] or max(
-        plan["known_total"], (plan["conservative_requests_per_target"]
-                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+    planned = _suggested_budget(config, plan)
     amount = f"to at least {max(planned, config.max_requests + 1)}"
     return (f"Raise max_requests (or --max-requests) {amount}, "
             f"or select fewer checks. The plan has {plan['known_total']} known planned requests; adaptive traffic may need more.")
@@ -1912,6 +1939,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
                 summary += difference
 
     samples = max(2, config.samples, limits.min_samples)
+    cancellation = metrics.get("cancellation_results") or {}
+    followup_stage = cancellation.get("followup", {}).get("backend_stage")
     if check.id == "gpu":
         # GPU samples are exporter readings, never scored completion answers.
         remedy = ("configure a reachable GPU metrics exporter with fresh per-device samples "
@@ -1919,11 +1948,16 @@ def _verdict_summary(check, config, records, budget, engine=None):
                   "inspect reported device errors before rerunning")
     elif check.status == "fail" and metrics.get("answer_verdict"):
         verdict = metrics["answer_verdict"]
-        remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"])
+        remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"],
+                                   cancellation.get("server_stopped"), followup_stage=followup_stage)
                   if verdict["kind"] == "mechanism"
                   else answer_remedy(check.id, verdict["kind"], metrics["answer_misses"], metrics["answer_failures"]))
     elif check.status == "fail" and check.id in {"cancellation", "recovery"} and metrics.get("mechanism_cause"):
-        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [])
+        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [],
+                                  cancellation.get("server_stopped"), followup_stage=followup_stage)
+    elif (check.id == "cancellation" and check.status == "inconclusive"
+          and (cancellation_remedy := cancellation_inconclusive_remedy(metrics))):
+        remedy = cancellation_remedy
     elif check.status == "fail" and metrics.get("concurrency_role") == "untested":
         remedy = ("compare the expected and received answers, then rerun with --simultaneous-limit 1 --default-concurrency 1 to see whether the "
                   "misses depend on concurrent load")
@@ -2060,10 +2094,15 @@ async def run_suite(config: RunConfig, *, progress: Callable[[dict], None] | Non
         finally:
             sampler.detach()
             if hasattr(sampler, "run"):
-                sampler.run.memory_sampling_done = True
-                control = getattr(sampler.run, "scale_down_control", None)
-                if control is not None and control.phase != "finished":
-                    control.set_phase("finished")
+                run = sampler.run
+                try:
+                    run.memory_sampling_done = True
+                    control = getattr(run, "scale_down_control", None)
+                    if control is not None and control.phase != "finished":
+                        control.set_phase("finished")
+                finally:
+                    if run.host_tracker is not None:
+                        await run.host_tracker.close()
 
 
 async def _stop_judging(evaluation, run):
@@ -2100,9 +2139,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     suite_task = asyncio.current_task()
     cancellations = suite_task.cancelling()
 
+    def suite_cancel_requested():
+        return suite_task.cancelling() > cancellations
+
     def absorb_outer_cancellation(exc):
         nonlocal outer_cancellation
-        if suite_task.cancelling() > cancellations:
+        if suite_cancel_requested():
             # Clear a lone cancellation while finishing the partial report.
             # Competing cancellation requests remain for the enclosing context
             # to distinguish an external stop from its own timeout cancellation.
@@ -2126,6 +2168,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                              "per-check request setting overrides are unsupported.")
     started_at, run_id = _now(), uuid.uuid4().hex
     run = _Run(config, progress, stop_event)
+    run.suite_cancel_requested = suite_cancel_requested
     for target, count in (preflight_counts or {}).items():
         for _ in range(count):
             run.note_sent(target, states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT)
@@ -2233,6 +2276,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                             task.cancel()
                     await asyncio.gather(*phase, return_exceptions=True)
 
+    run.host_tracker = host_memory.start(config.targets, run.start, interval=sampler.interval)
     tasks = ([asyncio.create_task(shared_then_gateway())] if defer_attribution or defer_policy or defer_access
              else start_targets(shared_target))
     monitor = asyncio.create_task(run.monitor(tasks))
@@ -2264,6 +2308,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         for target in config.targets:
             record_unstarted(run, target)
     inference_duration = clock.monotonic() - run.start
+    run.host_tracker.stop()  # judging and scoring are never credited
     sampler.set_phase("scoring")
     consume_samples()
     run.inference_finished = True
@@ -2366,6 +2411,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if "correctness" in config.checks:
             repeat = LOAD_PASS if "load" in config.checks else repeat_pass_label(config.effective_check("correctness")["concurrency"])
             warnings.append(pack_schedule_note(repeat))
+    host_memory.record(config, run.host_tracker, run.observations, run.records,
+                       externally_cut=run.externally_cut_host_requests())
     observations = {"resources": {
                         "sampled_peak_rss_bytes": dict(sampler.peaks),
                         "rss_at_start_bytes": run.rss_at_start_bytes,
