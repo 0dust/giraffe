@@ -148,10 +148,10 @@ These preserve the existing acceptance comparison independently of comparability
 ## Gateway policy qualification
 
 Where you see it: check `metrics.gateway_policy.qualification`, paired with the
-summary's `status` and the check verdict. These are final conclusions, not run phases.
+check status the gateway policy evaluator returns. These are final conclusions, not run phases.
 `GATEWAY_POLICY_QUALIFICATIONS` and `GATEWAY_POLICY_STATUSES` declare the complete pairs.
 
-| Value | Meaning | Terminal? | Status/verdict |
+| Value | Meaning | Terminal? | Check status |
 | --- | --- | --- | --- |
 | `unverified` | Evidence or window assumptions cannot establish enforcement. | Yes | `inconclusive` |
 | `unavailable` | Policy is absent or the selected capability is unsupported. | Yes | `inconclusive` |
@@ -167,6 +167,9 @@ qualifications remain required. Reasons and `interpretation` are prose, not enum
 `identities_distinct` and `response_cache_hit_reported` are booleans, not qualifications.
 There is no additional summary vocabulary: `settings` retains declared configuration,
 `users` retains counts and evidence, and `stop_reason` retains its original reason text.
+Run-level blockers in `check_finalization.py` apply afterwards: a client setup error makes a
+non-failing check `blocked`, and an interruption makes a passing check `inconclusive`.
+They change the final check verdict, not the qualification.
 
 ## Gateway access observation
 
@@ -175,7 +178,7 @@ declares the policy-side `expected` values `allow` and `deny`.
 `GATEWAY_ACCESS_OBSERVATIONS` declares the observed decisions.
 `GATEWAY_ACCESS_CASE_STATUSES` maps observed decision to expected decision to status.
 
-| Value | Meaning | Terminal? | Status/verdict |
+| Value | Meaning | Terminal? | Case status |
 | --- | --- | --- | --- |
 | `allow` | Qualified assistant completion, refusal, or metered reasoning completion. | Yes | `pass` for expected `allow`; otherwise `fail` |
 | `deny` | Recognized gateway authentication or model-access denial. | Yes | `pass` for expected `deny`; otherwise `fail` |
@@ -183,7 +186,7 @@ declares the policy-side `expected` values `allow` and `deny`.
 
 `denial_kind()` has a separate `GATEWAY_ACCESS_DENIAL_KINDS` vocabulary:
 
-| Value | Meaning | Terminal? | Status/verdict |
+| Value | Meaning | Terminal? | Effect |
 | --- | --- | --- | --- |
 | `unknown` | The response does not prove a supported denial. | Yes | Does not establish `deny` |
 | `authentication` | Recognized LiteLLM HTTP 401 authentication denial. | Yes | Establishes `deny` with matching request evidence |
@@ -217,8 +220,11 @@ independently determine a verdict. The observation/expectation table above does.
 Rows retain their original decisions and reasons; aggregation does not fold them.
 Any failed case makes the check fail. A pass requires both expected `allow` and
 expected `deny`, with every case verified; otherwise the check is inconclusive.
-A preparation failure downgrades a would-be check pass. The summary's `qualification`
-is explanatory prose, independent of gateway policy qualification above.
+A preparation failure downgrades a would-be check pass. Run-level blockers in
+`check_finalization.py` apply afterwards: a client setup error makes a non-failing check
+`blocked`, and an interruption makes a passing check `inconclusive`. They change the final
+check verdict, not the case rows. The summary's `qualification` is explanatory prose,
+independent of gateway policy qualification above.
 
 ## Traffic offer outcomes
 
