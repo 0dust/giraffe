@@ -515,22 +515,6 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         if current != old:
             setting_reason(f"Run setting {key} differs.", "setting_differs", key,
                            current, old)
-    if any(config.get("test_options", {}).get("cancellation", {}).get("backend_verification") == "required"
-           for config in (current_config, old_config)):
-        # Only graded targets have a verdict definition. A blocked check can still have request evidence.
-        def cancellation_grading(check):
-            results = check.metrics.get("cancellation_results")
-            return "followup" in results if results else None
-
-        current_grading, old_grading = (
-            {check.target: cancellation_grading(check) for check in run.checks if check.id == "cancellation"}
-            for run in (report, baseline))
-        if (current_grading.keys() != old_grading.keys() or
-                any((grade is None) != (old_grading[target] is None) for target, grade in current_grading.items())):
-            setting_reason("Cancellation grading is missing for one or more targets. Rerun the affected checks.",
-                           "cancellation_grading_differs")
-        elif current_grading != old_grading:
-            setting_reason("Cancellation verdict definitions differ; rerun the baseline with separate server-stop and follow-up grading.", "cancellation_grading_differs")
     key = "test_options"
     # Saved drafts and explicit defaults do not change executed work.
     if not ("effective_checks" in current_manifest and "effective_checks" in old_manifest) and (
@@ -2231,6 +2215,33 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
     return rows
 
 
+def _requires_cancellation_grading(run: RunReport) -> bool:
+    config = run.manifest.get("config", {})
+    if "cancellation" not in config.get("checks", []):
+        return False
+    for recorded in (run.manifest.get("effective_checks"), config.get("test_options")):
+        settings = recorded.get("cancellation") if isinstance(recorded, dict) else None
+        if isinstance(settings, dict) and "backend_verification" in settings:
+            return settings["backend_verification"] == "required"
+    return False
+
+
+def _cancellation_grading(run: RunReport, target: str) -> str | None:
+    check = next((check for check in run.checks if check.id == "cancellation" and check.target == target), None)
+    results = check.metrics.get("cancellation_results") if check else None
+    if not isinstance(results, dict):
+        return None
+    rows = results.keys() & {"answer", "followup"}
+    if len(rows) != 1:
+        return None
+    grade, = rows
+    stop, answer = results.get("server_stopped"), results[grade]
+    if (isinstance(stop, dict) and stop.get("status") in (*states.CHECK_STATUSES, "unverified")
+            and isinstance(answer, dict) and answer.get("status") in states.CHECK_STATUSES):
+        return grade
+    return None
+
+
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
     from .gateway_policy import VERSION as POLICY_VERSION
@@ -2250,6 +2261,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         and not any(_uses_shared_request_options(cfg, check) for check in checks)
         for cfg in (config, old_config)
     )
+    requires_cancellation_grading = any(_requires_cancellation_grading(run) for run in (report, baseline))
     old_targets = {t["name"]: t for t in old_config.get("targets", [])}
     targets = config.get("targets", [])
     comparison: dict[str, Any] = {
@@ -2434,6 +2446,16 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             check.id for run in (report, baseline) for check in run.checks
             if check.target == name and not check.required
         }
+        cancellation_reason = None
+        cancellation_side = None
+        if requires_cancellation_grading and "cancellation" not in non_verdict_checks:
+            current_grade, old_grade = (_cancellation_grading(run, name) for run in (report, baseline))
+            if current_grade is None or old_grade is None:
+                cancellation_reason = "Cancellation grading is missing or invalid. Rerun the affected cancellation checks."
+                cancellation_side = _missing_side(current_grade, old_grade)
+            elif current_grade != old_grade:
+                cancellation_reason = ("Cancellation verdict definitions differ. Rerun the baseline with separate "
+                                       "server-stop and follow-up grading.")
         load_tests = (_compare_load_tests(report, baseline, name, target_reasons)
                       if "load" not in non_verdict_checks else None)
         load_exclusions = []
@@ -2456,7 +2478,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             for check, scenario in sorted(set(current_groups) | set(old_groups)):
                 if check == "gateway_policy":
                     continue
-                if check in non_verdict_checks:
+                if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
                     continue
                 current_records = current_groups.get((check, scenario), [])
                 old_records = old_groups.get((check, scenario), [])
@@ -2665,6 +2687,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                     for key in ("user_id", "population", "profile", "window_id", "role", "trigger", "heavy_profile", "cohort")})
                         row["timing_origin"] = "user_ready"
                     rows.append(row)
+        if cancellation_reason:
+            _comparison_reason(target_reasons, target_details, cancellation_reason,
+                               "cancellation_grading_differs", side=cancellation_side)
         target_reasons.extend(user_reasons)
         for text in dict.fromkeys(slot_changes.values()):
             _comparison_reason(target_reasons, target_details, text, "user_slots_differs")

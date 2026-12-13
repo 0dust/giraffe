@@ -721,38 +721,66 @@ def test_legacy_rate_reports_are_incomparable_with_new_generation_metrics():
     assert "Report schema versions differ." in result.baseline["targets"][0]["reasons"]
 
 
-@pytest.mark.parametrize("verification", ["required", "off"])
+@pytest.mark.parametrize("verification", ["required", "effective_required", "off"])
 @pytest.mark.parametrize("current_row,previous_row", [
     ("followup", "answer"), (None, "answer"), ("followup", None),
+    (None, None), ("invalid", "followup"), ("absent", "absent"),
     ("answer", "answer"), ("followup", "followup"),
 ])
 def test_cancellation_comparison_requires_matching_grading(verification, current_row, previous_row):
     current, previous = make_report(), make_report("baseline")
     for report, row in ((current, current_row), (previous, previous_row)):
-        report.manifest["config"]["checks"] = ["cancellation"]
-        report.manifest["config"]["test_options"] = {"cancellation": {"backend_verification": verification}}
-        for record in report.requests:
-            record.scenario = "cancellation_probe"
-            record.check_ids = ["cancellation"]
-        # A client error during teardown can block grading after the requests have been recorded.
-        check = CheckResult(id="cancellation", target="local", title="Limits and cancellation",
-                            status="pass" if row else "blocked", summary="Recorded evidence" if row else "Client error",
-                            evidence_ids=[record.id for record in report.requests])
-        if row:
-            check.metrics["cancellation_results"] = {"server_stopped": {"status": "pass"}, row: {"status": "pass"}}
-        report.checks = [check]
+        config = report.manifest["config"]
+        config["checks"] = ["correctness", "cancellation"]
+        config["targets"].append({**config["targets"][0], "name": "peer"})
+        if verification == "effective_required":
+            resolved = RunConfig.model_validate(config)
+            report.manifest["effective_checks"] = {
+                check: resolved.effective_check(check) for check in resolved.checks
+            }
+            report.manifest["effective_checks"]["cancellation"]["backend_verification"] = "required"
+        else:
+            config["test_options"] = {"cancellation": {"backend_verification": verification}}
+        for target, grade in (("local", row), ("peer", "followup")):
+            records = [record.model_copy(update={
+                "target": target, "id": f"{record.id}-{target}-cancel",
+                "scenario": "cancellation_probe", "check_ids": ["cancellation"],
+            }) for record in report.requests if record.scenario == "warm"]
+            report.requests.extend(records)
+            if grade == "absent":
+                continue
+            # Teardown can block the check after its requests have been recorded.
+            check = CheckResult(id="cancellation", target=target, title="Limits and cancellation",
+                                status="pass" if grade else "blocked",
+                                summary="Recorded evidence" if grade else "Client error",
+                                evidence_ids=[record.id for record in records])
+            if grade == "invalid":
+                check.metrics["cancellation_results"] = {"server_stopped": {"status": "pass"}, "followup": None}
+            elif grade:
+                check.metrics["cancellation_results"] = {
+                    "server_stopped": {"status": "pass"}, grade: {"status": "pass"},
+                }
+            report.checks.append(check)
+
     result = compare_baseline(current, previous)
-    if verification == "off" or current_row == previous_row:
+    target, peer = result.baseline["targets"]
+    assert peer["status"] == "pass"
+    assert any(row["check"] == "cancellation" and row["status"] == "pass" for row in peer["comparisons"])
+    assert all(detail["code"] != "cancellation_grading_differs" for detail in peer["reason_details"])
+    assert any(row["check"] == "correctness" and row["metric"] == "correctness_rate"
+               and row["status"] == "pass" for row in target["comparisons"])
+    same_grading = current_row == previous_row and current_row in {"answer", "followup"}
+    if verification == "off" or same_grading:
         assert baseline_check(result).status == "pass"
+        assert any(row["check"] == "cancellation" and row["status"] == "pass" for row in target["comparisons"])
         return
     assert baseline_check(result).status == "inconclusive"
-    target = result.baseline["targets"][0]
-    assert not target["comparisons"]
+    assert all(row["check"] != "cancellation" for row in target["comparisons"])
     reason, = (detail for detail in target["reason_details"] if detail["code"] == "cancellation_grading_differs")
-    if None in (current_row, previous_row):
-        assert "Cancellation grading is missing" in reason["text"]
-    else:
+    if {current_row, previous_row} == {"answer", "followup"}:
         assert "Cancellation verdict definitions differ" in reason["text"] and "follow-up grading" in reason["text"]
+    else:
+        assert "Cancellation grading is missing" in reason["text"]
 
 
 @pytest.mark.parametrize("change,expected", [
