@@ -457,6 +457,11 @@ class _Run:
         self.stop_cause_sink(asdict(cause))
         return True
 
+    def externally_cut_host_requests(self) -> dict[str, int]:
+        if self.stop_cause is not None and self.stop_cause.kind == states.STOP_KIND_CANCELLED:
+            return self.host_requests_cut_by_cancellation
+        return {}
+
     def _publish_request_counts(self):
         return request_engine.publish_request_counts(self)
 
@@ -2380,9 +2385,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if "correctness" in config.checks:
             repeat = LOAD_PASS if "load" in config.checks else repeat_pass_label(config.effective_check("correctness")["concurrency"])
             warnings.append(pack_schedule_note(repeat))
-    externally_cut = (run.host_requests_cut_by_cancellation if run.stop_cause is not None
-                      and run.stop_cause.kind == states.STOP_KIND_CANCELLED else {})
-    host_memory.record(config, run.host_tracker, run.observations, run.records, externally_cut=externally_cut)
+    host_memory.record(config, run.host_tracker, run.observations, run.records,
+                       externally_cut=run.externally_cut_host_requests())
     observations = {"resources": {
                         "sampled_peak_rss_bytes": dict(sampler.peaks),
                         "rss_at_start_bytes": run.rss_at_start_bytes,
