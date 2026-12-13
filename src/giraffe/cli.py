@@ -620,6 +620,27 @@ def _main(argv: list[str] | None = None) -> int:
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
+        if args.command == "score-reply":
+            from giraffe.measurement_text import reply_plan_lines, reply_score_lines
+            from giraffe.reply_scoring import ScoreConfig, score_plan, score_reply
+            from giraffe.terminal_summary import Terminal
+
+            validation_input = load_configuration(args.config, preserve_json_text=True)
+            scoring = ScoreConfig.model_validate(validation_input)
+            if args.preview:
+                plan = score_plan(scoring)
+                if json_output:
+                    emit("preview", 0, request_plan=plan)
+                else:
+                    print(Terminal(sys.stdout).render(reply_plan_lines(plan)))
+                return 0
+            result = asyncio.run(score_reply(scoring))
+            exit_code = 0 if result["status"] == "measured" else states.EXIT_CODES["inconclusive"]
+            if json_output:
+                emit(result["status"], exit_code, report=result)
+            else:
+                print(Terminal(sys.stdout).render(reply_score_lines(result)))
+            return exit_code
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,
