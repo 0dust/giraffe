@@ -10,6 +10,7 @@ from .stats import distribution, percentile
 from .timing import configured_metrics, qualify, threshold
 
 
+WINDOW_TOLERANCE_MS = 1e-3
 _RATE_NAMES = ("completed_requests_per_second", "aggregate_output_tokens_per_second",
                "correct_work_per_second")
 _TIMING_LIMITS = {
@@ -56,9 +57,30 @@ def _members_match(ids, rows):
     return len(ids) == len(rows) == len(row_ids) and set(ids) == row_ids
 
 
-def _timestamps_consistent(start, end, sending, observation, rows):
+def _arrival_consistent(row, duration_ms):
+    # Arrival clocks include dispatch delay and start at the scheduled offset.
+    offset = row.scheduled_offset_ms
+    if offset is not None and _number(offset) is None:
+        return False
+    lag = row.dispatch_lag_ms
+    if lag is not None and _number(lag) is None:
+        return False
+    for arrival, transport in ((row.arrival_elapsed_ms, row.elapsed_ms),
+                               (row.arrival_first_output_ms, row.first_output_ms)):
+        if arrival is None:
+            continue
+        if _number(arrival) is None or (offset or 0) + arrival > duration_ms + WINDOW_TOLERANCE_MS:
+            return False
+        if lag is not None and transport is not None and not math.isclose(
+                arrival, lag + transport, rel_tol=0, abs_tol=WINDOW_TOLERANCE_MS):
+            return False
+    return (row.arrival_first_output_ms is None or row.arrival_elapsed_ms is None
+            or row.arrival_first_output_ms <= row.arrival_elapsed_ms + WINDOW_TOLERANCE_MS)
+
+
+def _timestamps_consistent(start, end, sending, observation, rows, *, arrival):
     # The writer stores run-relative timestamps in ms and durations in seconds.
-    tolerance_ms = 1e-3
+    tolerance_ms = WINDOW_TOLERANCE_MS
     if start is None and end is not None:
         start = end - sending * 1000
         if start < -tolerance_ms:
@@ -69,6 +91,8 @@ def _timestamps_consistent(start, end, sending, observation, rows):
 
     duration_ms = observation * 1000
     for row in rows or ():
+        if arrival and not _arrival_consistent(row, duration_ms):
+            return False
         if start is not None and row.completed_ms is not None:
             if not start - tolerance_ms <= row.completed_ms <= start + duration_ms + tolerance_ms:
                 return False
@@ -97,7 +121,7 @@ def _window(point, rows):
              or recorded_drain is not None and math.isclose(drain, recorded_drain, abs_tol=1e-6))
         and (point.get("sending_start_ms") is None or start is not None)
         and (point.get("sending_end_ms") is None or end is not None)
-        and _timestamps_consistent(start, end, sending, observation, rows)
+        and _timestamps_consistent(start, end, sending, observation, rows, arrival=point.get("pattern") != "concurrent")
     )
     # All terminal requests take time, but only completed transports count toward throughput.
     completed = [row for row in rows if row.status == "completed"] if rows is not None else None

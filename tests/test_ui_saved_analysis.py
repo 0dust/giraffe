@@ -248,8 +248,11 @@ def test_deployment_comparison_preserves_safe_values_and_source_for_each_side():
     run_render_checks(r"""
 const output=document.createElement('div');
 output.innerHTML=experimentDeployment({
-  fields:[{field:'serving.max_num_seqs',change:'changed',baseline:{reported:{value:8}},current:{reported:{value:16}}}],
+  fields:[{field:'serving.max_num_seqs',change:'changed',baseline:{reported:{value:8}},current:{reported:{value:16}}},
+          {field:'serving.context_limit',change:'changed',baseline:{configured:{value:4096,status:'unverified'}},
+           current:{configured:{value:4096,status:'stale'}}}],
   launch_comparison:{settings:[
+    {flag:'--max-model-len',baseline:'4096',current:'8192',change:'changed'},
     {flag:'--max-num-seqs',source:'configured',baseline:8,current:16,change:'changed',intended:true},
     {flag:'--speculative-config',source:'declared',current:{method:'<draft>',num_speculative_tokens:3},change:'added'},
     {flag:'--speculative-config',source:'reported',baseline:{method:'ngram',num_speculative_tokens:1},change:'removed'},
@@ -258,6 +261,8 @@ output.innerHTML=experimentDeployment({
   ]},
 });
 assert.match(output.textContent,/Serving.max num seqs.*reported.*A 8 → B 16/i);
+assert.match(output.textContent,/Serving.context limit.*configured.*A 4096 \(unverified\) → B 4096 \(stale\)/i);
+assert.match(output.textContent,/--max-model-len.*A 4096 → B 8192/);
 assert.match(output.textContent,/--max-num-seqs.*configured.*A 8 → B 16.*intended change/);
 assert.match(output.textContent,/--speculative-config.*A not set → B <draft>, 3 speculative tokens/);
 assert.match(output.textContent,/--speculative-config.*A ngram, 1 speculative token → B not set/);

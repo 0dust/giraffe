@@ -14,7 +14,7 @@ from .analysis_wire import validate_experiment_side
 from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
 from .evidence import _has_non_finite
-from .load_observations import observe_load
+from .load_observations import WINDOW_TOLERANCE_MS, observe_load
 from .models import SHAPES, RunReport, known_request_counts, load_shape_label
 from .performance import SPEC_DECODE_ROWS
 from .reporting import (
@@ -141,6 +141,20 @@ def _endpoint_preflights(report, targets, identities):
     return [(identity, by_target[name]) for name, identity in identities.items() if by_target[name]]
 
 
+def _inference_headers(target):
+    # Compare references only. Never resolve credentials while reading a saved run.
+    headers = target["headers_env"]
+    key = target.get("api_key_env")
+    if not isinstance(headers, dict) or (key is not None and not isinstance(key, str)):
+        raise ValueError("Invalid inference header bindings")
+    bindings = {}
+    for name, ref in headers.items():
+        if not isinstance(name, str) or not name or name.lower() in bindings or not isinstance(ref, str) or not ref:
+            raise ValueError("Ambiguous inference header bindings")
+        bindings[name.lower()] = ref
+    return key, tuple(sorted(bindings.items()))
+
+
 def _same_endpoint_traffic(report, config, target, point_id, window):
     """Compare earlier preparation and concurrent work, excluding the point being measured."""
     def origin(url):
@@ -153,6 +167,7 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
 
     targets = {_mapping(item).get("name"): _mapping(item) for item in config.get("targets") or []}
     endpoint = origin(_recorded_url(targets[target].get("url")))
+    selected_headers = _inference_headers(targets[target])
     identities = {}
     for name, peer in targets.items():
         url = _recorded_url(peer.get("url"))
@@ -160,11 +175,17 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
         if endpoint is None or peer_endpoint is None:
             identities[name] = None
         elif peer_endpoint == endpoint:
-            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"))
+            headers = selected_headers if name == target else _inference_headers(peer)
+            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"), headers)
     preflights = _endpoint_preflights(report, targets, identities)
 
-    start, seconds = window["sending_start_ms"], window["observation_seconds"]
-    end = start + seconds * 1000 if start is not None and seconds is not None else None
+    start, end = window["sending_start_ms"], window["sending_end_ms"]
+    if start is None or window["drain_seconds"] is None:
+        raise ValueError("Unknown observation window")
+    if end is None:
+        end = start + window["observation_seconds"] * 1000
+    else:
+        end += window["drain_seconds"] * 1000
     earlier, overlapping = [], Counter()
     for record in report.requests:
         if record.target not in identities or record.sent is False:
@@ -173,9 +194,9 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
         if record.target == target and point.get("point_id") == point_id:
             continue
         dispatch, completion = record.dispatch_ms, record.completed_ms
-        if end is None or dispatch is None or not math.isfinite(dispatch):
+        if dispatch is None or not math.isfinite(dispatch):
             raise ValueError("Unknown dispatch time")
-        if dispatch >= end:
+        if dispatch >= end - WINDOW_TOLERANCE_MS:
             continue
         identity = identities[record.target]
         if identity is None or record.sent is None:
@@ -191,12 +212,12 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
             evidence_fields = tuple(record.workload.get("evidence_fields") or ())
         work = (identity, record.scenario, load, record.fixture_id, record.input_chars,
                 record.requested_max_tokens, timeout, record.stream, evidence_fields)
-        if completion is not None and completion <= start:
+        if completion is not None and completion <= start + WINDOW_TOLERANCE_MS:
             earlier.append((dispatch, completion, work))
         else:
             overlapping[work] += 1
 
-    return preflights, (earlier, overlapping)
+    return selected_headers, preflights, (earlier, overlapping)
 
 
 def _dispatch_times(rows):
@@ -380,14 +401,18 @@ def _compare_pair(order, a, b, target, point_id):
         if a_obs.get("criteria") != b_obs.get("criteria"):
             reasons.append("The selected Load acceptance criteria differ.")
         try:
-            probes_a, traffic_a = _same_endpoint_traffic(a_report, config_a, target, point_id, a_obs["window"])
-            probes_b, traffic_b = _same_endpoint_traffic(b_report, config_b, target, point_id, b_obs["window"])
+            headers_a, probes_a, traffic_a = _same_endpoint_traffic(
+                a_report, config_a, target, point_id, a_obs["window"])
+            headers_b, probes_b, traffic_b = _same_endpoint_traffic(
+                b_report, config_b, target, point_id, b_obs["window"])
             same_traffic = _traffic_matches(traffic_a, traffic_b)
         except (KeyError, TypeError, ValueError, OverflowError):
             reasons.append("Traffic at the selected endpoint could not be established. "
                            "Rerun with complete request counts and timing evidence.")
         else:
-            if not same_traffic:
+            if headers_a != headers_b:
+                reasons.append("Inference header bindings differ for the selected target.")
+            elif not same_traffic:
                 reasons.append("Traffic at the selected endpoint differs before or during the Load window.")
             elif probes_a != probes_b:
                 reasons.append("Inference preflight traffic at the selected endpoint differs.")

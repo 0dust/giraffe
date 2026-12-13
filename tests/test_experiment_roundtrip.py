@@ -199,3 +199,43 @@ def test_scored_recipe_matches_repeated_runs_on_real_clock(save_recipe_report, c
     pair, = json.loads(capsys.readouterr().out)["pairs"]
     assert pair["status"] == "matched", pair["reasons"]
     assert pair["deltas"]["completed_requests_per_second"] is not None
+
+
+def test_adjacent_rate_windows_match_across_roundoff(save_recipe_report, capsys):
+    def configure(config):
+        config["load_test"]["patterns"]["rates"] = [2, 3, 4]
+        config["load_test"]["schedule"]["duration_seconds"] = 3
+        config["load_test"]["pass_criteria"]["min_valid_responses"] = 4
+
+    save_recipe_report("a", "off", configure)
+    save_recipe_report("b", "on", configure)
+    capsys.readouterr()
+    for rate in (2, 3, 4):
+        assert main(["experiment", "--target", "vllm", "--point",
+                     f"load_primary_combinations_short_short_constant_r{rate}",
+                     "--pair", "AB", "a", "b", "--json"]) == 0
+        pair, = json.loads(capsys.readouterr().out)["pairs"]
+        assert pair["status"] == "matched", (rate, pair["reasons"])
+        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-15)
+
+
+@pytest.mark.parametrize("skip_preflight", [False, True])
+def test_inference_header_binding_change_blocks_deltas(save_recipe_report, capsys, monkeypatch, skip_preflight):
+    def configure(config, ref):
+        config["targets"][0]["headers_env"] = {"X-Route": ref}
+        config["load_test"]["schedule"]["duration_seconds"] = 3
+        config["load_test"]["pass_criteria"]["min_valid_responses"] = 4
+
+    for name, ref in (("a", "ROUTE_A"), ("b", "ROUTE_B")):
+        monkeypatch.setenv(ref, f"PRIVATE_VALUE_{name}")
+        save_recipe_report(name, "off", lambda c: configure(c, ref), skip_preflight=skip_preflight)
+    capsys.readouterr()
+    assert main(["experiment", "--target", "vllm", "--point",
+                 "load_primary_combinations_short_short_constant_r2",
+                 "--pair", "AB", "a", "b", "--json"]) == 0
+    output = capsys.readouterr().out
+    pair, = json.loads(output)["pairs"]
+    assert pair["status"] == "invalid"
+    assert any("header" in issue.lower() for issue in pair["reasons"])
+    assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None
+    assert "PRIVATE_VALUE" not in output and "ROUTE_" not in output

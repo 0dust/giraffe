@@ -165,3 +165,35 @@ def test_partial_timestamps_only_bound_elapsed_without_inferring_a_completion(st
     window = observe(report)["window"]
     assert window["consistent"] is consistent
     assert window["completed_during_drain"] is window["completed_during_sending"] is None
+
+
+@pytest.mark.parametrize(("field", "value"), [
+    ("arrival_elapsed_ms", 4000),
+    ("arrival_first_output_ms", 4000),
+    ("arrival_elapsed_ms", 60),
+    ("arrival_first_output_ms", 30),
+])
+def test_arrival_clocks_must_agree_with_window_and_transport(tmp_path, field, value):
+    a, b = (_report(name, minute, pattern="constant", sending=3) for minute, name in enumerate(("a", "b")))
+    for run in (a, b):
+        for i, row in enumerate(run.requests):
+            row.scheduled_offset_ms = i * 200
+            row.dispatch_lag_ms = 20
+            row.dispatch_ms = row.scheduled_offset_ms + 20
+            row.completed_ms = row.dispatch_ms + 20
+    for row in b.requests:
+        setattr(row, field, value)
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["a"]["observation"]["window"]["consistent"]
+    assert not pair["b"]["observation"]["window"]["consistent"]
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None
+
+
+@pytest.mark.parametrize(("offset", "consistent"), [(960.000001, True), (961, False)])
+def test_arrival_timing_uses_scheduled_offset_and_includes_drain(offset, consistent):
+    report = make_report(pattern="constant", drain=.1, work=[{
+        "scheduled_offset_ms": offset, "dispatch_lag_ms": 20, "completed_ms": None, "dispatch_ms": None,
+        "elapsed_ms": 120, "arrival_elapsed_ms": 140,
+    }])
+    assert observe(report)["window"]["consistent"] is consistent

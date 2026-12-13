@@ -129,6 +129,10 @@ def test_unfinished_report_still_identifies_a_reused_run(tmp_path):
     ("subsequent", "same", "added", True),
     ("preceding", "different", "added", True),
     ("overlapping", "same", "fixture", False),
+    ("overlapping", "same", "headers", False),
+    ("preceding", "same", "headers", False),
+    ("subsequent", "same", "headers", True),
+    ("overlapping", "different", "headers", True),
     ("overlapping", "same", "schedule", False),
     ("preceding", "same", "timeout", False),
     ("preceding", "same", "cross-window", False),
@@ -152,6 +156,8 @@ def test_peer_traffic_before_or_during_the_selected_window(
         target, = config["targets"]
         peer_url = "http://other.test/v1" if peer_origin == "different" else target["url"]
         config["targets"].append({**target, "name": "peer", "url": peer_url})
+        if run is b and changed == "headers":
+            config["targets"][-1]["headers_env"] = {"X-Route": "ROUTE_B"}
         peer = run.requests[0]
         run.requests.append(peer.model_copy(update={
             "id": "peer-request", "target": "peer", "dispatch_ms": start,
@@ -573,3 +579,43 @@ def test_preparation_order_matches_pairwise_serial_constraints():
         a, b = map(reference, runs)
         expected = preserves_order(a, b) and preserves_order(b, a)
         assert _traffic_matches((runs[0], {}), (runs[1], {})) == expected, runs
+
+
+@pytest.mark.parametrize(("change", "matched"), [
+    ("case-and-order", True), ("header-name", False), ("key-ref", False),
+    ("metrics-only", True), ("duplicate", False), ("peer-preflight", False),
+])
+def test_inference_bindings_are_scoped_to_participating_targets(tmp_path, change, matched):
+    a, b = _report("a", 0), _report("b", 1)
+    for run in (a, b):
+        _with_preflights(run, peer_url="http://unused.test/v1")
+    left, right = (run.manifest["config"]["targets"][0] for run in (a, b))
+    left["headers_env"] = {"X-Tier": "PRIVATE_TIER", "X-Route": "PRIVATE_ROUTE"}
+    right["headers_env"] = {"x-route": "PRIVATE_ROUTE", "X-TIER": "PRIVATE_TIER"}
+    if change == "header-name":
+        right["headers_env"]["X-Backend"] = right["headers_env"].pop("x-route")
+    elif change == "key-ref":
+        right["api_key_env"] = "PRIVATE_KEY"
+    elif change == "metrics-only":
+        right["metrics_headers_env"] = {"X-Tier": "PRIVATE_METRICS"}
+    elif change == "duplicate":
+        right["headers_env"]["X-Tier"] = "PRIVATE_SECOND"
+    elif change == "peer-preflight":
+        b.manifest["config"]["targets"][1]["headers_env"] = {"X-Tier": "PRIVATE_OTHER"}
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert (pair["status"] == "matched") is matched, pair["reasons"]
+    assert (pair["deltas"] is not None) is matched
+    assert "PRIVATE_" not in json.dumps(pair)
+
+
+@pytest.mark.parametrize(("dispatch", "matched"), [(1199.99, False), (1199.999999, True), (1200, True)])
+def test_traffic_boundary_includes_drain_and_tolerates_only_roundoff(tmp_path, dispatch, matched):
+    a, b = _report("a", 0, drain=.2), _report("b", 1, drain=.2)
+    b.requests.append(b.requests[0].model_copy(update={
+        "id": "other", "scenario": "other", "load_point": None,
+        "dispatch_ms": dispatch, "completed_ms": dispatch + 20,
+    }))
+    record_request_counts(b)
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert (pair["status"] == "matched") is matched, pair["reasons"]
+    assert (pair["deltas"] is not None) is matched

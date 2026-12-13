@@ -12,7 +12,7 @@ from .baselines import valid_identifier
 from .deployment import LAUNCH_DTYPES, REDACTED, sanitize
 from .evidence import _has_non_finite
 from .fixtures import without_answer_excerpts
-from .launch_settings import SPECULATIVE_METHODS
+from .launch_settings import SPECULATIVE_METHODS, positive_launch_integer
 from .models import Model
 
 
@@ -263,11 +263,19 @@ _PUBLIC_MEASUREMENTS = {
     "serving.gpu_memory_utilization", "serving.prefix_caching",
     "hardware.gpu_count", "hardware.tensor_parallel", "hardware.pipeline_parallel",
 }
+_INTEGER_LAUNCH_FLAGS = {"--max-model-len", "--pipeline-parallel-size", "--num-gpu-blocks-override"}
+MeasurementStatus = Literal["unverified", "runtime_reported", "stale"]
 Measurement = StrictBool | StrictInt | Annotated[FiniteFloat, Field(strict=True)]
 
 
 class DeploymentMeasurement(BaseModel):
     value: Measurement
+    status: MeasurementStatus | None = None
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def public_status(cls, value):
+        return value if value in get_args(MeasurementStatus) else None
 
 
 class ChangedField(BaseModel):
@@ -319,9 +327,17 @@ class ChangedSetting(BaseModel):
     @field_validator("baseline", "current", mode="before")
     @classmethod
     def public_setting(cls, value, info: ValidationInfo):
-        # Only the launch parser's typed settings and recognized enums are public.
+        # Some numeric options remain strings in the launch comparison. Check
+        # the flag as well as the value so numeric identifiers stay private.
         if isinstance(value, str):
-            return value if info.data.get("flag") == "--dtype" and value in LAUNCH_DTYPES else REDACTED
+            flag = info.data.get("flag")
+            if flag in _INTEGER_LAUNCH_FLAGS:
+                try:
+                    positive_launch_integer(value)
+                except ValueError:
+                    return REDACTED
+                return value
+            return value if flag == "--dtype" and value in LAUNCH_DTYPES else REDACTED
         if isinstance(value, list):
             return REDACTED
         return value

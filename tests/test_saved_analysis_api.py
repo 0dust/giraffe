@@ -306,6 +306,9 @@ def test_experiment_preserves_public_deployment_values_only(tmp_path, capsys):
         report, path = _saved_load(tmp_path, name, minute)
         paths.append(str(path))
         arguments = ["vllm", "serve", "model", "--max-num-seqs", str(count),
+                     "--max-model-len", str(4096 * (minute + 1)), "--pipeline-parallel-size", str(minute + 1),
+                     "--num-gpu-blocks-override", f"PRIVATE_BLOCKS_{name}",
+                     "--revision", str(12345 + minute),
                      "--config", f"/Users/PRIVATE_CONFIG/{name}", "--host", f"PRIVATE_HOST_{name}"]
         if minute:
             arguments.extend(["--speculative-config", '{"method":"eagle3","num_speculative_tokens":3}'])
@@ -314,7 +317,7 @@ def test_experiment_preserves_public_deployment_values_only(tmp_path, capsys):
             "fields": {
                 "serving.launch_arguments": {"configured": {"value": arguments}},
                 "serving.max_num_seqs": {
-                    "reported": {"value": count, "scope": "PRIVATE_SCOPE"},
+                    "reported": {"value": count, "scope": "PRIVATE_SCOPE", "status": "PRIVATE_STATUS"},
                     "PRIVATE_SOURCE": {"value": count},
                 },
                 "serving.prefix_caching": {"configured": {"value": bool(minute)}},
@@ -333,14 +336,19 @@ def test_experiment_preserves_public_deployment_values_only(tmp_path, capsys):
     assert main(["experiment", "--target", "local", "--point", "point", "--pair", "AB", *paths, "--json"]) == 0
     cli = json.loads(capsys.readouterr().out)["pairs"][0]["deployment_differences"]
     for row in cli["launch_comparison"]["settings"]:
-        if row["flag"] in {"--max-num-seqs", "--speculative-config"}:
+        if row["flag"] in {"--max-num-seqs", "--speculative-config", "--max-model-len", "--pipeline-parallel-size"}:
             assert changes[row["flag"]] == row
+    assert changes["--max-model-len"]["baseline"] == "4096"
+    assert changes["--max-model-len"]["current"] == "8192"
+    assert changes["--pipeline-parallel-size"]["baseline"] == "1"
+    assert changes["--pipeline-parallel-size"]["current"] == "2"
+    assert changes["--revision"]["baseline"] == "[redacted]"
     assert changes["--max-num-seqs"]["baseline"] == 8
     assert changes["--max-num-seqs"]["current"] == 16
     assert changes["--speculative-config"]["current"] == {"method": "eagle3", "num_speculative_tokens": 3}
     fields = {row["field"]: row for row in diff["fields"]}
-    assert fields["serving.max_num_seqs"]["baseline"] == {"reported": {"value": 8}}
-    assert fields["serving.max_num_seqs"]["current"] == {"reported": {"value": 16}}
+    assert fields["serving.max_num_seqs"]["baseline"] == {"reported": {"value": 8, "status": None}}
+    assert fields["serving.max_num_seqs"]["current"] == {"reported": {"value": 16, "status": None}}
     assert fields["serving.prefix_caching"]["baseline"]["configured"]["value"] is False
     assert "PRIVATE_" not in response.text
     assert "vllm" not in response.text
@@ -524,3 +532,23 @@ def test_saved_analysis_checks_request_shapes_and_reader_status(tmp_path):
     folder.mkdir()
     (folder / "report.json").write_text('{"schema_version":"7"}')
     assert browser.post("/api/runs/foreign/recheck", json={"target": "local", "first_output_ms": 1}).status_code == 410
+
+
+def test_experiment_preserves_changed_measurement_status_with_same_value(tmp_path):
+    for minute, name in enumerate(("a", "b")):
+        report, path = _saved_load(tmp_path, name, minute)
+        report.observations["targets"] = {"local": {"deployment": {"fields": {
+            "serving.context_limit": {"configured": {
+                "value": 4096, "status": "stale" if minute else "unverified",
+                "scope": "PRIVATE_SCOPE", "provenance": "PRIVATE_PROVENANCE",
+            }},
+        }}}}
+        path.write_text(report.model_dump_json())
+
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    assert response.status_code == 200
+    field, = response.json()["pairs"][0]["deployment_differences"]["fields"]
+    assert field["change"] == "changed"
+    assert field["baseline"]["configured"] == {"value": 4096, "status": "unverified"}
+    assert field["current"]["configured"] == {"value": 4096, "status": "stale"}
+    assert "PRIVATE_" not in response.text

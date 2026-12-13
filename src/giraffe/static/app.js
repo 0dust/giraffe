@@ -3510,10 +3510,11 @@ function experimentDeployment(diff) {
     return analysisValue(input);
   };
   const comparison=(a,b,change)=>`A ${value(a,change==='added')} → B ${value(b,change==='removed')}`;
+  const measurement=fact=>analysisValue(fact?.value)+(fact?.status?` (${human(fact.status).toLowerCase()})`:'');
   const changes=(diff.fields||[]).filter(row=>row.change!=='no_observed_change').map(row=>{
     const sources=['reported','declared','configured'].filter(source=>row.baseline?.[source]||row.current?.[source]);
     const values=sources.map(source=>
-      `${source} · ${comparison(row.baseline?.[source]?.value,row.current?.[source]?.value)}`);
+      `${source} · A ${measurement(row.baseline?.[source])} → B ${measurement(row.current?.[source])}`);
     return [human(row.field),[human(row.change),...values].join(' · '),{wide:values.length>0}];
   });
   return `<details><summary>Deployment evidence${diff.confounded?' · additional changes':''}</summary>
