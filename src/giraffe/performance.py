@@ -18,11 +18,13 @@ import re
 
 from . import states
 from .availability import action_commands, window_check_ids
+from .load_observations import WINDOW_TOLERANCE_MS, load_stage_window_consistent
 from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
+from .traffic import load_rate_text
 
 # Bump whenever a derived metric definition changes: stored summaries of another version are recomputed.
-PERFORMANCE_SCHEMA = 2
+PERFORMANCE_SCHEMA = 6
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -171,7 +173,7 @@ def _display_performance_names(value, report):
                 continue
             window["workload_label"] = new
             selection = window.get("selection_label")
-            scope = "full run" if window.get("kind") == "full" else ("Drain" if window.get("includes_drain") else f"Stage {window.get('label')}")
+            scope = "full run" if window.get("kind") == "full" else f"Stage {window.get('label')}"
             count = window.get("request_count")
             if not isinstance(selection, str) or not isinstance(count, int) or window.get("kind") not in {"full", "stage"}:
                 continue
@@ -257,44 +259,136 @@ def _identities(records):
             (row.scenario, row.condition_id, (row.load_point or {}).get("point_id")) if value}
 
 
-def _cohort_schedule(group, all_records, observation):
+def _rates_match(left, right):
+    """Older load IDs could collide. Use the unrounded rate when both sides kept it."""
+    return left is None or right is None or left == right
+
+
+def _stage_population(group, sending):
+    """Requests the scheduler admitted to one stage, dispatched or not.
+
+    Transport dispatch follows local preparation, so a request the stage admitted
+    while sending can reach transport at or after its sending end. Every producer
+    names its stage id in the request identity (load concurrency scenario/point,
+    load arrival point, multi-user window, scale-down condition). Only load
+    arrivals have one configured rate per point. A multi-user stage can span
+    multiple activation rates.
+    """
+    rate = sending.get("intended_rate_rps") if sending.get("check_id") == "load" else None
+    return [r for r in group if str(sending["stage_id"]) in _identities([r])
+            and _rates_match(rate, (r.load_point or {}).get("rate"))]
+
+
+def _cohort_schedule(group, observation):
     """Only this workload's sending stages and their recorded drain intervals.
 
-    Unknown legacy stage IDs may be associated by dispatch time, never merely
-    by a long-lived request overlapping somebody else's sending window.
+    A row belongs to the cohort only when a cohort record names its stage id
+    (a drain: its base id). Zero-length rows remain: a named stage whose sending
+    interval is zero is still a stage. Live open rows end at the last observed
+    completion; until one exists after their start they are not yet visible.
     """
-    own_ids, all_ids = _identities(group), _identities(all_records)
+    own_ids = _identities(group)
     checks = {name for row in group for name in row.check_ids}
     indices = []
-    previous_owned = False
     observed_end = _observed_interval(group)[1]
     for index, stage in enumerate(observation.get("schedule_transitions", [])):
         left = stage.get("start_ms")
         right = stage.get("end_ms") if stage.get("end_ms") is not None else observed_end
-        if not _number(left) or not _number(right) or right <= left:
-            previous_owned = False
+        if not _number(left) or not _number(right) or right < left:
             continue
         identifier = str(stage.get("stage_id", ""))
-        base = identifier.removesuffix(".drain")
-        compatible = not stage.get("check_id") or stage["check_id"] in checks
-        if stage.get("kind") == "drain":
-            owned = compatible and (base in own_ids or previous_owned)
-        else:
-            owned = compatible and (identifier in own_ids or
-                (identifier not in all_ids and any(row.dispatch_ms is not None and left <= row.dispatch_ms < right for row in group)))
-        if owned:
+        named = identifier.removesuffix(".drain") if stage.get("kind") == "drain" else identifier
+        if (not stage.get("check_id") or stage["check_id"] in checks) and named in own_ids:
             indices.append(index)
-        previous_owned = owned
     return indices
 
 
+def _cohort_stages(group, indices, stages, observed_end):
+    """The one stage model every consumer reads.
+
+    A stage is the work its scheduler admitted while sending, followed through
+    its own drain. Consecutive sending rows sharing one stage id (multi-user
+    activation steps) are one stage and share one ``<stage_id>.drain``, paired
+    when it starts within tolerance of the last sending end. Load uses the
+    observation window tolerance. Other producers can compute activation and
+    drain timestamps separately, so keep their 1 ms tolerance.
+    """
+    result = []
+    position = 0
+    while position < len(indices):
+        first = stages[indices[position]]
+        rows, position = [indices[position]], position + 1
+        if first.get("kind") == "drain":
+            continue
+        while (position < len(indices) and stages[indices[position]].get("kind") != "drain"
+               and stages[indices[position]].get("stage_id") == first["stage_id"]):
+            rows.append(indices[position])
+            position += 1
+        sending_rows = list(rows)
+        last = stages[rows[-1]]
+        following = stages[indices[position]] if position < len(indices) else {}
+        tolerance_ms = WINDOW_TOLERANCE_MS if first.get("check_id") == "load" else 1
+        drain = (following if following.get("kind") == "drain" and following.get("stage_id") == str(first["stage_id"]) + ".drain"
+                 and (last.get("end_ms") is None or following.get("start_ms") is None
+                      or abs(following["start_ms"] - last["end_ms"]) <= tolerance_ms)
+                 else None)
+        if drain is not None:
+            rows.append(indices[position])
+            position += 1
+        left = first["start_ms"]
+        right = last.get("end_ms") if last.get("end_ms") is not None else observed_end
+        if right is None:
+            continue
+        # Owned requests count even when every one reached transport after sending ended.
+        population = _stage_population(group, first)
+        if not population:
+            continue
+        finish = (drain["end_ms"] if drain is not None and drain.get("end_ms") is not None else
+                  max([right, *(row.completed_ms for row in population if row.completed_ms is not None)]))
+        steps = ([_stage_label(stages[index]) for index in sending_rows if not _idle(stages[index])]
+                 or [_stage_label(stages[index]) for index in sending_rows])
+        result.append(dict(rows=rows, sending_rows=sending_rows, stage_id=first["stage_id"], left=left, right=right,
+                           drain=drain, finish=finish, population=population,
+                           label=" → ".join(dict.fromkeys(steps)), steps=steps))
+    return result
+
+
+def _idle(row):
+    """A sending step whose intended arrival rate is 0: nobody was due to send.
+
+    Labels, offered rates and chart copies omit it; ``schedule_indices`` keep it,
+    so the stage still starts at its first row and its sending seconds include it.
+    """
+    return row.get("kind") != "drain" and row.get("intended_rate_rps") == 0
+
+
+def _step_labelled(rows):
+    """Schedule-interval copies; a step of a multi-step stage carries its own label.
+
+    Activation steps share the producer's role label, so the chart view would
+    otherwise list two identical entries for one stage.
+    """
+    out = [dict(row) for row in rows]
+    position = 0
+    while position < len(out):
+        end = position + 1
+        if out[position].get("kind") != "drain":
+            while (end < len(out) and out[end].get("kind") != "drain"
+                   and out[end].get("stage_id") == out[position].get("stage_id")):
+                end += 1
+            if end - position > 1:
+                for row in out[position:end]:
+                    row["label"] = _stage_label(row)
+        position = end
+    return out
+
+
 def _stage_label(stage):
-    if stage.get("kind") == "drain":
-        return "Drain"
     if stage.get("intended_concurrency") is not None:
         return f"C{stage['intended_concurrency']:g}"
-    if stage.get("intended_rate_rps") is not None:
-        return f"{stage['intended_rate_rps']:g} requests/s"
+    if (rate := stage.get("intended_rate_rps")) is not None:
+        label = load_rate_text(rate) if stage.get("check_id") == "load" else f"{rate:g}"
+        return f"{label} requests/s"
     return str(stage.get("pattern") or "Recorded stage").replace("_", " ").capitalize()
 
 
@@ -303,11 +397,12 @@ def _window_labels(window, full_start):
     bounds = (f"{(left-full_start)/1000:,.2f}–{(right-full_start)/1000:,.2f} s" if left is not None and right is not None and full_start is not None
               else "timing not measured")
     population = f"{window['request_count']:,} requests"
-    scope = "full run" if window["kind"] == "full" else ("Drain" if window["includes_drain"] else f"Stage {window['label']}")
+    scope = "full run" if window["kind"] == "full" else f"Stage {window['label']}"
     window["selection_label"] = f"{window['workload_label']} · {scope} ({bounds}, {population})"
     window["description"] = " · ".join(filter(None, (window["label"],
         "includes first-request startup" if window["includes_startup"] else None,
-        f"{window['duration_s']:,.2f} s" if window["duration_s"] is not None else "timing not measured",
+        (f"{window['sending_s']:,.2f} s sending + {window['drain_s']:,.2f} s drain" if window["kind"] == "stage"
+         else f"{window['duration_s']:,.2f} s" if window["duration_s"] is not None else "timing not measured"),
         population, window.get("stages_description"))))
 
 
@@ -355,6 +450,31 @@ def _request_series(records):
     return rows
 
 
+def _final_load_stage(window, population, points, schedule, owned):
+    if not owned:
+        return False, None
+    first = schedule[owned[0]]
+    stage_id = window["stage_id"]
+    if first.get("check_id") != "load" or not any(
+        (row.load_point or {}).get("point_id") == stage_id for row in population
+    ):
+        return False, None  # Interference phases have separate intervals within one Load point.
+    last_index = owned[-1]
+    paired = schedule[last_index].get("kind") == "drain"
+    drain_index = last_index if paired else last_index + 1
+    drain = schedule[drain_index] if drain_index < len(schedule) else {}
+    closed_drain = drain.get("stage_id") == f"{stage_id}.drain" and drain.get("end_ms") is not None
+    point = next((point for point in points if point.get("id") == stage_id), None)
+    point_finalized = point is not None and not point.get("not_run") and point.get("observation_seconds") is not None
+    if not closed_drain and not point_finalized:
+        return False, None  # Live stages can appear while still sending or draining.
+    if (not paired or not closed_drain or not load_stage_window_consistent(
+        window, population, point, arrival=first.get("kind") == "arrival_rate"
+    )):
+        return True, "The recorded Load observation window is inconsistent with its schedule or request timings."
+    return True, None
+
+
 def _window_summary(report, target, window, records, series, observation):
     from .runner import _ordinary_rate_limit_scope, _stats
     from .timing import qualify, threshold
@@ -362,18 +482,47 @@ def _window_summary(report, target, window, records, series, observation):
     wid = window["id"]
     start, end = window["start_ms"], window["end_ms"]
     duration = (end-start) / 1000 if start is not None and end is not None and end > start else None
-    # Intersecting lifetimes determine occupancy; completion-window membership
-    # determines throughput and terminal outcomes. Preserve carry-in and drain.
-    finished = [r for r in records if r.completed_ms is not None and start is not None and end is not None
-                and start <= r.completed_ms <= end and (window.get("end_inclusive") or window["kind"] == "full" or r.completed_ms < end)]
-    population = records if window["kind"] == "full" else finished
+    stage = window["kind"] == "stage"
+    schedule = observation.get("schedule_transitions", [])
+    owned = [index for index in window.get("schedule_indices", []) if index < len(schedule)]
+    # A stage is the work its scheduler admitted while sending, followed through
+    # its own drain, so rates divide that work by sending + drain seconds.
+    if stage:
+        first = next((schedule[i] for i in owned if schedule[i]["stage_id"] == window["stage_id"]), None)
+        population = _stage_population(records, first) if first else []
+        finished = [r for r in population if r.completed_ms is not None]
+    else:
+        population = records
+        finished = [r for r in records if r.completed_ms is not None and start is not None and end is not None and start <= r.completed_ms <= end]
+    by_id = {check.id: check.metrics for check in report.checks if check.target == target}
+    load_points = by_id.get("load", observation.get("load_test", {})).get("points", [])
+    point_rates = _load_point_rates(population, load_points)
+    points = [p for p in load_points if _matches_load_point(p, point_rates)]
+    final_load, window_issue = _final_load_stage(window, population, points, schedule, owned) if stage else (False, None)
+    unavailable_rates = {
+        "request_throughput", "input_throughput", "output_throughput", "completion_throughput", "total_throughput",
+        "output_per_in_flight", "total_per_in_flight", "dispatch_rate", "goodput", "highest_acceptable_rate",
+        "baseline_capacity",
+    } if window_issue else ()
     good = [r for r in population if request_outcome(r) == "ok"]
-    rate_good = [r for r in finished if request_outcome(r) == "ok"]
+    # A finalized Load point has a complete scheduler interval and a known
+    # population even when an individual completion timestamp is absent.
+    rate_good = good if final_load and not window_issue else [r for r in finished if request_outcome(r) == "ok"]
+    missing_completion = final_load and any(r.dispatch_ms is not None and r.completed_ms is None for r in population)
+    occupancy_reason = {
+        "state": "insufficient_evidence", "cause": "data_missing",
+        "reason": "Some dispatched requests lack a completion timestamp for calculating in-flight time.",
+        "action": "Rerun the Load test to record complete request lifetimes.",
+    } if missing_completion else {}
     n = len(population)
     base = dict(target=target, window=wid, eligible_count=n)
     metrics, distributions = {}, {}
 
     def put(key, value=None, label=None, unit="", source="Request records", samples=None, eligible=None, **extra):
+        if key in unavailable_rates:
+            value = None
+            extra.update(state="insufficient_evidence", cause="data_missing", reason=window_issue,
+                         action="Rerun the Load test to record a consistent observation window.")
         row = metric(value, label=label or key.replace('_', ' ').capitalize(), unit=unit,
                      source=source, **{**base, "eligible_count": n if eligible is None else eligible,
                      "sample_count": n if samples is None and value is not None else (samples or 0)}, **extra)
@@ -485,8 +634,14 @@ def _window_summary(report, target, window, records, series, observation):
     judgements = [r.load_point.get("response_criteria") for r in population if r.load_point and r.load_point.get("response_criteria")]
     put("latency_attainment", judgements or None, "Latency-limit attainment", "responses",
         "Existing per-response load criteria; no new acceptance decision", samples=len(judgements))
+    def rate_source(what, full):
+        return (f"{what} of requests this stage admitted / sending + drain seconds; the drain tail runs with fewer "
+                "requests in flight, as in the Load table. The Load table counts every completed response, including "
+                "invalid ones, and needs every token count known; this counts valid completions and totals the known subset."
+                if stage else full)
     put("request_throughput", len(rate_good)/duration if duration else None,
-        "Completed request throughput", "req/s", "Valid completions with observed completion timestamps in window / window seconds", samples=len(finished),
+        "Completed request throughput", "req/s", rate_source("Valid completions", "Valid completions with observed completion timestamps in window / window seconds"),
+        samples=len(finished) + sum(r.completed_ms is None for r in rate_good),
         partial=window["kind"] == "full" and len(finished) < n)
 
     # Usage fields can overlap: completion includes reasoning, cached is part of
@@ -505,13 +660,13 @@ def _window_summary(report, target, window, records, series, observation):
             put({"answer": "output", "input": "input", "completion": "completion"}[key]+"_throughput",
                 sum(rate_values)/duration if rate_values and duration else None,
                 {"answer": "Output token throughput (all requests)", "input": "Input throughput", "completion": "Completion throughput"}[key],
-                "tok/s", "Known valid-completion usage with observed completion timestamps / matching window seconds; partial totals disclosed", samples=len(rate_values), partial=len(rate_values) < len(good))
+                "tok/s", rate_source("Known usage on valid completions", "Known valid-completion usage with observed completion timestamps / matching window seconds; partial totals disclosed"), samples=len(rate_values), partial=len(rate_values) < len(good))
     paired = [r.input_tokens + r.completion_tokens for r in good if r.input_tokens is not None and r.completion_tokens is not None]
     total = sum(paired) if paired else None
     put("total_tokens", total, "Total input + completion", "tokens", "Input + completion once; cached subset and answer tokens not added again", samples=len(paired), partial=len(paired) < len(good))
     rate_pairs = [r.input_tokens+r.completion_tokens for r in rate_good if r.input_tokens is not None and r.completion_tokens is not None]
     put("total_throughput", sum(rate_pairs)/duration if rate_pairs and duration else None, "Total throughput (input + completion)", "tok/s",
-        "Input + completion usage on matching observed completions / window seconds", samples=len(rate_pairs), partial=len(rate_pairs) < len(good))
+        rate_source("Input + completion usage on valid completions", "Input + completion usage on matching observed completions / window seconds"), samples=len(rate_pairs), partial=len(rate_pairs) < len(good))
     cache_pairs = [r for r in good if r.cached_prompt_tokens is not None and r.input_tokens is not None and 0 <= r.cached_prompt_tokens <= r.input_tokens]
     cache_den = sum(r.input_tokens for r in cache_pairs)
     put("cached_share", sum(r.cached_prompt_tokens for r in cache_pairs)/cache_den if cache_den else None,
@@ -524,16 +679,36 @@ def _window_summary(report, target, window, records, series, observation):
     metrics["completion_throughput"]["semantically_identical_to_answer"] = identical
     dist("output_rate", [r.output_tokens*1000/r.elapsed_ms for r in good if r.output_tokens is not None and r.elapsed_ms > 0],
          "Output rate per request", "tok/s", "Answer tokens / whole request latency; distinct from streaming generation pace")
-    occupancy = concurrency_series(records, start, end) if start is not None and end is not None else dict(points=[], peak=None, average=None, sample_count=0)
+    empty = dict(points=[], peak=None, average=None, sample_count=0)
+    has_occupancy_bounds = not missing_completion and start is not None and end is not None
+    # A missing completion in another stage cannot establish carry-in.
+    occupancy_records = [r for r in records if r.completed_ms is not None] if final_load and has_occupancy_bounds else records
+    occupancy = concurrency_series(occupancy_records, start, end) if has_occupancy_bounds else empty
+    # The workload-wide chart covers the whole stage window (its drain tail
+    # included). A stage's peak and average are measured while it was sending,
+    # over this workload's requests, as the Load table's in-flight. Per-in-flight
+    # ratios divide this stage's throughput by its own occupancy over sending +
+    # drain, the same window as that throughput.
+    sending_occupancy = (concurrency_series(occupancy_records, start, window["sending_end_ms"])
+                         if has_occupancy_bounds else empty) if stage else occupancy
+    own_occupancy = (concurrency_series(population, start, end)
+                     if has_occupancy_bounds else empty) if stage else occupancy
     for key, label in (("peak", "Peak concurrency"), ("average", "Average concurrency")):
-        put(key+"_concurrency", occupancy[key], label, "requests", "Request lifetimes clipped to window; time weighted average", samples=occupancy["sample_count"])
+        put(key+"_concurrency", sending_occupancy[key], label, "requests",
+            "Recorded request lifetimes for this workload while this stage was sending; time weighted average"
+            if stage else "Request lifetimes clipped to window; time weighted average",
+            samples=sending_occupancy["sample_count"], **occupancy_reason)
     config = report.manifest.get("config", {})
     put("configured_ceiling", config.get("concurrency"), "Configured ceiling", "requests", "Configuration; never used as intended concurrency",
         reason=None if config.get("concurrency") is not None else "Not set.", action=None if config.get("concurrency") is not None else "Optionally set Simultaneous limit.")
     for prefix in ("output", "total"):
         rate = metrics[prefix+"_throughput"]["value"]
-        put(prefix+"_per_in_flight", rate/occupancy["average"] if rate is not None and occupancy["average"] else None,
-            prefix.capitalize()+" throughput per in-flight request", "tok/s/request", "Window token throughput / time-weighted average concurrency; not individual generation speed")
+        ratio = rate/own_occupancy["average"] if rate is not None and own_occupancy["average"] else None
+        put(prefix+"_per_in_flight", ratio, prefix.capitalize()+" throughput per in-flight request", "tok/s/request",
+            "Stage token throughput / time-weighted average of this stage's own requests in flight over sending + drain; "
+            "Average concurrency covers sending only, as in the Load table; not individual generation speed"
+            if stage else "Window token throughput / time-weighted average concurrency; not individual generation speed",
+            samples=own_occupancy["sample_count"] if ratio is not None else 0, **occupancy_reason)
     health = report.observations.get("client_timing_health", {})
     quality = qualify(population, health, threshold(population), legacy_max_lag_ms=report.observations.get("generator_max_lag_ms", 0))
     put("timing_quality", quality, "Latency samples affected", "requests", "Existing overlapping client timing qualification")
@@ -542,18 +717,25 @@ def _window_summary(report, target, window, records, series, observation):
     put("max_event_loop_delay", max((w["lag_ms"] for w in pauses), default=None), "Maximum event-loop delay", "ms", "Client scheduling health; cause not established", samples=len(pauses),
         state="measured" if pauses else "not_observed", reason=None if pauses else "No delays above recording threshold in this window.")
     put("delayed_intervals", len(pauses) if health else None, "Delayed sampling intervals", "intervals", "Client scheduling health")
-    dispatched = [r for r in records if start is not None and r.dispatch_ms is not None and start <= r.dispatch_ms <= end
-                  and (window["kind"] == "full" or r.dispatch_ms < end)]
-    put("dispatch_rate", len(dispatched)/duration if duration else None, "Observed dispatch rate", "req/s", "Dispatches within selected window / window seconds", samples=len(dispatched))
+    dispatched = [r for r in population if r.dispatch_ms is not None] if stage else [r for r in records if start is not None and r.dispatch_ms is not None and start <= r.dispatch_ms <= end]
+    sending = window["sending_s"] if stage else duration
+    put("dispatch_rate", len(dispatched)/sending if sending else None, "Observed dispatch rate", "req/s",
+        "Dispatched requests this stage admitted / sending seconds" if stage else "Dispatches within selected window / window seconds", samples=len(dispatched))
     for key, field, label in (("client_preparation", "client_preparation_ms", "Client preparation"), ("client_wait", "client_wait_ms", "Client wait"),
                              ("dispatch_delay", "dispatch_lag_ms", "Dispatch delay"), ("arrival_first_output", "arrival_first_output_ms", "Arrival-to-output latency"),
                              ("arrival_completion", "arrival_elapsed_ms", "Arrival-to-completion latency")):
         dist(key, [getattr(r, field) for r in population], label, source="Recorded client scheduler/request timestamps; not server queue time")
-    transitions = [row for index, row in enumerate(observation.get("schedule_transitions", []))
-                   if index in window.get("schedule_indices", []) and start is not None
-                   and row.get("start_ms", math.inf) < end and (row.get("end_ms") if row.get("end_ms") is not None else end) > start]
+    # Copies only: persisted schedule rows are never relabelled.
+    # Idle steps go before step labelling, so a stage left with one active step
+    # keeps the producer label, as it would without the idle step.
+    transitions = [row for row in _step_labelled([schedule[index] for index in owned if not _idle(schedule[index])])
+                   if start is not None and row.get("start_ms", math.inf) < end
+                   and (row.get("end_ms") if row.get("end_ms") is not None else end) > start]
+    # Closed zero-width rows stay in schedule_indices (a drain still pairs) but
+    # draw no chart band; open live rows still draw.
     intended = [{**row, "elapsed_s": (max(start, row["start_ms"])-start)/1000,
-                 "end_elapsed_s": (min(end, row["end_ms"] if row.get("end_ms") is not None else end)-start)/1000} for row in transitions]
+                 "end_elapsed_s": (min(end, row["end_ms"] if row.get("end_ms") is not None else end)-start)/1000}
+                for row in transitions if row.get("end_ms") is None or row["end_ms"] > row["start_ms"]]
     put("sampled_concurrency", list(dict.fromkeys(row["intended_concurrency"] for row in transitions if row.get("intended_concurrency") is not None and row.get("kind") != "drain")) or None,
         "Sampled concurrency", "requests", "Recorded schedule transitions only")
     rates = list(dict.fromkeys(row["intended_rate_rps"] for row in transitions if row.get("intended_rate_rps") is not None and row.get("kind") != "drain"))
@@ -561,9 +743,9 @@ def _window_summary(report, target, window, records, series, observation):
     put("offered_rate", rates or None, "Scheduled steady arrival rate" if with_bursts else "Offered / scheduled arrival rate",
         "req/s", "Burst offers are counted separately in the Multi-user results" if with_bursts else
         "Recorded arrival scheduler transitions; distinct from intended concurrency", state="measured" if rates else "not_applicable")
-    _bind_existing(report, target, window, population, observation, put)
+    _bind_existing(report, by_id, window, population, observation, points, put, window_issue=window_issue)
     _server_rows(report, target, window, observation, put, metrics)
-    _baseline_rows(report, target, window, population, put)
+    _baseline_rows(report, target, window, population, point_rates, put)
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
         "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish", "scored", "unscored", "correctness", "structured_correctness", "tool_correctness", "latency_attainment"),
@@ -606,35 +788,51 @@ def _window_summary(report, target, window, records, series, observation):
             "timing_quality": quality}
 
 
-def _bind_existing(report, target, window, records, observation, put):
+def _load_point_rates(records, points):
+    """Select this window's rates for both Load aggregates and capacity comparisons.
+
+    Old Load summaries could count the same requests at two rounded rates.
+    Neither point's aggregates then describe its own stage. Request-derived
+    measurements remain available.
+    """
+    rates = defaultdict(set)
+    for row in records:
+        if row.load_point and row.load_point.get("point_id"):
+            rates[row.load_point["point_id"]].add(row.load_point.get("rate"))
+    counts = Counter(p.get("id") for p in points)
+    seen = defaultdict(set)
+    for point in points:
+        key = point.get("id")
+        if key in rates and counts[key] > 1:
+            ids = point.get("request_ids") or []
+            if not seen[key].isdisjoint(ids):
+                rates.pop(key)
+            seen[key].update(ids)
+    return rates
+
+
+def _matches_load_point(point, rates):
+    return any(_rates_match(point.get("rate"), rate) for rate in rates.get(point.get("id"), ()))
+
+
+def _bind_existing(report, by_id, window, records, observation, points, put, *, window_issue):
     """Expose existing qualification, never infer capacity from observed rates."""
-    checks = [c for c in report.checks if c.target == target]
-    by_id = {c.id: c.metrics for c in checks}
     cohort = window["cohort_id"]
     user_summary = by_id.get("multi_user", {}).get("multi_user", observation.get("multi_user", {}).get("summary", {}))
     user_window = next((value for value in user_summary.get("windows", [])
                         if value.get("phase") == "measurement" and value.get("id") == cohort), {})
-    load = by_id.get("load", observation.get("load_test", {}))
-    point_ids = {(row.load_point or {}).get("point_id") for row in records}
-    points = [p for p in load.get("points", []) if str(p.get("id")) in point_ids]
     if points:
         delivery = [{key: p.get(key) for key in ("id", "scheduled", "dispatched", "not_sent", "local_drops", "late_drops", "not_offered", "window_reason", "reason", "reason_code")}
                     for p in points]
-    elif user_window.get("offer_accounting") and (window["kind"] == "full" or not window.get("includes_drain")):
-        offers = user_window.get("offers")
-        if window["kind"] == "stage" and offers is not None:
-            from .multi_user import _offer_counts
-            left, right = window["start_ms"], window["end_ms"]
-            counts = _offer_counts([offer for offer in offers if offer.get("scheduled_ms") is not None
-                                    and left <= offer["scheduled_ms"] < right])
-        else:
-            counts = user_window["offer_accounting"]
-        delivery = [{"id": cohort, **counts}]
+    elif user_window.get("offer_accounting"):
+        # One multi-user window is one stage id, so its stage is the whole window
+        # and uses the window ledger, as a load stage uses its whole point ledger.
+        delivery = [{"id": cohort, **user_window["offer_accounting"]}]
     else:
         delivery = None
     put("drops", delivery, "Local drops / late drops / not offered", "requests", "Existing scoped scheduler ledger; unsent work is not an endpoint error",
         samples=len(delivery or ()), state="measured" if delivery else "not_applicable")
-    accepted = [p for p in points if p.get("status") == "pass"]
+    accepted = [p for p in points if p.get("status") == "pass"] if not window_issue else []
     rate_findings = [p.get("rate") for p in accepted if p.get("rate") is not None and p.get("pattern") in {"constant", "poisson"} and not p.get("bursts")]
     put("highest_acceptable_rate", max(rate_findings, default=None), "Highest acceptable arrival rate", "req/s",
         "Existing qualified acceptance at tested rates for this cohort; not maximum deployment capacity",
@@ -642,6 +840,8 @@ def _bind_existing(report, target, window, records, observation, put):
         reason=None if rate_findings else "No accepted arrival-rate evidence for this cohort.")
     goodput = []
     missing_goodput = set()
+    phase_goodput_issue = ("Load goodput covers the whole interference point. This stage contains only one phase."
+                           if window["kind"] == "stage" and any(p.get("type") == "interference" for p in points) else None)
     shapes = {(row.load_point or {}).get("shape") for row in records} - {None}
     point_groups = [group for point in points for group in point.get("groups", [])
                     if not shapes or group.get("shape") in shapes]
@@ -649,7 +849,7 @@ def _bind_existing(report, target, window, records, observation, put):
     criteria = load_config.get("pass_criteria") if isinstance(load_config, dict) else None
     for point in points:
         groups = [group for group in point.get("groups", []) if not shapes or group.get("shape") in shapes]
-        seconds = point.get("observation_seconds")
+        seconds = None if window_issue or phase_goodput_issue else point.get("observation_seconds")
         limited = (any(criteria.get(key) is not None for key in ("max_first_answer_ms", "max_completion_ms"))
                    if criteria is not None else False)
         scored = any((_number(group.get("scored")) and group["scored"] > 0)
@@ -684,9 +884,10 @@ def _bind_existing(report, target, window, records, observation, put):
         samples=len(goodput), eligible=len(points), sample_unit="load points", request_coverage=request_coverage,
         scored_subset=partial_scoring, display_note=coverage_note,
         state="measured" if available_goodput else "insufficient_evidence",
-        reason=None if available_goodput else reason,
+        reason=None if available_goodput else phase_goodput_issue or reason,
+        cause="data_missing" if phase_goodput_issue else None,
         action=("Set a first-answer or completion latency limit and configure answer scoring to measure correct goodput; throughput and latency remain available."
-                if not available_goodput else None))
+                if not available_goodput and not phase_goodput_issue else None))
     put("knee", None, "Knee / saturation concurrency", "requests", "No adaptive knee evidence in this revision",
         state="insufficient_evidence", reason="Not established. Sampled concurrency and observed throughput do not establish saturation.",
         action="Run a supported capacity-discovery workload when available.")
@@ -856,7 +1057,13 @@ def _server_rows(report, target, window, observation, put, metrics):
         reason="HTTP/SSE requests have no WebSocket round trip.", action="An actual WebSocket transport and request/response timing would be required.")
 
 
-def _baseline_rows(report, target, window, records, put):
+def _excess_dispatches(snapshot):
+    """Capacity snapshots omit request IDs, but impossible counts still expose pooling."""
+    scheduled, dispatched = snapshot.get("scheduled"), snapshot.get("dispatched")
+    return _number(scheduled) and _number(dispatched) and dispatched > scheduled
+
+
+def _baseline_rows(report, target, window, records, point_rates, put):
     baseline = report.baseline
     entry = next((t for t in (baseline or {}).get("targets", []) if t.get("target") == target), {})
     cohort = window["cohort_id"]
@@ -885,7 +1092,7 @@ def _baseline_rows(report, target, window, records, put):
         point = row.get("load_point") or {}
         fields = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
         return bool(point) and any(
-            (point["point_id"] == other.get("point_id") if point.get("point_id")
+            (point["point_id"] == other.get("point_id") and _rates_match(point.get("rate"), other.get("rate")) if point.get("point_id")
              else all(point.get(key) == other.get(key) for key in fields))
             and point.get("shape") == other.get("shape")
             and point.get("phase") == other.get("phase")
@@ -910,13 +1117,94 @@ def _baseline_rows(report, target, window, records, put):
             samples=len(qualified), state="measured" if qualified else ("no_baseline" if baseline is None else "insufficient_evidence"),
             reason=None if qualified else ("No baseline attached." if baseline is None else "No comparable qualified baseline population for this scope."),
             evidence=rows, comparable=bool(qualified), qualification=qualification)
-    point_ids = {point.get("point_id") for point in load_points}
     capacity = [r for r in entry.get("load_test", {}).get("points", [])
-                if (r.get("current") or {}).get("id") in point_ids
+                if _matches_load_point(r.get("current") or {}, point_rates)
+                and not _excess_dispatches(r.get("current") or {})
+                and not _excess_dispatches(r.get("baseline") or {})
                 and (r.get("acceptance_change") in {"gained", "lost", "unchanged_accepted", "unchanged_not_accepted"}
                      or ("acceptance_change" not in r and r.get("status") in {"pass", "fail"}))]
     put("baseline_capacity", capacity or None, "Accepted capacity change", "tested load", "Existing qualified tested-load baseline; not inferred saturation",
         samples=len(capacity), state="measured" if capacity else ("no_baseline" if baseline is None else "insufficient_evidence"))
+
+
+def _window_catalog(name, records, observation):
+    """Cohorts, the default cohort and every selectable window of one target.
+
+    Stages come from ``_cohort_stages`` only, so the selector, the full-window
+    overview and the stage summaries agree.
+    """
+    groups = defaultdict(list)
+    for record in records:
+        groups[_cohort(record)].append(record)
+    cohorts = []
+    for key, group in groups.items():
+        check, label = _cohort_label(group, observation)
+        cohorts.append(dict(id=key, label=label, check=check, request_count=len(group),
+            valid_completions=sum(request_outcome(row) == "ok" for row in group),
+            preparation=all(_preparation(row) for row in group),
+            measurement_scope=any(row.scenario != "performance_evidence_probe" for row in group),
+            performance_workload=bool(_PERFORMANCE_CHECKS.intersection(group[0].check_ids)),
+            scenarios=list(dict.fromkeys(row.scenario for row in group))))
+    measurement_cohorts = [row for row in cohorts if row["measurement_scope"]] or cohorts
+    candidates = [row for row in measurement_cohorts if not row["preparation"]] or measurement_cohorts
+    representative = max(candidates, key=lambda row: (row["performance_workload"], row["valid_completions"])) if candidates else None
+    default = representative["id"] if representative else None
+    windows = []
+    for descriptor in cohorts:
+        cohort, group = descriptor["id"], groups[descriptor["id"]]
+        start, end = _observed_interval(group)
+        indices = _cohort_schedule(group, observation)
+        stages = observation.get("schedule_transitions", [])
+        found = _cohort_stages(group, indices, stages, end)
+        count_words = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+        kinds = {stages[index].get("kind") for stage in found for index in stage["sending_rows"]}
+        changes = (f"{count_words.get(len(found), str(len(found)))} changing " +
+                   ("concurrency" if kinds == {"concurrency"} else "arrival-rate" if kinds == {"arrival_rate"} else "load") + " stages") if len(found) > 1 else None
+        # The full window spans observed request lifetimes (first dispatch to last
+        # completion); a stage spans its scheduler interval (sending start to drain
+        # end). A single-stage cohort can therefore show different throughput in the
+        # two windows over the same requests. Full windows keep their bounds so
+        # saved baselines stay comparable.
+        window = dict(id=f"full:{cohort}", target=name, kind="full", label="Full request window", cohort_id=cohort,
+                      workload_label=descriptor["label"], cohort_check=descriptor["check"],
+                      check_ids=sorted(window_check_ids({}, group)), stage_count=len(found),
+                      stage_labels=[stage["label"] for stage in found], stages_description=changes,
+                      schedule_indices=[index for stage in found for index in stage["rows"]],
+                      start_ms=start, end_ms=end, duration_s=(end-start)/1000 if start is not None and end is not None else None,
+                      request_count=len(group), dispatch_count=sum(r.dispatch_ms is not None for r in group),
+                      completion_count=sum(r.completed_ms is not None for r in group), includes_startup=True, includes_drain=True,
+                      population="One comparable workload across its recorded load stages; preparation, shapes, sources and control/probe roles remain separate.")
+        # Label times share one origin per cohort, so a stage that started before
+        # the first dispatch (nobody due yet) never shows a negative time.
+        origin = min([value for value in (start, *(stage["left"] for stage in found)) if value is not None], default=None)
+        _window_labels(window, origin)
+        windows.append(window)
+        # Live runs: a stage appears once its row is closed or a cohort request has
+        # completed after its start; staged multi-user windows (activations, bursts)
+        # write their rows only when the window ends.
+        for stage in found:
+            left, right, finish, population = stage["left"], stage["right"], stage["finish"], stage["population"]
+            item = dict(id=f"stage:{stage['rows'][0]}:{cohort}", target=name, kind="stage", label=stage["label"],
+                workload_label=descriptor["label"], cohort_id=cohort, stage_id=stage["stage_id"],
+                cohort_check=descriptor["check"], check_ids=sorted(window_check_ids({}, group)),
+                schedule_indices=stage["rows"], start_ms=left, sending_end_ms=right, end_ms=finish,
+                duration_s=(finish-left)/1000, sending_s=(right-left)/1000, drain_s=(finish-right)/1000,
+                request_count=len(population), dispatch_count=sum(row.dispatch_ms is not None for row in population),
+                completion_count=sum(row.completed_ms is not None for row in population), includes_startup=False,
+                includes_drain=True,
+                population="Requests this stage's scheduler admitted while sending, followed to completion through its own drain; "
+                           "per-in-flight ratios use this stage's own occupancy, the concurrency chart counts this workload's requests in flight.")
+            _window_labels(item, origin)
+            windows.append(item)
+    if not windows:
+        window = dict(id="full", target=name, kind="full", label="Full request window", cohort_id="empty", start_ms=None,
+                      end_ms=None, duration_s=None, request_count=0, dispatch_count=0, completion_count=0,
+                      check_ids=[], cohort_check=None, includes_startup=True, includes_drain=True,
+                      population="No request lifetime evidence.", workload_label="No requests",
+                      stage_count=0, stage_labels=[], schedule_indices=[])
+        _window_labels(window, None)
+        windows.append(window)
+    return groups, cohorts, default, windows
 
 
 def build_performance(report, *, target=None, window=None):
@@ -930,8 +1218,8 @@ def build_performance(report, *, target=None, window=None):
     and the performance workload with most valid completions (earliest on ties). Unknown explicit selectors are errors.
     """
     if target is None and window is None and getattr(report, "_stored_derived", False):
-        # Persist the default headline; alternate target/window selections remain
-        # computed from retained request evidence. Raw rows are never duplicated on disk.
+        # Reuse the current-schema headline and catalog. Raw rows and alternate
+        # target or window selections come from retained request evidence.
         from copy import deepcopy
         stored = deepcopy(report.performance)
         for entry in stored.get("targets", []):
@@ -953,77 +1241,8 @@ def build_performance(report, *, target=None, window=None):
         records = [r for r in report.requests if r.target == name and r.identity is None]
         records.sort(key=lambda r: (r.dispatch_ms is None, r.dispatch_ms if r.dispatch_ms is not None else 0, r.started_at, r.id))
         series = _request_series(records)
-        groups = defaultdict(list)
-        for record in records:
-            groups[_cohort(record)].append(record)
         observation = report.observations.get("targets", {}).get(name, {})
-        cohorts = []
-        for key, group in groups.items():
-            check, label = _cohort_label(group, observation)
-            cohorts.append(dict(id=key, label=label, check=check, request_count=len(group),
-                valid_completions=sum(request_outcome(row) == "ok" for row in group),
-                preparation=all(_preparation(row) for row in group),
-                measurement_scope=any(row.scenario != "performance_evidence_probe" for row in group),
-                performance_workload=bool(_PERFORMANCE_CHECKS.intersection(group[0].check_ids)),
-                scenarios=list(dict.fromkeys(row.scenario for row in group))))
-        measurement_cohorts = [row for row in cohorts if row["measurement_scope"]] or cohorts
-        candidates = [row for row in measurement_cohorts if not row["preparation"]] or measurement_cohorts
-        representative = max(candidates, key=lambda row: (row["performance_workload"], row["valid_completions"])) if candidates else None
-        default = representative["id"] if representative else None
-        windows, summaries = [], {}
-        for descriptor in cohorts:
-            cohort, group = descriptor["id"], groups[descriptor["id"]]
-            start, end = _observed_interval(group)
-            indices = _cohort_schedule(group, records, observation)
-            stages = observation.get("schedule_transitions", [])
-            sending = [stages[index] for index in indices if stages[index].get("kind") != "drain"]
-            count_words = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
-            kinds = {row.get("kind") for row in sending}
-            changes = (f"{count_words.get(len(sending), str(len(sending)))} changing " +
-                       ("concurrency" if kinds == {"concurrency"} else "arrival-rate" if kinds == {"arrival_rate"} else "load") + " stages") if len(sending) > 1 else None
-            window = dict(id=f"full:{cohort}", target=name, kind="full", label="Full request window", cohort_id=cohort,
-                          workload_label=descriptor["label"], cohort_check=descriptor["check"],
-                          check_ids=sorted(window_check_ids({}, group)), stage_count=len(sending),
-                          stage_labels=[_stage_label(row) for row in sending], stages_description=changes,
-                          schedule_indices=indices,
-                          start_ms=start, end_ms=end, duration_s=(end-start)/1000 if start is not None and end is not None else None,
-                          request_count=len(group), dispatch_count=sum(r.dispatch_ms is not None for r in group),
-                          completion_count=sum(r.completed_ms is not None for r in group), includes_startup=True, includes_drain=True,
-                          population="One comparable workload across its recorded load stages; preparation, shapes, sources and control/probe roles remain separate.")
-            _window_labels(window, start)
-            windows.append(window)
-            for index in indices:
-                stage = stages[index]
-                left = stage["start_ms"]
-                right = stage.get("end_ms") if stage.get("end_ms") is not None else end
-                if start is None or end is None or right < start or left > end:
-                    continue
-                inclusive = not any(stages[other].get("start_ms") == right for other in indices)
-                dispatched = sum(row.dispatch_ms is not None and left <= row.dispatch_ms < right for row in group)
-                completed = sum(row.completed_ms is not None and left <= row.completed_ms <= right and (inclusive or row.completed_ms < right) for row in group)
-                drain = stage.get("kind") == "drain"
-                if not drain and not dispatched:
-                    continue
-                if drain and not completed and not any(row.dispatch_ms is not None and row.dispatch_ms < right and (row.completed_ms is None or row.completed_ms > left) for row in group):
-                    continue
-                item = dict(id=f"stage:{index}:{cohort}", target=name, kind="stage", label=_stage_label(stage),
-                    workload_label=descriptor["label"], cohort_id=cohort, stage_id=stage["stage_id"],
-                    cohort_check=descriptor["check"], check_ids=sorted(window_check_ids({}, group)),
-                    schedule_indices=[index], start_ms=left, end_ms=right, end_inclusive=inclusive,
-                    duration_s=(right-left)/1000, request_count=completed if drain else dispatched,
-                    dispatch_count=dispatched, completion_count=completed, includes_startup=False,
-                    includes_drain=drain,
-                    population="Request count is dispatches during the sending stage (completions during drain). Metrics use terminal events in [start,end); occupancy includes this workload's carry-in lifetimes.")
-                _window_labels(item, start)
-                windows.append(item)
-        if not windows:
-            window = dict(id="full", target=name, kind="full", label="Full request window", cohort_id="empty", start_ms=None,
-                          end_ms=None, duration_s=None, request_count=0, dispatch_count=0, completion_count=0,
-                          check_ids=[], cohort_check=None, includes_startup=True, includes_drain=True,
-                          population="No request lifetime evidence.", workload_label="No requests",
-                          stage_count=0, stage_labels=[], schedule_indices=[])
-            _window_labels(window, None)
-            windows.append(window)
+        groups, cohorts, default, windows = _window_catalog(name, records, observation)
         default_window = f"full:{default}" if default is not None else "full"
         selected_window = requested_window if requested_window is not None else default_window
         descriptor = next((item for item in windows if item["id"] == selected_window), None)
@@ -1031,7 +1250,7 @@ def build_performance(report, *, target=None, window=None):
             raise ValueError("Unknown performance window")
         group = groups.get(descriptor["cohort_id"], [])
         cohort_series = [row for row in series if row["cohort_id"] == descriptor["cohort_id"]]
-        summaries[selected_window] = _window_summary(report, name, descriptor, group, cohort_series, observation)
+        summaries = {selected_window: _window_summary(report, name, descriptor, group, cohort_series, observation)}
         full_start, full_end = _observed_interval(records)
         target_config = next((t for t in config_targets if t.get("name") == name), {})
         targets.append(dict(target=name, identity={k: target_config.get(k) for k in ("name", "url", "model", "route", "parent")}, default_cohort=default,
