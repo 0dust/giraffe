@@ -5,7 +5,7 @@ import socket
 import httpx
 import pytest
 
-from giraffe import clock
+from giraffe import clock, idle_unload
 from giraffe.cli import main
 
 
@@ -66,8 +66,8 @@ def publisher(tmp_path, monkeypatch):
         yield source
 
 
-def arguments(path):
-    return ["idle-unload", "--state-file", str(path), "--model", "chat",
+def arguments(path, model="chat"):
+    return ["idle-unload", "--state-file", str(path), "--model", model,
             "--idle-timeout", "4", "--observe-for", "6"]
 
 
@@ -90,6 +90,7 @@ def check(publisher, capsys):
 @pytest.mark.parametrize("unload", [4000, 4501, 6000])
 def test_reports_event_time_and_covers_entire_idle_window(check, publisher, unload):
     result = check("pass", lambda ms: sample(ms, unload))
+    assert result["reason_code"] == "unloaded"
     assert publisher.ms >= 6000
     assert result["model"] == "chat"
     assert result["idle_since_ms"] == IDLE
@@ -103,14 +104,20 @@ def test_reports_event_time_and_covers_entire_idle_window(check, publisher, unlo
 def test_still_resident_at_deadline_is_a_failure_even_if_process_memory_falls(check):
     result = check("fail", lambda ms: sample(ms, process_id="worker-1",
                    process_gpu_bytes=1024 if ms < 4000 else 0), "--min-release-bytes", "512")
+    assert result["reason_code"] == "still_resident"
     assert result["unloaded_at_ms"] is None
     assert result["elapsed_seconds"] >= 6
     assert "stayed loaded" in result["reason"]
 
 
-def test_late_unload_in_delayed_closing_snapshot_is_not_on_time(check):
-    result = check("fail", lambda ms: None if 5500 < ms < 6500 else sample(ms, 6001))
-    assert result["unloaded_at_ms"] == IDLE + 6001
+@pytest.mark.parametrize("unload, expected, reason", [
+    (6000, "pass", "unloaded"), (6001, "fail", "late_unload"),
+])
+def test_delayed_closing_snapshot_uses_event_time(check, unload, expected, reason):
+    result = check(expected, lambda ms: None if 5500 < ms < 6500 else sample(ms, unload))
+    assert result["unloaded_at_ms"] == IDLE + unload
+    assert result["elapsed_seconds"] >= 6.5
+    assert result["reason_code"] == reason
 
 
 @pytest.mark.parametrize("at_completion", [None, 3])
@@ -122,7 +129,9 @@ def test_idle_start_must_rule_out_a_timer_reset_before_first_poll(check, publish
         else:
             state["idle_activity_count"] = at_completion
         return state
-    check("inconclusive", snapshot)
+    result = check("inconclusive", snapshot)
+    if at_completion is not None:
+        assert result["reason_code"] == "activity_changed"
     assert publisher.ms == 1000
 
 
@@ -164,8 +173,9 @@ def test_unload_before_expected_timeout_is_not_proof(check):
     check("inconclusive", lambda ms: sample(ms, 3999))
 
 
-def test_frozen_final_snapshot_cannot_prove_residency_at_cutoff(check):
-    check("inconclusive", lambda ms: sample(ms) if ms < 6000 else None)
+@pytest.mark.parametrize("unload", [None, 4501])
+def test_frozen_snapshot_cannot_prove_coverage_at_cutoff(check, unload):
+    check("inconclusive", lambda ms: sample(ms, unload) if ms < 6000 else None)
 
 
 @pytest.mark.parametrize("initial, replacement", [
@@ -185,8 +195,16 @@ def test_reported_unload_cannot_predate_a_resident_sample(check):
     check("inconclusive", lambda ms: sample(ms) if ms < 5500 else sample(ms, 4000))
 
 
-def test_gap_before_unload_loses_coverage_even_with_fresh_samples(check):
-    check("inconclusive", lambda ms: sample(1) if ms <= 2001 else sample(ms, 4500))
+@pytest.mark.parametrize("gap, expected, reason", [
+    (2000, "pass", "unloaded"), (2001, "inconclusive", "telemetry_gap"),
+])
+def test_gap_boundary_between_successive_samples(check, gap, expected, reason):
+    def publish(ms):
+        if ms == 1000:
+            return sample(3000 - gap)
+        return sample(ms, 4501) if ms >= 3000 else None
+
+    assert check(expected, publish)["reason_code"] == reason
 
 
 def test_clock_jump_cannot_shorten_window(check, publisher):
@@ -197,23 +215,29 @@ def test_clock_jump_cannot_shorten_window(check, publisher):
     check("inconclusive", jump)
 
 
-@pytest.mark.parametrize("threshold, expected", [(768, "pass"), (769, "fail")])
-def test_memory_threshold_uses_same_process_at_close(check, threshold, expected):
+@pytest.mark.parametrize("threshold, expected, reason", [
+    (768, "pass", "unloaded"), (769, "fail", "release_below_minimum"),
+])
+def test_memory_threshold_uses_same_process_at_close(check, threshold, expected, reason):
     def state(ms):
         return sample(ms, 4500, process_id="pid-7-start-1", process_gpu_bytes=1024 if ms < 5500 else 256)
     result = check(expected, state, "--min-release-bytes", str(threshold))
+    assert result["reason_code"] == reason
     assert result["min_release_bytes"] == threshold
     assert result["released_bytes"] == 768
     assert "GPU" in result["reason"]
     assert result["unloaded_at_ms"] == IDLE + 4500
 
 
-@pytest.mark.parametrize("closing", [{}, {"process_id": "new", "process_gpu_bytes": 0}])
-def test_missing_or_reused_process_is_not_a_release(check, closing):
+@pytest.mark.parametrize("closing, reason", [
+    ({}, "memory_unavailable"), ({"process_id": "new", "process_gpu_bytes": 0}, "process_changed"),
+])
+def test_missing_or_reused_process_is_not_a_release(check, closing, reason):
     start = {"process_id": "original", "process_gpu_bytes": 1024}
     result = check("inconclusive", lambda ms: sample(ms, 4500) | (start if ms < 4500 else closing),
                    "--min-release-bytes", "512")
     assert result["unloaded_at_ms"] == IDLE + 4500
+    assert result["reason_code"] == reason
     assert result["elapsed_seconds"] >= 4.5
     assert result["released_bytes"] is None
 
@@ -243,3 +267,42 @@ def test_text_report_names_the_evidence_and_timing(publisher, capsys):
     report = capsys.readouterr().out.lower()
     for field in ("pass", "chat", "idle start", "timeout", "elapsed", "source", "unloaded at", ".500"):
         assert field in report
+
+
+def test_json_alias_emits_result(publisher, capsys):
+    publisher.publish = lambda ms: sample(ms, 4501)
+    publisher.update()
+
+    assert main([*arguments(publisher.path), "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["kind"] == "idle-unload"
+    assert report["result"]["unloaded_at_ms"] == IDLE + 4501
+
+
+def test_text_report_escapes_model_control_characters(publisher, capsys):
+    model = "chat\nforged line\x1b[2J"
+    publisher.publish = lambda ms: sample(ms, 4501, model=model)
+    publisher.update()
+
+    assert main(arguments(publisher.path, model)) == 0
+    report = capsys.readouterr().out
+    assert ascii(model) in report.splitlines()[0]
+    assert "\x1b" not in report
+
+
+def test_network_guard_fails_even_when_missing_evidence_would_be_inconclusive(check, monkeypatch):
+    read = idle_unload._read
+
+    def read_after_attempt(path):
+        try:
+            with httpx.Client() as client:
+                client.send(httpx.Request("GET", "https://gateway.example/models"))
+        except Exception:
+            # A network exception could fall back to the missing local file.
+            pass
+        return read(path)
+
+    check("inconclusive")
+    monkeypatch.setattr(idle_unload, "_read", read_after_attempt)
+    with pytest.raises(pytest.fail.Exception, match="idle observation must not contact the serving stack"):
+        check("inconclusive")

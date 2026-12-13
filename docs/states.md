@@ -880,6 +880,11 @@ Test-connection is allowed during storage cleanup and saved-report comparison wh
   or gap over two seconds also invalidates the observation.
 - Invalid options exit 4. Interruption exits 130.
 
+Each JSON verdict includes a command-specific `result.reason_code`.
+Success reports `unloaded`. Failures report `still_resident`, `late_unload` or
+`release_below_minimum`. Inconclusive reasons include `activity_changed`,
+`telemetry_gap`, `process_changed` and `memory_unavailable`.
+
 ## Scale-down command outcomes
 
 `mark-scale-down` has its own outcomes and exit codes: `accepted` exits 0, `rejected` exits 1, and `submitted_without_acknowledgment` exits 2.

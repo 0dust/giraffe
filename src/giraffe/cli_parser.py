@@ -148,7 +148,6 @@ def parser() -> argparse.ArgumentParser:
                       help="End of the idle window, later than the timeout and at most 86400 seconds")
     idle.add_argument("--min-release-bytes", type=int, metavar="BYTES",
                       help="Also require a drop of at least this many process GPU bytes")
-    idle.add_argument("--output-format", choices=["text", "json"], default="text")
     score = commands.add_parser("score-reply", help="Measure token score drift for a fixed reply on vLLM",
                                 description="Replay a fixed continuation on a baseline and optional candidate vLLM target.")
     score.add_argument("--config", required=True, type=Path,
@@ -372,7 +371,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     experiment.add_argument("--pair", required=True, action="append", nargs=3,
                             metavar=("ORDER", "A_REPORT", "B_REPORT"),
                             help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
-    for command in (score, recheck, experiment):
+    for command in (idle, score, recheck, experiment):
         command.add_argument("--output-format", choices=["text", "json"], default="text",
                              help="Result format on stdout")
         command.add_argument("--json", action="store_const", const="json", dest="output_format",

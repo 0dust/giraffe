@@ -606,15 +606,16 @@ Start the command while the model is still loaded and **before** the idle timeou
 
 ```sh
 giraffe idle-unload --state-file ./chat.json --model chat \
-  --idle-timeout 60 --observe-for 75 --output-format json
+  --idle-timeout 60 --observe-for 75 --json
 ```
 
 Both times are whole seconds **since the last completion**, including time before
 Giraffe started. Here the expected unload window is 60 through 75 seconds,
 inclusive. Allow time for the controller's timer and teardown. Choose
 `1 <= idle-timeout < observe-for <= 86400`. Giraffe waits for the first sample
-covering the end, allowing up to two extra seconds for delivery. JSON includes
-the outcome, exit code and a `result` with the timing, source and reason.
+covering the end, allowing up to two extra seconds for delivery. Use
+`--json` or `--output-format json` for the outcome, exit code and a
+`result` with the timing, source, stable `reason_code` and readable reason.
 See [command outcomes](states.md#idle-unload-command-outcomes).
 
 ### Publish model state
