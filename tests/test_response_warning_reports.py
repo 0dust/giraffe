@@ -6,27 +6,37 @@ from giraffe.models import RequestSpec, RunReport
 from giraffe.run_wire import api_report
 from tests.summary_fixtures import render_summary
 from tests.test_fixtures import record as scoring_record
-from tests.test_performance import record, report, summary
+from tests.test_performance import LOAD_COHORT, load_record, point, record, report, staged, summary
 
 
-def test_warning_counts_follow_completion_windows_and_count_each_request_once():
-    value = report([
-        record("both", end=400, response_warnings=["repeated_tail", "excessive_whitespace"],
-               finish_reason="stop", output_tokens=40),
-        record("cap", end=500, response_warnings=["repeated_tail"], finish_reason="length", output_tokens=50),
-        record("ordinary", start=500, end=1000, finish_reason="stop", output_tokens=10),
-    ], observations={"targets": {"t": {"schedule_transitions": [
-        {"stage_id": "send", "kind": "concurrency", "start_ms": 0, "end_ms": 500, "intended_concurrency": 2},
-        {"stage_id": "drain", "kind": "drain", "start_ms": 500, "end_ms": 1000, "intended_concurrency": 0},
-    ]}}})
+def test_load_stage_warning_counts_include_drain_and_count_each_request_once():
+    value = staged([
+        # C1's warned reply completes when C2 starts, but still belongs to C1 alone.
+        load_record("both", end=2000, response_warnings=["repeated_tail", "excessive_whitespace"],
+                    finish_reason="stop", output_tokens=40),
+        load_record("ordinary", start=2000, end=3500, level=2, finish_reason="stop", output_tokens=10),
+        load_record("cap", start=2100, end=4000, level=2, response_warnings=["repeated_tail"],
+                    finish_reason="length", output_tokens=50),
+    ], [
+        dict(stage_id=point(1), check_id="load", kind="concurrency", start_ms=0, end_ms=1000, intended_concurrency=1),
+        dict(stage_id=point(1) + ".drain", check_id="load", kind="drain",
+             start_ms=1000, end_ms=2000, intended_concurrency=0),
+        dict(stage_id=point(2), check_id="load", kind="concurrency", start_ms=2000, end_ms=3000, intended_concurrency=2),
+        dict(stage_id=point(2) + ".drain", check_id="load", kind="drain",
+             start_ms=3000, end_ms=4000, intended_concurrency=0),
+    ])
+
+    first, second = [window for window in value.performance["targets"][0]["windows"] if window["kind"] == "stage"]
+    assert (first["id"], first["end_ms"], first["completion_count"]) == (f"stage:0:{LOAD_COHORT}", 2000, 1)
+    assert (second["id"], second["end_ms"], second["completion_count"]) == (f"stage:2:{LOAD_COHORT}", 4000, 2)
+    assert summary(value, window=first["id"])["metrics"]["response_warnings"]["value"] == 1
+    assert summary(value, window=second["id"])["metrics"]["response_warnings"]["value"] == 1
+
     full = summary(value)
     metrics = full["metrics"]
     assert metrics["response_warnings"]["value"] == 2
     assert metrics["response_warnings"] in full["sections"]["outcomes"]
-    for stage in (0, 1):
-        window = summary(value, window=f"stage:{stage}:generation")
-        assert window["metrics"]["response_warnings"]["value"] == 1
-    assert metrics["output_throughput"]["value"] == 100
+    assert metrics["output_throughput"]["value"] == 25
     assert metrics["length_capped"]["value"] == 1
     assert metrics["normal_finish"]["value"] == 2
     assert metrics["unscored"]["value"] == 3
