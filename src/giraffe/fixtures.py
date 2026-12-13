@@ -21,6 +21,7 @@ from pydantic import ValidationError as ModelValidationError
 from referencing.exceptions import Unresolvable
 
 from giraffe import reason_codes as rc
+from giraffe import states
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec,
                            ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
                            validated_json_schema)
@@ -1013,14 +1014,15 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     answer, stripped, unclosed = final_answer(record.output)
     if stripped:
         record = record.model_copy(update={"reasoning_stripped": True})
-    if (record.valid and record.status == "completed" and record.finish_reason in {"stop", "length"}
+    completed_validly = record.status == states.REQUEST_COMPLETED and record.valid
+    if (completed_validly and record.finish_reason in {"stop", "length"}
             and spec.identity is None and spec.scorer != "tool" and not record.tool_calls):
         record.response_warnings = _response_warnings(answer)
     if spec.scorer == "none":
         return record.model_copy(update={"score": None, "score_message": "No semantic scorer."})
     if spec.scorer == "tool":
         return _score_tool_response(expectation, record)
-    if record.status != "completed" or not record.valid:
+    if not completed_validly:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })

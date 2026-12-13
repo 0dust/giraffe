@@ -17,7 +17,7 @@ from . import reason_codes as rc, states
 from .conditions import condition_labels
 from .deployment import placement_visible, redact_url
 from .check_verdicts import caveat_text
-from .models import CHECK_NAMES, CheckResult, RunReport, known_request_counts
+from .models import CHECK_NAMES, CheckResult, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 
@@ -440,16 +440,21 @@ def _placement(report: RunReport, targets: list[str]) -> dict[str, dict]:
     return found
 
 
-def _sections(report: RunReport) -> list[ExtraSection]:
-    sections = []
-    warned = 0
-    observed = set()
+def response_warning_summary(report: RunReport) -> dict[str, int | list[ResponseWarning]] | None:
+    """Count saved requests with warnings and collect the warning codes they carry."""
+    count = 0
+    observed: set[ResponseWarning] = set()
     for record in report.requests:
         if record.response_warnings:
-            warned += 1
+            count += 1
             observed.update(record.response_warnings)
-    if warned:
-        sections.append(ExtraSection("response_warnings", "", {"count": warned, "observed": observed}))
+    return {"count": count, "observed": sorted(observed)} if count else None
+
+
+def _sections(report: RunReport) -> list[ExtraSection]:
+    sections = []
+    if warnings := response_warning_summary(report):
+        sections.append(ExtraSection("response_warnings", "", warnings))
     for check in report.checks:
         if check.id == "gateway_policy" and (policy := check.metrics.get("gateway_policy")):
             sections.append(ExtraSection("gateway_policy", check.target, policy))

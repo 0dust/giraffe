@@ -1,9 +1,11 @@
 """Response warnings stay separate from completion outcomes and token accounting."""
 
 from giraffe.ci_output import write_summary_md
-from giraffe.models import RunReport
+from giraffe.fixtures import score_response
+from giraffe.models import RequestSpec, RunReport
 from giraffe.run_wire import api_report
 from tests.summary_fixtures import render_summary
+from tests.test_fixtures import record as scoring_record
 from tests.test_performance import record, report, summary
 
 
@@ -40,6 +42,29 @@ def test_summary_counts_requests_across_the_run_without_listing_every_reply():
     assert "warning-id-" not in text
 
 
+def test_report_counts_a_shared_response_with_both_warnings_once():
+    spec = RequestSpec(fixture_id="short", scenario="warm", check_ids=["serving", "first_output"],
+                       messages=[{"role": "user", "content": "Describe Canada."}], scorer="none")
+    flagged = score_response(spec, scoring_record(
+        spec, "Ottawa.\n" * 36 + "\n" * 40, id="flagged", target="t", finish_reason="stop"))
+    control = score_response(spec, scoring_record(
+        spec, "".join(f"| City {i} | Canada |\n" for i in range(36)),
+        id="control", target="t", finish_reason="stop"))
+    value = report([flagged, control])
+
+    payload = api_report(value)
+    assert payload["response_warning_summary"] == {
+        "count": 1, "observed": ["excessive_whitespace", "repeated_tail"],
+    }
+    assert payload["requests"][0]["check_ids"] == ["serving", "first_output"]
+    assert payload["requests"][0]["response_warnings"] == ["repeated_tail", "excessive_whitespace"]
+    assert "response_warnings" not in payload["requests"][1]
+    assert all("output" not in row for row in payload["requests"])
+    text = " ".join(render_summary(value)[0].split())
+    assert "Response warnings · 1 request" in text
+    assert "The reply ended with repeated text and excessive whitespace." in text
+
+
 def test_summary_names_only_observed_warning(tmp_path):
     value = report([record(response_warnings=["excessive_whitespace"])])
     path = tmp_path / "summary.md"
@@ -56,5 +81,7 @@ def test_legacy_report_without_warning_evidence_makes_no_claim():
     assert "response_warnings" not in saved["requests"][0]
     legacy = RunReport.model_validate(saved)
     assert "response_warnings" not in summary(legacy)["metrics"]
-    assert "response_warnings" not in api_report(legacy)["requests"][0]
+    payload = api_report(legacy)
+    assert "response_warnings" not in payload["requests"][0]
+    assert "response_warning_summary" not in payload
     assert "Response warnings" not in render_summary(legacy)[0]

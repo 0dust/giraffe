@@ -326,12 +326,10 @@ const hasResponseWarning=record=>record?.response_warnings?.length>0;
 function responseWarningText(record) {
   return record.response_warnings.map(code=>responseWarningLabels[code] || 'Response warning').join(' · ');
 }
-function renderResponseWarnings(records) {
-  const flagged=records.filter(hasResponseWarning);
-  if(!flagged.length)return '';
-  const observed=Object.entries(responseWarningLabels).filter(([code])=>flagged.some(r=>r.response_warnings.includes(code)));
-  return `<section class="notice warning" role="status"><strong>${number(flagged.length)} request${flagged.length===1?'':'s'} with response warnings across this run</strong>
-    <ul>${observed.map(([,label])=>`<li>${label}</li>`).join('')}</ul>
+function renderResponseWarnings(summary) {
+  if(!summary)return '';
+  return `<section class="notice warning" role="status"><strong>${number(summary.count)} request${summary.count===1?'':'s'} with response warnings across this run</strong>
+    <ul>${summary.observed.map(code=>`<li>${responseWarningLabels[code]}</li>`).join('')}</ul>
     <p>Throughput still counts reported output tokens. These warnings do not change answer scores.</p>
     <button type="button" class="text-button" data-action="show-response-warnings">Show flagged requests</button></section>`;
 }
@@ -1973,7 +1971,7 @@ function renderReport() {
   env.patch($('#main'),`<div class="page-heading result-heading ${absolute}${entering?' is-entering':''}"><div><div class="eyebrow">Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(absolute==='error'?'Run could not finish':mainFinding(report))}</h1>${renderGuidance(report,d)}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div><div class="actions">${savedBaseline?`<p class="baseline-saved"><span aria-hidden="true">✓</span> Saved as baseline <strong>${escape(savedBaseline.name)}</strong></p>`:''}${resultActions(report,{completePass,savedBaseline})}<button class="button" data-action="rerun">${icon('repeat')} Run again</button>${compareButton}</div></div>
   ${renderBaselineSummary(report,absolute)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
-  ${renderResponseWarnings(report.requests)}
+  ${renderResponseWarnings(report.response_warning_summary)}
   ${actions.renderSavedAnalysis?.()||''}
   ${renderReportToolbar({preparation:'workload'})}${renderPerformance()}
   <section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${viewState.reportView.tab==='results'?'':'hidden'}>${renderResultsJump()}

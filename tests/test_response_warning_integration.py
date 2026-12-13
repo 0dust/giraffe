@@ -1,13 +1,19 @@
 """Streamed answer warnings survive the runner, retention, storage, and compact report."""
 
+import json
+
+import httpx
 import pytest
 
+from giraffe.cli_parser import load_report
 from giraffe.models import RequestSpec, RunReport
-from giraffe.reporting import _report_json_chunks, _retained
+from giraffe.planning import count_plan
+from giraffe.reporting import _report_json_chunks, _retained, write_report
 from giraffe.run_wire import api_report
-from giraffe.runner import _Run
-from tests.test_client import event, setup_client
+from giraffe.runner import _Run, run_suite
+from tests.test_client import Chunks, event, setup_client
 from tests.test_performance import report, summary
+from tests.test_response_plan import configured
 from tests.virtual_clock import run_virtual
 
 
@@ -64,3 +70,54 @@ def test_whitespace_only_stream_keeps_no_answer_outcome(monkeypatch):
     record = run_virtual(monkeypatch, scenario())
     assert record.status == "failed" and record.error_code == "no_answer_output"
     assert "response_warnings" not in record.model_dump()
+
+
+def test_shared_response_warning_counts_once_after_saving(monkeypatch, tmp_path):
+    config = configured(retention="none", max_requests=6, limits={"min_samples": 3})
+    replies = [
+        "K7P4",
+        "Ottawa.\n" * 36 + "\n" * 40,
+        "The blue box holds seven red cards. The label on each card is K7P4.",
+        *["The blue box holds seven red cards."] * 3,
+    ]
+    sent = []
+
+    def respond(request):
+        index = len(sent)
+        sent.append(request)
+        answer = replies[index]
+        return httpx.Response(200, stream=Chunks([
+            .01, event(answer[:2]), .01, event(answer[2:]),
+            event(finish="stop", usage={"prompt_tokens": 24, "completion_tokens": 72 if index == 1 else 2}),
+            b"data: [DONE]\n\n",
+        ]), headers={"content-type": "text/event-stream"})
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **options: original(
+        transport=httpx.MockTransport(respond), **options,
+    ))
+    live = run_virtual(monkeypatch, run_suite(config))
+    saved = load_report(write_report(live, tmp_path))
+    assert count_plan(config)["planned_total"] == len(sent) == len(saved.requests) == 6
+    assert all(request.method == "POST" and request.url.path.endswith("/chat/completions") for request in sent)
+    short_cap = config.effective_check("serving")["max_output_tokens"]
+    assert [json.loads(request.content)["max_tokens"] for request in sent] == [
+        *[short_cap] * 3, *[config.max_output_tokens] * 3,
+    ]
+    records = saved.requests
+    assert [r.scenario for r in records] == ["initial", "warm", "warm", *["generation"] * 3]
+    assert [r.score for r in records] == [True, False, True, None, None, None]
+    assert all(r.valid and r.output == "" for r in records)
+    evidence_start = {"access": 0, "serving": 0, "first_output": 1, "generation": 3}
+    completed_checks = {check.id: check for check in saved.checks if check.status != "skipped"}
+    assert completed_checks.keys() == evidence_start.keys()
+    for check_id, start in evidence_start.items():
+        check = completed_checks[check_id]
+        assert check.evidence_ids == [r.id for r in records[start:]]
+        assert (check.status, check.reasons) == ("pass", [])
+    assert set(records[1].check_ids) == {"access", "serving", "first_output"}
+    assert [r.model_dump().get("response_warnings", []) for r in records] == [
+        [], ["repeated_tail", "excessive_whitespace"], [], [], [], [],
+    ]
+    assert api_report(saved)["response_warning_summary"]["count"] == 1
+    assert summary(saved, window="full:warm")["metrics"]["response_warnings"]["value"] == 1
