@@ -120,6 +120,20 @@ def test_losing_accepted_rate_fails_baseline_without_bootstrap_sample_minimum():
     assert next(check for check in compared.checks if check.id == "baseline").evidence_ids == point["request_ids"]
 
 
+@pytest.mark.parametrize("pooled_current", [False, True])
+def test_pooled_arrival_rates_cannot_establish_an_acceptance_gain_or_loss(pooled_current):
+    clean = arrival_report(count=5)
+    pooled = clean.model_copy(deep=True)
+    point = lose_rate(pooled)
+    # Older rounded point IDs could link a failed point to both rates' requests.
+    point.update(request_ids=[r.id for r in pooled.requests], dispatched=len(pooled.requests))
+
+    compared = compare_baseline(pooled, clean) if pooled_current else compare_baseline(clean, pooled)
+    load = compared.baseline["targets"][0]["load_test"]
+    assert [row["acceptance_change"] for row in load["points"]] == ["unchanged_accepted", "work_changed"]
+    assert load["points"][1]["status"] == "inconclusive"
+
+
 def test_load_acceptance_qualifies_only_the_point_with_changed_stream_options():
     baseline = arrival_report(count=5)
     baseline.manifest["config"]["limits"]["min_samples"] = 2

@@ -268,6 +268,26 @@ giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+### Response warnings
+
+If the run summary shows response warnings, select **Show flagged requests**
+in the browser or HTML report to see the affected replies under **Individual
+requests**. Each request counts once, even if both warnings apply. Giraffe
+saves the `response_warnings` codes in `report.json` even with `--retention none`
+and answer checking off.
+
+- `repeated_tail` flags at least eight consecutive copies of the same text at
+  the end of the answer or just before trailing whitespace. The pattern contains
+  a letter or digit, spans at most 256 characters and repeats across at least
+  64 characters.
+- `excessive_whitespace` flags at least 16 trailing line breaks after an answer.
+  CRLF counts as one break. Giraffe also counts standalone CR and LF, vertical
+  tab, form feed, next line (NEL), line separator and paragraph separator.
+
+These patterns can be intentional. The warnings leave scores, request status
+and stop reasons unchanged. Throughput still uses reported token counts,
+including tokens spent on repeated text or blank lines.
+
 ## Run a saved run again
 
 `giraffe run --from RUN_DIR` (or `--from REPORT.json`, a saved report file) reruns the

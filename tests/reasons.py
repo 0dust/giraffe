@@ -7,7 +7,9 @@ from giraffe import reason_codes as rc
 def assert_reasons(check, code: str, *, sentence: str, **params) -> None:
     """``check`` leads with ``code`` and these params, and its summary states ``sentence``.
 
-    Tying the code to its sentence catches a stale reason left by a same-status rewrite.
+    Tying the code to its sentence catches a stale reason left by a same-status rewrite; where the
+    sentence states a cause the facts do not establish, it pins that unchanged sentence beside the
+    true code.
     """
     assert check.reasons, f"{check.target}/{check.id} ({check.status}) has no reasons: {check.summary!r}"
     first = check.reasons[0]

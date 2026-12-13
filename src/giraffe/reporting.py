@@ -1224,6 +1224,11 @@ def _compare_load_tests(
             return None
         if dispatched_count(records) != point.get("dispatched", 0):
             return None
+        # Rounded point IDs in older reports could pool requests from distinct
+        # rates. Filtering out those requests cannot repair the saved verdict.
+        rate = point.get("rate")
+        if rate is not None and any((r.load_point or {}).get("rate") not in (None, rate) for r in records):
+            return None
         return records
 
     def snapshot(run, point):
@@ -2727,9 +2732,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         if failures or load_failures:
             status = "fail"
             summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
-            baseline_reasons = [rc.reason("baseline_regression", metric_regressions=len(failures),
-                                 load_regressions=len(load_failures), baseline_run_id=baseline.run_id,
-                                 uncompared_reason_codes=reason_codes)]
+            baseline_reasons = [
+                rc.reason("baseline_regression", metric_regressions=len(failures), load_regressions=len(load_failures),
+                          uncompared_reason_codes=reason_codes, baseline_run_id=baseline.run_id)
+                if len(baseline.run_id) <= rc.MAX_REASON_STR_CHARS else
+                rc.reason("baseline_regression", metric_regressions=len(failures), load_regressions=len(load_failures),
+                          uncompared_reason_codes=reason_codes)]
             if load_failures:
                 summary += f" {len(load_failures)} previously acceptable tested load(s) now fail."
             if verdict_reasons:

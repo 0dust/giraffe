@@ -361,7 +361,8 @@ def test_pack_quiet_preparation_failure_is_inconclusive_even_with_scored_coverag
                    scenario="pack_control", check_ids=["correctness"], valid=False,
                    status="failed", not_dispatched=True)
     run.records.append(local)
-    pack = runner._pack_results(run, target)
+    pack, control_reasons = runner._pack_results(run, target)
+    assert control_reasons == []
     assert pack["coverage_complete"]
     assert pack["control_status"] == "inconclusive"
     assert pack["cases"][0]["quiet"]["status"] == "inconclusive"

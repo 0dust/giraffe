@@ -23,6 +23,15 @@ AUTHORITATIVE_TERMINATION_REASONS = {
 }
 
 
+def load_rate_text(rate: float) -> str:
+    """Round-trip the configured rate in load point IDs and their labels.
+
+    Six significant digits (:g) can give distinct stages the same ID.
+    Keep the compact spelling of integer rates, e.g. r5 rather than r5.0.
+    """
+    return str(rate).removesuffix(".0")
+
+
 class ScheduleObservation:
     """Record scheduler intent, independently of admission or actual occupancy.
 
@@ -224,6 +233,7 @@ async def run_stage(
     stage_cutoff = min(stage_end, deadline)
     explicit = isinstance(traffic, ExplicitTrafficStage)
     sending_finished_at = None
+    recorded_sending_end = None
     offer_lags_ms = [None] * len(schedule)
     outcomes = [states.OFFER_NOT_OFFERED] * len(schedule)
     dropped_indices: set[int] = set()
@@ -281,11 +291,15 @@ async def run_stage(
         return states.OFFER_DROPPED_LATE if missed_arrival(offset, now) else None
 
     def finish_sending() -> float:
-        nonlocal sending_finished_at
+        nonlocal sending_finished_at, recorded_sending_end
         if sending_finished_at is None:
             now = clock.monotonic()
             sending_finished_at = max(started_at, min(now, stage_cutoff)) if explicit else now
-            intent.begin_drain(sending_finished_at)
+            # Load reports the closed sending window even if the scheduler
+            # wakes later. Keep the actual wake as the drain timeout anchor.
+            recorded_sending_end = (max(started_at, min(sending_finished_at, stage_cutoff))
+                                    if check_id == "load" else sending_finished_at)
+            intent.begin_drain(recorded_sending_end)
         return sending_finished_at
 
     def drop(index: int, outcome: str):
@@ -457,7 +471,8 @@ async def run_stage(
                 except asyncio.CancelledError:
                     reasons.append("Traffic stage cancelled.")
                     interrupted = True
-        intent.finish(clock.monotonic())
+        finished_at = clock.monotonic()
+        intent.finish(finished_at)
 
     # A task cancelled before its coroutine starts still consumed an offer.
     for index, outcome in enumerate(outcomes):
@@ -467,14 +482,14 @@ async def run_stage(
     evidence = StageEvidence(
         stage_index=stage_index, rate_rps=rate_rps,
         duration_seconds=traffic.duration_seconds,
-        observation_seconds=clock.monotonic() - started_at,
+        observation_seconds=finished_at - started_at,
         schedule=tuple(schedule), outcomes=tuple(outcomes), records=tuple(records),
         lifetimes=tuple(lifetimes.values()), reasons=tuple(reasons), peak=peak,
         execution_errors=execution_errors, overflow=overflow, interrupted=interrupted,
         drain_expired=drain_expired, stalls=tuple(stalls),
         arrival=traffic.arrival,
         started_monotonic=started_at,
-        sending_seconds=min(traffic.duration_seconds, sending_finished_at-started_at),
+        sending_seconds=min(traffic.duration_seconds, recorded_sending_end - started_at),
         offer_lags_ms=tuple(offer_lags_ms),
     )
     return evidence

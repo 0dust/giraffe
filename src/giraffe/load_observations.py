@@ -106,7 +106,7 @@ def _timestamps_consistent(start, end, sending, observation, rows, *, arrival):
     return True
 
 
-def _window(point, rows):
+def _window_bounds(point, rows):
     sending = _number(point.get("delivered_window_seconds"))
     observation = _number(point.get("observation_seconds"))
     recorded_drain = _number(point.get("drain_seconds"))
@@ -118,15 +118,12 @@ def _window(point, rows):
     consistent = (
         drain is not None
         and (point.get("drain_seconds") is None
-             or recorded_drain is not None and math.isclose(drain, recorded_drain, abs_tol=1e-6))
+             or recorded_drain is not None and math.isclose(
+                 drain, recorded_drain, rel_tol=0, abs_tol=WINDOW_TOLERANCE_MS / 1000))
         and (point.get("sending_start_ms") is None or start is not None)
         and (point.get("sending_end_ms") is None or end is not None)
         and _timestamps_consistent(start, end, sending, observation, rows, arrival=point.get("pattern") != "concurrent")
     )
-    # All terminal requests take time, but only completed transports count toward throughput.
-    completed = [row for row in rows if row.status == "completed"] if rows is not None else None
-    finish = _completed_after(completed, end) if consistent else None
-    during_sending = len(completed) - finish if finish is not None else None
     return {
         "sending_start_ms": start,
         "sending_seconds": sending,
@@ -134,11 +131,41 @@ def _window(point, rows):
         "recorded_drain_seconds": recorded_drain,
         "observation_seconds": observation,
         "sending_end_ms": end,
-        "completed_during_drain": finish,
-        "completed_during_sending": during_sending,
-        "sending_completed_requests_per_second": _fraction(during_sending, sending),
         "consistent": consistent,
     }
+
+
+def load_stage_window_consistent(stage, rows, point, *, arrival):
+    """Reconcile a closed scheduler interval with its records and any saved point."""
+    if stage["duration_s"] <= 0 or not _timestamps_consistent(
+        stage["start_ms"], stage["sending_end_ms"], stage["sending_s"],
+        stage["duration_s"], rows, arrival=arrival
+    ):
+        return False
+    if point is None:
+        return True
+    bounds = _window_bounds(point, None)
+    return bounds["consistent"] and all(
+        bounds[key] is None or math.isclose(bounds[key] * scale, stage[stage_key] * scale,
+                                            rel_tol=0, abs_tol=WINDOW_TOLERANCE_MS)
+        for key, stage_key, scale in (
+            ("sending_start_ms", "start_ms", 1),
+            ("sending_end_ms", "sending_end_ms", 1),
+            ("sending_seconds", "sending_s", 1000),
+            ("observation_seconds", "duration_s", 1000),
+            ("recorded_drain_seconds", "drain_s", 1000),
+        )
+    )
+
+
+def _window(point, rows):
+    bounds = _window_bounds(point, rows)
+    # All terminal requests take time, but only completed transports count toward throughput.
+    completed = [row for row in rows if row.status == "completed"] if rows is not None else None
+    finish = _completed_after(completed, bounds["sending_end_ms"]) if bounds["consistent"] else None
+    during_sending = len(completed) - finish if finish is not None else None
+    return dict(bounds, completed_during_drain=finish, completed_during_sending=during_sending,
+                sending_completed_requests_per_second=_fraction(during_sending, bounds["sending_seconds"]))
 
 
 def _completed_after(rows, end):

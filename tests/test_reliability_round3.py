@@ -356,7 +356,7 @@ async def test_declared_gpu_count_reaches_assessment(monkeypatch):
 def test_gpu_temperature_limit_requires_repeated_observation(temperatures, limit, expected):
     snapshots = [snapshot({'0': [100, 30, temp, 0, 0]}, timestamp=time.time() * 1000)
                  for temp in temperatures]
-    metrics, status, _ = telemetry.assess_gpu(snapshots, 60, gpu_max_temperature_c=limit)
+    metrics, status, _, _reasons = telemetry.assess_gpu(snapshots, 60, gpu_max_temperature_c=limit)
     assert status == expected
     assert metrics['max_temperature_c'] == max(temperatures)
 
