@@ -185,11 +185,17 @@ def test_guard_keeps_a_teardown_failure_and_its_violations(pytester):
 
 
 def test_guard_attributes_undeclared_vote_error_to_judging_test(pytester):
+    # The subprocess runs in pytester's temporary directory. Stage its helper imports there.
+    tests_dir = Path(__file__).parent
+    pytester.makepyfile(
+        judging_helpers=(tests_dir / "test_judging.py").read_text(),
+        virtual_clock=(tests_dir / "virtual_clock.py").read_text(),
+    )
     result = guarded_run(pytester, """
         from giraffe import judging, states
         from giraffe.scoring_facts import scoring_facts
-        from tests.test_judging import configuration, fixture, record, response, transport
-        from tests.virtual_clock import run_virtual
+        from judging_helpers import configuration, fixture, record, response, transport
+        from virtual_clock import run_virtual
 
         def test_invalid_vote_category(monkeypatch):
             make_error = judging._error
