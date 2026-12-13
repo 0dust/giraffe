@@ -192,7 +192,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
             "discovery": "Configured metrics_url, otherwise one same-origin /metrics route; no port scanning or inference credential forwarding.",
             "profiles": "Explicit metric-name contracts; unknown profiles are detected only from published exact names."},
             "token_evidence": {"collection": "Bounded, request-budgeted setup probes negotiate streamed logprobs and usage before timed workloads.",
-                "limitation": "Exact token ITL requires matching usage and distinct single-token reads; buffered events remain unavailable."},
+                "limitation": "Token ITL and direct TPOT need streamed logprobs that account for every answer token and match usage. Tokens that arrive together are timed as one arrival."},
             "host_metrics_url": {"field": "targets[].host_metrics_url",
             "label": "Server host exporter URL", "optional": True, "profile": "node_exporter",
             "metrics": ["host_cpu_percent", "host_ram_used_bytes", "host_ram_total_bytes"],

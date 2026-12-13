@@ -8,6 +8,16 @@ from typing import AsyncIterator, Awaitable, Callable
 import httpx
 
 
+def inference_header_bindings(api_key_env: str | None, headers_env: dict[str, str]) -> tuple[str | None, dict[str, str]]:
+    """Resolve overrides of built-in headers without reading any secrets."""
+    defaults = {"accept": "Accept"}
+    if api_key_env:
+        defaults["authorization"] = "Authorization"
+    custom = {defaults.get(name.lower(), name): ref for name, ref in headers_env.items()}
+    key = None if "Authorization" in custom else api_key_env or None
+    return key, custom
+
+
 async def _finish_cleanup(task: asyncio.Task) -> None:
     cancelled = False
     while not task.done():

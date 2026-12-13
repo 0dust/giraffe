@@ -69,10 +69,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "7"
+CURRENT_SCHEMA = "8"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -2179,6 +2179,18 @@ class RunConfig(Model):
         return {name: value.model_dump(exclude_unset=True) for name, value in options.items()}
 
 
+def _check_config(config: RunConfig, check_id: str) -> RunConfig:
+    """Apply one check’s effective settings while retaining its timeout source."""
+    effective = config.effective_check(check_id)
+    resolved = config.model_copy(update={
+        key: Limits.model_validate(value) if key == "limits" else value
+        for key, value in effective.items() if key in RunConfig.model_fields
+    })
+    options = config.test_options.get(check_id)
+    resolved._request_timeout_check = check_id if options and options.request_timeout_seconds is not None else None
+    return resolved
+
+
 class DraftTarget(Target):
     """An endpoint being configured may not have a model selected yet."""
 
@@ -2524,60 +2536,62 @@ class RequestRecord(PersistedModel):
         return None
 
     @property
-    def tpot_direct_reason(self) -> str | None:
+    def token_timing_reason(self) -> tuple[str, str] | None:
+        """Why streamed logprobs cannot time this reply's answer arrivals (ITL and direct TPOT)."""
         if not self.timing_schema:
-            return "Timing schema predates client content-event collection."
+            return "no_timing", "Timing schema predates client content-event collection."
         if not self.stream:
-            return "Non-streamed replies do not provide token arrival timing."
+            return "not_streamed", "Reply was not streamed."
         if not self.valid or self.status != "completed":
-            return "A valid completed answer and matching usage are required."
+            return "not_complete", "A valid completed reply is required."
         if self.output_tokens is None:
-            return "Answer-token usage is missing or includes unseparated reasoning."
+            if self.completion_tokens is None:
+                return "no_usage", "Reply carried no token counts."
+            return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1 or self.streamed_answer_tokens == 1:
-            return "Single-token answers have no subsequent-token interval."
+            return "short_answer", "Single-token answers have no subsequent-token interval."
         if self.output_events_truncated or self.read_timestamps_truncated:
-            return "Receipt-event evidence was truncated; collect a shorter response."
+            return "truncated", "Receipt-event evidence was truncated; collect a shorter response."
         if self.reasoning_stripped:
-            return "Inline reasoning lacks an independently aligned answer-token population."
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        if not events or events[0].get("token_count") != 1:
-            return "The first answer event is not proven to contain exactly one token; collect aligned streamed logprobs."
+            return "reasoning_inline", "Inline reasoning lacks an independently aligned answer-token population."
         if self.streamed_answer_tokens is None:
-            return "Streamed token-boundary evidence does not match answer usage."
-        if (len(events) < 2 or len({event["read_id"] for event in events}) != len(events)
-                or events[-1]["at_ms"] <= events[0]["at_ms"]):
-            return "Buffered answer events do not supply independent token arrival times."
+            return "unproven_tokens", "Streamed logprobs do not account for every answer token or do not match usage."
+        reads = {event["read_id"] for event in self.output_events if event["kind"] == "answer"}
+        if len(reads) < 2:
+            return "single_arrival", "Every answer token arrived in one network read."
         return None
+
+    @property
+    def answer_arrivals(self) -> list[tuple[float, int]] | None:
+        """(receipt ms, proven tokens) per answer-bearing network read."""
+        if self.token_timing_reason is not None:
+            return None
+        arrivals = {}
+        for event in self.output_events:
+            if event["kind"] == "answer":
+                at, tokens = arrivals.get(event["read_id"], (event["at_ms"], 0))
+                arrivals[event["read_id"]] = at, tokens + event["token_count"]
+        return list(arrivals.values())
 
     @property
     def tpot_direct_ms(self) -> float | None:
-        """Mean answer-token interval, excluding one proven first-event token.
+        """Mean answer-token interval after the first answer read.
 
-        Later multi-token events retain their actual shared receipt timestamp;
-        this mean is not an observed individual-token latency distribution.
+        Tokens in the first read all arrived at its receipt time, so none of them
+        has an interval; later reads keep their actual shared receipt time.
         """
-        if self.tpot_direct_reason is not None:
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        return (events[-1]["at_ms"] - events[0]["at_ms"]) / (self.streamed_answer_tokens - 1)
-
-    @property
-    def itl_reason(self) -> str | None:
-        reason = self.tpot_direct_reason
-        if reason is not None:
-            return reason
-        if any(event.get("token_count") != 1 for event in self.output_events
-               if event["kind"] == "answer"):
-            return "Multi-token answer events lack individual token arrival timestamps."
-        return None
+        return (arrivals[-1][0] - arrivals[0][0]) / (self.streamed_answer_tokens - arrivals[0][1])
 
     @property
     def itl_ms(self) -> list[float] | None:
-        """Only proven one-token, independent-read events yield token ITL."""
-        if self.itl_reason is not None:
+        """Gaps between answer arrivals; tokens sharing a network read form one arrival."""
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        times = [event["at_ms"] for event in self.output_events if event["kind"] == "answer"]
-        return [right - left for left, right in zip(times, times[1:])]
+        return [right[0] - left[0] for left, right in zip(arrivals, arrivals[1:])]
 
     @property
     def stream_gap_applicable(self) -> bool:
@@ -2744,6 +2758,10 @@ class RunReport(PersistedModel):
     def _source_schema(self) -> str | int | None:
         return CURRENT_SCHEMA
 
+    @cached_property
+    def _invalid_reassessment_inputs(self) -> set[tuple[str, str]]:
+        return set()
+
     schema_version: str = CURRENT_SCHEMA
     suite_version: str = __version__
     run_id: str
@@ -2768,11 +2786,17 @@ class RunReport(PersistedModel):
         report = handler(value)
         if isinstance(value, dict):
             report._source_schema = value.get("schema_version")
+            from .answer_evaluation import invalid_reassessment_inputs
+            report._invalid_reassessment_inputs = invalid_reassessment_inputs(value, report)
         return report
 
     @model_validator(mode="after")
     def aggregate_performance(self, info: ValidationInfo):
-        self._stored_derived = "performance" in self.model_fields_set
+        from .performance import PERFORMANCE_SCHEMA
+
+        # A stored summary is a cache: trust it only when this code derived it the same way.
+        self._stored_derived = ("performance" in self.model_fields_set
+                                and self.performance.get("performance_schema") == PERFORMANCE_SCHEMA)
         if not (info.context or {}).get("metadata_only"):
             from .performance import build_performance
             from .conditions import aggregate_conditions, scheduled_multi_user_window
@@ -2781,8 +2805,8 @@ class RunReport(PersistedModel):
 
             refresh_saved_pack_labels(self)
             missing = {"performance", "conditions"} - self.model_fields_set
-            if "performance" in missing or self._stored_derived:
-                self.performance = build_performance(self)
+            # Reuses a current stored summary; derives a missing or stale one from request evidence.
+            self.performance = build_performance(self)
             if "conditions" in missing or any(
                     row.get("planned_kind") != "exact" and scheduled_multi_user_window(row.get("condition_id"))
                     for row in self.conditions):
@@ -2811,8 +2835,9 @@ class RunReport(PersistedModel):
         if error := report_schema_error(value["schema_version"]):
             raise PydanticCustomError("report_schema", "{message}", {"message": error})
         value = {**value, "schema_version": str(value["schema_version"])}
-        if not {"performance", "conditions"} <= value.keys():
-            value["observations"] = {**value.get("observations", {}), "derived_recomputed": True}
+        observations = value.get("observations", {})
+        if isinstance(observations, dict) and not {"performance", "conditions"} <= value.keys():
+            value["observations"] = {**observations, "derived_recomputed": True}
         return value
 
     @model_validator(mode="before")

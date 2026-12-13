@@ -8,7 +8,7 @@ import math
 import codecs
 import json
 import hashlib
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
 import os
@@ -29,7 +29,7 @@ from .caps import (
 )
 from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
-from giraffe.transport import HTTPClientPool, _finish_cleanup
+from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -114,17 +114,18 @@ def models_url(url: str) -> str:
 
 
 def _headers(target: Target) -> dict[str, str]:
+    key, custom = inference_header_bindings(target.api_key_env, target.headers_env)
     headers = {"Accept": "application/json, text/event-stream"}
     if target._api_key is not None:
         headers["Authorization"] = f"Bearer {target._api_key.get_secret_value()}"
-    elif target.api_key_env:
-        value = os.environ.get(target.api_key_env)
+    elif key:
+        value = os.environ.get(key)
         if not value:
-            error = ValueError(f"API key environment variable {target.api_key_env} is not set")
+            error = ValueError(f"API key environment variable {key} is not set")
             error.code = rc.API_KEY_ENV_NOT_SET
             raise error
         headers["Authorization"] = f"Bearer {value}"
-    for header, name in target.headers_env.items():
+    for header, name in custom.items():
         value = os.environ.get(name)
         if not value:
             error = ValueError(f"Missing header environment variable: {name}")
@@ -224,6 +225,43 @@ def _object(payload: str | bytes, *, strict_gateway_json: bool = False) -> dict[
         # Arbitrary endpoint messages can include prompt content or credentials.
         raise _ProtocolError(rc.ENDPOINT_ERROR_REPORTED, "endpoint returned an API error in the response body")
     return value
+
+
+@asynccontextmanager
+async def json_probe_client(headers: dict[str, str]) -> AsyncIterator[HTTPClientPool]:
+    """Keep one credential-scoped connection for a sequence of bounded JSON probes."""
+    from .identities import IdentityCookieJar, identity_scope
+
+    def factory():
+        return outbound.attach(httpx.AsyncClient(
+            headers=headers, cookies=IdentityCookieJar(), follow_redirects=False, timeout=None,
+        ))
+
+    task = asyncio.current_task()
+    cancellations = task.cancelling()
+    try:
+        with identity_scope(True):
+            async with aclosing(HTTPClientPool(factory, max_connections=1)) as client:
+                yield client
+    except Exception as exc:
+        # A failing stream close can replace CancelledError. Preserve caller cancellation
+        # across targets. Each request deadline has already withdrawn its own cancellation.
+        if task.cancelling() > cancellations:
+            raise asyncio.CancelledError from exc
+        raise
+
+
+async def post_bounded_json(client: HTTPClientPool, url: str, payload: dict, timeout: float) -> dict:
+    """Read one non-streaming JSON response within a single deadline and byte budget."""
+    async with asyncio.timeout(timeout):
+        async with client.stream("POST", url, json=payload,
+                                 headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
+            if response.status_code != 200:
+                raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
+            # Avoid inflating a compressed body before the byte limit can be checked.
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                raise _ProtocolError(rc.UNEXPECTED_CONTENT_ENCODING, "Compressed JSON responses are unsupported")
+            return _object(await _limited_body(response), strict_gateway_json=True)
 
 
 def _text(value: Any) -> str:
@@ -1098,7 +1136,14 @@ class LLMClient:
                     # Some endpoints attach a mixed reasoning/answer token batch
                     # to the reasoning delta. Count only exact, unambiguous text
                     # matches; observed tokens do not establish final usage.
-                    if answer and not reasoning and token_text == answer:
+                    # Speculative decoding can accept the stop token in the answer's last step: vLLM
+                    # lists its logprob but omits its text, and usage counts it. The trailing stop
+                    # entry may render as "" or as special-token text (e.g. "<|im_end|>"), so test
+                    # for it before the exact join; otherwise an empty stop entry would be counted.
+                    if (answer and not reasoning and choice.get("finish_reason") == "stop"
+                            and "".join(part["token"] for part in token_parts[:-1]) == answer):
+                        tokens = len(token_parts) - 1
+                    elif answer and not reasoning and token_text == answer:
                         tokens = len(token_parts)
                     elif reasoning and not answer and token_text == reasoning:
                         reasoning_token_count = len(token_parts)

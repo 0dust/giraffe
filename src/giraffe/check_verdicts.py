@@ -7,12 +7,21 @@ here once.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from decimal import Decimal
 
 from .fixtures import final_answer, is_refusal
+from .request_outcome import request_outcome
+from .timeout_warning import REQUEST_TIMEOUT_REASONS, output_started, setting_label, timeout_setting
 
 # What each check exercises, as "the miss does not depend on <condition>".
 CONDITION = {"cancellation": "cancellation", "recovery": "sustained traffic"}
 MECHANISM = {"cancellation": "Cancellation", "recovery": "Recovery after load"}
+
+
+def user_stop_summary(retained: int, planned: int | None) -> str:
+    if planned is None:
+        return f"Stopped by you after {retained} requests. This duration-based workload has no fixed request count."
+    return f"Stopped by you after {retained} of {max(planned, retained)} planned requests."
 
 
 def _plain(value: float) -> str:
@@ -102,9 +111,23 @@ def misses_text(rows: list[dict], scope: str = "") -> str:
     return "; ".join(parts)
 
 
-def correctness_sentence(correct: int, scored: int, required: float, what: str = "answers") -> str:
-    return (f"{correct} of {scored} {what} correct ({_percent(correct / scored)}; "
-            f"required {_percent(required)})" if scored else "")
+def _precise_percent(value: float) -> str:
+    return f"{Decimal(str(value)).scaleb(2).normalize():f}%"
+
+
+def correctness_sentence(correct: int, scored: int, required: float, what: str = "answers", *,
+                         precise: bool = False) -> str:
+    if not scored:
+        return ""
+    accuracy = correct / scored
+    measured = _percent(accuracy)
+    required_text = _percent(required)
+    if precise:
+        required_text = _precise_percent(required)
+        rounded = float(measured.removesuffix("%")) / 100
+        if (rounded < required) != (accuracy < required) or (rounded > required) != (accuracy > required):
+            measured = _precise_percent(accuracy)
+    return f"{correct} of {scored} {what} correct ({measured}; required {required_text})"
 
 
 def _cap(text: str) -> str:
@@ -494,7 +517,7 @@ def _count(metrics: dict) -> str:
     return f"{count} {'request' if count == 1 else 'requests'}"
 
 
-def timing_pass(check_id: str, metrics: dict, limits) -> str:
+def timing_pass(check_id: str, metrics: dict, limits, *, precise: bool = False) -> str:
     """What a timing check measured, against its limit; measured values alone when no limit is set."""
     rows = ([("first answer p95", metrics.get("first_output_p95_ms"), limits.first_output_ms, "ms", False)]
             if check_id == "first_output" else [
@@ -502,7 +525,10 @@ def timing_pass(check_id: str, metrics: dict, limits) -> str:
             ("longest stream pause", metrics.get("max_stream_gap_ms"), limits.stream_gap_ms, "ms", False),
             ("slowest generation pace", metrics.get("generation_tokens_per_second_min"),
              limits.min_output_tokens_per_second, "tokens/s", True)])
-    limited = [f"{name} {_plain(value)} {unit} {'≥' if minimum else '≤'} {_plain(allowed)} {unit} limit"
+    def number(value: float) -> str:
+        return str(value).removesuffix(".0") if precise else _plain(value)
+
+    limited = [f"{name} {number(value)} {unit} {'≥' if minimum else '≤'} {number(allowed)} {unit} limit"
                for name, value, allowed, unit, minimum in rows if value is not None and allowed is not None]
     if limited:
         return f"{_cap('; '.join(limited))} ({_count(metrics)})."
@@ -587,3 +613,76 @@ def load_pass(metrics: dict, criteria) -> str:
         parts.append(f"lowest correctness {correct:.3g}% (required {criteria.min_correct_percent:g}%)")
     return f"{_cap('; '.join(parts))} across {len(metrics.get('points', []))} load conditions." if parts else ""
 
+
+# A warm server's internal error arrives in well under a second. A 5xx after 10 s (Ollama returns 500 ~60 s
+# after its runner fails to start; nginx's default upstream read timeout gives 504 at 60 s) or an HTTP 503
+# (llama.cpp and HF endpoints answer "Loading model") points to a model still loading. Fixed, not relative to
+# the request timeout: the reported 61 s case is far below the 300 s default.
+MODEL_LOADING_HINT_MS = 10_000
+# Verb-led clauses (lowercase, no trailing period); callers add "then rerun" / "then try again".
+FAILURE_ADVICE = {
+    "server_error": "check the model server's logs: it returned an internal error",
+    "unavailable": "check the model server's logs: it reported itself unavailable",
+    "gateway_error": "check that the model server behind the gateway is running, then check its logs and the gateway's upstream timeout",
+    "dropped": "check the model server's logs: it closed the connection mid-response",
+    "timeout": "check the model server's logs: it did not finish responding within the request timeout",
+    "not_found": "check the target URL path and the model name",
+    "rate_limited": "verify the endpoint or gateway request quota",
+}
+LOADING_ADVICE = "the model may still have been loading, so wait until it is ready"
+_LOG_CAUSES = ("server_error", "unavailable", "dropped", "timeout")
+
+
+def access_failure_cause(record) -> str | None:
+    """Why the server answered an access request without a usable reply, or None when no status-specific
+    advice applies (success, stops, 401/403 and transport failures keep the access wording)."""
+    outcome = request_outcome(record)
+    if outcome in {"ok", "cancelled", "not_dispatched", "intentional_stop"}:
+        return None
+    if outcome == "timeout" and record.termination_reason not in REQUEST_TIMEOUT_REASONS:
+        return None
+    status = record.http_status
+    # These rejections are actionable even if reading the error body fails.
+    if status == 404:
+        return "not_found"
+    if status == 429:
+        return "rate_limited"
+    if outcome == "timeout":
+        return "timeout"
+    # Without a status no response started (TLS-only server on http://, proxy reset): access wording applies.
+    if status is None:
+        return None
+    if outcome == "failed" and record.exception_class in {
+            "ReadError", "RemoteProtocolError", "WriteError", "CloseError"}:
+        return "dropped"
+    if status in {502, 504}:
+        return "gateway_error"
+    if status == 503:
+        return "unavailable"
+    if 500 <= status < 600:
+        return "server_error"
+    return None
+
+
+def may_be_loading(record) -> bool:
+    cause = access_failure_cause(record)
+    slow = record.elapsed_ms >= MODEL_LOADING_HINT_MS
+    return (cause == "timeout" and not output_started(record) or cause == "unavailable"
+            or cause == "server_error" and slow or cause == "gateway_error" and record.http_status == 504 and slow)
+
+
+def access_remedy(records) -> str | None:
+    """Advice grouped by cause across the access evidence; the caller appends ", then rerun"."""
+    causes = {cause for record in records if (cause := access_failure_cause(record))}
+    if not causes:
+        return None
+    logs = next((cause for cause in _LOG_CAUSES if cause in causes), None)
+    clauses = [FAILURE_ADVICE[cause] for cause in FAILURE_ADVICE
+               if cause in causes and (cause not in _LOG_CAUSES or cause == logs)][:2]
+    loading = [record for record in records if may_be_loading(record)]
+    if loading:
+        clauses.append(LOADING_ADVICE)
+        # Only a timeout before any output says the deadline may be shorter than the load.
+        if timed_out := next((r for r in loading if access_failure_cause(r) == "timeout"), None):
+            clauses[-1] += f", or raise {setting_label(timeout_setting(timed_out))} if loading takes longer"
+    return "; ".join(clauses)

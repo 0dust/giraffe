@@ -122,10 +122,13 @@ def test_runtime_gate_requires_reasons_only_for_labelled_checks():
 
 # Verdict functions whose status writes PR 2 labelled: (module, function, scope, reasons local).
 # ``scope`` limits a function to the statements inside ``for`` loops over that iterable (the
-# post-ladder overlays of ``_checks``; its ladder belongs to the next PR).
+# post-evaluation overlays in the runner; the check-specific rules are covered separately).
 VERDICT_FUNCTIONS = [
-    ("runner.py", "_checks", "result + workload_results", "reasons"),
+    ("runner.py", "_finalize_target_checks", "checks", "reasons"),
     ("runner.py", "_run_suite", None, "reasons"),
+    ("check_finalization.py", "apply_preparation_blockers", None, "reasons"),
+    ("check_finalization.py", "apply_client_errors", None, "reasons"),
+    ("check_finalization.py", "apply_interruptions", None, "reasons"),
     ("evidence.py", "_recovered_report", None, "reasons"),
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
     ("cli.py", "_blocked_before_start", None, "reasons"),
@@ -341,11 +344,11 @@ def test_pairing_gate_scopes_a_function_to_its_overlay_loops_and_checks_listed_s
 
 
 def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
-    source = (SRC / "runner.py").read_text(encoding="utf-8")
+    source = (SRC / "check_finalization.py").read_text(encoding="utf-8")
     line = "            check.reasons = rc.lead(run.stop_cause_reason(check.target), context)\n"
     assert line in source
-    problems = pairing_problems("runner.py", source.replace(line, ""), VERDICT_FUNCTIONS)
-    assert len(problems) == 1 and "_run_suite writes status \"'inconclusive'\" without reasons" in problems[0]
+    problems = pairing_problems("check_finalization.py", source.replace(line, ""), VERDICT_FUNCTIONS)
+    assert len(problems) == 1 and "apply_interruptions writes status \"'inconclusive'\" without reasons" in problems[0]
 
 
 # --- G3: static call gate -----------------------------------------------------------------------
@@ -1114,15 +1117,15 @@ def test_pre_start_block_gate_fails_when_a_site_drifts(old, new, problem):
 
 
 def stop_kind_code_problems(source: str) -> list[str]:
-    """The stop overlays in ``runner._checks`` and ``_Run.stop_cause_reason`` give each stop kind one code.
+    """The stop overlays in ``runner._finalize_target_checks`` and ``_Run.stop_cause_reason`` give each stop kind one code.
 
-    Each ``stop_kind == states.STOP_KIND_*`` branch of ``_checks`` that writes its own ``rc.reason`` code must
+    Each ``stop_kind == states.STOP_KIND_*`` branch of ``_finalize_target_checks`` that writes its own ``rc.reason`` code must
     write the code ``stop_cause_reason`` returns for that kind on a run with only that kind latched.
     """
     from giraffe import runner
     from tests.test_runner import config
     tree = ast.parse(source)
-    [checks] = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_checks"]
+    [checks] = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_finalize_target_checks"]
     written = {}
     for branch in ast.walk(checks):
         if not isinstance(branch, ast.If):
@@ -1141,14 +1144,14 @@ def stop_kind_code_problems(source: str) -> list[str]:
                         written.setdefault(getattr(states, kind), set()).update(codes)
     # The overlays that carry their own params; reading none of them would make this gate vacuous.
     missing = {states.STOP_KIND_USER, states.STOP_KIND_REQUEST_BUDGET, states.STOP_KIND_DURATION} - set(written)
-    problems = [f"runner._checks: no overlay code read for stop kind {kind}" for kind in sorted(missing)]
+    problems = [f"runner._finalize_target_checks: no overlay code read for stop kind {kind}" for kind in sorted(missing)]
     for kind, codes in sorted(written.items()):
         run = runner._Run(config(), None, None)
         run._latch_stop(kind)
         assert run.stop_cause.kind == kind
         mapped = run.stop_cause_reason("service")
         if codes != {getattr(mapped, "code", None)}:
-            problems.append(f"stop kind {kind}: _checks writes {sorted(codes)}, stop_cause_reason gives "
+            problems.append(f"stop kind {kind}: _finalize_target_checks writes {sorted(codes)}, stop_cause_reason gives "
                             f"{getattr(mapped, 'code', None)}")
     return problems
 
@@ -1163,7 +1166,7 @@ def test_stop_kind_code_gate_fails_when_an_overlay_drifts():
     old = 'check.reasons = rc.lead(rc.reason("budget_limited", minimum=check.remediation["minimum"]), check.reasons)'
     assert source.count(old) == 1
     problems = stop_kind_code_problems(source.replace(old, old.replace('"budget_limited"', '"time_limited"')))
-    assert problems == ["stop kind request_budget: _checks writes ['time_limited'], "
+    assert problems == ["stop kind request_budget: _finalize_target_checks writes ['time_limited'], "
                         "stop_cause_reason gives budget_limited"], problems
 
 

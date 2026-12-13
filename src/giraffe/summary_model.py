@@ -6,6 +6,7 @@ JUnit exports, so they cannot disagree. It holds facts and the one-line finding;
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -169,13 +170,16 @@ def stop_label(report: RunReport) -> str:
     """The stop in a few words; the full reason stays in the details."""
     cause = report.observations.get("stop_cause")
     kind = cause.get("kind") if isinstance(cause, dict) else None
-    return STOP_LABELS.get(kind or states.STOP_REASON_KIND.get(report.abort_reason or ""), "run stopped")
+    if not isinstance(kind, str) or not kind:
+        kind = states.STOP_REASON_KIND.get(report.abort_reason or "")
+    return STOP_LABELS.get(kind, "run stopped")
 
 
 def unfinished_by_stop(check: CheckResult, report: RunReport) -> bool:
     """Inconclusive only because the run stopped before it finished (``unfinishedByStop`` in run-view.mjs)."""
+    code = check.metrics.get("reason_code")
     return (bool(report.abort_reason) and check.status == states.CHECK_INCONCLUSIVE
-            and check.metrics.get("reason_code") in STOPPED_REASON_CODES)
+            and isinstance(code, str) and code in STOPPED_REASON_CODES)
 
 
 def _attention(report: RunReport) -> list[tuple[str, CheckResult]]:
@@ -211,7 +215,7 @@ def _issue_counts(rows: list[tuple[str, CheckResult]]) -> str:
 
 def _correct_count(check: CheckResult) -> str:
     scored, correct = check.metrics.get("scored"), check.metrics.get("correct")
-    if scored and isinstance(correct, (int, float)) and correct < scored:
+    if type(scored) in (int, float) and type(correct) in (int, float) and 0 <= correct < scored < math.inf:
         return f"{_count(correct)} of {_count(scored)} correct"
     return ""
 

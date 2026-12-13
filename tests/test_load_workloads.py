@@ -116,14 +116,37 @@ def test_short_during_long_key_results_name_matched_counts_and_the_compared_medi
 
 def test_several_interference_levels_are_prefixed_and_unmeasured_levels_stay_unknown(monkeypatch):
     result = load_check(monkeypatch, combinations=False, mixed=False, rates=(), interference="long_input_during_short",
-                        levels=(2, 4), evidence_by_level={2: evidence(slowdown=1.2)})
+                        levels=(2, 4), evidence_by_level={2: evidence(slowdown=1.2)},
+                        statuses={"load_primary_interference_c4": ("inconclusive", "comparison")})
     (workload,) = result.metrics["workloads"]
     assert workload["title"] == "Long input during an active short stream"
     assert texts(workload) == [
-        "At 2 concurrent requests · Matched short answers: alone 5 · with a long request 5 · need 5",
+        "At 2 concurrent requests · Passed · Matched short answers: alone 5 · with a long request 5 · need 5",
         "Completion median: alone 900 ms · with a long request 1,800 ms · slowdown 1.20× · limit 1.5×",
-        "At 4 concurrent requests · Matched short answers: alone unknown · with a long request unknown · need 5",
+        "At 4 concurrent requests · Inconclusive · Matched short answers: alone unknown · with a long request unknown · need 5",
         "Completion median: alone unknown · with a long request unknown · slowdown unknown · limit 1.5×"]
+
+
+def test_interference_summary_distinguishes_failed_and_inconclusive_levels_above_limit(monkeypatch):
+    result = load_check(monkeypatch, combinations=False, mixed=False, rates=(), levels=(2, 4), statuses={
+        "load_primary_interference_c2": ("fail", "interference_slowdown"),
+        "load_primary_interference_c4": ("inconclusive", "incomparable_short_work"),
+    }, evidence_by_level={
+        2: evidence(),
+        4: {**evidence(probe=(6, 2700, 600), slowdown=3.0, first_slowdown=5.0),
+            "work_comparison": {"qualified": False, "reason": "Short answers differed in output length."}},
+    })
+
+    (workload,) = result.metrics["workloads"]
+    assert result.status == workload["status"] == "fail"
+    assert texts(workload) == [
+        "At 2 concurrent requests · Failed · Matched short answers: alone 5 · during a long answer 5 · need 5",
+        "Completion median: alone 900 ms · during a long answer 1,800 ms · slowdown 2.00× · limit 1.5×",
+        "First answer median: alone 120 ms · during a long answer 450 ms · slowdown 3.75×",
+        "At 4 concurrent requests · Inconclusive · Matched short answers: alone 5 · during a long answer 6 · need 5",
+        "Completion median: alone 900 ms · during a long answer 2,700 ms · slowdown 3.00× · limit 1.5×",
+        "First answer median: alone 120 ms · during a long answer 600 ms · slowdown 5.00×",
+    ]
 
 
 def test_short_during_long_conditions_are_named_by_their_own_setup(monkeypatch):
