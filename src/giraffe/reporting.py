@@ -27,7 +27,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
-from .resources import host_memory_comparison
+from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
@@ -3313,7 +3313,9 @@ def _summary_change(row: dict[str, Any]) -> str:
 
 
 def comparison_target_for_display(target: dict) -> dict:
-    """Expand a historical URL reason when its structured evidence survived retention."""
+    """Project saved host evidence and expand a historical URL reason when its details are available."""
+    if "host_memory" in target:
+        target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."
     if old not in target.get("reasons", []):
         return target

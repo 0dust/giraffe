@@ -1418,6 +1418,7 @@ def test_baseline_section_shows_host_memory_like_the_comparison_page(monkeypatch
     overlapped = {**HOST_MEMORY_COMPARISON, "current": {**current, "window": {**current["window"], "overlapping_targets": True}}}
     assert host_memory_comparison_lines(overlapped)[-2:] == HOST_MEMORY_OVERLAP_SOURCE_LINES
     value = baseline_regression_report()
+    value.baseline["targets"][0].pop("configuration_diff")
     value.baseline["targets"][0]["host_memory"] = HOST_MEMORY_COMPARISON
     text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
     section = text.split("Baseline comparison vs before\n")[1].split("\n\n")[0]

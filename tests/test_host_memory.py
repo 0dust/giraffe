@@ -196,7 +196,9 @@ def _telemetry(*snapshots, failed=(), stopped_at=1000, **extra):
 
 
 def _summary(data, spans=SPANS):
-    return telemetry.host_memory_from_snapshots(data, spans)
+    record = telemetry.host_memory_from_snapshots(data, spans)
+    record["window"].update(requests=len(spans), cut_requests=0, workload={"warm": len(spans)})
+    return record
 
 
 def test_exporter_swap_families_are_parsed_and_optional():
@@ -243,7 +245,7 @@ def _record(ram_peak, swap_peak=None, *, definition="macos-app-wired-compressed"
                 "coverage_complete": samples == attempted}
     return {"scope": "host-wide", "source": source, "host": {"label": label, "os": "macOS"},
             "window": {"definition": "this target's requests", "interval_seconds": interval,
-                       "requests": 9, "cut_requests": 0, "workload": {},
+                       "requests": 9, "cut_requests": 0, "workload": {"warm": 9},
                        **({"overlapping_targets": True} if overlapped else {})},
             "ram": metric(ram_peak, definition) if ram_peak is not None else {"state": "not_measured", "reason": "x"},
             "swap": metric(swap_peak, "macos-vm-swapusage") if swap_peak is not None else {"state": "not_measured", "reason": "x"}}
@@ -616,7 +618,7 @@ def test_capacity_shown_is_the_one_at_the_peak():
                  for elapsed, total, free in ((0, 8, 3), (5, 8, 1), (10, 4, 1))]
     record = _summary(_telemetry(*snapshots))
     lines = host_memory_comparison_lines(resources.host_memory_comparison(record, record))
-    assert "current 5 GiB → 7 GiB of 8 GiB (+2 GiB)" in lines[1]
+    assert "current 5 GiB → 7 GiB of 8 GiB (+2 GiB), 3 readings" in lines[1]
 
 
 def test_spans_intersect_only_when_requests_were_in_flight_together():
@@ -637,7 +639,10 @@ def test_sequential_target_never_inherits_the_next_targets_peak():
     def records(b_used):
         tracker = _tracker(spans=spans, readings=[(.5, _reading(10 * GIB)), (1.05, _reading(b_used)),
                                                   (1.5, _reading(b_used))])
-        return tracker.record("a"), tracker.record("b")
+        records = [tracker.record(name) for name in ("a", "b")]
+        for record in records:
+            record["window"].update(requests=1, cut_requests=0, workload={"warm": 1})
+        return records
     (base_a, base_b), (cur_a, cur_b) = records(10 * GIB), records(50 * GIB)
     assert resources.host_memory_comparison(cur_a, base_a)["metrics"]["ram"]["difference_bytes"] == 0
     assert resources.host_memory_comparison(cur_b, base_b)["metrics"]["ram"]["difference_bytes"] == 40 * GIB
@@ -755,7 +760,9 @@ def test_one_reading_is_singular():
     """F3: "1 reading", in the CLI lines (the run view shares the wording; see test_ui_report_additions)."""
     from giraffe.summary_text import host_memory_comparison_lines
     record = _summary(_scrapes((0, 22, "n")))
-    assert host_memory_comparison_lines(resources.host_memory_comparison(record, record))[-1].endswith(", 1 reading.")
+    lines = host_memory_comparison_lines(resources.host_memory_comparison(record, record))
+    assert lines[0].count(", 1 reading") == 2
+    assert "1 readings" not in lines[0]
 
 
 async def _two_runs(monkeypatch, **settings):
@@ -1001,10 +1008,12 @@ def test_saved_early_stop_still_precludes_a_difference():
     assert resources.host_memory_comparison(old, old)["metrics"]["ram"]["difference_bytes"] is None
 
 
-def test_mixed_saved_versions_explain_missing_coverage():
+@pytest.mark.parametrize("both_missing", [False, True])
+def test_saved_readings_without_request_coverage_withhold_difference(both_missing):
     old = _record(20 * GIB)
     del old["window"]["workload"], old["window"]["requests"]
-    row = resources.host_memory_comparison(_record(18 * GIB), old)["metrics"]["ram"]
+    current = old if both_missing else _record(18 * GIB)
+    row = resources.host_memory_comparison(current, old)["metrics"]["ram"]
     assert row["difference_bytes"] is None
     assert "lacks request coverage" in row["reason"]
 

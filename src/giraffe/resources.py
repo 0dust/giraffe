@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Callable
 
 from . import clock
+from .caps import MAX_SANITIZE_STRING_CHARS
+from .deployment import sanitize
 
 
 SAMPLING = "about once per second; short spikes between samples can be missed"
@@ -373,7 +375,6 @@ class HostMemoryTracker:
         self.local = frozenset(local)
         self.origin, self.interval = origin, interval
         self.spans: dict[str, list[list]] = {}
-        self.requests, self.cut = Counter(), Counter()
         self.readings: list[tuple[float, float | None, dict | None]] = []
         self._start_failed = False
         self._reading_lock = threading.Lock()  # publication and stop only, never held during a host read
@@ -383,7 +384,6 @@ class HostMemoryTracker:
         self._thread: threading.Thread | None = None
 
     def request_started(self, name: str):
-        self.requests[name] += 1
         if not self._open[name]:
             self.spans.setdefault(name, []).append([clock.monotonic() - self.origin, None])
             if name in self.local:
@@ -490,29 +490,91 @@ HOST_MEMORY_OVERLAP_NOTE = "Host-wide peaks include other targets that ran at th
 HOST_MEMORY_CAPACITY_NOTE = "Different hosts or capacity: compare the totals before reading the difference."
 
 
-def _measured(record, metric):
-    value = record.get(metric) if isinstance(record, dict) else None
+def _public_fields(record, *, text=(), integers=(), seconds=(), flags=()):
+    if not isinstance(record, dict):
+        return None
+    value = {key: child for key in text if key in record and
+             ((child := record[key]) is None or isinstance(child, str) and len(child) <= MAX_SANITIZE_STRING_CHARS)}
+    for key in integers + seconds:
+        if key in record and ((child := record[key]) is None or
+                              (type(child) is int or key in seconds and type(child) is float) and abs(child) < 2**63):
+            value[key] = child
+    value.update({key: record[key] for key in flags if key in record and type(record[key]) in (bool, type(None))})
+    return sanitize(value)
+
+
+def _public_metric(record):
+    return _public_fields(record, text=("definition", "unit", "coverage_reason", "state", "reason"),
+                          integers=("start_used_bytes", "peak_used_bytes", "peak_total_bytes", "end_used_bytes",
+                                    "samples", "attempted"), flags=("coverage_complete",))
+
+
+def public_host_memory(record) -> dict | None:
+    """Displayable evidence, excluding private host identity and internal workload matching data."""
+    value = _public_fields(record, text=("scope", "source", "state", "reason"))
+    if value is None:
+        return None
+    if "host" in record:
+        value["host"] = _public_fields(record["host"], text=("label", "os"))
+    if "window" in record:
+        value["window"] = _public_fields(record["window"], text=("definition", "started_at", "finished_at"),
+                                         integers=("requests", "cut_requests"),
+                                         seconds=("interval_seconds", "elapsed_seconds"),
+                                         flags=("overlapping_targets", "stopped_early"))
+    for metric in HOST_METRICS:
+        if metric in record:
+            value[metric] = _public_metric(record[metric])
+    return value
+
+
+def public_host_memory_comparison(comparison) -> dict | None:
+    """The public comparison for new and saved reports, with the original recorded delta."""
+    if not isinstance(comparison, dict):
+        return None
+    metrics = comparison.get("metrics")
+    rows = {}
+    for metric in HOST_METRICS:
+        row = metrics.get(metric) if isinstance(metrics, dict) else None
+        if not isinstance(row, dict):
+            continue
+        rows[metric] = {**_public_fields(row, integers=("difference_bytes",), text=("reason", "note")),
+                        **{side: _public_metric(_measured(row.get(side))) for side in ("baseline", "current")}}
+    return {"baseline": public_host_memory(comparison.get("baseline")),
+            "current": public_host_memory(comparison.get("current")),
+            "metrics": rows, "interpretation": HOST_MEMORY_INTERPRETATION}
+
+
+def _measured(value):
     # Early saved reports only carried the last capacity, which may differ from capacity at peak.
-    if not isinstance(value, dict) or not value.get("definition") or not value.get("unit"):
+    if not isinstance(value, dict) or not all(isinstance(value.get(key), str) and value[key]
+                                              for key in ("definition", "unit")):
         return None
     required = ("start_used_bytes", "peak_used_bytes", "peak_total_bytes")
-    return value if all(type(value.get(key)) is int for key in required) else None
+    return value if all(type(value.get(key)) is int and 0 <= value[key] < 2**63 for key in required) else None
 
 
 def _sampling(record):
-    window = record.get("window") or {}
-    return record.get("source"), window.get("definition"), window.get("interval_seconds")
+    if record is None:
+        return None
+    window = _window(record)
+    source, definition, interval = record.get("source"), window.get("definition"), window.get("interval_seconds")
+    if (all(isinstance(value, str) and 0 < len(value) <= MAX_SANITIZE_STRING_CHARS for value in (source, definition))
+            and type(interval) in (int, float) and 0 < interval < 2**63):
+        return source, definition, interval
+    return None
 
 
 def _overlapped(record):
-    return bool((record.get("window") or {}).get("overlapping_targets"))
+    return _window(record).get("overlapping_targets") is True
 
 
 def _coverage_reason(old, new):
     for side, row in (("baseline", old), ("current", new)):
-        if row.get("coverage_reason"):
-            reason = row["coverage_reason"]
+        if isinstance(reason := row.get("coverage_reason"), str) and reason:
             return f"Incomplete coverage in the {side} run: {reason[:1].lower()}{reason[1:]}"
+    if any(type(row.get(key)) is not int or not 0 < row[key] < 2**63
+           for row in (old, new) for key in ("samples", "attempted")):
+        return "Host-reading counts are missing or invalid. Rerun the affected run to compare host memory."
     return (f"Incomplete coverage (baseline {old.get('samples')} of {old.get('attempted')}, "
             f"current {new.get('samples')} of {new.get('attempted')} readings)")
 
@@ -522,7 +584,10 @@ def _unmeasured_reason(record, metric):
     row = record.get(metric) if isinstance(record.get(metric), dict) else {}
     if "peak_used_bytes" in row and "peak_total_bytes" not in row:
         return "capacity at the peak was not recorded"
-    reason = (row.get("reason") or record.get("reason") or "").rstrip(".")
+    reason = row.get("reason") or record.get("reason")
+    if not isinstance(reason, str):
+        return ""
+    reason = reason.rstrip(".")
     return reason[:1].lower() + reason[1:]
 
 
@@ -538,17 +603,22 @@ def _not_measured(baseline, current, metric, old, new):
 
 
 def _window(record):
-    return record.get("window") or {}
+    window = record.get("window")
+    return window if isinstance(window, dict) else {}
 
 
 def _workload_reason(baseline, current):
     """Why the two runs did not cover the same portion of this target's workload, if they did not."""
     for side, record in (("baseline", baseline), ("current", current)):
-        if _window(record).get("stopped_early"):  # saved reports predating per-request stop evidence
+        window = _window(record)
+        if window.get("stopped_early") is True:
             return f"The {side} run stopped before this target's requests finished."
-        if _window(record).get("cut_requests"):
+        if type(window.get("cut_requests")) is int and window["cut_requests"] > 0:
             return f"The {side} run stopped while this target's requests were in flight."
-    if ("workload" in _window(baseline)) != ("workload" in _window(current)):
+    if any(not isinstance(window.get("workload"), dict) or not window["workload"]
+           or type(window.get("requests")) is not int
+           or window["requests"] <= 0 or type(window.get("cut_requests")) is not int or window["cut_requests"] < 0
+           for window in (_window(baseline), _window(current))):
         return "One run lacks request coverage information. Rerun it to compare host memory."
     if _window(baseline).get("workload") != _window(current).get("workload"):
         return (f"The runs covered different portions of this target's workload (baseline "
@@ -564,9 +634,10 @@ def host_memory_comparison(current, baseline, *, current_target=True, baseline_t
     ``*_target`` is False when that report has no observations for this target at all."""
     current = current if isinstance(current, dict) else None
     baseline = baseline if isinstance(baseline, dict) else None
+    old_sampling, new_sampling = _sampling(baseline), _sampling(current)
     metrics = {}
     for metric in HOST_METRICS:
-        old, new = _measured(baseline, metric), _measured(current, metric)
+        old, new = (_measured((record or {}).get(metric)) for record in (baseline, current))
         row = {"baseline": old, "current": new, "difference_bytes": None, "reason": None, "note": None}
         if not (baseline_target and current_target):
             row["reason"] = f"Target is absent from the {'baseline' if not baseline_target else 'current'} run"
@@ -576,22 +647,26 @@ def host_memory_comparison(current, baseline, *, current_target=True, baseline_t
             row["reason"] = _not_measured(baseline, current, metric, old, new)
         elif (old["definition"], old.get("unit")) != (new["definition"], new.get("unit")):
             row["reason"] = f"Different measurement definitions ({old['definition']} vs {new['definition']})"
-        elif _sampling(baseline) != _sampling(current):
+        elif old_sampling is None or new_sampling is None:
+            row["reason"] = "Sampling source, window, or interval is missing. Rerun the affected run to compare host memory."
+        elif old_sampling != new_sampling:
             row["reason"] = "Different sampling sources or windows"
         elif reason := _workload_reason(baseline, current):
             row["reason"] = reason
-        elif not (old.get("coverage_complete") is True and new.get("coverage_complete") is True):
+        elif not all(value.get("coverage_complete") is True and type(value.get("samples")) is int
+                     and type(value.get("attempted")) is int and 0 < value["samples"] == value["attempted"] < 2**63
+                     for value in (old, new)):
             row["reason"] = _coverage_reason(old, new)
         elif _overlapped(baseline) != _overlapped(current):
             side = "current" if _overlapped(current) else "baseline"
             row["reason"] = f"Other targets ran during this target's requests in the {side} run"
         else:
             row["difference_bytes"] = new["peak_used_bytes"] - old["peak_used_bytes"]
-            hosts = [(record.get("host") or {}).get("label") for record in (baseline, current)]
+            hosts = [(record["host"].get("label") if isinstance(record.get("host"), dict) else None)
+                     for record in (baseline, current)]
             notes = [HOST_MEMORY_OVERLAP_NOTE] if _overlapped(current) else []
             if hosts[0] != hosts[1] or old.get("peak_total_bytes") != new.get("peak_total_bytes"):
                 notes.append(HOST_MEMORY_CAPACITY_NOTE)
             row["note"] = " ".join(notes) or None
         metrics[metric] = row
-    return {"baseline": baseline, "current": current, "metrics": metrics,
-            "interpretation": HOST_MEMORY_INTERPRETATION}
+    return public_host_memory_comparison({"baseline": baseline, "current": current, "metrics": metrics})

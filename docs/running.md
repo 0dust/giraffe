@@ -369,9 +369,11 @@ Answer lengths are observations, not better/worse judgments.
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.
 
-Each target's **Deployment** section in the Runs UI, `giraffe run --baseline` and
-`giraffe compare` (text and `--output-format json`) show host-wide RAM and swap used (start →
-peak, of the capacity at that peak) for the baseline and current runs. If
+Each target's **Deployment** section in the Runs UI and `giraffe run --baseline`
+shows host-wide RAM and swap used for the baseline and current runs. The
+comparison shows the start and peak usage, the capacity at the peak, and how
+many readings covered each metric on each side. `giraffe compare` includes the
+same evidence in text and JSON. If
 `targets[].host_metrics_url` is set, Giraffe uses the node_exporter scrapes taken
 while that target's requests ran, also for an SSH-forwarded or other local port.
 Otherwise Giraffe samples a local target on macOS or Linux when a request

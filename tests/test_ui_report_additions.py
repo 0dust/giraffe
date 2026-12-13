@@ -211,6 +211,7 @@ def _host_record(ram, swap):
     return {"scope": "host-wide", "source": "giraffe-local-sampler",
             "host": {"label": "Machine running Giraffe", "os": "macOS"},
             "window": {"definition": "this target's requests", "interval_seconds": 1.0, "elapsed_seconds": 11.0,
+                       "requests": 12, "cut_requests": 0, "workload": {"serving": 12},
                        "started_at": "2026-12-07T10:00:00+00:00", "finished_at": "2026-12-07T10:00:11+00:00"},
             "ram": metric(ram, "macos-app-wired-compressed", 64 * 1024**3),
             "swap": metric(swap, "macos-vm-swapusage", 6 * 1024**3)}
@@ -229,15 +230,15 @@ def _host_memory_unmeasured():
 
 HOST_MEMORY_COMPARISON = _host_memory_comparison()
 HOST_MEMORY_COMPARISON_LINES = [
-    "Host RAM used (host-wide, start → peak): baseline 20 GiB → 22 GiB of 64 GiB (+2 GiB), "
-    "current 17 GiB → 18 GiB of 64 GiB (+1 GiB); peak difference -4 GiB",
-    "Host swap used (host-wide, start → peak): baseline 1 GiB → 1.5 GiB of 6 GiB (+512 MiB), "
+    "Host RAM used (host-wide, start → peak): baseline 20 GiB → 22 GiB of 64 GiB (+2 GiB), 12 readings, "
+    "current 17 GiB → 18 GiB of 64 GiB (+1 GiB), 12 readings; peak difference -4 GiB",
+    "Host swap used (host-wide, start → peak): baseline 1 GiB → 1.5 GiB of 6 GiB (+512 MiB), 12 readings, "
     "current not measured; comparison unavailable: not measured in the current run: "
     "not measured on this platform or the measurement failed",
-    "Measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s, 12 readings."]
+    "Measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s."]
 HOST_MEMORY_OVERLAP_SOURCE_LINES = [
-    "Baseline: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s, 12 readings.",
-    "Current: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s, 12 readings; targets overlapped."]
+    "Baseline: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s.",
+    "Current: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s; targets overlapped."]
 HOST_MEMORY_UNMEASURED = _host_memory_unmeasured()
 HOST_MEMORY_UNMEASURED_LINES = ["Host memory comparison unavailable: not measured in either run: "
                                 "not measured on this platform or the measurement failed."]
@@ -253,7 +254,7 @@ const lines=()=>[...container.childNodes].filter(node=>node.tagName==='P').map(n
 container.innerHTML=renderHostMemoryComparison(comparison,'local');
 assert.deepEqual(lines(),expected);
 const help=container.querySelector('.field-help').textContent;
-assert(help.includes('not only Giraffe')&&help.includes('targets[].host_metrics_url')&&help.includes(comparison.interpretation));
+assert(help.includes('every process on the serving host')&&help.includes('targets[].host_metrics_url')&&help.includes(comparison.interpretation));
 container.innerHTML=renderHostMemoryComparison(unmeasured,'local');
 assert.deepEqual(lines(),unmeasuredLines);
 assert.equal(renderHostMemoryComparison(null),'');
@@ -295,7 +296,7 @@ def test_results_and_performance_tabs_have_unique_host_memory_and_placement_help
     """F10 (PR 312): both report tabs render the comparison; each popover ID must resolve to its own tab."""
     import json
     run_render_checks(r'''
-const target={target:'local',configuration_diff:{fields:[]},placement:%s,host_memory:%s};
+const target={target:'local',placement:%s,host_memory:%s};
 const result=report([],{baseline:{run_id:'reference',targets:[target]}});
 const page=document.createElement('div');
 page.innerHTML=renderComparison(result,{scope:'results'})+renderComparison(result,{scope:'performance'});
@@ -320,6 +321,31 @@ def test_host_memory_single_reading_is_singular_like_the_cli():
 const container=document.createElement('div');
 container.innerHTML=renderHostMemoryComparison(%s,'local');
 const lines=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
-assert.equal(lines.at(-1),%s);
-''' % (json.dumps(comparison), json.dumps(host_memory_comparison_lines(comparison)[-1])), dom=True)
-    assert host_memory_comparison_lines(comparison)[-1].endswith(", 1 reading.")
+assert.equal(lines[0],%s);
+''' % (json.dumps(comparison), json.dumps(host_memory_comparison_lines(comparison)[0])), dom=True)
+    assert host_memory_comparison_lines(comparison)[0].count("1 reading") == 2
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_host_memory_reports_coverage_for_each_metric():
+    import json
+
+    from giraffe.resources import host_memory_comparison
+    from giraffe.summary_text import host_memory_comparison_lines
+
+    gib = 1024**3
+    baseline = _host_record((19 * gib, 20 * gib), (gib, gib))
+    current = _host_record((14 * gib, 15 * gib), (gib, 2 * gib))
+    current["swap"].update(samples=3, attempted=12, coverage_complete=False)
+    comparison = host_memory_comparison(current, baseline)
+    lines = host_memory_comparison_lines(comparison)
+    assert "peak difference -5 GiB" in lines[0]
+    assert lines[0].count("12 readings") == 2
+    assert "3 of 12 readings" in lines[1]
+    assert "comparison unavailable" in lines[1]
+    run_render_checks(r'''
+const container=document.createElement('div');
+container.innerHTML=renderHostMemoryComparison(%s,'local');
+const lines=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
+assert.deepEqual(lines,%s);
+''' % (json.dumps(comparison), json.dumps(lines)), dom=True)
