@@ -399,12 +399,26 @@ async def test_access_baseline_requires_integer_workload_versions_on_both_sides(
         assert all("workload version differs or is missing" in row["reason"] for row in rows)
 
 
-def test_result_uses_computed_case_status_not_recorded_status():
-    from giraffe import gateway_access, states
+@pytest.mark.parametrize("observed,reason,recorded,expected", [
+    ("deny", "gateway_model_access", "pass", "fail"),
+    ("allow", "valid_completion", "fail", "pass"),
+    ("unverified", "request_cancelled", "pass", "inconclusive"),
+])
+def test_result_uses_computed_case_status_not_recorded_status(observed, reason, recorded, expected):
+    from giraffe import gateway_access
+
     cfg = config()
     run = _Run(cfg, None, None)
     rows = [gateway_access._row(case) for case in cfg.gateway_access.cases]
-    for row in rows[:2]:
-        row.update(observed=states.GATEWAY_ACCESS_DENY, reason="gateway_model_access", status="pass")
+    rows[0].update(observed=observed, reason=reason, status=recorded, request_id="first")
+    rows[1].update(observed="deny", reason="gateway_model_access", status="pass", request_id="second")
     run.observations["proxy"]["gateway_access"] = {"cases": rows}
-    assert gateway_access.result(run, cfg.targets[0]).status == "fail"
+
+    check = gateway_access.result(run, cfg.targets[0])
+    policy = check.metrics["gateway_access"]
+    assert check.status == expected
+    assert policy["coverage_complete"] == (observed != "unverified")
+    assert policy["cases"] == [{**rows[0], "status": expected}, rows[1]]
+    assert run.observations["proxy"]["gateway_access"]["cases"] == policy["cases"]
+    assert check.evidence_ids == ["first", "second"]
+    assert rows[0]["status"] == recorded

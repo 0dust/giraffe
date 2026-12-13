@@ -289,13 +289,14 @@ async def execute(run, target, client):
 
 
 def evaluate_access(settings, rows, records):
-    statuses = []
+    cases = []
     for row in rows:
         states.check_gateway_access_observation(row["observed"], row.get("reason"))
-        statuses.append(states.gateway_access_case_status(row["expected"], row["observed"]))
-    matrix = {row["expected"] for row in rows} == {states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_DENY}
-    complete = bool(rows) and matrix and all(row["observed"] != states.GATEWAY_ACCESS_UNVERIFIED for row in rows)
-    status = ("fail" if "fail" in statuses else
+        case_status = states.gateway_access_case_status(row["expected"], row["observed"])
+        cases.append({**row, "status": case_status})
+    matrix = {case["expected"] for case in cases} == {states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_DENY}
+    complete = matrix and all(case["observed"] != states.GATEWAY_ACCESS_UNVERIFIED for case in cases)
+    status = ("fail" if any(case["status"] == "fail" for case in cases) else
               "pass" if complete else "inconclusive")
     summary = ("Observed access differs from the declared policy." if status == "fail" else
                "Declared allow and deny cases matched the observed responses." if status == "pass" else
@@ -303,7 +304,7 @@ def evaluate_access(settings, rows, records):
     if (reason := preparation_failure_reason(records)) and status == "pass":
         status, summary = "inconclusive", reason
     metrics = {"evidence_version": EVIDENCE_VERSION,
-               "profile": settings.profile if settings else "unknown", "cases": rows,
+               "profile": settings.profile if settings else "unknown", "cases": cases,
                "coverage_complete": complete, "has_allow_and_deny": matrix,
                "qualification": QUALIFICATION}
     return status, summary, metrics
@@ -311,12 +312,16 @@ def evaluate_access(settings, rows, records):
 
 def result(run, target):
     settings = run.config.gateway_access
-    rows = run.observations[target.name].get("gateway_access", {}).get("cases", [])
+    observation = run.observations[target.name].get("gateway_access", {})
     records = [record for record in run.records if record.target == target.name
                and "gateway_access" in record.check_ids]
-    status, summary, metrics = evaluate_access(settings, rows, records)
+    status, summary, metrics = evaluate_access(settings, observation.get("cases", []), records)
+    cases = metrics["cases"]
+    # The report also saves the target's case ledger alongside the check metrics.
+    if "cases" in observation:
+        observation["cases"] = cases
     return CheckResult(id="gateway_access", title="Gateway access policy", target=target.name,
                        status=status, summary=summary, metrics={"gateway_access": metrics},
                        required=bool(settings and settings.profile == "litellm" and settings.cases)
-                                or any(row["request_id"] for row in rows) or run.config.checks == ["gateway_access"],
-                       evidence_ids=[row["request_id"] for row in rows if row["request_id"]])
+                                or any(case["request_id"] for case in cases) or run.config.checks == ["gateway_access"],
+                       evidence_ids=[case["request_id"] for case in cases if case["request_id"]])
