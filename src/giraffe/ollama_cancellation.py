@@ -8,7 +8,7 @@ import re
 from datetime import datetime
 from urllib.parse import urlsplit
 
-from giraffe.sglang_traces import TraceTail
+from giraffe.sglang_traces import TraceTail, TraceUnusable
 from giraffe.caps import MAX_OLLAMA_HEADER_BYTES
 
 
@@ -17,13 +17,22 @@ class OllamaLogTail(TraceTail):
         super().__init__(path)
         with self.path.open("rb") as source:
             header = source.read(min(self.offset, MAX_OLLAMA_HEADER_BYTES)).decode(errors="replace")
-        port = urlsplit(target.url).port or 80
+        try:
+            port = urlsplit(target.url).port or 80
+        except ValueError as exc:  # an out-of-range port: that address cannot be in the log
+            raise TraceUnusable("target_address_not_in_log", str(exc)) from exc
         parallelism = re.findall(r"\bmsg=load\b.*\bOperation:commit\b.*\bParallel:(\d+)\b", header)
-        if (not parallelism or any(value != "1" for value in parallelism)
-                or f"127.0.0.1:{port}" not in header
-                or target.deployment.serving.get("parallelism") != 1
+        message = "Ollama requires native single-slot startup logs, parallelism=1 and exclusive=true"
+        # Checked in this order; the first unmet condition names the cause.
+        if not parallelism:
+            raise TraceUnusable("load_record_not_in_log", message)
+        if any(value != "1" for value in parallelism):
+            raise TraceUnusable("runtime_not_single_slot", message)
+        if f"127.0.0.1:{port}" not in header:
+            raise TraceUnusable("target_address_not_in_log", message)
+        if (target.deployment.serving.get("parallelism") != 1
                 or target.deployment.serving.get("exclusive") is not True):
-            raise ValueError("Ollama requires native single-slot startup logs, parallelism=1 and exclusive=true")
+            raise TraceUnusable("single_slot_not_declared", message)
 
     def decode(self, lines):
         rows = []

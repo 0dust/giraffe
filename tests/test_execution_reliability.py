@@ -8,6 +8,7 @@ from giraffe import runner
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import RequestRecord, RunConfig
 from tests.clock_helpers import seam_time
+from tests.virtual_clock import run_virtual
 from giraffe import clock
 
 
@@ -176,6 +177,9 @@ async def test_restart_readiness_deadline_bounds_backoff_and_inflight_request(mo
     await runner._target(run, cfg.targets[0], builtin_fixtures(cfg))
     assert run.observations["t"]["restart"]["status"] == "blocked"
     assert run.errors == 0 and clock.monotonic()-run.start < 10
+    from tests.reasons import assert_reasons
+    result = next(c for c in runner._checks(run, cfg.targets[0]) if c.id == "access")
+    assert_reasons(result, "restart_not_ready", sentence="No successful inference within readiness budget")
 
 
 def test_healthy_capacity_retains_all_offers_and_following_serial_overlap(monkeypatch, local_tokenizer):
@@ -223,3 +227,71 @@ async def test_scorer_failure_preserves_attempt_record_and_clears_inflight(monke
     assert len(run.records) == run.attempted == 1
     assert not run.inflight and run.active[("t", "warm")] == 0
     assert run.slots.qsize() == run.slots.maxsize
+
+
+def test_shared_response_cohorts_exclude_stress_timeouts_and_keep_targets_separate(monkeypatch):
+    cfg = config(
+        checks=["access", "serving", "first_output", "generation", "context"],
+        targets=[{"name": name, "model": "m", "url": f"http://{name}.invalid", "tokenizer": "builtin"}
+                 for name in ("t", "other")],
+        context_limit=2048,
+        limits={"min_samples": 2, "max_error_rate": 0, "first_output_ms": 10, "latency_ms": 20},
+    )
+
+    class SharedClient(Client):
+        def __init__(self, target, *args, http_status=200, **kwargs):
+            self.target = target
+            self.http_status = http_status
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def execute(self, spec, **kwargs):
+            record = await super().execute(spec, **kwargs)
+            record.target = self.target.name
+            record.http_status = self.http_status
+            if self.http_status != 200:
+                record.status = "timeout" if self.http_status is None else "failed"
+                record.valid, record.output, record.first_output_ms = False, "", None
+            elif spec.scenario == "context":
+                record.input_tokens = spec.workload["calibrated_input_tokens"]
+            return record
+
+    monkeypatch.setattr(runner, "LLMClient", SharedClient)
+
+    async def scenario():
+        run = runner._Run(cfg, None, None)
+        fixtures = builtin_fixtures(cfg)
+        for target in cfg.targets:
+            await runner._target(run, target, fixtures)
+        first, other = cfg.targets
+        base = {target.name: [r for r in run.records if r.target == target.name] for target in cfg.targets}
+        expected_scenarios = ["initial", "warm", "warm", "generation", "generation"] + ["context"] * 6
+        assert all([r.scenario for r in records] == expected_scenarios for records in base.values())
+
+        load_spec = runner._spec(fixtures["short"][0], "load_primary_test", ["load"])
+        http_failure = await run.request(first, SharedClient(first, http_status=500), load_spec)
+        timeout = await run.request(first, SharedClient(first, http_status=None), load_spec)
+        assert "first_output" in http_failure.check_ids
+        assert {"serving", "first_output"}.isdisjoint(timeout.check_ids)
+
+        for target in cfg.targets:
+            rows = {c.id: c for c in runner._checks(run, target)}
+            initial = base[target.name][0]
+            context = base[target.name][5:]
+            warm_and_generation = base[target.name][1:5]
+            serving = [initial, *warm_and_generation]
+            if target == first:
+                serving.append(http_failure)
+            assert rows["serving"].evidence_ids == [r.id for r in serving]
+            assert rows["serving"].status == ("fail" if target == first else "pass")
+            assert rows["first_output"].evidence_ids == [r.id for r in warm_and_generation]
+            assert rows["first_output"].metrics["first_output_p95_ms"] == 1
+            assert rows["generation"].evidence_ids == [r.id for r in warm_and_generation[2:]]
+            assert rows["context"].evidence_ids == [r.id for r in context]
+            assert rows["context"].status == "pass"
+
+    run_virtual(monkeypatch, scenario())

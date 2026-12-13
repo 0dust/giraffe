@@ -117,6 +117,7 @@ async def test_backend_stage_sends_at_most_its_recipe_count(tmp_path):
 
     class Run:
         observations = {"local": {}}
+        backend_cancellation_reasons = {}
         calls = []
         deadline = float("inf")
 
@@ -184,3 +185,42 @@ def test_estimator_cancellation_components_follow_the_recipe(options):
     if BACKEND_STEP in steps:
         expected[(BACKEND_STEP, "Backend cancellation verification")] = steps[BACKEND_STEP]
     assert components == expected
+
+
+def test_tight_cancellation_budget_reconciles_transport_progress_and_journal(monkeypatch, tmp_path):
+    from giraffe import runner
+    from giraffe.evidence import EvidenceWriter, recover_evidence
+
+    async def scenario():
+        events = []
+        with SimEndpoint(first_token_delay=.002, chunk_delay=.003) as endpoint:
+            configuration = sim_config(endpoint, samples=2, max_requests=6)
+            writer = EvidenceWriter(tmp_path, {"config": configuration.model_dump(mode="json")})
+            sink = runner.record_sink.set(writer.record_finished)
+            try:
+                report = await run_suite(configuration, progress=events.append)
+            finally:
+                runner.record_sink.reset(sink)
+                writer.close()
+            posts = list(endpoint.requests)
+        return report, events, posts
+
+    report, events, posts = run_virtual(monkeypatch, scenario())
+    started = [event for event in events if event["event"] == "request_started"]
+    completed = [event for event in events if event["event"] == "request_completed"]
+    assert len(started) == len(completed) == len(posts) == len(report.requests) == 6
+    assert [event["budget_request_slot"] for event in started] == list(range(6))
+    assert [event["budget_request_slot"] for event in completed] == list(range(6))
+    assert [event["request"]["id"] for event in completed] == [item.id for item in report.requests]
+    assert [event["scenario"] for event in events if event["event"] == "condition_started"] == [
+        "stop_control", "limits", "cancellation_baseline", "client_cancel", "cancellation_probe", "client_deadline",
+    ]
+    assert report.requests[4].termination_reason == "generation_chunk_limit"
+    assert report.requests[4].intentional
+    assert report.requests[4].output
+    counts = report.observations["request_counts"]["targets"]["fixture"]
+    assert counts["sent"] == counts["budget_counted"] == counts["saved_observations"] == 6
+    assert counts["budget_exempt"] == counts["budget_counted_unsent"] == 0
+    recovered = recover_evidence(tmp_path, {})
+    assert [(r.id, r.status, r.termination_reason, r.output) for r in recovered.requests] == [
+        (r.id, r.status, r.termination_reason, r.output) for r in report.requests]

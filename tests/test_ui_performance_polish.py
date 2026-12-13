@@ -93,10 +93,10 @@ def test_measurement_groups_readable_workload_names_and_describes_full_schedule(
 $('#main').innerHTML=renderReportToolbar()+renderPerformance();
 const select=$('#performance-window'),groups=select.querySelectorAll('optgroup');
 assert.equal(groups.length,1);assert.match(groups[0].getAttribute('label'),/Load test/);
-assert.equal(select.querySelectorAll('option').length,8);
+assert.equal(select.querySelectorAll('option').length,7);
 assert.match(select.textContent,/full run.*1,000 requests/);
 assert.match(select.textContent,/Stage C4.*80 requests/);
-assert.match(select.textContent,/Drain/);
+assert.doesNotMatch(select.textContent,/Drain/);
 assert.doesNotMatch(select.textContent,/synthetic_stage_|cohort|check=load/);
 assert.match($('.performance-window-description').textContent,/Full request window.*1,000 requests.*six changing concurrency stages/);
 assert.equal(runViewState.performanceCharts.get('timing').rows.length,1000);

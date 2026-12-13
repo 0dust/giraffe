@@ -10,6 +10,7 @@ import pytest
 
 from giraffe import clock, runner, states
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
+from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
 
 
@@ -1253,6 +1254,8 @@ def test_misses_confined_to_the_baseline_never_blame_the_model_regardless_of_the
         result = check(report, check_id)
         assert result.status == "fail"
         assert result.metrics["answer_verdict"]["kind"] == "baseline"
+        assert_reasons(result, "correctness_below_limit", sentence="only before any", answer_kind="baseline",
+                       phase="baseline")
         assert "regardless" not in result.summary and "about as often" not in result.summary
         assert "only before any" in result.summary
 
@@ -1404,6 +1407,8 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
         assert row["control_scored"] and not row["control_failed"]
         assert result.metrics["answer_verdict"]["kind"] == "condition"
+        assert_reasons(result, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                       sentence="Cancellation checks passed; answers went wrong only with cancellation")
         assert result.summary.startswith("Cancellation checks passed; answers went wrong only with cancellation: "
                                          "short.code.v2 wrong in")
         assert "but right before it" in result.summary
@@ -1515,43 +1520,97 @@ def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch)
     run_virtual(monkeypatch, scenario())
 
 
-@pytest.mark.parametrize("cap_violation", [False, True])
-def test_ollama_reference_budget_exhaustion_preserves_limit_verdict(client, monkeypatch, tmp_path, cap_violation):
+@pytest.mark.parametrize("prior_failure", [None, "output_cap", "server_stop"], ids=[
+    "reference_only", "output_cap_exceeded", "server_kept_generating",
+])
+def test_ollama_reference_budget_exhaustion_preserves_limit_verdict(client, monkeypatch, tmp_path, prior_failure):
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+
     path = tmp_path / "server.log"
     path.write_text('Listening on 127.0.0.1:11435\nmsg=load request="{Operation:commit Parallel:1 KvSize:1024}"\n')
     target = Target(name="service", url="http://127.0.0.1:11435/v1", model="tiny", metrics_profile="ollama",
                     deployment={"serving": {"parallelism": 1, "exclusive": True}})
-    options = {"backend_verification": "required", "server_log": str(path), "samples": 1, "max_output_tokens": 72}
+    server_failure = prior_failure == "server_stop"
+    max_tokens = 72
+    options = {"backend_verification": "required", "server_log": str(path),
+               "samples": 2 if server_failure else 1, "max_output_tokens": max_tokens}
     original = client.execute
+    reference_requests = 0
 
-    async def exhaust_reference(self, spec, **kwargs):
+    def append_admission(cache):
+        when = datetime.fromtimestamp(clock.time_ns() / 1e9, timezone.utc).isoformat()
+        with path.open("a") as log:
+            log.write(f'time={when} msg="loading cache slot" id=0 prompt=40 cache={cache}\n')
+
+    async def exercise_backend(self, spec, **kwargs):
+        nonlocal reference_requests
+        if spec.scenario == "backend_cancel":
+            append_admission(cache=100)
         record = await original(self, spec, **kwargs)
         if spec.scenario == "backend_cancel_control":
-            record.output, record.valid, record.finish_reason = "", False, "length"
-            record.first_output_ms, record.answer_chunks = None, 0
+            reference_requests += 1
+            record.finish_reason = "length"
             record.completion_tokens = record.output_tokens = spec.max_tokens
-            record.error_code = "reasoning_budget_exhausted"
-        if cap_violation and spec.fixture_id.startswith("limits.output_cap"):
+            if not server_failure or reference_requests == 2:
+                record.output, record.valid = "", False
+                record.output_chars = record.first_read_answer_chars = 0
+                record.answer_reads = record.answer_chunks = 0
+                record.first_output_ms = record.last_output_ms = None
+                record.first_read_output_tokens = record.last_read_output_tokens = None
+                record.reasoning_tokens = spec.max_tokens
+                record.error_code = "reasoning_budget_exhausted"
+        if spec.scenario == "backend_cancel":
+            record.server_request_id = "cancelled-probe"
+            record.client_cancelled_at_ns = clock.time_ns()
+        if spec.scenario == "backend_cancel_followup":
+            append_admission(cache=40 + max_tokens)
+        if prior_failure == "output_cap" and spec.fixture_id.startswith("limits.output_cap"):
             record.completion_tokens = spec.max_tokens + 1
         return record
 
-    monkeypatch.setattr(client, "execute", exhaust_reference)
+    monkeypatch.setattr(client, "execute", exercise_backend)
     report = run_virtual(monkeypatch, runner.run_suite(config(
-        targets=[target], checks=["cancellation"], test_options={"cancellation": options})))
+        targets=[target], checks=["serving", "cancellation"], test_options={"cancellation": options})))
     result = check(report, "cancellation")
-    assert [r.scenario for r in report.requests if r.scenario.startswith("backend_")] == ["backend_cancel_control"]
+    assert check(report, "serving").status == "pass"
+    backend_requests = [r for r in report.requests if r.scenario.startswith("backend_")]
+    expected = ["backend_cancel_control"]
+    if server_failure:
+        expected += ["backend_cancel", "backend_cancel_followup", "backend_cancel_control"]
+    assert [r.scenario for r in backend_requests] == expected
+    assert [scenario for _, scenario in client.scenarios if scenario.startswith("backend_")] == expected
+    reference = backend_requests[-1]
+    assert reference.requested_max_tokens == max_tokens
+    assert reference.id in result.evidence_ids
     backend = result.metrics["backend_cancellation"]
-    probe, = backend["probes"]
+    probe = backend["probes"][-1]
     assert probe["stage"] == "reference"
-    assert probe["status"] == backend["status"] == "inconclusive"
-    assert result.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
-    if cap_violation:
+    assert probe["control_id"] == probe["request_id"] == reference.id
+    assert probe["status"] == "inconclusive"
+    server_stopped = result.metrics["cancellation_results"]["server_stopped"]
+    if server_failure:
+        assert backend["status"] == server_stopped["status"] == "fail"
+        assert backend["probes"][0]["server_stop"]["status"] == "fail"
+        assert (result.status, result.metrics["mechanism_cause"]) == ("fail", "backend_failed")
+        assert_reasons(result, "backend_failed", sentence="Backend cancellation or follow-up inference failed")
+    elif prior_failure == "output_cap":
+        assert backend["status"] == server_stopped["status"] == "inconclusive"
         assert (result.status, result.metrics["mechanism_cause"]) == ("fail", "output_cap")
+        assert_reasons(result, "output_cap_exceeded", sentence="server exceeded the requested output cap")
     else:
+        assert backend["status"] == server_stopped["status"] == "inconclusive"
         assert (result.status, result.metrics["mechanism_cause"]) == ("inconclusive", "reasoning_budget")
-        assert "reference" in result.summary.lower()
+        assert_reasons(result, "reasoning_budget_exhausted", fixture="reference", sentence="reference output budget")
         assert "raise test_options.cancellation.max_output_tokens above 72" in result.summary
         assert "aborts cancelled requests" not in result.summary
+
+        saved = load_report(write_report(report, tmp_path))
+        assert check(saved, "cancellation") == result
+        saved_reference = next(r for r in saved.requests if r.id == reference.id)
+        assert saved_reference.outcome == "budget_exhausted"
+        assert saved_reference.error_code == "reasoning_budget_exhausted"
+        assert saved_reference.requested_max_tokens == max_tokens
 
 
 def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
@@ -2221,6 +2280,8 @@ def test_quiet_wrong_answer_does_not_filter_pack_or_stop_load(client, monkeypatc
         monkeypatch.setattr(client, "execute", quiet_wrong)
         report = await runner.run_suite(_pack_config(stop_after_errors=1))
         assert check(report, "correctness").status == "fail"
+        assert_reasons(check(report, "correctness"), "correctness_below_limit", phase="pack_serial",
+                       sentence="One request at a time: request-pack answers failed.")
         assert load_group(report)["correct"] == load_group(report)["scored"] == 4
         assert check(report, "correctness").metrics["request_pack"]["control_status"] == "fail"
         assert report.abort_reason is None
@@ -2286,6 +2347,7 @@ def test_unscored_pack_explains_disabled_scoring_without_claiming_unfinished_inf
         assert len(report.requests) == 4 and all(record.valid for record in report.requests)
         assert result.status == "inconclusive" and result.metrics["reason_code"] == "scoring_disabled"
         assert "scoring disabled" in result.summary and "configure an answer scorer" in result.summary
+        assert_reasons(result, "scoring_disabled", sentence="Some request-pack cases have scoring disabled")
         assert "did not complete" not in result.summary and "raise max_requests" not in result.summary
 
     run_virtual(monkeypatch, scenario())
