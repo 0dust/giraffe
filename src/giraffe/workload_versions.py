@@ -11,6 +11,7 @@ WORKLOAD_VERSIONS: dict[str, int] = {
     "prefix": 1,
     "consistency": 1,
     "tools": 1,
+    "cancellation": 1,
     "fixed_sessions": 1,
     "session_plan": 1,
     "multi_user": 1,

@@ -830,6 +830,31 @@ def test_cancellation_comparison_ignores_evidence_settings_no_target_reads(url, 
     assert ("Recorded effective_checks differs." not in reasons) == comparable, reasons
 
 
+def test_cancellation_baseline_rejects_server_stop_traffic_moved_between_targets():
+    from giraffe.deployment import fixture_hash
+    from giraffe.runner import build_workload_identity
+
+    current, previous = make_report(), make_report("baseline")
+    for report, eligible in ((current, "local"), (previous, "peer")):
+        settings = report.manifest["config"]
+        settings["checks"] = ["cancellation"]
+        primary = settings["targets"][0]
+        settings["targets"] = [
+            {**primary, "name": name, "metrics_profile": "sglang" if name == eligible else "unknown"}
+            for name in ("local", "peer")
+        ]
+        _record_cancellation(report, {"trace_file": "/t.jsonl"})
+        config = RunConfig.model_validate(settings)
+        identity, shared = build_workload_identity(config)
+        report.manifest["fixture_pack"].update(workload_fixture_sha256=fixture_hash(identity), **shared)
+
+    result = compare_baseline(current, previous)
+    assert baseline_check(result).status == "inconclusive"
+    for target in result.baseline["targets"]:
+        assert "Fixture pack identity differs." in target["reasons"]
+        assert "Recorded effective_checks differs." not in target["reasons"]
+
+
 def _saved_probed_run(report, target, options, saved):
     """A probed cancellation run, optionally through the real save path (``_retained`` → ``safe_config``)."""
     from giraffe.reporting import _retained

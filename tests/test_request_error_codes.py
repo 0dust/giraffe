@@ -34,11 +34,11 @@ NOT_REQUEST_RECORDS = {
 # Code expressions that are not literal codes, keyed by (module, source text), each with its reason.
 NON_LITERAL_CODES = {
     ("client.py", "exc.code"): "_ProtocolError carries a code checked at every raise",
-    ("runner.py", "stop_code"): "computed by the three-way condition just above the constructor",
-    ("runner.py", "record.error_code"): "live snapshot copies the record's own code",
+    ("request_engine.py", "stop_code"): "computed by the three-way condition just above the constructor",
+    ("request_engine.py", "record.error_code"): "live snapshot copies the record's own code",
 }
 # The live snapshot is a dict of selected fields; it copies the code, not the class (enum-request section 4).
-NO_CLASS_WRITES = {("runner.py", "request_snapshot")}
+NO_CLASS_WRITES = {("request_engine.py", "request_snapshot")}
 
 
 def _code_value(node: ast.AST) -> str | None:
@@ -173,7 +173,7 @@ def test_every_request_error_write_carries_a_registered_code_and_class():
         problems += pairing_violations(source, path.name)
         protocol_raises += source.count("raise _ProtocolError(")
     assert problems == []
-    assert protocol_raises == 48
+    assert protocol_raises == 50
 
 
 @pytest.mark.parametrize(("source", "problem"), [
@@ -244,14 +244,14 @@ EXPECTED_REQUEST_ERROR_CODES = [
     "invalid_gateway_usage", "invalid_json", "invalid_request_id", "invalid_text", "invalid_tool_call",
     "load_stage_cancelled", "malformed_stream", "memory_limit", "no_answer_output", "not_prepared",
     "rate_limit_threshold", "reasoning_budget_exhausted", "request_deadline", "request_failed",
-    "response_too_large", "run_duration_limit", "transport_timeout", "unexpected_content_type",
-    "unusable_finish_reason", "user_stop",
+    "response_too_large", "run_duration_limit", "transport_timeout", "unexpected_content_encoding",
+    "unexpected_content_type", "unusable_finish_reason", "user_stop",
 ]
 
 
 def test_request_error_codes_are_a_closed_snapshot():
     assert sorted(rc.REQUEST_ERROR_CODES) == EXPECTED_REQUEST_ERROR_CODES
-    assert len(EXPECTED_REQUEST_ERROR_CODES) == 36
+    assert len(EXPECTED_REQUEST_ERROR_CODES) == 37
     assert sorted(rc.CLIENT_SETUP_ERROR_CODES) == ["api_key_env_not_set", "header_env_not_set"]
     assert not rc.CLIENT_SETUP_ERROR_CODES & rc.REQUEST_ERROR_CODES
 

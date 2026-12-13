@@ -145,8 +145,9 @@ def cancellation_records(cancel=None):
     return [cancel or record("cancel", scenario="client_cancel", check_ids=["cancellation"], status="cancelled",
                 valid=False, finish_reason=None, client_cancelled_at_ns=1, generation_chunks=2,
                 first_reasoning_ms=1, first_output_ms=None, client_cancelled_ms=3),
-        record("control", scenario="stop_control", check_ids=["cancellation"], fixture_id="limits.stop_control.v1", output="blue [END] green"),
-        record("stop", scenario="limits", check_ids=["cancellation"], fixture_id="limits.stop.v1", output="blue"),
+        record("control", scenario="stop_control", check_ids=["cancellation"], fixture_id="limits.stop_control.v1",
+               output="blue [END] green", score=None),
+        record("stop", scenario="limits", check_ids=["cancellation"], fixture_id="limits.stop.v1", output="blue", score=None),
         record("held_cap", scenario="limits", check_ids=["cancellation"], fixture_id="limits.output_cap.v1", score=None,
                requested_max_tokens=8, completion_tokens=3),
         record("baseline", scenario="cancellation_baseline", check_ids=["cancellation"]),
@@ -291,7 +292,7 @@ def test_v12_budget_caps_still_require_consistent_usage(usage, expected):
     run = runner._Run(config, None, None)
     cap = record("cap", scenario="limits", fixture_id="limits.output_cap.v1", check_ids=["cancellation"],
         valid=False, output="", reasoning="thinking", finish_reason="length", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",
-        requested_max_tokens=8, completion_tokens=usage, output_tokens=0)
+        requested_max_tokens=8, completion_tokens=usage, output_tokens=0, score=None)
     run.records = [*cancellation_records(), cap]
     run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")

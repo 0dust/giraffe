@@ -23,13 +23,13 @@ from urllib.parse import SplitResult
 from pydantic import ValidationError
 
 from . import reason_codes as rc, states
+from .backend_cancellation import server_stop_blocker
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .report_inputs import input_ref as _input_ref
-from .backend_cancellation import server_stop_blocker
-from .request_outcome import request_outcome
+from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
@@ -1184,8 +1184,15 @@ def _compare_load_tests(
         return None
 
     def points(value):
-        return {tuple(point.get(name) for name in _LOAD_POINT_FIELDS): point
-                for point in (value or {}).get("points", []) if point.get("pattern") != "interference"}
+        indexed = {}
+        for point in (value or {}).get("points", []):
+            if point.get("pattern") == "interference":
+                continue
+            bursts = point.get("bursts")
+            burst_key = frozenset(bursts.items()) if isinstance(bursts, dict) else bursts
+            key = (*[point.get(name) for name in _LOAD_POINT_FIELDS if name != "bursts"], burst_key)
+            indexed[key] = point
+        return indexed
 
     def incomplete(point):
         for field, message in (("not_run", "test was not run"), ("cut_short", "test was cut short"),
@@ -1214,9 +1221,13 @@ def _compare_load_tests(
         return states.LOAD_ACCEPTANCE_NOT_ESTABLISHED
 
     def records_for(run, point):
-        ids = set(point.get("request_ids", []))
+        # Local preparation failures still identify requested work, but were never dispatched.
+        references = point.get("request_ids", [])
+        ids = set(references)
         records = [r for r in run.requests if r.target == target and r.id in ids]
-        if len(records) != point.get("dispatched", 0) or len(ids) != point.get("dispatched", 0):
+        if len(ids) != len(references) or len(records) != len(ids) or {r.id for r in records} != ids:
+            return None
+        if dispatched_count(records) != point.get("dispatched", 0):
             return None
         return records
 
@@ -2830,6 +2841,8 @@ def _retained(report: RunReport) -> RunReport:
         result.baseline = sanitize(result.baseline, bounded=False)
     policy = result.manifest.get("config", {}).get("retention", "failures")
     if policy == "none":
+        from .answer_evaluation import CORRECTNESS_REASSESSMENT_KEY, correctness_reason_text
+
         result.checks = []
         for check in report.checks:
             summary = _without_answer_excerpts(check.summary)
@@ -2841,8 +2854,13 @@ def _retained(report: RunReport) -> RunReport:
                        if _without_answer_excerpts(scenario["summary"]) != scenario["summary"]}
             metrics = ({**check.metrics, "scenarios": {**scenarios, **changed}}
                        if changed else check.metrics)
-            result.checks.append(check.model_copy(update={"summary": summary, "detail": detail, "metrics": metrics})
-                                 if summary != check.summary or detail != check.detail or changed else check)
+            finding = check.finding_summary
+            if finding and CORRECTNESS_REASSESSMENT_KEY in check.metrics:
+                finding = correctness_reason_text(finding, policy)
+            updates = {"summary": summary, "detail": detail, "finding_summary": finding, "metrics": metrics}
+            result.checks.append(check.model_copy(update=updates)
+                                 if summary != check.summary or detail != check.detail or changed
+                                 or finding != check.finding_summary else check)
     failed_evidence = {rid for check in result.checks if check.status in {"fail", "blocked", "inconclusive"}
                        for rid in check.evidence_ids}
     result.requests = []
@@ -3129,12 +3147,18 @@ def _multi_user_export(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _comparison_load_label(point):
-    from .load_test import LOAD_TITLES
+    from .load_test import LOAD_TITLES, workload_title
 
     shape, pattern = point.get("shape") or point.get("workload"), point.get("pattern")
-    short_during_long = point.get("interference_mode") == "short_during_long"
-    label = ("Short request during an active long answer" if short_during_long else
-             load_shape_label(shape) if shape in SHAPES else LOAD_TITLES.get(point.get("type"), str(shape)))
+    mode = point.get("interference_mode")
+    short_during_long = mode == "short_during_long"
+    kind = point.get("type")
+    if short_during_long:
+        label = workload_title("interference", mode)
+    elif shape in SHAPES:
+        label = load_shape_label(shape)
+    else:
+        label = workload_title(kind) if kind in LOAD_TITLES else str(shape)
     traffic = {"constant": "constant arrivals", "poisson": "Poisson arrivals", "bursts": "bursts",
                "interference": "short-answer comparison"}.get(pattern, str(pattern))
     if pattern == "concurrent":

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import math
+import re
 from urllib.parse import urlsplit
 
-import math
 from giraffe import clock
 from giraffe.cancellation_recipe import server_request_bound
 from giraffe.models import RequestRecord
@@ -101,9 +102,10 @@ def server_stop_result(backend: dict) -> dict:
 
 def evaluate(record: RequestRecord, trace: dict, started_at_ns: int, cleanup_seconds: float, runtime: str = "sglang") -> dict | None:
     """Only an exact, fresh server request match can affect the verdict."""
-    if runtime not in {"sglang", "vllm"}:
+    source = {"sglang": "sglang::request", "vllm": "vllm::scheduler"}.get(runtime)
+    if source is None:
         return None
-    if (trace.get("schema_version") != 1 or trace.get("source") != {"sglang": "sglang::request", "vllm": "vllm::scheduler"}.get(runtime)
+    if (trace.get("schema_version") != 1 or trace.get("source") != source
             or trace.get("request_id") != record.server_request_id
             or trace.get("model") != record.observed_model):
         return None
@@ -119,14 +121,21 @@ def evaluate(record: RequestRecord, trace: dict, started_at_ns: int, cleanup_sec
     reasons = trace.get("finish_reasons")
     if reasons not in (["abort"], ["stop"], ["length"]):
         return None
+    # The file can contain arbitrary fields. Retain only facts used to match and evaluate the record.
+    evidence = {"schema_version": 1, "source": source, "request_id": record.server_request_id,
+                "model": record.observed_model, "finish_reasons": [reasons[0]],
+                "started_at_ns": start, "finished_at_ns": end, "received_at_ns": received}
     if runtime == "sglang":
+        trace_id = trace.get("trace_id")
+        if isinstance(trace_id, str) and re.fullmatch(r"[0-9a-fA-F]{1,32}", trace_id):
+            evidence["trace_id"] = trace_id
         # SGLang converts perf_counter timestamps with a cached wall-clock
         # offset. Even on one host those values need not align with our clock.
         # The loopback receiver and client share the system monotonic clock;
         # receiving a terminal abort bounds when termination could have occurred.
         cancel_mono = record.client_cancelled_monotonic_ns
         receive_mono = trace.get("received_monotonic_ns")
-        result = {"status": "inconclusive", "code": "trace_timing_unavailable", "termination_ms": None, "trace": trace,
+        result = {"status": "inconclusive", "code": "trace_timing_unavailable", "termination_ms": None, "trace": evidence,
                   "evidence_kind": "terminal_abort" if reasons == ["abort"] else "natural_completion",
                   "timing_basis": "unavailable",
                   "reason": "Local monotonic receipt timing is unavailable; runtime clock alignment is unverified."}
@@ -135,6 +144,7 @@ def evaluate(record: RequestRecord, trace: dict, started_at_ns: int, cleanup_sec
         if (type(cancel_mono) is not int or type(receive_mono) is not int
                 or not 0 < cancel_mono <= receive_mono):
             return None
+        evidence["received_monotonic_ns"] = receive_mono
         upper_bound = (receive_mono - cancel_mono) / 1e9
         result.update(timing_basis="local_monotonic_receipt",
                       termination_upper_bound_ms=upper_bound * 1000)
@@ -147,18 +157,20 @@ def evaluate(record: RequestRecord, trace: dict, started_at_ns: int, cleanup_sec
         return result
     if not started_at_ns <= start <= cancelled <= end <= received:
         return None
+    completion_tokens = trace.get("completion_tokens")
+    if type(completion_tokens) is int and completion_tokens >= 0:
+        evidence["completion_tokens"] = completion_tokens
     delay = (end - cancelled) / 1e9
     if delay > cleanup_seconds:
         status, code, reason = "fail", "kept_running", "Backend request remained active beyond the cleanup deadline."
     elif reasons == ["abort"]:
         status, code, reason = "pass", "stopped", "Matching backend request terminated with abort within the deadline."
-    elif (type(trace.get("completion_tokens")) is int and record.requested_max_tokens
-            and trace["completion_tokens"] == record.requested_max_tokens):
+    elif record.requested_max_tokens and evidence.get("completion_tokens") == record.requested_max_tokens:
         status, code, reason = "fail", "kept_running", "Backend request completed its full output budget after client cancellation; work was not released early."
     else:
         status, code, reason = "inconclusive", "natural_completion_race", "Natural completion raced with client cancellation."
     return {"status": status, "code": code, "reason": reason, "termination_ms": delay * 1000,
-            "trace": trace, "evidence_kind": "terminal_abort" if reasons == ["abort"] else "natural_completion"}
+            "trace": evidence, "evidence_kind": "terminal_abort" if reasons == ["abort"] else "natural_completion"}
 
 
 def _declared_runtime(target) -> str | None:
@@ -324,8 +336,8 @@ async def exercise(run, target, client, fixtures) -> None:
             if health != "ok":
                 evidence["attempted"] += 1
                 spent = health == "budget"
-                summary = ("The uncancelled reference exhausted its output budget, so no cancellation probe ran."
-                           if spent else "The uncancelled reference failed, so no cancellation probe ran.")
+                summary = ("The uncancelled Ollama reference exhausted its output budget" if spent else
+                           "The uncancelled Ollama reference failed") + " before the server-stop probe could run."
                 evidence["probes"].append({"request_id": control.id, "control_id": control.id,
                     "stage": "reference", "status": "inconclusive", "followup_valid": False,
                     **({"budget": "reference"} if spent else {"failure": "reference"}),
@@ -536,7 +548,12 @@ def backend_summary(backend: dict) -> dict:
             if backend.get("runtime") == "ollama" else
             "Every probe has a matching terminal abort within the cleanup deadline."))
     states_ = [followup_state(probe) for probe in probes]
-    if "failure" in states_:
+    reference = next((probe for probe in probes if probe.get("failure") == "reference"), None)
+    if reference is None and "failure" not in states_:
+        reference = next((probe for probe in probes if probe.get("budget") == "reference"), None)
+    if reference is not None:
+        result["followup_summary"] = reference["server_stop"]["summary"]
+    elif "failure" in states_:
         result["followup_summary"] = "A server-stop probe's reference, generation or follow-up request failed."
     elif "budget" in states_:
         result["followup_summary"] = ("Reasoning exhausted a server-stop probe's output budget before an answer, "

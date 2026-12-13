@@ -28,6 +28,9 @@ Keep authentication in `api_key_env` (Bearer authentication) or `headers_env`
 (custom headers), referring to environment variables. For Azure's `api-key`
 header, set `headers_env: {api-key: AZURE_OPENAI_API_KEY}` on the target in your
 configuration and define that environment variable before running Giraffe.
+A custom `Authorization` header overrides the bearer token from `api_key_env`.
+A custom `Accept` header overrides the default. Both overrides ignore header
+name capitalization. Use a single spelling for each header.
 
 The model is auto-detected when only one is served. If several are served, add
 `--model MODEL_ID`; if discovery is unsupported, supply the model explicitly.
@@ -96,15 +99,17 @@ engine (`metrics_profile` or deployment runtime) and that engine's evidence:
 - **SGLang:** run `giraffe sglang-traces --output FILE` (the `sglang-tracing` extra) with
   SGLang exporting OTLP traces to `127.0.0.1:4318`; set `test_options.cancellation.trace_file`
   to `FILE`.
-- **Ollama:** `test_options.cancellation.server_log` shows capacity release only, not a
-  native abort, so server stop stays inconclusive. It also needs the target to declare
+- **Ollama:** `test_options.cancellation.server_log` can show capacity release, which
+  leaves server stop inconclusive. Evidence that the server continued to the full output
+  budget can fail server stop. Giraffe needs the target to declare
   `deployment.serving` `parallelism: 1` and `exclusive: true`; without them no probe is sent.
 
-Other engines report no per-request termination. Without this evidence no extra request is
-sent, server stop is **inconclusive** with the reason, and so is the Cancellation verdict;
-with the default `--fail-on inconclusive` a CI run then exits non-zero. A reply that
-finishes before the cancellation trigger (`cancel_after_chunks`, default 5 generated
-chunks) is also inconclusive: "Reply finished before cancellation could be exercised."
+Other engines report no per-request termination. When the settings do not qualify the
+target for server-stop probes, Giraffe sends no extra server-stop requests and reports
+why server stop is **inconclusive**. Cancellation is inconclusive unless another part
+fails, such as a wrong streamed answer. Either verdict makes CI exit non-zero with the
+default `--fail-on inconclusive`. A reply that finishes before the cancellation trigger
+(`cancel_after_chunks`, default 5 generated chunks) leaves cancellation unverified: "Reply finished before cancellation could be exercised."
 The request plan counts server-stop requests only for targets that meet these settings, and
 that count is an upper bound: it drops to 0 when the trace file or Ollama log cannot be read
 at run time, which the plan does not check because it is often previewed before the server

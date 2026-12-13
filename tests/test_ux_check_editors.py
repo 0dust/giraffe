@@ -1,5 +1,7 @@
 """Per-check controls explain defaults without overwhelming the primary task."""
 
+import pytest
+
 from giraffe.models import RunConfig
 from tests.test_run_limits_phase6_ui import Markup
 from tests.test_ux_catalogue import browser_logic
@@ -196,6 +198,7 @@ updateCheckFieldHints(config);assert.equal(node.textContent,'Using run default: 
 """)
 
 
+@pytest.mark.realtime(reason="Renders the cancellation setup editor in a Node subprocess")
 def test_cancellation_editor_has_no_server_verification_switch():
     # Server stop is always checked (issue #222): only the evidence paths remain as settings.
     browser_logic(r"""

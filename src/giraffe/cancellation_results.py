@@ -99,8 +99,15 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
               "attempted": len(outcomes) + len(backend_followups),
               "not_run": missing + sum(not p.get("followup_id") for p in unfollowed)}
     if probe_errors or backend_failed:
-        text = ("follow-up requests failed after client cancellation" if probe_errors else
-                "a server-stop probe, its reference or its follow-up request failed")
+        reference = next((probe for probe in backend_failed if probe.get("failure") == "reference"), None)
+        if probe_errors:
+            text = "follow-up requests failed after client cancellation"
+        elif reference is not None:
+            summary = reference["server_stop"]["summary"]
+            text = summary[:1].lower() + summary[1:].rstrip(".")
+            result["backend_stage"] = "reference"
+        else:
+            text = "a server-stop probe or its follow-up request failed"
         return result | {"status": "fail", "reason": "followup_failed", "facts": [("followup_failed", text)],
                          "summary": _cap(text) + "."}
     if not outcomes:
@@ -111,6 +118,10 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
                          "summary": "A server-stop probe's follow-up did not complete before the run ended"
                                     + (f" ({cause.rstrip('.')})" if cause else "")
                                     + ", so inference after that cancellation is unverified."}
+    reference = next((probe for probe in backend.get("probes", []) if probe.get("budget") == "reference"), None)
+    if reference is not None:
+        return result | {"status": "inconclusive", "reason": "reasoning_budget", "backend_stage": "reference",
+                         "summary": reference["server_stop"]["summary"]}
     if spent or any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
         return result | {"status": "inconclusive", "reason": "reasoning_budget",
                          "summary": "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."}
@@ -131,9 +142,9 @@ def answer(records: list, budget: set) -> dict:
     """Completed stop/follow-up answers, scored; interrupted partial outputs are never graded."""
     answers = [r for r in records
                if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
-               and (r.scenario == "cancellation_probe" or r.score is not None)]
-    scored = [r for r in answers if r.score is not None]
-    wrong = [r for r in scored if r.score is False and r.id not in budget]
+               and (r.scenario in {"cancellation_baseline", "cancellation_probe"} or r.score is not None)]
+    scored = [r for r in answers if r.score is not None and r.id not in budget]
+    wrong = [r for r in scored if r.score is False]
     status = "fail" if wrong else "pass" if scored and len(scored) == len(answers) else "inconclusive"
     return {"title": "Cancellation — verify answer", "status": status,
             "summary": "Completed stop/follow-up answers are scored separately; interrupted partial outputs are not graded.",

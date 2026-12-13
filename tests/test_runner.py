@@ -1544,6 +1544,35 @@ def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch)
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("scenario_name", ["cancellation_baseline", "cancellation_probe"])
+def test_unscored_cancellation_answer_cannot_pass(client, monkeypatch, scenario_name):
+    stop_verified(monkeypatch)
+    original = client.execute
+
+    async def truncate(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        if spec.scenario == scenario_name:
+            record.output = "Incomplete answer"
+            record.finish_reason = "length"
+        return record
+
+    monkeypatch.setattr(client, "execute", truncate)
+    settings = config(checks=["cancellation"], samples=3, test_options={"cancellation": {"samples": 1}})
+    report = run_virtual(monkeypatch, runner.run_suite(settings))
+    record, = [r for r in report.requests if r.scenario == scenario_name]
+    assert record.valid and record.score is None
+    assert record.score_message == "truncated before a complete answer"
+
+    result = check(report, "cancellation")
+    sections = result.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    assert sections["server_stopped"]["status"] == "pass"
+    assert sections["answer"]["status"] == result.status == "inconclusive"
+    assert (sections["answer"]["attempted"], sections["answer"]["scored"]) == (2, 1)
+    assert record.id in sections["answer"]["evidence_ids"]
+    assert result.metrics["mechanism_cause"] == "unscored_answers"
+
+
 def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
     async def scenario():
         original = client.execute

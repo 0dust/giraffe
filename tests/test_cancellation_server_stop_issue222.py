@@ -588,6 +588,98 @@ _LOCAL_SGLANG = Target(name="local", model="m", url="http://localhost:30000/v1",
 _LOCAL_VLLM = Target(name="local", model="m", url="http://localhost:8000/v1", metrics_profile="vllm-v1")
 _ISOLATED = {"deployment": {"serving": {"parallelism": 1, "exclusive": True}}}
 _LOCAL_OLLAMA = Target(name="local", model="m", url="http://localhost:11434/v1", metrics_profile="ollama", **_ISOLATED)
+
+
+@pytest.mark.parametrize(
+    "reference, expected, followup, server_stop",
+    [
+        ("exhausted", "inconclusive", "reasoning_budget", ("inconclusive", "incomplete")),
+        ("failed", "fail", "followup_failed", ("inconclusive", "incomplete")),
+        ("capped", "fail", "completed", ("fail", "kept_running")),
+    ],
+)
+def test_ollama_reference_and_server_stop_survive_saved_run(
+    monkeypatch, tmp_path, reference, expected, followup, server_stop,
+):
+    from datetime import datetime, timezone
+
+    from giraffe import reason_codes as rc
+    from giraffe.models import RunReport
+    from giraffe.reporting import write_report
+
+    path = tmp_path / "server.log"
+    path.write_text('Listening on 127.0.0.1:11434\nmsg=load request="{Operation:commit Parallel:1 KvSize:1024}"\n')
+    settings = config(targets=[_LOCAL_OLLAMA], checks=["cancellation"], test_options={"cancellation": {
+        "samples": 2, "server_log": str(path)}})
+    backend_sends = []
+    original = FakeClient.execute
+    reference_tokens = None
+
+    def admission(when, *, cache):
+        stamp = datetime.fromtimestamp(when / 1e9, timezone.utc).isoformat()
+        with path.open("a") as sink:
+            sink.write(f'time={stamp} msg="loading cache slot" id=0 cache={cache} prompt=100\n')
+
+    async def execute(self, spec, **kwargs):
+        nonlocal reference_tokens
+        started = clock.time_ns()
+        if spec.scenario.startswith("backend_cancel"):
+            backend_sends.append(spec.scenario)
+        record = await original(self, spec, **kwargs)
+        if spec.scenario == "backend_cancel_control":
+            if reference == "exhausted":
+                record.valid, record.output, record.finish_reason = False, "", "length"
+                record.error_code = rc.REASONING_BUDGET_EXHAUSTED
+            elif reference == "failed":
+                record.status, record.valid, record.http_status = "failed", False, 500
+            else:
+                reference_tokens = record.requested_max_tokens
+                record.completion_tokens = reference_tokens
+                record.output, record.finish_reason, record.observed_model = "1 2 3", "length", "m"
+        elif spec.scenario == "backend_cancel":
+            record.client_cancelled_at_ns = clock.time_ns()
+            record.server_request_id, record.observed_model = "native-probe", "m"
+            admission(started, cache=0)
+        elif spec.scenario == "backend_cancel_followup":
+            admission(clock.time_ns(), cache=100 + reference_tokens)
+        return record
+
+    monkeypatch.setattr(FakeClient, "execute", execute)
+    report = run_virtual(monkeypatch, runner.run_suite(settings))
+    result = check(report, "cancellation", "local")
+    assert result.status == report.overall == expected
+    sections = result.metrics["cancellation_results"]
+    assert sections["followup"]["reason"] == followup
+    stopped = sections["server_stopped"]
+    assert (stopped["status"], stopped["reason"]) == server_stop
+    if reference == "capped":
+        assert backend_sends == ["backend_cancel_control", "backend_cancel", "backend_cancel_followup"] * 2
+    else:
+        assert backend_sends == ["backend_cancel_control"]
+        record, = (r for r in report.requests if r.scenario.startswith("backend_cancel"))
+        assert record.sent and record.id in result.evidence_ids
+        backend = result.metrics["backend_cancellation"]
+        probe, = backend["probes"]
+        outcome = "budget" if reference == "exhausted" else "failure"
+        assert (probe["control_id"], probe["stage"], probe[outcome]) == (record.id, "reference", "reference")
+        diagnosis = ("uncancelled Ollama reference exhausted its output budget" if reference == "exhausted"
+                     else "uncancelled Ollama reference failed")
+        assert diagnosis in backend["followup_summary"] and "before the server-stop probe could run" in backend["followup_summary"]
+        assert sections["followup"]["backend_stage"] == "reference"
+        assert diagnosis in sections["followup"]["summary"]
+        assert diagnosis in result.summary
+        remedy = ("raise max_output_tokens" if reference == "exhausted" else "inspect the failed uncancelled Ollama reference request")
+        assert remedy in result.summary
+
+    saved = RunReport.model_validate_json(write_report(report, tmp_path / "run").read_bytes())
+    restored = check(saved, "cancellation", "local")
+    assert restored.status == saved.overall == expected
+    assert restored.summary == result.summary
+    assert restored.evidence_ids == result.evidence_ids
+    assert restored.metrics["cancellation_results"] == result.model_dump(mode="json")["metrics"]["cancellation_results"]
+    assert restored.metrics["backend_cancellation"] == result.metrics["backend_cancellation"]
+
+
 _OLLAMA_UNDECLARED = Target(name="local", model="m", url="http://localhost:11434/v1", metrics_profile="ollama")
 _OLLAMA_NO_RUNTIME = Target(name="local", model="m", url="http://localhost:11434/v1", **_ISOLATED)
 # (targets, settings X has, stream, unused settings with two values each).

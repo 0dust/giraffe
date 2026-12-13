@@ -9,12 +9,13 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from giraffe import runner
+from giraffe import clock, runner
 from giraffe.client import LLMClient
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import DEFAULT_CHECKS, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.backend_cancellation import evaluate
 from giraffe.sglang_traces import TraceTail, terminal_spans
+from tests.virtual_clock import run_virtual
 
 
 def trace(**changes):
@@ -214,7 +215,7 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
     assert not result.stream_terminated
 
 
-def trace_client(path, mode):
+def trace_client(path, mode, *, trace_fields=None):
     """A fake SGLang endpoint whose backend-cancel probes write ``mode``'s trace rows to ``path``."""
     class Client:
         def __init__(self, *args, max_connections=None):
@@ -240,8 +241,8 @@ def trace_client(path, mode):
                     first_output_ms=1, elapsed_ms=2, client_cancelled_ms=2 if status == "cancelled" else None,
                     answer_chunks=spec.cancel_after_chunks or 1,
                     finish_reason=None if status == "cancelled" else "stop",
-                    client_cancelled_at_ns=time.time_ns() if spec.scenario == "client_cancel" else None)
-            now = time.time_ns()
+                    client_cancelled_at_ns=clock.time_ns() if spec.scenario == "client_cancel" else None)
+            now = clock.time_ns()
             cancel_mono = None
             if spec.cancel_after_chunks:
                 if mode in {"generation_error", "generation_timeout"}:
@@ -256,8 +257,8 @@ def trace_client(path, mode):
                 # Keep timestamps in their true order; receipt can lag termination.
                 start = now
                 await asyncio.sleep(.001)
-                cancel = time.time_ns()
-                cancel_mono = time.monotonic_ns()
+                cancel = clock.time_ns()
+                cancel_mono = clock.monotonic_ns()
                 delay = .002 if mode in {"late", "late_budget"} else .0001
                 await asyncio.sleep(delay)
                 end = time.time_ns()
@@ -266,9 +267,9 @@ def trace_client(path, mode):
                     with path.open("a") as sink:
                         sink.write(json.dumps(trace(
                             request_id="other" if mode == "wrong_id" else "rid",
-                            started_at_ns=start+offset, finished_at_ns=end+offset, received_at_ns=time.time_ns(),
-                            received_monotonic_ns=time.monotonic_ns(),
-                            finish_reasons=["stop" if mode == "natural" else "abort"])) + "\n")
+                            started_at_ns=start+offset, finished_at_ns=end+offset, received_at_ns=clock.time_ns(),
+                            received_monotonic_ns=clock.monotonic_ns(),
+                            finish_reasons=["stop" if mode == "natural" else "abort"]) | (trace_fields or {})) + "\n")
                 status, output, timestamp = "cancelled", "1 2", cancel
             else:
                 status = "failed" if mode == "followup_error" else "completed"
@@ -284,6 +285,34 @@ def trace_client(path, mode):
     return Client
 
 
+def test_saved_and_public_reports_keep_only_terminal_trace_facts(monkeypatch, tmp_path):
+    from giraffe.reporting import write_report
+    from giraffe.run_wire import api_report
+
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+    private = {"attachments": {"prompt": "private prompt text", "Authorization": "private trace token"},
+               "trace_id": "private trace identifier"}
+    monkeypatch.setattr(runner, "LLMClient", trace_client(path, "abort", trace_fields=private))
+    config = RunConfig(targets=[Target(name="local", url="http://localhost", model="tiny",
+                                       metrics_profile="sglang")], checks=["cancellation"],
+                       test_options={"cancellation": {"samples": 1, "trace_file": str(path)}})
+
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    raw_trace = json.loads(path.read_text())
+    assert raw_trace["attachments"] == private["attachments"] and raw_trace["trace_id"] == private["trace_id"]
+    result = next(check for check in report.checks if check.id == "cancellation")
+    probe, = result.metrics["backend_cancellation"]["probes"]
+    assert result.status == "pass" and probe["trace"]["finish_reasons"] == ["abort"]
+    assert probe["trace"]["request_id"] == "rid" and probe["trace"]["received_monotonic_ns"] > 0
+    assert "trace_id" not in probe["trace"]
+    saved_json = write_report(report, tmp_path / "run").read_text()
+    public_json = json.dumps(api_report(report))
+    for private_value in [*private["attachments"].values(), private["trace_id"]]:
+        assert private_value not in saved_json
+        assert private_value not in public_json
+
+
 @pytest.mark.parametrize("mode,expected", [
     ("abort", "pass"), ("late", "inconclusive"), ("missing", "inconclusive"),
     ("natural", "inconclusive"), ("followup_error", "fail"),
@@ -291,7 +320,7 @@ def trace_client(path, mode):
     ("answer_mismatch", "fail"), ("clock_skew", "pass"),
     ("generation_error", "fail"), ("generation_timeout", "fail"),
 ])
-async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
+def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_path, mode, expected):
     server = {"late": "exporter_delay", "late_budget": "exporter_delay", "missing": "no_matching_trace",
               "wrong_id": "no_matching_trace", "natural": "natural_completion_race",
               "generation_error": "incomplete", "generation_timeout": "incomplete"}.get(mode, "stopped")
@@ -305,7 +334,7 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
                        max_requests=8 if mode in {"budget", "late_budget"} else 20, max_duration_seconds=2,
                        test_options={"cancellation": {"samples": 1, "trace_file": str(path),
                            "cleanup_seconds": .001 if mode in {"late", "late_budget"} else 1, "trace_wait_seconds": .02}})
-    report = await runner.run_suite(config)
+    report = run_virtual(monkeypatch, runner.run_suite(config))
     check = next(c for c in report.checks if c.id == "cancellation")
     assert check.status == expected and check.required
     assert check.metrics["cancellation_results"]["server_stopped"]["reason"] == server
@@ -358,7 +387,6 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
 
 
 def _virtual_trace_run(monkeypatch, tmp_path, mode, max_requests):
-    from tests.virtual_clock import run_virtual
     path = tmp_path / "traces.jsonl"
     path.touch()
     monkeypatch.setattr(runner, "LLMClient", trace_client(path, mode))
@@ -400,7 +428,7 @@ def test_response_without_a_request_id_names_that_and_claims_no_trace_wait(monke
     ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, True, "trace_unavailable"),
     ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, False, "no_stream"),
 ])
-async def test_unavailable_backend_evidence_never_passes_or_dispatches_requests(
+def test_unavailable_backend_evidence_never_passes_or_dispatches_requests(
     monkeypatch, target, options, stream, expected,
 ):
     def respond(request):
@@ -414,11 +442,11 @@ async def test_unavailable_backend_evidence_never_passes_or_dispatches_requests(
         return original(**kwargs, transport=transport)
 
     monkeypatch.setattr(httpx, "AsyncClient", mock_client)
-    report = await runner.run_suite(RunConfig(
+    report = run_virtual(monkeypatch, runner.run_suite(RunConfig(
         targets=[{"name": "local", "url": "http://localhost:1", "model": "tiny"} | target],
         checks=["cancellation"], stream=stream,
         max_requests=8, max_duration_seconds=5,
-        test_options={"cancellation": options}))
+        test_options={"cancellation": options})))
     check = next(c for c in report.checks if c.id == "cancellation")
     assert check.metrics["backend_cancellation"]["status"] == "inconclusive"
     stopped = check.metrics["cancellation_results"]["server_stopped"]
@@ -431,7 +459,6 @@ async def test_unavailable_backend_evidence_never_passes_or_dispatches_requests(
 def test_trace_wait_cut_by_the_run_deadline_reports_the_observed_wait(monkeypatch, tmp_path):
     # PR 332 round 2: the run's 2 s limit ends a 10 s trace wait early; the summary names the
     # observed wait and why it ended, never "within 10 s".
-    from tests.virtual_clock import run_virtual
     path = tmp_path / "traces.jsonl"
     path.touch()
     monkeypatch.setattr(runner, "LLMClient", trace_client(path, "missing"))

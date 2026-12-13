@@ -7,6 +7,7 @@ here once.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from decimal import Decimal
 
 from .fixtures import final_answer, is_refusal
 from .request_outcome import request_outcome
@@ -18,6 +19,12 @@ MECHANISM = {"cancellation": "Cancellation", "recovery": "Recovery after load"}
 # The cancellation sections that make up the mechanism (the answer section is judged on its own).
 MECHANISM_SECTIONS = (("client_cancelled", "client cancelled"), ("output_limits", "output limits"),
                       ("followup", "follow-up"), ("server_stopped", "server stop"))
+
+
+def user_stop_summary(retained: int, planned: int | None) -> str:
+    if planned is None:
+        return f"Stopped by you after {retained} requests. This duration-based workload has no fixed request count."
+    return f"Stopped by you after {retained} of {max(planned, retained)} planned requests."
 
 
 def _plain(value: float) -> str:
@@ -107,9 +114,23 @@ def misses_text(rows: list[dict], scope: str = "") -> str:
     return "; ".join(parts)
 
 
-def correctness_sentence(correct: int, scored: int, required: float, what: str = "answers") -> str:
-    return (f"{correct} of {scored} {what} correct ({_percent(correct / scored)}; "
-            f"required {_percent(required)})" if scored else "")
+def _precise_percent(value: float) -> str:
+    return f"{Decimal(str(value)).scaleb(2).normalize():f}%"
+
+
+def correctness_sentence(correct: int, scored: int, required: float, what: str = "answers", *,
+                         precise: bool = False) -> str:
+    if not scored:
+        return ""
+    accuracy = correct / scored
+    measured = _percent(accuracy)
+    required_text = _percent(required)
+    if precise:
+        required_text = _precise_percent(required)
+        rounded = float(measured.removesuffix("%")) / 100
+        if (rounded < required) != (accuracy < required) or (rounded > required) != (accuracy > required):
+            measured = _precise_percent(accuracy)
+    return f"{correct} of {scored} {what} correct ({measured}; required {required_text})"
 
 
 def _cap(text: str) -> str:
@@ -444,7 +465,28 @@ _CAUSE_STEPS = {
 }
 
 
-def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], server_stopped: dict | None = None) -> str:
+def cancellation_section_prefix(metrics: dict) -> str:
+    sections = metrics.get("cancellation_results")
+    if not sections:
+        return ""
+    return (f"Client cancelled: {sections['client_cancelled']['status']}; "
+            f"follow-up: {sections['followup']['status']}; "
+            f"output limits: {sections['output_limits']['status']}; "
+            f"server stopped: {sections['server_stopped']['status']}; "
+            f"answer check: {sections['answer']['status']}. ")
+
+
+def cancellation_inconclusive_remedy(metrics: dict) -> str | None:
+    # Unfinished work uses the run's stop guidance, and budget advice needs the observed caps.
+    cause = metrics.get("mechanism_cause")
+    if (metrics.get("reason_code") != "unfinished" and cause != "reasoning_budget"
+            and cause in _CAUSE_STEPS["cancellation"]):
+        return mechanism_remedy("cancellation", cause, [], (metrics.get("cancellation_results") or {}).get("server_stopped"))
+    return None
+
+
+def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], server_stopped: dict | None = None,
+                     *, followup_stage: str | None = None) -> str:
     """The next step for the cancellation/recovery mechanism, chosen by its recorded cause code.
 
     ``server_stopped`` (the cancellation server-stop result) names the engine whose trace setup
@@ -455,6 +497,8 @@ def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], serv
         step = "inspect the failed requests' HTTP or protocol errors and fix the server or timeout cause"
     elif cause is None and problems:
         step = "inspect the slow requests and server load during sustained traffic"
+    elif cause == "followup_failed" and followup_stage == "reference":
+        step = "inspect the failed uncancelled Ollama reference request and fix the server error"
     elif cause == "server_no_trace_configured" and server_stopped.get("runtime") in _TRACE_SETUP:
         step = _TRACE_SETUP[server_stopped["runtime"]]
     elif cause == "server_no_matching_trace" and server_stopped.get("runtime") in _NO_MATCH:
@@ -578,7 +622,7 @@ def _count(metrics: dict) -> str:
     return f"{count} {'request' if count == 1 else 'requests'}"
 
 
-def timing_pass(check_id: str, metrics: dict, limits) -> str:
+def timing_pass(check_id: str, metrics: dict, limits, *, precise: bool = False) -> str:
     """What a timing check measured, against its limit; measured values alone when no limit is set."""
     rows = ([("first answer p95", metrics.get("first_output_p95_ms"), limits.first_output_ms, "ms", False)]
             if check_id == "first_output" else [
@@ -586,7 +630,10 @@ def timing_pass(check_id: str, metrics: dict, limits) -> str:
             ("longest stream pause", metrics.get("max_stream_gap_ms"), limits.stream_gap_ms, "ms", False),
             ("slowest generation pace", metrics.get("generation_tokens_per_second_min"),
              limits.min_output_tokens_per_second, "tokens/s", True)])
-    limited = [f"{name} {_plain(value)} {unit} {'≥' if minimum else '≤'} {_plain(allowed)} {unit} limit"
+    def number(value: float) -> str:
+        return str(value).removesuffix(".0") if precise else _plain(value)
+
+    limited = [f"{name} {number(value)} {unit} {'≥' if minimum else '≤'} {number(allowed)} {unit} limit"
                for name, value, allowed, unit, minimum in rows if value is not None and allowed is not None]
     if limited:
         return f"{_cap('; '.join(limited))} ({_count(metrics)})."

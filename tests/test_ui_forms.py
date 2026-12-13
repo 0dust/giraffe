@@ -1434,9 +1434,13 @@ assert.ok(keyMetric(check).includes('Server stopped:'));
 assert.ok(keyMetric(check).includes('Answer:'));
 assert.match(renderCancellationResults({{}}),/older report/);
 // A report saved before client/output/follow-up results existed shows the rerun notice, not an error.
-const older={{...check,metrics:{{cancellation_results:{{server_stopped:outcomes.server_stopped,answer:outcomes.answer}}}}}};
-assert.match(renderCheck(older,report),/This older report has no separate client.*Rerun Limits and cancellation/);
+const older={{...check,metrics:{{cancellation_results:{{server_stopped:outcomes.server_stopped,answer:outcomes.answer}},backend_cancellation:null}}}};
+assert.match(renderCheck(older,report),/This older report lacks one or more cancellation verdicts.*Rerun Limits and cancellation/);
 assert.ok(keyMetric(older).includes('Server stopped:'));
+const partial={{...check,metrics:{{cancellation_results:{{client_cancelled:outcomes.client_cancelled}},backend_cancellation:{{attempted:1,summary:'Verified old probe'}}}}}};
+assert.match(renderCheck(partial,report),/Rerun Limits and cancellation/);
+assert.doesNotMatch(renderCheck(partial,report),/0 \\/ 1 probes verified/);
+assert.equal(keyMetric(partial),'local');
 `);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)

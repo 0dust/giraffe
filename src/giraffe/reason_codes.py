@@ -42,6 +42,7 @@ MALFORMED_STREAM = "malformed_stream"
 INVALID_JSON = "invalid_json"
 INVALID_TEXT = "invalid_text"
 ENDPOINT_ERROR_REPORTED = "endpoint_error_reported"
+UNEXPECTED_CONTENT_ENCODING = "unexpected_content_encoding"
 UNEXPECTED_CONTENT_TYPE = "unexpected_content_type"
 INVALID_GATEWAY_USAGE = "invalid_gateway_usage"
 INVALID_REQUEST_ID = "invalid_request_id"
@@ -81,6 +82,7 @@ REQUEST_ERROR_CODES: frozenset[str] = frozenset(
         INVALID_JSON,
         INVALID_TEXT,
         ENDPOINT_ERROR_REPORTED,
+        UNEXPECTED_CONTENT_ENCODING,
         UNEXPECTED_CONTENT_TYPE,
         INVALID_GATEWAY_USAGE,
         INVALID_REQUEST_ID,
