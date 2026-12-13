@@ -1,15 +1,20 @@
 """Per-request prompt timing is diagnostic even when the baseline is scored."""
 
+import json
+
 import pytest
 
+from giraffe.caps import MAX_SANITIZE_STRING_CHARS
 from giraffe.cli import load_report
 from giraffe.models import PrefillEvidence
+from giraffe.report_html import WRITTEN, write_report_html
 from giraffe.reporting import compare_baseline, write_report
 from giraffe.run_wire import api_report
 from giraffe.runner import run_suite
 from tests.sim_endpoint import SimEndpoint
 from tests.test_host_memory import GIB, _record as host_memory_record
 from tests.test_load_observations import record_request_counts
+from tests.test_report_export import page_payload
 from tests.test_reporting import make_report
 from tests.test_workloads import config
 from tests.virtual_clock import run_virtual
@@ -330,3 +335,38 @@ def test_request_timings_and_host_memory_keep_independent_baseline_evidence(late
     assert changed.baseline["status"] == measured.baseline["status"] == verdict
     assert changed.checks == measured.checks
     assert changed.overall == measured.overall
+
+
+def test_public_timings_project_saved_fields_before_api_and_html(tmp_path):
+    before, after = timed_report("before", count=8), timed_report("after", count=8, latency=80)
+    after.requests[0].prefill.duration_ms = 8.25
+    path = write_report(compare_baseline(after, before), tmp_path)
+    raw = json.loads(path.read_text())
+    target, = raw["baseline"]["targets"]
+    rows = target["request_timings"]
+    rows[7]["first_output_ms"] = {"baseline": 0, "current": 0.3, "delta": 0.30000000000004}
+    expected = [rows[0].copy(), {**rows[2], "first_output_ms": None}, rows[7].copy()]
+    rows[0] = {**rows[0], "request_hash": "private-fingerprint", "prompt": "private-prompt",
+               "prefill_ms": {**rows[0]["prefill_ms"], "private": "private-metric-context"}}
+    rows[1]["prefill_ms"]["baseline"] = float("inf")
+    rows[2]["first_output_ms"]["delta"] = True
+    rows[3]["fixture_id"] = {"text": "private-fixture"}
+    rows[4]["scenario"] = "x" * (MAX_SANITIZE_STRING_CHARS + 1)
+    rows[5]["prefill_ms"]["delta"] = 999
+    rows[6]["prefill_ms"] = {"baseline": 0, "current": 2.5, "delta": 2.5}
+    rows.append({"prompt": "private-malformed-row"})
+    target["request_timing_exclusions"] = {
+        "prefill_evidence_unavailable": 2, "endpoint_traffic_unavailable": 2**53,
+        "endpoint_traffic_differs": {"private": "private-exclusion"},
+        "comparison_settings_differ": False, "unknown_reason": "private-unknown-reason",
+    }
+    path.write_text(json.dumps(raw))
+
+    saved = load_report(path)
+    wire = api_report(saved)
+    projected, = wire["baseline"]["targets"]
+    assert projected["request_timings"] == expected
+    assert projected["request_timing_exclusions"] == {"prefill_evidence_unavailable": 2}
+    assert write_report_html(tmp_path).status == WRITTEN
+    html = page_payload((tmp_path / "report.html").read_text())
+    assert html["detail"]["report"]["baseline"]["targets"] == wire["baseline"]["targets"]

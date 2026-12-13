@@ -18,6 +18,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+from sys import float_info
 import tempfile
 from typing import Any
 from urllib.parse import SplitResult
@@ -27,7 +28,7 @@ from pydantic import ValidationError
 from . import reason_codes as rc, states
 from .backend_cancellation import server_stop_blocker
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
-                   MAX_FAILURE_SUMMARY_CHARS)
+                   MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .load_observations import WINDOW_TOLERANCE_MS
@@ -3661,8 +3662,55 @@ def _summary_change(row: dict[str, Any]) -> str:
     return f"{_summary_signed(delta * 100 / before)}%"
 
 
+_REQUEST_TIMING_EXCLUSION_CODES = (
+    "request_work_differs", "prefill_evidence_unavailable", "comparison_settings_differ",
+    "endpoint_traffic_unavailable", "endpoint_traffic_differs",
+)
+
+
+def _public_timing_change(value, *, positive=False):
+    if not isinstance(value, dict):
+        return None
+    change = {key: value.get(key) for key in ("baseline", "current", "delta")}
+    if any(type(number) not in (int, float) or not -float_info.max <= number <= float_info.max
+           for number in change.values()):
+        return None
+    before, after = change["baseline"], change["current"]
+    if min(before, after) < 0 or (positive and min(before, after) == 0):
+        return None
+    return change if math.isclose(change["delta"], after - before, rel_tol=1e-9,
+                                  abs_tol=WINDOW_TOLERANCE_MS) else None
+
+
+def _public_request_timings(rows):
+    if not isinstance(rows, list):
+        return []
+    projected = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        identity = {key: row.get(key) for key in ("request_id", "baseline_request_id", "scenario", "fixture_id")}
+        if any(not isinstance(value, str) or not 0 < len(value) <= MAX_SANITIZE_STRING_CHARS
+               for value in identity.values()):
+            continue
+        if prefill := _public_timing_change(row.get("prefill_ms"), positive=True):
+            projected.append({**identity, "prefill_ms": prefill,
+                              "first_output_ms": _public_timing_change(row.get("first_output_ms"))})
+    return projected
+
+
 def comparison_target_for_display(target: dict) -> dict:
-    """Project saved host evidence and expand a historical URL reason when its details are available."""
+    """Project saved comparison diagnostics and expand a recorded URL reason."""
+    if "request_timings" in target or "request_timing_exclusions" in target:
+        target = dict(target)
+        if timings := _public_request_timings(target.pop("request_timings", None)):
+            target["request_timings"] = timings
+        exclusions = target.pop("request_timing_exclusions", None)
+        if isinstance(exclusions, dict):
+            counts = {code: count for code in _REQUEST_TIMING_EXCLUSION_CODES
+                      if type(count := exclusions.get(code)) is int and 0 < count < 2**53}
+            if counts:
+                target["request_timing_exclusions"] = counts
     if "host_memory" in target:
         target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."
