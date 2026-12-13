@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from giraffe import resources, runner, telemetry
+from giraffe.host_memory import _host_workload
 from giraffe.models import RunConfig, Target
 from giraffe.reporting import compare_baseline
 from tests.test_runner import FakeClient, config
@@ -916,9 +917,9 @@ async def test_intentional_cancellations_keep_the_difference(monkeypatch, fake_c
 def _deferred_gateway_probes(monkeypatch, state, count=3):
     """Deferred gateway access probes for every target, after all main phases; host RAM is 24 GiB while they run.
 """
-    from giraffe import gateway_access
+    from giraffe import gateway_access, gateway_schedule
     from giraffe.fixtures import builtin_fixtures
-    monkeypatch.setattr(gateway_access, "deferred_for_shared_targets", lambda config: True)
+    monkeypatch.setattr(gateway_schedule, "defer_gateway_access", lambda config: True)
     monkeypatch.setattr(gateway_access, "configured_probe_count", lambda config, target: count)
 
     async def execute(run, target, client):
@@ -1010,9 +1011,9 @@ def test_mixed_saved_versions_explain_missing_coverage():
 
 def test_timed_windows_compare_request_counts_only_when_shortened():
     def work(sent, cut):
-        return runner._host_workload({"conditions": [
+        return _host_workload({"conditions": [
             {"condition": {"id": "load"}, "sent": sent, "planned_kind": "duration",
-             "load_point_result": {"configured_window_seconds": 5, "cut_short": cut}}]}, config())
+             "load_point_result": {"configured_window_seconds": 5, "cut_short": cut}}]}, config(), {"load": sent})
     assert work(3, False) == work(5, False)
     assert work(3, True) != work(5, True)
     assert work(3, True) != work(3, False)
@@ -1023,8 +1024,8 @@ def test_other_timed_workloads_must_match_configured_duration(scenario):
     def work(seconds):
         window = {"id": "multi_user_2_measurement", "planned_duration_seconds": seconds, "cut_short": False}
         row = {"condition": {"id": scenario}, "sent": 5, "planned_kind": "upper_bound", "planned": None}
-        return runner._host_workload({"conditions": [row], "multi_user": {"windows": [window]}},
-                                     config(sustained_seconds=seconds))
+        return _host_workload({"conditions": [row], "multi_user": {"windows": [window]}},
+                                     config(sustained_seconds=seconds), {scenario: 5})
     assert work(1) != work(2)
 
 

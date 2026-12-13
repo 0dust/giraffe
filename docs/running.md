@@ -28,6 +28,9 @@ Keep authentication in `api_key_env` (Bearer authentication) or `headers_env`
 (custom headers), referring to environment variables. For Azure's `api-key`
 header, set `headers_env: {api-key: AZURE_OPENAI_API_KEY}` on the target in your
 configuration and define that environment variable before running Giraffe.
+A custom `Authorization` header overrides the bearer token from `api_key_env`.
+A custom `Accept` header overrides the default. Both overrides ignore header
+name capitalization. Use a single spelling for each header.
 
 The model is auto-detected when only one is served. If several are served, add
 `--model MODEL_ID`; if discovery is unsupported, supply the model explicitly.

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 
 from giraffe import clock
 from giraffe import reason_codes as rc
+from giraffe import states
 from .models import MAX_PLANNED_ARRIVALS, Limits, RequestRecord, RequestSpec, TrafficConfig
 
 
@@ -224,7 +225,7 @@ async def run_stage(
     explicit = isinstance(traffic, ExplicitTrafficStage)
     sending_finished_at = None
     offer_lags_ms = [None] * len(schedule)
-    outcomes = ["not_offered"] * len(schedule)
+    outcomes = [states.OFFER_NOT_OFFERED] * len(schedule)
     dropped_indices: set[int] = set()
     records: list[tuple[int, RequestRecord]] = []
     lifetimes: dict[int, tuple[float, float]] = {}
@@ -267,17 +268,17 @@ async def run_stage(
 
     def blocked_offer(offset: float, now: float, *, refused: bool = False) -> str | None:
         if not explicit:
-            return "dropped_late" if missed_arrival(offset, now) else None
+            return states.OFFER_DROPPED_LATE if missed_arrival(offset, now) else None
         if interruption() is not None:
-            return "not_offered"
+            return states.OFFER_NOT_OFFERED
         cutoff = stage_cutoff if sending_finished_at is None else sending_finished_at
         if refused or now >= cutoff:
             # A closed window takes precedence when it precedes the lag limit.
             # The public ledger keeps reserved offers that did not dispatch.
             late = (started_at+offset+traffic.scheduler_lag_tolerance_ms/1000 < cutoff
                     and missed_arrival(offset, now))
-            return "dropped_late" if late else "not_offered"
-        return "dropped_late" if missed_arrival(offset, now) else None
+            return states.OFFER_DROPPED_LATE if late else states.OFFER_NOT_OFFERED
+        return states.OFFER_DROPPED_LATE if missed_arrival(offset, now) else None
 
     def finish_sending() -> float:
         nonlocal sending_finished_at
@@ -288,6 +289,7 @@ async def run_stage(
         return sending_finished_at
 
     def drop(index: int, outcome: str):
+        states.check_offer_transition(outcomes[index], outcome)
         outcomes[index] = outcome
         if index not in dropped_indices:
             dropped_indices.add(index)
@@ -326,7 +328,8 @@ async def run_stage(
         if outcome := blocked_offer(offset, dispatched):
             drop(index, outcome)
             return
-        outcomes[index] = "started"
+        states.check_offer_transition(outcomes[index], states.OFFER_STARTED)
+        outcomes[index] = states.OFFER_STARTED
         try:
             spec = spec_factory(index).model_copy(update={
                 "scenario": scenario, "check_ids": [check_id],
@@ -361,16 +364,17 @@ async def run_stage(
                     refused = clock.monotonic()
                     offer_lags_ms[index] = max(0.0, (refused-started_at-offset)*1000)
                     refusal = blocked_offer(offset, refused, refused=True)
-                drop(index, refusal or "not_offered")
+                drop(index, refusal or states.OFFER_NOT_OFFERED)
                 return
             records.append((index, record))
         except asyncio.CancelledError as exc:
-            outcomes[index] = "cancelled"
+            states.check_offer_transition(outcomes[index], states.OFFER_CANCELLED)
+            outcomes[index] = states.OFFER_CANCELLED
             record = getattr(exc, "giraffe_record", None)
             if record is not None:
                 records.append((index, record))
             elif explicit:
-                drop(index, "not_offered")
+                drop(index, states.OFFER_NOT_OFFERED)
         except Exception:
             # Backend normally records exceptions. Keep a truthful failure if a
             # callback unexpectedly escapes without leaking transport text.
@@ -403,9 +407,10 @@ async def run_stage(
                     continue
                 active = sum(not task.done() for task in tasks)
                 if active >= traffic.max_in_flight or not try_acquire():
-                    drop(index, "dropped_local")
+                    drop(index, states.OFFER_DROPPED_LOCAL)
                     continue
-                outcomes[index] = "dispatching"
+                states.check_offer_transition(outcomes[index], states.OFFER_DISPATCHING)
+                outcomes[index] = states.OFFER_DISPATCHING
                 task = asyncio.create_task(dispatch(index, kind, offset))
                 tasks.add(task)
                 task.add_done_callback(finished)
@@ -456,8 +461,8 @@ async def run_stage(
 
     # A task cancelled before its coroutine starts still consumed an offer.
     for index, outcome in enumerate(outcomes):
-        if outcome == "dispatching":
-            drop(index, "not_offered")
+        if outcome == states.OFFER_DISPATCHING:
+            drop(index, states.OFFER_NOT_OFFERED)
 
     evidence = StageEvidence(
         stage_index=stage_index, rate_rps=rate_rps,
