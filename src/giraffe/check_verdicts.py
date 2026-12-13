@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from decimal import Decimal
 
-from .fixtures import WRONG_CHOICE, final_answer, is_refusal
+from .fixtures import final_answer, is_refusal
 from .models import RequestRecord
 from .request_outcome import request_outcome
 from .timeout_warning import REQUEST_TIMEOUT_REASONS, output_started, setting_label, timeout_setting
@@ -33,7 +33,7 @@ def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
 
 
-def miss_kind(record) -> str:
+def miss_kind(record: RequestRecord) -> str:
     """Why one scored answer was wrong, in a user's words (never a server fault)."""
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
@@ -43,8 +43,8 @@ def miss_kind(record) -> str:
         return "refused"
     if record.finish_reason == "length":
         return "cut off at the output cap"
-    if evaluation is not None and evaluation.scorer == "choice":
-        return "wrong choice" if message.startswith(WRONG_CHOICE) else "unclear choice"
+    if record.choice_diagnostic is not None:
+        return "wrong choice" if record.choice_diagnostic == "wrong_option" else "unclear choice"
     if evaluation is not None and evaluation.scorer == "json":
         if "differs from the expected" in message:
             return "wrong JSON values"

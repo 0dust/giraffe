@@ -22,9 +22,9 @@ from referencing.exceptions import Unresolvable
 
 from giraffe import reason_codes as rc
 from giraffe import states
-from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec,
-                           ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
-                           validated_json_schema)
+from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence, RequestRecord,
+                           RequestSpec, ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation,
+                           finite_tool_json, validated_json_schema)
 from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, bounded_json_tree,
                                 bounded_tool_schema)
 
@@ -955,46 +955,56 @@ _CHOICE_LINE = re.compile(
 # Only explicit declarations can contradict the first line. An explanation may
 # rule out other options ("(C) is wrong") or repeat the same choice.
 _CHOICE_MARKUP = str.maketrans("", "", "*_`")
+_CHOICE_TOKEN = r"""(?:[a-z]\b|\([a-z]\)|\[[a-z]\]|"[a-z]"|'[a-z]'|“[a-z]”|‘[a-z]’)"""
 _CHOICE_DECLARATION = re.compile(
     r"(?:(?P<marker>\b(?:answer|choice|final|correction)\s*:)\s*"
-    r"|\b(?:answer|choice)\s+is\s+|\bi\s+(?:choose|select)\s+|^(?:and|or)\s+|^)"
-    r"(?:(?:option|choice)\s+)?(?P<option>[a-z])\b"
-    r"(?P<alternatives>(?:\s*(?:[,/]|\b(?:and|or)\b)\s*[a-z]\b)+)?",
+    r"|(?P<stated>\b(?:answer|choice)\s+is\s+|\bi\s+(?:choose|select)\s+)|^(?:and|or)\s+|^)"
+    rf"(?:(?:option|choice)\s+)?(?P<option>{_CHOICE_TOKEN})"
+    rf"(?P<alternatives>(?:\s*(?:,\s*(?:(?:and|or)\s+)?|/\s*|\b(?:and|or)\s+){_CHOICE_TOKEN})+)?",
     re.IGNORECASE | re.ASCII,
 )
-_CHOICE_END = re.compile(r"$|[.,:/)]|\s*[-–—]|\s+because\b", re.IGNORECASE | re.ASCII)
+_CHOICE_END = re.compile(
+    r"(?:\s*\([^()]*\))?(?:$|[.!?;:/)]|,\s*(?:$|because\b)|\s*[-–—]|\s+because\b)",
+    re.IGNORECASE | re.ASCII,
+)
+_CHOICE_STATED_END = re.compile(r",|\s*\(")
 _CHOICE_ASSERTION = re.compile(
-    r"\b([a-z])\s+is\s+(?:also\s+)?(?:(?:my|the)\s+)?(?:correct|right|(?:final\s+)?answer)\b",
+    rf"(?<!\w)({_CHOICE_TOKEN})\s+is\s+(?:also\s+)?(?:(?:my|the)\s+)?(?:correct|right|(?:final\s+)?answer)\b",
     re.IGNORECASE | re.ASCII,
 )
-WRONG_CHOICE = "Wrong choice."
+
+
+def _choice_letter(token: str) -> str:
+    return token.strip("()[]\"'“”‘’").upper()
 
 
 def _conflicting_choice(line: str, detected: str) -> bool:
     line = line.translate(_CHOICE_MARKUP).strip().lstrip("-+>•").strip()
-    line = re.sub(r"\(([a-zA-Z])\)", r"\1", line)
     for declaration in _CHOICE_DECLARATION.finditer(line):
-        # "Answer: C ..." is explicit. Without a marker require a delimiter
-        # so prose such as "A prime" and "A and C are wrong" stays prose.
-        if not declaration["marker"] and not _CHOICE_END.match(line, declaration.end()):
+        # A colon declares the selection directly. Otherwise require the
+        # option or list to end before the explanation starts.
+        end = declaration.end()
+        if not (declaration["marker"] or _CHOICE_END.match(line, end)
+                or (declaration["stated"] and _CHOICE_STATED_END.match(line, end))):
             continue
-        if declaration["alternatives"] or declaration["option"].upper() != detected:
+        if declaration["alternatives"] or _choice_letter(declaration["option"]) != detected:
             return True
-    return any(match[1].upper() != detected for match in _CHOICE_ASSERTION.finditer(line))
+    return any(_choice_letter(match[1]) != detected for match in _CHOICE_ASSERTION.finditer(line))
 
 
-def _score_choice(answer: str, expected: str) -> tuple[bool, str]:
+def _score_choice(answer: str, expected: str) -> tuple[ChoiceDiagnostic | None, str]:
     lines = iter(answer.strip().splitlines())
     selection = _CHOICE_LINE.fullmatch(next(lines, "").strip())
     if not selection:
-        return False, "No clear choice. Put one option letter on the first nonblank line."
-    detected = selection["option"].strip("()").upper()
+        return "missing_selection", "No clear choice. Put one option letter on the first nonblank line."
+    detected = _choice_letter(selection["option"])
     if (_conflicting_choice(selection["reason"] or "", detected)
             or any(_conflicting_choice(line, detected) for line in lines)):
-        return False, "Ambiguous choice. Give only one selection."
-    matches = detected == expected
-    message = "Choice matches." if matches else WRONG_CHOICE
-    return matches, message + _excerpt_sentence(expected, detected, 0)
+        return "conflicting_selection", "Ambiguous choice. Give only one selection."
+    excerpt = _excerpt_sentence(expected, detected, 0)
+    if detected != expected:
+        return "wrong_option", "Wrong choice." + excerpt
+    return None, "Choice matches." + excerpt
 
 
 _MAX_REPEAT_WIDTH = 256
@@ -1058,7 +1068,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         from giraffe.tool_checks import default_tool_fixture
         fixture = default_tool_fixture()
         expectation = ToolExpectation(tools=fixture.tools, expected_calls=fixture.expected_calls)
-    record = record.model_copy(update={"evaluation": EvaluationEvidence(
+    record = record.model_copy(update={"choice_diagnostic": None, "evaluation": EvaluationEvidence(
         messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
         expected_provided=spec.expected_provided or spec.expected is not None,
         rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
@@ -1087,8 +1097,10 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if spec.scorer == "choice":
         if record.finish_reason == "length":
             return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
-        score, message = _score_choice(answer, spec.expected)
-        return record.model_copy(update={"score": score, "score_message": message})
+        diagnostic, message = _score_choice(answer, spec.expected)
+        return record.model_copy(update={
+            "score": diagnostic is None, "score_message": message, "choice_diagnostic": diagnostic,
+        })
     if spec.scorer == "label":
         actual = re.sub(r"^(?:(?:box\s+)?label)\s*:\s*", "", _normalized(answer), flags=re.I)
         expected = str(spec.expected)

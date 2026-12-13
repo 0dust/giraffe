@@ -2365,6 +2365,7 @@ class GatewayResponseEvidence(PersistedModel):
 
 
 ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
+ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
 
 
 class RequestRecord(PersistedModel):
@@ -2377,7 +2378,7 @@ class RequestRecord(PersistedModel):
         if not self.response_warnings:
             result.pop("response_warnings", None)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "error_code", "exception_class"):
+                     "choice_diagnostic", "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2472,6 +2473,8 @@ class RequestRecord(PersistedModel):
     score: bool | None = None
     score_message: str | None = None
     answer_diff: AnswerDiff | None = None
+    # Diagnostic for a scored choice miss. No answer letters are stored here.
+    choice_diagnostic: ChoiceDiagnostic | None = None
     refused: bool = False
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
