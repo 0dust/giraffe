@@ -1468,7 +1468,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         else:
             restart_reason = rc.reason("restart_not_ready")
     client_error = observations.get("client_error")
-    client_reason = run.client_error_reasons.get(target.name)
+    client_reason = run.client_error_reasons.get(target.name) if client_error else None
     result = []
     warm = [r for r in ordinary if r.scenario == "warm"]
     for check_id in CORE_CHECKS:
