@@ -14,12 +14,22 @@ from dataclasses import dataclass
 
 from giraffe import clock
 from giraffe import reason_codes as rc
+from giraffe import states
 from .models import MAX_PLANNED_ARRIVALS, Limits, RequestRecord, RequestSpec, TrafficConfig
 
 
 AUTHORITATIVE_TERMINATION_REASONS = {
     "endpoint_unresponsive", "user_stop", "memory_limit", "error_threshold", "rate_limit_threshold", "run_duration_limit",
 }
+
+
+def load_rate_text(rate: float) -> str:
+    """Round-trip the configured rate in load point IDs and their labels.
+
+    Six significant digits (:g) can give distinct stages the same ID.
+    Keep the compact spelling of integer rates, e.g. r5 rather than r5.0.
+    """
+    return str(rate).removesuffix(".0")
 
 
 class ScheduleObservation:
@@ -223,8 +233,9 @@ async def run_stage(
     stage_cutoff = min(stage_end, deadline)
     explicit = isinstance(traffic, ExplicitTrafficStage)
     sending_finished_at = None
+    recorded_sending_end = None
     offer_lags_ms = [None] * len(schedule)
-    outcomes = ["not_offered"] * len(schedule)
+    outcomes = [states.OFFER_NOT_OFFERED] * len(schedule)
     dropped_indices: set[int] = set()
     records: list[tuple[int, RequestRecord]] = []
     lifetimes: dict[int, tuple[float, float]] = {}
@@ -267,27 +278,32 @@ async def run_stage(
 
     def blocked_offer(offset: float, now: float, *, refused: bool = False) -> str | None:
         if not explicit:
-            return "dropped_late" if missed_arrival(offset, now) else None
+            return states.OFFER_DROPPED_LATE if missed_arrival(offset, now) else None
         if interruption() is not None:
-            return "not_offered"
+            return states.OFFER_NOT_OFFERED
         cutoff = stage_cutoff if sending_finished_at is None else sending_finished_at
         if refused or now >= cutoff:
             # A closed window takes precedence when it precedes the lag limit.
             # The public ledger keeps reserved offers that did not dispatch.
             late = (started_at+offset+traffic.scheduler_lag_tolerance_ms/1000 < cutoff
                     and missed_arrival(offset, now))
-            return "dropped_late" if late else "not_offered"
-        return "dropped_late" if missed_arrival(offset, now) else None
+            return states.OFFER_DROPPED_LATE if late else states.OFFER_NOT_OFFERED
+        return states.OFFER_DROPPED_LATE if missed_arrival(offset, now) else None
 
     def finish_sending() -> float:
-        nonlocal sending_finished_at
+        nonlocal sending_finished_at, recorded_sending_end
         if sending_finished_at is None:
             now = clock.monotonic()
             sending_finished_at = max(started_at, min(now, stage_cutoff)) if explicit else now
-            intent.begin_drain(sending_finished_at)
+            # Load reports the closed sending window even if the scheduler
+            # wakes later. Keep the actual wake as the drain timeout anchor.
+            recorded_sending_end = (max(started_at, min(sending_finished_at, stage_cutoff))
+                                    if check_id == "load" else sending_finished_at)
+            intent.begin_drain(recorded_sending_end)
         return sending_finished_at
 
     def drop(index: int, outcome: str):
+        states.check_offer_transition(outcomes[index], outcome)
         outcomes[index] = outcome
         if index not in dropped_indices:
             dropped_indices.add(index)
@@ -326,7 +342,8 @@ async def run_stage(
         if outcome := blocked_offer(offset, dispatched):
             drop(index, outcome)
             return
-        outcomes[index] = "started"
+        states.check_offer_transition(outcomes[index], states.OFFER_STARTED)
+        outcomes[index] = states.OFFER_STARTED
         try:
             spec = spec_factory(index).model_copy(update={
                 "scenario": scenario, "check_ids": [check_id],
@@ -361,16 +378,17 @@ async def run_stage(
                     refused = clock.monotonic()
                     offer_lags_ms[index] = max(0.0, (refused-started_at-offset)*1000)
                     refusal = blocked_offer(offset, refused, refused=True)
-                drop(index, refusal or "not_offered")
+                drop(index, refusal or states.OFFER_NOT_OFFERED)
                 return
             records.append((index, record))
         except asyncio.CancelledError as exc:
-            outcomes[index] = "cancelled"
+            states.check_offer_transition(outcomes[index], states.OFFER_CANCELLED)
+            outcomes[index] = states.OFFER_CANCELLED
             record = getattr(exc, "giraffe_record", None)
             if record is not None:
                 records.append((index, record))
             elif explicit:
-                drop(index, "not_offered")
+                drop(index, states.OFFER_NOT_OFFERED)
         except Exception:
             # Backend normally records exceptions. Keep a truthful failure if a
             # callback unexpectedly escapes without leaking transport text.
@@ -403,9 +421,10 @@ async def run_stage(
                     continue
                 active = sum(not task.done() for task in tasks)
                 if active >= traffic.max_in_flight or not try_acquire():
-                    drop(index, "dropped_local")
+                    drop(index, states.OFFER_DROPPED_LOCAL)
                     continue
-                outcomes[index] = "dispatching"
+                states.check_offer_transition(outcomes[index], states.OFFER_DISPATCHING)
+                outcomes[index] = states.OFFER_DISPATCHING
                 task = asyncio.create_task(dispatch(index, kind, offset))
                 tasks.add(task)
                 task.add_done_callback(finished)
@@ -452,24 +471,25 @@ async def run_stage(
                 except asyncio.CancelledError:
                     reasons.append("Traffic stage cancelled.")
                     interrupted = True
-        intent.finish(clock.monotonic())
+        finished_at = clock.monotonic()
+        intent.finish(finished_at)
 
     # A task cancelled before its coroutine starts still consumed an offer.
     for index, outcome in enumerate(outcomes):
-        if outcome == "dispatching":
-            drop(index, "not_offered")
+        if outcome == states.OFFER_DISPATCHING:
+            drop(index, states.OFFER_NOT_OFFERED)
 
     evidence = StageEvidence(
         stage_index=stage_index, rate_rps=rate_rps,
         duration_seconds=traffic.duration_seconds,
-        observation_seconds=clock.monotonic() - started_at,
+        observation_seconds=finished_at - started_at,
         schedule=tuple(schedule), outcomes=tuple(outcomes), records=tuple(records),
         lifetimes=tuple(lifetimes.values()), reasons=tuple(reasons), peak=peak,
         execution_errors=execution_errors, overflow=overflow, interrupted=interrupted,
         drain_expired=drain_expired, stalls=tuple(stalls),
         arrival=traffic.arrival,
         started_monotonic=started_at,
-        sending_seconds=min(traffic.duration_seconds, sending_finished_at-started_at),
+        sending_seconds=min(traffic.duration_seconds, recorded_sending_end - started_at),
         offer_lags_ms=tuple(offer_lags_ms),
     )
     return evidence
