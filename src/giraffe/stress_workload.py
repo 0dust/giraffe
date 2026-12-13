@@ -73,9 +73,10 @@ async def execute_recovery(run, target, client, effective, probe_specs, later_re
     # only when another selected check still needs request budget.
     allowance = (max(0, min(remaining // 2 if has_later_work else remaining, remaining-reserved))
                  if remaining is not None else None)
-    run.observations[target.name]["sustained_budget"] = {
+    budget = {
         "allowance": allowance, "reserved_later": reserved,
         "policy": "reserve fixed later work and probes; half quota cap only with later checks"}
+    run.observations[target.name]["sustained_budget"] = budget
     heavy = traffic_fixtures(effective)
     heavy_specs = [spec.model_copy(update={
         "deadline_source": "check" if effective._request_timeout_check else "run",
@@ -88,6 +89,7 @@ async def execute_recovery(run, target, client, effective, probe_specs, later_re
         while clock.monotonic() < end:
             if (allowance is not None and dispatched >= allowance) or not run.allowed(target.name):
                 if allowance is not None and dispatched >= allowance:
+                    budget["allowance_exhausted"] = True
                     run.mark_request_limit()
                 exhausted = True
                 return
@@ -99,11 +101,13 @@ async def execute_recovery(run, target, client, effective, probe_specs, later_re
     run.emit("scenario_started", target.name, "sustained")
     outcomes = await asyncio.gather(*(worker() for _ in range(effective.concurrency)),
                                     return_exceptions=True)
+    worker_cancelled = False
     for outcome in outcomes:
         # A sustained worker can be cancelled by its own phase or
         # transport. Preserve its record and still probe recovery.
         # Cancellation of this target itself propagates from gather.
         if isinstance(outcome, asyncio.CancelledError) and not asyncio.current_task().cancelling():
+            worker_cancelled = True
             continue
         if isinstance(outcome, BaseException):
             raise outcome
@@ -119,6 +123,8 @@ async def execute_recovery(run, target, client, effective, probe_specs, later_re
     # impossible. Require >=90% occupancy as well as the observed peak.
     loaded = enough and weighted >= effective.concurrency*.9 and run.peak[(target.name, "sustained")] >= effective.concurrency
     elapsed = clock.monotonic() >= end and end < run.deadline
+    if elapsed and not exhausted and not worker_cancelled:
+        budget["allowance_exhausted"] = False
     successful = sum(request_outcome(r) == "ok" for r in sustained)
     occupied = weighted >= effective.concurrency*.9 and run.peak[(target.name, "sustained")] >= effective.concurrency
     complete = successful >= effective.limits.min_samples and ((elapsed and occupied) or (exhausted and loaded))

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import states
 from .conditions import condition_display_name, condition_for
-from .display_format import elapsed, memory_size
+from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
@@ -147,6 +147,72 @@ def placement_comparison_lines(placement: dict | None) -> list[str]:
                  f"({_signed_size(row['difference'])})" for row in placement.get("memory") or [])
     if placement.get("memory_note"):
         lines.append(placement["memory_note"])
+    return lines
+
+
+HOST_MEMORY_LABELS = {"ram": "Host RAM used", "swap": "Host swap used"}
+HOST_MEMORY_SOURCES = {"giraffe-local-sampler": "Giraffe's local sampler", "node_exporter": "node_exporter"}
+
+
+def _host_memory_side(row: dict | None, recorded: dict | None) -> str:
+    if row:
+        start, peak = row["start_used_bytes"], row["peak_used_bytes"]
+        value = f"{memory_size(start)} → {memory_size(peak)} of {memory_size(row['peak_total_bytes'])} ({_signed_size(peak - start)})"
+    else:
+        value = "not measured"
+    counts = row or recorded or {}
+    samples, attempted = counts.get("samples"), counts.get("attempted")
+    if type(samples) is not int:
+        return value
+    incomplete = type(attempted) is int and samples != attempted
+    count = f"{number(samples)} of {number(attempted)}" if incomplete else number(samples)
+    plural = "" if (attempted if incomplete else samples) == 1 else "s"
+    return f"{value}, {count} reading{plural}"
+
+
+def _host_memory_source(record: dict | None) -> str | None:
+    if not isinstance(record, dict) or not any(isinstance(record.get(metric), dict) and "peak_used_bytes" in record[metric]
+                                               for metric in HOST_MEMORY_LABELS):
+        return None
+    host, window = record.get("host") or {}, record.get("window") or {}
+    label = host.get("label") or "unknown host"
+    if host.get("os"):
+        label += f" ({host['os']})"
+    interval = window.get("interval_seconds")
+    every = f", every {number(interval, 1)} s" if isinstance(interval, (int, float)) else ""
+    overlapped = "; targets overlapped" if window.get("overlapping_targets") else ""
+    return (f"measured on {label} by {HOST_MEMORY_SOURCES.get(record.get('source'), record.get('source'))}; "
+            f"window: {window.get('definition') or 'not recorded'}{every}{overlapped}.")
+
+
+def host_memory_comparison_lines(comparison: dict | None) -> list[str]:
+    """Host RAM and swap, start → peak on each side, worded as ``renderHostMemoryComparison``."""
+    if not comparison:
+        return []
+    rows = comparison.get("metrics") or {}
+    reasons = {(rows.get(metric) or {}).get("reason") for metric in HOST_MEMORY_LABELS}
+    lines = []
+    has_readings = False
+    for metric, label in HOST_MEMORY_LABELS.items():
+        row = rows.get(metric) or {}
+        recorded = [(comparison.get(side) or {}).get(metric) for side in ("baseline", "current")]
+        old, new = row.get("baseline"), row.get("current")
+        has_readings |= bool(old or new or any((side or {}).get("attempted") for side in recorded))
+        reason = row.get("reason") or "not recorded"
+        result = (f"peak difference {_signed_size(row['difference_bytes'])}" if row.get("difference_bytes") is not None
+                  else f"comparison unavailable: {reason[:1].lower()}{reason[1:]}")
+        lines.append(f"{label} (host-wide, start → peak): baseline {_host_memory_side(old, recorded[0])}, "
+                     f"current {_host_memory_side(new, recorded[1])}; {result}")
+        if row.get("note"):
+            lines.append(row["note"])
+    if not has_readings and len(reasons) == 1 and (reason := reasons.pop()):
+        return [f"Host memory comparison unavailable: {reason[:1].lower()}{reason[1:].rstrip('.')}."]
+
+    sources = [_host_memory_source(comparison.get(side)) for side in ("baseline", "current")]
+    if sources[0] and sources[0] == sources[1]:
+        lines.append(sources[0][:1].upper() + sources[0][1:])
+    else:
+        lines.extend(f"{side}: {source}" for side, source in zip(("Baseline", "Current"), sources) if source)
     return lines
 
 
@@ -448,30 +514,32 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
     for target in data["targets"]:
-        diff = target.get("configuration_diff")
-        if not diff:
+        diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
+        if not (diff or placement or host_memory):
             continue
         lines.append((0, titled(target.get("target") or "" if summary.multi else "", "Deployment")))
-        changed = [row["field"] for row in diff.get("fields", []) if row["change"] != "no_observed_change"]
-        intended, launch = diff.get("intended_change"), diff.get("launch_comparison") or {}
-        text = f"Deployment change: {', '.join(changed)}" if changed else "No observed deployment changes."
-        if changed and intended and not diff.get("confounded") and launch.get("status") != "unverified":
-            text += " (one intended change)"
-        lines.append((1, text))
-        if launch.get("status") == "unverified":
-            lines.append((1, "Launch setting comparison unverified."))
-        lines.extend((1, warning) for warning in comparison_warnings(diff))
-        lines.extend((1, setting_change_text(setting)) for setting in launch.get("settings", []))
-        if diff.get("confounded"):
-            lines.append((1, "Confounded: multiple unrelated changes."))
-            if intended:
-                fields = intended if isinstance(intended, list) else [intended]
-                lines.append((1, f"Intended change: {', '.join(fields)}"))
-        if diff.get("unknown_baseline"):
-            lines.append((1, "Baseline deployment configuration was not recorded."))
-        if diff.get("interpretation"):
-            lines.append((1, diff["interpretation"]))
-        lines.extend((1, line) for line in placement_comparison_lines(target.get("placement")))
+        if diff:
+            changed = [row["field"] for row in diff.get("fields", []) if row["change"] != "no_observed_change"]
+            intended, launch = diff.get("intended_change"), diff.get("launch_comparison") or {}
+            text = f"Deployment change: {', '.join(changed)}" if changed else "No observed deployment changes."
+            if changed and intended and not diff.get("confounded") and launch.get("status") != "unverified":
+                text += " (one intended change)"
+            lines.append((1, text))
+            if launch.get("status") == "unverified":
+                lines.append((1, "Launch setting comparison unverified."))
+            lines.extend((1, warning) for warning in comparison_warnings(diff))
+            lines.extend((1, setting_change_text(setting)) for setting in launch.get("settings", []))
+            if diff.get("confounded"):
+                lines.append((1, "Confounded: multiple unrelated changes."))
+                if intended:
+                    fields = intended if isinstance(intended, list) else [intended]
+                    lines.append((1, f"Intended change: {', '.join(fields)}"))
+            if diff.get("unknown_baseline"):
+                lines.append((1, "Baseline deployment configuration was not recorded."))
+            if diff.get("interpretation"):
+                lines.append((1, diff["interpretation"]))
+        lines.extend((1, line) for line in placement_comparison_lines(placement))
+        lines.extend((1, line) for line in host_memory_comparison_lines(host_memory))
     return f"Baseline comparison vs {comparison['reference']['name']}", lines
 
 

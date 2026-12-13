@@ -928,12 +928,20 @@ def _main(argv: list[str] | None = None) -> int:
             summary = comparison_summary(compared)
             status = summary["comparison_status"]
             exit_code = states.EXIT_CODES[status]
+            host_memory = {target.get("target"): target.get("host_memory") for target in compared.baseline.get("targets", [])}
             if json_output:
-                emit(status, exit_code, run_id=current.run_id, comparison=summary)
+                emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory)
             else:
+                from giraffe.summary_text import host_memory_comparison_lines
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                for name, comparison in host_memory.items():
+                    lines = host_memory_comparison_lines(comparison)
+                    if lines and len(host_memory) > 1:
+                        print(f"{name}:")
+                    for line in lines:
+                        print(f"  {line}" if len(host_memory) > 1 else line)
             return exit_code
         if args.command == "recheck":
             from giraffe.measurement_text import recheck_lines

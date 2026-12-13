@@ -23,7 +23,7 @@ import httpx
 
 from giraffe import clock
 
-from . import __version__, request_engine, states
+from . import __version__, host_memory, request_engine, states
 from . import reason_codes as rc
 from .answer_evaluation import (
     answer_overlap,
@@ -414,6 +414,9 @@ class _Run:
         self.max_lag_ms = 0.0
         self.timing_health = TimingHealth(self.start)
         self.inflight = _InflightPeaks()
+        self.host_tracker = None
+        self.host_requests_cut_by_cancellation = Counter()
+        self.suite_cancel_requested = None
         self.conditions = {}
         from .conditions import planned_conditions
         self.planned_condition_ids = {(row["target"], row["condition_id"])
@@ -463,6 +466,11 @@ class _Run:
         self.stop_cause = cause
         self.stop_cause_sink(asdict(cause))
         return True
+
+    def externally_cut_host_requests(self) -> dict[str, int]:
+        if self.stop_cause is not None and self.stop_cause.kind == states.STOP_KIND_CANCELLED:
+            return self.host_requests_cut_by_cancellation
+        return {}
 
     def _publish_request_counts(self):
         return request_engine.publish_request_counts(self)
@@ -2086,10 +2094,15 @@ async def run_suite(config: RunConfig, *, progress: Callable[[dict], None] | Non
         finally:
             sampler.detach()
             if hasattr(sampler, "run"):
-                sampler.run.memory_sampling_done = True
-                control = getattr(sampler.run, "scale_down_control", None)
-                if control is not None and control.phase != "finished":
-                    control.set_phase("finished")
+                run = sampler.run
+                try:
+                    run.memory_sampling_done = True
+                    control = getattr(run, "scale_down_control", None)
+                    if control is not None and control.phase != "finished":
+                        control.set_phase("finished")
+                finally:
+                    if run.host_tracker is not None:
+                        await run.host_tracker.close()
 
 
 async def _stop_judging(evaluation, run):
@@ -2126,9 +2139,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     suite_task = asyncio.current_task()
     cancellations = suite_task.cancelling()
 
+    def suite_cancel_requested():
+        return suite_task.cancelling() > cancellations
+
     def absorb_outer_cancellation(exc):
         nonlocal outer_cancellation
-        if suite_task.cancelling() > cancellations:
+        if suite_cancel_requested():
             # Clear a lone cancellation while finishing the partial report.
             # Competing cancellation requests remain for the enclosing context
             # to distinguish an external stop from its own timeout cancellation.
@@ -2152,6 +2168,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                              "per-check request setting overrides are unsupported.")
     started_at, run_id = _now(), uuid.uuid4().hex
     run = _Run(config, progress, stop_event)
+    run.suite_cancel_requested = suite_cancel_requested
     for target, count in (preflight_counts or {}).items():
         for _ in range(count):
             run.note_sent(target, states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT)
@@ -2259,6 +2276,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                             task.cancel()
                     await asyncio.gather(*phase, return_exceptions=True)
 
+    run.host_tracker = host_memory.start(config.targets, run.start, interval=sampler.interval)
     tasks = ([asyncio.create_task(shared_then_gateway())] if defer_attribution or defer_policy or defer_access
              else start_targets(shared_target))
     monitor = asyncio.create_task(run.monitor(tasks))
@@ -2290,6 +2308,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         for target in config.targets:
             record_unstarted(run, target)
     inference_duration = clock.monotonic() - run.start
+    run.host_tracker.stop()  # judging and scoring are never credited
     sampler.set_phase("scoring")
     consume_samples()
     run.inference_finished = True
@@ -2392,6 +2411,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if "correctness" in config.checks:
             repeat = LOAD_PASS if "load" in config.checks else repeat_pass_label(config.effective_check("correctness")["concurrency"])
             warnings.append(pack_schedule_note(repeat))
+    host_memory.record(config, run.host_tracker, run.observations, run.records,
+                       externally_cut=run.externally_cut_host_requests())
     observations = {"resources": {
                         "sampled_peak_rss_bytes": dict(sampler.peaks),
                         "rss_at_start_bytes": run.rss_at_start_bytes,

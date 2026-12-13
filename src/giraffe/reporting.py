@@ -28,6 +28,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
+from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
@@ -2309,6 +2310,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         configuration_diff = deployment_diff(current_deployment, old_deployment)
         placement = placement_comparison((current_deployment or {}).get("model_placement"),
                                          (old_deployment or {}).get("model_placement"))
+        current_observed = report.observations.get("targets", {}).get(name)
+        baseline_observed = baseline.observations.get("targets", {}).get(name)
+        host_memory = host_memory_comparison((current_observed or {}).get("host_memory"),
+                                             (baseline_observed or {}).get("host_memory"),
+                                             current_target=current_observed is not None,
+                                             baseline_target=baseline_observed is not None)
         consistency_changes = []
         for check in report.checks:
             if check.target == name and check.id == "consistency":
@@ -2799,7 +2806,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "client_delayed_runs": saturated_runs,
                  "generator_saturated_runs": saturated_runs,
                  "identity_changes": identity_changes, "configuration_diff": configuration_diff,
-                 "placement": placement,
+                 "placement": placement, "host_memory": host_memory,
                  "consistency_changes": consistency_changes,
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},
@@ -3320,7 +3327,9 @@ def _summary_change(row: dict[str, Any]) -> str:
 
 
 def comparison_target_for_display(target: dict) -> dict:
-    """Expand a historical URL reason when its structured evidence survived retention."""
+    """Project saved host evidence and expand a historical URL reason when its details are available."""
+    if "host_memory" in target:
+        target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."
     if old not in target.get("reasons", []):
         return target

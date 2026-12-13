@@ -21,6 +21,7 @@ from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
+from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.summary_model import headline_detail, response_warning_summary, run_headline
@@ -157,6 +158,11 @@ def api_report(report: RunReport) -> dict:
     result = report.model_dump(mode="json", exclude={"requests"})
     if (baseline := result.get("baseline")) and baseline.get("targets"):
         baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+    targets = result["observations"].get("targets")
+    if isinstance(targets, dict):
+        for observation in targets.values():
+            if isinstance(observation, dict) and "host_memory" in observation:
+                observation["host_memory"] = public_host_memory(observation["host_memory"])
     result["finding"] = {"headline": run_headline(report), "detail": headline_detail(report)}
     if warnings := response_warning_summary(report):
         result["response_warning_summary"] = warnings
