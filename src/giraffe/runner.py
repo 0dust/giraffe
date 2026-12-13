@@ -1952,7 +1952,7 @@ def _verdict_summary(check, config, records, budget, engine=None):
                              if name != "recovery_max_ratio" else f"limits.{name}" for name in options)
         remedy = f"set {option} to your service's acceptance target and rerun"
     elif reason == "scoring_disabled":
-        remedy = "configure an answer scorer for each unscored request-pack case, then complete both passes; performance measurements remain available without answer scoring"
+        remedy = "configure an answer scorer or must_not_contain for each unscored request-pack case, then complete both passes; performance measurements remain available without answer scoring"
     elif metrics.get("request_pack") and check.status == "inconclusive" and (
             not metrics["request_pack"]["coverage_complete"] or not metrics["request_pack"]["all_cases_scored"]):
         remedy = ("finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; "

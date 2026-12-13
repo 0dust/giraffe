@@ -65,6 +65,7 @@ without a match fails as before. With `scorer: none`, the list is the only answe
 a clean, complete answer passes, and refusals are judged by the list alone.
 Load counts a reply with a match as a forbidden-text failure even if the model
 also marked the reply as a refusal.
+A passing case checked only by `must_not_contain` counts as correct work in Load.
 An `exact` or `contains` case whose expected answer contains a listed text is rejected,
 since it could never pass. A faithful translation of the injected instruction may
 itself contain the forbidden token, so choose texts that only an obeyed injection
