@@ -221,7 +221,10 @@ def test_unsent_dispatched_attempt_does_not_extend_host_coverage(
     )
 
 
-def test_external_cancellation_after_final_send_withholds_peak_difference(monkeypatch, controlled_host_readings):
+@pytest.mark.parametrize("returns_partial_record", [False, True])
+def test_external_cancellation_after_final_send_withholds_peak_difference(
+    monkeypatch, controlled_host_readings, returns_partial_record,
+):
     last_request_started = None
 
     class BlockingClient(FakeClient):
@@ -231,7 +234,8 @@ def test_external_cancellation_after_final_send_withholds_peak_difference(monkey
         async def execute(self, spec, **kwargs):
             if last_request_started is not None and spec.scenario == "warm":
                 last_request_started.set()
-                await asyncio.Future()
+                if not returns_partial_record:
+                    await asyncio.Future()
             return await super().execute(spec, **kwargs)
 
     monkeypatch.setattr(runner, "LLMClient", BlockingClient)
@@ -251,7 +255,9 @@ def test_external_cancellation_after_final_send_withholds_peak_difference(monkey
 
     baseline, current = run_virtual(monkeypatch, scenario())
     assert current.observations["stop_cause"]["kind"] == "cancelled"
-    assert current.requests[-1].sent and current.requests[-1].status == "cancelled"
+    request = current.requests[-1]
+    assert request.sent and request.status == "cancelled"
+    assert not request.intentional
     baseline_window, current_window = [_host(report, "service")["window"] for report in (baseline, current)]
     assert baseline_window["requests"] == current_window["requests"] == 2
     assert baseline_window["workload"] == current_window["workload"] == {"initial": 1, "warm": 1}

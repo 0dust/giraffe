@@ -20,6 +20,7 @@ from . import host_memory, reason_codes as rc, states
 from .client import no_response_failure
 from .conditions import request_status
 from .models import RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
+from .run_evidence import cancelled_by_stop
 from .stop_cause import stopping_fields
 
 if TYPE_CHECKING:
@@ -667,6 +668,7 @@ async def request(
                     input_chars=spec.input_chars, requested_max_tokens=output_cap,
                 )
         finally:
+            transport_cancel_requested = task.cancelling() > cancellations
             _transport_sent_callback.reset(sent_observer_token)
             if sent:
                 host_memory.note_activity(run.host_tracker, target.name, started=False)
@@ -681,6 +683,7 @@ async def request(
                 emit_scheduled_start()
         # The transport catches cancellation to preserve partial output. Restore
         # propagation here, after completing the record and its live condition.
+        transport_interrupted = transport_cancel_requested and record.status == states.REQUEST_CANCELLED
         if task.cancelling() > cancellations and failure is None:
             failure = asyncio.CancelledError()
             record.status, record.valid = "cancelled", False
@@ -780,8 +783,9 @@ async def request(
                     })))
         record.intentional = intentional
         if (sent and not intentional and record.status == states.REQUEST_CANCELLED
-                and record.error_code == rc.EXTERNAL_CANCELLATION
-                and run.suite_cancel_requested is not None and run.suite_cancel_requested()):
+                and (transport_interrupted or record.error_code == rc.EXTERNAL_CANCELLATION)
+                and run.suite_cancel_requested is not None and run.suite_cancel_requested()
+                and not cancelled_by_stop(record)):
             # A child can finish cancellation before the suite can latch its
             # stop cause. Remember which sent requests that cancellation cut.
             run.host_requests_cut_by_cancellation[target.name] += 1
