@@ -706,12 +706,13 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
         assert sections["followup"]["backend_stage"] == "reference"
         assert diagnosis in sections["followup"]["summary"]
         if expected == "inconclusive":
-            assert_reasons(result, "reasoning_budget_exhausted", fixture="reference", sentence=diagnosis)
+            assert_reasons(result, "reasoning_budget_exhausted", fixture="reference",
+                           sentence="uncancelled Ollama reference exhausted its output budget")
             remedy = ("raise test_options.cancellation.max_output_tokens above 72" if override
                       else "raise max_output_tokens")
             assert remedy in result.summary
         elif reference == "failed":
-            assert_reasons(result, "followup_failed", sentence=diagnosis)
+            assert_reasons(result, "followup_failed", sentence="uncancelled Ollama reference failed")
             assert "inspect the failed uncancelled Ollama reference request" in result.summary
         elif reference == "exhausted_with_cap_violation":
             assert_reasons(result, "output_cap_exceeded", sentence="the server exceeded the requested output cap")
