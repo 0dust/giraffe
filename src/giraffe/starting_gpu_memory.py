@@ -15,7 +15,13 @@ from .deployment import redact_url
 from .models import GPU_DEVICE_PATTERN, RunConfig, Target
 
 _UNITS = {"DCGM_FI_DEV_FB_USED": 1, "DCGM_FI_DEV_FB_USED_BYTES": 2**20}
-_MEMORY_LINE = re.compile(r"(\w+)(\{.*\})?\s+(\S+)(?:\s+(\S+))?")
+_MEMORY_NAME = r"DCGM_FI_DEV_FB_USED(?:_BYTES)?"
+_MEMORY_START = re.compile(rf'{_MEMORY_NAME}\b|{{[ \t]*"{_MEMORY_NAME}"')
+_MEMORY_LINE = re.compile(
+    rf'(?:(?P<bare>{_MEMORY_NAME})(?:[ \t]*(?P<bare_labels>{{.*}}))?'
+    rf'|{{[ \t]*"(?P<quoted>{_MEMORY_NAME})"[ \t]*(?:,(?P<quoted_labels>.*))?}})'
+    r'[ \t]+(?P<value>\S+)(?:[ \t]+(?P<timestamp>\S+))?'
+)
 _MIG_LABELS = {"GPU_I_ID", "GPU_I_PROFILE", "GPU_CI_ID"}
 
 
@@ -27,16 +33,20 @@ def _parse_memory(body, target, config):
     count = 0
     for line in body.decode("utf-8").splitlines():
         line = line.strip()
-        if not re.match(r"DCGM_FI_DEV_FB_USED(?:_BYTES)?\b", line):
+        if not _MEMORY_START.match(line):
             continue
         count += 1
         if count > config.metrics_max_series:
             return {"reason": "GPU memory series exceeded metrics_max_series."}
         match = _MEMORY_LINE.fullmatch(line)
-        if not match or match[1] not in _UNITS:
+        if not match:
             return {"reason": "Malformed GPU memory sample."}
-        name, raw_labels, raw_value, raw_time = match.groups()
-        labels = telemetry.strict_labels(raw_labels)
+        name = match["bare"] or match["quoted"]
+        raw_labels = match["bare_labels"]
+        if match["quoted_labels"] is not None:
+            raw_labels = "{" + match["quoted_labels"] + "}"
+        raw_value, raw_time = match["value"], match["timestamp"]
+        labels = telemetry.strict_labels(raw_labels, allow_quoted_names=True)
         if (labels is None or len(labels) > MAX_METRICS_LABELS or
                 any(len(value) > MAX_METRICS_LABEL_CHARS for value in labels.values())):
             return {"reason": "Invalid or oversized GPU memory labels."}

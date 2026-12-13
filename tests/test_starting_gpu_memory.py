@@ -60,6 +60,41 @@ def test_selected_devices_include_boundary_and_ignore_unselected(monkeypatch):
     assert all(d["sample_timestamp_ms"] for d in result["devices"])
 
 
+@pytest.mark.parametrize("series", [
+    'DCGM_FI_DEV_FB_USED {gpu="0"}',
+    'DCGM_FI_DEV_FB_USED\t{"gpu" = "0"}',
+    '{ "DCGM_FI_DEV_FB_USED" , "gpu" = "0", "exporter note" = "worker" }',
+])
+@pytest.mark.parametrize("value,expected", [(1024, "pass"), (1536, "over_limit")])
+def test_real_prometheus_series_syntax_preserves_memory_threshold(monkeypatch, series, value, expected):
+    body = f"{series} {value} {int(time.time() * 1000)}\n"
+    result = check(monkeypatch, body)
+    assert result["status"] == ("pass" if expected == "pass" else "blocked")
+    assert result["devices"][0]["status"] == expected
+    assert result["devices"][0]["used_mib"] == value
+
+
+def test_quoted_metric_cannot_hide_another_reading_for_the_selected_gpu(monkeypatch):
+    timestamp = int(time.time() * 1000)
+    body = f'{{"DCGM_FI_DEV_FB_USED",gpu="0",UUID="GPU-abc"}} 1536 {timestamp}\n'
+    result = check(monkeypatch, sample(value=1024) + body)
+    assert result["status"] == "blocked"
+    assert result["devices"][0]["status"] == "unverified"
+    assert "Ambiguous" in result["summary"]
+
+
+@pytest.mark.parametrize("series", [
+    '{"DCGM_FI_DEV_FB_USED",gpu="0","gpu"="1"}',
+    '{"DCGM_FI_DEV_FB_USED",gpu="0",bad}',
+    '{"DCGM_FI_DEV_FB_USED",gpu="0"',
+])
+def test_malformed_quoted_memory_sample_blocks_even_with_valid_sample(monkeypatch, series):
+    body = sample(value=1024) + f"{series} 1536 {int(time.time() * 1000)}\n"
+    result = check(monkeypatch, body)
+    assert result["status"] == "blocked"
+    assert result["devices"][0]["status"] == "unverified"
+
+
 def test_one_excess_blocks_and_retains_all_readings(monkeypatch):
     body = sample(value=1024) + sample('gpu="1"', 1536 * 2**20, metric="DCGM_FI_DEV_FB_USED_BYTES")
     result = check(monkeypatch, body, target(["0", "1", "2"]))

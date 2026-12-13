@@ -148,7 +148,11 @@ LINE = re.compile(
     r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+(" + NUMBER + r")(?:\s+(\d+(?:\.\d+)?))?\s*$"
 )
 LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
-SPEC_LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\[\\n"]|[^"\\])*)"\s*')
+_LABEL_IDENTIFIER = r'[a-zA-Z_][a-zA-Z0-9_]*'
+_LABEL_QUOTED = r'"(?:\\[\\n"]|[^"\\])*"'
+_LABEL_VALUE = r'\s*=\s*"((?:\\[\\n"]|[^"\\])*)"\s*'
+SPEC_LABEL = re.compile(rf'\s*({_LABEL_IDENTIFIER}){_LABEL_VALUE}')
+_SPEC_LABEL_WITH_QUOTED_NAME = re.compile(rf'\s*({_LABEL_IDENTIFIER}|{_LABEL_QUOTED}){_LABEL_VALUE}')
 SERVING_FAMILIES = {"cache_occupancy", "running", "waiting", "preemptions"}
 GPU_FAMILIES = {entry[0] for entry in GPU.values()}
 METRIC_FAMILIES = {entry[0] for mapping in (V1, LEGACY, SGLANG, *ENGINE_METRICS.values(), GPU, HOST)
@@ -349,14 +353,20 @@ def _metrics_headers(target):
     return headers
 
 
-def strict_labels(raw_labels):
+def strict_labels(raw_labels, *, allow_quoted_names=False):
     content = (raw_labels or "{}")[1:-1].strip()
+    pattern = _SPEC_LABEL_WITH_QUOTED_NAME if allow_quoted_names else SPEC_LABEL
     labels, offset = {}, 0
     while offset < len(content):
-        match = SPEC_LABEL.match(content, offset)
-        if not match or match[1] in labels:
+        match = pattern.match(content, offset)
+        if not match:
             return None
-        labels[match[1]] = match[2]
+        name, value = match.groups()
+        if name.startswith('"'):
+            name = name[1:-1]
+        if name in labels:
+            return None
+        labels[name] = value
         offset = match.end()
         if offset == len(content):
             break
