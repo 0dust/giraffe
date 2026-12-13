@@ -4,7 +4,7 @@ from copy import deepcopy
 import pytest
 from pydantic import ValidationError
 
-from giraffe import runner
+from giraffe import answer_evaluation, runner
 from tests.test_runner import FakeClient, check, config, pack_config
 
 
@@ -27,7 +27,7 @@ async def test_pack_loaded_wrong_answers_fail_correctness(client, monkeypatch, c
     monkeypatch.setattr(client, "execute", loaded_wrong)
     # A client scheduling problem can invalidate overlap/timing attribution,
     # but it cannot make an observed wrong answer unknown.
-    monkeypatch.setattr(runner, "max_evidenced_overlap", lambda *args: 1)
+    monkeypatch.setattr(answer_evaluation, "max_evidenced_overlap", lambda *args: 1)
     report = await runner.run_suite(pack_config(checks=["correctness", *(["load"] if capacity else [])]))
     result = check(report, "correctness")
     assert injected
@@ -220,10 +220,30 @@ def test_pack_traffic_only_labels_dispatched_requests_for_each_case():
 def test_pack_load_with_scored_answers_and_no_overlap_explains_missing_overlap(client, monkeypatch):
     from tests.virtual_clock import run_virtual
 
-    monkeypatch.setattr(runner, "max_evidenced_overlap", lambda *args: 1)
+    monkeypatch.setattr(answer_evaluation, "max_evidenced_overlap", lambda *args: 1)
     report = run_virtual(monkeypatch, runner.run_suite(pack_config(checks=["correctness", "load"])))
     result = check(report, "correctness")
     assert result.status == "inconclusive"
     assert "lack evidence of overlapping responses" in result.summary
     assert "enable parallel serving" in result.summary
     assert "requests/second" in result.summary
+
+
+def test_json_keeps_pack_scope_from_gating_its_own_concurrency(client, monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    request = runner._Run.request
+
+    async def without_overlap(run, *args, **kwargs):
+        record = await request(run, *args, **kwargs)
+        if record is not None and "json" in record.check_ids:
+            record.timing_start_ms = None
+        return record
+
+    monkeypatch.setattr(runner._Run, "request", without_overlap)
+    report = run_virtual(monkeypatch, runner.run_suite(pack_config(
+        checks=["correctness", "json"], structured_json=True, test_options={"json": {"concurrency": 2}},
+    )))
+    verdict = check(report, "json")
+    assert verdict.status == "pass"
+    assert "evidenced_overlap" not in verdict.metrics

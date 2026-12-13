@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, namedtuple
+from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
 import math
@@ -57,7 +58,7 @@ from giraffe.overlap import (
     peak_evidenced_concurrency,
     scheduling_delay_windows,
 )
-from giraffe.timing import configured_metrics, qualified_violations, run_quality
+from giraffe.timing import configured_metrics, missing_timing, qualified_violations, qualify, threshold, timing_violations
 from giraffe.traffic import (
     AUTHORITATIVE_TERMINATION_REASONS, ScheduleObservation, arrival_schedule, run_stage,
 )
@@ -1242,8 +1243,38 @@ def interference_measurements(records, windows, delay_windows=(), *, mode="long_
     return result
 
 
+@dataclass(frozen=True)
+class _PointTiming:
+    health: dict | None
+    threshold_ms: float
+    legacy_max_lag_ms: float
+
+    def quality(self, records, metrics):
+        return qualify(records, self.health, self.threshold_ms, metrics,
+                       legacy_max_lag_ms=self.legacy_max_lag_ms)
+
+
+def _capture_point_timing(run, target):
+    health = getattr(run, "timing_health", None)
+    return _PointTiming(
+        health.snapshot() if health is not None else None,
+        threshold([r for r in run.records if r.target == target.name]),
+        run.max_lag_ms,
+    )
+
+
 def measurements(run, target, settings, point, records, shape):
-    from giraffe.runner import _missing_timing, _timing_violations
+    """Capture run inputs for a single shape's measurements."""
+    pack_specs = getattr(run, "pack_specs", [])
+    return _measurements(
+        settings, point, records, shape,
+        timing=_capture_point_timing(run, target), delays=scheduling_delay_windows(run),
+        eligible_pack_specs=_saved_shape_sources(run, settings, point, shape, pack_specs) if pack_specs else None,
+        has_saved_questions=bool(pack_specs or getattr(run, "load_custom_specs", [])),
+    )
+
+
+def _measurements(settings, point, records, shape, *, timing, delays, eligible_pack_specs, has_saved_questions):
     from giraffe.traffic import _timing
 
     criteria = settings.pass_criteria
@@ -1263,17 +1294,18 @@ def measurements(run, target, settings, point, records, shape):
     cancelled = [r for r in rows if r.status == "cancelled"]
     scored = [r for r in valid if r.score is not None]
     offers = [o for o in point.get("offers", []) if o["shape"] == shape]
-    local = sum(o.get("outcome") == "dropped_local" for o in offers)
-    late = sum(o.get("outcome") == "dropped_late" for o in offers)
-    not_offered = sum(o.get("outcome") in {"not_offered", "dispatching"} for o in offers)
+    # Offer fold: dispatching counts as not_offered; drop counts stay separate.
+    local = sum(o.get("outcome") == states.OFFER_DROPPED_LOCAL for o in offers)
+    late = sum(o.get("outcome") == states.OFFER_DROPPED_LATE for o in offers)
+    not_offered = sum(o.get("outcome") in {states.OFFER_NOT_OFFERED, states.OFFER_DISPATCHING} for o in offers)
     arrival = point["pattern"] not in {"concurrent", "interference"}
     unfinished = [r for r in rows if request_outcome(r) in {"timeout", "failed"}]
-    quality = run_quality(run, [*valid, *unfinished], target.name, configured_metrics(limits))
+    quality = timing.quality([*valid, *unfinished], configured_metrics(limits))
     qualified = qualified_violations(valid, limits, quality, arrival=arrival)
     raw = (
         [r.id for r in valid if _timing(r, limits)[0]]
         if arrival
-        else _timing_violations(valid, limits)
+        else timing_violations(valid, limits)
     )
     unfinished_timing = [
         r.model_copy(
@@ -1288,9 +1320,9 @@ def measurements(run, target, settings, point, records, shape):
         else r
         for r in unfinished
     ]
-    raw += _timing_violations(unfinished_timing, limits, unfinished=True)
+    raw += timing_violations(unfinished_timing, limits, unfinished=True)
     qualified += qualified_violations(unfinished_timing, limits, quality, unfinished=True)
-    missing = _missing_timing(valid, limits)
+    missing = missing_timing(valid, limits)
     if arrival:
         missing += ["arrival_timing"] if any(_timing(r, limits)[1] for r in valid) else []
     durations = [r.arrival_elapsed_ms if arrival else r.elapsed_ms for r in valid]
@@ -1311,7 +1343,7 @@ def measurements(run, target, settings, point, records, shape):
         for r in valid
         if r.score is True
         and r.id not in raw
-        and not (_timing(r, limits)[1] if arrival else _missing_timing([r], limits))
+        and not (_timing(r, limits)[1] if arrival else missing_timing([r], limits))
     ]
     a, b = shape.split("_")
     target_tokens, cap = (
@@ -1345,7 +1377,7 @@ def measurements(run, target, settings, point, records, shape):
         client_mean_inflight=average,
         client_peak_inflight=peak,
         server_evidenced_concurrency=peak_evidenced_concurrency(
-            rows, scheduling_delay_windows(run)
+            rows, delays
         ),
         requested_share_percent=settings.workloads.mixed.weights()[shape]
         if point["type"] == "mixed"
@@ -1427,16 +1459,15 @@ def measurements(run, target, settings, point, records, shape):
         correct_work_per_second=len(good) / observation if observation else None,
         request_ids=[r.id for r in rows],
     )
-    if getattr(run, "pack_specs", []):
-        eligible = _saved_shape_sources(run, settings, point, shape, run.pack_specs)
+    if eligible_pack_specs is not None:
         group["case_coverage"] = {
             spec.workload["case_id"]: sum(
                 r.workload.get("case_id") == spec.workload["case_id"] and r.score is not None
                 for r in valid
             )
-            for spec in eligible
+            for spec in eligible_pack_specs
         }
-    if getattr(run, "pack_specs", []) or getattr(run, "load_custom_specs", []):
+    if has_saved_questions:
         group["cache_warmup"] = _cache_warmup(valid, arrival)
         group["saved_question_budgets"] = []
         seen = set()
@@ -1654,6 +1685,28 @@ def score_group(settings, point, group, records):
 
 
 def assess_point(run, target, settings, point, records):
+    """Refresh captured point data with scored measurements, without publishing."""
+    pack_specs = getattr(run, "pack_specs", [])
+    assessed = _calculate_point(
+        settings, point, records,
+        timing=_capture_point_timing(run, target), delays=scheduling_delay_windows(run),
+        stream=run.config.stream, concurrency=getattr(run.config, "concurrency", None),
+        single_concurrent=_same_shape_single(run, target, point)
+        if point["pattern"] == "concurrent" and (point.get("level") or 1) > 1 else None,
+        pack_specs_by_shape={
+            shape: _saved_shape_sources(run, settings, point, shape, pack_specs)
+            for shape in point_shapes(settings, point)
+        } if pack_specs else {},
+        has_saved_questions=bool(pack_specs or getattr(run, "load_custom_specs", [])),
+    )
+    point.clear()
+    point.update(assessed)
+    return point
+
+
+def _calculate_point(settings, captured, records, *, timing, delays, stream, concurrency,
+                     single_concurrent, pack_specs_by_shape, has_saved_questions):
+    point = dict(captured)
     point.update(
         request_ids=[r.id for r in records],
         dispatched=len(records),
@@ -1662,23 +1715,23 @@ def assess_point(run, target, settings, point, records):
         else "planned arrival (includes dispatch delay)",
     )
     average, peak = inflight(records, point.get("sending_start_ms"), point.get("sending_end_ms"))
-    evidenced = peak_evidenced_concurrency(records, scheduling_delay_windows(run))
+    evidenced = peak_evidenced_concurrency(records, delays)
     point.update(
         client_mean_inflight=average,
         client_peak_inflight=peak,
         server_evidenced_concurrency=evidenced,
         load_qualified=point["level"] == 1
         or bool(
-            run.config.stream
+            stream
             and point["level"] is not None
             and evidenced >= point["level"]
             and average >= 0.9 * point["level"]
         ),
     )
     if point["pattern"] == "concurrent":
-        point["delivery_evidence"] = delivery_evidence(run, target, settings, point, records)
+        point["delivery_evidence"] = _delivery_evidence(settings, point, records, delays, single_concurrent)
         point["delivery_cause"] = (None if point["load_qualified"] else delivery_cause(
-            point, run.config.stream, run.config.concurrency))
+            point, stream, concurrency))
     weights = settings.workloads.mixed.weights() if point["type"] == "mixed" else {}
     point["observed_mix"] = {
         s: {
@@ -1694,9 +1747,13 @@ def assess_point(run, target, settings, point, records):
     }
     point["groups"] = [
         score_group(
-            settings, point, measurements(run, target, settings, point, records, s), records
+            settings, point, _measurements(
+                settings, point, records, shape, timing=timing, delays=delays,
+                eligible_pack_specs=pack_specs_by_shape.get(shape),
+                has_saved_questions=has_saved_questions,
+            ), records
         )
-        for s in point_shapes(settings, point)
+        for shape in point_shapes(settings, point)
     ]
     point["scheduled"] = len(point["offers"]) if "offers" in point else None
     for field in (
@@ -1718,16 +1775,14 @@ def assess_point(run, target, settings, point, records):
     if point["type"] == "interference":
         reverse = settings.workloads.interference.mode == "short_during_long"
         evidence = interference_measurements(
-            records, point.get("measurement_windows", []), scheduling_delay_windows(run),
+            records, point.get("measurement_windows", []), delays,
             mode=settings.workloads.interference.mode,
             short_output_cap=settings.profile.short.output_tokens,
         )
         point["interference"] = evidence
         matched_ids = set(evidence["baseline"]["request_ids"] + evidence["probe"]["request_ids"])
-        evidence["timing_quality"] = run_quality(
-            run,
+        evidence["timing_quality"] = timing.quality(
             [r for r in records if r.id in matched_ids],
-            target.name,
             ("first_output_ms", "latency_ms", "max_stream_gap_ms") if reverse else ("latency_ms", "max_stream_gap_ms"),
         )
         n = settings.pass_criteria.min_valid_responses
@@ -1747,7 +1802,7 @@ def assess_point(run, target, settings, point, records):
                      and r.dispatch_ms is not None and r.completed_ms is not None)
             ]
             average, client_peak = inflight(shorts, window["sending_start_ms"], window["sending_end_ms"])
-            observed = peak_evidenced_concurrency(shorts, scheduling_delay_windows(run))
+            observed = peak_evidenced_concurrency(shorts, delays)
             window_load.append(
                 {
                     "phase": window["phase"],
@@ -1827,7 +1882,8 @@ def assess_point(run, target, settings, point, records):
             "not_sent": sum(
                 o.get("burst_index") == i
                 and o.get("outcome")
-                in {"dropped_local", "dropped_late", "not_offered", "dispatching"}
+                in {states.OFFER_DROPPED_LOCAL, states.OFFER_DROPPED_LATE,
+                    states.OFFER_NOT_OFFERED, states.OFFER_DISPATCHING}
                 for o in point.get("offers", [])
             ),
             "spread_ms": max(r.dispatch_ms for r in rows) - min(r.dispatch_ms for r in rows)
@@ -2023,10 +2079,10 @@ def _result_reason(points, status):
 SERVER_LIMITED = ("serialised", "server_limited")
 
 
-def _stalled_ms(run, start, end):
+def _stalled_ms(delays, start, end):
     if start is None or end is None or end <= start:
         return 0.0
-    return sum(max(0.0, min(b, end) - max(a, start)) for a, b in scheduling_delay_windows(run).windows)
+    return sum(max(0.0, min(b, end) - max(a, start)) for a, b in delays.windows)
 
 
 def _same_shape_single(run, target, point):
@@ -2039,6 +2095,11 @@ def _same_shape_single(run, target, point):
 
 
 def delivery_evidence(run, target, settings, point, records):
+    baseline = _same_shape_single(run, target, point) if (point.get("level") or 1) > 1 else None
+    return _delivery_evidence(settings, point, records, scheduling_delay_windows(run), baseline)
+
+
+def _delivery_evidence(settings, point, records, delays, single_concurrent):
     """Evidence for why maintained concurrency was or was not reached.
 
     Answers that never overlap are not enough on their own: short or single-chunk
@@ -2061,12 +2122,11 @@ def delivery_evidence(run, target, settings, point, records):
         "first_answer_p50_ms": median([r.first_output_ms for r in valid]),
         "completion_p50_ms": median([r.elapsed_ms for r in valid]),
         "window_ms": window,
-        "stalled_fraction": _stalled_ms(run, start, end) / window if window else 0.0,
+        "stalled_fraction": _stalled_ms(delays, start, end) / window if window else 0.0,
         "backend_ids": len({r.backend_id for r in records if r.backend_id}),
     }
-    baseline = _same_shape_single(run, target, point) if level > 1 else None
-    if baseline is not None:
-        base = baseline["delivery_evidence"]
+    if level > 1 and single_concurrent is not None:
+        base = single_concurrent["delivery_evidence"]
         evidence.update(baseline_first_answer_p50_ms=base["first_answer_p50_ms"],
                         baseline_completion_p50_ms=base["completion_p50_ms"])
     return evidence

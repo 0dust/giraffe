@@ -1113,6 +1113,9 @@ credentials/settings manually when reproducing a run.
 
 ## Token probability consistency
 
+To score a supplied continuation instead of generated tokens, see
+[Fixed reply token scores](#fixed-reply-token-scores).
+
 Run `giraffe run --config examples/logprob-consistency.yaml --output runs/logprobs`
 after setting the example's URL and model to an existing vLLM endpoint. The
 Answer consistency editor exposes the same `logprobs` JSON object;
@@ -1225,6 +1228,103 @@ Inference connection establishment uses an HTTPX connect timeout of
 `min(request_timeout_seconds * 0.9, 10)` seconds, strictly inside the request
 deadline. Failure to connect is transport failure (blocked access if no request
 succeeded); timeout waiting for an answer remains inference-timeout evidence.
+
+## Fixed reply token scores
+
+Use `giraffe score-reply` to measure score repeatability on one vLLM target or
+compare two model versions or LoRA adapters. This diagnostic holds the reply
+fixed even if the models would generate different answers.
+
+Save this as `reply.json`. Set each `url` to a server origin or an API base
+ending in `/v1`, without a query. Replace the served model names. Keep the
+leading space in `" Paris."` so the first reply token starts at the intended
+boundary. Omit `candidate` for a baseline-only measurement.
+
+```json
+{
+  "prompt": "The capital of France is",
+  "continuation": " Paris.",
+  "repeats": 3,
+  "baseline": {"url": "http://127.0.0.1:8000/v1", "model": "adapter-v1"},
+  "candidate": {"url": "http://127.0.0.1:8000/v1", "model": "adapter-v2"}
+}
+```
+
+```sh
+giraffe score-reply --config reply.json --preview
+giraffe score-reply --config reply.json --json > scores.json
+```
+
+`--preview` validates the configuration and shows the request plan without
+reading credentials or sending traffic. The example plans ten requests, first
+to the baseline and then to the candidate. Each gets two tokenization requests
+and three scoring requests. A failed target can stop early while the other
+target still runs.
+
+Omit `--preview` to collect fresh scores. Use `--json` (or `--output-format json`)
+to save the diagnostic from stdout. The JSON includes `report.request_plan`
+and the results. For a comparison of saved Load runs, see
+[experiments](experiments.md). This command accepts YAML or JSON and reads
+stdin with `--config -`.
+
+The `model` selects
+the served model or adapter and must match [the name vLLM returns](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/models/serving.py#L131-L134).
+Use the first served name for a base model with multiple aliases or the LoRA
+name for an adapter. Each target can also include an `adapter` label for your
+records, `api_key_env` for a bearer token or `headers_env` mapping header names to
+environment variable names. An `Authorization` entry in `headers_env` overrides
+`api_key_env` regardless of header casing. Its value must include any required
+authentication scheme. Omit unused credential references instead of supplying
+empty names. Giraffe cannot verify the underlying weights or adapter revision.
+
+**Reading the report**
+
+- Within each target, each zero-based continuation position shows the replay
+  scores and their range in natural-log units. For example, −0.10 and −0.14
+  differ by 0.04. A range of zero means the observed scores matched exactly.
+- `between` compares the same position across targets. It gives the largest
+  absolute difference across all baseline and candidate replay pairs and the
+  mean shift (candidate minus baseline). Check the within-target ranges before
+  interpreting a difference as a change after training.
+- Each summary counts comparable and missing positions and gives the largest
+  absolute difference over comparable positions. A missing replay score excludes
+  that position. A missing actual token in a candidate list has no score.
+  Incompatible tokenization excludes the whole comparison. Missing counts are
+  relative to the baseline for `between`, or unknown if its boundary is unavailable.
+- An inconclusive section includes a `reason_code` and a readable `reason`.
+  For example, `incompatible_tokenization` withholds the comparison while
+  retaining each target's own evidence.
+- Exit 0 means the preview succeeded or the scores were measured, even with drift.
+  Exit 2 means inconclusive, including unsupported endpoints or incomplete
+  evidence. Exit 4 means a usage error.
+  Use a separate graded task or answer check to judge quality.
+
+**Endpoint requirements**
+
+Use vLLM with `--logprobs-mode raw_logprobs`. The response cannot prove that
+setting. For each target, Giraffe sends the raw prompt and the concatenated
+prompt and continuation to [`/tokenize`](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/serve/tokenize/serving.py#L102-L112).
+It applies no chat template and disables automatic special tokens. The prompt
+IDs and token strings must be a strict prefix of the joined tokenization.
+Both targets must agree on the entire tokenization and boundary.
+
+Each replay sends the joined text to `/v1/completions` with `echo: true`,
+`max_tokens: 0`, `return_token_ids: true` and `prompt_logprobs: 1`. Giraffe checks
+the returned prompt IDs and reads only the supplied continuation token's own
+log probability at each position, conditioned on all preceding tokens.
+[vLLM 0.30.0](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/completion/protocol.py#L336-L366)
+can process one internal token even with zero requested output. Giraffe ignores
+[that token and its usage count](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/completion/serving.py#L491-L555).
+
+`repeats` defaults to 3 (2–100). Each target receives up to two tokenization
+requests plus one scoring request per replay. Set `request_timeout_seconds` at
+the top level to change the 60-second per-request deadline (maximum 600).
+The prompt and continuation together can contain up to 16,384 UTF-8 bytes
+and 16,384 tokens. Their combined byte count times `repeats` must fit within
+262,144 bytes. Responses must be uncompressed and fit within 4 MiB each.
+
+Protect the report like the input. Token IDs can reveal the reply and hashes
+can identify predictable text.
 
 ## Tool-result conversations
 
@@ -1437,7 +1537,7 @@ The UI, CLI, HTML, JSON and reproduction export expose the same scenario observa
 
 Select `arrivals` and set `arrivals.requests_per_second` per user. Users normally activate at zero; `activations: {user-03: 5}` starts that user's finite independent-request schedule five seconds into the window. Existing user sequences continue. Add `bursts: [{user_id: user-01, at_seconds: 8, requests: 3, spacing_seconds: 0}]` to offer three independent requests together. They may overlap under the shared cap, including when the population has only one user. Conversations retain their sequential execution and cannot use scheduled arrivals.
 
-The finite offer ledger preserves identity, cohort, intended time and outcome even when a request is never sent. Planned work equals offered plus not offered; offered work equals dispatched plus local drops, late drops and unissued work. Local drops consume offer budget without inventing HTTP attempts. Generator stalls discard already-due offers instead of creating catch-up bursts. A reserved offer that never dispatches is unissued; work beyond the budget/stop boundary is not offered. Scheduled-to-answer latency includes client delay and is separate from dispatch-to-answer latency. Neither measures the server's internal queue.
+The finite offer ledger preserves identity, cohort, intended time and outcome even when a request is never sent. The declared [multi-user offer outcomes](states.md#multi-user-offer-outcomes) document the final mapping and its difference from traffic accounting. Planned work equals offered plus not offered; offered work equals dispatched plus local drops, late drops and unissued work. Local drops consume offer budget without inventing HTTP attempts. Generator stalls discard already-due offers instead of creating catch-up bursts. A reserved offer that never dispatches is unissued; work beyond the budget/stop boundary is not offered. Scheduled-to-answer latency includes client delay and is separate from dispatch-to-answer latency. Neither measures the server's internal queue.
 
 The combined schedule is limited to 100,000 offers across all selected population levels, arrival and recovery phases, and targets. The request budget can stop execution earlier; it does not increase this planning limit.
 

@@ -1005,6 +1005,7 @@ const connectionSummary=summary=>/could not connect|no checks could run/i.test(s
 // The run-detail headline speaks for the whole run (run_headline in summary_model.py).
 function mainFinding(report) {
   if(userStopped(report))return 'Stopped by you';
+  if(!activeState(source.detail)&&typeof report.finding?.headline==='string')return report.finding.headline;
   if(report.abort_reason==='run cancelled')return 'Stopped';
   const summary=reportSummary(report);if(connectionSummary(summary))return shortReason(summary).summary;
   const checks=report.checks.filter(c=>c.id!=='baseline');
@@ -1024,7 +1025,9 @@ function mainFinding(report) {
 }
 // Names the checks a counted or stopped-run headline is about (headline_detail in summary_model.py).
 function headlineDetail(report) {
-  if(userStopped(report)||report.abort_reason==='run cancelled'||connectionSummary(reportSummary(report)))return '';
+  if(userStopped(report))return '';
+  if(!activeState(source.detail)&&typeof report.finding?.detail==='string')return report.finding.detail;
+  if(report.abort_reason==='run cancelled'||connectionSummary(reportSummary(report)))return '';
   const rows=countedRows(report)||(report.abort_reason&&!runIssues(report).some(c=>c.status==='fail')?attention(report):[]);
   return attentionOrder.map(group=>{
     const names=rows.filter(([g])=>g===group).map(([,c])=>{const correct=correctCount(c);return `${namedCheck(c,report)}${correct?` (${correct})`:''}`;});
@@ -1971,6 +1974,7 @@ function renderReport() {
   ${renderBaselineSummary(report,absolute)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
   ${renderResponseWarnings(report.requests)}
+  ${actions.renderSavedAnalysis?.()||''}
   ${renderReportToolbar({preparation:'workload'})}${renderPerformance()}
   <section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${viewState.reportView.tab==='results'?'':'hidden'}>${renderResultsJump()}
   <section id="results-checks" class="report-result-section"><section id="result-content">${renderChecks(report)}</section></section>
