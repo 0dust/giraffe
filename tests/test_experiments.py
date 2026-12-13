@@ -9,7 +9,7 @@ from giraffe.experiments import compare_pairs
 from giraffe.reporting import compare_baseline
 from giraffe.states import OUTCOME_COUNTING_VERSION
 from giraffe.telemetry import derive_server_metrics
-from tests.test_load_observations import make_report
+from tests.test_load_observations import make_report, record_request_counts
 
 
 def _report(run_id, minute, **values):
@@ -43,7 +43,6 @@ def test_identical_repeated_runs_and_reversed_pair(tmp_path):
     }
     for pair in result["pairs"]:
         assert pair["status"] == "matched", pair["reasons"]
-        assert "Neither report records inference preflight counts." in pair["warnings"]
         assert pair["baseline"]["point"]["baseline_acceptance"] == "pass"
         changes = pair["deltas"]
         assert changes["completed_requests_per_second"] == changes["completion_p95_ms"] == 0
@@ -162,6 +161,7 @@ def test_peer_traffic_before_or_during_the_selected_window(
             "load_point": {**peer.load_point, "pattern": "constant",
                            "rate": 4 if run is b and changed == "schedule" else 2},
         }))
+        record_request_counts(run)
     pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
     if matched:
         assert pair["status"] == "matched", pair["reasons"]
@@ -390,6 +390,7 @@ def test_earlier_work_on_selected_target_uses_dispatch_order(tmp_path, overlap, 
             }))
         # Persistence order alone says nothing about dispatch order.
         run.requests[:0] = prior if run is a else reversed(prior)
+        record_request_counts(run)
     pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
     assert pair["status"] == ("matched" if matched else "invalid"), pair["reasons"]
     assert (pair["deltas"] is not None) == matched
@@ -426,14 +427,16 @@ def test_preflights_use_configured_order_and_validated_endpoint(tmp_path, origin
         assert any("traffic" in reason.lower() for reason in pair["reasons"])
 
 
-@pytest.mark.parametrize("missing", ["counts", "complete", "preflight", "requests"])
+@pytest.mark.parametrize("missing", ["counts", "both_counts", "complete", "preflight", "requests"])
 def test_unverifiable_preparation_has_no_delta(tmp_path, missing):
     a, b = _report("a", 0), _report("b", 1)
     for run in (a, b):
         _with_preflights(run, peer_url=run.manifest["config"]["targets"][0]["url"])
     counts = b.observations["request_counts"]
-    if missing == "counts":
+    if missing in {"counts", "both_counts"}:
         del b.observations["request_counts"]
+        if missing == "both_counts":
+            del a.observations["request_counts"]
     elif missing == "complete":
         counts["complete"] = False
     elif missing == "preflight":
@@ -444,6 +447,7 @@ def test_unverifiable_preparation_has_no_delta(tmp_path, missing):
     pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
     assert pair["status"] == "invalid"
     assert pair["deltas"] is None
+    assert pair["group_deltas"] is pair["repeatability"] is None
     assert any("could not be established" in reason for reason in pair["reasons"])
 
 
@@ -495,6 +499,7 @@ def test_work_warning_from_later_load_point_does_not_affect_selected_pair(tmp_pa
             row.input_tokens = 200 if i else 128
         run.checks[0].metrics["points"].append(point)
         run.requests.extend(other.requests)
+        record_request_counts(run)
     target, = compare_baseline(b, a).baseline["targets"]
     assert any(w["code"] == "input_work_changed" for row in target["comparisons"]
                if row["load_point"]["point_id"] == "later" for w in row["warnings"])
@@ -534,6 +539,7 @@ def test_probe_retries_compare_requested_options_and_shared_timeout_policy(tmp_p
                 "dispatch_ms": 100 * i, "completed_ms": 100 * i + 50,
                 "request_timeout_seconds": 299.8 if i and run is b and change == "remaining" else 299.9,
             }))
+        record_request_counts(run)
     pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
     if change == "remaining":
         assert pair["status"] == "matched", pair["reasons"]

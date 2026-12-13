@@ -127,9 +127,7 @@ def _load_records(report, target, point_id):
 def _endpoint_preflights(report, targets, identities):
     # CLI probes run in configured target order before *any* workload, even for
     # targets measured later. Only the accounting snapshot retains these sends.
-    if "request_counts" not in report.observations:
-        return None
-    counts = known_request_counts(report.observations["request_counts"])
+    counts = known_request_counts(report.observations.get("request_counts"))
     if not counts or not counts["complete"] or counts["targets"].keys() != targets.keys():
         raise ValueError("Incomplete request counts")
     key = states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT
@@ -386,14 +384,11 @@ def _compare_pair(order, a, b, target, point_id):
             probes_b, traffic_b = _same_endpoint_traffic(b_report, config_b, target, point_id, b_obs["window"])
             same_traffic = _traffic_matches(traffic_a, traffic_b)
         except (KeyError, TypeError, ValueError, OverflowError):
-            reasons.append("Traffic at the selected endpoint could not be established.")
+            reasons.append("Traffic at the selected endpoint could not be established. "
+                           "Rerun with complete request counts and timing evidence.")
         else:
             if not same_traffic:
                 reasons.append("Traffic at the selected endpoint differs before or during the Load window.")
-            elif probes_a is None and probes_b is None:
-                warnings.append("Neither report records inference preflight counts.")
-            elif probes_a is None or probes_b is None:
-                reasons.append("Preflight traffic at the selected endpoint could not be established.")
             elif probes_a != probes_b:
                 reasons.append("Inference preflight traffic at the selected endpoint differs.")
     if (config_a.get("restart_target") == target) != (config_b.get("restart_target") == target):

@@ -11,7 +11,7 @@ from . import states
 from .check_verdicts import correctness_sentence
 from .first_answer import (FIRST_ANSWER_TIMINGS, REASSESSMENT_KEY, TIMING_MEASUREMENT_VERSION,
                            FirstAnswerRunFacts, passing_blocker,
-                           reassessment_health, recheck_user_stop, unique_evidence_ids)
+                           reassessment_health, unique_evidence_ids, validate_user_stop)
 from .fixtures import without_answer_excerpts
 from .models import CURRENT_SCHEMA, Limits, RequestRecord, RunReport
 from .overlap import NEEDS_STREAM, max_evidenced_overlap
@@ -411,12 +411,12 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
                    or old_metrics.get(key) != check.metrics.get(key) for key in verified)):
         raise ValueError("Saved evidence does not reproduce the original Answer correctness result.")
 
-    user_stop = recheck_user_stop(check, facts, len(report.requests))
-    published_reason = user_stop or published_reason
+    validate_user_stop(check, facts)
     new_limits = limits.model_copy(update={"min_correctness": float(min_correctness)})
     new_status, new_reason, new_metrics = _assess(records, new_limits, execution, facts, precise_reason=True)
-    if user_stop and (new_status, new_reason) == (old_status, old_reason):
-        new_reason = user_stop
+    if (facts["unfinished_cause"] == states.STOP_CANCELLED_BY_USER and new_status == "inconclusive"
+            and (new_status, new_reason) == (old_status, old_reason)):
+        new_reason = published_reason
     original = {"min_correctness": limits.min_correctness, **{key: old_metrics[key] for key in _COUNT_KEYS},
                 "status": old_status, "reason": published_reason, "evidence_ids": ids}
     revised = {"min_correctness": new_limits.min_correctness, **{key: new_metrics[key] for key in _COUNT_KEYS},

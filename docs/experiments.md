@@ -169,10 +169,10 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
   can warm the server during preflight. For targets sharing a scheme, host
   and port, Giraffe withholds deltas when recorded inference preflights,
   earlier workload order or traffic during the window differ. It checks
-  paths and API versions too. If both older reports lack preflight counts,
-  Giraffe warns and compares retained requests. Verify preflights yourself
-  in that case. Also check for other clients and shared hardware behind
-  different addresses, which the reports cannot rule out.
+  paths and API versions too. Both reports must include complete request
+  counts, even when you skip preflight. Rerun any arm missing those counts.
+  Check separately for other clients and shared hardware behind different
+  addresses, which the reports cannot rule out.
 - Recompute the observed rates from their counts and the point's sending
   time plus actual drain time. Look for completions during drain and changes in
   output lengths. At a fixed offered rate, both arms may finish all requests
@@ -235,9 +235,8 @@ enough evidence. Reports missing compatible evidence explain why a recheck
 is unavailable. Exit code 0 means the reassessment ran. Read the revised
 verdict to see whether the check passed.
 
-New First answer reports bind the saved timing evidence to the run ID and
-target name. Older version 1 reassessments can still reproduce a verdict,
-but their evidence cannot verify that those two identifiers stayed unchanged.
+First answer rechecks require timing evidence bound to the run ID and
+target name. If the report lacks that evidence, rerun First answer.
 
 The first-answer deadline used by Load is an individual response limit.
 Rechecking the serial p95 does not regrade Load or predict how a new model,

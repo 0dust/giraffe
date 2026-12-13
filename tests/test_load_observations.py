@@ -4,7 +4,7 @@ import pytest
 
 from giraffe.load_observations import observe_load
 from giraffe.load_test import assess_point, test_points as load_points
-from giraffe.models import CheckResult, RunReport
+from giraffe.models import CheckResult, RunConfig, RunReport
 from giraffe.runner import _Run
 from tests.test_load_test_phase_a import config, record
 
@@ -52,13 +52,25 @@ def make_report(
         ]
     assess_point(run, cfg.targets[0], cfg.load_test, point, rows)
     metrics = {"points": [point], "effective_settings": cfg.load_test.model_dump(mode="json")}
-    return RunReport.model_validate({
+    report = RunReport.model_validate({
         "run_id": run_id, "started_at": "now", "finished_at": "later", "overall": point["status"],
         "manifest": {"config": cfg.model_dump(mode="json"), "timing_measurement_version": 4},
         "checks": [CheckResult(id="load", target=target, title="Load", status=point["status"],
                                summary=point["reason"], metrics=metrics)],
         "requests": rows,
     }, context={"metadata_only": True})
+    record_request_counts(report)
+    return report
+
+
+def record_request_counts(report):
+    """Record the same accounting as a current run without inference preflights."""
+    run = _Run(RunConfig.model_validate(report.manifest["config"]), None, None)
+    run.records = report.requests
+    run.sent_counts.update(row.target for row in run.records if row.sent)
+    run.budget_counts.update(run.sent_counts)
+    run.budget_used = run.sent_total()
+    report.observations["request_counts"] = run.request_counts()
 
 
 def observe(report, point_id="point"):

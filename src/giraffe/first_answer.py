@@ -8,7 +8,7 @@ from sys import float_info
 from typing import TypedDict
 
 from . import states
-from .check_verdicts import timing_pass, user_stop_summary
+from .check_verdicts import timing_pass
 from .models import CURRENT_SCHEMA, CheckResult, Limits, RequestRecord, RunReport
 from .request_outcome import preparation_failure_reason, request_outcome
 from .stats import percentile
@@ -16,7 +16,6 @@ from .timing import exceeded_unfinished, qualified_violations, qualify
 
 TIMING_MEASUREMENT_VERSION = 4
 REASSESSMENT_KEY = "first_answer_reassessment"
-_LEGACY_REASSESSMENT_VERSION = 1
 REASSESSMENT_VERSION = 2
 METRIC = "first_output_ms"
 FIRST_ANSWER_TIMINGS = (METRIC, "elapsed_ms", "timing_start_ms", "dispatch_ms",
@@ -119,22 +118,13 @@ def first_answer_assessment_reason(status: str, summary: str, reason_code: str |
     return summary
 
 
-def recheck_user_stop(check: CheckResult, facts: FirstAnswerRunFacts, retained: int) -> str | None:
-    # Older reports bound an earlier finding, before finalization added the user stop.
-    # Reconstruct the sentence only for a verified interruption, never from free text.
-    if (check.status != "inconclusive" or not facts["unfinished"]
-            or facts["unfinished_cause"] != states.STOP_CANCELLED_BY_USER
-            or check.metrics.get("reason_code") not in ("unfinished", "insufficient_timing_samples", "cancelled")):
-        return None
-    if not check.reasons or check.reasons[0].code != "run_stopped_by_user":
-        raise ValueError("Missing user stop evidence.")
-    planned = check.reasons[0].params.get("planned")
-    if planned is not None and (type(planned) is not int or planned < 0):
-        raise ValueError("Invalid planned request count.")
-    reason = user_stop_summary(retained, planned)
-    if reason != check.summary:
-        raise ValueError("Saved evidence does not reproduce the user stop explanation.")
-    return reason
+def validate_user_stop(check: CheckResult, facts: FirstAnswerRunFacts) -> None:
+    if (check.status == "inconclusive" and facts["unfinished"]
+            and facts["unfinished_cause"] == states.STOP_CANCELLED_BY_USER
+            and check.metrics.get("reason_code") in ("unfinished", "insufficient_timing_samples", "cancelled")
+            and (not check.reasons or check.reasons[0].code != "run_stopped_by_user"
+                 or check.finding_summary != check.summary)):
+        raise ValueError("Missing or inconsistent stop explanation. Rerun the check.")
 
 
 def reassessment_health(health: dict) -> dict:
@@ -151,16 +141,14 @@ def unique_evidence_ids(records: list[RequestRecord], requests: list[RequestReco
 
 def first_answer_inputs(records: list[RequestRecord], facts: FirstAnswerRunFacts,
                         limit: float | None, min_samples: int, health: dict, threshold: float,
-                        published_reason: str, *, version: int, run_id: str, target: str) -> str:
+                        published_reason: str, *, run_id: str, target: str) -> str:
     """Bind adjudication inputs even when a change would leave the original verdict unchanged."""
     measurements = [(r.id, r.scenario, request_outcome(r), r.status, r.valid, r.http_status, [
         None if (value := getattr(r, field)) is None else float(value) for field in FIRST_ANSWER_TIMINGS
     ]) for r in records]
-    payload = (measurements, facts, None if limit is None else float(limit), min_samples, reassessment_health(health),
+    payload = (REASSESSMENT_VERSION, run_id, target, measurements, facts,
+               None if limit is None else float(limit), min_samples, reassessment_health(health),
                float(threshold), published_reason)
-    # Version 1 predated binding the evidence to its run and endpoint.
-    if version != _LEGACY_REASSESSMENT_VERSION:
-        payload = (version, run_id, target, *payload)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":"))
                           .encode()).hexdigest()
 
@@ -213,8 +201,8 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
     check = checks[0]
     saved = check.metrics.get(REASSESSMENT_KEY)
     version = saved.get("version") if isinstance(saved, dict) else None
-    if type(version) is not int or version not in {_LEGACY_REASSESSMENT_VERSION, REASSESSMENT_VERSION}:
-        raise _unavailable("report lacks compatible First answer completion facts")
+    if type(version) is not int or version != REASSESSMENT_VERSION:
+        raise _unavailable("report lacks compatible First answer completion facts. Rerun First answer")
     facts = saved.get("completion")
     if (not isinstance(facts, dict) or facts.keys() != FirstAnswerRunFacts.__required_keys__
             or type(facts["unfinished"]) is not bool
@@ -245,7 +233,7 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
     published_reason = check.finding_summary or check.summary
     try:
         intact_evidence = first_answer_inputs(records, facts, original["first_output_ms"],
-            original["min_samples"], health, threshold, published_reason, version=version,
+            original["min_samples"], health, threshold, published_reason,
             run_id=report.run_id, target=target) == saved.get("inputs_sha256")
     except (TypeError, ValueError):
         intact_evidence = False
@@ -276,7 +264,7 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
             or any(not _same_metric(old_metrics.get(key), check.metrics.get(key)) for key in
                    ("first_output_p95_ms", "completed", "reason_code", "violations", "unattributed_timing_violations"))):
         raise _unavailable("saved evidence does not reproduce the original First answer result")
-    published_reason = recheck_user_stop(check, facts, len(report.requests)) or published_reason
+    validate_user_stop(check, facts)
     revised, _, _ = evaluate(float(first_output_ms), precise_reason=first_output_ms != old["limit_ms"])
     if (revised["status"], revised["reason"]) == (old["status"], old["reason"]) and (
             revised["limit_ms"] == old["limit_ms"] or revised["status"] in {"inconclusive", "blocked"}):

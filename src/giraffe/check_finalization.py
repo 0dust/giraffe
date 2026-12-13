@@ -83,4 +83,4 @@ def bind_first_answer_inputs(config: RunConfig, checks: list[CheckResult], recor
             reassessment.update(version=REASSESSMENT_VERSION, inputs_sha256=first_answer_inputs(
                 selected, facts, limits["first_output_ms"], limits["min_samples"], timing_health,
                 check.metrics["timing_quality"]["threshold_ms"], check.finding_summary or check.summary,
-                version=REASSESSMENT_VERSION, run_id=run_id, target=check.target))
+                run_id=run_id, target=check.target))

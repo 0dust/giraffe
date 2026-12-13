@@ -10,7 +10,7 @@ from giraffe.cli_parser import load_report
 from giraffe.experiments import compare_pairs
 from giraffe.first_answer import recheck_first_answer
 from tests.test_experiments import _report, _save
-from tests.test_load_observations import make_report
+from tests.test_load_observations import make_report, record_request_counts
 from tests.test_runner import client as client
 from tests.test_saved_first_answer import saved_run as saved_run
 
@@ -112,6 +112,7 @@ def test_experiment_cli_separates_target_and_selected_point_baseline(tmp_path, c
                             work=[{"elapsed_ms": elapsed, "arrival_elapsed_ms": elapsed, "completed_ms": elapsed}] * 2)
         run.checks[0].metrics["points"].extend(other.checks[0].metrics["points"])
         run.requests.extend(other.requests)
+        record_request_counts(run)
         run.overall = run.checks[0].status = other.checks[0].status
 
     assert main(["experiment", "--target", "local", "--point", "point", "--pair", "AB",
