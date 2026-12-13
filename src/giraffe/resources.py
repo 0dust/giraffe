@@ -16,7 +16,6 @@ from typing import Callable
 
 from . import clock
 from .caps import MAX_SANITIZE_STRING_CHARS
-from .deployment import sanitize
 
 
 SAMPLING = "about once per second; short spikes between samples can be missed"
@@ -493,6 +492,8 @@ HOST_MEMORY_CAPACITY_NOTE = "Different hosts or capacity: compare the totals bef
 def _public_fields(record, *, text=(), integers=(), seconds=(), flags=()):
     if not isinstance(record, dict):
         return None
+    from .deployment import sanitize
+
     value = {key: child for key in text if key in record and
              ((child := record[key]) is None or isinstance(child, str) and len(child) <= MAX_SANITIZE_STRING_CHARS)}
     for key in integers + seconds:
