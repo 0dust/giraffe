@@ -288,10 +288,7 @@ async def execute(run, target, client):
         run.finish_condition(target.name, "gateway_access")
 
 
-def result(run, target):
-    settings = run.config.gateway_access
-    data = run.observations[target.name].get("gateway_access", {})
-    rows = data.get("cases", [])
+def evaluate_access(settings, rows, records):
     statuses = []
     for row in rows:
         states.check_gateway_access_observation(row["observed"], row.get("reason"))
@@ -303,14 +300,21 @@ def result(run, target):
     summary = ("Observed access differs from the declared policy." if status == "fail" else
                "Declared allow and deny cases matched the observed responses." if status == "pass" else
                "Access policy unverified: configure a supported profile and complete allow/deny cases with available test identities.")
-    records = [record for record in run.records if record.target == target.name
-               and "gateway_access" in record.check_ids]
     if (reason := preparation_failure_reason(records)) and status == "pass":
         status, summary = "inconclusive", reason
     metrics = {"evidence_version": EVIDENCE_VERSION,
                "profile": settings.profile if settings else "unknown", "cases": rows,
                "coverage_complete": complete, "has_allow_and_deny": matrix,
                "qualification": QUALIFICATION}
+    return status, summary, metrics
+
+
+def result(run, target):
+    settings = run.config.gateway_access
+    rows = run.observations[target.name].get("gateway_access", {}).get("cases", [])
+    records = [record for record in run.records if record.target == target.name
+               and "gateway_access" in record.check_ids]
+    status, summary, metrics = evaluate_access(settings, rows, records)
     return CheckResult(id="gateway_access", title="Gateway access policy", target=target.name,
                        status=status, summary=summary, metrics={"gateway_access": metrics},
                        required=bool(settings and settings.profile == "litellm" and settings.cases)

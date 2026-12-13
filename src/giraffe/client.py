@@ -29,7 +29,7 @@ from .caps import (
 )
 from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
-from giraffe.transport import HTTPClientPool, _finish_cleanup
+from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -114,17 +114,18 @@ def models_url(url: str) -> str:
 
 
 def _headers(target: Target) -> dict[str, str]:
+    key, custom = inference_header_bindings(target.api_key_env, target.headers_env)
     headers = {"Accept": "application/json, text/event-stream"}
     if target._api_key is not None:
         headers["Authorization"] = f"Bearer {target._api_key.get_secret_value()}"
-    elif target.api_key_env:
-        value = os.environ.get(target.api_key_env)
+    elif key:
+        value = os.environ.get(key)
         if not value:
-            error = ValueError(f"API key environment variable {target.api_key_env} is not set")
+            error = ValueError(f"API key environment variable {key} is not set")
             error.code = rc.API_KEY_ENV_NOT_SET
             raise error
         headers["Authorization"] = f"Bearer {value}"
-    for header, name in target.headers_env.items():
+    for header, name in custom.items():
         value = os.environ.get(name)
         if not value:
             error = ValueError(f"Missing header environment variable: {name}")
