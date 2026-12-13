@@ -17,6 +17,8 @@ from giraffe.models import DEFAULT_CHECKS, RequestRecord, RequestSpec, RunConfig
 from giraffe.backend_cancellation import evaluate
 from giraffe.request_outcome import request_outcome
 from giraffe.sglang_traces import TraceTail, terminal_spans
+from tests.reasons import assert_reasons
+from tests.virtual_clock import run_virtual
 
 
 def trace(**changes):
@@ -325,6 +327,8 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert followup["status"] == "fail" and followup["copy_cause"] == "condition"
         assert followup["label"] == "Reply received, copy score failed"
         assert "protocol failures" not in check.summary
+        assert_reasons(check, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                       sentence="answers went wrong only with cancellation")
     if mode == "followup_error":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
         assert (followup["replies_received"], followup["replies_attempted"]) == (1, 2)
@@ -350,10 +354,15 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert "backend follow-up was not sent" in backend["summary"]
         assert "Request budget reached" in check.summary and "enable streaming" not in check.summary
         assert check.remediation["limit"] == "max_requests"
+        assert_reasons(check, "budget_limited", sentence="Request budget reached")
+        assert any(reason.code == "backend_unverified" and reason.params == {"backend_cause": "probes_incomplete"}
+                   for reason in check.reasons)
     if mode == "late_budget":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
         assert "Backend cancellation is unverified" in backend["summary"]
         assert "Request budget reached" not in check.summary
+        assert_reasons(check, "backend_unverified", backend_cause="probes_incomplete",
+                       sentence="Backend cancellation is unverified for one or more probes; inspect runtime evidence.")
     if mode == "budget":
         assert followup["label"] == "Some follow-ups not completed, copy score passed"
         assert followup["summary"] == "1 backend follow-up was not sent; inference after cancellation is unverified."
@@ -369,12 +378,68 @@ async def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, 
         assert "Follow-up inference is unverified" in backend["summary"]
         assert followup["status"] == "inconclusive" and followup["label"] == "Reply without an answer, copy score passed"
         assert followup["summary"] == "1 backend follow-up ran out of output budget before an answer."
+        assert_reasons(check, "reasoning_budget_exhausted", fixture="followup",
+                       sentence="Reasoning exhausted the follow-up output budget before an answer")
     if mode == "late":
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
-        assert check.metrics["cancellation_results"]["followup"]["status"] == "pass"
+        assert_reasons(check, "backend_unverified", backend_cause="probes_unverified",
+                       sentence="Backend cancellation is unverified for one or more probes; inspect runtime evidence.")
+        assert followup["status"] == "pass"
     if expected == "pass":
         assert backend["probes"][0]["trace"]["finish_reasons"] == ["abort"]
         assert backend["probes"][0]["followup_valid"]
+
+
+def test_probe_cancelled_after_trace_opened_is_interrupted_not_unconfigured(monkeypatch, tmp_path):
+    import giraffe.backend_cancellation
+    path = tmp_path / "traces.jsonl"
+    path.touch()
+    probing = asyncio.Event()
+
+    class Client:
+        def __init__(self, *args, max_connections=None):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def execute(self, spec, **kwargs):
+            if spec.scenario == "backend_cancel":
+                probing.set()
+                await asyncio.sleep(10)
+            status = "cancelled" if spec.scenario == "client_cancel" else "timeout" if spec.scenario == "client_deadline" else "completed"
+            output = ("blue [END] green" if spec.fixture_id.startswith("limits.stop_control")
+                      else "blue" if spec.fixture_id == "limits.stop.v1"
+                      else str(spec.expected or "answer") if spec.scorer != "none" else "1 2")
+            return RequestRecord(id=uuid.uuid4().hex, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
+                status=status, valid=status == "completed", output=output, output_tokens=1,
+                first_output_ms=1, elapsed_ms=2, client_cancelled_ms=2 if status == "cancelled" else None,
+                answer_chunks=spec.cancel_after_chunks or 1, finish_reason=None if status == "cancelled" else "stop",
+                client_cancelled_at_ns=time.time_ns() if spec.scenario == "client_cancel" else None)
+
+    exercise = giraffe.backend_cancellation.exercise
+
+    async def interrupted(run, target, client, fixtures):
+        task = asyncio.create_task(exercise(run, target, client, fixtures))
+        await probing.wait()  # The trace is open and the first probe request is in flight.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    monkeypatch.setattr(runner, "LLMClient", Client)
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", interrupted)
+    report = run_virtual(monkeypatch, runner.run_suite(RunConfig(
+        targets=[Target(name="local", url="http://localhost", model="tiny", metrics_profile="sglang")],
+        checks=["cancellation"], max_requests=20, max_duration_seconds=5,
+        test_options={"cancellation": {"backend_verification": "required", "samples": 1, "trace_file": str(path)}})))
+    check = next(c for c in report.checks if c.id == "cancellation")
+    assert check.metrics["backend_cancellation"]["attempted"] == 0
+    assert check.reasons[0].params == {"backend_cause": "verification_interrupted"}
+    assert_reasons(check, "backend_unverified", backend_cause="verification_interrupted",
+                   sentence="Runtime evidence is required; client close alone is insufficient.")
 
 
 @pytest.mark.parametrize("target,options,stream,expected", [

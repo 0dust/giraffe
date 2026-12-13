@@ -191,6 +191,7 @@ def test_saved_load_workload_headings_keep_their_own_counts_and_drain(monkeypatc
         "load_primary_combinations_short_short_concurrent_c1",
         "load_primary_mixed_mixed_concurrent_c1",
     ]
+    cohorts = {}
     for point, completed, drain, group_counts in (
         (first, 3, .125, {"short_short": (3, 1)}),
         (second, 2, .25, {"short_short": (1, 0), "long_short": (1, 1)}),
@@ -208,12 +209,41 @@ def test_saved_load_workload_headings_keep_their_own_counts_and_drain(monkeypatc
         for group in point["groups"]:
             assert group["throughput_window_seconds"] == pytest.approx(1 + drain)
             assert group["completed_requests_per_second"] == pytest.approx(group["completed"] / (1 + drain))
+            ids = frozenset(record.id for record in records if record.load_point["shape"] == group["shape"])
+            assert len(ids) == group["completed"]
+            cohorts[ids] = (point, drain)
     assert first["sending_end_ms"] + 125 <= second["sending_start_ms"] + 1e-6
 
     detail = asyncio.run(api_detail(tmp_path, directory.name))
     api_load = next(check for check in detail["report"]["checks"] if check["id"] == "load")
     assert api_load["metrics"]["points"] == load.metrics["points"]
+    target, = saved.performance["targets"]
+    windows = target["windows"]
+    stages = [window for window in windows if window["kind"] == "stage"]
+    assert [window["label"] for window in stages] == ["C1", "C1", "C1"]
+    assert detail["report"]["performance"]["targets"][0]["windows"] == windows
     assert write_report_html(directory).status == WRITTEN
+    embedded = page_payload((directory / "report.html").read_text())["performance"]
+    for stage in stages:
+        window_id = stage["id"]
+        selection = asyncio.run(api_detail(tmp_path, directory.name, window=window_id))
+        selected, = selection["targets"]
+        summary = selected["summaries"][window_id]
+        series = selected["request_series"]
+        ids = frozenset(series[index]["request_id"] for index in summary["request_row_indices"])
+        assert ids.isdisjoint(serving.evidence_ids)
+        point, drain = cohorts.pop(ids)
+        assert summary["window"] == stage
+        assert stage["stage_id"] == point["id"]
+        assert stage["request_count"] == stage["completion_count"] == len(ids)
+        assert stage["sending_end_ms"] == pytest.approx(point["sending_end_ms"])
+        assert stage["drain_s"] == pytest.approx(drain)
+        assert stage["duration_s"] == pytest.approx(1 + drain)
+        assert summary["metrics"]["request_throughput"]["value"] == pytest.approx(len(ids) / (1 + drain))
+        key = f"{selected['target']}|{window_id}"
+        assert embedded["values"][embedded["keys"][key]]["targets"][0]["summaries"][window_id] == summary
+        assert embedded["series"][selected["target"]] == series
+    assert not cohorts
     mount(directory / "report.html", r'''
 await fire('click',$('#tab-results'));
 await fire('click',$('.finding-check [data-check="local:load"]'));
@@ -512,11 +542,14 @@ assert.equal(page.$('[data-copy-fallback]').textContent,'Press ⌘C / Ctrl+C to 
     assert result.returncode == 0, result.stderr[-3000:]
 
 
-async def api_detail(root: Path, identifier: str) -> dict:
+async def api_detail(root: Path, identifier: str, *, window: str | None = None) -> dict:
     app = create_app(root)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as client:
-            response = await client.get(f"/api/runs/{identifier}")
+            path = f"/api/runs/{identifier}"
+            response = await client.get(path) if window is None else await client.get(
+                f"{path}/performance", params={"window": window},
+            )
             assert response.status_code == 200
             return response.json()
 

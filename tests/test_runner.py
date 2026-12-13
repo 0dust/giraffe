@@ -9,7 +9,9 @@ from datetime import datetime, timezone
 import pytest
 
 from giraffe import clock, runner, states
+from giraffe import reason_codes as rc
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
+from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
 
 
@@ -1263,6 +1265,8 @@ def test_misses_confined_to_the_baseline_never_blame_the_model_regardless_of_the
             return
         assert result.status == "fail"
         assert result.metrics["answer_verdict"]["kind"] == "baseline"
+        assert_reasons(result, "correctness_below_limit", sentence="only before any", answer_kind="baseline",
+                       phase="baseline")
         assert "regardless" not in result.summary and "about as often" not in result.summary
         assert "only before any" in result.summary
 
@@ -1418,6 +1422,8 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == "short.code.v2")
         assert row["control_scored"] and not row["control_failed"]
         assert result.metrics["answer_verdict"]["kind"] == "condition"
+        assert_reasons(result, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                       sentence="Cancellation checks passed; answers went wrong only with cancellation")
         assert result.summary.startswith("Cancellation checks passed; answers went wrong only with cancellation: "
                                          "short.code.v2 wrong in")
         assert "but right before it" in result.summary
@@ -1551,6 +1557,7 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
             run.observations[target.name]["backend_cancellation"] = {
                 "status": "fail", "summary": "A cancelled request kept generating.", "attempted": 1,
                 "planned": 1, "probes": [{"server_stop": {"status": "fail"}}]}
+            run.backend_cancellation_reasons[target.name] = rc.reason("backend_failed")
 
         import giraffe.backend_cancellation
         monkeypatch.setattr(giraffe.backend_cancellation, "exercise", failed_backend)
@@ -1627,8 +1634,10 @@ def test_cancellation_followup_links_the_scored_warm_control(
         assert result.metrics["correct"] == sum(r.score is True for r in cancellation_requests)
         if warm_correct:
             assert result.metrics["answer_verdict"]["kind"] == "condition"
-            assert "but right before it" in result.summary
+            assert_reasons(result, "correctness_below_limit", sentence="but right before it",
+                           answer_kind="condition", phase="after_cancellation")
         else:
+            assert result.reasons == []
             assert result.summary.startswith("Server stopped: pass; follow-up answer: reply received, copy score failed.")
             assert "short.copy.v2" in result.detail and "also before any cancellation" in result.detail
 
@@ -1636,6 +1645,7 @@ def test_cancellation_followup_links_the_scored_warm_control(
         saved = load_report(path)
         saved_result = check(saved, "cancellation")
         assert saved_result.status == result.status
+        assert saved_result.reasons == result.reasons
         assert saved_result.evidence_ids == result.evidence_ids
         assert any(r.id == warm.id and r.score is warm_correct for r in saved.requests)
         assert saved_result.metrics["cancellation_results"] == outcomes
@@ -1913,6 +1923,11 @@ def _apply_fact(state, fact):
     state.records = [replace.get(r.id, r) for r in records if replace.get(r.id, r) is not None]
     statuses = [probe["status"] for probe in backend["probes"]]
     backend["status"] = "fail" if "fail" in statuses else "pass" if set(statuses) == {"pass"} else "inconclusive"
+    if backend["status"] == "fail":
+        state.backend_cancellation_reasons["service"] = rc.reason("backend_failed")
+    elif backend["status"] == "inconclusive":
+        cause = "probes_incomplete" if any(probe.get("followup_unsent") for probe in backend["probes"]) else "probes_unverified"
+        state.backend_cancellation_reasons["service"] = rc.reason("backend_unverified", backend_cause=cause)
 
 
 def _expected_cancellation(present):
@@ -1960,12 +1975,13 @@ def test_followup_row_and_check_agree_for_every_fact_and_pair(client, monkeypatc
 
     run = run_virtual(monkeypatch, scenario())
     target = run.config.targets[0]
-    pristine = copy.deepcopy((run.records, run.observations, run.unfinished, run.config))
+    pristine = copy.deepcopy((run.records, run.observations, run.unfinished, run.config, run.backend_cancellation_reasons))
     cases = [frozenset([fact]) for fact in FOLLOWUP_FACTS] + [
         frozenset(pair) for pair in itertools.combinations(FOLLOWUP_FACTS, 2) if frozenset(pair) not in IMPOSSIBLE]
     problems = []
     for case in [frozenset(), *cases]:
-        run.records, run.observations, run.unfinished, run.config = copy.deepcopy(pristine)
+        (run.records, run.observations, run.unfinished, run.config,
+         run.backend_cancellation_reasons) = copy.deepcopy(pristine)
         for fact in sorted(case):
             _apply_fact(run, fact)
         result = next(c for c in runner._checks(run, target) if c.id == "cancellation")
@@ -2725,6 +2741,8 @@ def test_quiet_wrong_answer_does_not_filter_pack_or_stop_load(client, monkeypatc
         monkeypatch.setattr(client, "execute", quiet_wrong)
         report = await runner.run_suite(_pack_config(stop_after_errors=1))
         assert check(report, "correctness").status == "fail"
+        assert_reasons(check(report, "correctness"), "correctness_below_limit", phase="pack_serial",
+                       sentence="One request at a time: request-pack answers failed.")
         assert load_group(report)["correct"] == load_group(report)["scored"] == 4
         assert check(report, "correctness").metrics["request_pack"]["control_status"] == "fail"
         assert report.abort_reason is None
@@ -2790,6 +2808,7 @@ def test_unscored_pack_explains_disabled_scoring_without_claiming_unfinished_inf
         assert len(report.requests) == 4 and all(record.valid for record in report.requests)
         assert result.status == "inconclusive" and result.metrics["reason_code"] == "scoring_disabled"
         assert "scoring disabled" in result.summary and "configure an answer scorer" in result.summary
+        assert_reasons(result, "scoring_disabled", sentence="Some request-pack cases have scoring disabled")
         assert "did not complete" not in result.summary and "raise max_requests" not in result.summary
 
     run_virtual(monkeypatch, scenario())
