@@ -158,7 +158,7 @@ async def test_inline_reasoning_is_not_stop_answer_evidence(client, monkeypatch)
 
 def test_gpu_device_transient_absence_warns():
     first = snapshot({"0": [100, 30, 45, 0, 0], "1": [100, 30, 45, 0, 0]}, timestamp=time.time()*1000)
-    metrics, status, summary = telemetry.assess_gpu([first, snapshot(timestamp=time.time()*1000), first], 60)
+    metrics, status, summary, _reasons = telemetry.assess_gpu([first, snapshot(timestamp=time.time()*1000), first], 60)
     assert status == "pass"
     assert any("transiently absent" in w.get("reason", "") for w in metrics["warnings"])
     assert metrics["observed_gpu_count"] == 2
@@ -167,7 +167,7 @@ def test_gpu_device_transient_absence_warns():
 def test_gpu_successful_scrape_without_gpu_families_is_ignored():
     first = snapshot(timestamp=time.time()*1000)
     empty = first | {"status": "available", "samples": []}
-    metrics, status, summary = telemetry.assess_gpu([first, empty], 60)
+    metrics, status, summary, _reasons = telemetry.assess_gpu([first, empty], 60)
     assert status == "pass"
     assert metrics["completed"] == 1
     assert metrics["observed_gpu_count"] == 1
@@ -178,7 +178,7 @@ def test_gpu_stale_boundary_cannot_pass_or_count_as_covered(boundary):
     fresh = snapshot(timestamp=time.time()*1000)
     stale = snapshot(timestamp=(time.time()-600)*1000)
     snaps = [stale, fresh] if boundary == "first" else [fresh, stale]
-    metrics, status, _ = telemetry.assess_gpu(snaps, 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert status == "inconclusive"
     assert metrics["observed_gpu_count"] == 0
     assert not metrics["devices"][0]["fresh_in_first_and_last_snapshot"]
@@ -188,7 +188,7 @@ def test_gpu_failed_or_truncated_scrape_does_not_prove_disappearance():
     fresh = snapshot(timestamp=time.time()*1000)
     for failed in (fresh | {"status": "connection_failure", "samples": []},
                    fresh | {"status": "available", "samples": [], "series_limit_reached": True}):
-        metrics, status, _ = telemetry.assess_gpu([fresh, failed, fresh], 60)
+        metrics, status, _, _reasons = telemetry.assess_gpu([fresh, failed, fresh], 60)
         assert status != "fail"
         assert not metrics["alerts"]
 
@@ -226,7 +226,7 @@ def test_gpu_new_xid_is_not_hidden_by_error_labels(initial_xid):
         first["samples"][-1]["value"] = initial_xid
         first["samples"][-1]["labels"].update(err_code=str(initial_xid), err_msg="initial")
     second["samples"][-1]["labels"].update(err_code="79", err_msg="fallen off bus")
-    metrics, status, _ = telemetry.assess_gpu([first, second], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([first, second], 60)
     assert status == "fail"
     assert any(a["family"] == "device_errors" and a["value"] == 79 for a in metrics["alerts"])
 
@@ -242,7 +242,7 @@ def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
                 if uuid:
                     sample["labels"]["UUID"] = "GPU-" + instance
         snap["samples"].extend(other)
-    metrics, status, _ = telemetry.assess_gpu(snaps, 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert status == "inconclusive"
     assert len(metrics["devices"]) == 2
     assert metrics["devices"][1]["freshness"] == "unknown"
@@ -253,7 +253,7 @@ def test_gpu_uuid_is_stable_across_instance_label_changes():
     for snap, instance in zip(snaps, ("before", "after")):
         for sample in snap["samples"]:
             sample["labels"].update(UUID="GPU-stable", instance=instance)
-    metrics, status, _ = telemetry.assess_gpu(snaps, 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert status == "pass"
     assert len(metrics["devices"]) == 1
 
@@ -296,6 +296,7 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     class Run:
         config = cfg
         observations = {"local": {}}
+        backend_cancellation_reasons = {}
         deadline = time.monotonic() + 2
         stop = asyncio.Event()
 
@@ -316,7 +317,7 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     backend = run.observations["local"]["backend_cancellation"]
     assert backend["status"] == "fail"
     assert backend["probes"][0]["server_stop"]["status"] == "fail"
-    assert server_stop_result(backend)["status"] == "fail"
+    assert server_stop_result(backend)[0]["status"] == "fail"
 
 
 def test_vllm_scheduler_records_native_completion_count(monkeypatch, tmp_path):
