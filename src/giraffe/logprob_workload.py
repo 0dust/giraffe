@@ -143,7 +143,7 @@ def logprob_requests(config, templates, shape, level, phase, repeat):
 
 async def run_logprob_consistency(run, target, client, fixtures):
     from giraffe.fixtures import builtin_fixtures
-    from giraffe.runner import _check_config
+    from giraffe.models import _check_config
     config = _check_config(run.config, "consistency")
     settings = config.consistency
     options = settings.logprobs

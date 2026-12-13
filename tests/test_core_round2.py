@@ -299,3 +299,111 @@ def test_gpu_observation_window_default_and_validation():
     assert config().gpu_min_observation_seconds == 30
     with pytest.raises(ValidationError):
         config(gpu_min_observation_seconds=-1)
+
+
+@pytest.mark.parametrize("quota", [50, 12])
+def test_cancellation_recovery_and_load_keep_order_and_evidence_scope(monkeypatch, local_tokenizer, quota):
+    from giraffe import runner
+    from giraffe.first_answer import first_answer_records
+    from tests.test_concurrent_load import run_load_virtual
+    from giraffe.models import Limits
+    from tests.test_runner import FakeClient, check, load_config
+
+    class Endpoint(FakeClient):
+        scenarios = []
+        closed = []
+
+        async def execute(self, spec, **kwargs):
+            first_in_phase = (self.target.name, spec.scenario) not in self.scenarios
+            row = await super().execute(spec, **kwargs)
+            if first_in_phase and (spec.scenario == "sustained" or spec.load_point):
+                row.status, row.valid, row.http_status = "failed", False, 503
+            return row
+
+    async def scrape(*args, **kwargs):
+        return {"status": "unavailable", "samples": [], "elapsed_seconds": 0, "unavailable": []}
+
+    async def scenario():
+        configured = load_config(
+            checks=["serving", "first_output", "cancellation", "recovery", "load"],
+            max_requests=quota, max_duration_seconds=30, limits=Limits(min_samples=2, max_error_rate=0),
+            test_options={"cancellation": {"cleanup_seconds": .001, "deadline_probe_ms": 10}},
+        )
+        report = await runner.run_suite(configured)
+        ordered_counts = {
+            "initial": 1, "warm": 2, "stop_control": 1, "limits": 2, "cancellation_baseline": 1,
+            "client_cancel": 1, "cancellation_probe": 2, "client_deadline": 1,
+        }
+        load_condition = "load_primary_combinations_short_short_constant_r40"
+        if quota == 50:
+            ordered_counts.update(recovery_prime=1, recovery_baseline=2, sustained=8, recovery=2)
+            ordered_counts[load_condition] = 4
+            assert report.requests[-1].fixture_id == "load.short_short.short_answer"
+        else:
+            ordered_counts.update(recovery_baseline=1, sustained=0, recovery=0)
+            ordered_counts[load_condition] = 0
+            assert report.requests[-1].fixture_id == "sustained.copy.v3"
+        assert Endpoint.scenarios == [
+            ("service", name) for name, count in ordered_counts.items() for _ in range(count)
+        ]
+        assert {row["condition_id"]: row["started"] for row in report.conditions} == ordered_counts
+        assert check(report, "cancellation").status == "pass"
+
+        warm_ids = [r.id for r in report.requests if r.scenario == "warm"]
+        assert [r.id for r in first_answer_records(report.requests)] == warm_ids
+        assert check(report, "first_output").evidence_ids == warm_ids
+        assert check(report, "first_output").status == "pass"
+        recovery, load = check(report, "recovery"), check(report, "load")
+        if quota == 50:
+            sustained_503, load_503 = [r for r in report.requests if r.http_status == 503]
+            assert sustained_503.scenario == "sustained" and not runner._serving_failure(sustained_503, "sustained")
+            assert load_503.scenario == load_condition and runner._serving_failure(load_503, load_condition)
+            serving = check(report, "serving")
+            assert serving.status == "fail" and load_503.id in serving.evidence_ids
+            assert set(serving.evidence_ids).isdisjoint(recovery.evidence_ids)
+            assert sustained_503.id in recovery.evidence_ids
+            assert load_503.id in load.evidence_ids
+            assert (recovery.status, recovery.metrics["mechanism_cause"]) == ("fail", "sustained_errors")
+            assert (load.status, load.metrics["reason_code"]) == ("fail", "error_rate")
+        else:
+            assert (recovery.status, recovery.metrics["reason_code"]) == ("inconclusive", "unfinished")
+            assert (load.status, load.metrics["reason_code"]) == ("inconclusive", "budget_limited")
+
+    monkeypatch.setattr(runner, "LLMClient", Endpoint)
+    monkeypatch.setattr("giraffe.telemetry.scrape", scrape)
+    run_load_virtual(monkeypatch, scenario())
+
+
+def test_gpu_keeps_legacy_custom_fixture_evidence_without_extra_inference(monkeypatch, tmp_path, local_tokenizer):
+    from giraffe import runner
+    from tests.test_runner import FakeClient, check, config as run_config
+
+    class Endpoint(FakeClient):
+        scenarios = []
+        closed = []
+
+    async def scrape(*args, **kwargs):
+        return {"status": "unavailable", "samples": [], "elapsed_seconds": 0, "unavailable": []}
+
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps([{
+        "fixture_id": "custom.gpu", "check_ids": ["gpu"], "scorer": "exact", "expected": "yes",
+        "messages": [{"role": "user", "content": "Say yes."}],
+    }]))
+    monkeypatch.setattr(runner, "LLMClient", Endpoint)
+    monkeypatch.setattr("giraffe.telemetry.scrape", scrape)
+    configured = run_config(checks=["correctness"], custom_fixtures=str(path), gpu_min_observation_seconds=0)
+    async def scenario():
+        await runner.run_suite(configured)
+        control_scenarios = Endpoint.scenarios.copy()
+        Endpoint.scenarios.clear()
+        selected = await runner.run_suite(configured.model_copy(update={"checks": ["correctness", "gpu"]}))
+        assert Endpoint.scenarios == control_scenarios
+        custom, = [r for r in selected.requests if r.fixture_id == "custom.gpu"]
+        assert custom.id in check(selected, "correctness").evidence_ids
+        gpu = check(selected, "gpu")
+        assert gpu.evidence_ids == [custom.id]
+        assert gpu.required is False
+
+    from tests.virtual_clock import run_virtual
+    run_virtual(monkeypatch, scenario())

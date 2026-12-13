@@ -1406,7 +1406,12 @@ details.connection-row > .row-control .form-field > .field-label { display: flex
 .run-blueprint:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 
 .load-test-results, .load-test-point { min-width: 0; max-width: 100%; }
-.load-test-results .highest-accepted small { display: block; }
+.load-workload { border-top: 1px solid var(--line); }
+.load-workload-head { padding: 16px 24px 2px; display: grid; gap: 8px; }
+.load-workload-head h3 { font-size: 17px; font-weight: 600; letter-spacing: -.012em; line-height: 1.3; }
+/* Headings one level down inside a workload keep the look they had one level up. */
+.load-workload .load-test-point > .check-detail-heading h4 { font-size: 14px; letter-spacing: -.005em; color: inherit; }
+.load-workload .load-test-point h5 { margin: 0; font-size: 12px; font-weight: 600; color: var(--text-2); }
 
 /* #34: shared condition skin and bounded request dialog. */
 .tests-section { margin-bottom:20px; }
@@ -1880,3 +1885,45 @@ main > #report-results { padding-top:20px; }
 @media (max-width: 640px) { .export-topbar { padding: 0 16px; } .export-json-note { padding: 0 16px; } }
 /* Print hides controls only: content buttons (check titles, request links) and disclosures print as text. */
 @media print { .exported-report :is(.export-topbar, .export-json-note, main .actions, .report-toolbar, [data-action], .field-info, .field-help, dialog) { display: none !important; } }
+
+/* Read-only analysis of saved run results */
+.saved-analysis-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+#saved-analysis-dialog { width: min(920px, calc(100% - 32px)); max-height: min(calc(100dvh - 24px), 960px); overflow: hidden; }
+#saved-analysis-dialog:has([data-mode="recheck"]) { width: min(670px, calc(100% - 32px)); }
+#saved-analysis-dialog[open], #saved-analysis-form { display: flex; flex-direction: column; min-height: 0; }
+#saved-analysis-dialog :is(.dialog-head, .dialog-footer) { position: static; flex: none; }
+#saved-analysis-dialog .dialog-body { min-height: 0; overflow: auto; align-content: start; overscroll-behavior: contain; scroll-padding-block: 12px; }
+#saved-analysis-form > .dialog-body > .analysis-fields { align-items: start; }
+.analysis-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr)); gap: 12px; align-items: end; }
+#analysis-recheck-fields { grid-column: 1 / -1; align-items: start; }
+.analysis-fields label { display: grid; min-width: 0; gap: 4px; }
+.analysis-fields select, .analysis-fields input { width: 100%; min-width: 0; }
+.analysis-fields :is(select, input) { scroll-margin-top: 22px; }
+.analysis-fields .text-button { justify-self: start; }
+#analysis-pairs { display: grid; gap: 12px; }
+#analysis-pairs:empty, #analysis-point-description:empty, #analysis-history-status:empty, #analysis-output:empty { display: none; }
+#analysis-point-description { overflow-wrap: anywhere; }
+[data-action="analysis-refresh-history"][aria-disabled="true"] { opacity: .65; cursor: progress; }
+#analysis-pairs fieldset, .analysis-card { margin: 0; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: var(--r); overflow-wrap: anywhere; }
+#analysis-pairs legend { padding: 0 4px; font-weight: 600; }
+#analysis-output, .analysis-card { display: grid; gap: 10px; align-content: start; }
+#analysis-output { overflow-wrap: anywhere; }
+.analysis-card h5 { margin: 0; }
+.analysis-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 12px; }
+.analysis-pair-result > h4 { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.analysis-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 120px), 1fr)); gap: 5px; margin: 0; }
+.analysis-metrics .metric { padding: 7px 9px; min-width: 0; border: 1px solid var(--line); border-radius: var(--r); }
+.analysis-metrics .metric dd { font-size: 17px; letter-spacing: 0; }
+.analysis-metrics .analysis-text-metric dd { font: 500 13px/1.35 var(--font); }
+.analysis-metrics .analysis-wide-metric { grid-column: 1 / -1; }
+.analysis-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.analysis-order-counts { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 0; margin: 0; list-style: none; }
+.analysis-card details > summary { color: var(--text-2); cursor: pointer; }
+.analysis-card details > summary::before { content: '▸'; display: inline-block; margin-inline-end: .5em; }
+.analysis-card details[open] > summary::before { transform: rotate(90deg); }
+.analysis-card details[open] > summary { margin-bottom: 6px; }
+.analysis-exact-values { font-size: 12px; }
+.analysis-card ul { padding-inline-start: 20px; }
+@media (max-width: 540px) {
+  #saved-analysis-dialog .dialog-body, #saved-analysis-dialog .dialog-head, #saved-analysis-dialog .dialog-footer { padding-inline: 14px; }
+}
