@@ -19,7 +19,7 @@ from fastapi import HTTPException
 
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
-from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
+from giraffe.models import PrefillEvidence, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
@@ -170,6 +170,10 @@ def api_report(report: RunReport) -> dict:
         result["observations"]["request_counts"] = counts
     result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True),
+                             # Standalone exports retain timing for requests outside the full-record cap.
+                             **({"prefill": row.prefill.measurements()} if row.prefill and PrefillEvidence.request_is_eligible(
+                                 status=row.status, http_status=row.http_status,
+                                 identity=row.identity, scenario=row.scenario) else {}),
                              "valid": row.valid, **({"sent": False} if row.sent is False else {}),
                              "elapsed_ms": row.elapsed_ms, "output_chars": row.output_chars,
                              "generation_tokens_per_second": row.generation_tokens_per_second}

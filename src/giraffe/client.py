@@ -21,13 +21,14 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import ValidationError
 
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import PrefillEvidence, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
@@ -841,6 +842,9 @@ class LLMClient:
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
         usage_consistent = True
+        fingerprint_conflict = False
+        prefill_candidate = None
+        observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
         reads_truncated = False
         read_id = 0
@@ -993,7 +997,7 @@ class LLMClient:
 
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
-            nonlocal pending_live_first
+            nonlocal pending_live_first, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
@@ -1008,8 +1012,23 @@ class LLMClient:
             if isinstance(model, str) and model:
                 record.observed_model = model
             fingerprint = data.get("system_fingerprint")
-            if isinstance(fingerprint, str) and 0 < len(fingerprint) <= MAX_SERVER_ID_CHARS:
-                record._system_fingerprint = fingerprint
+            if isinstance(fingerprint, str) and fingerprint:
+                if len(fingerprint) > MAX_SERVER_ID_CHARS:
+                    fingerprint_conflict = True
+                else:
+                    if record._system_fingerprint is not None and record._system_fingerprint != fingerprint:
+                        fingerprint_conflict = True
+                    record._system_fingerprint = fingerprint
+            timings = data.get("timings")
+            if observe_prefill and isinstance(timings, dict):
+                # Servers can put these fields in a final event with empty choices.
+                try:
+                    prefill_candidate = PrefillEvidence(
+                        source="llamacpp.timings", scope="per_request", duration_ms=timings.get("prompt_ms"),
+                        processed_tokens=timings.get("prompt_n"), cached_tokens=timings.get("cache_n"),
+                    )
+                except ValidationError:
+                    prefill_candidate = None
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend
@@ -1672,6 +1691,8 @@ class LLMClient:
                 if record.workload.get("equality") == "whitespace":
                     answer = " ".join(answer.split())
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
+            if not fingerprint_conflict:
+                record._prefill_candidate = prefill_candidate
             observe("terminal")
             if spec.identity is not None:
                 from .identities import discard_identity_response

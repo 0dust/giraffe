@@ -1,0 +1,299 @@
+"""Per-request prompt timing is diagnostic even when the baseline is scored."""
+
+import pytest
+
+from giraffe.cli import load_report
+from giraffe.models import PrefillEvidence
+from giraffe.reporting import compare_baseline, write_report
+from giraffe.runner import run_suite
+from tests.sim_endpoint import SimEndpoint
+from tests.test_load_observations import record_request_counts
+from tests.test_reporting import make_report
+from tests.test_workloads import config
+from tests.virtual_clock import run_virtual
+
+
+def timed_report(name, *, latency=100, count=1):
+    report = make_report(name, latency=latency, count=count)
+    for index, record in enumerate(report.requests):
+        record.request_hash = f"{index:064x}"
+        record.input_tokens = 60
+        record.cached_prompt_tokens = 15
+        record.sent = True
+        record.dispatch_ms = index * 1000 + 100
+        record.completed_ms = record.dispatch_ms + latency
+        record.prefill = PrefillEvidence(source="llamacpp.timings", scope="per_request", duration_ms=2.5,
+                                         processed_tokens=45, cached_tokens=15)
+    record_request_counts(report)
+    return report
+
+
+@pytest.mark.parametrize("latency, verdict", [(80, "pass"), (300, "fail")])
+def test_only_diagnostics_change_when_prefill_gets_slower(latency, verdict):
+    before = timed_report("before", count=8)
+    after = timed_report("after", latency=latency, count=8)
+    after.requests[0].prefill.duration_ms = 8.25
+    before.requests.reverse()
+    measured = compare_baseline(after, before)
+    rows = measured.baseline["targets"][0].pop("request_timings")
+    # One sample even though both Serving and Correctness share this request.
+    assert len(rows) == 8
+    assert rows[0] == {
+        "request_id": "after-0", "baseline_request_id": "before-0",
+        "scenario": "warm", "fixture_id": "arithmetic-v1",
+        "prefill_ms": {"baseline": 2.5, "current": 8.25, "delta": 5.75},
+        "first_output_ms": {"baseline": 50, "current": latency / 2, "delta": latency / 2 - 50},
+    }
+    for record in before.requests + after.requests:
+        record.prefill = None
+    control = compare_baseline(after, before)
+    assert measured.baseline == control.baseline
+    assert measured.baseline["status"] == verdict
+    assert measured.overall == control.overall
+    assert measured.checks == control.checks
+
+
+@pytest.mark.parametrize("changes,timing", [
+    ({"prefill": None}, {}),
+    ({"request_hash": None}, {}),
+    ({"request_hash": "a" * 64}, {}),
+    ({"status": "failed"}, {}),
+    ({"stream": False}, {}),
+    ({"scenario": "initial"}, {}),
+    ({"traffic_rate_rps": 10}, {}),
+    ({"workload": {"case_id": "different"}}, {}),
+    ({"input_tokens": 99}, {}),
+    ({"cached_prompt_tokens": 10}, {}),
+    ({}, {"source": None}),
+    ({}, {"duration_ms": None}),
+    ({}, {"duration_ms": 0}),
+    ({}, {"cached_tokens": None}),
+    ({}, {"processed_tokens": None}),
+    ({"input_tokens": 99}, {"processed_tokens": 99}),
+    ({"cached_prompt_tokens": 16}, {"processed_tokens": 44, "cached_tokens": 16}),
+])
+def test_missing_or_incompatible_sample_is_not_compared(changes, timing):
+    before, after = timed_report("before"), timed_report("after")
+    record = before.requests[0]
+    record.prefill = record.prefill.model_copy(update=timing)
+    before.requests[0] = record.model_copy(update=changes)
+    assert "request_timings" not in compare_baseline(after, before).baseline["targets"][0]
+
+
+@pytest.mark.parametrize("change", ["timing_method", "target", "dedicated"])
+def test_timings_require_matching_run_definitions_and_ordinary_requests(change):
+    before, after = timed_report("before"), timed_report("after")
+    if change == "timing_method":
+        before.manifest["timing_measurement_version"] = 99
+    elif change == "target":
+        before.manifest["config"]["targets"][0]["model"] = "other"
+    else:
+        for run in (before, after):
+            run.requests[0].check_ids = ["prefill"]
+    assert "request_timings" not in compare_baseline(after, before).baseline["targets"][0]
+
+
+def test_ambiguous_repeat_is_not_matched_by_completion_order_or_missing_timing():
+    before, after = timed_report("before"), timed_report("after")
+    before.requests.append(before.requests[0].model_copy(update={"id": "repeat", "prefill": None}))
+    record_request_counts(before)
+    assert "request_timings" not in compare_baseline(after, before).baseline["targets"][0]
+
+
+def test_client_timing_can_be_unavailable_independently_of_prefill():
+    before, after = timed_report("before"), timed_report("after")
+    before.requests[0].first_output_ms = None
+    after.requests[0].input_tokens = after.requests[0].cached_prompt_tokens = None
+    row, = compare_baseline(after, before).baseline["targets"][0]["request_timings"]
+    assert row["prefill_ms"]["delta"] == 0
+    assert row["first_output_ms"] is None
+
+
+async def replay_pair(*, concurrency=2):
+    async def replay(ms_per_token, parallelism):
+        with SimEndpoint(omit_usage=True, completion_metadata={"system_fingerprint": "b123-abc",
+                         "timings": {"prompt_ms": ms_per_token * 45, "prompt_n": 45, "cache_n": 15}}) as endpoint:
+            return await run_suite(config(
+                endpoint, checks=["correctness"], request_source="request_pack", retention="none",
+                concurrency=4, default_concurrency=parallelism,
+                request_pack={"version": 1, "cases": [{
+                    "fixture_id": "one", "messages": [{"role": "user", "content": "Copy exactly: OK"}],
+                    "scorer": "exact", "expected": "OK"}]}))
+
+    return await replay(.25, 2), await replay(.50, concurrency)
+
+
+def test_changed_parallelism_excludes_repeated_pass_but_keeps_serial_control(monkeypatch):
+    before, after = run_virtual(monkeypatch, replay_pair(concurrency=4))
+    assert [sum(r.scenario == "pack_loaded" for r in run.requests) for run in (before, after)] == [2, 4]
+    rows = compare_baseline(after, before).baseline["targets"][0]["request_timings"]
+    assert [row["scenario"] for row in rows] == ["pack_control"]
+
+
+def test_saved_question_replays_match_by_planned_position(monkeypatch, tmp_path):
+    before, after = run_virtual(monkeypatch, replay_pair())
+    before = load_report(write_report(before, tmp_path / "before"))
+    before.requests.reverse()
+    compared = load_report(write_report(compare_baseline(after, before), tmp_path / "after"))
+    rows = compared.baseline["targets"][0]["request_timings"]
+    assert sorted(row["scenario"] for row in rows) == ["pack_control", "pack_loaded", "pack_loaded"]
+    old = {r.id: r for r in before.requests}
+    new = {r.id: r for r in after.requests}
+    for row in rows:
+        record, previous = new[row["request_id"]], old[row["baseline_request_id"]]
+        assert record.fixture_id == previous.fixture_id == "pack:one"
+        if record.scenario == "pack_loaded":
+            assert record.workload["request_index"] == previous.workload["request_index"]
+        assert row["prefill_ms"]["delta"] == .25 * record.prefill.processed_tokens
+    before.manifest["request_pack"]["sha256"] = "0" * 64
+    assert "request_timings" not in compare_baseline(after, before).baseline["targets"][0]
+
+
+@pytest.mark.parametrize(("change", "matched"), [
+    ("header-case", True), ("empty-key", True), ("ignored-key", True), ("header", False), ("proxy", False),
+])
+def test_recorded_routing_bindings_are_compared_privately(change, matched):
+    before, after = timed_report("before"), timed_report("after")
+    left, right = (run.manifest["config"]["targets"][0] for run in (before, after))
+    if change == "header-case":
+        left["headers_env"] = {"X-Upstream": "PRIVATE_REFERENCE"}
+        right["headers_env"] = {"x-upstream": "PRIVATE_REFERENCE"}
+    elif change == "empty-key":
+        right["api_key_env"] = ""
+    elif change == "ignored-key":
+        left["headers_env"] = right["headers_env"] = {"Authorization": "PRIVATE_REFERENCE"}
+        left["api_key_env"], right["api_key_env"] = "IGNORED_BEFORE", "IGNORED_AFTER"
+    elif change == "header":
+        left["headers_env"] = {"X-Upstream": "PRIVATE_BEFORE"}
+        right["headers_env"] = {"x-upstream": "PRIVATE_AFTER"}
+    else:
+        after.manifest["config"]["proxy"] = "http://private-proxy.example:8080"
+    target, = compare_baseline(after, before).baseline["targets"]
+    assert bool(target.get("request_timings")) is matched
+    if not matched:
+        assert target["request_timing_exclusions"] == {"endpoint_traffic_differs": 1}
+    assert "PRIVATE_" not in str(target)
+    assert "private-proxy" not in str(target)
+
+
+@pytest.mark.parametrize(("change", "matched"), [
+    ("later-idle", True), ("later-work", True), ("other-origin", True),
+    ("overlaps-changed", False), ("changed-peer-payload", False), ("earlier-work", False),
+    ("later-preflight", False), ("unknown-counts", False),
+])
+def test_only_relevant_recorded_endpoint_traffic_qualifies(change, matched):
+    before, after = timed_report("before"), timed_report("after")
+    for run in (before, after):
+        targets = run.manifest["config"]["targets"]
+        if change != "later-idle" or run is after:
+            targets.append(dict(targets[0], name="peer", url=(
+                "http://other.example/v1" if change == "other-origin" else "http://localhost:8000/peer")))
+        if change in {"overlaps-changed", "changed-peer-payload"} or (
+                run is after and change in {"later-work", "earlier-work", "other-origin"}):
+            start = 150
+            if (change == "later-work" or change == "overlaps-changed" and run is before):
+                start = 201
+            elif change == "earlier-work":
+                start = 10
+            run.requests.append(run.requests[0].model_copy(update={
+                "id": f"{run.run_id}-peer", "target": "peer", "prefill": None,
+                "request_hash": "a" * 64 if change == "changed-peer-payload" and run is after else "b" * 64,
+                "dispatch_ms": start, "completed_ms": start + 20,
+            }))
+        record_request_counts(run)
+    if change == "later-preflight":
+        counts = after.observations["request_counts"]
+        for row in (counts, counts["targets"]["peer"]):
+            row.update(sent=row["sent"] + 1, budget_exempt=1, budget_exempt_by_reason={"preflight": 1})
+    elif change == "unknown-counts":
+        before.observations.pop("request_counts")
+    target = compare_baseline(after, before).baseline["targets"][0]
+    assert bool(target.get("request_timings")) is matched
+    if not matched:
+        assert target["request_timing_exclusions"] == {
+            "endpoint_traffic_unavailable" if change == "unknown-counts" else "endpoint_traffic_differs": 1,
+        }
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_prior_work_order_only_uses_established_serial_relationships(overlap):
+    before, after = timed_report("before"), timed_report("after")
+    for run in (before, after):
+        for index, prompt in enumerate(("a", "b") if run is before else ("b", "a")):
+            start = index * 20
+            run.requests.append(run.requests[0].model_copy(update={
+                "id": f"{run.run_id}-{prompt}", "prefill": None, "request_hash": prompt * 64,
+                "dispatch_ms": start, "completed_ms": start + (30 if overlap else 10),
+            }))
+        record_request_counts(run)
+    target, = compare_baseline(after, before).baseline["targets"]
+    assert bool(target.get("request_timings")) is overlap
+
+
+@pytest.mark.parametrize(("start", "finish", "unexpected_reason"), [
+    (150, 170, "endpoint_traffic_differs"),
+    (10, 25, "endpoint_traffic_differs"),
+    (510, None, None),
+    (150, None, "endpoint_traffic_unavailable"),
+])
+def test_peer_failures_and_incomplete_intervals_are_scoped(start, finish, unexpected_reason):
+    before, after = timed_report("before"), timed_report("after")
+    for run in (before, after):
+        run.requests.append(run.requests[0].model_copy(update={
+            "id": f"{run.run_id}-peer", "scenario": "warmup", "prefill": None,
+            "dispatch_ms": start, "completed_ms": finish if run is after else start + 20,
+            "http_status": 429 if run is after else 200,
+            "status": "failed" if run is after else "completed",
+        }))
+        record_request_counts(run)
+    target, = compare_baseline(after, before).baseline["targets"]
+    assert bool(target.get("request_timings")) is (unexpected_reason is None)
+    if unexpected_reason:
+        assert target["request_timing_exclusions"] == {unexpected_reason: 1}
+
+
+def test_changed_overlap_between_earlier_requests_prevents_match():
+    before, after = timed_report("before"), timed_report("after")
+    for run in (before, after):
+        for index, prompt in enumerate(("a", "b")):
+            start = 10 + index * 20
+            run.requests.append(run.requests[0].model_copy(update={
+                "id": f"{run.run_id}-{prompt}", "prefill": None, "request_hash": prompt * 64,
+                "dispatch_ms": start,
+                "completed_ms": 35 if run is after and index == 0 else start + 10,
+            }))
+        record_request_counts(run)
+    target, = compare_baseline(after, before).baseline["targets"]
+    assert "request_timings" not in target
+    assert target["request_timing_exclusions"] == {"endpoint_traffic_differs": 1}
+
+
+def test_evaluation_error_does_not_prevent_timing_match():
+    before, after = timed_report("before"), timed_report("after")
+    after.requests[0].evaluation_error = "Could not score the answer"
+    target, = compare_baseline(after, before).baseline["targets"]
+    assert target["request_timings"][0]["prefill_ms"]["delta"] == 0
+
+
+def test_client_timing_must_fit_within_the_request():
+    before, after = timed_report("before"), timed_report("after")
+    after.requests[0].first_output_ms = 999
+    target, = compare_baseline(after, before).baseline["targets"]
+    assert target["request_timings"][0]["prefill_ms"]["delta"] == 0
+    assert target["request_timings"][0]["first_output_ms"] is None
+
+
+@pytest.mark.parametrize("changed_plan", [False, True])
+def test_measurement_clock_is_independent_of_run_relative_readiness(changed_plan):
+    before, after = timed_report("before"), timed_report("after", latency=80)
+    before.requests[0].workload = {"request_sequence": 7, "ready_ms": 10}
+    after.requests[0].workload = {"request_sequence": 8 if changed_plan else 7, "ready_ms": 11}
+
+    target, = compare_baseline(after, before).baseline["targets"]
+    if changed_plan:
+        assert "request_timings" not in target
+        assert target["request_timing_exclusions"] == {"request_work_differs": 1}
+    else:
+        row, = target["request_timings"]
+        # The raw client first-answer timer remains independent of user wait.
+        assert row["first_output_ms"] == {"baseline": 50, "current": 40, "delta": -10}

@@ -67,7 +67,7 @@ from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, cond
 from giraffe.deployment import probe_context_windows, safe_config
 from giraffe.fixtures import load_custom_fixtures
 from giraffe.latency import load_observations
-from giraffe.models import ConfigDraft, CleanupCriteria, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker
+from giraffe.models import ConfigDraft, CleanupCriteria, Model, PrefillEvidence, RequestRecord, RunConfig, RunReport, ScaleDownMarker
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
@@ -1259,6 +1259,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
                                     "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
                                     "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
+                                if isinstance(record.get("prefill"), dict) and PrefillEvidence.request_is_eligible(
+                                        status=record.get("status"), http_status=record.get("http_status"),
+                                        identity=record.get("identity"), scenario=record.get("scenario")):
+                                    with contextlib.suppress(ValidationError):
+                                        timing = PrefillEvidence.model_validate(record["prefill"], strict=True)
+                                        request["prefill"] = timing.measurements()
                                 if type(value.get("sent")) is bool:
                                     request["sent"] = value["sent"]
                                 elif type(record.get("sent")) is bool:
