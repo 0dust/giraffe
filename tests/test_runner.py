@@ -1564,15 +1564,22 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followup_row(client, monkeypatch):
+def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followup_row(
+    client, monkeypatch, tmp_path,
+):
     """Issue #221: a valid but wrong short.copy reply, wrong in warm-up too, is the model's, not cancellation's."""
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+
     async def scenario():
         original = client.execute
+        paraphrase = "The fox jumped over a lazy dog."
 
         async def paraphrased_copy(self, spec, **kwargs):
             result = await original(self, spec, **kwargs)
             if spec.fixture_id == "short.copy.v2":
-                result.output = "The fox jumped over a lazy dog."
+                result.output = paraphrase
+                result.output_chars = len(paraphrase)
             return result
 
         async def verified_backend(run, target, client, fixtures):
@@ -1584,18 +1591,39 @@ def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followu
         monkeypatch.setattr(giraffe.backend_cancellation, "exercise", verified_backend)
         monkeypatch.setattr(client, "execute", paraphrased_copy)
         report = await runner.run_suite(config(
-            checks=["serving", "cancellation"], test_options={"cancellation": {"backend_verification": "required"}}))
-        assert any(r.scenario == "warm" and r.fixture_id == "short.copy.v2" for r in report.requests)
+            checks=["serving", "cancellation"], retention="none",
+            test_options={"cancellation": {"backend_verification": "required"}}))
+        assert [scenario for _, scenario in client.scenarios] == [
+            "initial", "warm", "warm", "stop_control", "limits", "limits",
+            "cancellation_baseline", "client_cancel", "cancellation_probe", "cancellation_probe", "client_deadline",
+        ]
+        copies = [r for r in report.requests if r.fixture_id == "short.copy.v2"]
+        assert [r.scenario for r in copies] == ["warm", "cancellation_probe"]
+        assert all(r.valid and r.score is False and r.output == paraphrase for r in copies)
         result = check(report, "cancellation")
+        assert result.status == "pass"
         outcomes = result.metrics["cancellation_results"]
+        assert outcomes["server_stopped"]["status"] == "pass"
         followup = outcomes["followup"]
-        assert result.status == "pass" and outcomes["server_stopped"]["status"] == "pass"
         assert followup["label"] == "Reply received, copy score failed"
         assert followup["copy_cause"] == "model" and followup["status"] == "pass"
-        assert followup["replies_received"] == followup["replies_attempted"] > 0
-        assert followup["copy_correct"] < followup["copy_scored"]
+        assert followup["replies_received"] == followup["replies_attempted"] == 2
+        assert (followup["copy_correct"], followup["copy_scored"]) == (1, 2)
+        followup_ids = [r.id for r in report.requests if r.scenario == "cancellation_probe"]
+        assert followup["evidence_ids"] == followup_ids
+        assert set(followup_ids) <= set(result.evidence_ids)
         assert result.summary.startswith("Server stopped: pass; follow-up answer: reply received, copy score failed.")
         assert "short.copy.v2" in result.detail and "also before any cancellation" in result.detail
+
+        path = write_report(report, tmp_path)
+        saved = load_report(path)
+        saved_result = check(saved, "cancellation")
+        assert saved_result.status == result.status
+        assert saved_result.evidence_ids == result.evidence_ids
+        assert saved_result.metrics["cancellation_results"] == outcomes
+        assert {r.id for r in saved.requests if r.scenario == "cancellation_probe"} == set(followup_ids)
+        assert all(not r.output for r in saved.requests)
+        assert paraphrase not in path.read_text()
 
     run_virtual(monkeypatch, scenario())
 
