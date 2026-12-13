@@ -3678,8 +3678,7 @@ def _public_timing_change(value, *, positive=False):
     before, after = change["baseline"], change["current"]
     if min(before, after) < 0 or (positive and min(before, after) == 0):
         return None
-    return change if math.isclose(change["delta"], after - before, rel_tol=1e-9,
-                                  abs_tol=WINDOW_TOLERANCE_MS) else None
+    return change if math.isclose(change["delta"], after - before, rel_tol=1e-9) else None
 
 
 def _public_request_timings(rows):

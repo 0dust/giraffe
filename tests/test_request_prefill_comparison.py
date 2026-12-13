@@ -345,6 +345,7 @@ def test_public_timings_project_saved_fields_before_api_and_html(tmp_path):
     target, = raw["baseline"]["targets"]
     rows = target["request_timings"]
     rows[7]["first_output_ms"] = {"baseline": 0, "current": 0.3, "delta": 0.30000000000004}
+    rows[7]["prefill_ms"] = {"baseline": 0.00004, "current": 0.00014, "delta": 0.00010}
     expected = [rows[0].copy(), {**rows[2], "first_output_ms": None}, rows[7].copy()]
     rows[0] = {**rows[0], "request_hash": "private-fingerprint", "prompt": "private-prompt",
                "prefill_ms": {**rows[0]["prefill_ms"], "private": "private-metric-context"}}
@@ -352,7 +353,7 @@ def test_public_timings_project_saved_fields_before_api_and_html(tmp_path):
     rows[2]["first_output_ms"]["delta"] = True
     rows[3]["fixture_id"] = {"text": "private-fixture"}
     rows[4]["scenario"] = "x" * (MAX_SANITIZE_STRING_CHARS + 1)
-    rows[5]["prefill_ms"]["delta"] = 999
+    rows[5]["prefill_ms"] = {**rows[7]["prefill_ms"], "delta": -0.00010}
     rows[6]["prefill_ms"] = {"baseline": 0, "current": 2.5, "delta": 2.5}
     rows.append({"prompt": "private-malformed-row"})
     target["request_timing_exclusions"] = {
