@@ -5,9 +5,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from . import reason_codes as rc, states
+from .check_verdicts import server_stop_only
 from .first_answer import (REASSESSMENT_KEY, REASSESSMENT_VERSION, first_answer_assessment_reason,
                            first_answer_inputs, first_answer_records, passing_blocker)
-from .models import INTERNAL_CHECK_NAMES, CheckResult, RequestRecord, RunConfig
+from .models import INTERNAL_CHECK_NAMES, CheckResult, Reason, RequestRecord, RunConfig
 from .request_outcome import preparation_failure_reason
 
 if TYPE_CHECKING:
@@ -22,6 +23,23 @@ def blocked_before_checks(config: RunConfig, summary: str) -> list[CheckResult]:
     for check in checks:
         rc.check_reasons(check, labelled=True)
     return checks
+
+
+def apply_cancellation_unfinished(status: str, summary: str, metrics: dict,
+                                  reasons: list[Reason]) -> tuple[str, str, list[Reason]]:
+    """Keep measured failures while routing missing observations to the run's stop guidance."""
+    sections = metrics["cancellation_results"]
+    cause = metrics["mechanism_cause"]
+    missing_first_followup = (cause == "not_exercised" and sections["client_cancelled"]["status"] == "pass"
+                              and sections["followup"]["reason"] == "not_run")
+    if status == "pass" or server_stop_only({"status": status, "cause": cause}):
+        metrics["reason_code"] = "unfinished"
+        return ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
+                rc.lead(rc.reason("unfinished"), reasons))
+    if status == "inconclusive" and (cause == "followup_not_run" or missing_first_followup):
+        metrics["reason_code"] = "unfinished"
+        reasons = rc.lead(rc.reason("unfinished"), reasons)
+    return status, summary, reasons
 
 
 def apply_preparation_blockers(checks: list[CheckResult], target_records: list[RequestRecord]) -> None:

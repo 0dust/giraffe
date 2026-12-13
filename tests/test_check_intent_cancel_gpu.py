@@ -10,18 +10,20 @@ import types
 import pytest
 
 from giraffe import runner, telemetry
-from giraffe.backend_cancellation import evaluate, exercise, server_stop_result
+from giraffe.backend_cancellation import backend_summary, evaluate, exercise, server_stop_result
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import RequestRecord, Target
 from giraffe.ollama_cancellation import evaluate_slot_reuse
 from tests.test_backend_cancellation import admissions, control
 from tests.test_gpu_reliability import snapshot
-from tests.test_runner import FakeClient, check, config
+from tests.test_runner import FakeClient, check, config, stop_verified
 
 
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    # These tests judge the client-side mechanism; server stop is verified for them.
+    stop_verified(monkeypatch)
     return FakeClient
 
 
@@ -281,11 +283,14 @@ def test_ollama_full_reference_cache_growth_after_cancel_fails(growth, status):
 
 async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkeypatch):
     from giraffe import ollama_cancellation
-    target = Target(name="local", url="http://localhost", model="tiny", metrics_profile="ollama")
+    target = Target(name="local", url="http://localhost", model="tiny", metrics_profile="ollama",
+                    deployment={"serving": {"parallelism": 1, "exclusive": True}})
     cfg = config(targets=[target], checks=["cancellation"], test_options={"cancellation": {
-        "backend_verification": "required", "server_log": "unused", "samples": 1}})
+        "server_log": "unused", "samples": 1}})
     rows = []
     class Tail:
+        has_more = False
+
         def __init__(self, *args):
             pass
 
@@ -296,7 +301,6 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     class Run:
         config = cfg
         observations = {"local": {}}
-        backend_cancellation_reasons = {}
         deadline = time.monotonic() + 2
         stop = asyncio.Event()
 
@@ -315,9 +319,9 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     run = Run()
     await exercise(run, target, None, builtin_fixtures(cfg))
     backend = run.observations["local"]["backend_cancellation"]
-    assert backend["status"] == "fail"
+    assert backend_summary(backend)["status"] == "fail"
     assert backend["probes"][0]["server_stop"]["status"] == "fail"
-    assert server_stop_result(backend)[0]["status"] == "fail"
+    assert server_stop_result(backend)["status"] == "fail"
 
 
 def test_vllm_scheduler_records_native_completion_count(monkeypatch, tmp_path):

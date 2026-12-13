@@ -14,7 +14,7 @@ import random
 from typing import Any
 
 from giraffe import states
-from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
+from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe, probe_runtime, server_request_bound
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
 from giraffe.gateway_access import configured_probe_count as configured_access_probe_count
@@ -34,6 +34,10 @@ from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
 def _target_count(row, target):
     return row.get("target_request_counts", {}).get(target, row["requests_per_target"])
+
+
+def _target_kind(row, target):
+    return row.get("target_kinds", {}).get(target, row["kind"])
 
 
 def _request_quotas(config):
@@ -866,8 +870,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 if name == "context":
                     specs = []
                     count = 1 + 2 * next(item["requests_per_target"] for item in rows if item["id"] == "context_first_batch")
-                elif name == "backend_cancellation":
-                    count = 3 * config.effective_check("cancellation")["samples"]
                 else:
                     unknown(target.name, row, None, options.request_timeout_seconds, None)
                     continue
@@ -1346,29 +1348,42 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         count = max(config.effective_check("json")["samples"], len(fixtures["json"]))
         add("json", count, f"{count} generated structured-answer requests.")
 
+    server_counts = {}
     if "cancellation" in selected:
-        recipe = {step.scenario: step for step in cancellation_recipe(config.effective_check("cancellation"), fixtures["limits"])}
+        options = config.effective_check("cancellation")
+        recipe = {step.scenario: step for step in cancellation_recipe(options, fixtures["limits"])}
         add("limits.stop_control", recipe["stop_control"].count, "One full-output control for stop-sequence enforcement.")
-        count = sum(step.count for step in recipe.values()
-                    if step.kind == "exact" and step.scenario != "stop_control")
+        count = sum(step.count for step in recipe.values() if step.scenario != "stop_control")
         add("cancellation", count, "Output/stop controls, a pre-cancellation baseline, a client cancellation, a client deadline self-test and follow-up health requests.")
-        if BACKEND_STEP in recipe:
-            add("backend_cancellation", None,
-                f"Runtime and local evidence availability determine whether up to {recipe[BACKEND_STEP].count} additional verification requests run.",
+        server_counts = {target.name: server_request_bound(options["samples"], probe_runtime(config, target))
+                         for target in config.targets}
+        if bound := max(server_counts.values()):
+            add(BACKEND_STEP, bound,
+                "Each probe sends a cancellation and a follow-up. Only Ollama also sends an uncancelled reference.",
                 kind="bounded", title="Backend cancellation verification")
+            if len(set(server_counts.values())) > 1:
+                rows[-1].update(target_request_counts=server_counts,
+                                target_kinds={name: "bounded" if count else "exact" for name, count in server_counts.items()})
     if "recovery" in selected:
         options = config.effective_check("recovery")
         later_reserves = recovery_later_reserves(config)
         minimum_recovery = 2 * options["samples"] + max(options["limits"]["min_samples"], options["concurrency"] * 2)
-        eligible = {target: int(quota is None or quota - sum(_target_count(row, target) or 0 for row in rows)
-                                > later_reserves[target][0] + minimum_recovery)
-                    for target, quota in quotas.items()}
+        # The server-stop row is an upper bound decided at run time; like main's unplanned row it does not
+        # reduce warm-up eligibility, only makes the warm-up kind uncertain for targets it may reach.
+        warmup_threshold = {target: later_reserves[target][0] + minimum_recovery + sum(
+            _target_count(row, target) or 0 for row in rows if row["id"] != BACKEND_STEP) for target in quotas}
+        eligible = {target: int(quota is None or quota > warmup_threshold[target]) for target, quota in quotas.items()}
         different_eligibility = len(set(eligible.values())) > 1
-        uncertain = config.max_requests is not None and (any(row["kind"] != "exact" for row in rows) or different_eligibility)
+        # Per target: only earlier rows that may send it an unknown number of requests make its warm-up uncertain.
+        kinds = {target: "bounded" if any(eligible.values()) and config.max_requests is not None and (different_eligibility or any(
+                     _target_kind(row, target) != "exact" and _target_count(row, target) != 0 for row in rows)) else "exact"
+                 for target in quotas}
         add("recovery_prime", max(eligible.values()), "One baseline warm-up when remaining target/run budget exceeds later fixed work, both probe batches and the minimum load batch.",
-            kind="bounded" if any(eligible.values()) and uncertain else "exact", title="Recovery baseline warm-up")
+            kind="bounded" if "bounded" in kinds.values() else "exact", title="Recovery baseline warm-up")
         if different_eligibility:
             rows[-1]["target_request_counts"] = eligible
+        if len(set(kinds.values())) > 1:
+            rows[-1]["target_kinds"] = kinds
         add("recovery_baseline", options["samples"], "Matched quiet controls before sustained load.")
         add("recovery", options["samples"], "Fixed follow-up health requests after sustained load.")
         if options["sustained_seconds"] > 0:
@@ -1586,11 +1601,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if config.overlap_models and target_count > 1:
         warnings.append("Models run at the same time and share Max concurrency. Their actual overlap depends on when request slots become free.")
     known_counts, planned_counts, counted = {}, {}, {}
-    unknown = any(row["requests_per_target"] is None and not row.get("target_request_counts") for row in rows)
+    unknown = any(_target_count(row, target) is None for row in rows for target in quotas)
     for target in quotas:
         counts = [_target_count(row, target) for row in rows]
         known_counts[target] = sum(row.get("known_scheduled_requests", count or 0
-                                           if row["kind"] == "exact" else 0)
+                                           if _target_kind(row, target) == "exact" else 0)
                                    for row, count in zip(rows, counts))
         if not unknown:
             planned_counts[target] = sum(counts)
@@ -1603,7 +1618,8 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     planned = next(iter(planned_counts.values())) if len(set(planned_counts.values())) == 1 else None
     planned_total = sum(planned_counts.values()) if planned_counts else None
     estimated = any(row["kind"] == "estimate" for row in rows)
-    kind = "bounded" if unknown or any(row["kind"] == "bounded" for row in rows) else "estimate" if estimated else "exact"
+    kind = ("bounded" if unknown or any(_target_kind(row, target) == "bounded" for row in rows for target in quotas)
+            else "estimate" if estimated else "exact")
     adaptive_estimates = {}
     if config.max_requests is not None and "recovery" in selected and config.effective_check("recovery")["sustained_seconds"] > 0:
         adaptive_estimates["sustained"] = max(config.effective_check("recovery")["limits"]["min_samples"],
@@ -1645,13 +1661,12 @@ def _count_state(config: RunConfig | ConfigDraft, *,
 
     exact_limit = required_cap(planned_counts) if kind == "exact" else None
     coverage_counts = planned_counts if exact_limit is not None else known_counts
-    if load_plan:
-        # Calibration has a finite attempt allowance. A suggested budget must
-        # cover that allowance as well as scheduled work.
+    if load_plan or any(server_counts.values()):
+        # A suggested budget must include finite probe and calibration allowances, even when
+        # adaptive traffic elsewhere in the run makes the full request count unknown.
         calibration = sum(row["requests_per_target"] or 0 for row in rows if row["id"] == "load_calibration")
-        coverage_counts = {target: math.ceil(planned_counts[target] if planned_counts else count + calibration)
+        coverage_counts = {target: math.ceil(planned_counts.get(target, count + calibration + server_counts.get(target, 0)))
                            for target, count in known_counts.items()}
-    required = required_cap(coverage_counts)
 
     compatibility_quotas, compatibility_attempts = {}, {}
     gateway_rows = [row for row in rows if row["id"] in SHARED_BASELINE_EXCLUDED_WORKLOADS]
@@ -1674,9 +1689,15 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 if quota is not None:
                     compatibility_attempts[target.name] = min(MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS,
                                                               max(0, quota - compatibility_floor))
-    compatibility_limit = required_cap(coverage_counts | compatibility_quotas) if compatibility_quotas else None
-    attribution_limit = compatibility_limit if any(attribution_counts[target] for target in compatibility_quotas) else None
-    required = max(required, compatibility_limit or 0)
+    suggested_counts = coverage_counts | compatibility_quotas
+    if "recovery" in selected and any(server_counts.values()):
+        # The new quota can enable a previously omitted warm-up. Include gateway retries
+        # before checking the threshold, even when sustained traffic has no fixed count.
+        for target, count in suggested_counts.items():
+            if not eligible[target] and count > warmup_threshold[target]:
+                suggested_counts[target] += 1
+    required = required_cap(suggested_counts)
+    attribution_limit = required if any(attribution_counts[target] for target in compatibility_quotas) else None
 
     request_warnings = []
     affected_targets = []
@@ -1684,7 +1705,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         if quota is None:
             continue
         compatibility_risk = compatibility_quotas.get(target, 0) > quota
-        if known_counts[target] > quota or planned_counts.get(target, 0) > quota or compatibility_risk:
+        if known_counts[target] + server_counts.get(target, 0) > quota or planned_counts.get(target, 0) > quota or compatibility_risk:
             elapsed, cut, fixed_cut = 0, [], False
             affected_targets.append((target, quota))
             for row in rows:
@@ -1718,7 +1739,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 "actions": [{"label": f"Use {required:,} total requests", "field": "max_requests", "value": required},
                             *edits]})
             warnings.append(message)
-        if (unknown or kind != "exact") and config.max_requests < 20 * estimated_total:
+        # Server probes and the warm-up they can displace have finite allowances.
+        finite = {BACKEND_STEP, "recovery_prime"} if server_counts.get(target) else set()
+        target_open = any(_target_count(row, target) != 0 and (_target_count(row, target) is None or _target_kind(row, target) != "exact")
+                          for row in rows if row["id"] not in finite)
+        if target_open and config.max_requests < 20 * estimated_total:
             message = f"{target}: duration-based or adaptive traffic can exhaust the request budget and leave checks unfinished."
             request_warnings.append({"kind": "adaptive_risk", "fields": ["max_requests"], "msg": message})
             warnings.append(message)
@@ -1751,6 +1776,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
             "planned_total": planned_total, "planned_counts": planned_counts, "known_counts": known_counts,
             "known": known, "known_total": known_total, "estimated_total": estimated_total,
             "adaptive_estimates": adaptive_estimates, "exact_limit": exact_limit,
+            "suggested_limit": required if affected_targets and any(server_counts.values()) else None,
             "attribution_limit": attribution_limit, "quotas": quotas, "evaluator": evaluator,
             "request_count_label": request_count_label, "pack_selected": pack_selected,
             "minimum_reserved": known + (minimum_reservation(config.load_test) if load_plan else 0)}
@@ -1768,6 +1794,7 @@ def count_plan(config: RunConfig | ConfigDraft, *,
             **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
             "minimum_reserved_per_target": state["minimum_reserved"],
             "required_request_limit": state["exact_limit"],
+            **({"suggested_request_limit": state["suggested_limit"]} if state["suggested_limit"] else {}),
             "conservative_requests_per_target": state["estimated_total"],
             "adaptive_estimates": state["adaptive_estimates"],
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {})}
@@ -1847,5 +1874,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "request_warnings": request_warnings, "request_limit": config.max_requests, "memory_limit_bytes": config.max_memory_mb * 1024**2,
             "memory_limit_label": "Maximum memory (RAM growth during this run)",
             "required_request_limit": exact_limit,
+            **({"suggested_request_limit": state["suggested_limit"]} if state["suggested_limit"] else {}),
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {}),
             "target_quotas": quotas, "rows": rows, "evaluator": evaluator, "warnings": warnings}
