@@ -899,6 +899,18 @@ def test_cancellation_mechanism_reasons(monkeypatch, client, change, code, param
     assert_reasons(suite(monkeypatch, client, "cancellation", change), code, sentence=sentence, **params)
 
 
+def test_cancellation_reports_both_output_cap_and_ignored_stop(monkeypatch, client):
+    def change(spec, result):
+        reply("limits.output_cap.v1", output_tokens=9)(spec, result)
+        reply("limits.stop.v1", output="blue [END] green")(spec, result)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "fail"
+    assert_reasons(check, "output_cap_exceeded",
+                   sentence="Cancellation failed: the server exceeded the requested output cap; "
+                            "the server did not stop at the configured stop sequence.")
+    assert check.reasons == [rc.reason("output_cap_exceeded"), rc.reason("stop_ignored")]
+
+
 def _without_followups(monkeypatch):
     checks = runner._checks
 
@@ -1041,6 +1053,19 @@ def test_recovery_sustained_errors(monkeypatch, client):
     check = suite(monkeypatch, client, "recovery", reply("sustained", **FAILED))
     assert_reasons(check, "error_rate_exceeded", phase="sustained",
                    sentence="sustained traffic had more request errors than allowed")
+
+
+def test_recovery_reports_both_baseline_and_sustained_errors(monkeypatch, client):
+    def change(spec, result):
+        reply("recovery_baseline", **FAILED)(spec, result)
+        reply("sustained", **FAILED)(spec, result)
+    check = suite(monkeypatch, client, "recovery", change)
+    assert check.status == "fail"
+    assert_reasons(check, "requests_failed", phase="baseline",
+                   sentence="Recovery after load failed: light-load baseline requests failed before sustained traffic; "
+                            "sustained traffic had more request errors than allowed.")
+    assert check.reasons == [rc.reason("requests_failed", phase="baseline"),
+                             rc.reason("error_rate_exceeded", phase="sustained")]
 
 
 def test_recovery_unverified_reasons(monkeypatch, client):

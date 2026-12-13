@@ -1031,6 +1031,9 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "unexercised": ["client_disconnect", "followup"]}]
     assert snapshot["context_preparation_unavailable"][3] == {"calibration_code": [
         "context_window_exceeded", "input_sizing_unavailable"]}
+    assert snapshot["baseline_regression"] == [["fail"], {
+        "metric_regressions": "int", "load_regressions": "int", "uncompared_reason_codes": "list[str]"},
+        {"baseline_run_id": "str"}, {"uncompared_reason_codes": "BASELINE_REASON_CODES"}]
     assert snapshot["baseline_nothing_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "load_reason_code": ["no_accepted_baseline"],
         "missing_checks": "models.CHECK_NAMES"}
@@ -1441,6 +1444,28 @@ def test_baseline_regression_reason(baseline_reports):
     assert_reasons(check, "baseline_regression", sentence="material metric regression(s) against baseline.",
                    load_regressions=0, baseline_run_id="baseline", uncompared_reason_codes=[])
     assert check.reasons[0].params["metric_regressions"] == check.metrics["regressions"] > 0
+
+
+@pytest.mark.parametrize("length", [256, 257, 10_000])
+def test_baseline_regression_keeps_the_full_imported_id_outside_bounded_params(length):
+    from giraffe.models import RunReport
+    from giraffe.reporting import compare_baseline
+    from tests.test_reporting import baseline_check, make_report
+    run_id = "b" * length
+    previous = RunReport.model_validate_json(make_report(run_id, count=5).model_dump_json())
+    result = compare_baseline(make_report(count=5, latency=500), previous)
+    check = baseline_check(result)
+    assert check.status == "fail"
+    assert check.metrics["baseline_run_id"] == result.baseline["run_id"] == run_id
+    regressions = check.metrics["regressions"]
+    assert regressions > 0
+    assert check.summary == f"{regressions} material metric regression(s) against {run_id}."
+    assert_reasons(check, "baseline_regression", sentence="material metric regression(s) against",
+                   metric_regressions=regressions, load_regressions=0, uncompared_reason_codes=[])
+    if length <= rc.MAX_REASON_STR_CHARS:
+        assert check.reasons[0].params["baseline_run_id"] == run_id
+    else:
+        assert "baseline_run_id" not in check.reasons[0].params
 
 
 def test_baseline_nothing_comparable_reason_lists_the_baseline_codes(baseline_reports):
