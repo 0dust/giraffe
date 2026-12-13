@@ -1118,6 +1118,73 @@ def test_active_request_finishes_inside_allowance_without_cancellation(monkeypat
     run_load_virtual(monkeypatch, virtual_body())
 
 
+@pytest.mark.parametrize("pattern", ["concurrent", "constant"])
+def test_load_observation_ends_with_drain_transition(monkeypatch, pattern):
+    from giraffe.traffic import ScheduleObservation
+
+    finish = ScheduleObservation.finish
+
+    def finish_with_delay(self, when):
+        finish(self, when)
+        # Bookkeeping after drain should not extend the measurement window.
+        asyncio.get_running_loop().now += .025
+
+    monkeypatch.setattr(ScheduleObservation, "finish", finish_with_delay)
+
+    async def virtual_body():
+        c = config()
+        c.load_test.patterns.concurrent.enabled = pattern == "concurrent"
+        c.load_test.patterns.constant.enabled = pattern == "constant"
+        c.load_test.patterns.rates = [1]
+        run, client = _Run(c, None, None), Client((1.1,))
+        obs = await execute(run, c.targets[0], client)
+        point, = obs["points"]
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        assert len(client.started) == len(client.finished) == 1
+        assert point["delivered_window_seconds"] == pytest.approx(1)
+        assert point["observation_seconds"] == pytest.approx(
+            (drain["end_ms"] - sending["start_ms"]) / 1000
+        )
+        assert point["drain_seconds"] == pytest.approx(
+            (drain["end_ms"] - drain["start_ms"]) / 1000
+        )
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+@pytest.mark.parametrize("run_deadline", [None, .75])
+def test_late_load_arrival_wakeup_records_the_sending_cutoff(monkeypatch, run_deadline):
+    from giraffe.load_test import arrival_window
+
+    async def virtual_body():
+        c = config()
+        c.load_test.patterns.concurrent.enabled = False
+        c.load_test.patterns.constant.enabled = True
+        c.load_test.patterns.rates = [1]
+        if run_deadline is not None:
+            c.max_duration_seconds = run_deadline
+        run, client = _Run(c, None, None), Client((.1,))
+        t, = c.targets
+        point, = load_points(c.load_test)
+        loop = asyncio.get_running_loop()
+
+        def stall_scheduler():
+            loop.now += 1
+
+        loop.call_later(.25, stall_scheduler)
+        calibration = {("short", "short_answer"): {"filler_chars": 400}}
+        records = await arrival_window(run, t, client, c.load_test, point, calibration)
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        assert len(records) == len(client.started) == 1
+        assert point["cut_short"] == (run_deadline is not None)
+        assert point["delivered_window_seconds"] == pytest.approx(run_deadline or 1)
+        assert point["sending_end_ms"] == pytest.approx(sending["end_ms"])
+        assert drain["start_ms"] == sending["end_ms"]
+        assert point["observation_seconds"] == pytest.approx(1.25)
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
 def test_defaults_follow_mock_except_the_smaller_default_schedule():
     c = RunConfig(targets=[TARGET], checks=["load"])
     cfg = c.load_test
@@ -1175,6 +1242,46 @@ def test_repeated_cancellation_preserves_partial_window_records_and_slots(monkey
         assert drain["start_ms"] == sending["end_ms"]
         assert drain["end_ms"] >= drain["start_ms"]
         assert drain["intended_concurrency"] == 0
+        assert run.slots.qsize() == run.slots.maxsize
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+def test_cancelling_concurrent_load_during_drain_preserves_sending_end(monkeypatch):
+    from giraffe.load_test import concurrent_window
+    from giraffe.traffic import ScheduleObservation
+
+    async def virtual_body():
+        drain_started = asyncio.Event()
+        begin_drain = ScheduleObservation.begin_drain
+
+        def notify_drain(self, when):
+            begin_drain(self, when)
+            drain_started.set()
+
+        monkeypatch.setattr(ScheduleObservation, "begin_drain", notify_drain)
+        c = config()
+        run, client = _Run(c, None, None), Client((.2,))
+        t, = c.targets
+        point, = load_points(c.load_test)
+        point.update(request_allowance=1, budget_start=0)
+        calibration = {("short", "short_answer"): {"filler_chars": 400}}
+        task = asyncio.create_task(concurrent_window(run, t, client, c.load_test, point, calibration))
+        await drain_started.wait()
+        await asyncio.sleep(.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        window, = point["measurement_windows"]
+        assert len(client.started) == 1
+        assert window["cut_short"]
+        assert window["window_reason"] == "execution cancelled"
+        assert window["sending_end_ms"] == sending["end_ms"] == drain["start_ms"]
+        assert window["drain_seconds"] == pytest.approx(
+            (drain["end_ms"] - drain["start_ms"]) / 1000
+        )
         assert run.slots.qsize() == run.slots.maxsize
 
     run_load_virtual(monkeypatch, virtual_body())

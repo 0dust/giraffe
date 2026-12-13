@@ -954,7 +954,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
             await asyncio.wait(tasks, timeout=min(0.02, max(0, finish_end - clock.monotonic())),
                                return_when=asyncio.FIRST_EXCEPTION)
     except asyncio.CancelledError as exc:
-        sending_end = min(sending_cutoff, clock.monotonic())
+        if sending_end is None:
+            sending_end = min(sending_cutoff, clock.monotonic())
         reason = run.stop_reason(target.name) or "execution cancelled"
         cancelled = exc
     except Exception as exc:
@@ -979,7 +980,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         for outcome in cleanup.result():
             if failure is None and isinstance(outcome, BaseException) and not isinstance(outcome, asyncio.CancelledError):
                 failure = outcome
-        intent.finish(clock.monotonic())
+        finished_at = clock.monotonic()
+        intent.finish(finished_at)
     if failure is not None:
         reason = "internal load worker error"
         point.update(not_run=False, execution_error=(
@@ -988,7 +990,6 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         # failure; include those records even though send() did not return.
         records = [record for record in run.records if record.target == target.name
                    and record.scenario == scenario]
-    now = clock.monotonic()
     # Transport cancellation provenance includes designed stops as well as run stops.
     if any(r.status == "cancelled" for r in records) and reason in {
         None, "time limit reached", states.STOP_MAX_DURATION
@@ -1016,8 +1017,8 @@ async def concurrent_window(run, target, client, settings, point, calibration, *
         "sending_start_ms": (begin - run.start) * 1000,
         "sending_end_ms": (sending_end - run.start) * 1000,
         "delivered_window_seconds": max(0, sending_end - begin),
-        "observation_seconds": now - begin,
-        "drain_seconds": max(0, now - sending_end),
+        "observation_seconds": finished_at - begin,
+        "drain_seconds": max(0, finished_at - sending_end),
         "cut_short": sending_end + 1e-6 < end or (extended and dispatched < minimum),
         "window_reason": reason,
         "triggered": triggered,

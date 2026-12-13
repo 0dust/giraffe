@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from giraffe import load_test, runner
+from giraffe.load_observations import WINDOW_TOLERANCE_MS, observe_load
 from giraffe.models import RunConfig, RunReport
 from giraffe.performance import _identities, build_performance, concurrency_series
 from giraffe.request_outcome import request_outcome
@@ -385,10 +386,29 @@ def test_executor_rows_hold_every_stage_invariant(monkeypatch, row):
         assert drain["kind"] == "drain" and drain["start_ms"] < drain["end_ms"] == 2900, drain
         stage = next(s for s in stages if len(rows) - 1 in s["schedule_indices"])
         records = {r.id: r for r in value.requests}
-        assert any(r.status == "cancelled" for r in records.values() if str(stage["stage_id"]) in _identities([r])), "cut mid-drain"
+        population = [record for record in records.values() if str(stage["stage_id"]) in _identities([record])]
+        assert any(record.status == "cancelled" for record in population), "cut mid-drain"
+        completed = sum(request_outcome(record) == "ok" for record in population)
+        assert _value(_summary(value, stage["id"]), "request_throughput")[0] == pytest.approx(
+            completed / stage["duration_s"]
+        )
     if row.startswith("6"):
         # The interference skip is explicit: both phases are interference stages.
         assert set(outcomes.values()) == {"load: interference phase"}, outcomes
+        check, = (check for check in value.checks if check.id == "load")
+        point, = check.metrics["points"]
+        short, = (group for group in point["groups"] if group["shape"] == "short_short")
+        # The saved point's correct work includes baseline and probe responses.
+        assert short["correct_work_meeting_limits"] == 400
+        probe, = (stage for stage in stages if stage["stage_id"] == f"{point['id']}.probe"
+                  and "role=short_stream" in stage["cohort_id"])
+        metrics = _summary(value, probe["id"])["metrics"]
+        assert metrics["completed"]["value"] == 200
+        assert metrics["request_throughput"]["value"] == pytest.approx(200 / probe["duration_s"])
+        goodput = metrics["goodput"]
+        assert goodput["value"] is None
+        assert goodput["state"] == "insufficient_evidence"
+        assert "whole interference point" in goodput["reason"]
     if row.startswith(("7", "11")):
         # The P3 case: activation steps share one drain and are one stage.
         stage, = [s for s in stages if len(s["schedule_indices"]) > 1]
@@ -479,8 +499,43 @@ def test_row_13_open_live_sending_row_still_draws_its_band():
     snapshot = _live(_hand(records, rows), 700)
     assert snapshot.observations["targets"][snapshot.requests[0].target]["schedule_transitions"][0]["end_ms"] is None
     stage, = _stages(snapshot)
-    bands = _summary(snapshot, stage["id"])["schedule_intervals"]
+    summary = _summary(snapshot, stage["id"])
+    bands = summary["schedule_intervals"]
     assert len(bands) == 1 and bands[0]["end_elapsed_s"] > bands[0]["elapsed_s"], bands
+    assert _value(summary, "request_throughput")[0] == pytest.approx(1 / stage["duration_s"])
+
+
+@pytest.mark.parametrize(("snapshot_at", "open_kind", "completions", "duration"), [
+    (.7, "arrival_rate", 2, .65),
+    (1.1, "drain", 4, 1.05),
+])
+def test_live_load_stage_displays_measured_rates_with_an_unfinished_point(
+    monkeypatch, snapshot_at, open_kind, completions, duration,
+):
+    config = _load_config({"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [5]})
+    monkeypatch.setattr(FakeClient, "delay", .45)
+
+    async def scenario():
+        run, target = runner._Run(config, None, None), config.targets[0]
+        task = asyncio.create_task(load_test.execute(run, target, FakeClient(target, config)))
+        try:
+            await asyncio.sleep(snapshot_at)
+            assert not task.done()
+            snapshot = _assembled(run, config)
+            observation = snapshot.observations["targets"][target.name]
+            point, = observation["load_test"]["points"]
+            assert point["not_run"] and point["observation_seconds"] == 0
+            row = observation["schedule_transitions"][-1]
+            assert row["kind"] == open_kind and row["end_ms"] is None
+            stage, = _stages(snapshot)
+            summary = _summary(snapshot, stage["id"])
+            assert stage["duration_s"] == pytest.approx(duration)
+            assert _value(summary, "request_throughput") == (pytest.approx(completions / duration), completions)
+            assert summary["metrics"]["request_throughput"]["state"] == "measured"
+        finally:
+            await task
+
+    run_load_virtual(monkeypatch, scenario())
 
 
 def test_row_14_zero_length_named_sending_row_is_a_stage():
@@ -512,6 +567,93 @@ def test_row_15_stage_ends_at_its_drain_after_the_last_completion():
 
 def _summary(value, window_id):
     return build_performance(value, window=window_id)["targets"][0]["summaries"][window_id]
+
+
+@pytest.mark.parametrize("fault", [
+    None, "missing completion", "arrival clock", "late completion", "saved drain", "schedule drain", "missing drain",
+])
+def test_saved_load_stage_reconciles_its_rates_with_the_observation_window(monkeypatch, tmp_path, fault):
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+
+    config = _load_config({"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [5, 10]})
+    report = _suite(monkeypatch, config, load=True, delay=.45)
+    check, = (check for check in report.checks if check.id == "load")
+    first_point, second_point = check.metrics["points"]
+    member = next(row for row in report.requests if row.id == first_point["request_ids"][0])
+    assert member.arrival_elapsed_ms == pytest.approx(member.elapsed_ms + member.dispatch_lag_ms)
+    if fault == "missing completion":
+        assert member.completed_ms is not None
+        member.completed_ms = None
+    elif fault == "arrival clock":
+        # This request still ends inside the observation window. Its two clocks disagree.
+        member.arrival_elapsed_ms += 10
+    elif fault == "late completion":
+        member.completed_ms = first_point["sending_start_ms"] + first_point["observation_seconds"] * 1000 + 10
+    elif fault == "saved drain":
+        first_point["drain_seconds"] += .01
+    elif fault in ("schedule drain", "missing drain"):
+        rows = report.observations["targets"][check.target]["schedule_transitions"]
+        drain_row, = (row for row in rows if row["stage_id"] == first_point["id"] + ".drain")
+        if fault == "schedule drain":
+            drain_row["end_ms"] += 10
+        else:
+            rows.remove(drain_row)
+            first_point["drain_seconds"] += .01
+            first_point["observation_seconds"] += .01
+    saved = load_report(write_report(report, tmp_path / "run"))
+
+    target = build_performance(saved)["targets"][0]
+    first, second = [window for window in target["windows"] if window["kind"] == "stage"]
+    assert first["cohort_id"] == second["cohort_id"]
+    if fault == "missing completion":
+        full, = [window for window in target["windows"] if window["kind"] == "full"]
+        # The Full view needs an absolute completion timestamp to select work.
+        rate = _value(_summary(saved, full["id"]), "request_throughput")[0]
+        assert rate == pytest.approx(14 / full["duration_s"])
+    for stage, point, count, drain in ((first, first_point, 5, .25), (second, second_point, 10, .35)):
+        observation = observe_load(saved, target=check.target, point_id=point["id"])
+        assert stage["sending_s"] == pytest.approx(1)
+        assert stage["drain_s"] == pytest.approx(drain + (.01 if stage is first and fault == "schedule drain" else 0))
+        summary = _summary(saved, stage["id"])
+        metrics = summary["metrics"]
+        assert stage["request_count"] == observation["counts"]["completed"] == count
+        assert metrics["attempted"]["value"] == metrics["completed"]["value"] == count
+        assert metrics["drops"]["value"][0]["dispatched"] == count
+        assert {target["request_series"][index]["request_id"] for index in summary["request_row_indices"]} == set(point["request_ids"])
+
+        consistent = stage is second or fault in (None, "missing completion")
+        point_consistent = consistent or fault in ("schedule drain", "missing drain")
+        assert observation["window"]["consistent"] is point_consistent
+        if consistent:
+            rates = observation["rates"]
+            assert metrics["dispatch_rate"]["value"] == pytest.approx(count)
+            assert metrics["request_throughput"]["value"] == pytest.approx(count / (1 + drain))
+            assert metrics["request_throughput"]["value"] == pytest.approx(rates["completed_requests_per_second"])
+            assert metrics["output_throughput"]["value"] == pytest.approx(rates["aggregate_output_tokens_per_second"])
+            assert metrics["request_throughput"]["sample_count"] == metrics["output_throughput"]["sample_count"] == count
+            assert rates["correct_work_per_second"] == pytest.approx(count / (1 + drain))
+            assert metrics["goodput"]["value"] == pytest.approx(rates["correct_work_per_second"])
+            assert metrics["highest_acceptable_rate"]["value"] == point["rate"]
+            if stage is first and fault == "missing completion":
+                for key in ("average_concurrency", "peak_concurrency", "output_per_in_flight", "total_per_in_flight"):
+                    assert _value(summary, key) == (None, 0), key
+                    assert metrics[key]["state"] == "insufficient_evidence", key
+                    assert metrics[key]["reason"], key
+            else:
+                assert metrics["average_concurrency"]["value"] > 0
+                assert metrics["output_per_in_flight"]["value"] > 0
+                if stage is second and fault in (None, "missing completion"):
+                    assert metrics["average_concurrency"]["value"] == pytest.approx(3.7)
+                    assert metrics["peak_concurrency"]["value"] == 5
+        else:
+            if not point_consistent:
+                assert observation["rates"]["completed_requests_per_second"] is None
+            for key in ("dispatch_rate", *THROUGHPUTS, "output_per_in_flight", "total_per_in_flight",
+                        "goodput", "highest_acceptable_rate"):
+                assert metrics[key]["value"] is None, key
+                assert metrics[key]["state"] == "insufficient_evidence", key
+                assert metrics[key]["reason"], key
 
 
 def _close_rates(monkeypatch, *, max_completion_ms=1000):
@@ -675,9 +817,8 @@ def test_per_in_flight_without_a_value_reports_no_samples():
         assert metrics["output_per_in_flight"]["sample_count"] == 2, window["id"]
 
 
-@pytest.mark.parametrize(("gap", "paired"), [(1, True), (1.5, False)])
-def test_drain_pairs_only_within_one_millisecond_of_the_sending_end(gap, paired):
-    # T2: a drain starting 1.5 ms after the sending end is not this stage's drain.
+@pytest.mark.parametrize(("gap", "paired"), [(WINDOW_TOLERANCE_MS / 2, True), (WINDOW_TOLERANCE_MS * 2, False)])
+def test_drain_pairs_only_within_the_observation_window_tolerance(gap, paired):
     records = [_load_record("a", 0, 600), _load_record("b", 300, 1200)]
     value = _hand(records, [_row(POINT, "concurrency", 0, 1000), _row(POINT + ".drain", "drain", 1000 + gap, 1500)])
     stage, = _stages(value)

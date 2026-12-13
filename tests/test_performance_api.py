@@ -182,10 +182,35 @@ def test_compact_request_rows_preserve_false_and_zero_measurements():
 
 
 @pytest.mark.asyncio
-async def test_saved_report_window_catalog_is_rebuilt_from_its_requests(tmp_path):
-    # Issue 195: reports saved before stages ran through their own drain listed
-    # separate Drain windows. The catalog is derived, so it is rebuilt on load.
+async def test_current_saved_performance_names_are_refreshed_only_in_display(tmp_path):
+    from tests.test_performance import record, report
+
+    config = {'targets': [{'name': 't', 'url': 'http://localhost/v1', 'model': 'test'}]}
+    path = write_report(report([record(str(index)) for index in range(6)], config=config), tmp_path / 'saved')
+    raw = json.loads(path.read_text())
+    saved = raw['performance']['targets'][0]
+    window_id = saved['default_window']
+    saved['cohorts'][0]['label'] = 'Generation speed'
+    saved['windows'][0]['workload_label'] = 'Generation speed'
+    saved['summaries'][window_id]['window']['workload_label'] = 'Generation speed'
+    saved['summaries'][window_id]['metrics']['request_throughput']['value'] = 3.25
+    original = json.dumps(raw)
+    path.write_text(original)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url='http://localhost') as client:
+        response = await client.get('/api/runs/saved')
+        assert response.status_code == 200
+        target = response.json()['report']['performance']['targets'][0]
+        assert target['cohorts'][0]['label'] == 'Generation'
+        summary = target['summaries'][window_id]
+        assert summary['window']['workload_label'] == 'Generation'
+        assert summary['metrics']['request_throughput']['value'] == 3.25
+    assert path.read_text() == original
+
+
+@pytest.mark.asyncio
+async def test_stale_saved_report_window_catalog_is_rebuilt_from_its_requests(tmp_path):
     from giraffe.cli import load_report
+    from giraffe.performance import PERFORMANCE_SCHEMA
     from giraffe.report_export import performance_selections
     from tests.test_performance import LOAD_COHORT, load_record, point, staged
 
@@ -195,13 +220,19 @@ async def test_saved_report_window_catalog_is_rebuilt_from_its_requests(tmp_path
     stage_id, full_id = f'stage:0:{LOAD_COHORT}', f'full:{LOAD_COHORT}'
     path = write_report(report, tmp_path / 'saved')
     raw = json.loads(path.read_text())
+    # Performance schema 2 listed Drain as its own window.
+    raw['performance']['performance_schema'] = 2
     windows = raw['performance']['targets'][0]['windows']
     stage = next(window for window in windows if window['kind'] == 'stage')
     windows[:] = [window for window in windows if window['kind'] == 'full'] + [
         dict(stage, end_ms=500, label='C2'), dict(stage, id=f'stage:1:{LOAD_COHORT}', label='Drain', start_ms=500, end_ms=1000)]
     path.write_text(json.dumps(raw))
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url='http://localhost') as client:
-        target = (await client.get('/api/runs/saved')).json()['report']['performance']['targets'][0]
+        response = await client.get('/api/runs/saved')
+        assert response.status_code == 200
+        performance = response.json()['report']['performance']
+        assert performance['performance_schema'] == PERFORMANCE_SCHEMA
+        target = performance['targets'][0]
         assert [(window['id'], window['end_ms']) for window in target['windows'] if window['kind'] == 'stage'] == [(stage_id, 1000)]
         selected = await client.get('/api/runs/saved/performance', params={'window': stage_id})
         assert selected.status_code == 200
