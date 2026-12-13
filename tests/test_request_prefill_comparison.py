@@ -5,8 +5,10 @@ import pytest
 from giraffe.cli import load_report
 from giraffe.models import PrefillEvidence
 from giraffe.reporting import compare_baseline, write_report
+from giraffe.run_wire import api_report
 from giraffe.runner import run_suite
 from tests.sim_endpoint import SimEndpoint
+from tests.test_host_memory import GIB, _record as host_memory_record
 from tests.test_load_observations import record_request_counts
 from tests.test_reporting import make_report
 from tests.test_workloads import config
@@ -297,3 +299,34 @@ def test_measurement_clock_is_independent_of_run_relative_readiness(changed_plan
         row, = target["request_timings"]
         # The raw client first-answer timer remains independent of user wait.
         assert row["first_output_ms"] == {"baseline": 50, "current": 40, "delta": -10}
+
+
+@pytest.mark.parametrize(("latency", "verdict"), [(80, "pass"), (300, "fail")])
+def test_request_timings_and_host_memory_keep_independent_baseline_evidence(latency, verdict):
+    before = timed_report("before", count=8)
+    after = timed_report("after", latency=latency, count=8)
+    for report, ram in ((before, 21 * GIB), (after, 18 * GIB)):
+        report.observations["targets"] = {"local": {"host_memory": host_memory_record(ram, 2 * GIB)}}
+
+    record = after.requests[0]
+    record.prefill.duration_ms = 8.25
+    measured = compare_baseline(after, before)
+    saved_target, = measured.baseline["targets"]
+    public_target, = api_report(measured)["baseline"]["targets"]
+    assert public_target["request_timings"] == saved_target["request_timings"]
+    assert public_target["request_timings"][0]["prefill_ms"] == {"baseline": 2.5, "current": 8.25, "delta": 5.75}
+    assert public_target["host_memory"]["metrics"]["ram"]["difference_bytes"] == -3 * GIB
+    assert "workload" not in public_target["host_memory"]["current"]["window"]
+
+    record.prefill.processed_tokens = 44
+    record.prefill.cached_tokens = record.cached_prompt_tokens = 16
+    changed = compare_baseline(after, before)
+    changed_target, = changed.baseline["targets"]
+    assert changed_target["request_timings"] == saved_target["request_timings"][1:]
+    assert changed_target["request_timing_exclusions"] == {"prefill_evidence_unavailable": 1}
+    diagnostic_keys = {"request_timings", "request_timing_exclusions"}
+    assert ({key: value for key, value in changed_target.items() if key not in diagnostic_keys}
+            == {key: value for key, value in saved_target.items() if key not in diagnostic_keys})
+    assert changed.baseline["status"] == measured.baseline["status"] == verdict
+    assert changed.checks == measured.checks
+    assert changed.overall == measured.overall

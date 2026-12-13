@@ -58,6 +58,15 @@ If an imported baseline run ID exceeds that limit, the baseline regression
 reason omits the ID. The baseline check still carries the full ID in
 `metrics.baseline_run_id`.
 
+Cancellation reports five section statuses in `metrics.cancellation_results`.
+The overall result can pass when all five pass. Its reasons list any verified
+mechanism failures in verdict order, starting with `server_stop_failed` when
+matching server evidence shows that a cancelled request kept running. When the
+server-stop section determines an inconclusive verdict, its code is
+`backend_unverified`. An unrun cap probe is `cap_not_run`, an incomplete set of
+follow-ups is `followup_not_run`, and unscored completed answers are
+`missing_judgments`.
+
 ## Baseline comparability
 
 `report.json` exposes `baseline.targets[].comparability` and the worst target verdict
@@ -134,7 +143,6 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `request_pack_differs` | `not_comparable` | Request pack identity differs. |
 | `judge_incomplete` | `unknown` | Judge results are incomplete. |
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
-| `cancellation_grading_differs` | `not_comparable` | Cancellation verdict definitions differ. |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
@@ -866,6 +874,24 @@ Activity meanings:
 Test-connection and tokenizer preview are allowed during worker wind-down (`run_stopping`) because neither starts another measurement run. They are not allowed during the API `stopping` state, which is still `run_active`.
 Tokenizer preview is allowed during a connection test: the UI resolves the tokenizer automatically while the user may be testing the connection, and both only read.
 Test-connection is allowed during storage cleanup and saved-report comparison when no run start is waiting, because neither touches targets.
+
+## Idle-unload command outcomes
+
+[`idle-unload`](running.md#verify-idle-unloading) reports one verdict on stdout.
+
+- `pass` (0) requires an unload within the configured window and any requested
+  process GPU memory drop at the closing sample.
+- `fail` (1) means complete evidence shows the model stayed loaded past the
+  window, unloaded late or missed the requested memory drop.
+- `inconclusive` (2) covers an unconfirmed initial load, an early unload,
+  traffic, a changed load or missing or inconsistent evidence. A sample age
+  or gap over two seconds also invalidates the observation.
+- Invalid options exit 4. Interruption exits 130.
+
+Each JSON verdict includes a command-specific `result.reason_code`.
+Success reports `unloaded`. Failures report `still_resident`, `late_unload` or
+`release_below_minimum`. Inconclusive reasons include `activity_changed`,
+`telemetry_gap`, `process_changed` and `memory_unavailable`.
 
 ## Scale-down command outcomes
 

@@ -13,6 +13,7 @@ from giraffe.report_html import WRITTEN, write_report_html
 from giraffe.reporting import compare_baseline, write_report
 from giraffe.storage import write_metadata
 from tests.test_report_export import mount
+from tests.test_ui_report_additions import HOST_MEMORY_COMPARISON
 from tests.test_ux_results import run_render_checks
 from tests.test_web import browser
 
@@ -63,13 +64,49 @@ const timing={
 };
 const target={target:'local',request_timings:[timing]};
 detail(report([check('serving','pass')],{baseline:{targets:[target]}}));
-assert.match($('#results-comparison').textContent,/Only request timings were compared/);
+assert.match($('#results-comparison').textContent,/No check-level measurements were compared/);
 assert.match($('#baseline-content .request-timing-comparison').textContent,/2\.5 ms → 8\.25 ms/);
 detail(report([check('serving','pass')],{baseline:{targets:[{...target,request_timings:[],
   request_timing_exclusions:{prefill_evidence_unavailable:1}}]}}));
-assert.match($('#results-comparison').textContent,/No measurements were compared/);
+assert.match($('#results-comparison').textContent,/No check-level measurements were compared/);
 assert.match($('#baseline-content .request-timing-comparison').textContent,/Timing comparison unavailable/);
 """, dom=True)
+
+
+@pytest.mark.realtime(reason="renders a mixed baseline comparison and opens request evidence in Node")
+def test_host_memory_comparison_survives_when_request_timing_is_withheld():
+    run_render_checks(r"""
+(async()=>{
+const hostMemory=HOST_MEMORY;
+const request={id:'matched',target:'local',fixture_id:'example',scenario:'warm',
+  status:'completed',first_output_ms:45,
+  prefill:{source:'llamacpp.timings',scope:'per_request',duration_ms:8.25,processed_tokens:45,cached_tokens:15}};
+const timing={
+  request_id:request.id,fixture_id:request.fixture_id,scenario:request.scenario,
+  first_output_ms:{baseline:50,current:45,delta:-5},
+  prefill_ms:{baseline:2.5,current:8.25,delta:5.75},
+};
+const render=target=>detail(report([check('serving','pass')],{
+  requests:[request],baseline:{targets:[{target:'local',host_memory:hostMemory,...target}]}
+}));
+const hostRam=()=>$('#baseline-content').textContent.match(/Host RAM used[^;]+; peak difference -4 GiB/)?.[0];
+render({request_timings:[timing]});
+assert.match($('#results-comparison').textContent,/No check-level measurements were compared/);
+const matchedRam=hostRam();
+assert(matchedRam);
+assert.match($('#baseline-content .request-timing-comparison').textContent,/2\.5 ms → 8\.25 ms \(\+5\.75 ms\)/);
+const requestLink=$('#baseline-content .request-timing-comparison [data-request]');
+await listeners.click({target:requestLink,preventDefault(){}});
+assert.match($('#request-dialog').textContent,/45 new tokens · 15 cached tokens/);
+closeRequestEvidence();
+render({request_timing_exclusions:{prefill_evidence_unavailable:1}});
+assert.match($('#results-comparison').textContent,/No check-level measurements were compared/);
+assert.equal(hostRam(),matchedRam);
+const withheld=$('#baseline-content .request-timing-comparison');
+assert.match(withheld.textContent,/Timing comparison unavailable/);
+assert.doesNotMatch(withheld.textContent,/5\.75 ms/);
+})()
+""".replace("HOST_MEMORY", json.dumps(HOST_MEMORY_COMPARISON)), dom=True)
 
 
 @pytest.mark.realtime(reason="mounts the standalone HTML and opens its full and compact records in Node")

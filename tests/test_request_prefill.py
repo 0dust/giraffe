@@ -9,9 +9,9 @@ from giraffe import states
 from giraffe.cli import load_report
 from giraffe.client import LLMClient
 from giraffe.reporting import write_report
-from giraffe.runner import record_sink, run_suite
+from giraffe.runner import _Run, record_sink, run_suite
 from tests.sim_endpoint import SimEndpoint
-from tests.test_client import spec
+from tests.test_client import event, setup_client, spec
 from tests.test_workloads import config
 from tests.virtual_clock import run_virtual
 
@@ -61,6 +61,39 @@ def test_saved_question_records_qualified_prefill(monkeypatch, tmp_path, stream)
                   for r in report.requests if r.scenario == "pack_loaded") == [(0, 2), (1, 2)]
     assert "b123-abc" not in report_path.read_text()
     assert "b123-abc" not in json.dumps(progress + journal)
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "cancelled"])
+def test_prefill_trailer_preserves_generation_finishing_read(monkeypatch, status):
+    trailer = ("data: " + json.dumps({
+        "choices": [], "system_fingerprint": "b123-abc", "timings": TIMINGS,
+    }) + "\n\n").encode()
+    if status == "cancelled":
+        reads = [trailer, event("42")]
+        cancel_after_chunks = 1
+    else:
+        # The read containing finish_reason has two generated chunks. The
+        # subsequent timing trailer and sentinel each have their own read.
+        reads = [event("4"), event("2") + event("!", finish="stop"), trailer]
+        if status == "completed":
+            reads.append(b"data: [DONE]\n\n")
+        cancel_after_chunks = 5
+
+    async def replay():
+        client, _, calls = setup_client(monkeypatch, reads)
+        run = _Run(client.config, None, None)
+        async with client:
+            request = await run.request(client.target, client, spec(cancel_after_chunks=cancel_after_chunks))
+        assert len(calls) == 1
+        return request
+
+    request = run_virtual(monkeypatch, replay())
+    assert request.status == status and request.http_status == 200
+    if status == "completed":
+        assert request.generation_chunks == 3 and request.final_read_generation_chunks == 2
+        assert request.prefill.measurements() == MEASUREMENTS
+    else:
+        assert request.prefill is None
 
 
 @pytest.mark.parametrize(("build", "profile", "engine", "initial", "qualified"), [
