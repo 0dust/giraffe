@@ -1029,6 +1029,15 @@ def test_other_timed_workloads_must_match_configured_duration(scenario):
     assert work(1) != work(2)
 
 
+def test_sustained_budget_uses_dispatch_allowance_but_compares_actual_sends():
+    def work(dispatched):
+        row = {"condition": {"id": "sustained"}, "sent": dispatched, "planned_kind": "upper_bound", "planned": 5}
+        return _host_workload({"conditions": [row]}, config(sustained_seconds=2), {"sustained": 4})
+
+    assert work(5) == {"sustained": {"duration_seconds": 2, "requests": 4}}
+    assert work(4) == {"sustained": {"duration_seconds": 2, "requests": None}}
+
+
 @pytest.mark.realtime(reason="load arrivals and host sampler run in real time")
 async def test_different_configured_load_windows_withhold_difference(monkeypatch, fake_client):
     from tests.test_runner import load_config

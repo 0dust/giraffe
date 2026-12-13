@@ -5,9 +5,11 @@ from collections import Counter, defaultdict
 from itertools import combinations
 from urllib.parse import urlsplit
 
+from .client import completion_url
 from .resources import HostMemoryTracker, is_loopback_url, not_measured_host_memory, spans_intersect
 from .run_evidence import cancelled_by_stop
 from .telemetry import host_memory_from_snapshots
+from .transport import inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +46,8 @@ def _host_workload(observation, config, sent_by_condition):
             limited = point.get("cut_short", True)
         elif name == "sustained":
             duration = config.effective_check("recovery")["sustained_seconds"]
-            limited = row.get("planned") is not None and sent >= row["planned"]
+            # The allowance limits attempts. The workload records what reached transport.
+            limited = row.get("planned") is not None and row.get("sent", 0) >= row["planned"]
         else:
             workload[name] = sent
             continue
@@ -70,9 +73,18 @@ def _same_host(left, right):
     return left_endpoint == right_endpoint
 
 
-def record(config, tracker, observations, records):
+def _inference_route(target):
+    endpoint = urlsplit(completion_url(target.url))
+    key, headers = inference_header_bindings(target.api_key_env, target.headers_env)
+    bindings = [(name.lower(), ref) for name, ref in headers.items()]
+    bindings.sort(key=lambda binding: binding[0])
+    return (endpoint.scheme, endpoint.netloc.lower(), endpoint.path, endpoint.query,
+            target.model, key, bindings, target._api_key)
+
+
+def record(config, tracker, observations, records, *, externally_cut):
     sent_by_target = defaultdict(Counter)
-    cut_by_target = Counter()
+    cut_by_target = Counter(externally_cut)
     for request in records:
         if request.sent is True:
             sent_by_target[request.target][request.condition_id] += 1
@@ -102,8 +114,17 @@ def record(config, tracker, observations, records):
                 workload=_host_workload(observation, config, sends),
             )
         observation["host_memory"] = evidence
-    for left, right in combinations(measured_hosts, 2):
-        if (_same_host(measured_hosts[left], measured_hosts[right])
-                and spans_intersect(tracker.spans.get(left, []), tracker.spans.get(right, []))):
+    routes = {target.name: _inference_route(target) for target in config.targets}
+    for left, right in combinations(routes, 2):
+        if left in measured_hosts and right in measured_hosts:
+            same_host = _same_host(measured_hosts[left], measured_hosts[right])
+        elif left in measured_hosts or right in measured_hosts:
+            # A peer on the same inference route can affect the measured host
+            # even when it has no exporter of its own.
+            same_host = routes[left] == routes[right]
+        else:
+            continue
+        if same_host and spans_intersect(tracker.spans.get(left, []), tracker.spans.get(right, [])):
             for name in (left, right):
-                observations[name]["host_memory"]["window"]["overlapping_targets"] = True
+                if name in measured_hosts:
+                    observations[name]["host_memory"]["window"]["overlapping_targets"] = True

@@ -779,6 +779,12 @@ async def request(
                         "transport_timeout", "request_deadline",
                     })))
         record.intentional = intentional
+        if (sent and not intentional and record.status == states.REQUEST_CANCELLED
+                and record.error_code == rc.EXTERNAL_CANCELLATION
+                and run.suite_cancel_requested is not None and run.suite_cancel_requested()):
+            # A child can finish cancellation before the suite can latch its
+            # stop cause. Remember which sent requests that cancellation cut.
+            run.host_requests_cut_by_cancellation[target.name] += 1
         propagating_error = False
         try:
             try:

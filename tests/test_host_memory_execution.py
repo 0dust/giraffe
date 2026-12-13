@@ -12,7 +12,7 @@ from giraffe.reporting import compare_baseline, write_report
 from giraffe.transport import HTTPClientPool
 from tests.fake_endpoint import FakeEndpoint
 from tests.sim_endpoint import SimEndpoint
-from tests.test_host_memory import GIB, _node_body, _reading
+from tests.test_host_memory import GIB, _exporter, _node_body, _reading
 from tests.test_response_plan import CHECKS, OPTIONS, configured, selected_specs
 from tests.test_runner import FakeClient, config
 from tests.virtual_clock import run_virtual
@@ -40,7 +40,7 @@ def _host(report, name):
 
 def _assert_shared_evidence(report, name):
     records = report.requests
-    assert [record.scenario for record in records] == ["initial", "warm", "warm", *["generation"] * 3]
+    assert [record.scenario for record in records] == ["initial", "warm", "warm", "generation", "generation", "generation"]
     assert all(record.sent for record in records)
     assert report.observations["request_counts"]["sent"] == 6
     results = {check.id: check for check in report.checks}
@@ -135,6 +135,7 @@ async def test_six_shared_requests_reach_the_wire_once(monkeypatch, controlled_h
         report = await runner.run_suite(settings)
     _assert_shared_evidence(report, "one")
     assert len(endpoint.requests) == 6
+    assert _host(report, "one")["ram"]["samples"] == 6
 
 
 def test_all_local_preparation_failures_have_no_host_window(monkeypatch, controlled_host_readings):
@@ -207,7 +208,9 @@ def test_unsent_dispatched_attempt_does_not_extend_host_coverage(
     assert current.requests[-1].dispatch_ms is not None
     if waiting_stop:
         assert current.observations["stop_cause"]["kind"] == "user"
-    window = _host(current, "one")["window"]
+    host = _host(current, "one")
+    assert host["ram"]["samples"] == 2
+    window = host["window"]
     assert window["requests"] == 2
     assert window["cut_requests"] == 0
     assert window["workload"] == {"initial": 1, "warm": 1}
@@ -216,3 +219,86 @@ def test_unsent_dispatched_attempt_does_not_extend_host_coverage(
     assert comparison["reason"] == (
         "The runs covered different portions of this target's workload (baseline 3 requests, current 2)."
     )
+
+
+def test_external_cancellation_after_final_send_withholds_peak_difference(monkeypatch, controlled_host_readings):
+    last_request_started = None
+
+    class BlockingClient(FakeClient):
+        scenarios = []
+        closed = []
+
+        async def execute(self, spec, **kwargs):
+            if last_request_started is not None and spec.scenario == "warm":
+                last_request_started.set()
+                await asyncio.Future()
+            return await super().execute(spec, **kwargs)
+
+    monkeypatch.setattr(runner, "LLMClient", BlockingClient)
+
+    async def scenario():
+        nonlocal last_request_started
+        settings = config(samples=1, concurrency=1)
+        baseline = await runner.run_suite(settings)
+        controlled_host_readings[0] = 18 * GIB
+        last_request_started = asyncio.Event()
+        task = asyncio.create_task(runner.run_suite(settings))
+        await asyncio.wait_for(last_request_started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as cancelled:
+            await asyncio.wait_for(task, 2)
+        return baseline, cancelled.value.giraffe_report
+
+    baseline, current = run_virtual(monkeypatch, scenario())
+    assert current.observations["stop_cause"]["kind"] == "cancelled"
+    assert current.requests[-1].sent and current.requests[-1].status == "cancelled"
+    baseline_window, current_window = [_host(report, "service")["window"] for report in (baseline, current)]
+    assert baseline_window["requests"] == current_window["requests"] == 2
+    assert baseline_window["workload"] == current_window["workload"] == {"initial": 1, "warm": 1}
+    assert current_window["cut_requests"] == 1
+    comparison = compare_baseline(current, baseline).baseline["targets"][0]["host_memory"]["metrics"]["ram"]
+    assert comparison["current"] is not None
+    assert comparison["difference_bytes"] is None
+    assert comparison["reason"] == "The current run stopped while this target's requests were in flight."
+
+
+@pytest.mark.parametrize("peer", ["same_route_overlap", "different_route_overlap", "same_route_serial"])
+def test_unmeasured_peer_can_contaminate_a_shared_inference_route(monkeypatch, peer):
+    class RecordingClient(FakeClient):
+        delay = .3
+        scenarios = []
+        closed = []
+
+    monkeypatch.setattr(runner, "LLMClient", RecordingClient)
+    root = "http://10.0.0.7:8000"
+    peer_url = root + "/other" if peer == "different_route_overlap" else root
+    settings = config(targets=[
+        {"name": "a", "url": root, "model": "m", "host_metrics_url": "http://exporter.invalid:9100/metrics"},
+        {"name": "b", "url": peer_url, "model": "m"},
+    ], metrics_interval_seconds=.1)
+
+    async def scenario():
+        _exporter(monkeypatch, settings, used=20)
+        baseline = await runner.run_suite(settings)
+        _exporter(monkeypatch, settings, used=18)
+        current = await runner.run_suite(settings.model_copy(update={"overlap_models": peer != "same_route_serial"}))
+        return baseline, current
+
+    baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
+    first = {record.target: record for record in current.requests if record.scenario == "initial"}
+    if peer == "same_route_serial":
+        assert first["a"].completed_ms <= first["b"].dispatch_ms
+    else:
+        assert first["b"].dispatch_ms < first["a"].completed_ms
+    assert "overlapping_targets" not in _host(baseline, "a")["window"]
+    assert _host(current, "b")["state"] == "not_measured"
+    comparison = next(row for row in compare_baseline(current, baseline).baseline["targets"] if row["target"] == "a")
+    ram = comparison["host_memory"]["metrics"]["ram"]
+    assert ram["current"]["peak_used_bytes"] == 18 * GIB
+    if peer == "same_route_overlap":
+        assert _host(current, "a")["window"]["overlapping_targets"] is True
+        assert ram["difference_bytes"] is None
+        assert ram["reason"] == "Other targets ran during this target's requests in the current run"
+    else:
+        assert "overlapping_targets" not in _host(current, "a")["window"]
+        assert ram["difference_bytes"] == -2 * GIB

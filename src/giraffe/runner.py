@@ -404,6 +404,8 @@ class _Run:
         self.timing_health = TimingHealth(self.start)
         self.inflight = _InflightPeaks()
         self.host_tracker = None
+        self.host_requests_cut_by_cancellation = Counter()
+        self.suite_cancel_requested = None
         self.conditions = {}
         from .conditions import planned_conditions
         self.planned_condition_ids = {(row["target"], row["condition_id"])
@@ -2083,9 +2085,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     suite_task = asyncio.current_task()
     cancellations = suite_task.cancelling()
 
+    def suite_cancel_requested():
+        return suite_task.cancelling() > cancellations
+
     def absorb_outer_cancellation(exc):
         nonlocal outer_cancellation
-        if suite_task.cancelling() > cancellations:
+        if suite_cancel_requested():
             # Clear a lone cancellation while finishing the partial report.
             # Competing cancellation requests remain for the enclosing context
             # to distinguish an external stop from its own timeout cancellation.
@@ -2109,6 +2114,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                              "per-check request setting overrides are unsupported.")
     started_at, run_id = _now(), uuid.uuid4().hex
     run = _Run(config, progress, stop_event)
+    run.suite_cancel_requested = suite_cancel_requested
     for target, count in (preflight_counts or {}).items():
         for _ in range(count):
             run.note_sent(target, states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT)
@@ -2351,7 +2357,9 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if "correctness" in config.checks:
             repeat = LOAD_PASS if "load" in config.checks else repeat_pass_label(config.effective_check("correctness")["concurrency"])
             warnings.append(pack_schedule_note(repeat))
-    host_memory.record(config, run.host_tracker, run.observations, run.records)
+    externally_cut = (run.host_requests_cut_by_cancellation if run.stop_cause is not None
+                      and run.stop_cause.kind == states.STOP_KIND_CANCELLED else {})
+    host_memory.record(config, run.host_tracker, run.observations, run.records, externally_cut=externally_cut)
     observations = {"resources": {
                         "sampled_peak_rss_bytes": dict(sampler.peaks),
                         "rss_at_start_bytes": run.rss_at_start_bytes,
