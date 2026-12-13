@@ -329,6 +329,29 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     _baseline_argument(compare, required=True)
     compare.add_argument("--runs-dir", type=Path, default=Path("runs"), help="Runs directory for named baselines")
     compare.add_argument("--output-format", choices=["text", "json"], default="text")
+    recheck = commands.add_parser("recheck", help="Reassess First answer or Answer correctness using a saved run")
+    recheck.add_argument("report", type=Path, help="Run folder or report JSON file")
+    revised_limit = recheck.add_mutually_exclusive_group(required=True)
+    revised_limit.add_argument("--first-output-ms", type=float, metavar="MS",
+                               help="Revised First answer limit in milliseconds")
+    revised_limit.add_argument("--min-correctness", type=float, metavar="FRACTION",
+                               help="Revised minimum for built-in Answer correctness (0 to 1)")
+    recheck.add_argument("--target", metavar="NAME", help="Required when the report has multiple targets")
+    experiment = commands.add_parser(
+        "experiment", help="Compare matched load points across saved report pairs",
+        description="Compare observed differences at one load point across saved report pairs. "
+                    "Positive performance differences favor B. Reports may show other changes alongside the setting tested.",
+    )
+    experiment.add_argument("--target", required=True, metavar="NAME", help="Target shared by both runs")
+    experiment.add_argument("--point", required=True, metavar="ID", help="Load point ID shared by both runs")
+    experiment.add_argument("--pair", required=True, action="append", nargs=3,
+                            metavar=("ORDER", "A_REPORT", "B_REPORT"),
+                            help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
+    for command in (recheck, experiment):
+        command.add_argument("--output-format", choices=["text", "json"], default="text",
+                             help="Result format on stdout")
+        command.add_argument("--json", action="store_const", const="json", dest="output_format",
+                             help="Alias for --output-format json")
     baseline = commands.add_parser("baseline", help="Explicitly save a run for future comparisons")
     actions = baseline.add_subparsers(dest="action", required=True)
     save = actions.add_parser("save", help="Save a chosen report; never changes it during runs")
