@@ -268,31 +268,36 @@ def test_external_cancellation_after_final_send_withholds_peak_difference(
     assert comparison["reason"] == "The current run stopped while this target's requests were in flight."
 
 
-@pytest.mark.parametrize("peer", ["same_route_overlap", "different_route_overlap", "same_route_serial"])
-def test_unmeasured_peer_can_contaminate_a_shared_inference_route(monkeypatch, peer):
+@pytest.mark.parametrize(("path", "peer_path", "overlap", "withhold"), [
+    (":8000", ":8000", True, True),
+    ("", ":80", True, True),
+    ("", ":8000", True, False),
+    (":8000", ":8000/other", True, False),
+    (":8000", ":8000", False, False),
+], ids=["same_route", "default_port", "different_port", "different_path", "serial"])
+def test_unmeasured_peer_can_contaminate_a_shared_inference_route(monkeypatch, path, peer_path, overlap, withhold):
     class RecordingClient(FakeClient):
         delay = .3
         scenarios = []
         closed = []
 
     monkeypatch.setattr(runner, "LLMClient", RecordingClient)
-    root = "http://10.0.0.7:8000"
-    peer_url = root + "/other" if peer == "different_route_overlap" else root
+    root = "http://10.0.0.7"
     settings = config(targets=[
-        {"name": "a", "url": root, "model": "m", "host_metrics_url": "http://exporter.invalid:9100/metrics"},
-        {"name": "b", "url": peer_url, "model": "m"},
+        {"name": "a", "url": root + path, "model": "m", "host_metrics_url": "http://exporter.invalid:9100/metrics"},
+        {"name": "b", "url": root + peer_path, "model": "m"},
     ], metrics_interval_seconds=.1)
 
     async def scenario():
         _exporter(monkeypatch, settings, used=20)
         baseline = await runner.run_suite(settings)
         _exporter(monkeypatch, settings, used=18)
-        current = await runner.run_suite(settings.model_copy(update={"overlap_models": peer != "same_route_serial"}))
+        current = await runner.run_suite(settings.model_copy(update={"overlap_models": overlap}))
         return baseline, current
 
     baseline, current = run_virtual(monkeypatch, scenario(), exporter=True)
     first = {record.target: record for record in current.requests if record.scenario == "initial"}
-    if peer == "same_route_serial":
+    if not overlap:
         assert first["a"].completed_ms <= first["b"].dispatch_ms
     else:
         assert first["b"].dispatch_ms < first["a"].completed_ms
@@ -301,10 +306,49 @@ def test_unmeasured_peer_can_contaminate_a_shared_inference_route(monkeypatch, p
     comparison = next(row for row in compare_baseline(current, baseline).baseline["targets"] if row["target"] == "a")
     ram = comparison["host_memory"]["metrics"]["ram"]
     assert ram["current"]["peak_used_bytes"] == 18 * GIB
-    if peer == "same_route_overlap":
-        assert _host(current, "a")["window"]["overlapping_targets"] is True
+    if withhold:
         assert ram["difference_bytes"] is None
+        assert _host(current, "a")["window"]["overlapping_targets"] is True
         assert ram["reason"] == "Other targets ran during this target's requests in the current run"
     else:
         assert "overlapping_targets" not in _host(current, "a")["window"]
         assert ram["difference_bytes"] == -2 * GIB
+
+
+@pytest.mark.parametrize(("quota", "sent", "exhausted", "difference"), [
+    (7, 4, False, -2 * GIB),
+    (6, 3, True, None),
+], ids=["window_elapsed", "refill_refused"])
+def test_sustained_coverage_distinguishes_elapsed_window_and_allowed_refills(
+    monkeypatch, controlled_host_readings, quota, sent, exhausted, difference,
+):
+    class TimedClient(FakeClient):
+        delay = .12
+        scenarios = []
+        closed = []
+
+    monkeypatch.setattr(runner, "LLMClient", TimedClient)
+    settings = config(checks=["recovery"], samples=1, concurrency=1, sustained_seconds=.4, max_requests=8)
+
+    async def scenario():
+        baseline = await runner.run_suite(settings)
+        controlled_host_readings[0] = 18 * GIB
+        current = await runner.run_suite(settings.model_copy(update={"max_requests": quota}))
+        return baseline, current
+
+    baseline, current = run_virtual(monkeypatch, scenario())
+    for report, allowance, count in ((baseline, 5, 4), (current, sent, sent)):
+        assert report.observations["request_counts"]["sent"] == 3 + count
+        observation = report.observations["targets"]["service"]
+        sustained = next(row for row in observation["conditions"] if row["condition"]["id"] == "sustained")
+        assert (sustained["planned"], sustained["sent"]) == (allowance, count)
+        assert sum(request.scenario == "sustained" and request.sent for request in report.requests) == count
+    observation = current.observations["targets"]["service"]
+    assert observation["sustained_budget"]["allowance_exhausted"] is exhausted
+    assert _host(current, "service")["window"]["workload"]["sustained"] == {
+        "duration_seconds": .4, "requests": sent if exhausted else None,
+    }
+    ram = compare_baseline(current, baseline).baseline["targets"][0]["host_memory"]["metrics"]["ram"]
+    assert ram["difference_bytes"] == difference, ram["reason"]
+    if exhausted:
+        assert ram["reason"] == "The runs covered different portions of this target's workload (baseline 7 requests, current 6)."

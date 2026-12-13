@@ -1038,13 +1038,16 @@ def test_other_timed_workloads_must_match_configured_duration(scenario):
     assert work(1) != work(2)
 
 
-def test_sustained_budget_uses_dispatch_allowance_but_compares_actual_sends():
-    def work(dispatched):
-        row = {"condition": {"id": "sustained"}, "sent": dispatched, "planned_kind": "upper_bound", "planned": 5}
-        return _host_workload({"conditions": [row]}, config(sustained_seconds=2), {"sustained": 4})
-
-    assert work(5) == {"sustained": {"duration_seconds": 2, "requests": 4}}
-    assert work(4) == {"sustained": {"duration_seconds": 2, "requests": None}}
+@pytest.mark.parametrize(("budget", "expected_requests"), [
+    ({"allowance_exhausted": True}, 4),
+    ({"allowance_exhausted": False}, None),
+    ({}, 4),
+], ids=["refill_refused", "window_elapsed", "unfinished"])
+def test_sustained_budget_uses_recorded_refill_decision_and_actual_sends(budget, expected_requests):
+    row = {"condition": {"id": "sustained"}, "sent": 5, "planned_kind": "upper_bound", "planned": 5}
+    workload = _host_workload({"conditions": [row], "sustained_budget": budget},
+                              config(sustained_seconds=2), {"sustained": 4})
+    assert workload == {"sustained": {"duration_seconds": 2, "requests": expected_requests}}
 
 
 @pytest.mark.realtime(reason="load arrivals and host sampler run in real time")

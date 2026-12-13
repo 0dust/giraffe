@@ -46,8 +46,8 @@ def _host_workload(observation, config, sent_by_condition):
             limited = point.get("cut_short", True)
         elif name == "sustained":
             duration = config.effective_check("recovery")["sustained_seconds"]
-            # The allowance limits attempts. The workload records what reached transport.
-            limited = row.get("planned") is not None and row.get("sent", 0) >= row["planned"]
+            # A missing result also leaves the timed window unconfirmed.
+            limited = observation.get("sustained_budget", {}).get("allowance_exhausted") is not False
         else:
             workload[name] = sent
             continue
@@ -55,13 +55,23 @@ def _host_workload(observation, config, sent_by_condition):
     return workload
 
 
+def _endpoint(parts):
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if port is None:
+        port = {"http": 80, "https": 443}.get(parts.scheme)
+    return parts.scheme, parts.hostname, port, parts.path, parts.query
+
+
 def _host_identity(target, record):
     """Use the sampled node for aliases. A loopback exporter can be an SSH tunnel."""
     if not target.host_metrics_url:
-        return None, None
+        return None, ("local",)
     node = record["host"].pop("reported_node", None)
     parts = urlsplit(target.host_metrics_url.strip())
-    endpoint = (parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"), parts.query)
+    endpoint = _endpoint(parts._replace(path=parts.path.rstrip("/")))
     return node.casefold().rstrip(".") if node else None, endpoint
 
 
@@ -70,16 +80,17 @@ def _same_host(left, right):
     right_node, right_endpoint = right
     if left_node and right_node:
         return left_node == right_node
-    return left_endpoint == right_endpoint
+    return left_endpoint is not None and left_endpoint == right_endpoint
 
 
 def _inference_route(target):
-    endpoint = urlsplit(completion_url(target.url))
+    endpoint = _endpoint(urlsplit(completion_url(target.url)))
+    if endpoint is None:
+        return None
     key, headers = inference_header_bindings(target.api_key_env, target.headers_env)
     bindings = [(name.lower(), ref) for name, ref in headers.items()]
     bindings.sort(key=lambda binding: binding[0])
-    return (endpoint.scheme, endpoint.netloc.lower(), endpoint.path, endpoint.query,
-            target.model, key, bindings, target._api_key)
+    return endpoint, target.model, key, bindings, target._api_key
 
 
 def record(config, tracker, observations, records, *, externally_cut):
@@ -121,7 +132,7 @@ def record(config, tracker, observations, records, *, externally_cut):
         elif left in measured_hosts or right in measured_hosts:
             # A peer on the same inference route can affect the measured host
             # even when it has no exporter of its own.
-            same_host = routes[left] == routes[right]
+            same_host = routes[left] is not None and routes[left] == routes[right]
         else:
             continue
         if same_host and spans_intersect(tracker.spans.get(left, []), tracker.spans.get(right, [])):
