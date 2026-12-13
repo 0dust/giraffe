@@ -93,6 +93,17 @@ def test_missing_engine_timing_is_unavailable_and_never_fails(monkeypatch):
     assert lengths(report)[1024]["aggregate"] is None
 
 
+def test_server_aggregate_does_not_replace_per_request_timing(monkeypatch):
+    report, = runs(monkeypatch, plan(timings={**LLAMACPP, "rate_skew": 2}, settings={"input_tokens": [1024]}))
+    result = check(report, "prefill")
+    entry = lengths(report)[1024]
+    assert result.status == "inconclusive"
+    assert entry["conditions"]["cold"]["excluded"] == {"inconsistent_timing": 3}
+    assert entry["conditions"]["cold"]["median_tokens_per_second"] is None
+    assert entry["aggregate"]["scope"] == "server_wide"
+    assert entry["aggregate"]["tokens_per_second"] == pytest.approx(20000)
+
+
 def test_a_different_identified_engine_is_not_qualified(monkeypatch):
     report, untimed = runs(monkeypatch, plan(target={"metrics_profile": "ollama"}),
                            plan(timings=None, target={"metrics_profile": "ollama"}))
@@ -108,6 +119,41 @@ def test_a_different_identified_engine_is_not_qualified(monkeypatch):
     text = [line for _, line in terminal_lines(report)[1]]
     assert not any("llama.cpp timings" in line or "build" in line for line in text)
     assert lengths(untimed)[1024]["conditions"]["cold"]["excluded"] == {"no_engine_timing": 3}
+
+
+@pytest.mark.parametrize("duration", [1e-310, 5e-324, 10**400])
+def test_unrepresentable_prompt_timing_is_excluded(monkeypatch, duration):
+    def response_timings(self, prompt):
+        return {"system_fingerprint": "b9999-0123abc",
+                "timings": {"prompt_n": 1000, "cache_n": 0, "prompt_ms": duration, "prompt_per_second": 20000}}
+
+    monkeypatch.setattr(FakeEndpoint, "_prefill_timings", response_timings)
+    report, = runs(monkeypatch, plan(settings={"input_tokens": [1024]}))
+    result = check(report, "prefill")
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert result.status == "inconclusive"
+    assert cold["excluded"] == {"inconsistent_timing": 3}
+    assert cold["median_tokens_per_second"] is None
+    assert all(record.http_status == 200 and record.status == "completed"
+               for record in report.requests if "prefill" in record.check_ids)
+
+
+def test_ollama_response_conflicts_with_declared_llamacpp(monkeypatch):
+    target = {"deployment": {"runtime": {"engine": "llamacpp"}}}
+    report, = runs(monkeypatch, plan(timings={**LLAMACPP, "build": "fp_ollama"}, target=target))
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["excluded"] == {"unqualified_engine": 3}
+    assert cold["median_tokens_per_second"] is None
+    assert all(record.prefill.build is None and record.prefill.source is None
+               for record in report.requests if "prefill" in record.check_ids)
+    assert "fp_ollama" not in report.model_dump_json()
+
+
+def test_unknown_fingerprint_is_not_saved_as_a_build(monkeypatch):
+    marker = "arbitrary-server-private-fingerprint"
+    report, = runs(monkeypatch, plan(timings={**LLAMACPP, "build": marker}))
+    assert marker not in report.model_dump_json()
+    assert lengths(report)[1024]["conditions"]["cold"]["excluded"] == {"unqualified_engine": 3}
 
 
 def test_other_checks_do_not_keep_engine_timings(monkeypatch):
@@ -197,6 +243,20 @@ def test_prefill_v1_classification(value, expected):
     if value.prefill is not None:
         value = value.model_copy(update={"prefill": value.prefill.model_copy(update={"build": "b1-17701e48d"})})
     assert classify(value, None)[:2] == expected
+
+
+def test_saved_cold_rate_requires_consistent_cache_evidence():
+    from giraffe.prefill import prefill_rate
+
+    old = record()
+    old.prefill.source = "llamacpp.timings"
+    old.workload.update(prefill_definition="prefill-v1", prefill_condition="cold")
+    assert prefill_rate(old) == pytest.approx(20000)
+    changed = old.model_copy(update={
+        "input_tokens": 1200,
+        "prefill": old.prefill.model_copy(update={"cached_tokens": 200}),
+    })
+    assert prefill_rate(changed) is None
 
 
 def test_every_exclusion_has_reason_text():
@@ -576,13 +636,17 @@ def test_a_length_the_server_now_rejects_fails_the_baseline(monkeypatch):
     row = prefill_rows(result)
     failures = row[("prefill_cold_2048", "prefill_server_failures")]
     assert failures["status"] == "fail"
-    assert failures["reason"] == "1 of 3 cold prompts were rejected for context length at 2,048 tokens; the baseline had none."
+    assert failures["reason"] == "1 of 1 cold prompts were rejected for context length at 2,048 tokens; the baseline had none."
+    assert (failures["current"], failures["baseline"]) == ("1 of 1", "0 of 3")
     assert len(failures["evidence_ids"]) == 1
     # The lost lengths each get a coverage row; the longer one was never sent, which by itself proves nothing.
     assert [key for key in row if key[0] != "prefill_cold_1024"] == [
         ("prefill_cold_2048", "prefill_server_failures"), ("prefill_cold_2048", "prefill_length_supported"),
         ("prefill_cold_2048", "error_rate"), ("prefill_cold_4096", "prefill_length_supported")]
     assert {row[(f"prefill_cold_{n}", "prefill_length_supported")]["status"] for n in (2048, 4096)} == {"inconclusive"}
+    unobserved = row[("prefill_cold_4096", "prefill_length_supported")]
+    assert "a smaller prompt was rejected for context length" in unobserved["reason"]
+    assert unobserved["evidence_ids"] == []
     assert result.baseline["status"] == "fail" and result.overall == "fail"
     assert "Failed prompts" in {row["label"] for row in comparison_summary(result)["rows"]}
 

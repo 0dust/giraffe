@@ -8,7 +8,7 @@ import math
 import codecs
 import json
 import hashlib
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
 import os
@@ -29,7 +29,8 @@ from .caps import (
 )
 from giraffe.models import PrefillEvidence, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
-from giraffe.transport import HTTPClientPool, _finish_cleanup
+from giraffe.prefill import LLAMACPP_BUILD
+from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -114,17 +115,18 @@ def models_url(url: str) -> str:
 
 
 def _headers(target: Target) -> dict[str, str]:
+    key, custom = inference_header_bindings(target.api_key_env, target.headers_env)
     headers = {"Accept": "application/json, text/event-stream"}
     if target._api_key is not None:
         headers["Authorization"] = f"Bearer {target._api_key.get_secret_value()}"
-    elif target.api_key_env:
-        value = os.environ.get(target.api_key_env)
+    elif key:
+        value = os.environ.get(key)
         if not value:
-            error = ValueError(f"API key environment variable {target.api_key_env} is not set")
+            error = ValueError(f"API key environment variable {key} is not set")
             error.code = rc.API_KEY_ENV_NOT_SET
             raise error
         headers["Authorization"] = f"Bearer {value}"
-    for header, name in target.headers_env.items():
+    for header, name in custom.items():
         value = os.environ.get(name)
         if not value:
             error = ValueError(f"Missing header environment variable: {name}")
@@ -226,6 +228,43 @@ def _object(payload: str | bytes, *, strict_gateway_json: bool = False) -> dict[
     return value
 
 
+@asynccontextmanager
+async def json_probe_client(headers: dict[str, str]) -> AsyncIterator[HTTPClientPool]:
+    """Keep one credential-scoped connection for a sequence of bounded JSON probes."""
+    from .identities import IdentityCookieJar, identity_scope
+
+    def factory():
+        return outbound.attach(httpx.AsyncClient(
+            headers=headers, cookies=IdentityCookieJar(), follow_redirects=False, timeout=None,
+        ))
+
+    task = asyncio.current_task()
+    cancellations = task.cancelling()
+    try:
+        with identity_scope(True):
+            async with aclosing(HTTPClientPool(factory, max_connections=1)) as client:
+                yield client
+    except Exception as exc:
+        # A failing stream close can replace CancelledError. Preserve caller cancellation
+        # across targets. Each request deadline has already withdrawn its own cancellation.
+        if task.cancelling() > cancellations:
+            raise asyncio.CancelledError from exc
+        raise
+
+
+async def post_bounded_json(client: HTTPClientPool, url: str, payload: dict, timeout: float) -> dict:
+    """Read one non-streaming JSON response within a single deadline and byte budget."""
+    async with asyncio.timeout(timeout):
+        async with client.stream("POST", url, json=payload,
+                                 headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
+            if response.status_code != 200:
+                raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
+            # Avoid inflating a compressed body before the byte limit can be checked.
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                raise _ProtocolError(rc.UNEXPECTED_CONTENT_ENCODING, "Compressed JSON responses are unsupported")
+            return _object(await _limited_body(response), strict_gateway_json=True)
+
+
 def _text(value: Any) -> str:
     if value is None:
         return ""
@@ -257,8 +296,13 @@ def _token_count(value: Any) -> int | None:
 
 
 def _finite_number(value: Any) -> float | None:
-    return (float(value) if isinstance(value, (int, float)) and not isinstance(value, bool)
-            and math.isfinite(value) and value >= 0 else None)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
 
 
 def _prefill_evidence(timings: dict[str, Any], build: str | None) -> PrefillEvidence | None:
@@ -268,7 +312,7 @@ def _prefill_evidence(timings: dict[str, Any], build: str | None) -> PrefillEvid
         cached_tokens=_token_count(timings.get("cache_n")),
         duration_ms=_finite_number(timings.get("prompt_ms")),
         reported_tokens_per_second=_finite_number(timings.get("prompt_per_second")),
-        build=build)
+        build=build if build and LLAMACPP_BUILD.fullmatch(build) else None)
     fields = ("processed_tokens", "cached_tokens", "duration_ms", "reported_tokens_per_second")
     return evidence if any(getattr(evidence, field) is not None for field in fields) else None
 
@@ -381,8 +425,13 @@ class _StreamGeneration:
     """Classify complete text while retaining a possible split inline delimiter."""
 
     def __init__(self):
-        self.pending: list[tuple[str, float, bool, bool]] = []
+        self.pending: list[tuple[str, float, int, bool, bool]] = []
         self.stack: list[str] = []
+        self.start_read(0)
+
+    def start_read(self, read_id: int) -> None:
+        self.read_id = read_id
+        self.read_chunks = 0
 
     def receive(self, at: float, answer: str = "", reasoning: str = "", *,
                 final: bool = False) -> tuple[int, int, float | None, bool]:
@@ -390,11 +439,13 @@ class _StreamGeneration:
         counted = bool(reasoning.strip())
         if not self.pending and "<" not in answer:
             useful = bool(answer.strip())
-            return (int(counted or useful), int(useful and not self.stack),
+            chunks = int(counted or useful)
+            self.read_chunks += chunks
+            return (chunks, int(useful and not self.stack),
                     at if answer or reasoning else None, False)
 
-        parts = [*self.pending, (answer, at, counted, False)]
-        text = "".join(part for part, _, _, _ in parts)
+        parts = [*self.pending, (answer, at, self.read_id, counted, False)]
+        text = "".join(part[0] for part in parts)
         end = len(text)
         if not final:
             start = text.rfind("<", max(0, end - _MAX_REASONING_TAG_PREFIX))
@@ -416,13 +467,17 @@ class _StreamGeneration:
         answer_text = "".join(visible)
 
         count, answers, offset = int(counted), 0, 0
+        self.read_chunks += count
         self.pending = []
-        for part, received_at, already_counted, already_answered in parts:
+        for part, received_at, read_id, already_counted, already_answered in parts:
             next_offset = offset + len(part)
             if offset <= token_offset < min(next_offset, end):
                 token_at = received_at
             if not already_counted and generated[offset:next_offset].strip():
                 count += 1
+                # A literal may only become distinguishable from a tag in a later read.
+                if read_id == self.read_id:
+                    self.read_chunks += 1
                 already_counted = True
             if answer_reset:
                 already_answered = False
@@ -430,7 +485,7 @@ class _StreamGeneration:
                 answers += 1
                 already_answered = True
             if next_offset > max(end, offset):
-                self.pending.append((part[max(0, end - offset):], received_at, already_counted, already_answered))
+                self.pending.append((part[max(0, end - offset):], received_at, read_id, already_counted, already_answered))
             offset = next_offset
         return count, answers, token_at, answer_reset
 
@@ -823,6 +878,7 @@ class LLMClient:
         previous_completion = previous_reasoning = previous_output = None
         reads_truncated = False
         read_id = 0
+        finish_read_id = None
         reasoning_read_ids: set[int] = set()
         content_event_spans: list[tuple[dict[str, Any], int, int]] = []
         response_sequence = -1
@@ -892,10 +948,17 @@ class LLMClient:
                 answer_observed = True
                 observe("answer")
 
+        def settle_finish_read():
+            # The read that carried finish_reason is complete: record how many generation chunks it held.
+            if finish_read_id == read_id and record.final_read_generation_chunks is None:
+                record.final_read_generation_chunks = generation.read_chunks
+
         def stream_body_received(size):
             nonlocal read_id
             if not record.stream_terminated:
+                settle_finish_read()
                 read_id += 1
+                generation.start_read(read_id)
                 body_received(size)
 
         def first_token(at: float, *, notify=True):
@@ -972,7 +1035,7 @@ class LLMClient:
 
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
-            nonlocal pending_live_first
+            nonlocal pending_live_first, finish_read_id
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
@@ -988,7 +1051,8 @@ class LLMClient:
                 record.observed_model = model
             fingerprint = data.get("system_fingerprint")
             if isinstance(fingerprint, str) and 0 < len(fingerprint) <= MAX_SERVER_ID_CHARS:
-                record._system_fingerprint = fingerprint
+                if record._system_fingerprint != "fp_ollama" or "prefill" not in spec.check_ids:
+                    record._system_fingerprint = fingerprint
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend
@@ -1224,6 +1288,7 @@ class LLMClient:
                     raise _ProtocolError(rc.INVALID_FINISH_REASON, "repeated completion finish reason")
                 record.finish_reason = finish
                 if streaming:
+                    finish_read_id = read_id
                     finish_progress(now)
 
         request_timeout = (spec.request_timeout_seconds if spec.request_timeout_seconds is not None
@@ -1429,6 +1494,7 @@ class LLMClient:
                                 record._gateway_terminal_usage = None not in counts[:2]
                         if not record.stream_terminated:
                             raise _ProtocolError(rc.MALFORMED_STREAM, "SSE stream ended without [DONE]")
+                        settle_finish_read()
                     else:
                         def body_read(at):
                             record.stream_end_ms = (at - start) * 1000

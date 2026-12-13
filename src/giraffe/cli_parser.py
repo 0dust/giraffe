@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -74,6 +76,16 @@ class ArgumentParser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def local_state_file(value: str) -> Path:
+    # Check the raw argument before Path normalizes URL and UNC separators.
+    path = Path(value)
+    if not value.strip() or value.replace("\\", "/").startswith("//") or (
+        not path.drive and re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", value.lstrip())
+    ):
+        raise argparse.ArgumentTypeError("provide a local file path without a URL scheme or network share")
+    return path
+
+
 def nonnegative(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -124,6 +136,24 @@ def parser() -> argparse.ArgumentParser:
     app.add_argument("--version", action="version", version=__version__)
     commands = app.add_subparsers(dest="command", required=True)
     commands.add_parser("describe", help="Print checks, defaults and the full configuration schema as JSON")
+    idle = commands.add_parser("idle-unload", help="Observe idle unloading without contacting the service",
+                               description="Read live local snapshots of an already loaded model. "
+                                           "Both times count from the last completed request.")
+    idle.add_argument("--state-file", type=local_state_file, required=True, metavar="PATH",
+                      help="Local JSON snapshot refreshed by the model controller")
+    idle.add_argument("--model", required=True, help="Exact model identifier in the snapshot")
+    idle.add_argument("--idle-timeout", type=int, required=True, metavar="SECONDS",
+                      help="Expected idle timeout in whole seconds (at least 1)")
+    idle.add_argument("--observe-for", type=int, required=True, metavar="SECONDS",
+                      help="End of the idle window, later than the timeout and at most 86400 seconds")
+    idle.add_argument("--min-release-bytes", type=int, metavar="BYTES",
+                      help="Also require a drop of at least this many process GPU bytes")
+    score = commands.add_parser("score-reply", help="Measure token score drift for a fixed reply on vLLM",
+                                description="Replay a fixed continuation on a baseline and optional candidate vLLM target.")
+    score.add_argument("--config", required=True, type=Path,
+                       help="YAML/JSON with prompt, continuation, repeats, baseline and optional candidate (- reads stdin)")
+    score.add_argument("--preview", action="store_true",
+                       help="Show the request plan without resolving credentials or sending traffic")
     marker = commands.add_parser("mark-scale-down", help="Mark an external replica removal in an active run")
     marker.add_argument("run_dir", type=Path)
     marker.add_argument("--event-id", required=True)
@@ -323,6 +353,29 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     _baseline_argument(compare, required=True)
     compare.add_argument("--runs-dir", type=Path, default=Path("runs"), help="Runs directory for named baselines")
     compare.add_argument("--output-format", choices=["text", "json"], default="text")
+    recheck = commands.add_parser("recheck", help="Reassess First answer or Answer correctness using a saved run")
+    recheck.add_argument("report", type=Path, help="Run folder or report JSON file")
+    revised_limit = recheck.add_mutually_exclusive_group(required=True)
+    revised_limit.add_argument("--first-output-ms", type=float, metavar="MS",
+                               help="Revised First answer limit in milliseconds")
+    revised_limit.add_argument("--min-correctness", type=float, metavar="FRACTION",
+                               help="Revised minimum for built-in Answer correctness (0 to 1)")
+    recheck.add_argument("--target", metavar="NAME", help="Required when the report has multiple targets")
+    experiment = commands.add_parser(
+        "experiment", help="Compare matched load points across saved report pairs",
+        description="Compare observed differences at one load point across saved report pairs. "
+                    "Positive performance differences favor B. Reports may show other changes alongside the setting tested.",
+    )
+    experiment.add_argument("--target", required=True, metavar="NAME", help="Target shared by both runs")
+    experiment.add_argument("--point", required=True, metavar="ID", help="Load point ID shared by both runs")
+    experiment.add_argument("--pair", required=True, action="append", nargs=3,
+                            metavar=("ORDER", "A_REPORT", "B_REPORT"),
+                            help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
+    for command in (idle, score, recheck, experiment):
+        command.add_argument("--output-format", choices=["text", "json"], default="text",
+                             help="Result format on stdout")
+        command.add_argument("--json", action="store_const", const="json", dest="output_format",
+                             help="Alias for --output-format json")
     baseline = commands.add_parser("baseline", help="Explicitly save a run for future comparisons")
     actions = baseline.add_subparsers(dest="action", required=True)
     save = actions.add_parser("save", help="Save a chosen report; never changes it during runs")
@@ -394,10 +447,40 @@ def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None
     return deepcopy(config)
 
 
-def load_configuration(path: Path) -> dict:
+def _unique_reply_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise yaml.YAMLError()
+        fields[key] = value
+    return fields
+
+
+class _ReplyLoader(yaml.SafeLoader):
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        # Check explicit fields before YAML expands merges so inherited defaults can be overridden.
+        _unique_reply_fields((key.value, value) for key, value in node.value)
+        return node
+
+
+def _parse_reply_config(raw: str | bytes):
+    # YAML folds literal U+0085 and splits JSON surrogate pairs, changing fixed text.
+    try:
+        try:
+            return json.loads(raw, object_pairs_hook=_unique_reply_fields)
+        except json.JSONDecodeError:
+            return yaml.load(raw, Loader=_ReplyLoader)
+    except (ValueError, LookupError, AttributeError, TypeError, OverflowError, RecursionError):
+        # Tagged YAML constructors can raise built-in exceptions containing private text.
+        raise yaml.YAMLError() from None
+
+
+def load_configuration(path: Path, *, preserve_json_text: bool = False) -> dict:
     if path != Path("-") and not path.exists():
         raise ValueError(f"config file not found: {path}")
-    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
+    raw = sys.stdin.read() if path == Path("-") else path.read_bytes()
+    values = _parse_reply_config(raw) if preserve_json_text else yaml.safe_load(raw)
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values

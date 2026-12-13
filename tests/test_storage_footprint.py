@@ -50,11 +50,14 @@ def test_footprint_round_trip_preserves_models_api_and_failure_evidence(tmp_path
             "current_acceptance": expected.overall, "comparison_status": "absent", "reference": None,
             "reason": "No baseline selected.", "rows": [], "total_rows": 0, "omitted_rows": 0,
         }
+        assert new["finding"] == {"headline": "Answer correctness failed", "detail": ""}
+        assert "finding" not in raw
+        assert "finding" not in expected.model_dump(mode="json")
         assert "comparison_summary" not in raw
         assert "comparison_summary" not in expected.model_dump(mode="json")
         assert {k: v for k, v in new.items()
                 if k not in {"requests", "request_counts", "requests_compact", "comparison_summary",
-                             "scenario_measurements"}} == expected.model_dump(mode="json", exclude={"requests"})
+                             "scenario_measurements", "finding"}} == expected.model_dump(mode="json", exclude={"requests"})
         for record in expected.requests:
             evidence = client.get(f"/api/runs/saved/requests/{record.id}")
             assert evidence.status_code == 200

@@ -9,14 +9,16 @@ arrives; results, comparisons and exports read it and never classify again.
 
 from __future__ import annotations
 
+import math
 import re
-import statistics
 import uuid
 from collections import Counter
 
-from giraffe import states
+from giraffe import reason_codes as rc, states
 from giraffe.display_format import number
-from giraffe.models import CheckResult, RequestSpec
+from giraffe.models import CheckResult, RequestSpec, _check_config
+from giraffe.request_outcome import request_outcome
+from giraffe.stats import median
 
 COLD, CACHE_HIT = "cold", "cache_hit"
 CONDITIONS = (COLD, CACHE_HIT)
@@ -34,7 +36,7 @@ INPUT_TOKEN_TOLERANCE = .1
 QUALIFYING_OUTCOMES = {"ok", "invalid", "budget_exhausted"}
 QUALIFIED_ENGINES = {"llamacpp"}
 # llama.cpp's own system_fingerprint, b<build>-<commit>: positive evidence when the target names no engine.
-LLAMACPP_BUILD = re.compile(r"^b\d+-[0-9a-f]+$")
+LLAMACPP_BUILD = re.compile(r"b[0-9]+-[0-9a-f]+")
 PREFILL_SOURCES = {
     "llamacpp.timings": {
         "engine": "llamacpp", "scope": "per_request",
@@ -103,7 +105,7 @@ def prefill_requests(config, filler_chars_by_length: dict[int, int], *, nonce=la
 
 def timings_source(evidence, engine: str | None) -> str | None:
     """``llamacpp.timings`` when the target identifies llama.cpp, or, with no engine identified, the build marker does."""
-    if engine in QUALIFIED_ENGINES or (engine is None and LLAMACPP_BUILD.match(evidence.build or "")):
+    if engine in QUALIFIED_ENGINES or (engine is None and LLAMACPP_BUILD.fullmatch(evidence.build or "")):
         return "llamacpp.timings"
     return None
 
@@ -115,10 +117,18 @@ def timing_counts(evidence, engine: str | None = None) -> tuple[int, int] | None
     instead qualifies them for that engine. Partial timings (either count missing) are no timing evidence at all."""
     if evidence is None or not (evidence.source if engine is None else timings_source(evidence, engine)):
         return None
+    return _timing_token_counts(evidence)
+
+
+def _timing_token_counts(evidence) -> tuple[int, int] | None:
     processed, cached = evidence.processed_tokens, evidence.cached_tokens
-    if not (isinstance(processed, int) and isinstance(cached, int) and processed + cached > 0):
+    if type(processed) is not int or type(cached) is not int or min(processed, cached) < 0:
         return None
-    return processed, cached
+    total = processed + cached
+    try:
+        return (processed, cached) if total > 0 and math.isfinite(total) else None
+    except OverflowError:
+        return None
 
 
 def cache_band(fraction: float) -> str:
@@ -128,14 +138,20 @@ def cache_band(fraction: float) -> str:
     return "cached" if fraction >= THRESHOLDS["cache_hit_min_cached_fraction"] else "partial"
 
 
+def _response_engine(record, engine: str | None) -> str | None:
+    # An Ollama response uses a similar timings payload. Its own marker takes
+    # precedence over a declaration for this request.
+    return "ollama" if record._system_fingerprint == "fp_ollama" else engine
+
+
 def cache_state(record, engine: str | None) -> tuple[str, str | None]:
     """Return (state, source): the cached share from qualified engine timings and from usage, independent of rate validity.
 
     Present sources in different bands are ``conflicting``; no source is ``unknown``. A rate-qualified sample
     can be conflicting here, since its rate reads timings only; first answers need every source to agree."""
     bands = {}
-    if counts := timing_counts(record.prefill, engine):
-        bands["timings"] = cache_band(counts[1] / sum(counts))
+    if counts := timing_counts(record.prefill, _response_engine(record, engine)):
+        bands["timings"] = _timing_cache_band(counts)
     cached, total = record.cached_prompt_tokens, record.input_tokens
     if isinstance(cached, int) and isinstance(total, int) and 0 <= cached <= total and total > 0:
         bands["usage"] = cache_band(cached / total)
@@ -145,12 +161,46 @@ def cache_state(record, engine: str | None) -> tuple[str, str | None]:
     return (agreed.pop() if len(agreed) == 1 else "conflicting"), "+".join(bands)
 
 
+def _positive_rate(tokens, seconds) -> float | None:
+    try:
+        rate = tokens / seconds if tokens > 0 and seconds > 0 and math.isfinite(seconds) else None
+    except OverflowError:
+        return None
+    return rate if rate is not None and math.isfinite(rate) and rate > 0 else None
+
+
+def _timing_rate(record, counts) -> tuple[float | None, str | None]:
+    evidence = record.prefill
+    duration, reported = evidence.duration_ms, evidence.reported_tokens_per_second
+    if counts is None or duration is None or reported is None:
+        return None, "Engine timing omitted or invalidated new tokens, cached tokens, duration or rate."
+    processed, cached = counts
+    try:
+        computed = _positive_rate(processed, duration / 1000)
+        finite_reported = math.isfinite(reported)
+    except OverflowError:
+        computed, finite_reported = None, False
+    if computed is None or not finite_reported or reported <= 0:
+        return None, "Engine timing did not yield a finite positive rate."
+    if abs(reported - computed) > THRESHOLDS["rate_agreement"] * computed:
+        return None, (f"Engine reported {reported:,.1f} tokens/s; "
+                      f"{processed:,} new tokens in {duration:,.1f} ms is {computed:,.1f} tokens/s.")
+    if record.input_tokens != processed + cached:
+        usage = "no usage.prompt_tokens" if record.input_tokens is None else f"usage.prompt_tokens {record.input_tokens:,}"
+        return None, f"Engine reported {usage}; new plus cached tokens are {processed + cached:,}."
+    return computed, None
+
+
+def _timing_cache_band(counts: tuple[int, int]) -> str:
+    processed, cached = counts
+    return cache_band(cached / (processed + cached))
+
+
 def classify(record, engine: str | None) -> tuple[str | None, str | None, str | None]:
     """Return (condition, exclusion, detail) for one terminal prefill record under ``prefill-v1``."""
-    from giraffe.request_outcome import request_outcome
-    from giraffe.runner import _context_rejection
+    from giraffe.response_evaluation import context_rejection
 
-    if _context_rejection(record):
+    if context_rejection(record):
         return None, "context_rejected", None
     outcome = request_outcome(record)
     if outcome in states.REQUEST_OUTCOME_EXCLUDED - QUALIFYING_OUTCOMES:
@@ -161,24 +211,34 @@ def classify(record, engine: str | None) -> tuple[str | None, str | None, str | 
     evidence = record.prefill
     if evidence is None:
         return None, "no_engine_timing", None
+    engine = _response_engine(record, engine)
     if timings_source(evidence, engine) is None:
         return None, "unqualified_engine", (
             f"Response carried a timings field; engine identified as {engine}." if engine is not None else
             "Response carried a timings field, but neither the target nor the response identified llama.cpp.")
-    processed, cached = evidence.processed_tokens, evidence.cached_tokens
-    duration, reported = evidence.duration_ms, evidence.reported_tokens_per_second
-    if None in (processed, cached, duration, reported) or processed <= 0 or duration <= 0:
-        return None, "inconsistent_timing", "Engine timing omitted new tokens, cached tokens, duration or rate."
-    computed = processed / (duration / 1000)
-    if abs(reported - computed) > THRESHOLDS["rate_agreement"] * computed:
-        return None, "inconsistent_timing", (f"Engine reported {reported:,.1f} tokens/s; "
-                                             f"{processed:,} new tokens in {duration:,.1f} ms is {computed:,.1f} tokens/s.")
-    if record.input_tokens != processed + cached:
-        usage = "no usage.prompt_tokens" if record.input_tokens is None else f"usage.prompt_tokens {record.input_tokens:,}"
-        return None, "inconsistent_timing", f"Engine reported {usage}; new plus cached tokens are {processed + cached:,}."
-    band, planned = cache_band(cached / (processed + cached)), record.workload.get("planned_cache")
+    # Engine qualification can use the target declaration or the current response's build.
+    counts = _timing_token_counts(evidence)
+    rate, detail = _timing_rate(record, counts)
+    if rate is None:
+        return None, "inconsistent_timing", detail
+    band, planned = _timing_cache_band(counts), record.workload.get("planned_cache")
     condition = next((c for c in CONDITIONS if PLANNED_CACHE[c] == planned and CONDITION_CACHE[c] == band), None)
     return (condition, None, None) if condition else (None, "partial_reuse", None)
+
+
+def prefill_rate(record) -> float | None:
+    """Read a saved prefill-v1 sample after checking its numerical evidence."""
+    fields = record.workload
+    condition = fields.get("prefill_condition")
+    if (fields.get("prefill_definition") != DEFINITION_ID or condition not in CONDITIONS
+            or fields.get("planned_cache") != PLANNED_CACHE[condition] or fields.get("prefill_exclusion") is not None
+            or record.http_status != 200 or request_outcome(record) not in QUALIFYING_OUTCOMES
+            or record.prefill is None or record.prefill.source != "llamacpp.timings"):
+        return None
+    counts = timing_counts(record.prefill)
+    if counts is None or _timing_cache_band(counts) != CONDITION_CACHE[condition]:
+        return None
+    return _timing_rate(record, counts)[0]
 
 
 def classification(record, engine: str | None) -> dict:
@@ -228,7 +288,10 @@ def _server_rate(before, after):
     if seconds <= 0:
         return row | {"token_delta": tokens, "seconds_delta": seconds,
                       "reason": "The server's prompt seconds counter did not advance during this length."}
-    return row | {"state": states.PREFILL_MEASURED, "tokens_per_second": tokens / seconds,
+    rate = _positive_rate(tokens, seconds)
+    if rate is None:
+        return row | {"reason": "The server counters did not yield a finite positive rate during this length."}
+    return row | {"state": states.PREFILL_MEASURED, "tokens_per_second": rate,
                   "token_delta": tokens, "seconds_delta": seconds}
 
 
@@ -249,7 +312,6 @@ async def execute(run, target, client):
     from giraffe.check_verdicts import server_engine
     from giraffe.concurrent_load import context_window_fact
     from giraffe.local_tokenizer import prepare_messages
-    from giraffe.runner import _check_config
 
     config = _check_config(run.config, "prefill")
     settings = config.prefill
@@ -265,8 +327,10 @@ async def execute(run, target, client):
         # Runs before the record is persisted, so the journal and report carry one classification.
         engine = server_engine(run, target)
         if record.prefill is not None:
-            record.prefill.source = timings_source(record.prefill, engine)
+            record.prefill.source = timings_source(record.prefill, _response_engine(record, engine))
         record.workload.update(classification(record, engine))
+        if record.prefill is not None and record.prefill.source is None:
+            record.prefill.build = None
 
     stopped = None
     try:
@@ -322,27 +386,16 @@ async def execute(run, target, client):
                 run.finish_condition(target.name, scenario(condition, length))
 
 
-def _median(values):
-    values = [value for value in values if value is not None]
-    return statistics.median(values) if values else None
-
-
-def _rate(record):
-    evidence = record.prefill
-    return evidence.processed_tokens / (evidence.duration_ms / 1000)
-
-
 def first_answer_rows(rows, condition, *, verified=False):
     """Answered requests of a condition with a client-observed first answer, whatever their engine timing.
 
     Cache counts that contradict the condition (another band, or sources that disagree) are left out: such a
     response is not a cold or cache-hit first answer. ``verified`` keeps only responses whose cache counts confirm
     the condition, the cohort a baseline compares; the display also keeps responses with no cache counts."""
-    from giraffe.request_outcome import request_outcome
-
-    allowed = {CONDITION_CACHE[condition]} | (set() if verified else {"unknown"})
+    allowed = (CONDITION_CACHE[condition],) if verified else (CONDITION_CACHE[condition], "unknown")
     return [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]
             and request_outcome(r) == "ok" and r.first_output_ms is not None
+            and r.first_output_ms >= 0 and math.isfinite(r.first_output_ms)
             and r.workload.get("prefill_cache") in allowed]
 
 
@@ -411,70 +464,31 @@ def shorter_timeout(current, old) -> tuple[float, float] | None:
     return timeouts if timeouts[0] < timeouts[1] else None
 
 
-def _server_failure(record) -> str | None:
-    """``timeout`` or ``context_rejected``: what the same server did with the same prompt. HTTP and connection
-    errors count only through the error rate."""
-    from giraffe.request_outcome import request_outcome
-
-    if record.workload.get("prefill_exclusion") == "context_rejected":
-        return "context_rejected"
-    return "timeout" if request_outcome(record) == "timeout" else None
-
-
-SERVER_FAILURE_TEXT = {"timeout": "timed out", "context_rejected": "were rejected for context length"}
-
-
-def new_server_failures(current, old, length: int, planned: int) -> dict | None:
-    """More unique prompts at one length that timed out or were rejected for context length now than in the
-    baseline, for identical request shapes: the regression itself may remove the samples that would show it.
-
-    Returns None when there is nothing to report, else ``status``, the counted current records, both counts as
-    "k of n" and the reason. HTTP 429 responses count on neither side; a fail must hold even if every baseline 429
-    had been a failure (a current 429 could only hide another failure). Otherwise, or when a shorter current
-    request timeout leaves no extra failures once timeouts are dropped, the row is inconclusive."""
-    failed, before = [r for r in current if _server_failure(r)], [r for r in old if _server_failure(r)]
-    if len(failed) <= len(before):
-        return None
-    reason = None
-    if timeouts := shorter_timeout(current, old):
-        failed, before = ([r for r in records if _server_failure(r) != "timeout"] for records in (failed, before))
-        if len(failed) <= len(before):
-            reason = f"The current request timeout {timeouts[0]:g} s is shorter than the baseline's {timeouts[1]:g} s."
-    values = (f"{len(failed)} of {planned}", f"{len(before)} of {planned}")
-    if reason is None:
-        kinds = Counter(_server_failure(r) for r in failed)
-        reason = (" and ".join(f"{count} of {planned} cold prompts {SERVER_FAILURE_TEXT[kind]}" for kind, count in kinds.items())
-                  + f" at {length:,} tokens; the baseline had {len(before) or 'none'}.")
-        limited = [sum(map(rate_limited, records)) for records in (current, old)]
-        if len(failed) > len(before) + limited[1]:
-            if any(limited):
-                reason += " Rate-limited requests (HTTP 429) are left out; the increase holds even if they had failed."
-            return {"status": "fail", "records": failed, "values": values, "reason": reason}
-        reason += (f" The baseline had {limited[1]} rate-limited request{'s' if limited[1] != 1 else ''} (HTTP 429) "
-                   "at this length, so the counts are not comparable.")
-    return {"status": "inconclusive", "records": [], "values": values, "reason": reason}
-
-
 def _condition(rows, condition, planned, entry):
     planned_rows = [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]]
     answered = first_answer_rows(rows, condition)
-    qualified = [r for r in planned_rows if r.workload.get("prefill_condition") == condition]
-    excluded = Counter(r.workload.get("prefill_exclusion") or "partial_reuse"
-                       for r in planned_rows if r.workload.get("prefill_condition") != condition)
+    samples = [(r, rate) for r in planned_rows if r.workload.get("prefill_condition") == condition
+               and (rate := prefill_rate(r)) is not None]
+    qualified = [r for r, _ in samples]
+    qualified_ids = {r.id for r in qualified}
+    excluded = Counter(
+        r.workload.get("prefill_exclusion") or (
+            "inconsistent_timing" if r.workload.get("prefill_condition") == condition else "partial_reuse"
+        ) for r in planned_rows if r.id not in qualified_ids)
     if missing := planned - len(planned_rows):
         code = entry["exclusion"] if entry["exclusion"] in {"window_exceeded", "not_sent"} else "not_sent"
         excluded[code] += missing
     evidence = [r.prefill for r in qualified]
     value = {
         "state": states.PREFILL_MEASURED if qualified else states.PREFILL_UNAVAILABLE,
-        "median_tokens_per_second": _median([_rate(r) for r in qualified]),
+        "median_tokens_per_second": median(rate for _, rate in samples),
         "n": len(qualified), "planned": planned, "source": "llamacpp.timings" if qualified else None,
         "scope": PREFILL_SOURCES["llamacpp.timings"]["scope"] if qualified else None,
-        "input_tokens_median": _median([r.input_tokens for r in qualified]),
-        "processed_tokens_median": _median([e.processed_tokens for e in evidence]),
-        "cached_tokens_median": _median([e.cached_tokens for e in evidence]),
-        "prompt_ms_median": _median([e.duration_ms for e in evidence]),
-        "first_output_median_ms": _median([r.first_output_ms for r in answered]), "first_output_n": len(answered),
+        "input_tokens_median": median([r.input_tokens for r in qualified]),
+        "processed_tokens_median": median([e.processed_tokens for e in evidence]),
+        "cached_tokens_median": median([e.cached_tokens for e in evidence]),
+        "prompt_ms_median": median([e.duration_ms for e in evidence]),
+        "first_output_median_ms": median([r.first_output_ms for r in answered]), "first_output_n": len(answered),
         "first_output_verified_n": len(first_answer_rows(rows, condition, verified=True)),
         "excluded": dict(excluded), "reason": None, "notes": [],
         "request_ids": [r.id for r in planned_rows],
@@ -484,10 +498,10 @@ def _condition(rows, condition, planned, entry):
         value["reason"] = entry["reason"] if entry["exclusion"] and not planned_rows else counts
     elif counts:
         value["notes"].append(f"Excluded: {counts}.")
-    if (median := value["input_tokens_median"]) is not None:
+    if (input_median := value["input_tokens_median"]) is not None:
         requested = entry["requested_input_tokens"]
-        if abs(median - requested) > requested * INPUT_TOKEN_TOLERANCE:
-            value["notes"].append(f"The engine counted a median of {median:,.0f} input tokens for a "
+        if abs(input_median - requested) > requested * INPUT_TOKEN_TOLERANCE:
+            value["notes"].append(f"The engine counted a median of {input_median:,.0f} input tokens for a "
                                   f"{requested:,}-token request.")
     if condition == COLD and excluded.get("partial_reuse"):
         value["notes"].append(
@@ -553,7 +567,7 @@ def result(run, target):
     builds = sorted({r.prefill.build for r in records
                      if r.workload.get("prefill_condition") and r.prefill is not None and r.prefill.build})
     engine, engine_source = server_engine(run, target), None
-    if engine is None and any(LLAMACPP_BUILD.match(build) for build in builds):
+    if engine is None and any(LLAMACPP_BUILD.fullmatch(build) for build in builds):
         # Plain llama-server declares nothing; its own build marker on qualified samples identifies it.
         engine, engine_source = "llamacpp", "build_marker"
     # One display label for the terminal and the UI.
@@ -565,8 +579,10 @@ def result(run, target):
         "builds": builds, "source_reference": PREFILL_SOURCES["llamacpp.timings"]["reference"],
         "lengths": lengths, "latest_receipt": data.get("latest_receipt"),
     }}
-    if not measured and "prefill" in run.unfinished[target.name]:
+    unfinished = "prefill" in run.unfinished[target.name]
+    if unfinished:
         metrics["reason_code"] = "unfinished"
     return CheckResult(id="prefill", title="Prompt processing speed", target=target.name,
-                       status="pass" if measured else "inconclusive", summary=summary_text(lengths),
+                       status="pass" if measured and not unfinished else "inconclusive",
+                       summary=summary_text(lengths), reasons=[rc.reason("unfinished")] if unfinished else [],
                        metrics=metrics, required=False, evidence_ids=[r.id for r in records])

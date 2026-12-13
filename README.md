@@ -278,12 +278,15 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 The catalog includes verdict checks and three server observations: **GPU metrics**,
 **Prompt cache evidence** and **Prompt processing speed**. They remain in the selected
 checks and baseline configuration. Missing GPU telemetry, missing or inactive prefix
-caching and missing engine prompt timings do not change the verdict. GPU hardware faults and an exceeded configured temperature limit can
-still fail the run. Prompt cache evidence never fails the run. Prompt processing speed never
-fails the run on its own; its requests count toward Access and Serving like other traffic
-(response timeouts and context-length rejections excepted), and with `--baseline` more
-timeouts or context-length rejections for the same prompts, a higher error rate or a slower
-prefill rate fails the comparison, as does a slower first answer beside a comparable rate.
+caching and missing engine prompt timings do not change the verdict. GPU hardware
+faults and an exceeded configured temperature limit can fail the run. Prompt cache
+evidence never fails the run. Eligible prefill
+failures contribute to Access and Serving. Prefill successes leave the ordinary sample
+cohorts unchanged. A baseline can establish a material slowdown or an increase in
+eligible failures. See [Prompt processing speed](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#prompt-processing-speed).
+
+For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)
+to measure how the same supplied reply scores across replays and model versions.
 
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)
@@ -352,11 +355,15 @@ diagnostic stages and RAM measurements. JSON reports retain those measurements.
 
 Results are **pass**, **fail**, **inconclusive**, **skipped** or **blocked**. Missing delivery or measurement evidence stays inconclusive. Inspect the request evidence before attributing a failure to your inference server.
 
+To check whether a model unloads on schedule without waking it, use
+[`giraffe idle-unload`](https://github.com/0dust/giraffe/blob/main/docs/running.md#verify-idle-unloading)
+with a live local snapshot from your model controller.
+
 ## Documentation
 
 [Documentation index](https://github.com/0dust/giraffe/blob/main/docs/README.md) — detailed guides in the same repository:
 
-[Running & baselines](https://github.com/0dust/giraffe/blob/main/docs/running.md) · [Workloads & measurements](https://github.com/0dust/giraffe/blob/main/docs/workloads.md) · [Offline & Docker](https://github.com/0dust/giraffe/blob/main/docs/offline.md) · [Resource limits](https://github.com/0dust/giraffe/blob/main/docs/resources.md)
+[Running & baselines](https://github.com/0dust/giraffe/blob/main/docs/running.md) · [Experiments & saved rechecks](https://github.com/0dust/giraffe/blob/main/docs/experiments.md) · [Workloads & measurements](https://github.com/0dust/giraffe/blob/main/docs/workloads.md) · [Offline & Docker](https://github.com/0dust/giraffe/blob/main/docs/offline.md) · [Resource limits](https://github.com/0dust/giraffe/blob/main/docs/resources.md)
 
 ## Community
 

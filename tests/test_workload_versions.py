@@ -30,7 +30,7 @@ PINNED = {
 }
 # No pure request builder exists for these workloads: their RequestSpecs are
 # constructed inside asynchronous execution, with run/response/credential state.
-VERSION_ONLY = {"gateway_access": 1, "gateway_policy": 1, "tool_conversations": 1}
+VERSION_ONLY = {"cancellation": 1, "gateway_access": 1, "gateway_policy": 1, "tool_conversations": 1}
 
 
 def _config(**settings):
@@ -248,6 +248,8 @@ def test_module_comments_do_not_affect_workload_fingerprint(monkeypatch):
 
 @pytest.mark.parametrize(("checks", "settings", "names"), [
     (["serving"], {}, set()),
+    (["cancellation"], {}, {"cancellation"}),
+    (["recovery"], {}, set()),
     (["load"], {}, {"load_test"}),
     (["prefill"], {}, {"prefill"}),
     (["multi_user"], {}, {"multi_user"}),
@@ -324,6 +326,29 @@ def test_workload_version_bump_changes_selected_identity(monkeypatch):
     monkeypatch.setitem(WORKLOAD_VERSIONS, "load_test", 2)
     after, _ = build_workload_identity(config)
     assert fixture_hash(before) != fixture_hash(after)
+
+
+def test_cancellation_identity_tracks_eligible_target_and_ignores_dormant_evidence_settings():
+    from giraffe.runner import build_workload_identity
+
+    def identity(local, options):
+        targets = [
+            {"name": name, "url": f"http://{'localhost' if name == local else 'gpu-box'}:30000",
+             "model": "test", "metrics_profile": "sglang"}
+            for name in ("first", "second")
+        ]
+        config = RunConfig(checks=["cancellation"], targets=targets,
+                           test_options={"cancellation": options})
+        return build_workload_identity(config)[0]
+
+    trace = {"trace_file": "/server/traces.jsonl"}
+    eligible = identity("first", trace)
+    swapped = identity("second", trace)
+    assert eligible["server_stop_targets"] == {"first": "sglang"}
+    assert swapped["server_stop_targets"] == {"second": "sglang"}
+    assert fixture_hash(eligible) != fixture_hash(swapped)
+    assert identity(None, trace) == identity(None, {})
+    assert identity("first", trace | {"server_log": "/unused.log"}) == eligible
 
 
 def test_gateway_settings_preserve_shared_comparability_but_selected_builder_version_does_not(monkeypatch):

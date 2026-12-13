@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Mapping
 from decimal import Decimal
 from functools import lru_cache
 from statistics import NormalDist
@@ -12,14 +13,13 @@ import heapq
 import random
 from typing import Any
 
-from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
+from giraffe import states
+from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe, probe_runtime, server_request_bound
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
-from giraffe.gateway_access import (configured_probe_count as configured_access_probe_count,
-                                    deferred_for_shared_targets as defer_gateway_access)
-from giraffe.gateway_attribution import (POLL_FRACTIONS, configured_probe_count,
-                                         deferred_for_shared_targets, reader_preflight_bound)
-from giraffe.gateway_policy import deferred_for_shared_targets as defer_gateway_policy
+from giraffe.gateway_access import configured_probe_count as configured_access_probe_count
+from giraffe.gateway_attribution import POLL_FRACTIONS, configured_probe_count, reader_preflight_bound
+from giraffe.gateway_schedule import gateway_schedule
 from giraffe.concurrent_load import context_window as observed_context_window, prompt_overhead
 from giraffe.identities import gateway_identities_only
 from giraffe.logprob_workload import corpus_width, sample_count
@@ -27,12 +27,17 @@ from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservat
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
+from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, label_prompt, prefix_admitted
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
 
 def _target_count(row, target):
     return row.get("target_request_counts", {}).get(target, row["requests_per_target"])
+
+
+def _target_kind(row, target):
+    return row.get("target_kinds", {}).get(target, row["kind"])
 
 
 def _request_quotas(config):
@@ -91,10 +96,13 @@ def _warning_title(row):
     return CATALOGUE_NAMES.get(check, row["title"])
 
 
-def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], observations=None) -> dict[str, Any]:
+def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], observations=None, *,
+               response: Mapping[str, ResponseBatch] | None = None) -> dict[str, Any]:
     """Describe known traffic time separately from requests at unknown speed."""
     from giraffe.latency import calibrated_context_fixtures, comparable_latency, input_bucket
 
+    if response is None:
+        response = {batch.scenario: batch for batch in response_batches(config)}
     components, unknowns, timeline = [], [], []
     timing_phases = []
     uncertain_observations = []
@@ -106,11 +114,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
     shared_gateway = (not gateway_identities_only(selected) and any(
         _target_count(row, target.name) for row in rows if row["id"] in SHARED_BASELINE_EXCLUDED_WORKLOADS
         for target in config.targets))
-    defer_access = defer_gateway_access(config)
-    cross_target_attribution = deferred_for_shared_targets(config)
-    defer_attribution = cross_target_attribution or (defer_access and "gateway_attribution" in selected)
-    defer_policy = defer_gateway_policy(config) or (defer_access and "gateway_policy" in selected
-                                                  and config.gateway_policy is not None and config.gateway_policy.supported)
+    defer_access, defer_policy, defer_attribution, cross_target_attribution = gateway_schedule(config)
     attribution_steps = {"gateway_attribution", "gateway_attribution_preflight", "gateway_attribution_settle"}
     requirements = required_concurrency(config)
     pool = min(requirements["peak"], config.concurrency) if config.concurrency else requirements["peak"]
@@ -120,7 +124,9 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
 
     def effective(check):
         if check not in effective_configs:
-            options = config.effective_response() if check == "serving" else config.effective_check(check)
+            batch = response.get("warm" if check == "serving" else check)
+            options = ({"samples": batch.count, "request_timeout_seconds": batch.request_timeout_seconds,
+                        "max_output_tokens": batch.max_output_tokens} if batch else config.effective_check(check))
             effective_configs[check] = config.model_copy(update={key: value for key, value in options.items() if key != "limits"})
         return effective_configs[check]
 
@@ -508,7 +514,8 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
         ordered = [row for row in ordered if row["id"] not in {"pack_control", "pack_loaded"}]
         after_context = next(index for index, row in enumerate(ordered) if row["id"] == "context") + 1
         ordered[after_context:after_context] = pack_rows
-    has_initial = any(row["id"] == "initial" for row in ordered)
+    initial_batch = response.get("initial")
+    has_initial = initial_batch is not None
     for target in config.targets:
         has_observations = bool((observations or {}).get(target.name))
         restart_requested = config.restart_target == target.name
@@ -522,7 +529,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
         elif initial_count:
             setup(target.name, "initial", "Initial connection allowance", "test_options.access.request_timeout_seconds"
                   if "access" in selected else "test_options.serving.request_timeout_seconds",
-                  config.effective_initial()["request_timeout_seconds"])
+                  initial_batch.request_timeout_seconds)
         if config.stream and (restarting or (shared_gateway and not restart_requested)):
             # The ordinary initial request consumes quota; readiness is exempt.
             # Optional streamed evidence uses spare quota and shares one timeout across retries.
@@ -543,7 +550,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                       min(5, config.effective_check("cancellation")["cleanup_seconds"]), "test_options.cancellation.cleanup_seconds")
             if count == 0:
                 continue
-            check = {"initial": "serving", "warm": "serving", "pack_control": "correctness",
+            check = {"warm": "serving", "pack_control": "correctness",
                      "pack_loaded": "correctness", "context_first_batch": "context",
                      "recovery_prime": "recovery", "recovery_baseline": "recovery",
                      "limits.stop_control": "cancellation", "backend_cancellation": "cancellation",
@@ -698,9 +705,10 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 continue
             options = effective(check)
             fixtures = fixtures_for(check) if has_observations else {}
-            key = {"initial": "short", "warm": "short", "recovery_baseline": "sustained",
-                   "recovery_prime": "sustained", "recovery": "sustained", "context_first_batch": "context",
-                   "limits.stop_control": "limits"}.get(name, name)
+            batch = response.get(name)
+            key = (batch.fixture_key if batch else
+                   {"recovery_baseline": "sustained", "recovery_prime": "sustained", "recovery": "sustained",
+                    "context_first_batch": "context", "limits.stop_control": "limits"}.get(name, name))
             specs = fixtures.get(key, [])
             concurrency = config.effective_check(check).get("concurrency", 1) if check in {"correctness", "json"} else 1
             measurement_source = None
@@ -862,8 +870,6 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 if name == "context":
                     specs = []
                     count = 1 + 2 * next(item["requests_per_target"] for item in rows if item["id"] == "context_first_batch")
-                elif name == "backend_cancellation":
-                    count = 3 * config.effective_check("cancellation")["samples"]
                 else:
                     unknown(target.name, row, None, options.request_timeout_seconds, None)
                     continue
@@ -940,10 +946,14 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
     midpoint = (low + high) / 2
     drain_fraction = combine("drain_uncertainty_seconds") / midpoint if midpoint else 0
     fixed_fraction = fixed_seconds / midpoint if midpoint else 0
-    confidence = ("low" if unknowns or uncertain_observations or not components else
-                  "high" if fixed_fraction >= .8 and drain_fraction <= .2 else "medium")
-    if confidence == "medium" and high - low > midpoint:
-        confidence = "low"
+    if unknowns or uncertain_observations or not components:
+        confidence = states.PLAN_CONFIDENCE_LOW
+    elif fixed_fraction >= .8 and drain_fraction <= .2:
+        confidence = states.PLAN_CONFIDENCE_HIGH
+    else:
+        confidence = states.PLAN_CONFIDENCE_MEDIUM
+    if confidence == states.PLAN_CONFIDENCE_MEDIUM and high - low > midpoint:
+        confidence = states.PLAN_CONFIDENCE_LOW
         uncertain_observations.append("The combined duration range is too wide for medium confidence.")
     setup_totals = [sum(item["high_seconds"] for item in timeline
                         if item["target"] == target.name and item["kind"] == "setup") for target in config.targets]
@@ -1158,6 +1168,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
             "actions": [{"label": label, "field": field, "value": required}],
         })
     known = bool(components) or not unknowns
+    states.check_plan_confidence(confidence)
     return {"estimated_seconds": round(midpoint, 3) if known else None,
             "has_complete_time_estimate": has_complete_time_estimate,
             "check_time_summaries": check_time_summaries, "setup_time_summaries": setup_time_summaries,
@@ -1178,7 +1189,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 (["Confidence remains low because these components have unknown duration: " +
                   ", ".join(dict.fromkeys(item["title"] for item in unknowns)) + "."] if unknowns else []) +
                 ([f"Request deadlines after sending stops contribute {combine('drain_uncertainty_seconds'):g} seconds of uncertainty; more latency samples cannot remove that configured bound."]
-                 if confidence == "low" and drain_fraction > .2 else []),
+                 if confidence == states.PLAN_CONFIDENCE_LOW and drain_fraction > .2 else []),
             "errors": errors, "time_warnings": warnings, "load_sample_warnings": load_sample_warnings,
             "load_sending_extensions": load_sending_extensions,
             "load_upper_allowance_kind": load_upper_allowance_kind}
@@ -1191,7 +1202,8 @@ def _context_window_article(value):
 
 def _count_state(config: RunConfig | ConfigDraft, *,
                  pack_details: dict[str, Any] | None = None,
-                 context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+                 context_windows: dict[str, dict] | None = None,
+                 response: Mapping[str, ResponseBatch] | None = None) -> dict[str, Any]:
     """Count complete fixed work before hard caps; leave adaptive totals unknown.
 
     Rows account for shared controls only once. ``known`` includes only exact
@@ -1246,32 +1258,33 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     # Only fixture cardinalities are needed. Keep context filler small even if
     # the operator has configured a very large context limit.
     fixtures = builtin_fixtures(config.model_copy(update={"context_limit": 128}))
-    initial = bool(selected & {"access", "serving", "first_output", "generation"})
-    if initial or config.restart_target:
-        owner = next((check for check in ("serving", "first_output")
-                      if check in selected and config.test_options.get(check) is not None
-                      and config.test_options[check].max_output_tokens is not None), None)
+    if response is None:
+        response = {batch.scenario: batch for batch in response_batches(config)}
+    initial_batch = response.get("initial")
+    initial = initial_batch is not None
+    if initial_batch or config.restart_target:
+        preparation_batch = initial_batch or initial_response_batch(config)
+        owner = preparation_batch.output_cap_check
         warn_output_space("Initial connection" if initial else "Restart readiness",
-                          config.effective_initial()["max_output_tokens"], config.context_limit,
+                          preparation_batch.max_output_tokens, config.context_limit,
                           f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
-    if initial:
-        add("initial", 1, "One generated request checks the connection. Time to first text uses this same request.",
+    if initial_batch:
+        add("initial", initial_batch.count,
+            "One generated request checks the connection. Time to first text uses this same request.",
             title=CHECK_NAMES["access"])
     if config.restart_target:
         add("restart_readiness", None,
             f"GET readiness polls for {config.restart_target}, then one inference probe outside the request budget.",
             kind="bounded", title="Restart readiness")
-    warm_count = config.effective_response()["samples"] if selected & {"serving", "first_output"} else 0
-    if warm_count:
-        add("warm", warm_count, "Repeated connection requests reused to compare response timing and mixed-length requests.",
+    if warm_batch := response.get("warm"):
+        add("warm", warm_batch.count, "Repeated connection requests reused to compare response timing and mixed-length requests.",
             title=CHECK_NAMES["serving"])
     for check in ("access", "serving", "first_output"):
         if check in selected:
             add(check, 0, "Reuses requests from the other selected checks; adds no requests.")
 
-    if "generation" in selected:
-        count = config.effective_check("generation")["samples"]
-        add("generation", count, f"{count} copies of the generated passage.")
+    if generation_batch := response.get("generation"):
+        add("generation", generation_batch.count, f"{generation_batch.count} copies of the generated passage.")
 
     pack_selected = config.request_source == "request_pack" and bool(selected & {"load", "correctness"})
     pack = active_pack(config)
@@ -1279,6 +1292,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     for check in sorted(selected & {"generation", "context", "correctness", "json",
                                    "cancellation", "recovery", "prefix"}):
         if pack_selected and check == "correctness":
+            continue
+        if check == "generation":
+            owner = generation_batch.output_cap_check
+            warn_output_space(CHECK_NAMES[check], generation_batch.max_output_tokens, config.context_limit,
+                              f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
             continue
         options = config.effective_check(check)
         overrides = config.test_options.get(check)
@@ -1330,29 +1348,42 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         count = max(config.effective_check("json")["samples"], len(fixtures["json"]))
         add("json", count, f"{count} generated structured-answer requests.")
 
+    server_counts = {}
     if "cancellation" in selected:
-        recipe = {step.scenario: step for step in cancellation_recipe(config.effective_check("cancellation"), fixtures["limits"])}
+        options = config.effective_check("cancellation")
+        recipe = {step.scenario: step for step in cancellation_recipe(options, fixtures["limits"])}
         add("limits.stop_control", recipe["stop_control"].count, "One full-output control for stop-sequence enforcement.")
-        count = sum(step.count for step in recipe.values()
-                    if step.kind == "exact" and step.scenario != "stop_control")
+        count = sum(step.count for step in recipe.values() if step.scenario != "stop_control")
         add("cancellation", count, "Output/stop controls, a pre-cancellation baseline, a client cancellation, a client deadline self-test and follow-up health requests.")
-        if BACKEND_STEP in recipe:
-            add("backend_cancellation", None,
-                f"Runtime and local evidence availability determine whether up to {recipe[BACKEND_STEP].count} additional verification requests run.",
+        server_counts = {target.name: server_request_bound(options["samples"], probe_runtime(config, target))
+                         for target in config.targets}
+        if bound := max(server_counts.values()):
+            add(BACKEND_STEP, bound,
+                "Each probe sends a cancellation and a follow-up. Only Ollama also sends an uncancelled reference.",
                 kind="bounded", title="Backend cancellation verification")
+            if len(set(server_counts.values())) > 1:
+                rows[-1].update(target_request_counts=server_counts,
+                                target_kinds={name: "bounded" if count else "exact" for name, count in server_counts.items()})
     if "recovery" in selected:
         options = config.effective_check("recovery")
         later_reserves = recovery_later_reserves(config)
         minimum_recovery = 2 * options["samples"] + max(options["limits"]["min_samples"], options["concurrency"] * 2)
-        eligible = {target: int(quota is None or quota - sum(_target_count(row, target) or 0 for row in rows)
-                                > later_reserves[target][0] + minimum_recovery)
-                    for target, quota in quotas.items()}
+        # The server-stop row is an upper bound decided at run time; like main's unplanned row it does not
+        # reduce warm-up eligibility, only makes the warm-up kind uncertain for targets it may reach.
+        warmup_threshold = {target: later_reserves[target][0] + minimum_recovery + sum(
+            _target_count(row, target) or 0 for row in rows if row["id"] != BACKEND_STEP) for target in quotas}
+        eligible = {target: int(quota is None or quota > warmup_threshold[target]) for target, quota in quotas.items()}
         different_eligibility = len(set(eligible.values())) > 1
-        uncertain = config.max_requests is not None and (any(row["kind"] != "exact" for row in rows) or different_eligibility)
+        # Per target: only earlier rows that may send it an unknown number of requests make its warm-up uncertain.
+        kinds = {target: "bounded" if any(eligible.values()) and config.max_requests is not None and (different_eligibility or any(
+                     _target_kind(row, target) != "exact" and _target_count(row, target) != 0 for row in rows)) else "exact"
+                 for target in quotas}
         add("recovery_prime", max(eligible.values()), "One baseline warm-up when remaining target/run budget exceeds later fixed work, both probe batches and the minimum load batch.",
-            kind="bounded" if any(eligible.values()) and uncertain else "exact", title="Recovery baseline warm-up")
+            kind="bounded" if "bounded" in kinds.values() else "exact", title="Recovery baseline warm-up")
         if different_eligibility:
             rows[-1]["target_request_counts"] = eligible
+        if len(set(kinds.values())) > 1:
+            rows[-1]["target_kinds"] = kinds
         add("recovery_baseline", options["samples"], "Matched quiet controls before sustained load.")
         add("recovery", options["samples"], "Fixed follow-up health requests after sustained load.")
         if options["sustained_seconds"] > 0:
@@ -1588,11 +1619,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if config.overlap_models and target_count > 1:
         warnings.append("Models run at the same time and share Max concurrency. Their actual overlap depends on when request slots become free.")
     known_counts, planned_counts, counted = {}, {}, {}
-    unknown = any(row["requests_per_target"] is None and not row.get("target_request_counts") for row in rows)
+    unknown = any(_target_count(row, target) is None for row in rows for target in quotas)
     for target in quotas:
         counts = [_target_count(row, target) for row in rows]
         known_counts[target] = sum(row.get("known_scheduled_requests", count or 0
-                                           if row["kind"] == "exact" else 0)
+                                           if _target_kind(row, target) == "exact" else 0)
                                    for row, count in zip(rows, counts))
         if not unknown:
             planned_counts[target] = sum(counts)
@@ -1605,7 +1636,8 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     planned = next(iter(planned_counts.values())) if len(set(planned_counts.values())) == 1 else None
     planned_total = sum(planned_counts.values()) if planned_counts else None
     estimated = any(row["kind"] == "estimate" for row in rows)
-    kind = "bounded" if unknown or any(row["kind"] == "bounded" for row in rows) else "estimate" if estimated else "exact"
+    kind = ("bounded" if unknown or any(_target_kind(row, target) == "bounded" for row in rows for target in quotas)
+            else "estimate" if estimated else "exact")
     adaptive_estimates = {}
     if config.max_requests is not None and "recovery" in selected and config.effective_check("recovery")["sustained_seconds"] > 0:
         adaptive_estimates["sustained"] = max(config.effective_check("recovery")["limits"]["min_samples"],
@@ -1647,13 +1679,12 @@ def _count_state(config: RunConfig | ConfigDraft, *,
 
     exact_limit = required_cap(planned_counts) if kind == "exact" else None
     coverage_counts = planned_counts if exact_limit is not None else known_counts
-    if load_plan:
-        # Calibration has a finite attempt allowance. A suggested budget must
-        # cover that allowance as well as scheduled work.
+    if load_plan or any(server_counts.values()):
+        # A suggested budget must include finite probe and calibration allowances, even when
+        # adaptive traffic elsewhere in the run makes the full request count unknown.
         calibration = sum(row["requests_per_target"] or 0 for row in rows if row["id"] == "load_calibration")
-        coverage_counts = {target: math.ceil(planned_counts[target] if planned_counts else count + calibration)
+        coverage_counts = {target: math.ceil(planned_counts.get(target, count + calibration + server_counts.get(target, 0)))
                            for target, count in known_counts.items()}
-    required = required_cap(coverage_counts)
 
     compatibility_quotas, compatibility_attempts = {}, {}
     gateway_rows = [row for row in rows if row["id"] in SHARED_BASELINE_EXCLUDED_WORKLOADS]
@@ -1676,9 +1707,15 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 if quota is not None:
                     compatibility_attempts[target.name] = min(MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS,
                                                               max(0, quota - compatibility_floor))
-    compatibility_limit = required_cap(coverage_counts | compatibility_quotas) if compatibility_quotas else None
-    attribution_limit = compatibility_limit if any(attribution_counts[target] for target in compatibility_quotas) else None
-    required = max(required, compatibility_limit or 0)
+    suggested_counts = coverage_counts | compatibility_quotas
+    if "recovery" in selected and any(server_counts.values()):
+        # The new quota can enable a previously omitted warm-up. Include gateway retries
+        # before checking the threshold, even when sustained traffic has no fixed count.
+        for target, count in suggested_counts.items():
+            if not eligible[target] and count > warmup_threshold[target]:
+                suggested_counts[target] += 1
+    required = required_cap(suggested_counts)
+    attribution_limit = required if any(attribution_counts[target] for target in compatibility_quotas) else None
 
     request_warnings = []
     affected_targets = []
@@ -1686,7 +1723,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         if quota is None:
             continue
         compatibility_risk = compatibility_quotas.get(target, 0) > quota
-        if known_counts[target] > quota or planned_counts.get(target, 0) > quota or compatibility_risk:
+        if known_counts[target] + server_counts.get(target, 0) > quota or planned_counts.get(target, 0) > quota or compatibility_risk:
             elapsed, cut, fixed_cut = 0, [], False
             affected_targets.append((target, quota))
             for row in rows:
@@ -1720,7 +1757,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 "actions": [{"label": f"Use {required:,} total requests", "field": "max_requests", "value": required},
                             *edits]})
             warnings.append(message)
-        if (unknown or kind != "exact") and config.max_requests < 20 * estimated_total:
+        # Server probes and the warm-up they can displace have finite allowances.
+        finite = {BACKEND_STEP, "recovery_prime"} if server_counts.get(target) else set()
+        target_open = any(_target_count(row, target) != 0 and (_target_count(row, target) is None or _target_kind(row, target) != "exact")
+                          for row in rows if row["id"] not in finite)
+        if target_open and config.max_requests < 20 * estimated_total:
             message = f"{target}: duration-based or adaptive traffic can exhaust the request budget and leave checks unfinished."
             request_warnings.append({"kind": "adaptive_risk", "fields": ["max_requests"], "msg": message})
             warnings.append(message)
@@ -1747,12 +1788,13 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         warnings = [item for item in warnings if item not in {notice["msg"] for notice in notices}]
         warnings.append(combined["msg"])
     request_warnings = grouped
-    return {"rows": rows, "warnings": warnings, "load_plan": load_plan, "load_warnings": load_warnings,
+    return {"rows": rows, "response": response, "warnings": warnings, "load_plan": load_plan, "load_warnings": load_warnings,
             "concurrency_warnings": concurrency_warnings, "request_warnings": request_warnings,
             "effective_windows": effective_windows, "kind": kind, "planned": planned,
             "planned_total": planned_total, "planned_counts": planned_counts, "known_counts": known_counts,
             "known": known, "known_total": known_total, "estimated_total": estimated_total,
             "adaptive_estimates": adaptive_estimates, "exact_limit": exact_limit,
+            "suggested_limit": required if affected_targets and any(server_counts.values()) else None,
             "attribution_limit": attribution_limit, "quotas": quotas, "evaluator": evaluator,
             "request_count_label": request_count_label, "pack_selected": pack_selected,
             "minimum_reserved": known + (minimum_reservation(config.load_test) if load_plan else 0)}
@@ -1760,15 +1802,17 @@ def _count_state(config: RunConfig | ConfigDraft, *,
 
 def count_plan(config: RunConfig | ConfigDraft, *,
                pack_details: dict[str, Any] | None = None,
-               context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+               context_windows: dict[str, dict] | None = None,
+               _response: Mapping[str, ResponseBatch] | None = None) -> dict[str, Any]:
     """Request counts and budget reserves, without the duration estimator."""
-    state = _count_state(config, pack_details=pack_details, context_windows=context_windows)
+    state = _count_state(config, pack_details=pack_details, context_windows=context_windows, response=_response)
     known_counts, attribution_limit = state["known_counts"], state["attribution_limit"]
     return {"rows": state["rows"], "planned_total": state["planned_total"],
             "known_per_target": state["known"], "known_total": state["known_total"],
             **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
             "minimum_reserved_per_target": state["minimum_reserved"],
             "required_request_limit": state["exact_limit"],
+            **({"suggested_request_limit": state["suggested_limit"]} if state["suggested_limit"] else {}),
             "conservative_requests_per_target": state["estimated_total"],
             "adaptive_estimates": state["adaptive_estimates"],
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {})}
@@ -1787,7 +1831,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         "effective_windows", "kind", "planned", "planned_total", "planned_counts", "known_counts", "known",
         "known_total", "estimated_total", "adaptive_estimates", "exact_limit", "attribution_limit", "quotas",
         "evaluator", "request_count_label", "pack_selected", "minimum_reserved"))
-    timing = _time_plan(config, rows, observations)
+    timing = _time_plan(config, rows, observations, response=state["response"])
     predicted_extensions = timing.pop("load_sending_extensions")
     allowance_kind = timing.pop("load_upper_allowance_kind")
     if load_plan:
@@ -1832,11 +1876,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
             "conservative_requests_per_target": estimated_total, "adaptive_estimates": adaptive_estimates,
             "load_test": load_plan,
-            "request_settings": {check: (config.effective_check(check) | {
-                                         field: config.effective_response()[field]
-                                         for field in CHECK_OPTION_FIELDS[check]}
-                                         if check in {"serving", "first_output"}
-                                         else pack_settings(config) if check == "correctness" and pack_selected
+            "request_settings": {check: (pack_settings(config) if check == "correctness" and pack_selected
                                          else config.effective_check(check)) for check in config.checks},
             "initial_request_settings": config.effective_initial(),
             "baseline_comparison": {"regression_percent": config.limits.regression_percent,
@@ -1852,5 +1892,6 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "request_warnings": request_warnings, "request_limit": config.max_requests, "memory_limit_bytes": config.max_memory_mb * 1024**2,
             "memory_limit_label": "Maximum memory (RAM growth during this run)",
             "required_request_limit": exact_limit,
+            **({"suggested_request_limit": state["suggested_limit"]} if state["suggested_limit"] else {}),
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {}),
             "target_quotas": quotas, "rows": rows, "evaluator": evaluator, "warnings": warnings}

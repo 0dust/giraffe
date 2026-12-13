@@ -1059,7 +1059,6 @@ class CheckOptions(Model):
     metrics_max_age_seconds: float | None = Field(default=None, gt=0)
     cancel_after_ms: float | None = Field(default=None, gt=0)
     deadline_probe_ms: float | None = Field(default=None, gt=0)
-    backend_verification: Literal["off", "required"] | None = None
     server_log: str | None = Field(default=None, max_length=4096)
     trace_file: str | None = Field(default=None, max_length=4096)
     cancel_after_chunks: int | None = Field(default=None, ge=1, le=128)
@@ -1078,7 +1077,7 @@ CHECK_OPTION_FIELDS = {
     "context": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "correctness": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
     "json": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
-    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms", "backend_verification",
+    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms",
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
@@ -2033,7 +2032,7 @@ class RunConfig(Model):
         if check_id == "load":
             return self.load_test.model_dump(mode="json")
         options = self.test_options.get(check_id, CheckOptions())
-        special_defaults = {"backend_verification": "off", "cancel_after_ms": 100, "deadline_probe_ms": 50,
+        special_defaults = {"cancel_after_ms": 100, "deadline_probe_ms": 50,
                             "cancel_after_chunks": 5, "cleanup_seconds": 5,
                             "trace_wait_seconds": 10}
         resolved = {}
@@ -2199,6 +2198,18 @@ class RunConfig(Model):
     @field_serializer("test_options")
     def serialize_test_options(self, options: dict[str, CheckOptions]) -> dict[str, Any]:
         return {name: value.model_dump(exclude_unset=True) for name, value in options.items()}
+
+
+def _check_config(config: RunConfig, check_id: str) -> RunConfig:
+    """Apply one check’s effective settings while retaining its timeout source."""
+    effective = config.effective_check(check_id)
+    resolved = config.model_copy(update={
+        key: Limits.model_validate(value) if key == "limits" else value
+        for key, value in effective.items() if key in RunConfig.model_fields
+    })
+    options = config.test_options.get(check_id)
+    resolved._request_timeout_check = check_id if options and options.request_timeout_seconds is not None else None
+    return resolved
 
 
 class DraftTarget(Target):
@@ -2374,6 +2385,9 @@ class PrefillEvidence(PersistedModel):
     build: str | None = None
 
 
+ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -2381,6 +2395,8 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
+        if not self.response_warnings:
+            result.pop("response_warnings", None)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "error_code", "exception_class", "prefill"):
             if getattr(self, name) is None:
@@ -2453,6 +2469,8 @@ class RequestRecord(PersistedModel):
     last_output_ms: float | None = None
     answer_chunks: int = 0
     generation_chunks: int = 0
+    # Generation chunks of the stream read that carried finish_reason; None when read ends are unknown.
+    final_read_generation_chunks: int | None = Field(default=None, ge=0)
     answer_reads: int = 0
     answer_chars: int = 0
     first_read_answer_chars: int = 0
@@ -2472,6 +2490,7 @@ class RequestRecord(PersistedModel):
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
+    response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None
@@ -2783,6 +2802,10 @@ class RunReport(PersistedModel):
     def _source_schema(self) -> str | int | None:
         return CURRENT_SCHEMA
 
+    @cached_property
+    def _invalid_reassessment_inputs(self) -> set[tuple[str, str]]:
+        return set()
+
     schema_version: str = CURRENT_SCHEMA
     suite_version: str = __version__
     run_id: str
@@ -2807,6 +2830,8 @@ class RunReport(PersistedModel):
         report = handler(value)
         if isinstance(value, dict):
             report._source_schema = value.get("schema_version")
+            from .answer_evaluation import invalid_reassessment_inputs
+            report._invalid_reassessment_inputs = invalid_reassessment_inputs(value, report)
         return report
 
     @model_validator(mode="after")
@@ -2854,8 +2879,9 @@ class RunReport(PersistedModel):
         if error := report_schema_error(value["schema_version"]):
             raise PydanticCustomError("report_schema", "{message}", {"message": error})
         value = {**value, "schema_version": str(value["schema_version"])}
-        if not {"performance", "conditions"} <= value.keys():
-            value["observations"] = {**value.get("observations", {}), "derived_recomputed": True}
+        observations = value.get("observations", {})
+        if isinstance(observations, dict) and not {"performance", "conditions"} <= value.keys():
+            value["observations"] = {**observations, "derived_recomputed": True}
         return value
 
     @model_validator(mode="before")

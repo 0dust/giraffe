@@ -1,5 +1,5 @@
 import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
-import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
+import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadPointIdentity, loadShapeLabel, loadPointLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
 
 
 // A live run never moves backwards: stopping does not return to running/queued, and a terminal run does not become active again.
@@ -34,6 +34,7 @@ function updateAPIKeySummary() {
   const key=apiKeyFor(form.elements.url.value),ref=form.elements.api_key_env?.value.trim();
   $('.row-value',summary).textContent=key?'Set for this tab':ref||'Not set';
 }
+// Review edits set returnToReview until review or a fresh setup landing clears it.
 const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, handoff:null, listOwed:null, listRead:false, listRetryAt:0, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, loadPanels:{}, limitValues:{}, jsonValidation:null};
 // The run report view reads app data only through this source and its own view state.
 const runViewSource={get detail(){return state.detail;},get bootstrap(){return state.bootstrap;},get baselines(){return state.baselines;},get runs(){return state.runs;},
@@ -48,10 +49,10 @@ const runViewData={
   loadConditionRequests:({conditionId,target,status,page,pageSize})=>api(`${runPath(state.detail.id)}/conditions/${encodeURIComponent(conditionId)}/requests?${Object.entries({target,status,page,page_size:pageSize}).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&')}`),
   loadFindingEvidence:ids=>ids.map(id=>runViewData.loadRequest(id))};
 // Server-side actions the run report offers; the UI keeps its existing dialogs and flows.
-const runViewActions={saveBaseline:()=>openBaselineDialog(),runAgain:options=>rerun(options),compareWithBaseline:()=>openComparisonDialog(),keepRun:()=>toggleKept(),chooseNextChecks:()=>rerun({step:2}),download:kind=>({href:`${runPath(state.detail.id)}/${{config:'config.json',reproduction:'reproduction.json'}[kind]||`report.${kind}`}`})};
+const runViewActions={renderSavedAnalysis:()=>renderSavedAnalysisActions(),saveBaseline:()=>openBaselineDialog(),runAgain:options=>rerun(options),compareWithBaseline:()=>openComparisonDialog(),keepRun:()=>toggleKept(),chooseNextChecks:()=>rerun({step:2}),download:kind=>({href:`${runPath(state.detail.id)}/${{config:'config.json',reproduction:'reproduction.json'}[kind]||`report.${kind}`}`})};
 const runViewState=createRunViewState();
 const runView=createRunView({source:runViewSource,view:runViewState,env:runViewEnv,data:runViewData,actions:runViewActions});
-const {badge,requestStatus,conditionInfo,testLabel,scenarioLabel,requestIdentityContent,renderRequestContext,renderPhases,renderLoadTestResults,reportConfig,userStopped,bestKnownCounts,renderRequestCounts,renderAllRequests,renderTests,refreshConditionDialog,closeConditionDialog,handleConditionClick,syncAllRequestsFilter,focusMosaicStart,keepButton,renderGuidance,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,chooseReportTab,syncPerformanceSelection,renderReportToolbar,hidePerformanceTooltip,handlePerformanceClick,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,renderReport,renderChecks,liveStopReasons,conditionEvidenceIdentityText,closeRequestEvidence,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel}=runView;
+const {badge,requestStatus,conditionInfo,testLabel,scenarioLabel,requestIdentityContent,renderRequestContext,renderPhases,renderLoadTestResults,reportConfig,userStopped,bestKnownCounts,renderRequestCounts,renderAllRequests,renderTests,refreshConditionDialog,closeConditionDialog,handleConditionClick,syncAllRequestsFilter,focusMosaicStart,keepButton,renderGuidance,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,resetPerformance,syncReportView,chooseReportTab,syncPerformanceSelection,renderReportToolbar,hidePerformanceTooltip,handlePerformanceClick,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,renderReport,renderChecks,liveStopReasons,conditionEvidenceIdentityText,closeRequestEvidence,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel}=runView;
 state.setupWorkspace=null;
 function resetJsonDraft(){state.jsonDraft=null;state.jsonBase=null;}
 const diskSize = (value) => {const size=Number(value || 0),units=['B','KiB','MiB','GiB','TiB'],i=size>0?Math.min(4,Math.floor(Math.log(size)/Math.log(1024))):0;return `${number(size/1024**i,i?1:0)} ${units[i]}`;};
@@ -387,6 +388,8 @@ async function route() {
     cleanupQuestionWorkspace({resetContext:true});state.setupWorkspace=null;
   }
   const destination=reportRoute();
+  const analysisDialog=$('#saved-analysis-dialog');
+  if(analysisDialog?.open&&analysisDialog.dataset.route!==location.hash)closeSavedAnalysis();
   const comparisonFocus=runViewState.pendingComparisonFocus;runViewState.pendingComparisonFocus=null;
   runViewState.pendingReportReveal=null;
   if(!destination||!state.reportRouteActive||state.detail?.id!==destination.id)cancelStopConfirmationTimer({reset:true});
@@ -668,9 +671,8 @@ const fieldDescriptions={
   test_request_timeout_seconds:{help:'The deadline for a request in this test, in seconds. The suite value is a default, not a ceiling. Leave blank to use the run setting.'},
   test_sustained_seconds:{help:'How long to keep sending sustained traffic before checking whether the server recovers. Shared request and time limits can stop it sooner.'},
   test_metrics_max_age_seconds:{help:'How old a server metric may be before Giraffe treats it as stale. Missing or stale measurements cannot confirm healthy GPU behavior.'},
-  test_backend_verification:{help:'Choose Required to check server logs or traces for proof that cancelled work stopped. It needs a supported runtime and the required logs or traces. A client disconnect alone does not prove the server stopped generation. Choose Off to skip this extra check.'},
-  test_server_log:{help:'Path on the machine running Giraffe to the server log used for cancellation verification. This setting reads existing evidence; it does not turn on server logging.'},
-  test_trace_file:{help:'Path on the machine running Giraffe to the request traces used for backend cancellation verification. Configure server tracing separately before requiring this check.'},
+  test_server_log:{help:'Server stop is always checked. Path on the machine running Giraffe to the Ollama server log that supplies the evidence; Ollama logs show capacity release only, not a native abort. This setting reads existing evidence; it does not turn on server logging. Without evidence, server stop is Inconclusive. Cancellation is Inconclusive unless another part fails.'},
+  test_trace_file:{help:'Server stop is always checked. Path on the machine running Giraffe to the SGLang or vLLM request trace that supplies the evidence: the file written by giraffe sglang-traces, or by vLLM started with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler. Giraffe must run on the server\'s machine. Without the trace, server stop is Inconclusive. Cancellation is Inconclusive unless another part fails. Either verdict makes CI exit non-zero with the default --fail-on.'},
   test_cancel_after_ms:{help:'Deliberately cancel a streaming request after this many milliseconds, then check that the service can still answer new requests.'},
   test_deadline_probe_ms:{help:'Give a deliberate test request this short deadline, in milliseconds. Giraffe checks timeout behavior and whether the service recovers afterward.'},
   test_cancel_after_chunks:{help:'Cancel after receiving this many streamed answer chunks. Chunks are pieces sent by the server and can contain more than one token.'},
@@ -1225,7 +1227,6 @@ function checkFieldHelp(check,name,kind='option') {
     context_limit:'Declared server context length, used to size generated questions. This does not change the server.',
     sustained_seconds:'Send load for this long, then check recovery. The run budget can stop load earlier.',
     metrics_max_age_seconds:'Older server measurements are reported as stale.',
-    backend_verification:'Required needs supported server logs or traces to prove cancelled work stopped.',
     server_log:'Path on the Giraffe machine to supported server logs.',trace_file:'Path on the Giraffe machine to supported request traces.',
     cancel_after_ms:'Cancel the streaming probe after this delay.',deadline_probe_ms:'Intentionally time out a probe after this delay.',
     cancel_after_chunks:'For server verification, wait for this many answer chunks before cancelling.',
@@ -1320,8 +1321,8 @@ function renderTestCard(check,config) {
   const guide=checkGuide[check.id],selected=config.checks?.includes(check.id),custom=Object.keys(config.test_options?.[check.id] || {}).length>0;
   const warningsVisible=selected||state.openTest===check.id;
   const ownQuestions=check.id==='correctness'&&config.request_source==='request_pack';
-  const optionLabels={samples:'Sample requests',concurrency:'Concurrent requests',context_limit:'Context length (tokens)',max_output_tokens:'Output cap (tokens)',request_timeout_seconds:'Request timeout (seconds)',sustained_seconds:'Load duration (seconds)',metrics_max_age_seconds:'Metric freshness (seconds)',backend_verification:'Verify server cancellation',server_log:'Server log path',trace_file:'Trace file path',cancel_after_ms:'Cancel after (ms)',deadline_probe_ms:'Probe deadline (ms)',cancel_after_chunks:'Chunks before cancellation',cleanup_seconds:'Cleanup wait (seconds)',trace_wait_seconds:'Trace wait (seconds)'};
-  const advancedOptions=new Set(['backend_verification','server_log','trace_file','cancel_after_chunks','cleanup_seconds','trace_wait_seconds']);
+  const optionLabels={samples:'Sample requests',concurrency:'Concurrent requests',context_limit:'Context length (tokens)',max_output_tokens:'Output cap (tokens)',request_timeout_seconds:'Request timeout (seconds)',sustained_seconds:'Load duration (seconds)',metrics_max_age_seconds:'Metric freshness (seconds)',server_log:'Server log path',trace_file:'Trace file path',cancel_after_ms:'Cancel after (ms)',deadline_probe_ms:'Probe deadline (ms)',cancel_after_chunks:'Chunks before cancellation',cleanup_seconds:'Cleanup wait (seconds)',trace_wait_seconds:'Trace wait (seconds)'};
+  const advancedOptions=new Set(['server_log','trace_file','cancel_after_chunks','cleanup_seconds','trace_wait_seconds']);
   const runOptions=new Set();
   const correctnessLabels={samples:'Minimum requests',concurrency:'Maximum requests in progress',request_timeout_seconds:'Timeout per request (seconds)',max_output_tokens:'Output token limit'};
   const option=name=>{let markup=schemaField(`test_${check.id}_${name}`,optionValue(config,check,name),state.bootstrap.option_schema.properties[name],{label:check.id==='correctness'?correctnessLabels[name]:optionLabels[name] || human(name),helpKey:`test_${name}`,help:checkFieldHelp(check,name),hint:checkFieldHint(check,config,name),placeholder:'Use default',includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name)});if(check.id==='first_output'&&config.checks.includes('serving')&&config.test_options?.serving?.[name]!=null)markup=markup.replace('autocomplete="off"','autocomplete="off" readonly');return markCheckHint(markup,check,name,'option');};
@@ -1525,11 +1526,32 @@ function renderLoadPlan(config,plan=null) {
 }
 
 function renderLiveLoadResults(detail) {
-  const points=new Map();
-  for(const row of detail.live_conditions || [])if(row.load_point_result)points.set(`${row.target}:${row.load_point_result.id}`,{target:row.target,point:row.load_point_result});
+  const live=activeState(detail),interferenceMode=detail.config?.load_test?.workloads?.interference?.mode;
   const targets=new Map();
-  for(const {target,point} of points.values()){if(!targets.has(target))targets.set(target,[]);targets.get(target).push(point);}
-  return [...targets].map(([target,points])=>`<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${renderLoadTestResults({points})}</section>`).join('');
+  for(const row of detail.live_conditions || []){
+    if(row.condition?.check && row.condition.check!=='load')continue;
+    const point=row.load_point_result?.id?row.load_point_result:null;
+    const summary=row.load_workload_summary;
+    const planned=live?loadPointIdentity(row.condition?.id||row.condition_id||''):null;
+    const type=point?.type||summary?.id||planned?.type;
+    if(!type)continue;
+
+    if(!targets.has(row.target))targets.set(row.target,{points:new Map(),workloads:new Map(),plans:new Map()});
+    const result=targets.get(row.target);
+    if(point)result.points.set(point.id,point);
+    if(summary)result.workloads.set(summary.id,summary);
+    if(live){
+      const started=point||row.started||row.status==='running'||row.lifecycle_status==='running';
+      if(started||!result.plans.has(type)){
+        result.plans.set(type,{id:type,interference_mode:interferenceMode,status:started?'running':'waiting'});
+      }
+    }
+  }
+  return [...targets].map(([target,{points,workloads,plans}])=>{
+    const metrics={points:[...points.values()],workloads:[...workloads.values()]};
+    const results=renderLoadTestResults(metrics,{plans:[...plans.values()],target});
+    return `<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${results}</section>`;
+  }).join('');
 }
 
 function gatewayAccessCaseLines(cases) {
@@ -2741,9 +2763,16 @@ function renderPlanBounds(config,className='workload-bounds') {
 function planTargetCounts(counts) {
   return Object.entries(counts).map(([target,count])=>`${target}: ${number(count)}`).join(' · ');
 }
+// Per-target count and kind, as planning's _target_count and _target_kind read them.
+function planTargetCount(row,target) {
+  return row.target_request_counts&&Object.hasOwn(row.target_request_counts,target)?row.target_request_counts[target]:row.requests_per_target;
+}
+function planTargetKind(row,target) {
+  return row.target_kinds&&Object.hasOwn(row.target_kinds,target)?row.target_kinds[target]:row.kind;
+}
 function planRowCount(row) {
   if(row.users!=null&&row.configured_seconds!=null)return `${counted(row.users,'user')} for ${number(row.configured_seconds)} seconds per endpoint`;
-  if(row.target_request_counts)return Object.entries(row.target_request_counts).map(([target,count])=>`${target}: ${counted(count,'request')}`).join(' · ');
+  if(row.target_request_counts||row.target_kinds)return Object.keys({...row.target_request_counts,...row.target_kinds}).map(target=>{const count=planTargetCount(row,target);return `${target}: ${count==null?'adaptive':`${count&&planTargetKind(row,target)==='bounded'?'up to ':''}${counted(count,'request')}`}`;}).join(' · ');
   if(row.id==='scale_down')return `Up to ${counted(row.effective_request_upper_bound??row.max_requests,'request')} on ${row.target}`;
   return row.requests_per_target==null?`Request count is adaptive per endpoint${row.estimated_requests_per_target!=null?` · about ${counted(row.estimated_requests_per_target,'request')} (estimate, ${row.estimate_source||'from your last run'})`:''}`:`${row.kind==='estimate'?'About ':row.kind==='bounded'?'Up to ':''}${counted(row.requests_per_target,'request')} per endpoint`;
 }
@@ -2780,13 +2809,15 @@ function checkPlanCount(group,config,plan) {
   if(group.id==='multi_user')return `Completion-driven requests per endpoint · ${counted(group.rows.length,'user level')}`;
   const scale=group.rows.find(row=>row.id==='scale_down');
   if(scale)return `Up to ${counted(scale.effective_request_upper_bound??scale.max_requests,'request')} on ${scale.target} · up to ${number(scale.effective_duration_upper_bound??scale.max_duration_seconds)} seconds`;
-  if(group.rows.some(row=>row.requests_per_target==null&&!row.target_request_counts))return 'Request count is adaptive per endpoint';
+  // A target missing from target_request_counts, or null there, is adaptive: never counted as zero.
+  if(group.rows.some(row=>row.requests_per_target==null&&(!row.target_request_counts||(config.targets||[]).some((target,index)=>row.target_request_counts[target.name||`Endpoint ${index+1}`]==null))))return 'Request count is adaptive per endpoint';
   const targets=[...new Set([...(config.targets||[]).map((target,index)=>target.name||`Endpoint ${index+1}`),...group.rows.flatMap(row=>Object.keys(row.target_request_counts||{}))])];
-  const counts=targets.map(target=>[target,group.rows.reduce((sum,row)=>sum+(row.target_request_counts?row.target_request_counts[target]||0:row.requests_per_target||0),0)]);
+  const counts=targets.map(target=>[target,group.rows.reduce((sum,row)=>sum+(planTargetCount(row,target)||0),0)]);
   if(!counts.some(([,count])=>count))return group.id==='gpu'?'No inference requests · observes metrics':group.shared.length?'Shared requests · no additional requests':'No planned inference requests';
-  const prefix=group.rows.some(row=>row.kind==='bounded')?'Up to ':group.rows.some(row=>row.kind==='estimate')?'About ':'';
-  if(new Set(counts.map(([,count])=>count)).size>1)return prefix+counts.map(([target,count])=>`${target}: ${counted(count,'request')}`).join(' · ');
-  return `${prefix}${number(counts[0]?.[1]||0)} ${group.shared.length?'additional ':''}request${counts[0]?.[1]===1?'':'s'} per endpoint`;
+  // Only rows that send a target requests set that target's bound.
+  const prefixes=counts.map(([target])=>{const rows=group.rows.filter(row=>planTargetCount(row,target)!==0);return rows.some(row=>planTargetKind(row,target)==='bounded')?'Up to ':rows.some(row=>row.kind==='estimate')?'About ':'';});
+  if(new Set(counts.map(([,count])=>count)).size>1||new Set(prefixes).size>1)return counts.map(([target,count],index)=>`${target}: ${prefixes[index].toLowerCase()}${counted(count,'request')}`).join(' · ');
+  return `${prefixes[0]||''}${number(counts[0]?.[1]||0)} ${group.shared.length?'additional ':''}request${counts[0]?.[1]===1?'':'s'} per endpoint`;
 }
 function renderCheckTimeSummaries(groups) {
   const seconds=value=>new Intl.NumberFormat('en',{maximumSignificantDigits:6}).format(value);
@@ -3133,6 +3164,430 @@ function renderLive() {
   if(record){if(status.getAttribute('data-request-id')!==String(record.id || '')){cancelLandings(status);status.setAttribute('data-request-id',record.id || '');}patchHTML(status,badge(requestStatus(record)),{landing:true});const identity=$('.request-identity',dialog);if(identity)patchHTML(identity,identity.getAttribute('data-condition-request-context')?conditionEvidenceIdentityText(JSON.parse(identity.getAttribute('data-condition-request-context'))):requestIdentityContent(record,d.live_requests));}
   syncPerformanceSelection();refreshSpotTip();refreshConditionDialog();loadDetailPlan();scheduleStopConfirmationReset();
 }
+const savedRecheckChecks={first_output:'First answer',correctness:'Answer correctness'};
+let savedAnalysisRequest=null;
+let analysisHistoryRequest=null;
+let experimentHistory=[];
+function savedAnalysisChoices() {
+  const detail=state.detail;
+  if(detail?.state!==RUN.COMPLETED||!detail.report||detail.report.observations?.interrupted)return {recheck:{},load:[]};
+  const selected=reportConfig(detail.report).checks;
+  const checks=(detail.report.checks||[]).filter(row=>row.required!==false
+    &&(Array.isArray(selected)?selected.includes(row.id):!/^not selected\b/i.test(row.summary||'')));
+  const recheck={};
+  for(const [id,label] of Object.entries(savedRecheckChecks)){
+    const targets=[...new Set(checks.filter(row=>row.id===id&&row.status!=='skipped'
+      &&(id!=='correctness'||row.metrics?.correctness_reassessment)).map(row=>row.target))];
+    if(targets.length)recheck[id]={label,targets};
+  }
+  const load=checks.filter(row=>row.id==='load'&&row.metrics?.points?.some(point=>point.id));
+  return {recheck,load};
+}
+function renderSavedAnalysisActions() {
+  const {recheck,load}=savedAnalysisChoices();
+  if(!Object.keys(recheck).length&&!load.length)return '';
+  return `<section class="saved-analysis-actions" aria-label="Saved run analysis">
+    ${Object.keys(recheck).length?'<button type="button" class="button small" data-action="saved-recheck">Recheck saved result</button>':''}
+    ${load.length?'<button type="button" class="button small" data-action="saved-experiment">Compare Load pairs</button>':''}
+  </section>`;
+}
+function analysisOptions(choices,selected) {
+  return choices.map(([value,label])=>`<option value="${escape(value)}"${value===selected?' selected':''}>${escape(label)}</option>`).join('');
+}
+function focusAnalysis(control,block='center') {
+  control?.focus({preventScroll:true});
+  control?.scrollIntoView?.({block,inline:'nearest'});
+}
+function analysisSelect(name,label,options,descriptionId) {
+  return `<label>${escape(label)}<select name="${name}" required${descriptionId?` aria-describedby="${descriptionId}"`:''}>${options}</select>
+    ${descriptionId?`<small id="${descriptionId}" class="hint"></small>`:''}</label>`;
+}
+function showAnalysisDialog(mode,title,body,submit) {
+  const dialog=$('#saved-analysis-dialog');
+  dialog.setAttribute('data-route',location.hash);
+  dialog.innerHTML=`<form id="saved-analysis-form" data-mode="${mode}">
+    <div class="dialog-head"><h2 id="saved-analysis-title">${escape(title)}</h2><button type="button" class="button ghost" data-action="close-analysis" aria-label="Close ${escape(title)}">✕</button></div>
+    <div class="dialog-body">
+      ${body}<p class="error-message" id="analysis-error" role="alert" hidden></p>
+      <p class="sr-only" id="analysis-announcement" role="status"></p>
+      <div id="analysis-output"></div>
+    </div>
+    <div class="dialog-footer"><button type="button" class="button" data-action="close-analysis">Close</button>
+    <button type="submit" class="button primary"${mode==='experiment'?' disabled':''}>${escape(submit)}</button></div>
+  </form>`;
+  dialog.showModal();
+  return $('#saved-analysis-form',dialog);
+}
+function clearAnalysis(form) {
+  if(savedAnalysisRequest?.form===form){savedAnalysisRequest.controller?.abort();savedAnalysisRequest=null;}
+  $('#analysis-output',form).innerHTML='';
+  $('#analysis-announcement',form).textContent='';
+  $('#analysis-error',form).hidden=true;
+  const fieldError=$('#analysis-field-error',form);
+  if(fieldError)fieldError.parentNode.removeChild(fieldError);
+  $$('[aria-invalid="true"]',form).forEach(node=>{
+    node.removeAttribute('aria-invalid');
+    if(node.name==='min_correctness'||node.name==='first_output_ms')node.setAttribute('aria-describedby','analysis-limit-hint');
+    else if(node.name==='point_id')node.setAttribute('aria-describedby','analysis-point-description');
+    else node.removeAttribute('aria-describedby');
+  });
+  const button=$('[type="submit"]',form);
+  button.disabled=form.dataset.mode==='experiment'&&(analysisHistoryRequest?.form===form||!$('[data-analysis-pair]',form));
+  button.textContent=form.dataset.mode==='experiment'?'Compare pairs':'Recheck';
+}
+function closeSavedAnalysis() {
+  const dialog=$('#saved-analysis-dialog'),form=$('#saved-analysis-form',dialog);
+  if(analysisHistoryRequest?.form===form){
+    analysisHistoryRequest.controller?.abort();
+    analysisHistoryRequest=null;
+  }
+  if(form)clearAnalysis(form);
+  dialog.close();
+}
+function recheckFields(id,choice,selected) {
+  const correctness=id==='correctness';
+  return analysisSelect('target','Target',analysisOptions(choice.targets.map(name=>[name,name]),selected))+
+    `<label>${correctness?'Revised minimum accuracy':'Revised First answer limit (ms)'}
+    <input name="${correctness?'min_correctness':'first_output_ms'}" type="number" required step="any"${correctness?' min="0" max="1"':''} aria-describedby="analysis-limit-hint"><small id="analysis-limit-hint" class="hint">${correctness?'Use a fraction from 0 to 1.':'Enter a positive number in milliseconds.'}</small></label>`;
+}
+function openSavedRecheck() {
+  const {recheck}=savedAnalysisChoices(),ids=Object.keys(recheck);
+  if(!ids.length)return;
+  const form=showAnalysisDialog('recheck','Recheck saved result',`<p class="hint">Same requests, revised limit. The saved verdict stays as recorded.</p>
+    <div class="analysis-fields">${analysisSelect('check','Check',analysisOptions(ids.map(id=>[id,recheck[id].label])))}
+    <div class="analysis-fields" id="analysis-recheck-fields">${recheckFields(ids[0],recheck[ids[0]])}</div></div>`,'Recheck');
+  focusAnalysis($('[name="check"]',form));
+}
+function loadAnalysisPoints(target) {
+  const row=savedAnalysisChoices().load.find(row=>row.target===target);
+  return (row?.metrics.points||[]).filter(point=>point.id).map(point=>[point.id,loadPointLabel(point)]);
+}
+function syncAnalysisPoint(form) {
+  const select=$('[name="point_id"]',form);
+  $('#analysis-point-description',form).textContent=select.selectedOptions?.[0]?.textContent
+    || Array.from($$('option',select)).find(option=>option.getAttribute('value')===select.value)?.textContent
+    || $('option',select)?.textContent || '';
+}
+function analysisRunOptions(selected) {
+  const choices=experimentHistory.map(row=>{
+    const model=(row.targets||[]).map(target=>target.model).filter(Boolean).join(', ');
+    return [row.id,[row.id,model,row.started_at?date(row.started_at):''].filter(Boolean).join(' · ')];
+  });
+  if(selected&&!choices.some(([id])=>id===selected))choices.unshift([selected,`${selected} · unavailable in History`]);
+  return analysisOptions([['','Choose a run'],...choices],selected);
+}
+function addAnalysisPair(form,{a='',focus=true}={}) {
+  const pairs=$('#analysis-pairs',form),index=pairs.children?.length??$$('[data-analysis-pair]',pairs).length;
+  const pair=document.createElement('fieldset');
+  pair.setAttribute('data-analysis-pair','');
+  pair.innerHTML=`<legend>Pair ${index+1}</legend><div class="analysis-fields">
+    ${analysisSelect('a_id','Run A',analysisRunOptions(a))}${analysisSelect('b_id','Run B',analysisRunOptions(''))}
+    ${analysisSelect('order','Execution order',analysisOptions([['AB','A then B'],['BA','B then A']]))}
+    <button type="button" class="text-button" data-action="analysis-remove-pair">Remove pair</button>
+  </div>`;
+  pairs.insertBefore(pair,null);
+  clearAnalysis(form);
+  if(focus)focusAnalysis($('[name="a_id"]',pair));
+}
+async function loadAnalysisHistory(form) {
+  if(analysisHistoryRequest?.form===form)return;
+  const visit=reportToken(),dialog=$('#saved-analysis-dialog');
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  const request={form,controller};analysisHistoryRequest=request;
+  const current=()=>analysisHistoryRequest===request&&dialog.open&&dialog.dataset.route===location.hash&&sameReportVisit(visit);
+  const status=$('#analysis-history-status',form),refresh=$('[data-action="analysis-refresh-history"]',form);
+  const firstLoad=!form.hasAttribute('data-history-loaded');
+  clearAnalysis(form);
+  status.textContent='Loading run history…';refresh.setAttribute('aria-disabled','true');
+  try {
+    const data=await api('/api/runs',{signal:controller?.signal,cache:'no-store'});
+    if(!current())return;
+    experimentHistory=(data.runs||[]).filter(row=>row.id&&!activeState(row));
+    const runFields=$$('[data-analysis-pair] select',form).filter(field=>field.getAttribute('name')!=='order');
+    for(const field of runFields)field.innerHTML=analysisRunOptions(field.value);
+    if(experimentHistory.length&&firstLoad){
+      form.setAttribute('data-history-loaded','');
+      addAnalysisPair(form,{a:visit.id,focus:false});
+    }
+    $('[data-action="analysis-add-pair"]',form).hidden=!experimentHistory.length;
+    status.textContent=experimentHistory.length?(firstLoad?'':'Run history refreshed.'):'Run history is empty.';
+  }catch(error){
+    if(current())status.textContent=error.message;
+  }finally {
+    if(current()){
+      analysisHistoryRequest=null;
+      refresh.removeAttribute('aria-disabled');
+      $('[type="submit"]',form).disabled=!$('[data-analysis-pair]',form);
+    }
+  }
+}
+function openSavedExperiment() {
+  const {load}=savedAnalysisChoices();if(!load.length)return;
+  experimentHistory=[];
+  const form=showAnalysisDialog('experiment','Compare Load pairs',`<p class="hint">Choose two saved runs per pair. A and B stay fixed when you change which ran first.</p>
+    <div class="analysis-fields">${analysisSelect('target','Target',analysisOptions(load.map(row=>[row.target,row.target])))}
+    ${analysisSelect('point_id','Load point',analysisOptions(loadAnalysisPoints(load[0].target)),'analysis-point-description')}</div>
+    <div id="analysis-pairs"></div>
+    <p id="analysis-history-status" class="hint" role="status"></p>
+    <div class="actions"><button type="button" class="button small" data-action="analysis-refresh-history">Refresh History</button>
+    <button type="button" class="button small" data-action="analysis-add-pair" hidden>Add pair</button></div>`,'Compare pairs');
+  syncAnalysisPoint(form);
+  focusAnalysis($('[name="target"]',form));
+  loadAnalysisHistory(form);
+}
+function handleSavedAnalysisClick(action,event) {
+  if(action==='saved-recheck'){openSavedRecheck();return true;}
+  if(action==='saved-experiment'){openSavedExperiment();return true;}
+  const form=event.target.closest('#saved-analysis-form');if(!form)return false;
+  if(action==='close-analysis')closeSavedAnalysis();
+  else if(action==='analysis-refresh-history')loadAnalysisHistory(form);
+  else if(action==='analysis-add-pair')addAnalysisPair(form);
+  else if(action==='analysis-remove-pair'){
+    const pair=event.target.closest('[data-analysis-pair]');
+    pair.parentNode.removeChild(pair);
+    $$('[data-analysis-pair] legend',form).forEach((legend,index)=>{legend.textContent=`Pair ${index+1}`;});
+    clearAnalysis(form);
+    focusAnalysis($('[data-action="analysis-add-pair"]',form).hidden
+      ?$('[data-action="analysis-refresh-history"]',form):$('[data-action="analysis-add-pair"]',form));
+  }else return false;
+  return true;
+}
+function handleSavedAnalysisEdit(event) {
+  const form=event.target.closest?.('#saved-analysis-form');if(!form)return false;
+  clearAnalysis(form);
+  if(event.type==='change'&&event.target.name==='check'){
+    const id=event.target.value;
+    const target=$('[name="target"]',form).value;
+    $('#analysis-recheck-fields',form).innerHTML=recheckFields(id,savedAnalysisChoices().recheck[id],target);
+  }
+  if(event.type==='change'&&form.dataset.mode==='experiment'&&event.target.name==='target'){
+    $('[name="point_id"]',form).innerHTML=analysisOptions(loadAnalysisPoints(event.target.value));
+    syncAnalysisPoint(form);
+  }
+  if(event.target.name==='point_id')syncAnalysisPoint(form);
+  return true;
+}
+function analysisError(form,message,field=null) {
+  if(!field){
+    const error=$('#analysis-error',form);
+    error.textContent=message;error.hidden=false;
+    error.scrollIntoView?.({block:'center',inline:'nearest'});
+    return;
+  }
+  const error=document.createElement('small');
+  error.id='analysis-field-error';error.className='error-message';
+  error.setAttribute('role','alert');error.textContent=message;
+  field.parentNode.insertBefore(error,null);
+  field.setAttribute('aria-invalid','true');field.setAttribute('aria-describedby',error.id);
+  field.focus({preventScroll:true});
+  field.parentNode.scrollIntoView?.({block:'center',inline:'nearest'});
+}
+async function submitSavedAnalysis(event) {
+  event.preventDefault();
+  const form=event.target,button=$('[type="submit"]',form),dialog=$('#saved-analysis-dialog');
+  if(button.disabled)return;
+  clearAnalysis(form);
+  const visit=reportToken(),target=$('[name="target"]',form).value,mode=form.dataset.mode;
+  let path,payload,limit;
+  if(mode==='recheck'){
+    const correctness=$('[name="check"]',form).value==='correctness',key=correctness?'min_correctness':'first_output_ms';
+    limit=$(`[name="${key}"]`,form);
+    const value=Number(limit.value);
+    if(!limit.value.trim()||!Number.isFinite(value)||(correctness?(value<0||value>1):value<=0)){
+      analysisError(form,correctness?'Enter a finite accuracy fraction from 0 to 1.':'Enter a finite positive number of milliseconds.',limit);
+      return;
+    }
+    path=`${runPath(visit.id)}/recheck`;payload={target,[key]:value};
+  }else {
+    const pairs=$$('[data-analysis-pair]',form).map(row=>Object.fromEntries(['a_id','b_id','order'].map(key=>[key,$(`[name="${key}"]`,row).value])));
+    if(!pairs.length)return;
+    path='/api/experiments';payload={target,point_id:$('[name="point_id"]',form).value,pairs};
+  }
+  const controller=typeof AbortController==='function'?new AbortController():null;
+  const request={form,controller};savedAnalysisRequest=request;button.disabled=true;
+  const current=()=>savedAnalysisRequest===request&&dialog.open&&dialog.dataset.route===location.hash&&sameReportVisit(visit);
+  const progress=$('#analysis-announcement',form),output=$('#analysis-output',form);
+  progress.textContent='Analyzing saved reports…';
+  button.textContent='Analyzing…';
+  try {
+    const result=await api(path,{method:'POST',body:JSON.stringify(payload),signal:controller?.signal});
+    if(!current())return;
+    output.innerHTML=mode==='recheck'?renderRecheckAnalysis(result):renderExperimentAnalysis(result,payload.pairs);
+    progress.textContent='Analysis complete.';
+    const heading=$('h3',output);
+    focusAnalysis(heading,'start');
+  }catch(error) {
+    if(!current())return;
+    const parts=error.errors?.[0]?.field?.split('.')||[];
+    const row=parts[0]==='pairs'?$$('[data-analysis-pair]',form)[Number(parts[1])]:form;
+    const field=['a_id','b_id','order','target','point_id','first_output_ms','min_correctness'].includes(parts.at(-1))
+      &&row?$(`[name="${parts.at(-1)}"]`,row):limit;
+    analysisError(form,error.message,field);
+    progress.textContent='';
+  }finally{
+    if(current()){savedAnalysisRequest=null;button.disabled=false;button.textContent=mode==='recheck'?'Recheck':'Compare pairs';}
+  }
+}
+
+const analysisValue=value=>value==null?'Unavailable':typeof value==='boolean'?(value?'Yes':'No'):String(value);
+function analysisMetrics(values,{summary=false}={}) {
+  const fullPrecision=[];
+  const metrics=values.map(([label,value,{exact=false,signed=false,percent=false,wide=false}={}])=>{
+    const numeric=typeof value==='number';
+    let formatted=analysisValue(value);
+    if(numeric){
+      const sign=signed&&value>0?'+':'';
+      if(percent){
+        const scaled=value*100, rounded=Number(scaled.toPrecision(6));
+        formatted=`${rounded}%`;
+        if(rounded/100!==value)fullPrecision.push([`${label} (fraction)`,String(value)]);
+      }else if(!exact&&formatted.length>10){
+        const rounded=Number(value.toPrecision(6));
+        formatted=sign+(Math.abs(rounded)>=1e7?rounded.toExponential():String(rounded));
+        if(rounded!==value)fullPrecision.push([label,sign+value]);
+      }else formatted=sign+formatted;
+    }
+    return `<div class="metric${numeric?'':' analysis-text-metric'}${wide?' analysis-wide-metric':''}"><dt>${escape(label)}</dt><dd>${escape(formatted)}</dd></div>`;
+  }).join('');
+  return `<dl class="analysis-metrics${summary?' analysis-summary':''}">${metrics}</dl>${fullPrecision.length?
+    `<details class="analysis-exact-values"><summary>Full precision</summary><dl>${fullPrecision.map(([label,value])=>
+      `<div><dt>${escape(label)}</dt><dd class="mono">${escape(value)}</dd></div>`).join('')}</dl></details>`:''}`;
+}
+function renderRecheckAnalysis(result) {
+  const correctness=result.check_id==='correctness';
+  const side=(label,value)=>`<article class="analysis-card"><h4>${label} ${badge(value.status)}</h4>
+    ${analysisMetrics(correctness?[
+      ['Minimum accuracy (fraction)',value.min_correctness,{exact:true}],['Accuracy (fraction)',value.accuracy],
+      ['Correct',value.correct],['Scored',value.scored],['Completed',value.completed],['Attempted',value.attempted],
+    ]:[['Limit (ms)',value.limit_ms??'No limit set',{exact:true}],['Measured p95 (ms)',value.p95_ms],['Eligible samples',value.eligible_count]])}
+    <p>${escape(analysisValue(value.reason))}</p></article>`;
+  return `<h3 tabindex="-1">${correctness?'Answer correctness':'First answer'} · ${escape(result.target)}</h3>
+    <p class="hint">Saved run <span class="mono">${escape(result.run_id)}</span></p>
+    ${result.caveat?`<p class="hint">${escape(result.caveat)}</p>`:''}
+    <div class="analysis-columns">${side('Original',result.original)}${side('Revised',result.revised)}</div>`;
+}
+const analysisDeltaLabels={
+  correct_work_per_second:'Correct, timely answers/s',completed_requests_per_second:'Completed requests/s',
+  aggregate_output_tokens_per_second:'Output tokens/s',generation_p50_tokens_per_second:'Generation p50 (tokens/s)',
+  generation_p95_tokens_per_second:'Generation p95 (tokens/s)',correct_fraction:'Correct fraction',
+  first_answer_p50_ms:'First answer p50 (ms)',first_answer_p95_ms:'First answer p95 (ms)',
+  completion_p50_ms:'Completion p50 (ms)',completion_p95_ms:'Completion p95 (ms)',error_rate:'Error rate (fraction)',
+};
+function analysisDeltas(values) {
+  return analysisMetrics(Object.entries(analysisDeltaLabels).map(([key,label])=>[label,values[key],{signed:true}]));
+}
+function loadCohortAnalysis(obs,previousReasons=[]) {
+  const {counts={},coverage={},timing={},rates={},goodput={},window:recordedWindow={},outcomes={},lengths={},generation={}}=obs;
+  const generationIssues=[];
+  if(generation.count!==counts.valid)generationIssues.push('missing samples');
+  if(timing.generation_status==='client_delayed')generationIssues.push('client scheduling delay');
+  else if(timing.generation_status!=='qualified')generationIssues.push('timing evidence unavailable');
+  if(coverage.request_records_complete===false)generationIssues.push('incomplete request records');
+  const generationNote=generationIssues.length?` · ${generation.count?'raw only, ':''}${generationIssues.join(', ')}`:'';
+  const reasons=[...new Set([obs.reason,goodput.reason])].filter(reason=>reason&&!previousReasons.includes(reason));
+  return `${reasons.map(reason=>`<p class="hint">${escape(reason)}</p>`).join('')}${analysisMetrics([
+    ['Scheduled',counts.scheduled],['Dispatched',counts.dispatched],['Sent',counts.sent],['Recorded',counts.recorded],
+    ['Completed',counts.completed],['Valid',counts.valid],['Scored',counts.scored],['Correct',counts.correct],
+    ['Scored share of valid',coverage.score_fraction,{percent:true}],['Correct share of scored',coverage.correct_fraction,{percent:true}],
+    ['Request records complete',coverage.request_records_complete],['Errors',outcomes.errors],['Error rate',outcomes.error_rate,{percent:true}],
+    ['First answer p50 (ms)',timing.first_answer_p50_ms],['First answer p95 (ms)',timing.first_answer_p95_ms],
+    ['Completion p50 (ms)',timing.completion_p50_ms],['Completion p95 (ms)',timing.completion_p95_ms],
+    ['Timing clock',timing.clock],[`Generation p50 (tokens/s)${generationNote}`,generation.p50],
+    ['Generation samples',counts.valid==null?generation.count:`${generation.count}/${counts.valid}`],
+    ['Total output tokens',lengths.total_output_tokens],['Answer length p50 (tokens)',lengths.output_tokens?.p50],
+    ['Completed requests/s',rates.completed_requests_per_second],['Output tokens/s',rates.aggregate_output_tokens_per_second],
+    ['Correct, timely answers/s',goodput.value],['Goodput qualification',goodput.state&&human(goodput.state)],
+    ['Correct answers within limits',goodput.timely_correct],
+    ...(obs.window?[
+      ['Sending window (s)',recordedWindow.sending_seconds],['Drain window (s)',recordedWindow.drain_seconds],
+      ['Observation window (s)',recordedWindow.observation_seconds],['Completed during drain',recordedWindow.completed_during_drain],
+    ]:[]),
+  ])}`;
+}
+const savedServerMetricLabels={
+  spec_decode_drafts:'Drafts',spec_decode_draft_tokens:'Proposed tokens',spec_decode_accepted_tokens:'Accepted tokens',
+  spec_decode_proposal_length:'Proposed tokens per draft',spec_decode_acceptance_ratio:'Acceptance fraction',
+  spec_decode_sglang_acceptance_length:'SGLang accepted tokens per forward',
+  spec_decode_sglang_acceptance_ratio:'SGLang acceptance fraction',
+};
+function experimentSide(label,side,folder) {
+  const {observation:obs,serving_telemetry:telemetry}=side||{};
+  const rankLabels={tp_rank:'TP',dp_rank:'DP',ep_rank:'EP',pp_rank:'PP'};
+  const serverValues=Object.entries(telemetry?.metrics||{}).filter(([,row])=>row?.value!=null).flatMap(([key,row])=>{
+    const metric=savedServerMetricLabels[key]||human(key);
+    if(!Array.isArray(row.value))return [[metric,row.value]];
+    return row.value.map((series,index)=>{
+      const ranks=Object.entries(rankLabels).filter(([rank])=>Object.hasOwn(series.labels||{},rank))
+        .map(([rank,name])=>`${name} ${series.labels[rank]}`).join(', ');
+      return [`${metric} · ${ranks||`Series ${index+1}`}`,series.acceptance_length??series.acceptance_ratio];
+    });
+  });
+  return `<article class="analysis-card"><h5>Run ${label}</h5>
+    <p class="mono">${escape(side?.run_id||folder)}</p>
+    ${!side?.run_id?`<p class="hint">Saved run ID unavailable.</p>`:side.run_id!==folder?`<p class="hint">History entry ${escape(folder)}</p>`:''}
+    <p>Run acceptance ${side?.acceptance?badge(side.acceptance):'Unavailable'}</p>
+    ${obs?`<p>Load acceptance ${obs.status?badge(obs.status):'Unavailable'}</p>
+      <p>Delivery · ${escape(obs.delivery?.state?human(obs.delivery.state):'Unavailable')}${obs.delivery?.reason?` · ${escape(obs.delivery.reason)}`:''}</p>
+      ${loadCohortAnalysis(obs,[obs.delivery?.reason])}${(obs.groups||[]).map(group=>`<details><summary>${escape(loadShapeLabel(group.shape||'unknown_unknown'))}${group.status?' '+badge(group.status):''}</summary>
+      ${loadCohortAnalysis(group,[obs.reason,obs.delivery?.reason,obs.goodput?.reason])}</details>`).join('')}`:'<p class="hint">Load observations unavailable.</p>'}
+    ${serverValues.length?`<details><summary>Speculative decoding · server-wide</summary><p class="hint">${escape(telemetry.attribution)}</p>${analysisMetrics(serverValues)}</details>`:''}
+  </article>`;
+}
+function experimentDeployment(diff) {
+  if(!diff)return '';
+  const launch=diff.launch_comparison||{};
+  const value=(input,unset)=>{
+    if(input==null&&unset)return 'not set';
+    if(input?.method&&input.num_speculative_tokens!=null){
+      const count=input.num_speculative_tokens;
+      return `${input.method}, ${count} speculative token${count===1?'':'s'}`;
+    }
+    return analysisValue(input);
+  };
+  const comparison=(a,b,change)=>`A ${value(a,change==='added')} → B ${value(b,change==='removed')}`;
+  const measurement=fact=>analysisValue(fact?.value)+(fact?.status?` (${human(fact.status).toLowerCase()})`:'');
+  const changes=(diff.fields||[]).filter(row=>row.change!=='no_observed_change').map(row=>{
+    const sources=['reported','declared','configured'].filter(source=>row.baseline?.[source]||row.current?.[source]);
+    const values=sources.map(source=>
+      `${source} · A ${measurement(row.baseline?.[source])} → B ${measurement(row.current?.[source])}`);
+    return [human(row.field),[human(row.change),...values].join(' · '),{wide:values.length>0}];
+  });
+  return `<details><summary>Deployment evidence${diff.confounded?' · additional changes':''}</summary>
+    ${analysisMetrics([
+      ...changes,
+      ...(diff.continuity?[['A continuity',diff.continuity.baseline],['B continuity',diff.continuity.current]]:[]),
+      ...(launch.status?[['Launch setting comparison',human(launch.status)]]:[]),
+      ...(diff.unknown_fields?.length?[['Unknown fields',diff.unknown_fields.map(human).join(', '),{wide:true}]]:[]),
+    ])}
+    ${diff.interpretation?`<p class="hint">${escape(diff.interpretation)}</p>`:''}
+    ${(launch.settings||[]).map(row=>`<p>${escape([row.flag,row.source,human(row.change),
+      comparison(row.baseline,row.current,row.change),row.intended&&'intended change'].filter(Boolean).join(' · '))}</p>`).join('')}
+    ${(launch.warnings||[]).map(message=>`<p class="hint">${escape(message)}</p>`).join('')}
+  </details>`;
+}
+function renderExperimentAnalysis(result,inputs) {
+  const {summary}=result;
+  return `<h3 tabindex="-1">Load pair results · ${escape(result.target)}</h3>
+    <p class="hint">${escape(result.point_id)}</p>
+    ${analysisMetrics([['Attempted',summary.attempted],['Matched',summary.matched],['Invalid',summary.invalid]],{summary:true})}
+    ${Object.keys(summary.orders||{}).length?`<ul class="analysis-order-counts hint">${Object.entries(summary.orders).map(([order,counts])=>
+      `<li>${order==='AB'?'A then B':'B then A'} · ${escape(counts.matched)} of ${escape(counts.attempted)} matched</li>`).join('')}</ul>`:''}
+    <p>${escape(result.interpretation)}</p>
+    <p class="hint">${escape(result.delta_direction)}</p>
+    ${result.pairs.map((pair,index)=>`<section class="analysis-card analysis-pair-result">
+      <h4>Pair ${index+1} · ${pair.order==='BA'?'B then A':'A then B'} ${badge(pair.status,pair.status==='matched'?'Matched':'Invalid')}</h4>
+      ${pair.reasons?.length?`<ul>${pair.reasons.map(reason=>`<li>${escape(reason)}</li>`).join('')}</ul>`:''}
+      ${pair.warnings?.length?`<ul class="hint">${pair.warnings.map(warning=>`<li>${escape(warning)}</li>`).join('')}</ul>`:''}
+      ${pair.baseline?.status?`<p>Target baseline comparison ${badge(pair.baseline.status)}</p>`:''}
+      ${pair.baseline?.point?`<p>Selected Load point baseline comparison ${pair.baseline.point.status?badge(pair.baseline.point.status):'Unavailable'}${pair.baseline.point.reason?` · ${escape(pair.baseline.point.reason)}`:''}</p>`:''}
+      ${pair.identity_changes?.length?`<p>Changed identity fields · ${escape(pair.identity_changes.map(human).join(', '))}</p>`:''}
+      ${experimentDeployment(pair.deployment_differences)}
+      ${pair.deltas?`<h5>Observed differences</h5>${analysisDeltas(pair.deltas)}`:'<p class="hint">Comparative differences unavailable.</p>'}
+      ${Object.entries(pair.group_deltas||{}).map(([shape,deltas])=>`<details><summary>${escape(loadShapeLabel(shape))} · differences</summary>${analysisDeltas(deltas)}</details>`).join('')}
+      <div class="analysis-columns">${experimentSide('A',pair.a,inputs[index]?.a_id)}${experimentSide('B',pair.b,inputs[index]?.b_id)}</div>
+    </section>`).join('')}`;
+}
+
 function openBaselineDialog(){
   const report=state.detail.report,dialog=$('#baseline-dialog');dialog.className='baseline-form';dialog.innerHTML=`<form id="baseline-form"><div class="dialog-head"><div><div class="eyebrow">Explicit reference run</div><h2 id="baseline-title">Save baseline</h2></div><button type="button" class="button ghost" data-action="close-dialog" aria-label="Close save baseline">✕</button></div><div class="dialog-body"><p class="hint">Save this exact report for future comparisons. Its recorded outcome is ${escape(statusLabels[report.overall] || report.overall)}.</p><div class="fields">${field('baseline_name','Baseline name','',{required:true,full:true,placeholder:'e.g. before-runtime-upgrade'})}</div><p class="hint" style="margin-top:12px">Existing baselines are preserved unless you explicitly replace one.</p><div id="baseline-error" class="error-message" role="alert" hidden></div><label class="replace-row" id="replace-row" hidden><input name="replace" type="checkbox">Replace the existing baseline with this name</label></div><div class="dialog-footer"><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="submit" class="button primary" id="save-baseline">Save baseline</button></div></form>`;dialog.showModal();}
 // Closing a chooser does not cancel a comparison already being saved.
@@ -3185,7 +3640,7 @@ async function compareSavedRun(event) {
     const detail=reconcileRunDetail(await fetchRunDetail(id,{handoff:true}));
     if(!reportStillShown(t))return;
     state.detail=detail;runViewState.comparisonFilter=null;runViewState.comparisonCheck='all';runViewState.tab='baseline';
-    runViewState.reportView.performance=null;runViewState.reportView.pending=false;runViewState.reportView.lastFetch=0;runViewState.reportView.sequence++;
+    resetPerformance();
     if(own()){
       dialog.close();
       chooseReportTab('results');renderDetail();
@@ -3296,7 +3751,8 @@ async function rerun({step=1,baseline,focusPath=null}={}){
   }
   source=normalizeRateThreshold(source);
   state.loadPanels={};state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
-  if(step===2){state.returnToReview=false;state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
+  state.returnToReview=false;
+  if(step===2){state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
 }
 function portableConfig(payload) {return {...payload.config,restart_target:payload.mode==='cold-start'?payload.restart_target:null};}
@@ -3460,6 +3916,7 @@ document.addEventListener('click',async(event)=>{
   if(action==='save-evaluator'){event.preventDefault();saveEvaluator(event);return;}
   if(action==='mark-scale-down'){await markScaleDown();return;}
   {const handled=handleReportAction(action,event);if(handled){await handled;return;}}
+  if(handleSavedAnalysisClick(action,event))return;
   if(action==='back-to-test'){closeRequestEvidence();return;}
   if(action==='storage-dialog'){openStorageDialog();return;}
   if(action==='close-storage'){$('#storage-dialog').close();state.cleanup=null;return;}
@@ -3608,8 +4065,8 @@ document.addEventListener('click',async(event)=>{
   if(action==='export-config')await exportConfig();
   if(action==='copy-cli')await copyCli();
 });
-document.addEventListener('submit',event=>{if(event.target.id==='cleanup-form')previewCleanup(event);if(event.target.id==='new-run-form')startRun(event);if(event.target.id==='baseline-form')saveBaseline(event);if(event.target.id==='comparison-form')compareSavedRun(event);if(event.target.id==='evaluator-form')saveEvaluator(event);if(event.target.id==='dataset-example-form')saveExample(event);if(event.target.id==='dataset-import-form')useImportedDataset(event);if(event.target.id==='dataset-try-form')tryDatasetExample(event);});
-document.addEventListener('input',event=>{
+document.addEventListener('submit',event=>{if(event.target.id==='saved-analysis-form')submitSavedAnalysis(event);if(event.target.id==='cleanup-form')previewCleanup(event);if(event.target.id==='new-run-form')startRun(event);if(event.target.id==='baseline-form')saveBaseline(event);if(event.target.id==='comparison-form')compareSavedRun(event);if(event.target.id==='evaluator-form')saveEvaluator(event);if(event.target.id==='dataset-example-form')saveExample(event);if(event.target.id==='dataset-import-form')useImportedDataset(event);if(event.target.id==='dataset-try-form')tryDatasetExample(event);});
+document.addEventListener('input',event=>{if(handleSavedAnalysisEdit(event))return;
   if(handleQuestionWorkspaceInput(event))return;
   if(event.target.closest?.('#setup-workspace'))return;
   if(state.cleanup&&event.target.closest('#cleanup-form')){invalidateCleanup();return;}
@@ -3642,7 +4099,7 @@ document.addEventListener('input',event=>{
   if(numericFields.some(([name])=>name===event.target.name)||event.target.name==='samples'||event.target.name.startsWith('limit_'))for(const check of state.bootstrap.checks)refreshInheritedFields(check.id,true);
   updateBounds();
 });
-document.addEventListener('change',event=>{
+document.addEventListener('change',event=>{if(handleSavedAnalysisEdit(event))return;
   if(handleQuestionWorkspaceChange(event))return;
   if(event.target.closest?.('#setup-workspace'))return;
   if(event.target.name==='session_pause_mode'){syncTestControls();updateBounds();}
@@ -3709,7 +4166,7 @@ document.addEventListener('toggle',event=>{
 window.addEventListener('resize',handleResize);
 document.addEventListener('scroll',handleScroll,true);
 document.addEventListener('close',handleDialogClose,true);
-document.addEventListener('cancel',event=>{if(handleDialogCancel(event))return;if(event.target.id==='storage-dialog')state.cleanup=null;if(event.target.id==='dataset-dialog')closeDatasetDialog();},true);
+document.addEventListener('cancel',event=>{if(handleDialogCancel(event))return;if(event.target.id==='saved-analysis-dialog'){event.preventDefault();closeSavedAnalysis();}if(event.target.id==='storage-dialog')state.cleanup=null;if(event.target.id==='dataset-dialog')closeDatasetDialog();},true);
 document.addEventListener('focusout',handleFocusOut);
 document.addEventListener('pointerout',handlePointerOut);
 document.addEventListener('pointerover',handlePointerOver);

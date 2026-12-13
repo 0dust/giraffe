@@ -620,6 +620,40 @@ def _main(argv: list[str] | None = None) -> int:
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
+        if args.command == "idle-unload":
+            from giraffe.idle_unload import observe
+            from giraffe.measurement_text import idle_unload_lines
+            from giraffe.terminal_summary import Terminal
+
+            result = observe(args.state_file, model=args.model, idle_timeout=args.idle_timeout,
+                             observe_for=args.observe_for, min_release_bytes=args.min_release_bytes)
+            exit_code = states.EXIT_CODES[result["outcome"]]
+            if json_output:
+                emit(result["outcome"], exit_code, result=result)
+            else:
+                print(Terminal(sys.stdout).render(idle_unload_lines(result)))
+            return exit_code
+        if args.command == "score-reply":
+            from giraffe.measurement_text import reply_plan_lines, reply_score_lines
+            from giraffe.reply_scoring import ScoreConfig, score_plan, score_reply
+            from giraffe.terminal_summary import Terminal
+
+            validation_input = load_configuration(args.config, preserve_json_text=True)
+            scoring = ScoreConfig.model_validate(validation_input)
+            if args.preview:
+                plan = score_plan(scoring)
+                if json_output:
+                    emit("preview", 0, request_plan=plan)
+                else:
+                    print(Terminal(sys.stdout).render(reply_plan_lines(plan)))
+                return 0
+            result = asyncio.run(score_reply(scoring))
+            exit_code = 0 if result["status"] == "measured" else states.EXIT_CODES["inconclusive"]
+            if json_output:
+                emit(result["status"], exit_code, report=result)
+            else:
+                print(Terminal(sys.stdout).render(reply_score_lines(result)))
+            return exit_code
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,
@@ -907,13 +941,66 @@ def _main(argv: list[str] | None = None) -> int:
             summary = comparison_summary(compared)
             status = summary["comparison_status"]
             exit_code = states.EXIT_CODES[status]
+            host_memory = {target.get("target"): target.get("host_memory") for target in compared.baseline.get("targets", [])}
             if json_output:
-                emit(status, exit_code, run_id=current.run_id, comparison=summary)
+                emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory)
             else:
+                from giraffe.summary_text import host_memory_comparison_lines
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                for name, comparison in host_memory.items():
+                    lines = host_memory_comparison_lines(comparison)
+                    if lines and len(host_memory) > 1:
+                        print(f"{name}:")
+                    for line in lines:
+                        print(f"  {line}" if len(host_memory) > 1 else line)
             return exit_code
+        if args.command == "recheck":
+            from giraffe.measurement_text import recheck_lines
+            from giraffe.terminal_summary import Terminal
+
+            try:
+                saved = load_report(args.report)
+            except (ValidationError, AttributeError, KeyError, TypeError, OverflowError):
+                raise ValueError(f"{report_file(args.report)} is not a supported run report. Choose an original report.json.") from None
+            try:
+                if args.min_correctness is not None:
+                    from giraffe.answer_evaluation import recheck_correctness
+
+                    result = recheck_correctness(saved, target=args.target, min_correctness=args.min_correctness)
+                else:
+                    from giraffe.first_answer import recheck_first_answer
+
+                    result = recheck_first_answer(saved, target=args.target, first_output_ms=args.first_output_ms)
+            except (ValidationError, AttributeError, KeyError, TypeError, OverflowError):
+                raise ValueError("The saved evidence is invalid for recheck.") from None
+            if json_output:
+                emit("success", 0, **result)
+            else:
+                print(Terminal(sys.stdout).render(recheck_lines(result)))
+            return 0
+        if args.command == "experiment":
+            pairs = [(order, a, b) for order, a, b in args.pair]
+            for order, _, _ in pairs:
+                if order not in {"AB", "BA"}:
+                    raise UsageError(f"--pair order must be AB or BA (got {order!r}); give the A report before the B report.")
+            from giraffe.experiments import compare_pairs
+            from giraffe.measurement_text import experiment_lines
+            from giraffe.terminal_summary import Terminal, wrap
+
+            result = compare_pairs(pairs, target=args.target, point_id=args.point)
+            if json_output:
+                emit("success", 0, **result)
+            else:
+                term = Terminal(sys.stdout)
+                lines = []
+                for line in experiment_lines(result):
+                    content = line.lstrip(" ")
+                    indent = line[:len(line) - len(content)]
+                    lines.extend(wrap(content, term.width, indent, indent + "  ") if content else [""])
+                print(term.render(lines))
+            return 0
         if args.command == "baseline":
             source = report_file(args.report)
             if args.name is not None:

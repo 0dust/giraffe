@@ -21,8 +21,10 @@ from pydantic import ValidationError as ModelValidationError
 from referencing.exceptions import Unresolvable
 
 from giraffe import reason_codes as rc
-from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec, RunConfig,
-                           ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
+from giraffe import states
+from giraffe.cancellation_recipe import any_server_probes
+from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec,
+                           ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
                            validated_json_schema)
 from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, bounded_json_tree,
                                 bounded_tool_schema)
@@ -123,6 +125,39 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
     )
 
 
+def short_fixtures(config: RunConfig) -> list[RequestSpec]:
+    settings = dict(max_tokens=config.max_output_tokens,
+                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream,
+                    options=deterministic_options(config))
+    return [
+        _request(
+            "short.code", "short", ["serving", "first_output", "generation"],
+            "The box label is K7P4. Reply with the box label only.", expected="K7P4",
+            version=2, **settings,
+        ),
+        _request(
+            "short.copy", "short", ["serving", "first_output", "generation"],
+            "Copy exactly, with no extra text:\n"
+            "The blue box holds seven red cards. The label on each card is K7P4.",
+            expected="The blue box holds seven red cards. The label on each card is K7P4.",
+            version=2, **settings,
+        ),
+    ]
+
+
+def generation_fixtures(config: RunConfig) -> list[RequestSpec]:
+    settings = dict(max_tokens=config.max_output_tokens,
+                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream)
+    return [
+        _request(
+            "generation.copy", "generation", ["generation", "serving"],
+            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
+            scorer="none", expected={"purpose": "observe sustained answer generation"},
+            **settings,
+        ),
+    ]
+
+
 def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
     """Return reproducible fixtures; the runner reuses them across load levels.
 
@@ -139,20 +174,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
         return _request(*args, max_tokens=config.max_output_tokens if max_tokens is None else max_tokens,
                         request_timeout_seconds=config.request_timeout_seconds, **kwargs)
 
-    short = [
-        request(
-            "short.code", "short", ["serving", "first_output", "generation"],
-            "The box label is K7P4. Reply with the box label only.", expected="K7P4",
-            version=2,
-        ),
-        request(
-            "short.copy", "short", ["serving", "first_output", "generation"],
-            "Copy exactly, with no extra text:\n"
-            "The blue box holds seven red cards. The label on each card is K7P4.",
-            expected="The blue box holds seven red cards. The label on each card is K7P4.",
-            version=2,
-        ),
-    ]
+    short = short_fixtures(config)
     context = [
         _context_request(config, size, position)
         for size in ("short", "long")
@@ -227,14 +249,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
             expected=GENERATION_PASSAGE, max_tokens=config.max_output_tokens, version=3,
         ),
     ]
-    generation = [
-        request(
-            "generation.copy", "generation", ["generation", "serving"],
-            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
-            scorer="none", expected={"purpose": "observe sustained answer generation"},
-            max_tokens=config.max_output_tokens,
-        ),
-    ]
+    generation = generation_fixtures(config)
     fixtures = {
         "short": short, "long": long, "context": context, "correctness": correctness,
         "json": json_fixtures, "limits": limits, "sustained": sustained, "generation": generation,
@@ -246,7 +261,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
             scorer="none", expected={"text": "blue [END] green"},
             options=deterministic_options(config, {"stop": None}),
         ))
-    if "cancellation" in config.checks and config.effective_check("cancellation")["backend_verification"] == "required":
+    if "cancellation" in config.checks and any_server_probes(config):
         chunks = config.effective_check("cancellation")["cancel_after_chunks"]
         fixtures["backend_cancellation"] = [
             request(
@@ -259,7 +274,9 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
                 "Reply with just OK.", scorer="none", options=deterministic_options(config),
             ),
         ]
-    for group in fixtures.values():
+    for key, group in fixtures.items():
+        if key in {"short", "generation"}:
+            continue
         for spec in group:
             if spec.scorer in {"exact", "contains", "json"}:
                 spec.options = deterministic_options(config, spec.options)
@@ -931,6 +948,53 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
     return record.refused or bool(_REFUSAL_OPENING.match(answer))
 
 
+_MAX_REPEAT_WIDTH = 256
+_MIN_REPEATS = 8
+_MIN_REPEATED_CHARS = 64
+_MIN_TRAILING_BREAKS = 16
+_LINE_BREAK = re.compile(r"\r\n|[\n\v\f\r\x85\u2028\u2029]")
+
+
+def _repeated_tail(answer: str, end: int) -> bool:
+    # Work backwards so a cap partway through a phrase just rotates the
+    # pattern. Exact adjacent copies exclude changing list and table rows.
+    if len(answer) < _MIN_REPEATED_CHARS:
+        return False
+    # The final copy may include whitespace beyond the last nonblank character.
+    limit = min(_MAX_REPEAT_WIDTH, end // (_MIN_REPEATS - 1))
+    # Start with the shortest suffix containing a letter or digit. This skips
+    # runs made entirely of whitespace, separators or other formatting.
+    first = next((i for i in range(1, limit + 1) if answer[end - i].isalnum()), limit + 1)
+    for width in range(first, limit + 1):
+        if answer[end - 1] != answer[end - 1 - width]:
+            continue
+        copies = max(_MIN_REPEATS, (_MIN_REPEATED_CHARS + width - 1) // width)
+        pattern = answer[end - width:end]
+        # Count only trailing whitespace that continues this pattern. For
+        # repeated lines the newline rotates from its start to its end.
+        matched = 0
+        while matched < width and end + matched < len(answer) and answer[end + matched] == pattern[matched]:
+            matched += 1
+        if answer.endswith((pattern * copies)[matched:], 0, end):
+            return True
+    return False
+
+
+def _response_warnings(answer: str) -> list[ResponseWarning]:
+    end = len(answer.rstrip())
+    warnings: list[ResponseWarning] = []
+    if not end:
+        return warnings
+    if _repeated_tail(answer, end):
+        warnings.append("repeated_tail")
+    if len(answer) - end >= _MIN_TRAILING_BREAKS:
+        for breaks, _ in enumerate(_LINE_BREAK.finditer(answer, end), 1):
+            if breaks == _MIN_TRAILING_BREAKS:
+                warnings.append("excessive_whitespace")
+                break
+    return warnings
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -953,11 +1017,15 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     answer, stripped, unclosed = final_answer(record.output)
     if stripped:
         record = record.model_copy(update={"reasoning_stripped": True})
+    completed_validly = record.status == states.REQUEST_COMPLETED and record.valid
+    if (completed_validly and record.finish_reason in {"stop", "length"}
+            and spec.identity is None and spec.scorer != "tool" and not record.tool_calls):
+        record.response_warnings = _response_warnings(answer)
     if spec.scorer == "none":
         return record.model_copy(update={"score": None, "score_message": "No semantic scorer."})
     if spec.scorer == "tool":
         return _score_tool_response(expectation, record)
-    if record.status != "completed" or not record.valid:
+    if not completed_validly:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })

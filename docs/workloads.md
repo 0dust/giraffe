@@ -428,7 +428,16 @@ is inconclusive; an emitted marker or suffix fails. Output caps check reported t
 usage when available, including consistency with `finish_reason: length`; a length
 finish reason also provides cap evidence when usage is absent. Follow-up requests
 check continued inference. Client disconnect still does not prove backend work
-stopped; the optional log/trace verification supplies separate evidence.
+stopped, so server stop is always checked separately; see
+[Running](running.md#server-stop-evidence).
+
+Results report five parts, each pass, fail or inconclusive with a reason: client
+cancelled, output cap and stop sequence, follow-up, server stopped, and answer.
+The overall verdict fails when any part fails. Otherwise it is inconclusive when any part
+is, including server stopped alone; the next step names what would let server stop be
+confirmed. One exception: without streaming (`stream: false` or `--no-stream`) nothing can
+be cancelled, so a failed answer part leaves the overall verdict inconclusive; a failed
+output limit or follow-up still fails it.
 
 Built-in correctness and JSON with effective check concurrency above one require
 observed overlap of at least two scored requests; otherwise they are inconclusive
@@ -563,12 +572,13 @@ generation pace, while their saved timing and total usage remain readable.
 
 Select `prefill` to see how fast the engine reads prompts of each length. The check
 itself is an observation: it never fails the run, and without `--baseline` a run that
-selects only observations is inconclusive (exit 2). Its requests still count toward
-Access and Serving like other traffic: HTTP, connection and protocol failures are errors
-there, except response timeouts and context-length rejections, and they count toward
-`stop_after_errors`. With `--baseline`, a slower prefill rate or first answer, or a higher
-error rate (which includes timeouts and rejections), fails the Baseline check and so the
-run. See [examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
+selects only observations is inconclusive (exit 2). Eligible failures contribute
+to the shared Access and Serving checks and count toward `stop_after_errors`.
+For example, HTTP 503 is a Serving error and HTTP 401 or 403 can affect Access.
+Prefill successes leave the ordinary Access and Serving sample cohorts unchanged.
+Response timeouts and context-length rejections are tracked as prefill observations.
+With `--baseline`, a material slowdown or an increase in eligible failures can
+fail the Baseline check and the run. See [examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
 
 ```yaml
 checks: [prefill]
@@ -594,13 +604,14 @@ definition `prefill-v1`:
 
 | Condition | Requirement |
 | --- | --- |
-| Cold sample | A unique prompt, HTTP 200, all four timing fields, a reported rate within 1% of `prompt_n / prompt_ms`, `usage.prompt_tokens` equal to `prompt_n + cache_n`, and at most 10% of the prompt cached. |
+| Cold sample | A unique prompt, HTTP 200, all four timing fields, a reported rate within 1% of `prompt_n / (prompt_ms / 1000)`, `usage.prompt_tokens` equal to `prompt_n + cache_n`, and at most 10% of the prompt cached. |
 | Cache-hit sample | The exact repeat, the same timing checks, and at least 50% of the prompt cached. |
 
 Every other response is excluded with a reason, listed in
 [states.md](states.md#prompt-processing-speed). The check passes when every length
-has at least one cold sample, and is otherwise inconclusive. Cache-hit rows show new
-and cached tokens; their rate is not a prefill speed and is only in the row's details.
+has at least one cold sample and the planned check completes. Partial execution
+leaves the result inconclusive. Cache-hit rows show new and cached tokens. Open the row's details
+to see the rate reported for the exact repeat.
 If unique prompts report more than 10% cached tokens, check whether llama-server
 runs with `--cache-reuse`, which can reuse matching chunks after a changed first line.
 
@@ -612,7 +623,7 @@ completed request's prefill rate. Both rows are shown separately and never compa
 Other engines report Unavailable. Ollama and vLLM support is not available yet.
 
 Against a baseline, each length compares the cold rate (higher is better), cold time
-to first answer and the error rate across all unique prompts. Time to first answer is
+to first answer and the error rate among observed unique prompts. Time to first answer is
 compared only on answered responses whose cache counts (engine timings and
 `usage.prompt_tokens_details.cached_tokens`) confirm a cold prompt; responses without
 cache counts are shown but not compared. A changed definition, source, scope or
@@ -622,7 +633,9 @@ from the baseline, over the cold samples for the rate and over the compared resp
 for time to first answer. Newly processed tokens come from complete engine timings (both
 `prompt_n` and `cache_n`), or else from `usage.prompt_tokens` minus cached tokens, the
 same sources the cache state reads; a response missing those counts makes
-the row inconclusive as unverified work rather than changed work. A higher error rate fails the Baseline check on its own, even
+the row inconclusive because Giraffe cannot establish comparable work. The report
+shows each run's measurements and sample counts and withholds the change. A higher
+error rate can fail the Baseline check on its own, even
 when failed prompts leave too few cold samples to compare the rate; without a comparable
 rate an unchanged error rate is inconclusive, and time to first answer is compared only
 beside a comparable rate.
@@ -631,15 +644,18 @@ A fail must rest on evidence about the same prompt on the same server. Per lengt
 the two runs sent different request shapes (fixture, prompt characters, output cap or
 streaming, for example after a tokenizer change), one inconclusive row names the
 difference and nothing else is compared. Otherwise more timeouts or context-length
-rejections than in the baseline fail the Baseline check in a "Failed prompts" row,
-whether or not that length still has cold samples; timeouts count only when the current
-request timeout is at least the baseline's. HTTP and connection errors count only through
-the error rate, which is compared at every length both runs sent. Observed error rates
-and sample counts exclude HTTP 429 responses. When either run was rate limited, a
-separate calculation checks whether the increase would still fail if every baseline
-429 had been an error and every current 429 had been answered. Otherwise the row is
-inconclusive. With a shorter current request timeout, timeouts are left out of both
-runs' error rates.
+rejections than in the baseline can fail the Baseline check in a "Failed prompts"
+row, even without cold samples. The row shows the failed count among observed
+outcomes in each run. Timeouts count only when the current timeout is at least
+the baseline's. To establish a regression, the increase must still hold if every
+unobserved baseline outcome and every baseline HTTP 429 had been a failure.
+
+HTTP and connection errors count through the error rate. Rates and their sample
+counts exclude HTTP 429 responses and prompts without an observed outcome.
+When either run has such missing evidence, an error rate increase must still
+hold if all unknown baseline outcomes had been errors and all unknown current
+outcomes had been answers. With a shorter current timeout, timeouts are omitted
+from both runs' error rates.
 
 When the baseline measured a length and this run did not, a "Prompt length supported"
 row replaces the rate and first-answer rows. A local window skip fails this row only
@@ -671,13 +687,15 @@ new baseline first. To compare a server flag such as llama-server `--batch-size`
 Conversation fixtures, modes, generation options, schedules and seeds contribute
 to the workload fixture hash in the manifest, together with explicit versions in
 `src/giraffe/workload_versions.py`. The keys are `prefix`, `prefill`, `consistency`, `tools`,
-`fixed_sessions`, `session_plan`, `multi_user`, `gateway_access`, `gateway_policy`,
-`scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
+`cancellation`, `fixed_sessions`, `session_plan`, `multi_user`, `gateway_access`,
+`gateway_policy`, `scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
 version when server-visible requests or schedules change; source formatting does
 not affect identity. Each request builder has its own key. `prefix` covers Prefix
 requests; `consistency` covers ordinary Answer consistency, while its logprob path
 uses only `logprob`. `tools` covers single-response tool requests, including forced
 diagnostics; conversation-only tool checks use only `tool_conversations`.
+`cancellation` covers the Cancellation request workload. Its fingerprint also
+records the eligible target names and runtimes for server-stop probes.
 `multi_user` covers population assignment, execution windows and ordered arrival
 (and burst/recovery) offers, plus generated per-user requests. Every selected
 Multi-user run includes it, including conversations that share the population
@@ -1209,6 +1227,9 @@ credentials/settings manually when reproducing a run.
 
 ## Token probability consistency
 
+To score a supplied continuation instead of generated tokens, see
+[Fixed reply token scores](#fixed-reply-token-scores).
+
 Run `giraffe run --config examples/logprob-consistency.yaml --output runs/logprobs`
 after setting the example's URL and model to an existing vLLM endpoint. The
 Answer consistency editor exposes the same `logprobs` JSON object;
@@ -1322,6 +1343,103 @@ Inference connection establishment uses an HTTPX connect timeout of
 deadline. Failure to connect is transport failure (blocked access if no request
 succeeded); timeout waiting for an answer remains inference-timeout evidence.
 
+## Fixed reply token scores
+
+Use `giraffe score-reply` to measure score repeatability on one vLLM target or
+compare two model versions or LoRA adapters. This diagnostic holds the reply
+fixed even if the models would generate different answers.
+
+Save this as `reply.json`. Set each `url` to a server origin or an API base
+ending in `/v1`, without a query. Replace the served model names. Keep the
+leading space in `" Paris."` so the first reply token starts at the intended
+boundary. Omit `candidate` for a baseline-only measurement.
+
+```json
+{
+  "prompt": "The capital of France is",
+  "continuation": " Paris.",
+  "repeats": 3,
+  "baseline": {"url": "http://127.0.0.1:8000/v1", "model": "adapter-v1"},
+  "candidate": {"url": "http://127.0.0.1:8000/v1", "model": "adapter-v2"}
+}
+```
+
+```sh
+giraffe score-reply --config reply.json --preview
+giraffe score-reply --config reply.json --json > scores.json
+```
+
+`--preview` validates the configuration and shows the request plan without
+reading credentials or sending traffic. The example plans ten requests, first
+to the baseline and then to the candidate. Each gets two tokenization requests
+and three scoring requests. A failed target can stop early while the other
+target still runs.
+
+Omit `--preview` to collect fresh scores. Use `--json` (or `--output-format json`)
+to save the diagnostic from stdout. The JSON includes `report.request_plan`
+and the results. For a comparison of saved Load runs, see
+[experiments](experiments.md). This command accepts YAML or JSON and reads
+stdin with `--config -`.
+
+The `model` selects
+the served model or adapter and must match [the name vLLM returns](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/models/serving.py#L131-L134).
+Use the first served name for a base model with multiple aliases or the LoRA
+name for an adapter. Each target can also include an `adapter` label for your
+records, `api_key_env` for a bearer token or `headers_env` mapping header names to
+environment variable names. An `Authorization` entry in `headers_env` overrides
+`api_key_env` regardless of header casing. Its value must include any required
+authentication scheme. Omit unused credential references instead of supplying
+empty names. Giraffe cannot verify the underlying weights or adapter revision.
+
+**Reading the report**
+
+- Within each target, each zero-based continuation position shows the replay
+  scores and their range in natural-log units. For example, −0.10 and −0.14
+  differ by 0.04. A range of zero means the observed scores matched exactly.
+- `between` compares the same position across targets. It gives the largest
+  absolute difference across all baseline and candidate replay pairs and the
+  mean shift (candidate minus baseline). Check the within-target ranges before
+  interpreting a difference as a change after training.
+- Each summary counts comparable and missing positions and gives the largest
+  absolute difference over comparable positions. A missing replay score excludes
+  that position. A missing actual token in a candidate list has no score.
+  Incompatible tokenization excludes the whole comparison. Missing counts are
+  relative to the baseline for `between`, or unknown if its boundary is unavailable.
+- An inconclusive section includes a `reason_code` and a readable `reason`.
+  For example, `incompatible_tokenization` withholds the comparison while
+  retaining each target's own evidence.
+- Exit 0 means the preview succeeded or the scores were measured, even with drift.
+  Exit 2 means inconclusive, including unsupported endpoints or incomplete
+  evidence. Exit 4 means a usage error.
+  Use a separate graded task or answer check to judge quality.
+
+**Endpoint requirements**
+
+Use vLLM with `--logprobs-mode raw_logprobs`. The response cannot prove that
+setting. For each target, Giraffe sends the raw prompt and the concatenated
+prompt and continuation to [`/tokenize`](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/serve/tokenize/serving.py#L102-L112).
+It applies no chat template and disables automatic special tokens. The prompt
+IDs and token strings must be a strict prefix of the joined tokenization.
+Both targets must agree on the entire tokenization and boundary.
+
+Each replay sends the joined text to `/v1/completions` with `echo: true`,
+`max_tokens: 0`, `return_token_ids: true` and `prompt_logprobs: 1`. Giraffe checks
+the returned prompt IDs and reads only the supplied continuation token's own
+log probability at each position, conditioned on all preceding tokens.
+[vLLM 0.30.0](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/completion/protocol.py#L336-L366)
+can process one internal token even with zero requested output. Giraffe ignores
+[that token and its usage count](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/completion/serving.py#L491-L555).
+
+`repeats` defaults to 3 (2–100). Each target receives up to two tokenization
+requests plus one scoring request per replay. Set `request_timeout_seconds` at
+the top level to change the 60-second per-request deadline (maximum 600).
+The prompt and continuation together can contain up to 16,384 UTF-8 bytes
+and 16,384 tokens. Their combined byte count times `repeats` must fit within
+262,144 bytes. Responses must be uncompressed and fit within 4 MiB each.
+
+Protect the report like the input. Token IDs can reveal the reply and hashes
+can identify predictable text.
+
 ## Tool-result conversations
 
 `tool_checks.conversations` adds bounded conversations to the tool check. Run
@@ -1384,14 +1502,17 @@ The message linkage follows the [OpenAI function-calling conversation contract](
 
 ### Model residency around preparation
 
-With `deployment.discovery: ollama`, Giraffe reads `/api/ps` before its CLI
-connection probe or run preparation, then again after preparation. The deployment
-snapshot and HTML report label both observations with their source, time and target
-scope. A missing model is `not_resident`; unsupported, disabled, failed or malformed
-discovery is `unknown`. These observations do not prove a cold start or explain a
-slow first response. A separately requested UI connection test may already have
-loaded the model before the run starts. A deliberate restart may also change state
-between observations. This is one endpoint’s inventory, not proof about every replica.
+With `deployment.discovery: ollama`, Giraffe reads the endpoint's running-model
+inventory before the CLI connection probe or run preparation and attempts a second
+read after preparation. The deployment snapshot saves both observations as
+`before_preparation` and `after_preparation` with their source, collection time and
+target scope. A valid inventory gives `resident` if it lists the model and
+`not_resident` otherwise. Disabled, failed, malformed or uncollected discovery
+gives `unknown`. These observations describe the responding endpoint's inventory.
+Establishing a cold start, explaining first-response latency or checking other
+replicas requires additional evidence. A separately requested UI connection test
+may load the model before the run starts. A deliberate restart can change
+residency between observations. [Ollama running-model inventory](https://docs.ollama.com/api/ps)
 
 ### Model placement
 
@@ -1533,7 +1654,7 @@ The UI, CLI, HTML, JSON and reproduction export expose the same scenario observa
 
 Select `arrivals` and set `arrivals.requests_per_second` per user. Users normally activate at zero; `activations: {user-03: 5}` starts that user's finite independent-request schedule five seconds into the window. Existing user sequences continue. Add `bursts: [{user_id: user-01, at_seconds: 8, requests: 3, spacing_seconds: 0}]` to offer three independent requests together. They may overlap under the shared cap, including when the population has only one user. Conversations retain their sequential execution and cannot use scheduled arrivals.
 
-The finite offer ledger preserves identity, cohort, intended time and outcome even when a request is never sent. Planned work equals offered plus not offered; offered work equals dispatched plus local drops, late drops and unissued work. Local drops consume offer budget without inventing HTTP attempts. Generator stalls discard already-due offers instead of creating catch-up bursts. A reserved offer that never dispatches is unissued; work beyond the budget/stop boundary is not offered. Scheduled-to-answer latency includes client delay and is separate from dispatch-to-answer latency. Neither measures the server's internal queue.
+The finite offer ledger preserves identity, cohort, intended time and outcome even when a request is never sent. The declared [multi-user offer outcomes](states.md#multi-user-offer-outcomes) document the final mapping and its difference from traffic accounting. Planned work equals offered plus not offered; offered work equals dispatched plus local drops, late drops and unissued work. Local drops consume offer budget without inventing HTTP attempts. Generator stalls discard already-due offers instead of creating catch-up bursts. A reserved offer that never dispatches is unissued; work beyond the budget/stop boundary is not offered. Scheduled-to-answer latency includes client delay and is separate from dispatch-to-answer latency. Neither measures the server's internal queue.
 
 The combined schedule is limited to 100,000 offers across all selected population levels, arrival and recovery phases, and targets. The request budget can stop execution earlier; it does not increase this planning limit.
 

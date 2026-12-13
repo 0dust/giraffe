@@ -498,6 +498,121 @@ def test_arrival_local_drops_not_sent_not_endpoint_errors_and_group_mix(monkeypa
         )
         assert all(r.check_ids == ["load"] for r in run.records)
         assert run.slots.qsize() == run.slots.maxsize
+        check = result(run, c.targets[0])
+        burst, = check.metrics["points"][0]["burst_delivery"]
+        assert (burst["dispatched"], burst["scheduled"], burst["not_sent"]) == (2, 8, 6)
+        workload, = check.metrics["workloads"]
+        assert workload["key_results"] == [{
+            "label": "Burst requests dispatched / scheduled",
+            "items": [{"name": "", "value_text": "2 / 8"}],
+        }]
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+@pytest.mark.parametrize(("scheduled", "expected"), [(None, "unknown"), (1, "0 / 1")])
+def test_burst_summary_distinguishes_unscheduled_work_from_zero_dispatches(scheduled, expected):
+    c = burst_config()
+    target = c.targets[0]
+    run = _Run(c, None, None)
+    point, = load_points(c.load_test)
+    if scheduled:
+        point["offers"] = [{"shape": "short_short", "origin": "burst", "burst_index": 0,
+                            "outcome": "started"}]
+        run.records.append(record().model_copy(update={
+            "status": "failed", "valid": False, "score": None, "sent": False,
+            "not_dispatched": True, "dispatch_ms": None, "arrival_elapsed_ms": 20,
+            "load_point": {"point_id": point["id"], "shape": "short_short", "origin": "burst", "burst_index": 0},
+        }))
+        run.observations[target.name]["load_test"] = {"points": [point]}
+    metrics = result(run, target).metrics
+    workload, = metrics["workloads"]
+    assert workload["key_results"] == [{
+        "label": "Burst requests dispatched / scheduled",
+        "items": [{"name": "Short input → Short output", "value_text": expected}],
+    }]
+    if scheduled:
+        point, = metrics["points"]
+        assert point["burst_delivery"] == [{
+            "index": 0, "dispatched": 0, "scheduled": 1, "not_sent": 1,
+            "spread_ms": None, "completion_p50_ms": None,
+        }]
+        assert point["response_by_origin"] == {
+            "burst": {"dispatched": 0, "completion_p50_ms": None, "failed": 0},
+        }
+
+
+def test_burst_preparation_failure_keeps_all_evidence_and_counts_only_dispatches(monkeypatch):
+    class LocalFailure(Client):
+        async def execute(self, spec, first_output_event=None):
+            response = await super().execute(spec, first_output_event)
+            if response.id == "r1":
+                response.status, response.valid, response.score = "failed", False, None
+                response.not_dispatched, response.sent = True, False
+            return response
+
+    async def virtual_body():
+        c = burst_config()
+        c.load_test.schedule.duration_seconds = 1
+        c.load_test.patterns.bursts.size = 2
+        c.load_test.patterns.bursts.first_seconds = 0
+        target = c.targets[0]
+        run = _Run(c, None, None)
+        await execute(run, target, LocalFailure())
+        check = result(run, target)
+        point, = check.metrics["points"]
+        assert point["reason_code"] == "not_dispatched"
+        workload, = check.metrics["workloads"]
+        assert "local request preparation failed" in workload["reason"]
+        assert "Correct the request inputs and rerun." in check.summary
+        assert set(point["request_ids"]) == {r.id for r in run.records} == {"r1", "r2"}
+        assert (point["dispatched"], point["not_sent"], point["scheduled"]) == (1, 1, 2)
+        assert workload["key_results"][0]["items"][0]["value_text"] == "1 / 2"
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+@pytest.mark.parametrize("judge_pending", [False, True])
+def test_live_summary_follows_the_last_workload_point_and_deferred_scores(monkeypatch, judge_pending):
+    async def virtual_body():
+        c = config()
+        c.load_test.patterns.concurrent.levels = [1, 2]
+        c.load_test.workloads.mixed.enabled = True
+        c.load_test.workloads.mixed.selected = ["short_short", "long_short"]
+        c.load_test.schedule.duration_seconds = 0.04
+        c.load_test.pass_criteria.min_correct_percent = 100
+        target = c.targets[0]
+        events = []
+        run, client = _Run(c, events.append, None), Client()
+        run.judging_pending = judge_pending
+        await execute(run, target, client)
+
+        def finished():
+            return [event["condition_summary"] for event in events
+                    if event["event"] == "condition_finished" and event["condition_summary"].get("load_point_result")]
+
+        live = finished()
+        assert len(live) == 4
+        assert "load_workload_summary" not in live[0]
+        assert "load_workload_summary" not in live[2]
+        if judge_pending:
+            assert all("load_workload_summary" not in row for row in live)
+            for r in run.records:
+                if r.load_point.get("type") == "combinations":
+                    r.score = False
+            run.finish_judging([target.name], ["load"])
+        else:
+            assert live[1]["load_workload_summary"]["id"] == "combinations"
+            assert live[3]["load_workload_summary"]["id"] == "mixed"
+
+        events.clear()
+        summary = result(run, target).metrics["workloads"]
+        assert [row["status"] for row in summary] == ["fail" if judge_pending else "pass", "pass"]
+        final = finished()
+        assert [row["condition_id"] for row in final] == [row["condition_id"] for row in live]
+        assert [row["load_workload_summary"] for row in final if "load_workload_summary" in row] == summary
+        if judge_pending:
+            assert all("load_workload_summary" not in row for row in live)
 
     run_load_virtual(monkeypatch, virtual_body())
 
@@ -1003,6 +1118,73 @@ def test_active_request_finishes_inside_allowance_without_cancellation(monkeypat
     run_load_virtual(monkeypatch, virtual_body())
 
 
+@pytest.mark.parametrize("pattern", ["concurrent", "constant"])
+def test_load_observation_ends_with_drain_transition(monkeypatch, pattern):
+    from giraffe.traffic import ScheduleObservation
+
+    finish = ScheduleObservation.finish
+
+    def finish_with_delay(self, when):
+        finish(self, when)
+        # Bookkeeping after drain should not extend the measurement window.
+        asyncio.get_running_loop().now += .025
+
+    monkeypatch.setattr(ScheduleObservation, "finish", finish_with_delay)
+
+    async def virtual_body():
+        c = config()
+        c.load_test.patterns.concurrent.enabled = pattern == "concurrent"
+        c.load_test.patterns.constant.enabled = pattern == "constant"
+        c.load_test.patterns.rates = [1]
+        run, client = _Run(c, None, None), Client((1.1,))
+        obs = await execute(run, c.targets[0], client)
+        point, = obs["points"]
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        assert len(client.started) == len(client.finished) == 1
+        assert point["delivered_window_seconds"] == pytest.approx(1)
+        assert point["observation_seconds"] == pytest.approx(
+            (drain["end_ms"] - sending["start_ms"]) / 1000
+        )
+        assert point["drain_seconds"] == pytest.approx(
+            (drain["end_ms"] - drain["start_ms"]) / 1000
+        )
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+@pytest.mark.parametrize("run_deadline", [None, .75])
+def test_late_load_arrival_wakeup_records_the_sending_cutoff(monkeypatch, run_deadline):
+    from giraffe.load_test import arrival_window
+
+    async def virtual_body():
+        c = config()
+        c.load_test.patterns.concurrent.enabled = False
+        c.load_test.patterns.constant.enabled = True
+        c.load_test.patterns.rates = [1]
+        if run_deadline is not None:
+            c.max_duration_seconds = run_deadline
+        run, client = _Run(c, None, None), Client((.1,))
+        t, = c.targets
+        point, = load_points(c.load_test)
+        loop = asyncio.get_running_loop()
+
+        def stall_scheduler():
+            loop.now += 1
+
+        loop.call_later(.25, stall_scheduler)
+        calibration = {("short", "short_answer"): {"filler_chars": 400}}
+        records = await arrival_window(run, t, client, c.load_test, point, calibration)
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        assert len(records) == len(client.started) == 1
+        assert point["cut_short"] == (run_deadline is not None)
+        assert point["delivered_window_seconds"] == pytest.approx(run_deadline or 1)
+        assert point["sending_end_ms"] == pytest.approx(sending["end_ms"])
+        assert drain["start_ms"] == sending["end_ms"]
+        assert point["observation_seconds"] == pytest.approx(1.25)
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
 def test_defaults_follow_mock_except_the_smaller_default_schedule():
     c = RunConfig(targets=[TARGET], checks=["load"])
     cfg = c.load_test
@@ -1060,6 +1242,46 @@ def test_repeated_cancellation_preserves_partial_window_records_and_slots(monkey
         assert drain["start_ms"] == sending["end_ms"]
         assert drain["end_ms"] >= drain["start_ms"]
         assert drain["intended_concurrency"] == 0
+        assert run.slots.qsize() == run.slots.maxsize
+
+    run_load_virtual(monkeypatch, virtual_body())
+
+
+def test_cancelling_concurrent_load_during_drain_preserves_sending_end(monkeypatch):
+    from giraffe.load_test import concurrent_window
+    from giraffe.traffic import ScheduleObservation
+
+    async def virtual_body():
+        drain_started = asyncio.Event()
+        begin_drain = ScheduleObservation.begin_drain
+
+        def notify_drain(self, when):
+            begin_drain(self, when)
+            drain_started.set()
+
+        monkeypatch.setattr(ScheduleObservation, "begin_drain", notify_drain)
+        c = config()
+        run, client = _Run(c, None, None), Client((.2,))
+        t, = c.targets
+        point, = load_points(c.load_test)
+        point.update(request_allowance=1, budget_start=0)
+        calibration = {("short", "short_answer"): {"filler_chars": 400}}
+        task = asyncio.create_task(concurrent_window(run, t, client, c.load_test, point, calibration))
+        await drain_started.wait()
+        await asyncio.sleep(.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        sending, drain = run.observations["local"]["schedule_transitions"]
+        window, = point["measurement_windows"]
+        assert len(client.started) == 1
+        assert window["cut_short"]
+        assert window["window_reason"] == "execution cancelled"
+        assert window["sending_end_ms"] == sending["end_ms"] == drain["start_ms"]
+        assert window["drain_seconds"] == pytest.approx(
+            (drain["end_ms"] - drain["start_ms"]) / 1000
+        )
         assert run.slots.qsize() == run.slots.maxsize
 
     run_load_virtual(monkeypatch, virtual_body())
@@ -1267,3 +1489,32 @@ def test_preparation_failure_preserves_blocked_load_group_and_point(field, code)
     assert p["status"] == "blocked"
     assert p["reason_code"] == code
     assert p["reason"] == "Original blocking explanation."
+
+
+def test_performance_stage_throughput_matches_the_load_table_group():
+    # Issue 195: both views measure a load point as the work dispatched while it
+    # was sending, over sending plus its own drain, on the same records.
+    from giraffe.models import RunReport
+    from giraffe.performance import build_performance
+
+    c = config()
+    p = load_points(c.load_test)[0]
+    timings = [(0, 400), (100, 700), (500, 1300), (900, 1800)]
+    records = [record().model_copy(update={
+        "id": f"r{index}", "scenario": p["id"], "condition_id": p["id"], "dispatch_ms": left, "completed_ms": right,
+        "elapsed_ms": right - left, "output_tokens": 10 + index, "completion_tokens": 10 + index,
+        "load_point": {"point_id": p["id"], "shape": "short_short", "pattern": "concurrent", "level": 1}})
+        for index, (left, right) in enumerate(timings)]
+    p.update(sending_start_ms=0, sending_end_ms=1000, delivered_window_seconds=1, observation_seconds=2,
+             cut_short=False, load_qualified=True)
+    group = measurements(SimpleNamespace(records=records, max_lag_ms=0), c.targets[0], c.load_test, p, records, "short_short")
+    report = RunReport(run_id="cross-view", started_at="2026-01-01T00:00:00Z", finished_at="2026-01-01T00:00:05Z",
+        overall="inconclusive", manifest={"config": c.model_dump(mode="json")}, requests=records,
+        observations={"targets": {"local": {"schedule_transitions": [
+            dict(stage_id=p["id"], check_id="load", kind="concurrency", start_ms=0, end_ms=1000, intended_concurrency=1),
+            dict(stage_id=p["id"] + ".drain", check_id="load", kind="drain", start_ms=1000, end_ms=2000, intended_concurrency=0)]}}})
+    stage, = [window for window in build_performance(report)["targets"][0]["windows"] if window["id"].startswith("stage:0:")]
+    metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
+    assert group["completed_during_finish"] == 2
+    assert metrics["output_throughput"]["value"] == pytest.approx(group["aggregate_output_tokens_per_second"])
+    assert metrics["request_throughput"]["value"] == pytest.approx(group["completed_requests_per_second"])
