@@ -112,16 +112,48 @@ def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
 
 
 def test_runtime_gate_requires_reasons_only_for_labelled_checks():
-    unlabelled = _check("fail", check_id="sessions")
-    assert "sessions" not in rc.LABELLED_CHECKS
+    unlabelled = _check("fail", check_id="load")
+    assert "load" not in rc.LABELLED_CHECKS
     rc.check_reasons(unlabelled)
     with pytest.raises(AssertionError, match="no reason"):
         rc.check_reasons(unlabelled, labelled=True)
     # Reasons present on an unlabelled check are still checked.
     with pytest.raises(AssertionError, match="does not allow status"):
-        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="sessions"))
+        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="load"))
     rc.check_reasons(_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError"]),
-                                     rc.reason("not_dispatched")], check_id="sessions"))
+                                     rc.reason("not_dispatched")], check_id="load"))
+
+
+def test_run_rejects_a_missing_reason_from_the_multi_user_evaluator(monkeypatch, local_tokenizer):
+    from giraffe import multi_user, multi_user_metrics, runner
+    from tests.test_multi_user import settings
+    from tests.test_runner import FakeClient
+    from tests.virtual_clock import run_virtual
+
+    summarize = multi_user_metrics.summarize
+    verdict = multi_user._verdict
+
+    def unfair(*args, **kwargs):
+        summary = summarize(*args, **kwargs)
+        summary["status"] = "fail"
+        summary["failed_user_windows"] = 0
+        summary["windows"][0]["fairness"] = {
+            "status": "fail", "ratio": 3.0, "threshold": 2.0, "reasons": ["Throughput ratio exceeds the limit."],
+        }
+        return summary
+
+    def omit_reasons(*args, **kwargs):
+        status, message, reasons = verdict(*args, **kwargs)
+        assert status == "fail"
+        assert "Observed delivery fairness failed." in message
+        assert [reason.code for reason in reasons] == ["delivery_fairness_failed"]
+        return status, message, []
+
+    monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    monkeypatch.setattr(multi_user_metrics, "summarize", unfair)
+    monkeypatch.setattr(multi_user, "_verdict", omit_reasons)
+    with pytest.raises(rc.ReasonViolation, match=r"service/multi_user \(fail\): a non-pass check has no reason"):
+        run_virtual(monkeypatch, runner.run_suite(settings(levels=[2])))
 
 
 # --- G2: static pairing gate --------------------------------------------------------------------
@@ -155,6 +187,14 @@ VERDICT_FUNCTIONS = [
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
     ("cli.py", "_blocked_before_start", None, "reason"),
     ("summary_model.py", "checks_with_baseline_notes", None, "reasons"),
+    ("workloads.py", "_prefix_reuse", None, "reason"),
+    ("workloads.py", "results", None, "reason"),
+    ("multi_user.py", "result", None, "reasons"),
+    ("interaction_evaluation.py", "_evaluate_consistency", None, "reason"),
+    ("interaction_evaluation.py", "_evaluate_sessions", None, "reason"),
+    ("interaction_evaluation.py", "_evaluate_tools", None, "reason"),
+    ("interaction_evaluation.py", "_workload_limits", None, "reason"),
+    ("interaction_evaluation.py", "evaluate_workload", None, "reason"),
 ]
 # Positions in the tuple each evaluator returns, also checked at the runner handoff.
 RETURN_POSITIONS = {
@@ -171,6 +211,13 @@ RETURN_POSITIONS = {
     "_finish": (0, 4),
     "assess_gpu": (1, 3),
     "apply_cancellation_unfinished": (0, 2),
+    "_prefix_reuse": (0, 2),
+    "evaluate_workload": (0, 2),
+    "_evaluate_consistency": (0, 2),
+    "_evaluate_sessions": (0, 2),
+    "_evaluate_tools": (0, 2),
+    "_workload_limits": (0, 2),
+    "_verdict": (0, 2),
 }
 # Non-literal status writes, keyed by function and the status expression's source text.
 # Exempt only from the literal rule: each must still pair reasons.
@@ -178,6 +225,11 @@ NON_LITERAL_STATUSES = {
     ("compare_baseline", "status"): "the baseline ladder's local; every branch sets baseline_reasons",
     ("checks_with_baseline_notes", "states.CHECK_BLOCKED"): "the blocked constant",
     ("_checks", "status"): "the ladder's local, passed to CheckResult with why",
+    ("results", "status"): "workload verdict returned by evaluate_workload",
+    ("result", "status"): "multi-user verdict returned by _verdict",
+    ("_evaluate_consistency", "probability_status"): "the logprob comparison returns this verdict with its reason",
+    ("_workload_limits", "verdict"): "the workload's verdict and reason are unpacked together",
+    ("evaluate_workload", "prefix"): "the prefix verdict and reason are unpacked together",
 }
 # Status writes allowed without a fresh label, keyed by function and the statement's first source
 # line, each with why the label it keeps (or lacks) is right there.
@@ -274,6 +326,9 @@ class _Context:
         """``value`` labels the status written by ``statement``: not empty, not empty by name, not carried over."""
         if value is not None and _empty(value):
             return False
+        if carry_over_rejected and isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or) and any(
+                (name := _carried(part)) is not None and self.carries(name, statement) for part in value.values):
+            return self.allows(statement)
         name = _carried(value) if value is not None else None
         if name is None:
             return True
@@ -312,10 +367,13 @@ def _suites(function: ast.AST) -> dict[int, list[ast.stmt]]:
 
 
 def _scoped_nodes(function: ast.AST, scope: str | None) -> list[ast.AST]:
+    nodes = list(ast.walk(function))
+    nested = {node for owner in nodes[1:] if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+              for node in ast.walk(owner)}
     if scope is None:
-        return list(ast.walk(function))
-    return [node for loop in ast.walk(function) if isinstance(loop, ast.For) and ast.unparse(loop.iter) == scope
-            for node in ast.walk(loop)]
+        return [node for node in nodes if node not in nested]
+    return [node for loop in nodes if isinstance(loop, ast.For) and ast.unparse(loop.iter) == scope
+            for node in ast.walk(loop) if node not in nested]
 
 
 def _evidence_writes(statement: ast.stmt, receiver: str) -> list[ast.AST]:
@@ -416,7 +474,9 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                 written = _writes(node)
                 if isinstance(node.value, ast.Call):
                     called = ast.unparse(node.value.func)
-                    positions = RETURN_POSITIONS.get(called) if name == "_checks" else None
+                    positions = RETURN_POSITIONS.get(called) if name in {"_checks", "results", "result"} else None
+                    if name == "evaluate_workload" and called == "_workload_limits":
+                        positions = RETURN_POSITIONS[called]
                     if name == "evaluate_cancellation" and called == "sections_of.cancellation_verdict":
                         positions = RETURN_POSITIONS["cancellation_verdict"]
                     if positions:
@@ -516,6 +576,11 @@ _FN = [("m.py", "verdict", None, "reasons")]
     ("def verdict():\n    status = 'fail'\n    reasons = list(reasons)\n", "without reasons"),
     ("def verdict(check):\n    check.status, check.reasons = 'skipped', check.reasons\n", "without reasons"),
     ("def verdict(row):\n    row.update(status='fail', reasons=reasons)\n", "without reasons"),
+    ("def verdict():\n    status, reasons = 'fail', reasons or [rc.reason('internal_error')]\n", "without reasons"),
+    ("def verdict(check):\n    check.status, check.reasons = 'blocked', check.reasons or [rc.reason('internal_error')]\n",
+     "without reasons"),
+    ("def verdict():\n    CheckResult(status='fail', reasons=list(reasons) or [rc.reason('internal_error')])\n",
+     "without reasons"),
 ])
 def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
     assert any(problem in found for found in pairing_problems("m.py", source, _FN, {}, {})), \
@@ -617,6 +682,11 @@ def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
      '"reason": "", "summary": summary or', "server_stop_result writes status \"'inconclusive'\" without reasons"),
     ("check_finalization.py", "apply_cancellation_unfinished", 'rc.lead(rc.reason("unfinished"), reasons))', '[])',
      "apply_cancellation_unfinished returns a verdict without reasons"),
+    ("interaction_evaluation.py", "_evaluate_sessions",
+     'rc.reason("session_concurrency_below_two", concurrency=settings.concurrency)', "None",
+     "_evaluate_sessions writes status \"'inconclusive'\" without reasons"),
+    ("workloads.py", "results", "status, summary, reason, metrics = evaluate_workload(",
+     "status, summary, _, metrics = evaluate_workload(", "results discards evaluate_workload's reasons"),
 ])
 def test_pairing_gate_fails_when_a_real_evaluator_loses_its_reason(module, function, old, new, problem):
     source = (SRC / module).read_text(encoding="utf-8")
@@ -628,6 +698,45 @@ def test_pairing_gate_fails_when_a_real_evaluator_loses_its_reason(module, funct
     mutant = "".join(lines[:start]) + body.replace(old, new) + "".join(lines[end:])
     problems = pairing_problems(module, mutant, VERDICT_FUNCTIONS)
     assert len(problems) == 1 and problems[0].startswith(f"{module}:") and problems[0].endswith(f": {problem}"), problems
+
+
+def _appends_to(statement, name):
+    call = statement.value if isinstance(statement, ast.Expr) else None
+    return (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+            and call.func.attr == "append" and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == name)
+
+
+def _multi_user_sentence_problems(source):
+    [verdict] = [node for node in ast.parse(source).body
+                 if isinstance(node, ast.FunctionDef) and node.name == "_verdict"]
+    suites = _suites(verdict)
+    # A failed recovery comparison also fails its users, whose reason covers this detail.
+    recovery_details = {id(statement) for branch in ast.walk(verdict) if isinstance(branch, ast.If)
+                        and isinstance(branch.test, ast.Name) and branch.test.id == "recovery_failures"
+                        for statement in branch.body}
+    problems = []
+    for sentence in ast.walk(verdict):
+        if not _appends_to(sentence, "messages") or id(sentence) in recovery_details:
+            continue
+        if not any(_appends_to(statement, "reasons") for statement in suites[id(sentence)]):
+            problems.append(f"multi_user.py:{sentence.lineno}: failure sentence has no reason in its branch")
+    return problems
+
+
+def test_multi_user_pairs_failure_sentences_with_reasons():
+    source = (SRC / "multi_user.py").read_text(encoding="utf-8")
+    assert _multi_user_sentence_problems(source) == []
+
+
+def test_multi_user_sentence_gate_rejects_a_missing_fairness_reason():
+    source = (SRC / "multi_user.py").read_text(encoding="utf-8")
+    [fairness] = [node for node in ast.walk(ast.parse(source)) if _appends_to(node, "reasons")
+                  and ast.unparse(node).startswith("reasons.append(rc.reason('delivery_fairness_failed'")]
+    lines = source.splitlines(keepends=True)
+    mutant = "".join(lines[:fairness.lineno - 1] + lines[fairness.end_lineno:])
+    [problem] = _multi_user_sentence_problems(mutant)
+    assert problem.endswith("failure sentence has no reason in its branch")
 
 
 # --- G3: static call gate -----------------------------------------------------------------------
@@ -876,6 +985,14 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "sustained_not_fully_observed", "recovery_ratio_evidence_missing", "gpu_device_disappeared",
         "gpu_device_errors", "gpu_xid_history_unknown", "gpu_telemetry_truncated", "gpu_coverage_short",
         "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
+        # Bounded workloads.
+        "cache_reporting_not_discriminative", "cache_evidence_missing", "prefix_below_cache_block",
+        "prefix_reuse_not_observed", "insufficient_cache_reuse", "context_length_rejected", "workload_limits_violated",
+        "sessions_stopped_early", "session_concurrency_below_two", "strict_consistency_violated",
+        "answer_variation_not_enforced", "repetition_coverage_insufficient", "cross_level_comparison_unavailable",
+        "logprob_consistency_failed", "logprob_comparison_incomplete", "tool_fixture_failed",
+        "tool_evaluation_unverified", "tool_coverage_incomplete", "user_criteria_failed", "delivery_fairness_failed",
+        "noisy_neighbor_interference_failed", "multi_user_evidence_incomplete",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -916,6 +1033,19 @@ def test_verdict_reasons_are_a_closed_snapshot():
     for code in ("near_limit_recall_missed", "near_limit_unverified"):
         assert snapshot[code][3] == {"positions": ["beginning", "end", "middle"]}
     assert "failed_cases" not in snapshot["correctness_below_limit"][2]
+    assert snapshot["tool_fixture_failed"][1:3] == [{"failed_components": "list[str]", "count": "int"},
+                                                    {"conversation_reasons": "list[str]"}]
+    assert snapshot["tool_coverage_incomplete"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code, param in (("noisy_neighbor_interference_failed", "user_ids"), ("user_criteria_failed", "user_id"),
+                        ("followup_failed", "user_id")):
+        assert snapshot[code][3] == {param: "multi_user.SIMULATED_USER_IDS"}, code
+    conversation_reasons = rc._allowed(rc.VERDICT_REASONS["tool_fixture_failed"].values["conversation_reasons"])
+    assert "run_refused" in conversation_reasons and "budget_exhausted" not in conversation_reasons
+    from giraffe import caps, multi_user
+    from tests.test_multi_user import settings
+    largest = multi_user.population_plan(settings(levels=[caps.MAX_SIMULATED_USERS]).multi_user)
+    assert {user["user_id"] for user in largest} == multi_user.SIMULATED_USER_IDS
+    assert len(largest) == caps.MAX_SIMULATED_USERS
     # Answer-overlay windows (rc.ANSWER_WINDOWS): phase optional on requests_failed, row-local window sets.
     assert snapshot["requests_failed"] == [["fail"], {}, {"phase": "str", "failed": "int", "measured": "int",
                                                           "strict": "bool"}, {"phase": [
@@ -949,7 +1079,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                    "timing_exceeded": "timing_limit_exceeded"},
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
-                                            "correctness", "json", "cancellation", "recovery", "gpu"})
+                                            "correctness", "json", "cancellation", "recovery", "gpu",
+                                            "prefix", "sessions", "consistency", "tools", "multi_user"})
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES
@@ -959,7 +1090,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
             if isinstance(value, str):
                 module, _, name = value.rpartition(".")
                 source = importlib.import_module(f"giraffe.{module or 'states'}")
-                assert isinstance(getattr(source, name), (dict, frozenset, set)) and rc._allowed(value)
+                assert isinstance(getattr(source, name), (dict, frozenset, set, tuple)) and rc._allowed(value)
             else:
                 assert isinstance(value, frozenset)
 
@@ -1820,13 +1951,15 @@ def test_constructor_gate_reports_an_aliased_import_and_calls_through_the_alias(
     (lambda: rc.reason("endpoint_unavailable", error_classes={"ConnectError"}), "endpoint_unavailable", {}),
     (lambda: rc.reason("endpoint_unavailable", error_classes="ConnectError"), "endpoint_unavailable", {}),
     (lambda: rc.reason("client_delayed", violations=["r1", "r2"]), "client_delayed", {}),
-    (lambda: rc.reason("followup_failed", user_id="u" * 10_000), "followup_failed", {}),
+    (lambda: rc.reason("strict_consistency_violated", scope="within_level", scenario="u" * 10_000),
+     "strict_consistency_violated", {"scope": "within_level"}),
+    (lambda: rc.reason("followup_failed", user_id="user-33"), "followup_failed", {}),
     (lambda: rc.reason("client_setup_failed", setup_cause="exception text"), "client_setup_failed", {}),
     (lambda: rc.reason("not_dispatched", url="http://x", count=2), "not_dispatched", {"count": 2}),
     (lambda: rc.reason("made_up", count=1), "made_up", {}),
     (lambda: rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, "output_cap", violations=[1]), "output_cap_exceeded", {}),
 ], ids=["outside-vocabulary-item", "repeated-item", "tuple", "set", "str-for-list", "list-for-int",
-        "over-long-str", "outside-vocabulary-str", "undeclared", "unregistered", "mapped"])
+        "over-long-str", "outside-vocabulary-user-id", "outside-vocabulary-str", "undeclared", "unregistered", "mapped"])
 def test_the_constructor_keeps_only_params_its_row_allows(build, code, params, monkeypatch, caplog):
     with pytest.raises(AssertionError, match=re.escape(repr(code))):
         build()
@@ -1846,8 +1979,9 @@ def test_the_constructor_never_changes_its_argument_and_keeps_conforming_params(
     assert built.params["error_classes"] == ["ConnectError"] and built.params["error_classes"] is not given
     caplog.clear()
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
-    longest = rc.reason("followup_failed", user_id="u" * rc.MAX_REASON_STR_CHARS)
-    assert longest.params == {"user_id": "u" * rc.MAX_REASON_STR_CHARS}
+    longest = rc.reason("strict_consistency_violated", scope="within_level", scenario="u" * rc.MAX_REASON_STR_CHARS)
+    assert longest.params == {"scope": "within_level", "scenario": "u" * rc.MAX_REASON_STR_CHARS}
+    assert rc.reason("followup_failed", user_id="user-32").params == {"user_id": "user-32"}
     assert rc.reason("baseline_check_not_covered", missing_checks=["serving", "first_output"]).params == {
         "missing_checks": ["serving", "first_output"]}
     # A list that already conforms is still copied: the reason never shares the caller's list.

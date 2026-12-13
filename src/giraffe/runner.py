@@ -406,6 +406,7 @@ class _Run:
         self.preparation_residency = {}
         self.placement_tasks: dict[str, asyncio.Task | None] = {}
         self.unfinished = defaultdict(set)
+        self.session_stop_codes: dict[str, str] = {}
         self.observations = {t.name: {
                                      "restart": None, "metrics": []}
                              for t in config.targets}

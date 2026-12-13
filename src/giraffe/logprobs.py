@@ -307,12 +307,24 @@ def compare_samples(records, *, cross=False, prefix_cache=None):
     return summary
 
 
+TOKEN_DIVERGENCE = "token_divergence"
+DELTA_EXCEEDS_TOLERANCE = "delta_exceeds_tolerance"
+
+
 def comparison_status(summary, settings, complete):
-    if settings.strict and summary['token_divergences']:
-        return 'fail'
-    if summary['max_absolute_delta'] is not None and summary['max_absolute_delta'] > (settings.tolerance or 0):
-        return 'fail' if settings.strict else 'inconclusive'
-    if not complete or summary['comparison_limit'] or summary['identity_mismatches'] or not summary['compared_token_pairs'] or any(
+    return comparison_verdict(summary, settings, complete)[0]
+
+
+def comparison_verdict(summary, settings, complete):
+    delta = summary['max_absolute_delta']
+    exceeds_tolerance = delta is not None and delta > (settings.tolerance or 0)
+    if settings.strict and (summary['token_divergences'] or exceeds_tolerance):
+        causes = [code for code, found in (
+            (TOKEN_DIVERGENCE, summary['token_divergences']),
+            (DELTA_EXCEEDS_TOLERANCE, exceeds_tolerance),
+        ) if found]
+        return 'fail', causes
+    if exceeds_tolerance or not complete or summary['comparison_limit'] or summary['identity_mismatches'] or not summary['compared_token_pairs'] or any(
             summary[key] for key in ('token_divergences', 'top_k_membership_changes', 'unknown_values')):
-        return 'inconclusive'
-    return 'pass' if settings.strict else 'diagnostic'
+        return 'inconclusive', []
+    return ('pass' if settings.strict else 'diagnostic'), []
