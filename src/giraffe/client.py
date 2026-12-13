@@ -8,7 +8,7 @@ import math
 import codecs
 import json
 import hashlib
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
 import os
@@ -225,6 +225,43 @@ def _object(payload: str | bytes, *, strict_gateway_json: bool = False) -> dict[
         # Arbitrary endpoint messages can include prompt content or credentials.
         raise _ProtocolError(rc.ENDPOINT_ERROR_REPORTED, "endpoint returned an API error in the response body")
     return value
+
+
+@asynccontextmanager
+async def json_probe_client(headers: dict[str, str]) -> AsyncIterator[HTTPClientPool]:
+    """Keep one credential-scoped connection for a sequence of bounded JSON probes."""
+    from .identities import IdentityCookieJar, identity_scope
+
+    def factory():
+        return outbound.attach(httpx.AsyncClient(
+            headers=headers, cookies=IdentityCookieJar(), follow_redirects=False, timeout=None,
+        ))
+
+    task = asyncio.current_task()
+    cancellations = task.cancelling()
+    try:
+        with identity_scope(True):
+            async with aclosing(HTTPClientPool(factory, max_connections=1)) as client:
+                yield client
+    except Exception as exc:
+        # A failing stream close can replace CancelledError. Preserve caller cancellation
+        # across targets. Each request deadline has already withdrawn its own cancellation.
+        if task.cancelling() > cancellations:
+            raise asyncio.CancelledError from exc
+        raise
+
+
+async def post_bounded_json(client: HTTPClientPool, url: str, payload: dict, timeout: float) -> dict:
+    """Read one non-streaming JSON response within a single deadline and byte budget."""
+    async with asyncio.timeout(timeout):
+        async with client.stream("POST", url, json=payload,
+                                 headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
+            if response.status_code != 200:
+                raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
+            # Avoid inflating a compressed body before the byte limit can be checked.
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                raise _ProtocolError(rc.UNEXPECTED_CONTENT_ENCODING, "Compressed JSON responses are unsupported")
+            return _object(await _limited_body(response), strict_gateway_json=True)
 
 
 def _text(value: Any) -> str:

@@ -10,7 +10,7 @@ from pydantic import Field, StrictFloat, StrictInt, model_validator
 
 from .identities import credential_headers
 from .models import Model
-from .reply_scoring_vllm import Evidence, ScoreTarget, collect
+from .reply_scoring_vllm import Evidence, ScoreTarget, collect, scoring_steps
 
 
 class ScoreConfig(Model):
@@ -30,16 +30,32 @@ class ScoreConfig(Model):
         return self
 
 
+def score_plan(config: ScoreConfig) -> dict:
+    """Describe the scheduled requests without resolving credentials or opening clients."""
+    roles = ["baseline"] if config.candidate is None else ["baseline", "candidate"]
+    steps = scoring_steps(config.repeats)
+    return {
+        "target_order": roles,
+        "steps_per_target": list(steps),
+        "planned_total": len(roles) * len(steps),
+        "repeats": config.repeats,
+        "request_timeout_seconds": config.request_timeout_seconds,
+    }
+
+
 def _digest(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _summary(positions: list[dict], count: int | None, reason: str | None = None) -> dict:
+def _summary(positions: list[dict], count: int | None, reason_code: str | None = None,
+             reason: str | None = None) -> dict:
     deltas = [p["absolute_delta"] for p in positions if p["absolute_delta"] is not None]
-    if not reason and (not deltas or len(deltas) != count):
+    if reason_code is None and (not deltas or len(deltas) != count):
+        reason_code = "missing_scores"
         reason = "Missing supplied-token scores on one or more replays."
     return {
-        "status": "inconclusive" if reason else "measured",
+        "status": "inconclusive" if reason_code else "measured",
+        "reason_code": reason_code,
         "reason": reason,
         "comparable_positions": len(deltas),
         "missing_positions": None if count is None else count - len(deltas),
@@ -66,16 +82,16 @@ def _within(target: ScoreTarget, evidence: Evidence, repeats: int) -> dict:
         "completed_replays": len(evidence.samples),
         "prompt_tokens": evidence.split or None,
         "tokenization_sha256": _digest(json.dumps(tokenization)) if evidence.ids else None,
-        **_summary(positions, len(positions) or None, evidence.error),
+        **_summary(positions, len(positions) or None, evidence.error_code, evidence.error),
     }
 
 
 def _between(baseline: dict, candidate: dict) -> dict:
     count = len(baseline["positions"]) or None
     if not baseline["tokenization_sha256"] or not candidate["tokenization_sha256"]:
-        return _summary([], count, "Tokenization unavailable for one or both targets.")
+        return _summary([], count, "tokenization_unavailable", "Tokenization unavailable for one or both targets.")
     if baseline["tokenization_sha256"] != candidate["tokenization_sha256"]:
-        return _summary([], count, "Incompatible tokenization or prompt boundary.")
+        return _summary([], count, "incompatible_tokenization", "Incompatible tokenization or prompt boundary.")
     positions = []
     for a, b in zip(baseline["positions"], candidate["positions"], strict=True):
         left, right = a["scores"], b["scores"]
@@ -93,54 +109,25 @@ def _between(baseline: dict, candidate: dict) -> dict:
 
 
 async def score_reply(config: ScoreConfig) -> dict:
-    targets = {"baseline": config.baseline}
-    if config.candidate is not None:
-        targets["candidate"] = config.candidate
-    for target in targets.values():
-        credential_headers(target)  # Validate both sets of environment references before sending input.
+    plan = score_plan(config)
+    targets = {role: getattr(config, role) for role in plan["target_order"]}
+    # Pin all routes before sending any input, even when the candidate is served later.
+    headers = {role: credential_headers(target) for role, target in targets.items()}
 
     results = {}
     for name, target in targets.items():
         evidence = await collect(target, config.prompt, config.continuation, config.repeats,
-                                 config.request_timeout_seconds)
+                                 config.request_timeout_seconds, headers[name])
         results[name] = _within(target, evidence, config.repeats)
     if "candidate" in results:
         results["between"] = _between(results["baseline"], results["candidate"])
     complete = all(section["status"] == "measured" for section in results.values())
     return {
         "status": "measured" if complete else "inconclusive",
+        "request_plan": plan,
         "method": "vLLM /v1/completions prompt_logprobs, raw text without chat template or added special tokens",
         "prompt_sha256": _digest(config.prompt),
         "continuation_sha256": _digest(config.continuation),
         "repeats": config.repeats,
         **results,
     }
-
-
-def format_report(report: dict) -> str:
-    def display(value, spec=""):
-        return "unavailable" if value is None else format(value, spec)
-
-    lines = [f"Fixed reply score drift ({report['status']})", report["method"]]
-    for name in ("baseline", "candidate", "between"):
-        if name not in report:
-            continue
-        section = report[name]
-        if name == "between":
-            lines.append("Between targets (mean shift = candidate minus baseline)")
-        else:
-            label = f"Within {name} {section['model']!a}"
-            if section["adapter"]:
-                label += f" (declared adapter {section['adapter']!a})"
-            lines.append(f"{label}, {section['completed_replays']}/{report['repeats']} replays")
-        lines.append(f"  {section['status']}, {section['comparable_positions']} comparable positions, "
-                     f"{display(section['missing_positions'])} missing, "
-                     f"maximum absolute difference {display(section['max_absolute_delta'], '.12g')}")
-        if section["reason"]:
-            lines.append(f"  {section['reason']}")
-        for p in section["positions"]:
-            detail = (f"mean shift {display(p['mean_shift'], '.12g')}" if name == "between"
-                      else "log probabilities " + ", ".join(map(display, p["scores"])))
-            lines.append(f"  [{p['position']}] token {p['token_id']}  {detail}  "
-                         f"absolute difference {display(p['absolute_delta'], '.12g')}")
-    return "\n".join(lines)

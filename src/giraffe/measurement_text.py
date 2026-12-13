@@ -1,4 +1,4 @@
-"""Text views of saved-run reassessments and paired load measurements."""
+"""Text views of fixed-reply scores, saved-run reassessments and paired load measurements."""
 
 from __future__ import annotations
 
@@ -15,6 +15,44 @@ def _value(value: object) -> str:
     if isinstance(value, float):
         return f"{value:.6g}"
     return str(value)
+
+
+def reply_plan_lines(plan: dict) -> list[str]:
+    return [
+        "Fixed reply preview. No traffic was sent.",
+        "Target order: " + " then ".join(plan["target_order"]),
+        f"Up to {plan['planned_total']} requests total, {plan['repeats']} replays per target.",
+        f"Request timeout: {plan['request_timeout_seconds']:g} seconds.",
+    ]
+
+
+def reply_score_lines(report: dict) -> list[str]:
+    def display(value, spec=""):
+        return "unavailable" if value is None else format(value, spec)
+
+    lines = [f"Fixed reply score drift ({report['status']})", report["method"]]
+    for name in ("baseline", "candidate", "between"):
+        if name not in report:
+            continue
+        section = report[name]
+        if name == "between":
+            lines.append("Between targets (mean shift = candidate minus baseline)")
+        else:
+            label = f"Within {name} {section['model']!a}"
+            if section["adapter"]:
+                label += f" (declared adapter {section['adapter']!a})"
+            lines.append(f"{label}, {section['completed_replays']}/{report['repeats']} replays")
+        lines.append(f"  {section['status']}, {section['comparable_positions']} comparable positions, "
+                     f"{display(section['missing_positions'])} missing, "
+                     f"maximum absolute difference {display(section['max_absolute_delta'], '.12g')}")
+        if section["reason"]:
+            lines.append(f"  {section['reason']}")
+        for p in section["positions"]:
+            detail = (f"mean shift {display(p['mean_shift'], '.12g')}" if name == "between"
+                      else "log probabilities " + ", ".join(map(display, p["scores"])))
+            lines.append(f"  [{p['position']}] token {p['token_id']}  {detail}  "
+                         f"absolute difference {display(p['absolute_delta'], '.12g')}")
+    return lines
 
 
 def _correctness_measurements(side: dict) -> dict:

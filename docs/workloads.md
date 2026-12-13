@@ -1251,18 +1251,31 @@ boundary. Omit `candidate` for a baseline-only measurement.
 ```
 
 ```sh
-giraffe score-reply --config reply.json
-giraffe score-reply --config reply.json --output-format json > scores.json
+giraffe score-reply --config reply.json --preview
+giraffe score-reply --config reply.json --json > scores.json
 ```
 
-Each command sends a fresh set of requests. This standalone command accepts
-YAML or JSON (`--config -` reads stdin) and writes to stdout. The `model` selects
+`--preview` validates the configuration and shows the request plan without
+reading credentials or sending traffic. The example plans ten requests, first
+to the baseline and then to the candidate. Each gets two tokenization requests
+and three scoring requests. A failed target can stop early while the other
+target still runs.
+
+Omit `--preview` to collect fresh scores. Use `--json` (or `--output-format json`)
+to save the diagnostic from stdout. The JSON includes `report.request_plan`
+and the results. For a comparison of saved Load runs, see
+[experiments](experiments.md). This command accepts YAML or JSON and reads
+stdin with `--config -`.
+
+The `model` selects
 the served model or adapter and must match [the name vLLM returns](https://github.com/vllm-project/vllm/blob/v0.30.0/vllm/entrypoints/openai/models/serving.py#L131-L134).
 Use the first served name for a base model with multiple aliases or the LoRA
 name for an adapter. Each target can also include an `adapter` label for your
 records, `api_key_env` for a bearer token or `headers_env` mapping header names to
-environment variable names. Giraffe cannot verify the underlying weights or
-adapter revision.
+environment variable names. An `Authorization` entry in `headers_env` overrides
+`api_key_env` regardless of header casing. Its value must include any required
+authentication scheme. Omit unused credential references instead of supplying
+empty names. Giraffe cannot verify the underlying weights or adapter revision.
 
 **Reading the report**
 
@@ -1278,8 +1291,12 @@ adapter revision.
   that position. A missing actual token in a candidate list has no score.
   Incompatible tokenization excludes the whole comparison. Missing counts are
   relative to the baseline for `between`, or unknown if its boundary is unavailable.
-- Exit 0 means measured, even with drift. Exit 2 means inconclusive, including
-  unsupported endpoints or incomplete evidence. Exit 4 means a usage error.
+- An inconclusive section includes a `reason_code` and a readable `reason`.
+  For example, `incompatible_tokenization` withholds the comparison while
+  retaining each target's own evidence.
+- Exit 0 means the preview succeeded or the scores were measured, even with drift.
+  Exit 2 means inconclusive, including unsupported endpoints or incomplete
+  evidence. Exit 4 means a usage error.
   Use a separate graded task or answer check to judge quality.
 
 **Endpoint requirements**
