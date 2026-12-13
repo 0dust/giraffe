@@ -43,6 +43,7 @@ from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evid
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
+from .transport import inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -290,6 +291,83 @@ def _recorded_url(value: Any) -> SplitResult | None:
         except ValueError:
             pass
     return None
+
+
+def _endpoint_targets(config, target):
+    def origin(url):
+        if url is None:
+            return None
+        try:
+            return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
+        except ValueError:
+            return None
+
+    targets = {}
+    for value in config.get("targets") or []:
+        item = value if isinstance(value, dict) else {}
+        targets[item.get("name")] = item
+    endpoint = origin(_recorded_url(targets[target].get("url")))
+    identities = {}
+    for name, peer in targets.items():
+        url = _recorded_url(peer.get("url"))
+        peer_endpoint = origin(url)
+        if endpoint is None or peer_endpoint is None:
+            identities[name] = None
+        elif peer_endpoint == endpoint:
+            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"))
+
+    return targets, identities
+
+
+def _endpoint_preflights(report, targets, identities):
+    # CLI probes run in configured target order before *any* workload, even for
+    # targets measured later. Only the accounting snapshot retains these sends.
+    counts = known_request_counts(report.observations.get("request_counts"))
+    if not counts or not counts["complete"] or counts["targets"].keys() != targets.keys():
+        raise ValueError("Incomplete request counts")
+    key = states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT
+    by_target = {name: row["budget_exempt_by_reason"].get(key, 0) for name, row in counts["targets"].items()}
+    if sum(by_target.values()) != counts["budget_exempt_by_reason"].get(key, 0):
+        raise ValueError("Inconsistent preflight counts")
+    sent = Counter(record.target for record in report.requests if record.sent)
+    for name, identity in identities.items():
+        if counts["targets"][name]["sent"] != sent[name] + by_target[name] or (by_target[name] and not identity):
+            raise ValueError("Incomplete endpoint traffic")
+    return [(name, by_target[name]) for name in identities if by_target[name]]
+
+
+def _inference_headers(target):
+    # Compare references only. Never resolve credentials while reading a saved run.
+    headers = target["headers_env"]
+    key = target.get("api_key_env")
+    if not isinstance(headers, dict) or (key is not None and not isinstance(key, str)):
+        raise ValueError("Invalid inference header bindings")
+    bindings = {}
+    for name, ref in headers.items():
+        if not isinstance(name, str) or not name or name.lower() in bindings or not isinstance(ref, str) or not ref:
+            raise ValueError("Ambiguous inference header bindings")
+        bindings[name.lower()] = ref
+    key, custom = inference_header_bindings(key, headers)
+    if custom != headers:
+        raise ValueError("Unverified default header overrides")
+    return key, tuple(sorted(bindings.items()))
+
+
+def _serial_order_conflicts(times, other):
+    # A long in-flight request can sit beside a pair that ran in series.
+    # Sweep completions so every strict precedence relation is checked.
+    finished = sorted((end, start, other[key][0]) for key, (start, end) in times.items() if key in other)
+    latest = -math.inf
+    next_finished = 0
+    for key, (start, end) in times.items():
+        if key not in other:
+            continue
+        while (next_finished < len(finished) and finished[next_finished][0] <= start
+               and finished[next_finished][1] < start):
+            latest = max(latest, finished[next_finished][2])
+            next_finished += 1
+        if latest > other[key][0]:
+            yield end
 
 
 def _target_url_reason(current: SplitResult | None, baseline: SplitResult | None) -> str:
