@@ -27,7 +27,7 @@ def _reading(used):
 
 
 @pytest.mark.parametrize("overlap", [False, True])
-@pytest.mark.parametrize("checks", [["access", "serving"], ["gpu"]])
+@pytest.mark.parametrize("checks", [["access", "serving", "cancellation"], ["gpu"]])
 async def test_one_block_prevents_every_target_and_restart(monkeypatch, tmp_path, overlap, checks):
     config = _config(checks=checks, overlap_models=overlap, restart_target="first")
 
@@ -36,6 +36,7 @@ async def test_one_block_prevents_every_target_and_restart(monkeypatch, tmp_path
 
     monkeypatch.setattr("giraffe.starting_gpu_memory.check_starting_gpu_memory", measure)
     monkeypatch.setattr(runner, "_target", lambda *args, **kwargs: pytest.fail("started a target"))
+    monkeypatch.setattr(runner.host_memory, "start", lambda *args, **kwargs: pytest.fail("started host tracking"))
     events = []
     report = await runner.run_suite(config, progress=events.append)
     assert [event["event"] for event in events] == ["run_started", "run_finished"]
@@ -46,8 +47,11 @@ async def test_one_block_prevents_every_target_and_restart(monkeypatch, tmp_path
     assert counts["available"] and counts["complete"]
     assert report.observations["targets"]["second"]["starting_gpu_memory"] == _reading(1536)["second"]
     assert "starting_gpu_memory" not in report.observations["targets"]["first"]
+    assert all("backend_cancellation" not in target for target in report.observations["targets"].values())
     assert "second" in report.observations["summary"] and "1536 MiB" in report.observations["summary"]
-    assert len(report.checks) == 2 * len(checks)
+    assert sorted((check.target, check.id) for check in report.checks) == [
+        (target.name, check_id) for target in config.targets for check_id in sorted(checks)
+    ]
     assert all(check.required and check.status == "blocked" and check.reasons[0].code == "run_blocked_before_check"
                for check in report.checks)
     assert compare_baseline(report, report.model_copy(update={"run_id": "previous"})).overall == "blocked"
@@ -58,7 +62,7 @@ async def test_one_block_prevents_every_target_and_restart(monkeypatch, tmp_path
 
 @pytest.mark.parametrize("skip_preflight", [False, True])
 def test_cli_gate_precedes_preflight_and_cannot_be_skipped(monkeypatch, tmp_path, capsys, skip_preflight):
-    config = _config(checks=["access"])
+    config = _config(checks=["access", "cancellation"])
     config.targets[0].api_key_env = "GIRAFFE_TEST_DEFAULT_AUTH"
     config.targets[0].headers_env = {"aUtHoRiZaTiOn": "GIRAFFE_TEST_CUSTOM_AUTH"}
     monkeypatch.setenv("GIRAFFE_TEST_DEFAULT_AUTH", "test-default-auth-value")

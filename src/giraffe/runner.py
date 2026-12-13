@@ -115,7 +115,7 @@ from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
 from .request_pack import pack_identity, pack_preview, pack_specs
-from .resources import SAMPLING, PhaseSampler, peak_rss_bytes
+from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
     evaluate_access,
     evaluate_context,
@@ -2223,6 +2223,9 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         from .starting_gpu_memory import starting_gpu_memory_block
 
         if summary := starting_gpu_memory_block(starting_memory):
+            reason = "The starting GPU memory prerequisite blocked the run before host memory sampling began."
+            for observation in run.observations.values():
+                observation["host_memory"] = not_measured_host_memory(reason)
             return _blocked_suite(run, started_at, summary, public_config=public_config)
     sampler.run = run
     if "scale_down" in config.checks:

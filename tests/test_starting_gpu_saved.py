@@ -8,7 +8,7 @@ from giraffe.answer_evaluation import recheck_correctness
 from giraffe.cli_parser import load_report
 from giraffe.experiments import compare_pairs
 from giraffe.first_answer import recheck_first_answer
-from giraffe.reporting import write_report
+from giraffe.reporting import compare_baseline, write_report
 from tests.test_runner import client as client, load_config, load_point
 from tests.test_starting_gpu_memory import sample
 from tests.virtual_clock import run_virtual
@@ -56,10 +56,19 @@ def test_blocked_start_has_no_saved_measurement(monkeypatch, tmp_path, client):
     assert blocked_path.read_bytes() == original
     assert requests == [("GET", "/metrics")]
 
-    used_mib = 512
+    used_mib = 1024
     control_path = save("control")
     control = load_report(control_path)
     assert control.overall == "pass"
+    comparison = compare_baseline(blocked, control)
+    target, = comparison.baseline["targets"]
+    host = target["host_memory"]
+    assert set(host["metrics"]) == {"ram", "swap"}
+    for metric in host["metrics"].values():
+        assert metric["difference_bytes"] is None
+        assert "current: the starting GPU memory prerequisite blocked the run" in metric["reason"]
+    assert host["current"]["state"] == "not_measured"
+
     point_id = load_point(control)["id"]
     result = compare_pairs([("AB", str(blocked_path), str(control_path))],
                            target="service", point_id=point_id)
@@ -72,3 +81,24 @@ def test_blocked_start_has_no_saved_measurement(monkeypatch, tmp_path, client):
     assert pair["deltas"] is None
     assert pair["group_deltas"] is None
     assert result["summary"]["matched"] == 0
+
+
+def test_blocked_start_records_unmeasured_host_memory_for_peers_after_preflight(monkeypatch, tmp_path, client):
+    config = load_config(
+        duration=1, checks=["access"],
+        targets=[
+            {"name": "peer", "model": "local", "url": "http://peer.invalid/v1"},
+            {"name": "service", "model": "local", "url": "http://service.invalid/v1",
+             "starting_gpu_memory": {"max_mib": 1024, "devices": ["0"]}},
+        ],
+    )
+    monkeypatch.setattr(runner.host_memory, "start", lambda *args, **kwargs: pytest.fail("started host sampling"))
+    blocked = run_virtual(monkeypatch, runner.run_suite(config, preflight_counts={"peer": 1}))
+    report = load_report(write_report(blocked, tmp_path))
+    assert report.overall == "blocked"
+    assert report.observations["request_counts"]["sent"] == 1
+    assert client.scenarios == []
+    for name in ("peer", "service"):
+        host = report.observations["targets"][name]["host_memory"]
+        assert host["state"] == "not_measured"
+        assert host["reason"] == "The starting GPU memory prerequisite blocked the run before host memory sampling began."
