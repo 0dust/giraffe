@@ -1680,6 +1680,43 @@ def test_warmup_sent_with_another_output_cap_is_no_control_for_the_followups(cli
 
 
 @pytest.mark.parametrize("fault", ["timeout", "invalid"])
+@pytest.mark.parametrize("warm_cap", [12, 128])
+def test_failed_cancellation_probe_still_defines_the_warm_control_settings(client, monkeypatch, fault, warm_cap):
+    async def scenario():
+        original = client.execute
+
+        async def broken_followup(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.fixture_id == "short.code.v2":
+                if spec.scenario == "cancellation_baseline":
+                    result.output = "Wrong answer"
+                elif spec.scenario == "cancellation_probe":
+                    result.valid = False
+                    if fault == "timeout":
+                        result.status = "timeout"
+            return result
+
+        monkeypatch.setattr(client, "execute", broken_followup)
+        report = await runner.run_suite(config(checks=["serving", "cancellation"], test_options={
+            "serving": {"max_output_tokens": warm_cap}, "cancellation": {"max_output_tokens": 128}}))
+        codes = {r.scenario: r for r in report.requests if r.fixture_id == "short.code.v2"}
+        warm, baseline, probe = (codes[name] for name in ("warm", "cancellation_baseline", "cancellation_probe"))
+        assert warm.score is True and warm.requested_max_tokens == warm_cap
+        assert baseline.score is False and baseline.requested_max_tokens == 128
+        assert probe.outcome == fault and probe.score is None and probe.requested_max_tokens == 128
+
+        result = check(report, "cancellation")
+        assert result.status == "fail" and result.metrics["mechanism_cause"] == "followup_failed"
+        row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == probe.fixture_id)
+        assert row["control_failed"] == 1 and row["condition_scored"] == 0
+        matched = warm_cap == 128
+        assert row["control_scored"] == (2 if matched else 1)
+        assert (warm.id in result.evidence_ids) == matched
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("fault", ["timeout", "invalid"])
 def test_followup_request_failure_fails_cancellation(client, monkeypatch, fault):
     async def scenario():
         original = client.execute

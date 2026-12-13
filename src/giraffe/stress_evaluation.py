@@ -46,15 +46,19 @@ def _cancellation_answer_failures(
     answered = [r for r in records
                 if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
                 and request_outcome(r) == "ok"]
-    # Warm-up and the check's own baseline ran before any cancellation or sustained traffic. A control counts only
-    # when sent like the answers it is compared with: per-check overrides can give warm-up another output cap.
-    keys = defaultdict(set)
-    for r in answered:
-        if r.scenario not in CONTROL_SCENARIOS:
-            keys[r.fixture_id].add((r.requested_max_tokens, r.stream))
+    # Probe settings qualify controls even when the probe failed. Without a probe for a fixture,
+    # the check's own pre-cancellation baseline can still establish its settings.
+    probe_settings = defaultdict(set)
+    baseline_settings = defaultdict(set)
+    for r in records:
+        if r.scenario == "cancellation_probe":
+            probe_settings[r.fixture_id].add((r.requested_max_tokens, r.stream))
+        elif r.scenario == "cancellation_baseline":
+            baseline_settings[r.fixture_id].add((r.requested_max_tokens, r.stream))
     control = [r for r in [*warm, *answered] if r.scenario in CONTROL_SCENARIOS
                and request_outcome(r) == "ok"
-               and keys.get(r.fixture_id, {(r.requested_max_tokens, r.stream)}) == {(r.requested_max_tokens, r.stream)}]
+               and (probe_settings.get(r.fixture_id) or baseline_settings.get(r.fixture_id))
+               == {(r.requested_max_tokens, r.stream)}]
     return answer_failures(answered, control), control
 
 
