@@ -757,7 +757,7 @@ async def execute(run, target, client):
 
 
 def result(run, target):
-    from giraffe.multi_user_metrics import fairness_applies, summarize
+    from giraffe.multi_user_metrics import summarize
     from giraffe.overlap import scheduling_delay_windows
 
     observation = run.observations[target.name].get("multi_user")
@@ -782,6 +782,15 @@ def result(run, target):
             if (target.name, window["id"]) not in run.conditions:
                 _plan_condition(run, target, window)
             run.finish_condition(target.name, window["id"], reason=window["reason"], verdict=window["status"])
+    status, message = _verdict(summary, preparation_failure_reason(records))
+    return CheckResult(id="multi_user", target=target.name, title="Multi-user",
+                       status=status, summary=message, metrics={"multi_user": summary},
+                       evidence_ids=[r.id for r in records])
+
+
+def _verdict(summary, preparation_failure):
+    from giraffe.multi_user_metrics import fairness_applies
+
     status = summary["status"]
     if status == "measured":
         message = "Per-user delivery measured; no acceptance criteria selected."
@@ -818,9 +827,6 @@ def result(run, target):
         message = "Every measured user met the selected criteria over the common windows."
     else:
         message = "Per-user acceptance is inconclusive because required evidence is incomplete."
-    if status == "measured" and (reason := preparation_failure_reason(records)):
-        message += " " + reason
-    return CheckResult(id="multi_user", target=target.name, title="Multi-user",
-                       status="inconclusive" if status == "measured" else status,
-                       summary=message, metrics={"multi_user": summary},
-                       evidence_ids=[r.id for r in records])
+    if status == "measured" and preparation_failure:
+        message += " " + preparation_failure
+    return ("inconclusive" if status == "measured" else status), message
