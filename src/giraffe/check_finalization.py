@@ -5,13 +5,31 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from . import reason_codes as rc, states
+from .check_verdicts import server_stop_only
 from .first_answer import (REASSESSMENT_KEY, REASSESSMENT_VERSION, first_answer_assessment_reason,
                            first_answer_inputs, first_answer_records, passing_blocker)
-from .models import CheckResult, RequestRecord, RunConfig
+from .models import CheckResult, Reason, RequestRecord, RunConfig
 from .request_outcome import preparation_failure_reason
 
 if TYPE_CHECKING:
     from .runner import _Run
+
+
+def apply_cancellation_unfinished(status: str, summary: str, metrics: dict,
+                                  reasons: list[Reason]) -> tuple[str, str, list[Reason]]:
+    """Keep measured failures while routing missing observations to the run's stop guidance."""
+    sections = metrics["cancellation_results"]
+    cause = metrics["mechanism_cause"]
+    missing_first_followup = (cause == "not_exercised" and sections["client_cancelled"]["status"] == "pass"
+                              and sections["followup"]["reason"] == "not_run")
+    if status == "pass" or server_stop_only({"status": status, "cause": cause}):
+        metrics["reason_code"] = "unfinished"
+        return ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
+                rc.lead(rc.reason("unfinished"), reasons))
+    if status == "inconclusive" and (cause == "followup_not_run" or missing_first_followup):
+        metrics["reason_code"] = "unfinished"
+        reasons = rc.lead(rc.reason("unfinished"), reasons)
+    return status, summary, reasons
 
 
 def apply_preparation_blockers(checks: list[CheckResult], target_records: list[RequestRecord]) -> None:
@@ -36,6 +54,8 @@ def apply_preparation_blockers(checks: list[CheckResult], target_records: list[R
             check.summary = check.finding_summary = preparation_reason
             check.metrics["reason_code"] = "not_dispatched"
             check.reasons = rc.lead(rc.reason("not_dispatched"), check.reasons)
+            if preparation_only:
+                check.remediation = {"action": "review_check", "check": check.id, "code": "not_dispatched"}
 
 
 def apply_client_errors(run: _Run, checks: list[CheckResult]) -> None:

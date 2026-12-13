@@ -139,14 +139,15 @@ VERDICT_FUNCTIONS = [
     ("first_answer.py", "evaluate_first_answer", None, "why"),
     ("answer_evaluation.py", "evaluate_answer_counts", None, "why"),
     ("answer_evaluation.py", "pack_verdict", None, "why"),
+    ("cancellation_results.py", "cancellation_verdict", None, "why"),
     ("stress_evaluation.py", "evaluate_cancellation", None, "why"),
     ("stress_evaluation.py", "evaluate_recovery", None, "why"),
     ("stress_evaluation.py", "_finish", None, "why"),
     ("telemetry.py", "assess_gpu", None, "reasons"),
-    # Evidence dicts: each non-pass status or summary written into ``evidence`` / ``result`` pairs a label.
-    ("backend_cancellation.py", "exercise", None, "evidence:labels[]"),
+    # The server-stop row carries the observation code consumed by server_stop_reason.
     ("backend_cancellation.py", "server_stop_result", None, "result:reason"),
     ("runner.py", "_run_suite", None, "reasons"),
+    ("check_finalization.py", "apply_cancellation_unfinished", None, "reasons"),
     ("check_finalization.py", "apply_preparation_blockers", None, "reasons"),
     ("check_finalization.py", "apply_client_errors", None, "reasons"),
     ("check_finalization.py", "apply_interruptions", None, "reasons"),
@@ -164,10 +165,12 @@ RETURN_POSITIONS = {
     "evaluate_first_answer": (0, 3),
     "evaluate_answer_counts": (0, 3),
     "pack_verdict": (0, 2),
+    "cancellation_verdict": (0, 3),
     "evaluate_cancellation": (0, 4),
     "evaluate_recovery": (0, 4),
     "_finish": (0, 4),
     "assess_gpu": (1, 3),
+    "apply_cancellation_unfinished": (0, 2),
 }
 # Non-literal status writes, keyed by function and the status expression's source text.
 # Exempt only from the literal rule: each must still pair reasons.
@@ -175,8 +178,6 @@ NON_LITERAL_STATUSES = {
     ("compare_baseline", "status"): "the baseline ladder's local; every branch sets baseline_reasons",
     ("checks_with_baseline_notes", "states.CHECK_BLOCKED"): "the blocked constant",
     ("_checks", "status"): "the ladder's local, passed to CheckResult with why",
-    ("evaluate_cancellation", "backend['status']"): "backend_cancellation.exercise's verdict; why copies its reason",
-    ("evaluate_cancellation", "server_stop['status']"): "server_stop_result's verdict; why copies its reason",
 }
 # Status writes allowed without a fresh label, keyed by function and the statement's first source
 # line, each with why the label it keeps (or lacks) is right there.
@@ -185,10 +186,8 @@ PAIRING_ALLOWED = {
         "only saved reassessment supplies this text; live evaluation supplies the restart label in _checks",
     ("evaluate_answer_counts", "return ('blocked', client_error, metrics, [])"):
         "only saved reassessment supplies this text; live evaluation supplies the client label in _checks",
-    ("exercise", "evidence['summary'] = 'Ollama runner evidence became invalid.'"):
-        "the loop breaks to the roll-up, which rewrites the summary and writes the fail or probes_unverified label",
-    ("server_stop_result", "result = {'title': 'Server stopped', 'status': 'inconclusive'"):
-        "the initial result: every branch below sets reason (one without it fails at return)",
+    ("server_stop_result", "result = {'title': 'Cancellation — verify server stopped', 'status': 'inconclusive'"):
+        "the initial result is completed by each return, where the observation code is checked",
     ("compare_baseline", "CheckResult(id='baseline', target=name"):
         "baseline_reasons is set on every branch of the ladder above; the lexically last one, [], is its pass branch",
 }
@@ -238,8 +237,8 @@ def _writes(statement: ast.stmt) -> list[tuple[ast.AST, ast.AST | None]]:
 
 
 def _empty(value: ast.AST | None) -> bool:
-    """Literal null or an empty sequence labels nothing."""
-    return (isinstance(value, ast.Constant) and value.value is None
+    """Literal null, an empty string or an empty sequence labels nothing."""
+    return (isinstance(value, ast.Constant) and (value.value is None or value.value == "")
             or isinstance(value, (ast.List, ast.Tuple)) and not value.elts
             or isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list"
             and not value.args)
@@ -357,8 +356,8 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
     """G2: every non-pass status write in the listed verdict functions writes reasons with it.
 
     A ``local`` of the form ``receiver:label`` gates the evidence dict ``receiver`` instead: each
-    non-pass status or summary written into it is paired with a write of ``label`` (``label[...]``
-    when spelled ``label[]``) in the same suite.
+    non-pass status or summary written into it pairs with a write of ``label`` (``label[...]``
+    when spelled ``label[]``) in the same suite. Every non-pass returned row also carries its code.
     """
     non_literal = NON_LITERAL_STATUSES if non_literal is None else non_literal
     not_verdicts = NOT_VERDICTS if not_verdicts is None else not_verdicts
@@ -397,20 +396,35 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                 if not isinstance(node, ast.stmt):
                     continue
                 for value in _evidence_writes(node, receiver):
+                    if context.allows(node):
+                        continue
                     siblings = [_label_written(statement, label) for statement in suites.get(id(node), [node])]
                     judge(node, value, lambda literal: any(
                         item is not None and context.labels(item, node, literal) for item in siblings))
+                if isinstance(node, ast.Return) and node.value is not None:
+                    value = node.value
+                    if (isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr)
+                            and ast.unparse(value.left) == receiver):
+                        value = value.right
+                    fields = {key.value: item for key, item in zip(value.keys, value.values)
+                              if isinstance(key, ast.Constant)} if isinstance(value, ast.Dict) else {}
+                    judge(node, fields.get("status", ast.Constant("inconclusive")),
+                          lambda _: label in fields and context.labels(fields[label], node, False))
             continue
         for node in _scoped_nodes(function, scope):
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 written = _writes(node)
-                if name == "_checks" and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
-                    if positions := RETURN_POSITIONS.get(node.value.func.id):
+                if isinstance(node.value, ast.Call):
+                    called = ast.unparse(node.value.func)
+                    positions = RETURN_POSITIONS.get(called) if name == "_checks" else None
+                    if name == "evaluate_cancellation" and called == "sections_of.cancellation_verdict":
+                        positions = RETURN_POSITIONS["cancellation_verdict"]
+                    if positions:
                         status_pos, reason_pos = positions
                         targets = [ast.unparse(item) for item, _ in written]
                         if (len(targets) <= reason_pos or targets[status_pos] != "status"
                                 or targets[reason_pos] != local):
-                            problems.append(f"{module}:{node.lineno}: {name} discards {node.value.func.id}'s reasons")
+                            problems.append(f"{module}:{node.lineno}: {name} discards {called}'s reasons")
                         continue
                 for target, value in written:
                     if not (isinstance(target, ast.Name) and target.id == "status"
@@ -592,6 +606,17 @@ def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
     ("stress_evaluation.py", "evaluate_recovery", 'return _finish("recovery", records, warm, status, summary, metrics, why,',
      'return _finish("recovery", records, warm, status, summary, metrics, [],',
      "evaluate_recovery returns a verdict without reasons"),
+    ("cancellation_results.py", "cancellation_verdict", ', rc.lead(why, [])', ', []',
+     "cancellation_verdict returns a verdict without reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation", "status, summary, cause, why = sections_of.cancellation_verdict(",
+     "status, summary, cause, _ = sections_of.cancellation_verdict(",
+     "evaluate_cancellation discards sections_of.cancellation_verdict's reasons"),
+    ("backend_cancellation.py", "server_stop_result", '"reason": "kept_running",', '',
+     "server_stop_result writes status \"'fail'\" without reasons"),
+    ("backend_cancellation.py", "server_stop_result", '"reason": reason, "summary": summary or',
+     '"reason": "", "summary": summary or', "server_stop_result writes status \"'inconclusive'\" without reasons"),
+    ("check_finalization.py", "apply_cancellation_unfinished", 'rc.lead(rc.reason("unfinished"), reasons))', '[])',
+     "apply_cancellation_unfinished returns a verdict without reasons"),
 ])
 def test_pairing_gate_fails_when_a_real_evaluator_loses_its_reason(module, function, old, new, problem):
     source = (SRC / module).read_text(encoding="utf-8")
@@ -847,7 +872,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "scoring_disabled", "context_output_reservation", "reduced_position_coverage", "near_limit_unverified",
         "pack_coverage_incomplete", "output_cap_exceeded", "stop_ignored", "followup_failed",
         "client_disconnect_not_exercised", "stop_unverified", "usage_missing", "followup_delayed",
-        "no_baseline_compare", "no_stream", "backend_failed", "backend_unverified", "server_stop_failed",
+        "no_baseline_compare", "no_stream", "cap_not_run", "followup_not_run", "backend_unverified", "server_stop_failed",
         "sustained_not_fully_observed", "recovery_ratio_evidence_missing", "gpu_device_disappeared",
         "gpu_device_errors", "gpu_xid_history_unknown", "gpu_telemetry_truncated", "gpu_coverage_short",
         "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
@@ -861,6 +886,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
+    assert snapshot["backend_unverified"][0] == ["inconclusive"]
     assert snapshot["backend_unverified"][3]["backend_cause"] == [
         "capacity_release_only", "load_record_not_in_log", "probes_incomplete", "probes_unverified",
         "runtime_not_single_slot", "runtime_unconfirmed", "runtime_unrecognized", "runtime_unsupported",
@@ -884,6 +910,9 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["client_delayed"] == [["inconclusive"], {}, {"violations": "int", "phase": "str"}, {
         "phase": ["continuity", "drain_window", "post_removal", "recovery"]}]
     assert snapshot["usage_missing"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code in ("cap_not_run", "followup_not_run"):
+        assert snapshot[code] == [["inconclusive"], {}, {}, {}]
+    assert snapshot["reasoning_budget_exhausted"][3]["fixture"] == ["followup", "generation", "reference", "stop"]
     for code in ("near_limit_recall_missed", "near_limit_unverified"):
         assert snapshot[code][3] == {"positions": ["beginning", "end", "middle"]}
     assert "failed_cases" not in snapshot["correctness_below_limit"][2]
@@ -908,7 +937,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "recovery": "recovery"}
     assert rc.MAX_REASON_STR_CHARS == 256
     assert rc.VERDICT_REASON_MAPS == {
-        "CANCELLATION_FACT_REASONS": {"output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
+        "CANCELLATION_FACT_REASONS": {"server_failed": "server_stop_failed",
+                                      "output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
                                       "limit_requests_failed": ("requests_failed", {"phase": "output_limit"}),
                                       "followup_failed": "followup_failed"},
         "RECOVERY_FACT_REASONS": {"baseline_errors": ("requests_failed", {"phase": "baseline"}),
@@ -1976,9 +2006,6 @@ FIXED_PHASE_ROWS = {
 }
 # G-except: (file, function, code): (count, the single failure it labels).
 EXCEPT_REASONS = {
-    ("backend_cancellation.py", "exercise", "backend_unverified"): (
-        2, "the evidence open failure: TraceUnusable.cause, or trace_unreadable for OSError"),
-    ("backend_cancellation.py", "exercise", "unmapped_cause"): (1, "an untyped ValueError: a labelling gap (_violation)"),
     ("runner.py", "_restart", "time_limited"): (1, "a TimeoutError of a wait the run deadline bounded"),
     ("runner.py", "_restart", "restart_hook_failed"): (1, "a launch failure, or a wait the request timeout bounded"),
 }

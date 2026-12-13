@@ -23,10 +23,13 @@ from urllib.parse import SplitResult
 from pydantic import ValidationError
 
 from . import reason_codes as rc, states
+from .backend_cancellation import server_stop_blocker
+from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
+from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
@@ -155,6 +158,11 @@ def _comparison_manifest(manifest: dict) -> dict:
         if checks.intersection(resolved.checks):
             settings = getattr(resolved, field)
             config[field] = settings.model_dump(mode="json") if hasattr(settings, "model_dump") else settings
+    if "cancellation" in resolved.checks:
+        # The engines whose server-stop evidence this run read: the run's own per-target eligibility.
+        value["server_stop_runtimes"] = sorted({runtime for target in resolved.targets
+                                                for reason, runtime in [server_stop_blocker(resolved, target)]
+                                                if reason is None})
     effective = {name: resolved.effective_check(name) for name in resolved.checks}
     if "effective_checks" not in value:
         value["effective_checks"] = effective
@@ -455,13 +463,20 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                 # The runner schedules every client disconnect by useful chunks;
                 # the legacy millisecond option never reaches an executed request.
                 inactive = {"cancel_after_ms"}
-                if cancellation.get("backend_verification", "off") == "off":
-                    inactive.update({"backend_verification", "trace_file", "server_log", "trace_wait_seconds"})
+                # An evidence setting counts only where some probed target reads it: trace_file for
+                # SGLang/vLLM, server_log for Ollama, the wait and cleanup limits for any probed target.
+                runtimes = manifest.get("server_stop_runtimes")
+                if runtimes is not None and not {"sglang", "vllm"} & set(runtimes):
+                    inactive.add("trace_file")
+                if runtimes is not None and "ollama" not in runtimes:
+                    inactive.add("server_log")
+                if runtimes == []:
+                    inactive.add("trace_wait_seconds")
                     if "recovery" not in manifest.get("config", {}).get("checks", []):
                         inactive.add("cleanup_seconds")
                     elif isinstance(cancellation.get("cleanup_seconds"), (int, float)):
-                        # Recovery waits at most five seconds. Backend verification,
-                        # when enabled, also uses the unbounded value as a verdict limit.
+                        # Recovery waits at most five seconds. Server-stop probes, when a
+                        # target is probed, also use the unbounded value as a verdict limit.
                         cancellation = {**cancellation, "cleanup_seconds": min(5, cancellation["cleanup_seconds"])}
                 value = {**value, "cancellation": {
                     name: setting for name, setting in cancellation.items() if name not in inactive
@@ -2220,32 +2235,46 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
     return rows
 
 
-def _requires_cancellation_grading(run: RunReport) -> bool:
-    config = run.manifest.get("config", {})
-    checks = config.get("checks")
-    if not isinstance(checks, list) or "cancellation" not in checks:
-        return False
-    for recorded in (run.manifest.get("effective_checks"), config.get("test_options")):
-        settings = recorded.get("cancellation") if isinstance(recorded, dict) else None
-        if isinstance(settings, dict) and "backend_verification" in settings:
-            return settings["backend_verification"] == "required"
-    return False
-
-
-def _cancellation_grading(run: RunReport, target: str) -> str | None:
-    check = next((check for check in run.checks if check.id == "cancellation" and check.target == target), None)
+def _cancellation_grading(check: CheckResult | None) -> int | None:
     results = check.metrics.get("cancellation_results") if check else None
     if not isinstance(results, dict):
         return None
-    rows = results.keys() & {"answer", "followup"}
-    if len(rows) != 1:
+    statuses = (states.CHECK_PASS, states.CHECK_FAIL, states.CHECK_INCONCLUSIVE)
+    for key in CANCELLATION_SECTIONS:
+        section = results.get(key)
+        if not isinstance(section, dict) or section.get("status") not in statuses:
+            return None
+    answer = results["answer"]
+    counts = correct, scored, attempted = [answer.get(key) for key in ("correct", "scored", "attempted")]
+    evidence = answer.get("evidence_ids")
+    if (not all(type(count) is int for count in counts) or not 0 <= correct <= scored <= attempted
+            or not isinstance(evidence, list) or not all(isinstance(rid, str) and rid for rid in evidence)):
         return None
-    grade, = rows
-    stop, answer = results.get("server_stopped"), results[grade]
-    if (isinstance(stop, dict) and stop.get("status") in (*states.CHECK_STATUSES, "unverified")
-            and isinstance(answer, dict)
-            and answer.get("status") in (states.CHECK_PASS, states.CHECK_FAIL, states.CHECK_INCONCLUSIVE)):
-        return grade
+    if "grading_version" not in answer:
+        # The historical answer row had one cohort and no copy, reply, or attribution fields.
+        if (answer.keys() == {"title", "status", "summary", "correct", "scored", "attempted", "evidence_ids"}
+                and len(evidence) == attempted):
+            return 1
+        return None
+    version = answer["grading_version"]
+    if type(version) is not int or version != ANSWER_GRADING_VERSION:
+        return None
+    counts = copy_correct, copy_scored, copy_attempted, received, sent = [
+        answer.get(key) for key in ("copy_correct", "copy_scored", "copy_attempted", "replies_received",
+                                    "replies_attempted")]
+    if not all(type(count) is int and count >= 0 for count in counts):
+        return None
+    facts, label = answer.get("facts"), answer.get("label")
+    if (not isinstance(label, str) or not label
+            or not isinstance(facts, list) or not all(isinstance(fact, str) for fact in facts)
+            or "copy_cause" not in answer or not isinstance(answer["copy_cause"], (str, type(None)))):
+        return None
+    # Client copy probes are a subset of both the graded cohort and the follow-up requests.
+    if (0 <= copy_correct <= copy_scored <= copy_attempted <= min(attempted, sent)
+            and copy_correct <= correct and copy_scored - copy_correct <= scored - correct
+            and copy_scored <= received <= sent <= len(evidence)
+            and copy_attempted - copy_scored <= attempted - scored):
+        return version
     return None
 
 
@@ -2268,7 +2297,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         and not any(_uses_shared_request_options(cfg, check) for check in checks)
         for cfg in (config, old_config)
     )
-    requires_cancellation_grading = any(_requires_cancellation_grading(run) for run in (report, baseline))
+    cancellation_selected = any(
+        isinstance(checks := cfg.get("checks"), list) and "cancellation" in checks
+        for cfg in (config, old_config)
+    )
     old_targets = {t["name"]: t for t in old_config.get("targets", [])}
     targets = config.get("targets", [])
     comparison: dict[str, Any] = {
@@ -2326,6 +2358,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         configuration_diff = deployment_diff(current_deployment, old_deployment)
         placement = placement_comparison((current_deployment or {}).get("model_placement"),
                                          (old_deployment or {}).get("model_placement"))
+        current_observed = report.observations.get("targets", {}).get(name)
+        baseline_observed = baseline.observations.get("targets", {}).get(name)
+        host_memory = host_memory_comparison((current_observed or {}).get("host_memory"),
+                                             (baseline_observed or {}).get("host_memory"),
+                                             current_target=current_observed is not None,
+                                             baseline_target=baseline_observed is not None)
         consistency_changes = []
         for check in report.checks:
             if check.target == name and check.id == "consistency":
@@ -2453,17 +2491,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             check.id for run in (report, baseline) for check in run.checks
             if check.target == name and not check.required
         }
-        cancellation_reason = None
-        cancellation_side = None
-        if requires_cancellation_grading and "cancellation" not in non_verdict_checks:
-            current_grade, old_grade = (_cancellation_grading(run, name) for run in (report, baseline))
-            if current_grade is None or old_grade is None:
-                cancellation_reason = "Cancellation grading is missing or invalid. Rerun the affected cancellation checks."
-                cancellation_side = _missing_side(current_grade, old_grade)
-            elif current_grade != old_grade:
-                cancellation_side = "current" if current_grade == "answer" else "baseline"
-                cancellation_reason = (f"Cancellation verdict definitions differ. Rerun the {cancellation_side} run "
-                                       "with separate server-stop and follow-up grading.")
         load_tests = (_compare_load_tests(report, baseline, name, target_reasons)
                       if "load" not in non_verdict_checks else None)
         load_exclusions = []
@@ -2482,8 +2509,25 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     for point_id, shapes in counts.items()}
         current_shares, old_shares = load_shape_shares(report), load_shape_shares(baseline)
         current_groups, old_groups = _groups(report.requests, name), _groups(baseline.requests, name)
+        group_keys = set(current_groups) | set(old_groups)
+        cancellation_reason = None
+        cancellation_side = None
+        if cancellation_selected and "cancellation" not in non_verdict_checks:
+            cancellation_checks = [
+                next((check for check in run.checks if check.id == "cancellation" and check.target == name
+                      and check.status != states.CHECK_SKIPPED), None)
+                for run in (report, baseline)
+            ]
+            current_grade, old_grade = map(_cancellation_grading, cancellation_checks)
+            if current_grade is None or old_grade is None:
+                cancellation_reason = "Cancellation grading is missing or invalid. Rerun the affected cancellation checks."
+                cancellation_side = _missing_side(current_grade, old_grade)
+            elif current_grade != old_grade:
+                cancellation_side = "current" if current_grade < old_grade else "baseline"
+                cancellation_reason = (f"Cancellation verdict definitions differ. Rerun the {cancellation_side} run "
+                                       "to record the current cancellation answer grading.")
         if not target_reasons:
-            for check, scenario in sorted(set(current_groups) | set(old_groups)):
+            for check, scenario in sorted(group_keys):
                 if check == "gateway_policy":
                     continue
                 if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
@@ -2726,7 +2770,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                ("correctness", "json", "context", "tools", "consistency")},
         }
         request_paths = ((set(CHECK_NAMES) - non_request_checks)
-                         | {check for check, _ in set(current_groups) | set(old_groups)})
+                         | {check for check, _ in group_keys})
         selected_checks = {check.id for check in report.checks
                            if check.target == name and check.id != "baseline" and check.required
                            and check.status != "skipped"
@@ -2830,7 +2874,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "client_delayed_runs": saturated_runs,
                  "generator_saturated_runs": saturated_runs,
                  "identity_changes": identity_changes, "configuration_diff": configuration_diff,
-                 "placement": placement,
+                 "placement": placement, "host_memory": host_memory,
                  "consistency_changes": consistency_changes,
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},
@@ -3351,7 +3395,9 @@ def _summary_change(row: dict[str, Any]) -> str:
 
 
 def comparison_target_for_display(target: dict) -> dict:
-    """Expand a historical URL reason when its structured evidence survived retention."""
+    """Project saved host evidence and expand a historical URL reason when its details are available."""
+    if "host_memory" in target:
+        target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."
     if old not in target.get("reasons", []):
         return target
