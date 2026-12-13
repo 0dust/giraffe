@@ -1,6 +1,7 @@
 """Question editing and imports explain their contracts without changing them."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -145,6 +146,37 @@ console.log(JSON.stringify({ready,changed,loading,judge:markup}));
     assert 'Configure an evaluator model and endpoint' in judge_hint['text']
     for state in ('changed', 'loading'):
         assert '<button type="submit" class="button primary" disabled>' in result[state]
+
+
+@pytest.mark.realtime(reason='Measures the rendered question import footer in Chromium')
+@pytest.mark.parametrize('width', [375, 1440])
+def test_question_import_footer_buttons_fit_the_viewport(width):
+    playwright = pytest.importorskip('playwright.sync_api', reason='Browser layout checks require Playwright and Chromium')
+    mapping = {'input_field': 'question', 'expected_field': 'answer', 'scorer': 'choice'}
+    preview = preview_dataset('question,answer\nPick A or B,b', 'csv', **mapping)
+    markup = browser_logic('const [mapping,preview]=' + json.dumps([mapping, preview]) + r''';
+state.setupWorkspace={view:'question-import'};
+state.datasetImport={name:'questions.csv',preview,mapping,mappingDirty:false,loading:false};
+renderSetupWorkspace=(title,body)=>console.log(JSON.stringify(body));
+renderDatasetImport();
+''')
+    styles = (Path(__file__).parents[1] / 'src/giraffe/static/styles.css').read_text()
+    with playwright.sync_playwright() as p:
+        browser = p.chromium.launch()
+        try:
+            page = browser.new_page(viewport={'width': width, 'height': 900}, offline=True)
+            page.set_content('<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">'
+                             f'<style>{styles}</style><main><section class="setup-workspace">{markup}</section></main>')
+            footer = page.locator('#dataset-import-form .dialog-footer')
+            assert footer.get_by_role('button', name='Cancel').is_visible()
+            assert footer.get_by_role('button', name='Replace current questions with this question').is_enabled()
+            button_bounds = footer.get_by_role('button').evaluate_all('''buttons => buttons.map(button => {
+                const {left,right}=button.getBoundingClientRect();
+                return [left,right];
+            })''')
+            assert all(0 <= left < right <= width for left, right in button_bounds), button_bounds
+        finally:
+            browser.close()
 
 
 async def test_near_limit_import_and_edits_keep_model_bounds_and_json_null(tmp_path, monkeypatch):

@@ -110,6 +110,7 @@ ul, ol { margin: 0; }
 .workspace-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
 .setup-workspace .dialog-body { padding: 0; max-height: none; overflow: visible; }
 .setup-workspace .dialog-footer { padding: 24px 0 0; border: 0; }
+#dataset-import-form .dialog-footer button[type=submit] { white-space: normal; }
 .setup-workspace .judging-editor { max-width: 760px; }
 .question-setup-status { margin: 16px 0; display: grid; gap: 8px; }
 .question-setup-status > div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
