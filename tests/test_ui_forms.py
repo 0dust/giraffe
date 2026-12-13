@@ -1417,7 +1417,15 @@ assert.ok(sections[1].includes('class="status '+outcomes.followup.status+'"'));
 assert.ok(sections[1].includes('</span>'+outcomes.followup.label+'</span>'));
 assert.ok(sections[1].includes('3 / 3 replies received · 2 / 3 answers correct'));
 assert.equal(keyMetric(check),'Server stopped: '+human(outcomes.server_stopped.status)+' · Follow-up answer: '+outcomes.followup.label);
-assert.match(renderCancellationResults({{}}),/older format/);
+// Partial metrics should use the normal default key metric and avoid a rendering error.
+const partial={{...check,metrics:{{cancellation_results:{{followup:outcomes.followup}}}}}};
+assert.match(renderCheck(partial,report),/Separate server-stop and follow-up results were not recorded/);
+assert.equal(keyMetric(partial),check.target);
+// A current blocked check has no detail rows because the check never ran.
+const blocked={{...check,status:'blocked',summary:'Restart readiness unavailable',metrics:{{}}}};
+const blockedMarkup=renderCheck(blocked,report);
+assert.match(blockedMarkup,/Restart readiness unavailable/);
+assert.match(blockedMarkup,/Separate server-stop and follow-up results were not recorded/);
 // Reports from before the follow-up row: a notice, and the default key metric, never a TypeError.
 const old={{server_stopped:outcomes.server_stopped,answer:{{title:'Cancellation — verify answer',status:'pass',correct:3,scored:3}}}};
 assert.match(renderCancellationResults({{cancellation_results:old}}),/older format/);
