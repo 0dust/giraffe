@@ -48,6 +48,7 @@ def test_padding_after_the_eighth_line_preserves_its_last_newline(padding, expec
     "a" * 63,
     "a" * 63 + " ",
     "Ottawa.\n" * 7 + " " * 80,
+    "Ottawa." + " \t" * 40,
     "Ottawa.\n" * 7 + "Ottawa. ",
     "this is a longer phrase" * 7,
     ("a" * 256 + "b") * 12,
@@ -59,6 +60,8 @@ def test_padding_after_the_eighth_line_preserves_its_last_newline(padding, expec
     "First.\n\nSecond.\n" * 3 + "Third.\n",
     "Ottawa.\r\n" + " \r\n" * 14,
     "\n" * 100,
+    "\u2028" * 100,
+    "Ottawa." + "\u2029" * 16 + "The answer continues here.",
     "<think>" + "think again. " * 40 + "</think>Ottawa.",
     "Ottawa.<think>" + "\n" * 100 + "</think>",
 ])
@@ -69,7 +72,9 @@ def test_no_warning_for_controls_or_reasoning(answer):
     assert "response_warnings" not in result.model_dump()
 
 
-@pytest.mark.parametrize("separator", ["\r\n", "\r", "\n", " \n\t"])
+@pytest.mark.parametrize("separator", [
+    "\r\n", "\r", "\n", "\v", "\f", "\x85", "\u2028", "\u2029", " \n\t",
+])
 def test_both_warnings_survive_serialization_without_changing_scoring(separator):
     answer = "Ottawa is the capital." * 12
     spec = _spec(scorer="exact", expected=answer)
@@ -77,6 +82,17 @@ def test_both_warnings_survive_serialization_without_changing_scoring(separator)
     assert result.score is True
     assert result.response_warnings == ["repeated_tail", "excessive_whitespace"]
     assert RequestRecord.model_validate_json(result.model_dump_json()).response_warnings == result.response_warnings
+
+
+@pytest.mark.parametrize("last_break,expected", [
+    ("", []),
+    ("\t\x85 ", ["excessive_whitespace"]),
+])
+def test_mixed_line_breaks_with_padding_use_the_same_threshold(last_break, expected):
+    answer = "Ottawa." + " \r\n\t\u2028 " * 7 + "\r\n" + last_break
+    spec = _spec()
+    result = score_response(spec, record(spec, answer, finish_reason="stop"))
+    assert result.response_warnings == expected
 
 
 @pytest.mark.parametrize("options,fields", [

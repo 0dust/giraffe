@@ -951,6 +951,7 @@ _MAX_REPEAT_WIDTH = 256
 _MIN_REPEATS = 8
 _MIN_REPEATED_CHARS = 64
 _MIN_TRAILING_BREAKS = 16
+_LINE_BREAK = re.compile(r"\r\n|[\n\v\f\r\x85\u2028\u2029]")
 
 
 def _repeated_tail(answer: str, end: int) -> bool:
@@ -986,9 +987,10 @@ def _response_warnings(answer: str) -> list[ResponseWarning]:
     if _repeated_tail(answer, end):
         warnings.append("repeated_tail")
     if len(answer) - end >= _MIN_TRAILING_BREAKS:
-        breaks = answer.count("\n", end) + answer.count("\r", end) - answer.count("\r\n", end)
-        if breaks >= _MIN_TRAILING_BREAKS:
-            warnings.append("excessive_whitespace")
+        for breaks, _ in enumerate(_LINE_BREAK.finditer(answer, end), 1):
+            if breaks == _MIN_TRAILING_BREAKS:
+                warnings.append("excessive_whitespace")
+                break
     return warnings
 
 

@@ -21,6 +21,8 @@ from tests.virtual_clock import run_virtual
     ("generation", "stop", ["Ottawa.\n"] * 36, ["repeated_tail"]),
     ("load", "length", ["Ottawa.\n"] * 36 + ["Ott"], ["repeated_tail"]),
     ("load", "stop", ["\n"] * 80, ["excessive_whitespace"]),
+    ("generation", "stop", ["Ottawa.\n"] * 36 + ["\u2028"] * 40, ["repeated_tail", "excessive_whitespace"]),
+    ("load", "length", ["Ottawa.\n"] * 36 + ["\u2028"] * 40, ["repeated_tail", "excessive_whitespace"]),
     ("generation", "length", ["This reply ends mid"], []),
     ("load", "stop", [f"| City {i} | Canada |\n" for i in range(36)], []),
 ])

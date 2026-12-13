@@ -281,7 +281,8 @@ and answer checking off.
   a letter or digit, spans at most 256 characters and repeats across at least
   64 characters.
 - `excessive_whitespace` flags at least 16 trailing line breaks after an answer.
-  A Windows line ending counts as one break.
+  CRLF counts as one break. Giraffe also counts standalone CR and LF, vertical
+  tab, form feed, next line (NEL), line separator and paragraph separator.
 
 These patterns can be intentional. The warnings leave scores, request status
 and stop reasons unchanged. Throughput still uses reported token counts,
