@@ -620,6 +620,19 @@ def _main(argv: list[str] | None = None) -> int:
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
+        if args.command == "idle-unload":
+            from giraffe.idle_unload import observe
+            from giraffe.measurement_text import idle_unload_lines
+            from giraffe.terminal_summary import Terminal
+
+            result = observe(args.state_file, model=args.model, idle_timeout=args.idle_timeout,
+                             observe_for=args.observe_for, min_release_bytes=args.min_release_bytes)
+            exit_code = states.EXIT_CODES[result["outcome"]]
+            if json_output:
+                emit(result["outcome"], exit_code, result=result)
+            else:
+                print(Terminal(sys.stdout).render(idle_unload_lines(result)))
+            return exit_code
         if args.command == "score-reply":
             from giraffe.measurement_text import reply_plan_lines, reply_score_lines
             from giraffe.reply_scoring import ScoreConfig, score_plan, score_reply

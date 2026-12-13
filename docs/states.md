@@ -875,6 +875,24 @@ Test-connection and tokenizer preview are allowed during worker wind-down (`run_
 Tokenizer preview is allowed during a connection test: the UI resolves the tokenizer automatically while the user may be testing the connection, and both only read.
 Test-connection is allowed during storage cleanup and saved-report comparison when no run start is waiting, because neither touches targets.
 
+## Idle-unload command outcomes
+
+[`idle-unload`](running.md#verify-idle-unloading) reports one verdict on stdout.
+
+- `pass` (0) requires an unload within the configured window and any requested
+  process GPU memory drop at the closing sample.
+- `fail` (1) means complete evidence shows the model stayed loaded past the
+  window, unloaded late or missed the requested memory drop.
+- `inconclusive` (2) covers an unconfirmed initial load, an early unload,
+  traffic, a changed load or missing or inconsistent evidence. A sample age
+  or gap over two seconds also invalidates the observation.
+- Invalid options exit 4. Interruption exits 130.
+
+Each JSON verdict includes a command-specific `result.reason_code`.
+Success reports `unloaded`. Failures report `still_resident`, `late_unload` or
+`release_below_minimum`. Inconclusive reasons include `activity_changed`,
+`telemetry_gap`, `process_changed` and `memory_unavailable`.
+
 ## Scale-down command outcomes
 
 `mark-scale-down` has its own outcomes and exit codes: `accepted` exits 0, `rejected` exits 1, and `submitted_without_acknowledgment` exits 2.
