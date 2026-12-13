@@ -71,6 +71,52 @@ def test_cli_gates_before_preflight_and_preserves_original_reading(tmp_path, cap
             assert server.preflight_markers[0] == "1"
 
 
+@pytest.mark.parametrize("second_used_mib", [1024, 1536])
+def test_cli_checks_every_target_before_any_preflight(tmp_path, second_used_mib):
+    with FakeEndpoint() as first, FakeEndpoint() as second:
+        timestamp = time.time_ns() // 1_000_000
+        first.metrics_text = f'DCGM_FI_DEV_FB_USED{{gpu="0"}} 512 {timestamp}\n'
+        second.metrics_text = f'DCGM_FI_DEV_FB_USED{{gpu="0"}} {second_used_mib} {timestamp}\n'
+
+        def load_first_model(payload):
+            # A first-target POST would make a late second-target scrape fail.
+            second.metrics_text = f'DCGM_FI_DEV_FB_USED{{gpu="0"}} 8192 {timestamp}\n'
+            return 0
+
+        first.response_delay = load_first_model
+        config = tmp_path / "config.yaml"
+        config.write_text(json.dumps({
+            "targets": [
+                {"name": name, "url": endpoint.url, "model": "fake-model",
+                 "starting_gpu_memory": {"max_mib": 1024, "devices": ["0"]}}
+                for name, endpoint in (("first", first), ("second", second))
+            ],
+            "checks": ["access"],
+        }))
+        directory = tmp_path / "run"
+        blocked = second_used_mib > 1024
+        assert main(["run", "--config", str(config), "--output", str(directory)]) == (3 if blocked else 0)
+        report = json.loads((directory / "report.json").read_text())
+        assert report["overall"] == ("blocked" if blocked else "pass")
+        observations = report["observations"]
+        first_gate = observations["targets"]["first"]["starting_gpu_memory"]
+        second_gate = observations["targets"]["second"]["starting_gpu_memory"]
+        assert (first_gate["status"], first_gate["devices"][0]["used_mib"]) == ("pass", 512)
+        assert (second_gate["status"], second_gate["devices"][0]["used_mib"]) == (
+            ("blocked" if blocked else "pass"), second_used_mib)
+        counts = observations["request_counts"]
+        for name, endpoint in (("first", first), ("second", second)):
+            assert counts["targets"][name]["sent"] == len(endpoint.requests)
+            if blocked:
+                assert endpoint.requests == []
+            else:
+                assert endpoint.preflight_markers[0] == "1"
+        if blocked:
+            assert report["requests"] == []
+            assert [(row["target"], row["status"], row["reasons"][0]["code"]) for row in report["checks"]] == [
+                (name, "blocked", "run_blocked_before_check") for name in ("first", "second")]
+
+
 @pytest.mark.parametrize("used", [1024, 1536])
 async def test_ui_launch_uses_serving_metrics_and_exposes_saved_readings(tmp_path, used):
     with FakeEndpoint() as server:

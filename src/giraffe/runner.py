@@ -40,6 +40,7 @@ from .check_finalization import (
     apply_interruptions,
     apply_preparation_blockers,
     bind_first_answer_inputs,
+    blocked_before_checks,
 )
 from .check_verdicts import (
     access_remedy,
@@ -2106,20 +2107,27 @@ async def _stop_judging(evaluation, run):
             "duration_seconds": None, "stop_reason": stop_reason}
 
 
-def _blocked_suite(run: _Run, started_at: str, summary: str) -> RunReport:
+def _base_manifest(config: RunConfig) -> dict:
+    config_values = config.model_dump(mode="json")
+    # Record the effective overrides so a saved pair cannot mistake a duplicate
+    # default header for a single custom header.
+    for target_config in config_values["targets"]:
+        target_config["api_key_env"], target_config["headers_env"] = inference_header_bindings(
+            target_config["api_key_env"], target_config["headers_env"])
+    return {"config": config_values,
+            "invocation": {"source": "python_api", "argv": None},
+            "timing_measurement_version": TIMING_MEASUREMENT_VERSION,
+            "outcome_counting_version": states.OUTCOME_COUNTING_VERSION}
+
+
+def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: RunConfig) -> RunReport:
     """Save an unmet prerequisite as a completed, blocked run."""
     run.emit("run_started")
     if not run.sent_total():
         summary += " No test requests were sent."
-    checks = [CheckResult(id=check, title=CHECK_NAMES[check], target=target.name, required=True,
-                          status="blocked", summary=summary, reasons=[rc.reason("run_blocked_before_check")])
-              for target in run.config.targets for check in run.config.checks]
-    for check in checks:
-        rc.check_reasons(check, labelled=True)
+    checks = blocked_before_checks(run.config, summary)
     report = RunReport(run_id=run.run_id, started_at=started_at, finished_at=_now(), overall="blocked",
-                       manifest={"config": run.config.model_dump(mode="json"),
-                                 "invocation": {"source": "python_api", "argv": None},
-                                 "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
+                       manifest=_base_manifest(public_config),
                        checks=checks, observations={"targets": run.observations, "summary": summary,
                                                    "request_counts": run.request_counts()})
     run.emit("run_finished", **finished_fields(None, None), target_abort_reasons={})
@@ -2172,7 +2180,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         from .starting_gpu_memory import starting_gpu_memory_block
 
         if summary := starting_gpu_memory_block(starting_memory):
-            return _blocked_suite(run, started_at, summary)
+            return _blocked_suite(run, started_at, summary, public_config=public_config)
     sampler.run = run
     if "scale_down" in config.checks:
         from .scale_down import ScaleDownController
@@ -2446,12 +2454,6 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         [r for r in run.records if r.target == target.name], target.url))]
     if connection_failures:
         observations["summary"] = "; ".join(connection_failures)
-    config_values = public_config.model_dump(mode="json")
-    # Record the effective overrides so a saved pair cannot mistake a duplicate
-    # default header for a single custom header.
-    for target_config in config_values["targets"]:
-        target_config["api_key_env"], target_config["headers_env"] = inference_header_bindings(
-            target_config["api_key_env"], target_config["headers_env"])
     workload_identity, shared_workload_hash = build_workload_identity(config)
     fixture_values = {key: [spec.model_dump() for spec in specs] for key, specs in fixtures.items()}
     # An unused optional field must not invalidate existing baseline fingerprints.
@@ -2465,10 +2467,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                                    ("requested_input_tokens", None), ("requested_output_tokens", None)):
                 if spec[field] == default:
                     del spec[field]
-    manifest = {"config": config_values,
-                "invocation": {"source": "python_api", "argv": None},
-                "timing_measurement_version": TIMING_MEASUREMENT_VERSION,
-                "outcome_counting_version": states.OUTCOME_COUNTING_VERSION,
+    manifest = {**_base_manifest(public_config),
                 **({"gateway_access_workload_version": workload_identity["workload_versions"]["gateway_access"]}
                    if "gateway_access" in workload_identity["workload_versions"] else {}),
                 **({"gateway_policy_workload_version": workload_identity["workload_versions"]["gateway_policy"]}

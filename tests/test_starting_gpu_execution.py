@@ -59,6 +59,10 @@ async def test_one_block_prevents_every_target_and_restart(monkeypatch, tmp_path
 @pytest.mark.parametrize("skip_preflight", [False, True])
 def test_cli_gate_precedes_preflight_and_cannot_be_skipped(monkeypatch, tmp_path, capsys, skip_preflight):
     config = _config(checks=["access"])
+    config.targets[0].api_key_env = "GIRAFFE_TEST_DEFAULT_AUTH"
+    config.targets[0].headers_env = {"aUtHoRiZaTiOn": "GIRAFFE_TEST_CUSTOM_AUTH"}
+    monkeypatch.setenv("GIRAFFE_TEST_DEFAULT_AUTH", "test-default-auth-value")
+    monkeypatch.setenv("GIRAFFE_TEST_CUSTOM_AUTH", "test-custom-auth-value")
     config_path = tmp_path / "config.json"
     config_path.write_text(config.model_dump_json())
     events = []
@@ -78,8 +82,14 @@ def test_cli_gate_precedes_preflight_and_cannot_be_skipped(monkeypatch, tmp_path
     output = json.loads(capsys.readouterr().out)
     assert output["outcome"] == "blocked" and output["request_counts"]["sent"] == 0
     assert "1536 MiB" in output["summary"] and "1024 MiB" in output["summary"]
-    saved = json.loads((directory / "report.json").read_text())
+    saved_text = (directory / "report.json").read_text()
+    saved = json.loads(saved_text)
     assert saved["observations"]["targets"]["second"]["starting_gpu_memory"] == _reading(1536)["second"]
+    target_config = saved["manifest"]["config"]["targets"][0]
+    assert target_config["api_key_env"] is None
+    assert target_config["headers_env"] == {"Authorization": "GIRAFFE_TEST_CUSTOM_AUTH"}
+    assert "test-default-auth-value" not in saved_text
+    assert "test-custom-auth-value" not in saved_text
 
 
 async def test_cli_preflight_evidence_cannot_be_reused_by_a_later_run(monkeypatch):
