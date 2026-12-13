@@ -168,7 +168,10 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
 - Use `--skip-preflight` for both arms or neither. Even a target tested later
   can warm the server during preflight. For targets sharing a scheme, host
   and port, Giraffe withholds deltas when recorded inference preflights,
-  earlier workload order or traffic during the window differ. It checks
+  earlier workload order or traffic during the window differ. Giraffe checks
+  what share of measured requests each competing request overlapped from
+  dispatch to completion. This measures client activity. It cannot establish whether
+  the server processed those requests simultaneously. Giraffe also checks
   paths, API versions and effective inference header bindings for participating
   targets. Different recorded proxy settings also prevent a match. Verify
   environment proxy settings separately, since the report records only the
@@ -191,7 +194,12 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
   errors and correctness with their sample counts and point scope. Report
   correct, timely answers/s only with a configured timing limit and measured
   scoring, timing and observation time. Partial scoring limits the result to
-  the scored subset. Positive deltas favor B for objective metrics. The
+  the scored subset. If failures leave different questions or materially
+  different mixes among valid responses, Giraffe withholds timing and
+  correctness differences for the affected groups and the overall point.
+  Delivery rates and error rates still describe the attempted work. Comparing
+  answer lengths requires comparable completions and complete output token
+  counts. Positive deltas favor B for objective metrics. The
   calculation is B minus A for higher-is-better metrics and A minus B for
   lower-is-better metrics. Check the pair order and the A/A spread before
   interpreting a small change or relying on the direction of a single pair.
@@ -274,6 +282,13 @@ rechecks read the original report and leave its saved verdict and CI outcome
 intact.
 
 ## Analyze saved runs in the browser
+
+History lists runs directly inside the selected directory. For the example
+above, start the UI from the repository root with the recipe’s output directory.
+
+```sh
+giraffe ui --runs-dir runs/speculation
+```
 
 Open a completed run from **History**. Choose **Recheck saved result**, then
 select the check, target and new limit. The original and revised results

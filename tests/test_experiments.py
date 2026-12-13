@@ -639,3 +639,108 @@ def test_traffic_boundary_includes_drain_and_tolerates_only_roundoff(tmp_path, d
     pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
     assert (pair["status"] == "matched") is matched, pair["reasons"]
     assert (pair["deltas"] is not None) is matched
+
+
+@pytest.mark.parametrize(("first", "second", "matched"), [
+    ((20, 80), (20, 380), False),       # before both requests versus competing with both
+    ((20, 100), (150, 300), True),      # touching a boundary does not count as overlap
+    ((20, 110), (20, 380), False),      # one versus two
+    ((20, 110), (80, 150), True),       # different timestamps, same competing traffic
+    ((20, 110), (20, None), False),     # missing end cannot establish overlap
+])
+def test_competing_traffic_uses_measured_request_intervals(tmp_path, first, second, matched):
+    paths = []
+    for minute, interval in enumerate((first, second)):
+        elapsed = 20 + 30 * minute
+        rows = [dict(dispatch_ms=start, completed_ms=start + elapsed, elapsed_ms=elapsed,
+                     scheduled_offset_ms=start, dispatch_lag_ms=0,
+                     arrival_elapsed_ms=elapsed, arrival_first_output_ms=2) for start in (100, 300)]
+        run = _report("ab"[minute], minute, pattern="constant", work=rows)
+        config = run.manifest["config"]
+        config["overlap_models"] = True
+        config["targets"].append(dict(config["targets"][0], name="peer"))
+        start, end = interval
+        run.requests.append(run.requests[0].model_copy(update={
+            "id": "peer", "target": "peer", "scenario": "peer", "load_point": None,
+            "dispatch_ms": start, "completed_ms": end, "elapsed_ms": end - start if end else 20,
+        }))
+        record_request_counts(run)
+        paths.append(_save(tmp_path, run))
+
+    pair, = _compare(("AB", *paths))["pairs"]
+    assert (pair["status"] == "matched") is matched, pair["reasons"]
+    if matched:
+        assert pair["deltas"]["completion_p95_ms"] == -30
+    else:
+        assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None
+        assert any("overlap" in reason or "could not be established" in reason for reason in pair["reasons"])
+
+
+@pytest.mark.parametrize("same", [True, False])
+def test_valid_work_controls_timing_and_correctness_without_hiding_delivery(tmp_path, same):
+    paths = []
+    for minute, name in enumerate("ab"):
+        # Both arms try the same work. One fixture fails on each arm.
+        failed = 0 if same else minute
+        rows = []
+        for index in range(2):
+            item = dict(fixture_id=f"case-{index}", score=bool(minute))
+            if index == failed:
+                item.update(status="failed", valid=False, score=None, output_tokens=None)
+            rows.extend([item, {"fixture_id": "unaffected"}])
+        paths.append(_save(tmp_path, _report(name, minute, work=rows, mixed=True)))
+    result = _compare(("AB", *paths))
+    pair, = result["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["group_deltas"]["medium_short"]["completion_p95_ms"] == 0
+    for changes in (pair["deltas"], pair["group_deltas"]["short_short"]):
+        assert changes["completed_requests_per_second"] == changes["error_rate"] == 0
+        assert (changes["correct_fraction"] is not None) is same
+        assert (changes["first_answer_p95_ms"] is not None) is same
+        assert (changes["completion_p50_ms"] is not None) is same
+    assert result["summary"]["metrics"]["correct_fraction"]["pairs"] == int(same)
+    if not same:
+        assert any("valid responses" in warning for warning in pair["warnings"])
+        assert pair["repeatability"]["output_tokens"]["mean"] is None
+
+
+def test_incomplete_token_counts_hide_length_changes_but_keep_sample_counts(tmp_path):
+    a = _report("a", 0, work=[{"output_tokens": 1}, {"output_tokens": None}])
+    b = _report("b", 1, work=[{"output_tokens": None}, {"output_tokens": 23}])
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched"
+    assert pair["repeatability"]["output_tokens"] == {"count": 0, "mean": None, "p50": None, "p95": None}
+    assert any("token counts" in warning for warning in pair["warnings"])
+    assert pair["deltas"]["completion_p95_ms"] == 0
+
+
+@pytest.mark.parametrize("pattern", ["constant", "poisson", "bursts"])
+def test_rate_load_reports_observed_work_changes(tmp_path, pattern):
+    a, b = (_report(name, i, pattern=pattern, work=[
+        {"traffic_rate_rps": 5, "input_tokens": 128 * (i + 1), "output_tokens": 10 * (i + 1)}
+    ] * 2) for i, name in enumerate("ab"))
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["deltas"]["completion_p50_ms"] == 0
+    assert sum("Observed input work" in warning for warning in pair["warnings"]) == 1
+    assert sum("output lengths" in warning for warning in pair["warnings"]) == 1
+    assert pair["repeatability"]["output_tokens"]["mean"] == 10
+
+
+def test_full_overlap_still_matches_when_closed_loop_completes_more_requests(tmp_path):
+    paths = []
+    for minute, count in enumerate((2, 4)):
+        work = [{"dispatch_ms": start, "completed_ms": start + 20} for start in range(100, 100 + 100 * count, 100)]
+        run = _report("ab"[minute], minute, work=work)
+        config = run.manifest["config"]
+        config["overlap_models"] = True
+        config["targets"].append(dict(config["targets"][0], name="peer"))
+        run.requests.append(run.requests[0].model_copy(update={
+            "id": "peer", "target": "peer", "scenario": "peer", "load_point": None,
+            "dispatch_ms": 10, "completed_ms": 550, "elapsed_ms": 540,
+        }))
+        record_request_counts(run)
+        paths.append(_save(tmp_path, run))
+    pair, = _compare(("AB", *paths))["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["deltas"]["completed_requests_per_second"] == 2

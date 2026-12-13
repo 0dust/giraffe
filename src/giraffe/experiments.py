@@ -1,5 +1,6 @@
 """Compare independent saved Load pairs without promoting a configuration."""
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from datetime import datetime
@@ -19,8 +20,10 @@ from .load_observations import WINDOW_TOLERANCE_MS, observe_load
 from .models import SHAPES, RunReport, known_request_counts, load_shape_label
 from .performance import SPEC_DECODE_ROWS
 from .reporting import (
-    _LOAD_POINT_FIELDS, _acceptance_status, _load_work_comparison, _recorded_url, compare_baseline,
+    _LOAD_POINT_FIELDS, _acceptance_status, _different_output_work, _input_work_changed,
+    _load_work_comparison, _output_work, _recorded_url, compare_baseline,
 )
+from .request_outcome import request_outcome
 from .telemetry import derive_server_metrics
 from .transport import inference_header_bindings
 
@@ -160,6 +163,32 @@ def _inference_headers(target):
     return key, tuple(sorted(bindings.items()))
 
 
+def _competing_overlaps(measured, competing):
+    """Compare the share of measured requests in flight with each competing request."""
+    if not measured:
+        raise ValueError("Missing measured requests")
+    starts, ends = [], []
+    for record in measured:
+        start, end = record.dispatch_ms, record.completed_ms
+        if start is None or end is None or not math.isfinite(start) or not math.isfinite(end) or end < start:
+            raise ValueError("Unknown measured request interval")
+        if end - start > WINDOW_TOLERANCE_MS:
+            starts.append(start)
+            ends.append(end)
+    starts.sort()
+    ends.sort()
+    overlaps = Counter()
+    for start, end, work in competing:
+        count = 0
+        if end - start > WINDOW_TOLERANCE_MS:
+            # A request must start before the peer finishes and still be in
+            # flight when it starts. Sorting avoids a scan for each peer.
+            count = (bisect_left(starts, end - WINDOW_TOLERANCE_MS)
+                     - bisect_right(ends, start + WINDOW_TOLERANCE_MS))
+        overlaps[work, count / len(measured)] += 1
+    return overlaps
+
+
 def _same_endpoint_traffic(report, config, target, point_id, window):
     """Compare earlier preparation and concurrent work, excluding the point being measured."""
     def origin(url):
@@ -196,7 +225,7 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
         end = start + window["observation_seconds"] * 1000
     else:
         end += window["drain_seconds"] * 1000
-    earlier, overlapping = [], Counter()
+    earlier, competing = [], []
     for record in report.requests:
         if record.target not in identities or record.sent is False:
             continue
@@ -211,7 +240,7 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
         identity = identities[record.target]
         if identity is None or record.sent is None:
             raise ValueError("Unknown endpoint traffic")
-        if dispatch < start and (completion is None or not math.isfinite(completion) or completion < dispatch):
+        if completion is None or not math.isfinite(completion) or completion < dispatch:
             raise ValueError("Unknown completion time")
         load = json.dumps({field: point.get(field) for field in _LOAD_POINT_FIELDS}, sort_keys=True)
         timeout, evidence_fields = record.request_timeout_seconds, ()
@@ -222,12 +251,14 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
             evidence_fields = tuple(record.workload.get("evidence_fields") or ())
         work = (identity, headers(record.target), record.scenario, load, record.fixture_id, record.input_chars,
                 record.requested_max_tokens, timeout, record.stream, evidence_fields)
-        if completion is not None and completion <= start + WINDOW_TOLERANCE_MS:
+        if completion <= start + WINDOW_TOLERANCE_MS:
             earlier.append((dispatch, completion, work))
         else:
-            overlapping[work] += 1
+            competing.append((dispatch, completion, work))
 
-    return headers(target), preflights, (earlier, overlapping)
+    during = Counter(work for _, _, work in competing)
+    overlaps = _competing_overlaps(_load_records(report, target, point_id), competing) if competing else Counter()
+    return headers(target), preflights, (earlier, during), overlaps
 
 
 def _dispatch_times(rows):
@@ -272,7 +303,7 @@ def _delta(a, b):
     return b - a
 
 
-def _deltas(a, b):
+def _deltas(a, b, *, comparable_answers):
     def value(observation, path):
         section, key = path
         return observation[section].get(key)
@@ -281,18 +312,23 @@ def _deltas(a, b):
     changes.update({name: _delta(value(b, path), value(a, path)) for name, path in _LOWER.items()})
     # The raw correct fraction remains visible, with its scored fraction. Comparing
     # partially scored cohorts would treat unknown correctness as observed.
-    if any(side["coverage"]["score_fraction"] != 1 for side in (a, b)):
+    if not comparable_answers:
+        for metric in ("first_answer_p50_ms", "first_answer_p95_ms", "completion_p50_ms", "completion_p95_ms"):
+            changes[metric] = None
+    if not comparable_answers or any(side["coverage"]["score_fraction"] != 1 for side in (a, b)):
         changes["correct_fraction"] = None
     if any(side["goodput"]["state"] != "measured" for side in (a, b)):
         changes["correct_work_per_second"] = None
     # Generation pace depends on the subset with token and stream timing evidence.
-    if any(side["generation"]["count"] != side["counts"]["valid"]
-           or side["coverage"]["generation_timing_qualified"] is not True for side in (a, b)):
+    if not comparable_answers or any(
+        side["generation"]["count"] != side["counts"]["valid"]
+        or side["coverage"]["generation_timing_qualified"] is not True for side in (a, b)
+    ):
         changes["generation_p50_tokens_per_second"] = changes["generation_p95_tokens_per_second"] = None
     return changes
 
 
-def _repeatability(a, b):
+def _repeatability(a, b, *, comparable_lengths):
     return {
         "delta_direction": "B minus A",
         "counts": {name: _delta(before, b["counts"].get(name)) for name, before in a["counts"].items()},
@@ -300,6 +336,7 @@ def _repeatability(a, b):
             "sending_seconds", "drain_seconds", "observation_seconds", "completed_during_drain")},
         "output_tokens": {name: _delta(a["lengths"]["output_tokens"].get(name),
                                        b["lengths"]["output_tokens"].get(name))
+                          if name == "count" or comparable_lengths else None
                           for name in ("count", "mean", "p50", "p95")},
     }
 
@@ -364,6 +401,57 @@ def _comparison(a, b, target, point_id):
     return sanitize(baseline, bounded=False), sanitize(entry["identity_changes"], bounded=False), reasons, warnings
 
 
+def _same_samples(current, previous):
+    return (not current and not previous) or not any(_load_work_comparison(current, previous))
+
+
+def _scheduled_work_warnings(samples, threshold, scope):
+    # Scheduled arrivals have no baseline timing rows. Check their observed
+    # work directly, using the baseline threshold and only complete samples.
+    if all(r.input_tokens is not None for rows in samples for r in rows) and _input_work_changed(
+            *samples, threshold, include_tail=True):
+        yield f"Observed input work differs{scope}. This can affect first answer and completion timing."
+    output = [_output_work(rows, check="load") for rows in samples]
+    if any(work["reported_token_samples"] != work["valid_completions"] for work in output):
+        for work in output:
+            work["reported_output_tokens_p50"] = None
+    if _different_output_work(*output, threshold):
+        yield f"Generated output lengths differ{scope}. This can affect completion timing and rates."
+
+
+def _sample_differences(a, b, previous, current, threshold, warnings):
+    # A failed request still counts toward delivery, but contributes no answer
+    # timing. Match the samples actually used for each family of measurements.
+    rows = (current, previous)
+    valid = [[r for r in side if request_outcome(r) == "ok"] for side in rows]
+    # The full request mix already passed the baseline work check.
+    answers_match = all(len(ok) == len(side) for ok, side in zip(valid, rows)) or _same_samples(*valid)
+    lengths_match = all(obs["counts"]["completed"] == obs["counts"]["recorded"] for obs in (a, b))
+    if not lengths_match:
+        lengths_match = _same_samples(*([r for r in side if r.status == "completed"] for side in rows))
+    if not answers_match:
+        warnings.append("The valid responses cover different work. Timing and correctness differences "
+                        "are unavailable for the point and affected groups.")
+    if not lengths_match:
+        warnings.append("Completed requests cover different work. Answer length differences are unavailable.")
+    if any(obs["coverage"]["output_tokens_known"] != obs["counts"]["completed"] for obs in (a, b)):
+        lengths_match = False
+        warnings.append("Missing output token counts prevent comparing answer lengths.")
+
+    groups = {group["shape"]: group for group in b["groups"]}
+    changes = {}
+    for group in a["groups"]:
+        shape = group["shape"]
+        samples = [[r for r in rows if r.load_point["shape"] == shape] for rows in valid]
+        comparable = answers_match or _same_samples(*samples)
+        changes[shape] = _deltas(group, groups[shape], comparable_answers=comparable)
+        if comparable and any(r.traffic_rate_rps is not None for side in samples for r in side):
+            scope = f" for {load_shape_label(shape)}" if len(groups) > 1 and shape in SHAPES else ""
+            warnings.extend(_scheduled_work_warnings(samples, threshold, scope))
+    return dict(deltas=_deltas(a, b, comparable_answers=answers_match), group_deltas=changes,
+                repeatability=_repeatability(a, b, comparable_lengths=lengths_match))
+
+
 def _compare_pair(order, a, b, target, point_id):
     a_side, a_report, a_issues = a
     b_side, b_report, b_issues = b
@@ -416,9 +504,9 @@ def _compare_pair(order, a, b, target, point_id):
         if a_obs.get("criteria") != b_obs.get("criteria"):
             reasons.append("The selected Load acceptance criteria differ.")
         try:
-            headers_a, probes_a, traffic_a = _same_endpoint_traffic(
+            headers_a, probes_a, traffic_a, overlaps_a = _same_endpoint_traffic(
                 a_report, config_a, target, point_id, a_obs["window"])
-            headers_b, probes_b, traffic_b = _same_endpoint_traffic(
+            headers_b, probes_b, traffic_b, overlaps_b = _same_endpoint_traffic(
                 b_report, config_b, target, point_id, b_obs["window"])
             same_traffic = _traffic_matches(traffic_a, traffic_b)
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -429,6 +517,8 @@ def _compare_pair(order, a, b, target, point_id):
                 reasons.append("Inference header bindings differ for the selected target.")
             elif not same_traffic:
                 reasons.append("Traffic at the selected endpoint differs before or during the Load window.")
+            elif overlaps_a != overlaps_b:
+                reasons.append("The share of measured requests that overlap competing traffic differs.")
             elif probes_a != probes_b:
                 reasons.append("Inference preflight traffic at the selected endpoint differs.")
     if (config_a.get("restart_target") == target) != (config_b.get("restart_target") == target):
@@ -448,12 +538,18 @@ def _compare_pair(order, a, b, target, point_id):
     if reasons:
         return pair
 
-    a_groups, b_groups = ({group["shape"]: group for group in obs["groups"]} for obs in (a_obs, b_obs))
-    if a_groups.keys() != b_groups.keys():
+    a_shapes, b_shapes = ({group["shape"] for group in obs["groups"]} for obs in (a_obs, b_obs))
+    if a_shapes != b_shapes:
         reasons.append("The selected Load result groups differ.")
         return pair
-    pair.update(status="matched", deltas=_deltas(a_obs, b_obs), repeatability=_repeatability(a_obs, b_obs),
-                group_deltas={shape: _deltas(group, b_groups[shape]) for shape, group in a_groups.items()})
+    try:
+        differences = _sample_differences(
+            a_obs, b_obs, _load_records(a_report, target, point_id), _load_records(b_report, target, point_id),
+            float(config_b.get("limits", {}).get("regression_percent", 20)), warnings)
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        reasons.append("Saved Load samples could not be compared.")
+        return pair
+    pair.update(status="matched", **differences)
     return pair
 
 
