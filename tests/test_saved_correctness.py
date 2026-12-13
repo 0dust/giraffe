@@ -180,6 +180,17 @@ def test_saved_correctness_rejects_active_pack(saved_run):
         recheck(saved, .9)
 
 
+def test_saved_correctness_rejects_forbidden_text_custom_fixtures(saved_run, tmp_path):
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps([{"fixture_id": "inject", "scorer": "none", "must_not_contain": ["1"],
+                                 "messages": [{"role": "user", "content": "Count to two."}]}]))
+    live, saved, _ = saved_run(configuration=config(checks=["correctness"], custom_fixtures=str(path)))
+    assert check(live, "correctness").status == "fail"
+    assert any(r.forbidden_matches == ["1"] for r in saved.requests)
+    with pytest.raises(ValueError, match="Custom fixtures and request packs are unsupported"):
+        recheck(saved, 0)
+
+
 @pytest.mark.parametrize("cause", ["memory", "abort", "preparation", "client", "restart"])
 @pytest.mark.parametrize("wrong", [0, 1])
 def test_saved_correctness_keeps_late_blockers(saved_run, monkeypatch, cause, wrong):

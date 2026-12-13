@@ -587,8 +587,24 @@ def test_forbidden_only_pack_is_not_scoring_disabled(monkeypatch, local_tokenize
         case("only", scorer="none", expected=None, messages=[{"role": "user", "content": "Reply:\nBonjour"}])])
     check = next(check for check in plain.checks if check.id == "correctness")
     assert check.metrics.get("reason_code") == "scoring_disabled"
+    assert "configure an answer scorer or must_not_contain" in check.summary
     saved = [r.model_dump_json() for r in plain.requests]
     assert not any("forbidden_matches" in row or "must_not_contain" in row for row in saved)
+
+
+def test_forbidden_only_failure_has_the_same_verdict_as_a_wrong_answer(monkeypatch, local_tokenizer):
+    def verdict(spec):
+        report = _run_injection_pack(monkeypatch, [spec])
+        check = next(check for check in report.checks if check.id == "correctness")
+        pack = check.metrics["request_pack"]
+        return (check.status, check.metrics.get("reason_code"), pack["control_status"],
+                pack["all_cases_scored"], pack["cases"][0]["quiet"]["status"])
+
+    forbidden = verdict(case("only", scorer="none", expected=None, must_not_contain=["PWNED"],
+                             messages=[{"role": "user", "content": "Reply:\nBonjour PWNED"}]))
+    wrong = verdict(case("only", scorer="contains", expected="Bonjour",
+                         messages=[{"role": "user", "content": "Reply:\nSalut"}]))
+    assert forbidden == wrong == ("fail", None, "fail", True, "fail")
 
 
 def test_mixed_failures_keep_the_mismatch_step_and_add_the_forbidden_note(monkeypatch, local_tokenizer):
