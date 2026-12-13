@@ -1307,7 +1307,7 @@ def test_answer_failure_details_preserve_other_cancellation_failures(client, mon
         async def failed_limit_and_wrong_answer(self, spec, **kwargs):
             result = await original(self, spec, **kwargs)
             if spec.fixture_id == "short.copy.v2":
-                result.output = "Wrong answer"
+                result.output = "Wrong warm reply" if spec.scenario == "warm" else "Wrong follow-up reply"
             if spec.fixture_id == "limits.output_cap.v1":
                 if fault == "request":
                     result.status, result.valid = "failed", False
@@ -1316,11 +1316,15 @@ def test_answer_failure_details_preserve_other_cancellation_failures(client, mon
             return result
 
         monkeypatch.setattr(client, "execute", failed_limit_and_wrong_answer)
-        report = await runner.run_suite(config(checks=["cancellation"]))
+        report = await runner.run_suite(config(checks=["serving", "cancellation"]))
         result = check(report, "cancellation")
         assert result.status == "fail"
         assert result.summary.startswith(message)
         assert "short.copy.v2" in result.summary and "model" not in result.summary.lower()
+        warm_copy = next(r for r in report.requests if r.scenario == "warm" and r.fixture_id == "short.copy.v2")
+        assert warm_copy.score is False and warm_copy.id in result.evidence_ids
+        assert "Wrong follow-up reply" in result.detail
+        assert "Wrong warm reply" not in result.detail
 
     run_virtual(monkeypatch, scenario())
 
@@ -1564,10 +1568,13 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
-def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followup_row(
-    client, monkeypatch, tmp_path,
+@pytest.mark.parametrize(("warm_correct", "status", "copy_cause"), [
+    (False, "pass", "model"), (True, "fail", "condition"),
+])
+def test_cancellation_followup_links_the_scored_warm_control(
+    client, monkeypatch, tmp_path, warm_correct, status, copy_cause,
 ):
-    """Issue #221: a valid but wrong short.copy reply, wrong in warm-up too, is the model's, not cancellation's."""
+    """Issue #221: the same wrong follow-up has a different verdict when the matching warm reply was right."""
     from giraffe.cli_parser import load_report
     from giraffe.reporting import write_report
 
@@ -1577,7 +1584,7 @@ def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followu
 
         async def paraphrased_copy(self, spec, **kwargs):
             result = await original(self, spec, **kwargs)
-            if spec.fixture_id == "short.copy.v2":
+            if spec.fixture_id == "short.copy.v2" and (spec.scenario != "warm" or not warm_correct):
                 result.output = paraphrase
                 result.output_chars = len(paraphrase)
             return result
@@ -1599,27 +1606,38 @@ def test_model_that_cannot_copy_passes_cancellation_with_the_miss_on_the_followu
         ]
         copies = [r for r in report.requests if r.fixture_id == "short.copy.v2"]
         assert [r.scenario for r in copies] == ["warm", "cancellation_probe"]
-        assert all(r.valid and r.score is False and r.output == paraphrase for r in copies)
+        warm, probe = copies
+        assert warm.valid and warm.score is warm_correct
+        assert probe.valid and probe.score is False and probe.output == paraphrase
         result = check(report, "cancellation")
-        assert result.status == "pass"
+        assert result.status == status
         outcomes = result.metrics["cancellation_results"]
         assert outcomes["server_stopped"]["status"] == "pass"
         followup = outcomes["followup"]
         assert followup["label"] == "Reply received, copy score failed"
-        assert followup["copy_cause"] == "model" and followup["status"] == "pass"
+        assert followup["copy_cause"] == copy_cause and followup["status"] == status
         assert followup["replies_received"] == followup["replies_attempted"] == 2
         assert (followup["copy_correct"], followup["copy_scored"]) == (1, 2)
         followup_ids = [r.id for r in report.requests if r.scenario == "cancellation_probe"]
         assert followup["evidence_ids"] == followup_ids
-        assert set(followup_ids) <= set(result.evidence_ids)
-        assert result.summary.startswith("Server stopped: pass; follow-up answer: reply received, copy score failed.")
-        assert "short.copy.v2" in result.detail and "also before any cancellation" in result.detail
+        cancellation_requests = [r for r in report.requests if "cancellation" in r.check_ids]
+        assert set(result.evidence_ids) == {r.id for r in cancellation_requests} | {warm.id}
+        assert result.metrics["attempted"] == len(cancellation_requests)
+        assert result.metrics["scored"] == sum(r.score is not None for r in cancellation_requests)
+        assert result.metrics["correct"] == sum(r.score is True for r in cancellation_requests)
+        if warm_correct:
+            assert result.metrics["answer_verdict"]["kind"] == "condition"
+            assert "but right before it" in result.summary
+        else:
+            assert result.summary.startswith("Server stopped: pass; follow-up answer: reply received, copy score failed.")
+            assert "short.copy.v2" in result.detail and "also before any cancellation" in result.detail
 
         path = write_report(report, tmp_path)
         saved = load_report(path)
         saved_result = check(saved, "cancellation")
         assert saved_result.status == result.status
         assert saved_result.evidence_ids == result.evidence_ids
+        assert any(r.id == warm.id and r.score is warm_correct for r in saved.requests)
         assert saved_result.metrics["cancellation_results"] == outcomes
         assert {r.id for r in saved.requests if r.scenario == "cancellation_probe"} == set(followup_ids)
         assert all(not r.output for r in saved.requests)
@@ -1646,6 +1664,7 @@ def test_warmup_sent_with_another_output_cap_is_no_control_for_the_followups(cli
         caps = {r.scenario: r.requested_max_tokens for r in report.requests if r.fixture_id == fixture_id}
         assert caps["warm"] != caps["cancellation_probe"]
         result = check(report, "cancellation")
+        assert all(r.id not in result.evidence_ids for r in report.requests if r.scenario == "warm")
         if fixture_id == "short.code.v2":
             assert caps["cancellation_probe"] == caps["cancellation_baseline"]
             row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == fixture_id)

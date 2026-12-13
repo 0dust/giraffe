@@ -1440,6 +1440,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             records = first_answer_records(all_records)
         else:
             records = ordinary_check_records(ordinary, check_id)
+        evidence_ids = [r.id for r in records]
         metrics = _stats(records, separate_rate_limits=check_id == "serving")
         status, summary = "pass", "Observed requests met configured checks."
         caveat = detail = None
@@ -1522,7 +1523,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         elif check_id == "cancellation":
             from .stress_evaluation import evaluate_cancellation
             options = run.config.effective_check("cancellation")
-            status, summary, metrics = evaluate_cancellation(
+            status, summary, metrics, warm_evidence_ids = evaluate_cancellation(
                 records,
                 [r for r in all_records if r.scenario == "client_cancel"],
                 [r for r in all_records if r.scenario == "client_deadline"],
@@ -1534,6 +1535,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 warm=warm, planned=options["samples"],
                 interrupted=bool(run.reason and check_id in run.unfinished[target.name]),
             )
+            evidence_ids = list(dict.fromkeys([*evidence_ids, *warm_evidence_ids]))
         elif check_id == "recovery":
             from .stress_evaluation import evaluate_recovery
             status, summary, metrics = evaluate_recovery(
@@ -1581,7 +1583,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         result.append(CheckResult(id=check_id, target=target.name, title=title, status=status,
                                   required=not optional and check_id in config.checks,
                                   summary=summary, caveat=caveat, detail=detail, metrics=metrics,
-                                  evidence_ids=[r.id for r in records]))
+                                  evidence_ids=evidence_ids))
     from giraffe.workloads import results
     workload_results = results(run, target, _stats, _timing_violations, _missing_timing)
     for check in workload_results:
@@ -1618,6 +1620,9 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             check.finding_summary = prefix + check.summary
         evidence = set(check.evidence_ids)
         records = [r for r in all_records if r.id in evidence]
+        if check.id == "cancellation":
+            # Warm evidence explains answer attribution. Guidance uses only cancellation's own requests.
+            records = [r for r in records if check.id in r.check_ids]
         interrupted = (check.id in run.unfinished[target.name] and check.status == "inconclusive"
                        and check.metrics.get("reason_code") in {"unfinished", "cancelled", "run_stopped",
                                                                "budget_limited", "time_limited"})

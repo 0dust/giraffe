@@ -39,8 +39,10 @@ def answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> 
             for fixture in sorted(failed)]
 
 
-def _cancellation_answer_failures(records: list[RequestRecord], warm: list[RequestRecord]) -> list[dict]:
-    """Compare completed, scored cancellation answers with like-for-like controls."""
+def _cancellation_answer_failures(
+    records: list[RequestRecord], warm: list[RequestRecord],
+) -> tuple[list[dict], list[RequestRecord]]:
+    """Compare completed, scored cancellation answers and retain the selected controls."""
     answered = [r for r in records
                 if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
                 and request_outcome(r) == "ok"]
@@ -53,7 +55,7 @@ def _cancellation_answer_failures(records: list[RequestRecord], warm: list[Reque
     control = [r for r in [*warm, *answered] if r.scenario in CONTROL_SCENARIOS
                and request_outcome(r) == "ok"
                and keys.get(r.fixture_id, {(r.requested_max_tokens, r.stream)}) == {(r.requested_max_tokens, r.stream)}]
-    return answer_failures(answered, control)
+    return answer_failures(answered, control), control
 
 
 _FOLLOWUP_BUDGET = "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."
@@ -146,6 +148,7 @@ def _followup_facts(records: list[RequestRecord], failures: list[dict], backend:
     # Losing the first probe locally also prevents a delay comparison. A missing baseline is independent.
     preparation_only = "not_dispatched" in facts and explained and facts.keys() <= {"not_dispatched", "no_compare", "other_miss"}
     return {"facts": facts, "preparation_only": preparation_only,
+            "attributed_fixtures": {row["fixture_id"] for row in caused + other},
             "delay": {"baseline_first_output_ms": before, "followup_first_output_ms": after,
                       "threshold_ms": threshold, "delayed": delayed},
             "replies_received": sum(outcome in {"ok", "budget_exhausted"} for outcome in outcomes.values()),
@@ -221,7 +224,7 @@ def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream
     failed_limits = [r.id for r in records if r.scenario == "limits"
                      and request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
     # Every follow-up-driven cause below reads these facts, the same ones the Follow-up answer row shows.
-    failures = _cancellation_answer_failures(records, warm)
+    failures, answer_controls = _cancellation_answer_failures(records, warm)
     found = _followup_facts(records, failures, backend, planned, stream)
     facts = found["facts"]
     metrics["followup_delay"] = found["delay"]
@@ -295,9 +298,13 @@ def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream
     if status == "pass" and "client_unsent" in facts:
         status, summary = "inconclusive", _sentence(facts["client_unsent"][1])
         metrics["reason_code"] = "unfinished"
+    attributed_fixtures = found["attributed_fixtures"]
     if status == "fail" and failures:
         metrics["answer_failures"] = failures
-    return status, summary, metrics
+        attributed_fixtures = {row["fixture_id"] for row in failures}
+    warm_evidence_ids = [r.id for r in answer_controls if r.scenario == "warm"
+                         and r.score is not None and r.fixture_id in attributed_fixtures]
+    return status, summary, metrics, warm_evidence_ids
 
 
 def evaluate_recovery(records, base_metrics, config, quality, *, sustained_budget,
