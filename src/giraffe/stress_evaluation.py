@@ -5,17 +5,93 @@ from __future__ import annotations
 import re
 
 from . import cancellation_results as sections_of
+from . import reason_codes as rc
 from . import states
 from .backend_cancellation import backend_summary, server_stop_result
-from .check_verdicts import recovery_pass
+from .check_verdicts import (
+    CONTROL_SCENARIOS,
+    answer_attribution,
+    answer_failures,
+    answer_verdict,
+    misses,
+    recovery_pass,
+)
 from .fixtures import reasoning_budget
+from .models import Reason, RequestRecord
 from .request_outcome import request_outcome
 from .stats import cannot_meet_correctness, request_stats
-from .timing import missing_timing, qualified_violations
+from .timing import missing_timing, qualified_violations, timing_violations
+
+
+def _window_phase(records: list[RequestRecord]) -> str | None:
+    """The common window for the evidence behind one reason."""
+    phases = set()
+    for record in records:
+        if record.scenario not in rc.ANSWER_WINDOWS:
+            rc._violation(f"Scenario {record.scenario!r} has no answer window")
+            return None
+        phases.add(rc.ANSWER_WINDOWS[record.scenario])
+    if not phases:
+        rc._violation("A window phase was asked for a reason with no records behind it")
+    return phases.pop() if len(phases) == 1 else None
+
+
+def _problem_reason(code: str, records: list[RequestRecord]) -> Reason:
+    phase = _window_phase(records)
+    return (rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code, phase=phase) if phase
+            else rc.mapped_reason(rc.ANSWER_PROBLEM_REASONS, code))
+
+
+def _finish(check_id, records, warm, status, summary, metrics, why, *, answer_failed,
+            answer_summary, limits=None, saturated=False):
+    mechanism = {"status": status, "summary": summary, "cause": metrics["mechanism_cause"]}
+    mechanism_why = why
+    if answer_failed and status != "fail":
+        status, summary, why = "fail", answer_summary, [rc.reason("correctness_below_limit")]
+
+    detail = None
+    if status == "fail":
+        # Interrupted requests are never graded. Warm-up and baseline are the controls.
+        exhausted = set(metrics.get("reasoning_budget_request_ids", ()))
+        answered = [r for r in records if r.id not in exhausted
+                    and r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}]
+        control = [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS]
+        failures = answer_failures(answered, control)
+        if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
+            failures = []
+        if failures:
+            problems = {}
+            if mechanism["status"] != "fail":
+                if errors := [r for r in answered if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]:
+                    problems["request_errors"] = errors
+                if check_id == "recovery" and not saturated and (slow := timing_violations(answered, limits)):
+                    slow_ids = set(slow)
+                    problems["timing_exceeded"] = [r for r in answered if r.id in slow_ids]
+            problem_codes = list(problems)
+            kind = answer_attribution(failures, mechanism, problem_codes)
+            metrics.update(answer_failures=failures, answer_misses=misses(answered),
+                           answer_verdict={"kind": kind, "mechanism": mechanism, "problems": problem_codes})
+            summary, parts = answer_verdict(check_id, kind, failures, answered, metrics, limits,
+                                            mechanism, problem_codes)
+            detail = "\n".join(parts)
+            phase = _window_phase([r for r in answered if r.score is False])
+            answer = (rc.reason("correctness_below_limit", answer_kind=kind, phase=phase) if phase
+                      else rc.reason("correctness_below_limit", answer_kind=kind))
+
+            if kind != "mechanism":
+                why = [answer, *mechanism_why]
+            elif mechanism["status"] == "fail":
+                why = [*mechanism_why, answer]
+            elif mechanism["status"] != "pass":
+                why = [answer, *mechanism_why]
+            else:
+                why = [*(_problem_reason(code, behind) for code, behind in problems.items()), answer]
+
+    return status, summary, metrics, detail, why
 
 
 def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream,
-                          cancel_after_chunks, planned_samples, backend, deadline_probe_ms):
+                          cancel_after_chunks, planned_samples, backend, deadline_probe_ms, warm):
     metrics = dict(base_metrics)
     probes = [r for r in records if r.scenario == "cancellation_probe"]
     baseline = next((r for r in records if r.scenario == "cancellation_baseline"), None)
@@ -40,7 +116,8 @@ def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream
         cap_bound[r.id] > r.requested_max_tokens if cap_usage[r.id] is None else
         cap_usage[r.id] > r.requested_max_tokens or (r.finish_reason == "length"
                                                       and cap_usage[r.id] != r.requested_max_tokens))]
-    unverified_caps = [r.id for r in caps if cap_usage[r.id] is None and r.id not in bad_caps
+    bad_cap_ids = set(bad_caps)
+    unverified_caps = [r.id for r in caps if cap_usage[r.id] is None and r.id not in bad_cap_ids
                        and (r.finish_reason != "length" or not cap_bound[r.id])]
     controls = [r for r in records if r.fixture_id.startswith("limits.stop_control")]
     stops = [r for r in records if r.fixture_id.startswith("limits.stop.")]
@@ -81,16 +158,15 @@ def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream
     if sections["output_limits"]["status"] == "fail" or sections["followup"]["status"] == "fail":
         metrics["output_cap_violations"] = bad_caps
         metrics["failed_limit_requests"] = failed_limits
-    status, summary, cause = sections_of.cancellation_verdict(sections, metrics, stream)
+    status, summary, cause, why = sections_of.cancellation_verdict(sections, metrics, stream)
     metrics["mechanism_cause"] = cause
-    if sections["answer"]["status"] == "fail" and status != "fail" and stream:
-        metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
-        status, summary = "fail", "Answers after client cancellation failed their fixtures."
-    return status, summary, metrics
+    return _finish("cancellation", records, warm, status, summary, metrics, why,
+                   answer_failed=sections["answer"]["status"] == "fail" and stream,
+                   answer_summary="Answers after client cancellation failed their fixtures.")
 
 
 def evaluate_recovery(records, base_metrics, config, quality, *, sustained_budget,
-                      sustained_completion, sustained_complete):
+                      sustained_completion, sustained_complete, warm):
     metrics = dict(base_metrics)
     limits = config.limits
     saturated = quality["status"] == "client_delayed"
@@ -135,6 +211,7 @@ def evaluate_recovery(records, base_metrics, config, quality, *, sustained_budge
     # Judge recovery itself without the answers; wrong answers are attributed separately.
     answers_wrong = cannot_meet_correctness(metrics, limits.min_correctness)
     cause = None
+    why: list[Reason] = []
     if ((after["error_rate"] is not None and after["error_rate"] > limits.max_error_rate)
             or (sustained_error_rate is not None and sustained_error_rate > limits.max_error_rate)
             or (baseline_error_rate is not None and baseline_error_rate > limits.max_error_rate)
@@ -150,31 +227,45 @@ def evaluate_recovery(records, base_metrics, config, quality, *, sustained_budge
              "recovery requests after sustained traffic exceeded a timing limit")) if present]
         cause = facts[0][0]
         status, summary = "fail", "Recovery after load failed: " + "; ".join(text for _, text in facts) + "."
+        why = [rc.mapped_reason(rc.RECOVERY_FACT_REASONS, code) for code, _ in facts]
     elif metrics["reasoning_budget_exhausted"]:
         status, summary, cause = "inconclusive", "Reasoning exhausted the output budget before an answer; recovery is unverified.", "reasoning_budget"
+        phase = _window_phase([r for r in records if request_outcome(r) == "budget_exhausted"])
+        count = metrics["reasoning_budget_exhausted"]
+        why = [rc.reason("reasoning_budget_exhausted", count=count, phase=phase) if phase
+               else rc.reason("reasoning_budget_exhausted", count=count)]
     elif metrics["cancelled"]:
         status, summary, cause = "inconclusive", "Sustained or recovery requests were cancelled by the run deadline or a stop; recovery was not fully observed.", "unfinished"
         metrics["reason_code"] = "cancelled"
+        phase = _window_phase([r for r in records if request_outcome(r) == "cancelled"])
+        why = [rc.reason("cancelled", cancelled=metrics["cancelled"], phase=phase) if phase
+               else rc.reason("cancelled", cancelled=metrics["cancelled"])]
     elif accuracy is None or metrics["unscored_completions"]:
         status, summary, cause = "inconclusive", "Some baseline, sustained or recovery answers lack a local correctness score.", "unscored_answers"
+        why = [rc.reason("missing_judgments", scored=metrics["scored"], unscored=metrics["unscored_completions"])]
     elif saturated and any((limits.first_output_ms, limits.latency_ms, limits.stream_gap_ms,
                                 limits.min_output_tokens_per_second, limits.recovery_max_ratio)):
         status, summary, cause = "inconclusive", "Client scheduling delay prevents attributing sustained and recovery timing to the endpoint.", "client_delayed"
         metrics["reason_code"] = "client_delayed"
-    elif missing_timing(probes, limits):
-        metrics["missing_timing_metrics"] = missing_timing(probes, limits)
+        why = [rc.reason("client_delayed")]
+    elif missing := missing_timing(probes, limits):
+        metrics["missing_timing_metrics"] = missing
         status, summary, cause = "inconclusive", "Configured recovery limits cannot be checked with available timing or token measurements.", "missing_timing"
+        why = [rc.reason("missing_timing", missing_metrics=missing, phase="recovery")]
     elif (not sustained_complete or metrics["sustained"]["completed"] < limits.min_samples
           or after["completed"] < config.samples
           or before["completed"] < config.samples):
         status, summary, cause = "inconclusive", "Sustained duration or light-load recovery was not fully observed.", "unfinished"
         metrics["reason_code"] = "unfinished"
+        why = [rc.reason("sustained_not_fully_observed",
+                         sustained_completed=metrics["sustained"]["completed"], min_samples=limits.min_samples,
+                         recovery_completed=after["completed"], baseline_completed=before["completed"])]
     elif limits.recovery_max_ratio is not None and (latency_ratio is None or first_ratio is None):
         status, summary, cause = "inconclusive", "Recovery ratio requires matching latency and first-output baseline evidence.", "ratio_evidence"
+        why = [rc.reason("recovery_ratio_evidence_missing")]
     else:
         summary, cause = recovery_pass(metrics, limits, config), None
     metrics["mechanism_cause"] = cause
-    if answers_wrong and status != "fail":
-        metrics["mechanism"] = {"status": status, "summary": summary, "cause": cause}
-        status, summary = "fail", "Repeated traffic or light-load recovery failed correctness or configured limits."
-    return status, summary, metrics
+    return _finish("recovery", records, warm, status, summary, metrics, why,
+                   answer_failed=answers_wrong, limits=limits, saturated=saturated,
+                   answer_summary="Repeated traffic or light-load recovery failed correctness or configured limits.")

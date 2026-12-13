@@ -6,11 +6,12 @@ section can never contradict the overall verdict.
 """
 from __future__ import annotations
 
+from . import reason_codes as rc, states
 from .backend_cancellation import (PROBE_PRECEDENCE, REPLY_FINISHED, followup_issue, followup_state,
-                                   reply_finished, request_sent)
+                                   reply_finished, request_sent, server_stop_reason)
 from .check_verdicts import cancellation_pass
+from .models import Reason
 from .request_outcome import request_outcome
-from . import states
 
 ORDER = ("client_cancelled", "output_limits", "followup", "server_stopped", "answer")
 NOT_EXERCISED = "Client disconnect or follow-up inference could not be exercised."
@@ -72,7 +73,7 @@ def output_limits(*, caps: list, bad_caps: list, unverified_caps: list, failed_l
                          {"status": "inconclusive", "reason": "stop_unverified",
                           "summary": "Server stop enforcement lacks a matching full-output control or stop finish reason."})
     if unverified_caps:
-        return result | {"status": "inconclusive", "reason": "usage_missing",
+        return result | {"status": "inconclusive", "reason": "usage_missing", "unverified": len(unverified_caps),
                          "summary": "Output token usage or a usable token bound is missing; output cap compliance is unverified."}
     if not caps:
         return result | {"status": "inconclusive", "reason": "cap_not_run",
@@ -149,35 +150,55 @@ def answer(records: list, budget: set) -> dict:
             "attempted": len(answers), "evidence_ids": [r.id for r in answers]}
 
 
-def cancellation_verdict(sections: dict, metrics: dict, stream: bool) -> tuple[str, str, str | None]:
-    """(status, summary, cause) of the cancellation mechanism, read only from ``sections``.
+def cancellation_verdict(sections: dict, metrics: dict, stream: bool) -> tuple[str, str, str | None, list[Reason]]:
+    """Return the mechanism verdict and its typed reasons in the same order as the findings.
 
-    Fail when any section fails; otherwise the first section that is not a pass, in the order a
-    user can act on it, makes it inconclusive. A failed answer section leaves the mechanism's own
-    status; the caller reports wrong answers over it.
+    The caller independently attributes wrong answers over this result.
     """
     client, limits, after, server, answered = (sections[key] for key in ORDER)
     facts = ([("server_failed", "the server kept generating a cancelled request")] if server["status"] == "fail" else []) + (
         limits.get("facts", []) + after.get("facts", []))
     if facts:
-        status, summary, cause = "fail", "Cancellation failed: " + "; ".join(text for _, text in facts) + ".", facts[0][0]
-    elif client["status"] != "pass" or after["reason"] == "not_run":
+        summary = "Cancellation failed: " + "; ".join(text for _, text in facts) + "."
+        return "fail", summary, facts[0][0], [
+            rc.mapped_reason(rc.CANCELLATION_FACT_REASONS, code) for code, _ in facts]
+    # Genuine server, limit or follow-up failures still count without streaming.
+    if not stream:
+        return "inconclusive", "client cancellation requires streaming", "no_stream", [rc.reason("no_stream")]
+    if client["status"] != "pass" or after["reason"] == "not_run":
+        unexercised = [part for absent, part in (
+            (client["status"] != "pass", "client_disconnect"), (after["reason"] == "not_run", "followup")) if absent]
         finished = client["reason"].startswith("reply_finished_")
-        status, summary = "inconclusive", REPLY_FINISHED if finished else NOT_EXERCISED
+        summary = REPLY_FINISHED if finished else NOT_EXERCISED
         cause = client["reason"] if finished else "not_exercised"
-    elif after["reason"] == "reasoning_budget":
-        status, summary, cause = "inconclusive", after["summary"], after["reason"]
-    elif limits["status"] != "pass":
-        status, summary, cause = "inconclusive", limits["summary"], limits["reason"]
-    elif after["status"] != "pass":
-        status, summary, cause = "inconclusive", after["summary"], after["reason"]
-    elif server["status"] != "pass":
-        status, summary, cause = "inconclusive", cancellation_pass(metrics, server), "server_" + server["reason"]
-    elif answered["status"] == "inconclusive":
-        status, summary, cause = "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers"
-    else:
-        status, summary, cause = "pass", cancellation_pass(metrics, server), None
-    # Without streaming nothing could be cancelled, but a failed output limit or follow-up still fails.
-    if not stream and status != "fail":
-        status, summary, cause = "inconclusive", "client cancellation requires streaming", "no_stream"
-    return status, summary, cause
+        return "inconclusive", summary, cause, [rc.reason("client_disconnect_not_exercised", unexercised=unexercised)]
+    if after["reason"] == "reasoning_budget":
+        return "inconclusive", after["summary"], after["reason"], [
+            rc.reason("reasoning_budget_exhausted", fixture=after.get("backend_stage", "followup"))]
+    if limits["status"] != "pass":
+        if limits["reason"] == "reasoning_budget":
+            why = rc.reason("reasoning_budget_exhausted", fixture="stop")
+        elif limits["reason"] == "usage_missing":
+            why = rc.reason("usage_missing", count=limits["unverified"])
+        elif limits["reason"] == "cap_not_run":
+            why = rc.reason("cap_not_run")
+        else:
+            why = rc.reason("stop_unverified")
+        return "inconclusive", limits["summary"], limits["reason"], [why]
+    if after["status"] != "pass":
+        if after["reason"] == "followup_delayed":
+            timing = metrics["followup_delay"]
+            why = rc.reason("followup_delayed", baseline_ms=timing["baseline_first_output_ms"],
+                            followup_ms=timing["followup_first_output_ms"], threshold_ms=timing["threshold_ms"])
+        elif after["reason"] == "followup_not_run":
+            why = rc.reason("followup_not_run")
+        else:
+            why = rc.reason("no_baseline_compare")
+        return "inconclusive", after["summary"], after["reason"], [why]
+    if answered["status"] == "inconclusive":
+        why = rc.reason("missing_judgments", scored=answered["scored"], attempted=answered["attempted"])
+        return "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers", [why]
+    if server["status"] != "pass":
+        why = server_stop_reason(metrics["backend_cancellation"], server)
+        return "inconclusive", cancellation_pass(metrics, server), "server_" + server["reason"], rc.lead(why, [])
+    return "pass", cancellation_pass(metrics, server), None, []

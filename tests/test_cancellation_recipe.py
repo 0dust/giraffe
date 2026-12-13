@@ -10,6 +10,7 @@ from giraffe.conditions import planned_conditions
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
 from giraffe.runner import run_suite
+from tests.reasons import assert_reasons
 from tests.sim_endpoint import SimEndpoint
 from tests.virtual_clock import run_virtual
 
@@ -98,6 +99,8 @@ def test_tight_budget_cuts_cancellation_at_the_same_request(monkeypatch):
         ("client_cancel", "limits.client_cancel.v1"), ("cancellation_probe", "short.code.v2")]
     check = next(check for check in report.checks if check.id == "cancellation")
     assert (check.status, check.metrics.get("reason_code")) == ("inconclusive", "unfinished")
+    assert_reasons(check, "budget_limited", minimum=check.remediation["minimum"],
+                   sentence="Request budget reached before this check finished.")
 
     followup = check.metrics["cancellation_results"]["followup"]
     assert (followup["status"], followup["attempted"], followup["completed"], followup["not_run"]) == ("inconclusive", 1, 1, 1)
@@ -140,6 +143,9 @@ def test_trace_budget_suggestion_covers_both_probes_and_followups(tmp_path, monk
     report = run_virtual(monkeypatch, run_suite(config))
     assert plan["planned_total"] == len(report.requests) == 12
     assert report.overall == "pass"
+    check = next(check for check in report.checks if check.id == "cancellation")
+    assert check.status == "pass" and not check.reasons
+    assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
 
 
 @pytest.mark.parametrize("ollama_first,required", [(True, 27), (False, 28)])

@@ -7,16 +7,17 @@ import math
 import re
 from urllib.parse import urlsplit
 
-from giraffe import clock
+from giraffe import clock, reason_codes as rc
 from giraffe.cancellation_recipe import server_request_bound
-from giraffe.models import RequestRecord
+from giraffe.models import Reason, RequestRecord
 from giraffe.ollama_cancellation import ISOLATION_PREREQUISITE, isolation_declared
 from giraffe.request_outcome import request_outcome
-from giraffe.sglang_traces import TraceTail
+from giraffe.sglang_traces import TraceTail, TraceUnusable
 from giraffe.states import REQUEST_OUTCOME_ERRORS
 
 CHECK = "cancellation"
 SUPPORTED_RUNTIMES = {"sglang", "vllm", "ollama"}
+KNOWN_UNSUPPORTED_RUNTIMES = {"llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mlx-lm"}
 REPLY_FINISHED = "Reply finished before cancellation could be exercised."
 # Why server stop stayed inconclusive, most specific first: the first code any probe
 # carries names the server-stop result.
@@ -98,6 +99,50 @@ def server_stop_result(backend: dict) -> dict:
     # The first probe carrying the reason says what it observed (e.g. how long its trace wait ran).
     summary = next((item["summary"] for item in verdicts if item["status"] != "pass" and item["reason"] == reason), None)
     return result | {"reason": reason, "summary": summary or _summary(reason, backend)}
+
+
+def server_stop_reason(backend: dict, server: dict) -> Reason | None:
+    """The check's verdict reason when its server-stop section determines the result."""
+    if server["status"] == "pass":
+        return None
+    if server["status"] == "fail":
+        return rc.reason("server_stop_failed")
+    code, runtime = server["reason"], server.get("runtime")
+    if code == "no_stream":
+        return rc.reason("no_stream")
+    if code == "no_trace_configured":
+        return rc.reason("backend_unverified", backend_cause="trace_not_configured")
+    if code == "runtime_undeclared":
+        return rc.reason("backend_unverified", backend_cause="runtime_unconfirmed")
+    if code == "runtime_unsupported":
+        if runtime in KNOWN_UNSUPPORTED_RUNTIMES:
+            return rc.reason("backend_unverified", backend_cause="runtime_unsupported", runtime=runtime)
+        return rc.reason("backend_unverified", backend_cause="runtime_unrecognized")
+    if code == "remote_target":
+        if runtime in SUPPORTED_RUNTIMES:
+            return rc.reason("backend_unverified", backend_cause="target_not_same_host", runtime=runtime)
+        return rc.reason("backend_unverified", backend_cause="target_not_same_host")
+    if code == "not_run" or not backend:
+        return rc.reason("backend_unverified", backend_cause="verification_interrupted")
+    if backend.get("reason") in {"trace_prerequisite", "trace_unavailable"}:
+        cause = backend.get("backend_cause")
+        if cause == "unmapped_cause":
+            return rc.reason("unmapped_cause")
+        return rc.reason("backend_unverified", backend_cause=cause)
+    if code == "capacity_only":
+        return rc.reason("backend_unverified", backend_cause="capacity_release_only")
+    probes = backend.get("probes", [])
+    if backend.get("interrupted") != "trace_unavailable" and (
+            len(probes) < backend.get("planned", 0)
+            or any("interrupted_by" in probe or probe.get("trace_wait", {}).get("ended") in {"stopped", "run_deadline"}
+                   for probe in probes)):
+        return rc.reason("backend_unverified", backend_cause="probes_incomplete")
+    if code in {"natural_completion_race", "exporter_delay", "trace_timing_unavailable"}:
+        return rc.reason("backend_unverified", backend_cause="termination_unconfirmed")
+    if code in PROBE_PRECEDENCE:
+        return rc.reason("backend_unverified", backend_cause="probes_unverified")
+    rc._violation(f"Server-stop result has no verdict reason for {code!r}")
+    return rc.reason("unmapped_cause")
 
 
 def evaluate(record: RequestRecord, trace: dict, started_at_ns: int, cleanup_seconds: float, runtime: str = "sglang") -> dict | None:
@@ -301,7 +346,7 @@ async def exercise(run, target, client, fixtures) -> None:
     failure: the probe records the interruption and a cancelled task still re-raises.
     """
     options = run.config.effective_check(CHECK)
-    evidence = {"attempted": 0, "completed": 0, "planned": options["samples"],
+    evidence = {"reason": "not_run", "attempted": 0, "completed": 0, "planned": options["samples"],
                 "cleanup_seconds": options["cleanup_seconds"], "trace_wait_seconds": options["trace_wait_seconds"],
                 "probes": []}
     run.observations[target.name]["backend_cancellation"] = evidence
@@ -309,6 +354,7 @@ async def exercise(run, target, client, fixtures) -> None:
     evidence["runtime"] = runtime
     if reason == "trace_prerequisite":  # The blocker's only prerequisite is Ollama isolation.
         evidence["prerequisite"] = ISOLATION_PREREQUISITE
+        evidence["backend_cause"] = "single_slot_not_declared"
     if reason is None:
         evidence["verification_scope"] = "capacity_release" if runtime == "ollama" else "terminal_abort"
         try:
@@ -317,13 +363,20 @@ async def exercise(run, target, client, fixtures) -> None:
                 tail = OllamaLogTail(options["server_log"], target)
             else:
                 tail = TraceTail(options["trace_file"])
+        except TraceUnusable as exc:
+            reason = "trace_prerequisite"
+            evidence.update(prerequisite=str(exc), backend_cause=exc.cause)
         except OSError:
             reason = "trace_unavailable"
-        except ValueError as exc:
-            reason, evidence["prerequisite"] = "trace_prerequisite", str(exc)
+            evidence["backend_cause"] = "trace_unreadable"
+        except ValueError:
+            rc._violation("Backend evidence open failure has no backend_cause")
+            reason = "trace_unavailable"
+            evidence["backend_cause"] = "unmapped_cause"
     if reason is not None:
         evidence["reason"] = reason
         return
+    del evidence["reason"]
     spec, followup_spec = fixtures["backend_cancellation"]
     run.emit("scenario_started", target.name, "backend_cancel", planned_requests=server_request_bound(options["samples"], runtime))
     for _ in range(options["samples"]):

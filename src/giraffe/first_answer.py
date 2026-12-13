@@ -7,9 +7,9 @@ import json
 from sys import float_info
 from typing import TypedDict
 
-from . import states
+from . import reason_codes as rc, states
 from .check_verdicts import timing_pass
-from .models import CURRENT_SCHEMA, CheckResult, Limits, RequestRecord, RunReport
+from .models import CURRENT_SCHEMA, CheckResult, Limits, Reason, RequestRecord, RunReport
 from .request_outcome import preparation_failure_reason, request_outcome
 from .stats import percentile
 from .timing import exceeded_unfinished, qualified_violations, qualify
@@ -44,26 +44,30 @@ def first_answer_preparation_failure(target_records: list[RequestRecord]) -> str
 
 def evaluate_first_answer(records: list[RequestRecord], limits: Limits, quality: dict,
                           *, unfinished: bool, restart_blocker: str | None,
-                          client_error: str | None) -> tuple[str, str, dict]:
+                          client_error: str | None, blocker_reason: Reason | None = None) -> tuple[str, str, dict, list[Reason]]:
     outcomes = [(r, request_outcome(r)) for r in records]
     ok = [r for r, outcome in outcomes if outcome == "ok"]
     samples = [r.first_output_ms for r in ok if r.first_output_ms is not None]
     p95 = percentile(samples, .95)
     metrics = {"first_output_p95_ms": p95, "completed": len(ok)}
     if restart_blocker is not None:
-        return "blocked", restart_blocker, metrics
+        return ("blocked", restart_blocker, metrics,
+                rc.lead(blocker_reason, []) if blocker_reason is not None else [])
     if client_error:
-        return "blocked", client_error, metrics
+        return ("blocked", client_error, metrics,
+                rc.lead(blocker_reason, []) if blocker_reason is not None else [])
     if not records:
         if unfinished:
             metrics["reason_code"] = "unfinished"
-        return "inconclusive", "No applicable requests completed within the run budget.", metrics
+        return ("inconclusive", "No applicable requests completed within the run budget.", metrics,
+                [rc.reason("unfinished") if unfinished else rc.reason("no_applicable_requests_completed")])
 
     metrics["measured_gap_samples"] = sum(r.measured_stream_gap for r in ok)
     limit = limits.first_output_ms
     if limit is None:
         metrics["reason_code"] = "missing_acceptance_limit"
-        return "inconclusive", timing_pass("first_output", metrics, limits), metrics
+        return ("inconclusive", timing_pass("first_output", metrics, limits), metrics,
+                [rc.reason("missing_acceptance_limit")])
 
     # A completed-answer p95 and an unfinished accepted request's lower bound
     # are independent ways to establish a violation.
@@ -85,24 +89,32 @@ def evaluate_first_answer(records: list[RequestRecord], limits: Limits, quality:
     delayed = quality["status"] == "client_delayed"
     if qualified:
         metrics["violations"] = qualified
-        return "fail", "Observed request timing exceeded a configured limit without overlapping client scheduling delay.", metrics
+        return ("fail", "Observed request timing exceeded a configured limit without overlapping client scheduling delay.",
+                metrics, [rc.reason("timing_limit_exceeded", violations=len(qualified), qualified=True)])
     if violations and delayed:
         metrics.update(reason_code="client_delayed", unattributed_timing_violations=violations)
-        return "inconclusive", "Client scheduling delay prevents attributing observed timing violations to the endpoint.", metrics
+        return ("inconclusive", "Client scheduling delay prevents attributing observed timing violations to the endpoint.",
+                metrics, [rc.reason("client_delayed", violations=len(violations))])
     if violations:
         metrics["violations"] = violations
-        return "fail", "Observed request timing exceeded a configured limit.", metrics
+        return ("fail", "Observed request timing exceeded a configured limit.", metrics,
+                [rc.reason("timing_limit_exceeded", violations=len(violations), qualified=False)])
     if delayed or len(ok) < limits.min_samples:
         metrics["reason_code"] = "client_delayed" if delayed else "insufficient_timing_samples"
-        return "inconclusive", "Timing has too few successful samples or overlapping client scheduling delay.", metrics
-    if any(outcome == "budget_exhausted" for _, outcome in outcomes):
-        return "inconclusive", "Reasoning exhausted the output budget before an answer.", metrics
+        return ("inconclusive", "Timing has too few successful samples or overlapping client scheduling delay.", metrics,
+                [rc.reason("client_delayed") if delayed else
+                 rc.reason("too_few_samples", completed=len(ok), required=limits.min_samples)])
+    if spent := sum(outcome == "budget_exhausted" for _, outcome in outcomes):
+        return ("inconclusive", "Reasoning exhausted the output budget before an answer.", metrics,
+                [rc.reason("reasoning_budget_exhausted", count=spent)])
     if len(samples) != len(ok):
-        return "inconclusive", "Useful first-output timing unavailable for some responses.", metrics
+        return ("inconclusive", "Useful first-output timing unavailable for some responses.", metrics,
+                [rc.reason("missing_timing")])
     if unfinished:
         metrics["reason_code"] = "unfinished"
-        return "inconclusive", "This check was unfinished when a run budget or stop condition was reached.", metrics
-    return "pass", timing_pass("first_output", metrics, limits), metrics
+        return ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.", metrics,
+                [rc.reason("unfinished")])
+    return "pass", timing_pass("first_output", metrics, limits), metrics, []
 
 
 def passing_blocker(status: str, *blockers: str | None) -> str | None:
@@ -244,7 +256,7 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
     def evaluate(limit: float | None, *, precise_reason: bool = False) -> tuple[dict, dict, dict]:
         quality = qualify(records, health, threshold, (METRIC,) if limit is not None else ())
         limits = Limits(first_output_ms=limit, min_samples=original["min_samples"])
-        status, reason, metrics = evaluate_first_answer(records, limits, quality,
+        status, reason, metrics, _ = evaluate_first_answer(records, limits, quality,
             unfinished=facts["unfinished"], restart_blocker=facts["restart_blocker"], client_error=facts["client_error"])
         if blocker := passing_blocker(status, facts["preparation_failure"], facts["memory_interruption"], facts["target_abort"]):
             status, reason = "inconclusive", blocker

@@ -112,14 +112,27 @@ def serve(output: Path, port: int = 4318) -> None:
             pass
 
 
+class TraceUnusable(ValueError):
+    """Evidence that cannot be opened for one stated reason; ``cause`` is a registered ``backend_cause``."""
+
+    def __init__(self, cause: str, message: str):
+        super().__init__(message)
+        self.cause = cause
+
+
 class TraceTail:
     """Bounded incremental reads; rotation and truncation invalidate evidence."""
 
     def __init__(self, path: str):
         self.path = Path(path)
-        info = self.path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-            raise ValueError("trace evidence must be a regular file of at most 16 MiB")
+        try:
+            info = self.path.stat()
+        except ValueError as exc:  # an embedded NUL: a path the operator must fix
+            raise TraceUnusable("trace_unreadable", "trace evidence path is invalid") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise TraceUnusable("trace_unreadable", "trace evidence must be a regular file of at most 16 MiB")
+        if info.st_size > MAX_FILE_BYTES:
+            raise TraceUnusable("trace_too_large", "trace evidence must be a regular file of at most 16 MiB")
         self.identity = (info.st_dev, info.st_ino)
         self.offset = info.st_size
         self.snapshot_end = self.offset

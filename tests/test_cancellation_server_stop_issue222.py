@@ -5,10 +5,11 @@ import itertools
 import pytest
 from pydantic import ValidationError
 
-from giraffe import clock, runner
+from giraffe import clock, reason_codes as rc, runner
 from giraffe.backend_cancellation import exercise
 from giraffe.check_verdicts import _CAUSE_STEPS, mechanism_remedy
 from giraffe.models import CheckOptions, CheckResult, RunConfig, Target
+from tests.reasons import assert_reasons
 from tests.test_runner import FakeClient, after_parts, check, config, stopped_evidence
 from tests.virtual_clock import run_virtual
 
@@ -61,7 +62,8 @@ def test_issue_repro_default_cancellation_without_trace_is_inconclusive_not_pass
     # The CLI summary carries every part, the server reason and the vLLM trace setup to conclude.
     assert result.summary.startswith("Client cancelled: pass; follow-up: pass; output limits: pass; "
                                      "server stopped: inconclusive; answer check: pass. ")
-    assert "server-side stop inconclusive (no vLLM trace_file is configured" in result.summary
+    assert_reasons(result, "backend_unverified", backend_cause="trace_not_configured",
+                   sentence="server-side stop inconclusive (no vLLM trace_file is configured")
     assert "To conclude, start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler" in result.summary
     # No trace: nothing extra is sent for server stop.
     assert not any(r.scenario.startswith("backend_cancel") for r in report.requests)
@@ -342,7 +344,6 @@ def test_backend_verification_setting_is_gone(make):
 
 def test_reasoning_model_without_a_trace_gets_the_trace_step_not_budget_advice(monkeypatch):
     # The output-cap fixture ends as a reasoning-budget record; the cap held, so only server stop is open.
-    from giraffe import reason_codes as rc
     from giraffe.client import REASONING_BUDGET_ERROR
 
     def reasoning_cap(spec, record):
@@ -359,6 +360,8 @@ def test_reasoning_model_without_a_trace_gets_the_trace_step_not_budget_advice(m
     assert result.metrics["mechanism_cause"] == "server_no_trace_configured"
     assert "To conclude, start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler" in result.summary
     assert "tokens" not in result.summary.split("To conclude, ", 1)[1]
+    assert_reasons(result, "backend_unverified", backend_cause="trace_not_configured",
+                   sentence="server-side stop inconclusive (no vLLM trace_file is configured")
 
 
 @pytest.mark.parametrize("fault,status,cause", [
@@ -398,6 +401,8 @@ def test_cut_short_run_keeps_every_part_in_front_of_the_unfinished_sentence(monk
     assert result.summary.startswith("Client cancelled: pass; follow-up: pass; output limits: pass; "
                                      "server stopped: inconclusive; answer check: pass. "
                                      "This check was unfinished when a run budget or stop condition was reached.")
+    assert_reasons(result, "unfinished", sentence="This check was unfinished when a run budget or stop condition was reached.")
+    assert result.reasons[1:] == [rc.reason("backend_unverified", backend_cause="runtime_unconfirmed")]
 
 
 def _record(**changes):
@@ -421,7 +426,10 @@ def test_no_follow_up_means_cancellation_was_not_exercised():
     from giraffe.cancellation_results import NOT_EXERCISED, cancellation_verdict
     sections = {key: {"status": "pass", "reason": "ok", "summary": "ok"} for key in SECTIONS}
     sections["followup"] = {"status": "inconclusive", "reason": "not_run", "summary": "No follow-up request ran."}
-    assert cancellation_verdict(sections, {}, True) == ("inconclusive", NOT_EXERCISED, "not_exercised")
+    assert cancellation_verdict(sections, {}, True) == (
+        "inconclusive", NOT_EXERCISED, "not_exercised",
+        [rc.reason("client_disconnect_not_exercised", unexercised=["followup"])],
+    )
 
 
 def test_reasoning_budget_answers_cannot_fail_the_answer_part():
@@ -443,6 +451,7 @@ def test_follow_up_is_unverified_when_a_server_stop_probe_follow_up_never_ran(mo
     assert result.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
     assert (result.status, result.metrics["mechanism_cause"]) == ("inconclusive", "followup_not_run")
     assert "follow-up: inconclusive" in result.summary
+    assert_reasons(result, "followup_not_run", sentence="A server-stop probe's follow-up did not complete")
 
 
 def test_output_cap_never_passes_without_a_cap_request():
@@ -603,7 +612,6 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
 ):
     from datetime import datetime, timezone
 
-    from giraffe import reason_codes as rc
     from giraffe.models import RunReport
     from giraffe.reporting import write_report
 
@@ -653,6 +661,7 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
     stopped = sections["server_stopped"]
     assert (stopped["status"], stopped["reason"]) == server_stop
     if reference == "capped":
+        assert_reasons(result, "server_stop_failed", sentence="the server kept generating a cancelled request")
         assert backend_sends == ["backend_cancel_control", "backend_cancel", "backend_cancel_followup"] * 2
     else:
         assert backend_sends == ["backend_cancel_control"]
@@ -667,7 +676,11 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
         assert diagnosis in backend["followup_summary"] and "before the server-stop probe could run" in backend["followup_summary"]
         assert sections["followup"]["backend_stage"] == "reference"
         assert diagnosis in sections["followup"]["summary"]
-        assert diagnosis in result.summary
+        if reference == "exhausted":
+            assert_reasons(result, "reasoning_budget_exhausted", fixture="reference",
+                           sentence="uncancelled Ollama reference exhausted its output budget")
+        else:
+            assert_reasons(result, "followup_failed", sentence="uncancelled Ollama reference failed")
         remedy = ("raise max_output_tokens" if reference == "exhausted" else "inspect the failed uncancelled Ollama reference request")
         assert remedy in result.summary
 
@@ -675,6 +688,7 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
     restored = check(saved, "cancellation", "local")
     assert restored.status == saved.overall == expected
     assert restored.summary == result.summary
+    assert restored.reasons == result.reasons
     assert restored.evidence_ids == result.evidence_ids
     assert restored.metrics["cancellation_results"] == result.model_dump(mode="json")["metrics"]["cancellation_results"]
     assert restored.metrics["backend_cancellation"] == result.metrics["backend_cancellation"]
@@ -792,7 +806,6 @@ _SIGNALS = {  # How each run-end signal shows in run state; the text is what ``r
 
 
 def _scripted(kind, scenario, **changes):
-    from giraffe import reason_codes as rc
     from giraffe.models import RequestRecord
     values = {"id": scenario, "target": "local", "fixture_id": scenario, "scenario": scenario,
               "check_ids": ["cancellation"], "started_at": "now", "observed_model": "m"}
@@ -1183,7 +1196,11 @@ def test_interrupted_followup_counts_every_sent_request(monkeypatch, tmp_path, s
     if scenario == "backend_cancel_followup":
         assert result.metrics["backend_cancellation"]["probes"][0]["followup_id"] == requests[-1].id
         assert sections["server_stopped"]["status"] == "pass"
-    assert ("Stopped by you" if user_stop else "Run deadline reached") in result.summary
+    if user_stop:
+        assert_reasons(result, "run_stopped_by_user", sentence="Stopped by you")
+    else:
+        assert_reasons(result, "time_limited", sentence="Run deadline reached")
+    assert rc.reason("followup_not_run") in result.reasons[1:]
     assert "request budget" not in result.summary
 
 
@@ -1194,6 +1211,8 @@ def test_run_ended_after_client_cancel_before_first_followup(monkeypatch, tmp_pa
     assert sections["client_cancelled"]["status"] == "pass"
     assert sections["followup"]["reason"] == "not_run" and sections["followup"]["attempted"] == 0
     assert result.summary.startswith(summary)
+    assert_reasons(result, "run_stopped_by_user" if limit == "stop_at" else "budget_limited", sentence=summary)
+    assert rc.reason("client_disconnect_not_exercised", unexercised=["followup"]) in result.reasons[1:]
 
 
 def _panel_agrees(results):

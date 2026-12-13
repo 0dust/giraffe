@@ -8,14 +8,15 @@ from . import reason_codes as rc, states
 from .check_verdicts import server_stop_only
 from .first_answer import (REASSESSMENT_KEY, REASSESSMENT_VERSION, first_answer_assessment_reason,
                            first_answer_inputs, first_answer_records, passing_blocker)
-from .models import CheckResult, RequestRecord, RunConfig
+from .models import CheckResult, Reason, RequestRecord, RunConfig
 from .request_outcome import preparation_failure_reason
 
 if TYPE_CHECKING:
     from .runner import _Run
 
 
-def apply_cancellation_unfinished(status: str, summary: str, metrics: dict) -> tuple[str, str]:
+def apply_cancellation_unfinished(status: str, summary: str, metrics: dict,
+                                  reasons: list[Reason]) -> tuple[str, str, list[Reason]]:
     """Keep measured failures while routing missing observations to the run's stop guidance."""
     sections = metrics["cancellation_results"]
     cause = metrics["mechanism_cause"]
@@ -23,10 +24,12 @@ def apply_cancellation_unfinished(status: str, summary: str, metrics: dict) -> t
                               and sections["followup"]["reason"] == "not_run")
     if status == "pass" or server_stop_only({"status": status, "cause": cause}):
         metrics["reason_code"] = "unfinished"
-        return "inconclusive", "This check was unfinished when a run budget or stop condition was reached."
+        return ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
+                rc.lead(rc.reason("unfinished"), reasons))
     if status == "inconclusive" and (cause == "followup_not_run" or missing_first_followup):
         metrics["reason_code"] = "unfinished"
-    return status, summary
+        reasons = rc.lead(rc.reason("unfinished"), reasons)
+    return status, summary, reasons
 
 
 def apply_preparation_blockers(checks: list[CheckResult], target_records: list[RequestRecord]) -> None:
