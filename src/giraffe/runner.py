@@ -2141,7 +2141,6 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     def sampled(rss):
         samples.append((rss, tuple(run.pending_checks)))
         loop.call_soon_threadsafe(consume_samples)
-    run.host_tracker = host_memory.start(config.targets, run.start, interval=sampler.interval)
     with sampler._lock:
         sampler.on_sample = sampled
     run.emit("run_started")
@@ -2223,6 +2222,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                             task.cancel()
                     await asyncio.gather(*phase, return_exceptions=True)
 
+    run.host_tracker = host_memory.start(config.targets, run.start, interval=sampler.interval)
     tasks = ([asyncio.create_task(shared_then_gateway())] if defer_attribution or defer_policy or defer_access
              else start_targets(shared_target))
     monitor = asyncio.create_task(run.monitor(tasks))
