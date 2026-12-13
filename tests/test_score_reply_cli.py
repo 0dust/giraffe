@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -143,13 +144,36 @@ def test_json_string_escapes_and_line_breaks_are_preserved(ensure_ascii, monkeyp
     assert "404" in capsys.readouterr().out
 
 
+def test_reply_preview_hides_json_recursion_error(monkeypatch, capsys):
+    # The nesting depth that triggers a decode error varies across Python builds.
+    monkeypatch.setattr("sys.stdin", io.StringIO('{"prompt":"private-text"}'))
+    with patch("giraffe.cli_parser.json") as decoder:
+        decoder.JSONDecodeError = json.JSONDecodeError
+        decoder.loads.side_effect = RecursionError("private-text")
+        assert main(["score-reply", "--config", "-", "--preview", "--json"]) == 4
+        decoder.loads.assert_called_once()
+    output = capsys.readouterr()
+    assert "private-text" not in output.out + output.err
+    assert json.loads(output.out)["errors"][0]["type"] == "parse_error"
+
+
+def test_reply_preview_rejects_json_list_prompt_privately(monkeypatch, capsys):
+    config = {"prompt": ["private-text"], "continuation": " reply",
+              "baseline": {"url": "http://localhost", "model": "m"}}
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(config)))
+    assert main(["score-reply", "--config", "-", "--preview", "--json"]) == 4
+    output = capsys.readouterr()
+    assert "private-text" not in output.out + output.err
+    error, = json.loads(output.out)["errors"]
+    assert error["loc"] == ["prompt"] and error["type"] == "string_type"
+
+
 @pytest.mark.parametrize("raw", [
     *(f"prompt: !!{tag} private-text\ncontinuation: reply\nbaseline: {{url: 'http://localhost', model: m}}"
       for tag in ("int", "bool", "timestamp")),
     "prompt: !!int ''",
-    '{"prompt":' + "[" * 2000 + '"private-text"' + "]" * 2000 + "}",
     b'{"prompt":"private-text\xff"}',
-], ids=["int", "bool", "timestamp", "empty-int", "json-depth", "invalid-utf8"])
+], ids=["int", "bool", "timestamp", "empty-int", "invalid-utf8"])
 def test_reply_preview_hides_constructor_and_decode_errors(raw, tmp_path, monkeypatch, capsys):
     if isinstance(raw, bytes):
         path = tmp_path / "reply.json"
