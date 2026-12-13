@@ -139,6 +139,22 @@ def test_missing_point_cancellation_count_cannot_hide_a_cancelled_request(tmp_pa
     assert pair["deltas"] is pair["group_deltas"] is None
 
 
+def test_local_preparation_failure_still_blocks_comparison_when_dispatch_count_matches(tmp_path):
+    a = _report("a", 0, work=[{}])
+    b = _report("b", 1, work=[{}, {
+        "sent": False, "status": "failed", "valid": False, "score": None, "not_dispatched": True,
+    }])
+    pair, = _compare(("AB", _save(tmp_path, a), _save(tmp_path, b)))["pairs"]
+    result = pair["b"]["observation"]
+    assert result["coverage"]["request_records_complete"]
+    assert result["counts"]["recorded"] == 2
+    assert result["recorded_counts"]["dispatched"] == result["counts"]["dispatched"] == 1
+    assert result["delivery"]["state"] == "incomplete"
+    assert result["issues"] == [result["delivery"]["reason"]]
+    assert pair["status"] == "invalid"
+    assert pair["deltas"] is pair["group_deltas"] is None
+
+
 @pytest.mark.parametrize("work", [
     [{"elapsed_ms": 1001}, {"elapsed_ms": 1200}],
     [{"elapsed_ms": 1001}, {}],

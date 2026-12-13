@@ -1,5 +1,5 @@
 import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
-import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadShapeLabel, loadPointLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
+import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadPointIdentity, loadShapeLabel, loadPointLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks} from './run-view.mjs';
 
 
 // A live run never moves backwards: stopping does not return to running/queued, and a terminal run does not become active again.
@@ -34,6 +34,7 @@ function updateAPIKeySummary() {
   const key=apiKeyFor(form.elements.url.value),ref=form.elements.api_key_env?.value.trim();
   $('.row-value',summary).textContent=key?'Set for this tab':ref||'Not set';
 }
+// Review edits set returnToReview until review or a fresh setup landing clears it.
 const state = {bootstrap:null, runs:[], storage:null, storageUnavailable:false, cleanup:null, cleanupResult:null, baselines:[], detail:null, config:null, active:null, diskActive:null, routeVersion:0, setupNavigationSequence:0, poll:null, pollGeneration:0, handoff:null, listOwed:null, listRead:false, listRetryAt:0, filter:'all', historySearch:'', submitting:false, openTest:null, configView:'form', jsonDraft:null, jsonBase:null, configRevision:0, configBusy:false, showAvailableTests:false, formMode:'normal', formRestartTarget:null, requestPreview:null, previewSequence:0, planTimer:null, setupPreset:null, catalogueFilter:'all', catalogueCategory:'all', catalogueSearch:'', setupStep:1, focusSetupOnEntry:false, returnToReview:false, modelDiscovery:null, modelDiscoverySequence:0, connectionTestsInFlight:0, autoModel:null, datasetSelection:[], datasetImportSequence:0, judgeEditorOpen:null, datasetImport:null, datasetEditor:null, datasetTry:null, loadPanels:{}, limitValues:{}, jsonValidation:null};
 // The run report view reads app data only through this source and its own view state.
 const runViewSource={get detail(){return state.detail;},get bootstrap(){return state.bootstrap;},get baselines(){return state.baselines;},get runs(){return state.runs;},
@@ -51,7 +52,7 @@ const runViewData={
 const runViewActions={renderSavedAnalysis:()=>renderSavedAnalysisActions(),saveBaseline:()=>openBaselineDialog(),runAgain:options=>rerun(options),compareWithBaseline:()=>openComparisonDialog(),keepRun:()=>toggleKept(),chooseNextChecks:()=>rerun({step:2}),download:kind=>({href:`${runPath(state.detail.id)}/${{config:'config.json',reproduction:'reproduction.json'}[kind]||`report.${kind}`}`})};
 const runViewState=createRunViewState();
 const runView=createRunView({source:runViewSource,view:runViewState,env:runViewEnv,data:runViewData,actions:runViewActions});
-const {badge,requestStatus,conditionInfo,testLabel,scenarioLabel,requestIdentityContent,renderRequestContext,renderPhases,renderLoadTestResults,reportConfig,userStopped,bestKnownCounts,renderRequestCounts,renderAllRequests,renderTests,refreshConditionDialog,closeConditionDialog,handleConditionClick,syncAllRequestsFilter,focusMosaicStart,keepButton,renderGuidance,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,syncReportView,chooseReportTab,syncPerformanceSelection,renderReportToolbar,hidePerformanceTooltip,handlePerformanceClick,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,renderReport,renderChecks,liveStopReasons,conditionEvidenceIdentityText,closeRequestEvidence,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel}=runView;
+const {badge,requestStatus,conditionInfo,testLabel,scenarioLabel,requestIdentityContent,renderRequestContext,renderPhases,renderLoadTestResults,reportConfig,userStopped,bestKnownCounts,renderRequestCounts,renderAllRequests,renderTests,refreshConditionDialog,closeConditionDialog,handleConditionClick,syncAllRequestsFilter,focusMosaicStart,keepButton,renderGuidance,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,resetPerformance,syncReportView,chooseReportTab,syncPerformanceSelection,renderReportToolbar,hidePerformanceTooltip,handlePerformanceClick,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,renderReport,renderChecks,liveStopReasons,conditionEvidenceIdentityText,closeRequestEvidence,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel}=runView;
 state.setupWorkspace=null;
 function resetJsonDraft(){state.jsonDraft=null;state.jsonBase=null;}
 const diskSize = (value) => {const size=Number(value || 0),units=['B','KiB','MiB','GiB','TiB'],i=size>0?Math.min(4,Math.floor(Math.log(size)/Math.log(1024))):0;return `${number(size/1024**i,i?1:0)} ${units[i]}`;};
@@ -1521,11 +1522,32 @@ function renderLoadPlan(config,plan=null) {
 }
 
 function renderLiveLoadResults(detail) {
-  const points=new Map();
-  for(const row of detail.live_conditions || [])if(row.load_point_result)points.set(`${row.target}:${row.load_point_result.id}`,{target:row.target,point:row.load_point_result});
+  const live=activeState(detail),interferenceMode=detail.config?.load_test?.workloads?.interference?.mode;
   const targets=new Map();
-  for(const {target,point} of points.values()){if(!targets.has(target))targets.set(target,[]);targets.get(target).push(point);}
-  return [...targets].map(([target,points])=>`<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${renderLoadTestResults({points})}</section>`).join('');
+  for(const row of detail.live_conditions || []){
+    if(row.condition?.check && row.condition.check!=='load')continue;
+    const point=row.load_point_result?.id?row.load_point_result:null;
+    const summary=row.load_workload_summary;
+    const planned=live?loadPointIdentity(row.condition?.id||row.condition_id||''):null;
+    const type=point?.type||summary?.id||planned?.type;
+    if(!type)continue;
+
+    if(!targets.has(row.target))targets.set(row.target,{points:new Map(),workloads:new Map(),plans:new Map()});
+    const result=targets.get(row.target);
+    if(point)result.points.set(point.id,point);
+    if(summary)result.workloads.set(summary.id,summary);
+    if(live){
+      const started=point||row.started||row.status==='running'||row.lifecycle_status==='running';
+      if(started||!result.plans.has(type)){
+        result.plans.set(type,{id:type,interference_mode:interferenceMode,status:started?'running':'waiting'});
+      }
+    }
+  }
+  return [...targets].map(([target,{points,workloads,plans}])=>{
+    const metrics={points:[...points.values()],workloads:[...workloads.values()]};
+    const results=renderLoadTestResults(metrics,{plans:[...plans.values()],target});
+    return `<section class="panel" data-live-key="load:${escape(target)}"><h2>Load test results · ${escape(target)}</h2>${results}</section>`;
+  }).join('');
 }
 
 function gatewayAccessCaseLines(cases) {
@@ -3605,7 +3627,7 @@ async function compareSavedRun(event) {
     const detail=reconcileRunDetail(await fetchRunDetail(id,{handoff:true}));
     if(!reportStillShown(t))return;
     state.detail=detail;runViewState.comparisonFilter=null;runViewState.comparisonCheck='all';runViewState.tab='baseline';
-    runViewState.reportView.performance=null;runViewState.reportView.pending=false;runViewState.reportView.lastFetch=0;runViewState.reportView.sequence++;
+    resetPerformance();
     if(own()){
       dialog.close();
       chooseReportTab('results');renderDetail();
@@ -3716,7 +3738,8 @@ async function rerun({step=1,baseline,focusPath=null}={}){
   }
   source=normalizeRateThreshold(source);
   state.loadPanels={};state.config=clone(source);rememberMetricsProfiles(source.targets);state.gatewayAccessDraft={};state.autoModel=null;state.setupStep=step===2&&source.targets?.length&&source.targets.every(t=>t.model?.trim())?2:1;state.focusSetupOnEntry=state.setupStep===2;
-  if(step===2){state.returnToReview=false;state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
+  state.returnToReview=false;
+  if(step===2){state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
 }
 function portableConfig(payload) {return {...payload.config,restart_target:payload.mode==='cold-start'?payload.restart_target:null};}

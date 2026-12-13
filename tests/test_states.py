@@ -150,6 +150,22 @@ def test_describe():
     description = states.describe()
     assert json.loads(json.dumps(description)) == description
     assert description == {
+        "tokenizer_sources": [
+            "target_model", "remembered_mapping", "server_model_root", "hub_resolution",
+            "builtin_fallback", "configured", "builtin",
+        ],
+        "tokenizer_calibration_statuses": ["calibrated", "unavailable"],
+        "tokenizer_calibration_reasons": [
+            "tokenizer_unavailable", "minimum_prompt_length", "input_sizing_unavailable", "context_window_exceeded",
+        ],
+        "residency_states": ["unknown", "resident", "not_resident"],
+        "residency_phases": ["before_preparation", "after_preparation"],
+        "plan_confidence": ["low", "medium", "high"],
+        "judging_stop_reasons": ["cancelled", "phase_deadline"],
+        "judge_vote_error_reasons": [
+            "cancelled", "phase_deadline", "not_evaluated", "timeout", "http_error", "request_failed",
+            "truncated_response", "invalid_completion", "invalid_verdict", "client_initialization",
+        ],
         "gateway_policy_qualifications": sorted(states.GATEWAY_POLICY_QUALIFICATIONS),
         "gateway_access_expected": sorted(states.GATEWAY_ACCESS_EXPECTED),
         "gateway_access_observations": sorted(states.GATEWAY_ACCESS_OBSERVATIONS),

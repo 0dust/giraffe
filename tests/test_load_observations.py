@@ -131,12 +131,14 @@ def test_one_completion_crossing_cutoff_preserves_full_window_rates():
 
 
 def test_unsent_dispatch_cancellation_and_invalid_completed_transport():
-    result = observe(make_report(work=[
-        {"sent": False, "status": "cancelled", "valid": False, "score": None},
+    report = make_report(work=[
+        {"sent": False, "status": "cancelled", "valid": False, "score": None, "not_dispatched": False},
         {"valid": False, "score": None},
         {"sent": False, "status": "failed", "valid": False, "score": None, "not_dispatched": True},
-    ]))
-    assert result["recorded_counts"]["dispatched"] == 3
+    ])
+    result = observe(report)
+    assert result["counts"]["recorded"] == 3
+    assert result["recorded_counts"]["dispatched"] == 2
     assert result["counts"]["dispatched"] == 2
     assert result["counts"]["sent"] == result["counts"]["completed"] == 1
     assert result["counts"]["valid"] == 0
@@ -145,6 +147,19 @@ def test_unsent_dispatch_cancellation_and_invalid_completed_transport():
     assert result["delivery"]["state"] == "incomplete"
     assert result["rates"]["completed_requests_per_second"] == 1
     assert result["rates"]["correct_work_per_second"] is None
+    assert result["issues"] == [result["delivery"]["reason"]]
+
+    point, = report.checks[0].metrics["points"]
+    point["dispatched"] = 3
+    tampered = observe(report)
+    assert "The saved point's dispatch count disagrees with its request records." in tampered["issues"]
+
+    point["dispatched"] = 2
+    report.requests.pop()
+    missing = observe(report)
+    assert missing["counts"]["dispatched"] == 2
+    assert not missing["coverage"]["request_records_complete"]
+    assert missing["rates"]["completed_requests_per_second"] is None
 
 
 def test_arrival_delivery_shortfall_keeps_counts_and_arrival_clock():

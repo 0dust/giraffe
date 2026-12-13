@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
+from . import states
 from .client import LLMClient
 from .models import RequestSpec, RunConfig, Target
 
@@ -50,17 +51,20 @@ async def prepare_context_fixtures(run: _Run, target: Target, config: RunConfig,
                                             lambda chars: build(chars, variant).messages,
                                             desired, tolerance=.01, accepted_token_range=(minimum, max(0, available)))
             # Only a gap in the token counts can be shifted past; other failures repeat unchanged.
-            if result.get("reason_code") != "input_sizing_unavailable" or not result.get("sizing_gap"):
+            if (result.get("reason_code") != states.TOKENIZER_CALIBRATION_REASON_INPUT_SIZING_UNAVAILABLE
+                    or not result.get("sizing_gap")):
                 break
         if result.get("input_tokens") is not None and result["input_tokens"] > available and result["filler_chars"] == 0:
-            result.update(status="unavailable", reason_code="context_window_exceeded", reason=(
+            result.update(status=states.TOKENIZER_CALIBRATION_UNAVAILABLE,
+                          reason_code=states.TOKENIZER_CALIBRATION_REASON_CONTEXT_WINDOW_EXCEEDED, reason=(
                 f"The minimum locally counted prompt ({result['input_tokens']} tokens) plus the configured output "
                 f"allowance ({output_budget} tokens) exceeds context_limit ({config.context_limit}). "
                 "Reduce test_options.context.max_output_tokens, or increase test_options.context.context_limit "
                 "only if the server supports that window."))
+        states.check_tokenizer_calibration(result["status"], result.get("reason_code"))
         evidence.append({key: value for key, value in result.items() if key != "messages"}
                         | ({"prompt_variant": "closing_instruction_no_other_text"} if variant else {}))
-        if result["status"] != "calibrated":
+        if result["status"] != states.TOKENIZER_CALIBRATION_CALIBRATED:
             run.observations[target.name]["context_calibration"] = {
                 "status": "unavailable", "reason": result["reason"], "method": "local_tokenizer",
                 "sizing_version": CONTEXT_SIZING_VERSION, "preparations": evidence}
