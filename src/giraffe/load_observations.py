@@ -441,8 +441,6 @@ def observe_load(report: RunReport, *, target: str, point_id: str) -> dict:
         timely_correct.append(_timely_correct(group_rows, limits, arrival=arrival) if complete and supported else None)
         required_timing.append(_required_timing_qualified(group_rows, saved_timing, limits, group))
 
-    # Point-level dispatch counts used len(records); group dispatch follows the
-    # shared accounting rule. Show both instead of treating the gap as an error.
     group_counts_agree = []
     for group, item in zip(groups, group_results, strict=True):
         mismatches = [field for field in ("dispatched", "completed", "valid", "scored", "correct")
@@ -450,9 +448,10 @@ def observe_load(report: RunReport, *, target: str, point_id: str) -> dict:
         group_counts_agree.append(not mismatches)
         if mismatches:
             issues.append(f"Saved counts for {item['shape']} disagree with the request records: {', '.join(mismatches)}.")
-    point_count_agrees = point.get("dispatched") is None or _count(point["dispatched"]) == len(rows)
+    point_count_agrees = (point.get("dispatched") is None
+                          or _count(point["dispatched"]) == cohort["counts"]["dispatched"])
     if not point_count_agrees:
-        issues.append("The saved point's recorded count disagrees with its request records.")
+        issues.append("The saved point's dispatch count disagrees with its request records.")
 
     goodput_rates_agree = True
     for group, item, agrees, timely, timing_qualified in zip(
