@@ -90,6 +90,15 @@ def _request(spec: RequestSpec, record: RequestRecord, config: RunConfig) -> Req
     )
 
 
+def aggregate_votes(votes: list[JudgeVote]) -> tuple[RequestJudgement, bool]:
+    """Only a complete panel can produce a majority or a tie."""
+    complete = bool(votes) and all(vote.status == "completed" and vote.verdict is not None for vote in votes)
+    yes = sum(vote.verdict is True for vote in votes)
+    tied = complete and yes * 2 == len(votes)
+    status = "inconclusive" if not complete or tied else "pass" if yes * 2 > len(votes) else "fail"
+    return RequestJudgement(status=status, votes=votes), tied
+
+
 async def judge_records(
     config: RunConfig, records: list[RequestRecord], specs: list[RequestSpec], *,
     stop_event: asyncio.Event | None = None, progress: Callable[[dict], None] | None = None,
@@ -221,12 +230,9 @@ async def judge_records(
         for record, panel in zip(eligible, panels):
             votes = [vote if vote is not None else _error(judge, aborted or "not_evaluated")
                      for judge, vote in zip(judges, panel)]
-            complete = bool(votes) and all(vote.status == "completed" for vote in votes)
-            yes = sum(vote.verdict is True for vote in votes)
-            tie = complete and yes * 2 == len(votes)
-            record.score = (yes * 2 > len(votes)) if complete and not tie else None
-            status = "inconclusive" if record.score is None else "pass" if record.score else "fail"
-            record.judgement = RequestJudgement(status=status, votes=votes)
+            record.judgement, tie = aggregate_votes(votes)
+            status = record.judgement.status
+            record.score = None if status == "inconclusive" else status == "pass"
             record.score_message = ("AI judge panel tied" if tie else "AI judge evaluation incomplete"
                                     if record.score is None else "AI judge panel accepted answer"
                                     if record.score else "AI judge panel rejected answer")

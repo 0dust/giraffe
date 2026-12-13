@@ -49,3 +49,60 @@ def test_tool_plan_puts_conversations_then_all_contracts_before_forced_diagnosti
         'tools_first_forced_complete', 'tools_first_forced_stream',
         'tools_second_forced_complete', 'tools_second_forced_stream',
     ]
+
+
+@pytest.mark.parametrize('overlap_models', [False, True])
+def test_every_target_finishes_each_shared_and_deferred_gateway_phase(monkeypatch, overlap_models):
+    import asyncio
+
+    from giraffe.models import GatewayAccess, RunConfig
+    from tests.test_gateway_attribution import config as attribution_config
+    from tests.test_gateway_policy import configuration as policy_config
+    from tests.virtual_clock import run_virtual
+
+    base = attribution_config()
+    policy_settings = policy_config()
+    target = base.targets[0]
+    target.test_identities.update(policy_settings.targets[0].test_identities)
+    settings = RunConfig(
+        targets=[target, target.model_copy(update={"name": "other"})],
+        checks=["correctness", "gateway_access", "gateway_policy", "gateway_attribution"],
+        gateway_access=GatewayAccess(profile="litellm", cases=[
+            {"name": "allow", "identity": "alice", "expected": "allow"},
+            {"name": "deny", "identity": "bob", "expected": "deny"},
+        ]),
+        gateway_policy=policy_settings.gateway_policy,
+        gateway_attribution=base.gateway_attribution,
+        overlap_models=overlap_models,
+        max_duration_seconds=5,
+    )
+    completed = {phase: set() for phase in ("shared", "access", "policy", "attribution")}
+    names = {target.name for target in settings.targets}
+
+    async def complete(phase, target, previous=None):
+        if previous:
+            assert completed[previous] == names
+        if target.name == "other":
+            await asyncio.sleep(.01)
+        completed[phase].add(target.name)
+
+    async def shared(run, target, fixtures, **deferred):
+        assert deferred == dict(defer_access=True, defer_policy=True, defer_attribution=True)
+        await complete("shared", target)
+
+    async def access(run, target):
+        await complete("access", target, "shared")
+
+    async def policy(run, target):
+        await complete("policy", target, "access")
+
+    async def attribution(run, target, *, deferred):
+        assert deferred is True
+        await complete("attribution", target, "policy")
+
+    monkeypatch.setattr(runner, "_target", shared)
+    monkeypatch.setattr(runner, "_deferred_access", access)
+    monkeypatch.setattr(runner, "_deferred_policy", policy)
+    monkeypatch.setattr(runner, "_deferred_attribution", attribution)
+    run_virtual(monkeypatch, runner.run_suite(settings))
+    assert completed == dict.fromkeys(completed, names)

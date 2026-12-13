@@ -125,6 +125,39 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
     )
 
 
+def short_fixtures(config: RunConfig) -> list[RequestSpec]:
+    settings = dict(max_tokens=config.max_output_tokens,
+                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream,
+                    options=deterministic_options(config))
+    return [
+        _request(
+            "short.code", "short", ["serving", "first_output", "generation"],
+            "The box label is K7P4. Reply with the box label only.", expected="K7P4",
+            version=2, **settings,
+        ),
+        _request(
+            "short.copy", "short", ["serving", "first_output", "generation"],
+            "Copy exactly, with no extra text:\n"
+            "The blue box holds seven red cards. The label on each card is K7P4.",
+            expected="The blue box holds seven red cards. The label on each card is K7P4.",
+            version=2, **settings,
+        ),
+    ]
+
+
+def generation_fixtures(config: RunConfig) -> list[RequestSpec]:
+    settings = dict(max_tokens=config.max_output_tokens,
+                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream)
+    return [
+        _request(
+            "generation.copy", "generation", ["generation", "serving"],
+            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
+            scorer="none", expected={"purpose": "observe sustained answer generation"},
+            **settings,
+        ),
+    ]
+
+
 def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
     """Return reproducible fixtures; the runner reuses them across load levels.
 
@@ -141,20 +174,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
         return _request(*args, max_tokens=config.max_output_tokens if max_tokens is None else max_tokens,
                         request_timeout_seconds=config.request_timeout_seconds, **kwargs)
 
-    short = [
-        request(
-            "short.code", "short", ["serving", "first_output", "generation"],
-            "The box label is K7P4. Reply with the box label only.", expected="K7P4",
-            version=2,
-        ),
-        request(
-            "short.copy", "short", ["serving", "first_output", "generation"],
-            "Copy exactly, with no extra text:\n"
-            "The blue box holds seven red cards. The label on each card is K7P4.",
-            expected="The blue box holds seven red cards. The label on each card is K7P4.",
-            version=2,
-        ),
-    ]
+    short = short_fixtures(config)
     context = [
         _context_request(config, size, position)
         for size in ("short", "long")
@@ -229,14 +249,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
             expected=GENERATION_PASSAGE, max_tokens=config.max_output_tokens, version=3,
         ),
     ]
-    generation = [
-        request(
-            "generation.copy", "generation", ["generation", "serving"],
-            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
-            scorer="none", expected={"purpose": "observe sustained answer generation"},
-            max_tokens=config.max_output_tokens,
-        ),
-    ]
+    generation = generation_fixtures(config)
     fixtures = {
         "short": short, "long": long, "context": context, "correctness": correctness,
         "json": json_fixtures, "limits": limits, "sustained": sustained, "generation": generation,
@@ -261,7 +274,9 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
                 "Reply with just OK.", scorer="none", options=deterministic_options(config),
             ),
         ]
-    for group in fixtures.values():
+    for key, group in fixtures.items():
+        if key in {"short", "generation"}:
+            continue
         for spec in group:
             if spec.scorer in {"exact", "contains", "json"}:
                 spec.options = deterministic_options(config, spec.options)

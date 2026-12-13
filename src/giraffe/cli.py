@@ -918,6 +918,51 @@ def _main(argv: list[str] | None = None) -> int:
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
             return exit_code
+        if args.command == "recheck":
+            from giraffe.measurement_text import recheck_lines
+            from giraffe.terminal_summary import Terminal
+
+            try:
+                saved = load_report(args.report)
+            except (ValidationError, AttributeError, KeyError, TypeError, OverflowError):
+                raise ValueError(f"{report_file(args.report)} is not a supported run report. Choose an original report.json.") from None
+            try:
+                if args.min_correctness is not None:
+                    from giraffe.answer_evaluation import recheck_correctness
+
+                    result = recheck_correctness(saved, target=args.target, min_correctness=args.min_correctness)
+                else:
+                    from giraffe.first_answer import recheck_first_answer
+
+                    result = recheck_first_answer(saved, target=args.target, first_output_ms=args.first_output_ms)
+            except (ValidationError, AttributeError, KeyError, TypeError, OverflowError):
+                raise ValueError("The saved evidence is invalid for recheck.") from None
+            if json_output:
+                emit("success", 0, **result)
+            else:
+                print(Terminal(sys.stdout).render(recheck_lines(result)))
+            return 0
+        if args.command == "experiment":
+            pairs = [(order, a, b) for order, a, b in args.pair]
+            for order, _, _ in pairs:
+                if order not in {"AB", "BA"}:
+                    raise UsageError(f"--pair order must be AB or BA (got {order!r}); give the A report before the B report.")
+            from giraffe.experiments import compare_pairs
+            from giraffe.measurement_text import experiment_lines
+            from giraffe.terminal_summary import Terminal, wrap
+
+            result = compare_pairs(pairs, target=args.target, point_id=args.point)
+            if json_output:
+                emit("success", 0, **result)
+            else:
+                term = Terminal(sys.stdout)
+                lines = []
+                for line in experiment_lines(result):
+                    content = line.lstrip(" ")
+                    indent = line[:len(line) - len(content)]
+                    lines.extend(wrap(content, term.width, indent, indent + "  ") if content else [""])
+                print(term.render(lines))
+            return 0
         if args.command == "baseline":
             source = report_file(args.report)
             if args.name is not None:

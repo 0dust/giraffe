@@ -441,3 +441,56 @@ def test_cancelled_judging_summary_excludes_local_forbidden_failures(monkeypatch
     assert summary["failed_requests"] == summary["scored_requests"] == 0
     assert summary["inconclusive_requests"] == 1
     assert hit.score is False and hit.judgement is None
+
+
+def test_judging_shared_pack_cases_preserves_target_traffic_scopes(monkeypatch):
+    from giraffe import runner
+    from tests.test_runner import FakeClient, check, judged_pack_config, load_group
+    from tests.virtual_clock import run_virtual
+
+    monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    run_outputs = []
+    target_execute = FakeClient.execute
+
+    async def candidate(self, spec, **kwargs):
+        result = await target_execute(self, spec, **kwargs)
+        result.output = "accepted" if spec.scenario == "pack_control" else "multiuser" if "multi_user" in spec.check_ids else "loaded"
+        run_outputs.append(result.output)
+        return result
+
+    monkeypatch.setattr(FakeClient, "execute", candidate)
+    seen = []
+
+    def judge(request):
+        answer = json.loads(json.loads(request.content)["messages"][-1]["content"])["generated_answer"]
+        seen.append(answer)
+        return response(json.dumps({"verdict": answer == "accepted", "reason": "Fixture comparison."}))
+
+    transport(monkeypatch, judge)
+
+    async def no_telemetry(*args, **kwargs):
+        return {"status": "unavailable", "reason": "Fake endpoint", "samples": [],
+                "elapsed_seconds": 0, "unavailable": []}
+
+    monkeypatch.setattr("giraffe.telemetry.scrape", no_telemetry)
+    events = []
+    report = run_virtual(monkeypatch, runner.run_suite(judged_pack_config(
+        checks=["correctness", "load", "multi_user"], multi_user={
+            "levels": [2], "scenarios": ["arrivals"], "duration_seconds": .2,
+            "arrivals": {"requests_per_second": 5},
+        },
+    ), progress=events.append), exporter=True)
+    assert sorted(seen) == sorted(run_outputs)
+    assert len(run_outputs) == len(report.requests)
+    arrivals = [r for r in report.requests if "multi_user" in r.check_ids]
+    assert arrivals and all(r.score is False and len(r.judgement.votes) == 1 for r in arrivals)
+    correctness = check(report, "correctness")
+    assert {r.id for r in arrivals}.isdisjoint(correctness.evidence_ids)
+    assert correctness.metrics["request_pack"]["control_status"] == "pass"
+    load = load_group(report)
+    assert load["correct"] == 0 and load["status"] == "fail"
+    assert report.observations["judging"]["judge_calls_total"] == len(report.requests)
+    assert any(event["event"] == "condition_finished"
+               and event["condition_summary"]["failed"] > 0 for event in events)
+    multi = check(report, "multi_user").metrics["multi_user"]
+    assert sum(user["outcomes"]["errors"] for window in multi["windows"] for user in window["users"]) == len(arrivals)

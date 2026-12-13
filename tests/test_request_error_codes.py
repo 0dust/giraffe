@@ -34,11 +34,11 @@ NOT_REQUEST_RECORDS = {
 # Code expressions that are not literal codes, keyed by (module, source text), each with its reason.
 NON_LITERAL_CODES = {
     ("client.py", "exc.code"): "_ProtocolError carries a code checked at every raise",
-    ("runner.py", "stop_code"): "computed by the three-way condition just above the constructor",
-    ("runner.py", "record.error_code"): "live snapshot copies the record's own code",
+    ("request_engine.py", "stop_code"): "computed by the three-way condition just above the constructor",
+    ("request_engine.py", "record.error_code"): "live snapshot copies the record's own code",
 }
 # The live snapshot is a dict of selected fields; it copies the code, not the class (enum-request section 4).
-NO_CLASS_WRITES = {("runner.py", "request_snapshot")}
+NO_CLASS_WRITES = {("request_engine.py", "request_snapshot")}
 
 
 def _code_value(node: ast.AST) -> str | None:

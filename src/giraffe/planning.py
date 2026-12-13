@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections import Counter
+from collections.abc import Mapping
 from decimal import Decimal
 from functools import lru_cache
 from statistics import NormalDist
@@ -15,11 +16,9 @@ from typing import Any
 from giraffe.cancellation_recipe import BACKEND_STEP, cancellation_recipe
 from giraffe.caps import MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
 from giraffe.fixtures import builtin_fixtures
-from giraffe.gateway_access import (configured_probe_count as configured_access_probe_count,
-                                    deferred_for_shared_targets as defer_gateway_access)
-from giraffe.gateway_attribution import (POLL_FRACTIONS, configured_probe_count,
-                                         deferred_for_shared_targets, reader_preflight_bound)
-from giraffe.gateway_policy import deferred_for_shared_targets as defer_gateway_policy
+from giraffe.gateway_access import configured_probe_count as configured_access_probe_count
+from giraffe.gateway_attribution import POLL_FRACTIONS, configured_probe_count, reader_preflight_bound
+from giraffe.gateway_schedule import gateway_schedule
 from giraffe.concurrent_load import context_window as observed_context_window, prompt_overhead
 from giraffe.identities import gateway_identities_only
 from giraffe.logprob_workload import corpus_width, sample_count
@@ -27,6 +26,7 @@ from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservat
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
+from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, label_prompt, prefix_admitted
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
@@ -91,10 +91,13 @@ def _warning_title(row):
     return CATALOGUE_NAMES.get(check, row["title"])
 
 
-def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], observations=None) -> dict[str, Any]:
+def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], observations=None, *,
+               response: Mapping[str, ResponseBatch] | None = None) -> dict[str, Any]:
     """Describe known traffic time separately from requests at unknown speed."""
     from giraffe.latency import calibrated_context_fixtures, comparable_latency, input_bucket
 
+    if response is None:
+        response = {batch.scenario: batch for batch in response_batches(config)}
     components, unknowns, timeline = [], [], []
     timing_phases = []
     uncertain_observations = []
@@ -106,11 +109,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
     shared_gateway = (not gateway_identities_only(selected) and any(
         _target_count(row, target.name) for row in rows if row["id"] in SHARED_BASELINE_EXCLUDED_WORKLOADS
         for target in config.targets))
-    defer_access = defer_gateway_access(config)
-    cross_target_attribution = deferred_for_shared_targets(config)
-    defer_attribution = cross_target_attribution or (defer_access and "gateway_attribution" in selected)
-    defer_policy = defer_gateway_policy(config) or (defer_access and "gateway_policy" in selected
-                                                  and config.gateway_policy is not None and config.gateway_policy.supported)
+    defer_access, defer_policy, defer_attribution, cross_target_attribution = gateway_schedule(config)
     attribution_steps = {"gateway_attribution", "gateway_attribution_preflight", "gateway_attribution_settle"}
     requirements = required_concurrency(config)
     pool = min(requirements["peak"], config.concurrency) if config.concurrency else requirements["peak"]
@@ -120,7 +119,9 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
 
     def effective(check):
         if check not in effective_configs:
-            options = config.effective_response() if check == "serving" else config.effective_check(check)
+            batch = response.get("warm" if check == "serving" else check)
+            options = ({"samples": batch.count, "request_timeout_seconds": batch.request_timeout_seconds,
+                        "max_output_tokens": batch.max_output_tokens} if batch else config.effective_check(check))
             effective_configs[check] = config.model_copy(update={key: value for key, value in options.items() if key != "limits"})
         return effective_configs[check]
 
@@ -508,7 +509,8 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
         ordered = [row for row in ordered if row["id"] not in {"pack_control", "pack_loaded"}]
         after_context = next(index for index, row in enumerate(ordered) if row["id"] == "context") + 1
         ordered[after_context:after_context] = pack_rows
-    has_initial = any(row["id"] == "initial" for row in ordered)
+    initial_batch = response.get("initial")
+    has_initial = initial_batch is not None
     for target in config.targets:
         has_observations = bool((observations or {}).get(target.name))
         restart_requested = config.restart_target == target.name
@@ -522,7 +524,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
         elif initial_count:
             setup(target.name, "initial", "Initial connection allowance", "test_options.access.request_timeout_seconds"
                   if "access" in selected else "test_options.serving.request_timeout_seconds",
-                  config.effective_initial()["request_timeout_seconds"])
+                  initial_batch.request_timeout_seconds)
         if config.stream and (restarting or (shared_gateway and not restart_requested)):
             # The ordinary initial request consumes quota; readiness is exempt.
             # Optional streamed evidence uses spare quota and shares one timeout across retries.
@@ -543,7 +545,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                       min(5, config.effective_check("cancellation")["cleanup_seconds"]), "test_options.cancellation.cleanup_seconds")
             if count == 0:
                 continue
-            check = {"initial": "serving", "warm": "serving", "pack_control": "correctness",
+            check = {"warm": "serving", "pack_control": "correctness",
                      "pack_loaded": "correctness", "context_first_batch": "context",
                      "recovery_prime": "recovery", "recovery_baseline": "recovery",
                      "limits.stop_control": "cancellation", "backend_cancellation": "cancellation",
@@ -698,9 +700,10 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 continue
             options = effective(check)
             fixtures = fixtures_for(check) if has_observations else {}
-            key = {"initial": "short", "warm": "short", "recovery_baseline": "sustained",
-                   "recovery_prime": "sustained", "recovery": "sustained", "context_first_batch": "context",
-                   "limits.stop_control": "limits"}.get(name, name)
+            batch = response.get(name)
+            key = (batch.fixture_key if batch else
+                   {"recovery_baseline": "sustained", "recovery_prime": "sustained", "recovery": "sustained",
+                    "context_first_batch": "context", "limits.stop_control": "limits"}.get(name, name))
             specs = fixtures.get(key, [])
             concurrency = config.effective_check(check).get("concurrency", 1) if check in {"correctness", "json"} else 1
             measurement_source = None
@@ -1192,7 +1195,8 @@ def _context_window_article(value):
 def _count_state(config: RunConfig | ConfigDraft, *,
                  include_saved_warnings: bool = False,
                  pack_details: dict[str, Any] | None = None,
-                 context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+                 context_windows: dict[str, dict] | None = None,
+                 response: Mapping[str, ResponseBatch] | None = None) -> dict[str, Any]:
     """Count complete fixed work before hard caps; leave adaptive totals unknown.
 
     Rows account for shared controls only once. ``known`` includes only exact
@@ -1247,32 +1251,33 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     # Only fixture cardinalities are needed. Keep context filler small even if
     # the operator has configured a very large context limit.
     fixtures = builtin_fixtures(config.model_copy(update={"context_limit": 128}))
-    initial = bool(selected & {"access", "serving", "first_output", "generation"})
-    if initial or config.restart_target:
-        owner = next((check for check in ("serving", "first_output")
-                      if check in selected and config.test_options.get(check) is not None
-                      and config.test_options[check].max_output_tokens is not None), None)
+    if response is None:
+        response = {batch.scenario: batch for batch in response_batches(config)}
+    initial_batch = response.get("initial")
+    initial = initial_batch is not None
+    if initial_batch or config.restart_target:
+        preparation_batch = initial_batch or initial_response_batch(config)
+        owner = preparation_batch.output_cap_check
         warn_output_space("Initial connection" if initial else "Restart readiness",
-                          config.effective_initial()["max_output_tokens"], config.context_limit,
+                          preparation_batch.max_output_tokens, config.context_limit,
                           f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
-    if initial:
-        add("initial", 1, "One generated request checks the connection. Time to first text uses this same request.",
+    if initial_batch:
+        add("initial", initial_batch.count,
+            "One generated request checks the connection. Time to first text uses this same request.",
             title=CHECK_NAMES["access"])
     if config.restart_target:
         add("restart_readiness", None,
             f"GET readiness polls for {config.restart_target}, then one inference probe outside the request budget.",
             kind="bounded", title="Restart readiness")
-    warm_count = config.effective_response()["samples"] if selected & {"serving", "first_output"} else 0
-    if warm_count:
-        add("warm", warm_count, "Repeated connection requests reused to compare response timing and mixed-length requests.",
+    if warm_batch := response.get("warm"):
+        add("warm", warm_batch.count, "Repeated connection requests reused to compare response timing and mixed-length requests.",
             title=CHECK_NAMES["serving"])
     for check in ("access", "serving", "first_output"):
         if check in selected:
             add(check, 0, "Reuses requests from the other selected checks; adds no requests.")
 
-    if "generation" in selected:
-        count = config.effective_check("generation")["samples"]
-        add("generation", count, f"{count} copies of the generated passage.")
+    if generation_batch := response.get("generation"):
+        add("generation", generation_batch.count, f"{generation_batch.count} copies of the generated passage.")
 
     pack_selected = config.request_source == "request_pack" and bool(selected & {"load", "correctness"})
     pack = active_pack(config)
@@ -1280,6 +1285,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     for check in sorted(selected & {"generation", "context", "correctness", "json",
                                    "cancellation", "recovery", "prefix"}):
         if pack_selected and check == "correctness":
+            continue
+        if check == "generation":
+            owner = generation_batch.output_cap_check
+            warn_output_space(CHECK_NAMES[check], generation_batch.max_output_tokens, config.context_limit,
+                              f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
             continue
         options = config.effective_check(check)
         overrides = config.test_options.get(check)
@@ -1732,7 +1742,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         warnings = [item for item in warnings if item not in {notice["msg"] for notice in notices}]
         warnings.append(combined["msg"])
     request_warnings = grouped
-    return {"rows": rows, "warnings": warnings, "load_plan": load_plan, "load_warnings": load_warnings,
+    return {"rows": rows, "response": response, "warnings": warnings, "load_plan": load_plan, "load_warnings": load_warnings,
             "concurrency_warnings": concurrency_warnings, "request_warnings": request_warnings,
             "effective_windows": effective_windows, "kind": kind, "planned": planned,
             "planned_total": planned_total, "planned_counts": planned_counts, "known_counts": known_counts,
@@ -1745,9 +1755,10 @@ def _count_state(config: RunConfig | ConfigDraft, *,
 
 def count_plan(config: RunConfig | ConfigDraft, *,
                pack_details: dict[str, Any] | None = None,
-               context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
+               context_windows: dict[str, dict] | None = None,
+               _response: Mapping[str, ResponseBatch] | None = None) -> dict[str, Any]:
     """Request counts and budget reserves, without the duration estimator."""
-    state = _count_state(config, pack_details=pack_details, context_windows=context_windows)
+    state = _count_state(config, pack_details=pack_details, context_windows=context_windows, response=_response)
     known_counts, attribution_limit = state["known_counts"], state["attribution_limit"]
     return {"rows": state["rows"], "planned_total": state["planned_total"],
             "known_per_target": state["known"], "known_total": state["known_total"],
@@ -1773,7 +1784,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
         "effective_windows", "kind", "planned", "planned_total", "planned_counts", "known_counts", "known",
         "known_total", "estimated_total", "adaptive_estimates", "exact_limit", "attribution_limit", "quotas",
         "evaluator", "request_count_label", "pack_selected", "minimum_reserved"))
-    timing = _time_plan(config, rows, observations)
+    timing = _time_plan(config, rows, observations, response=state["response"])
     predicted_extensions = timing.pop("load_sending_extensions")
     allowance_kind = timing.pop("load_upper_allowance_kind")
     if load_plan:
@@ -1818,11 +1829,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             **({"known_target_counts": known_counts} if len(set(known_counts.values())) > 1 else {}),
             "conservative_requests_per_target": estimated_total, "adaptive_estimates": adaptive_estimates,
             "load_test": load_plan,
-            "request_settings": {check: (config.effective_check(check) | {
-                                         field: config.effective_response()[field]
-                                         for field in CHECK_OPTION_FIELDS[check]}
-                                         if check in {"serving", "first_output"}
-                                         else pack_settings(config) if check == "correctness" and pack_selected
+            "request_settings": {check: (pack_settings(config) if check == "correctness" and pack_selected
                                          else config.effective_check(check)) for check in config.checks},
             "initial_request_settings": config.effective_initial(),
             "baseline_comparison": {"regression_percent": config.limits.regression_percent,
