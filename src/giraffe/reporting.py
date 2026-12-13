@@ -1229,6 +1229,11 @@ def _compare_load_tests(
             return None
         if dispatched_count(records) != point.get("dispatched", 0):
             return None
+        # Rounded point IDs in older reports could pool requests from distinct
+        # rates. Filtering out those requests cannot repair the saved verdict.
+        rate = point.get("rate")
+        if rate is not None and any((r.load_point or {}).get("rate") not in (None, rate) for r in records):
+            return None
         return records
 
     def snapshot(run, point):

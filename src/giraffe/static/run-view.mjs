@@ -318,6 +318,21 @@ export function memorySize(value,resources={}) {
   if(typeof value!=='number')return ['unavailable','not measured on this platform'].includes(resources.memory_measurement)||resources.measurement_available===false?'not measured on this platform':'not recorded';
   return value>=1024**3?`${number(value/1024**3,2)} GiB`:`${number(value/1024**2,1)} MiB`;
 }
+const responseWarningLabels={
+  repeated_tail:'Repeated text at the end of the answer',
+  excessive_whitespace:'Excessive whitespace after the answer (many line breaks)'
+};
+const hasResponseWarning=record=>record?.response_warnings?.length>0;
+function responseWarningText(record) {
+  return record.response_warnings.map(code=>responseWarningLabels[code] || 'Response warning').join(' · ');
+}
+function renderResponseWarnings(summary) {
+  if(!summary)return '';
+  return `<section class="notice warning" role="status"><strong>${number(summary.count)} request${summary.count===1?'':'s'} with response warnings across this run</strong>
+    <ul>${summary.observed.map(code=>`<li>${responseWarningLabels[code]}</li>`).join('')}</ul>
+    <p>Throughput still counts reported output tokens. These warnings do not change answer scores.</p>
+    <button type="button" class="text-button" data-action="show-response-warnings">Show flagged requests</button></section>`;
+}
 export function requestFilterStatus(record) {
   if(['timeout','timed_out'].includes(record.status))return 'timed_out';
   if(['running','cancelled','failed'].includes(record.status))return record.status;
@@ -850,11 +865,12 @@ function scenarioLabel(record,report) {
   return detail?`${label} · ${detail}`:label;
 }
 function requestIdentity(record,records=source.detail?.live_requests || source.detail?.report?.requests || [],condition=conditionInfo(record),positions=requestPositions(records)) {
-  const position=positions.get(record) || {index:1,total:1};
+  // Full request details and their compact rows are separate objects.
+  const position=positions.get(record) || positions.get(records.find(row=>record.id&&row.id===record.id)) || {index:1,total:1};
   return `Request ${position.index} of ${condition.summary?.planned ?? position.total}`;
 }
 function requestTiming(record) {return record.elapsed_ms==null?(inProgress(requestStatus(record))?'Timing pending':'No timing recorded'):ms(record.elapsed_ms);}
-function requestLabel(record,records,condition=conditionInfo(record),positions) {return `${condition.label}. ${requestIdentity(record,records,condition,positions)} · ${statusLabels[requestStatus(record)] || record.status} · ${requestTiming(record)}`;}
+function requestLabel(record,records,condition=conditionInfo(record),positions) {return `${condition.label}. ${requestIdentity(record,records,condition,positions)} · ${statusLabels[requestStatus(record)] || record.status} · ${requestTiming(record)}${hasResponseWarning(record)?` · ${responseWarningText(record)}`:''}`;}
 function requestIdentityContent(record,records) {
   const workload=record.workload;
   let identity='';
@@ -1379,9 +1395,13 @@ function renderMosaic(records,{budget=records.length,live=false,requestCounts=nu
   }).join('')}</svg></div><div class="viz-footer"><div class="mosaic-legend">${statuses.map(status=>`<span><i class="legend-dot ${status}" aria-hidden="true"></i><span aria-hidden="true">${statusIcons[status]}</span>${statusLabels[status]}${live?'':`<b>${number(records.filter(r=>requestStatus(r)===status).length)}</b>`}</span>`).join('')}${infoHelp('mosaic','Request outcomes','Green means a scored, correct answer. Red means a failed or timed-out request, invalid completion or incorrect answer. Timed-out requests use a clock glyph; cancelled and not-run requests use neutral markers. Unscored completions stay inconclusive. Check verdicts also consider probe intent, timing and aggregate criteria.')}</div>${pages>1?`<div class="mosaic-pages"><button class="text-button" data-action="mosaic-prev" ${page===0?'disabled':''} aria-label="Previous requests">←</button><span class="mono">${offset+1}–${offset+count} / ${number(total)}${liveBudget&&page!==viewState.mosaicLivePage?' · live on another page':''}</span><button class="text-button" data-action="mosaic-next" ${page===pages-1?'disabled':''} aria-label="Next requests">→</button></div>`:''}</div></section>`;
 }
 function renderAllRequests(records,options={}) {
-  const filter=viewState.requestStatusFilter || 'all',filtered=filter!=='all',shown=filtered?records.filter(record=>requestFilterStatus(record)===filter):records;
+  const filter=viewState.requestStatusFilter || 'all',filtered=filter!=='all';
+  const matches=filter==='response_warnings'?hasResponseWarning:record=>requestFilterStatus(record)===filter;
+  const shown=filtered?records.filter(matches):records;
   const positions=requestPositions(records),mosaicOptions={...options,positions,filtered,...(filtered?{budget:shown.length}:{})};
-  const controls=`<div class="request-tools"><label>Status <select id="all-requests-filter" aria-label="Request status">${requestFilterOptions(filter,records.map(requestFilterStatus))}</select></label></div>`;
+  const statuses=records.map(requestFilterStatus),withWarnings=!options.live&&records.some(hasResponseWarning);
+  if(withWarnings)statuses.push('response_warnings');
+  const controls=`<div class="request-tools"><label>${withWarnings?'Filter':'Status'} <select id="all-requests-filter" aria-label="Request ${withWarnings?'filter':'status'}">${requestFilterOptions(filter,statuses)}</select></label></div>`;
   return `<details class="all-requests"${viewState.allRequestsOpen?' open':''}><summary>Individual requests · ${number(records.length)}</summary>${controls}${options.live?renderMosaic(shown,mosaicOptions):`<div class="evidence-band${shown.length<=72?' is-compact':''}">${renderMosaic(shown,mosaicOptions)}${renderBeeswarm(shown,{positions,width:shown.length<=72?500:960})}</div>`}</details>`;
 }
 function renderBeeswarm(records,{width=960,positions=requestPositions(records)}={}) {
@@ -2004,6 +2024,7 @@ function renderReport() {
   env.patch($('#main'),`<div class="page-heading result-heading ${absolute}${entering?' is-entering':''}"><div><div class="eyebrow">Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(absolute==='error'?'Run could not finish':mainFinding(report))}</h1>${renderGuidance(report,d)}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div><div class="actions">${savedBaseline?`<p class="baseline-saved"><span aria-hidden="true">✓</span> Saved as baseline <strong>${escape(savedBaseline.name)}</strong></p>`:''}${resultActions(report,{completePass,savedBaseline})}<button class="button" data-action="rerun">${icon('repeat')} Run again</button>${compareButton}</div></div>
   ${renderBaselineSummary(report,absolute)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
+  ${renderResponseWarnings(report.response_warning_summary)}
   ${actions.renderSavedAnalysis?.()||''}
   ${renderReportToolbar({preparation:'workload'})}${renderPerformance()}
   <section id="report-results" role="tabpanel" aria-labelledby="tab-results" data-live-key="report-results" ${viewState.reportView.tab==='results'?'':'hidden'}>${renderResultsJump()}
@@ -2098,8 +2119,9 @@ function renderTimeoutWarnings(detail,{live=activeState(detail)}={}) {
   const expanded=viewState.timeoutWarningExpansion?.id===detail.id&&viewState.timeoutWarningExpansion.open;
   return `<section class="notice warning ${live?'live':'report'}-timeout-warning" role="status"${live?' aria-live="polite"':''}><strong>${title}</strong> ${infoHelp(`${live?'live':'report'}_timeout_warning`,title,help)}<ul>${warnings.slice(0,4).map(row).join('')}</ul>${warnings.length>4?`<details class="timeout-warning-more" data-timeout-more${expanded?' open':''}><summary><span class="when-closed">Show ${number(warnings.length-4)} more ${warnings.length===5?'target/setting':'targets/settings'}</span><span class="when-open">Show fewer</span></summary><ul>${warnings.slice(4).map(row).join('')}</ul></details>`:''}${(live?detail.live_requests:detail.report?.requests)?.some(record=>requestFilterStatus(record)==='timed_out')?'<div class="actions"><button type="button" class="text-button" data-action="show-timeouts">Show timed-out requests</button></div>':`<p class="hint">${live?'Timed-out requests have left the live request list. The saved report lists all of them.':'Timed-out request details were not kept in this report.'}</p>`}</section>`;
 }
-function showTimedOutRequests() {
-  chooseReportTab('results');filterAllRequests('timed_out');
+function showTimedOutRequests() {showFilteredRequests('timed_out');}
+function showFilteredRequests(filter) {
+  chooseReportTab('results');filterAllRequests(filter);
   $('.all-requests')?.scrollIntoView?.({block:'start'});
 }
 function requestEvaluation(record,report) {
@@ -2132,8 +2154,11 @@ function conditionEvidenceIdentityText(context) {
   return `<strong>Request #${String(context.number).padStart(width,'0')} of ${number(context.total)} · ${escape(context.label)}</strong>`;
 }
 function renderConditionEvidenceIdentity(context) {return `<p class="request-identity condition-evidence-identity">${conditionEvidenceIdentityText(context)}</p>`;}
+function renderRequestWarning(record) {
+  return hasResponseWarning(record)?notice(`${responseWarningText(record)}. Finish reason: ${record.finish_reason}.`,'warning'):'';
+}
 function renderRequestEvidenceContext(record,report,context) {
-  const content=renderRequestContext(record,report.requests);
+  const content=renderRequestWarning(record)+renderRequestContext(record,report.requests);
   return context?content.replace(/<p class="request-identity">[\s\S]*?<\/p>/,renderConditionEvidenceIdentity(context)):content;
 }
 function closeRequestEvidence() {
@@ -2151,7 +2176,8 @@ async function openRequest(id) {
     const record=detail.live_requests?.find(record=>record.id===id);
     if(record?.slot!=null){viewState.requestEvidenceFocus={id,element:env.document.activeElement};env.openLiveRequest(record.slot);if(conditionContext){const identity=$('#request-dialog .request-identity');if(identity){identity.innerHTML=conditionEvidenceIdentityText(conditionContext);identity.setAttribute('data-condition-request-context',JSON.stringify(conditionContext));}}const footer=$('#request-dialog .dialog-footer');if(footer&&$('#test-dialog')?.open)footer.innerHTML='<button class="button" data-action="back-to-test">Back to test details</button>';return;}
   }
-  let r=report?.requests?.find(x=>x.id===id);
+  const compact=report?.requests?.find(x=>x.id===id);
+  let r=compact;
   if(!r&&!activeState(detail))return;
   const dialog=$('#request-dialog');viewState.requestEvidenceFocus={id,element:env.document.activeElement};
   const sequence=++viewState.requestEvidenceSequence;
@@ -2162,7 +2188,17 @@ async function openRequest(id) {
       dialog.innerHTML='<div class="dialog-head"><h2 id="request-title">Request evidence</h2></div><div class="dialog-body"><p role="status">Loading request evidence…</p></div><div class="dialog-footer"><button class="button" data-action="close-dialog">Back</button></div>';
       if(!dialog.open)dialog.showModal();
       try{r=await data.loadRequest(id);if(source.detail?.id!==detail.id||sequence!==viewState.requestEvidenceSequence||!dialog.open)return;viewState.requestEvidenceCache.set(key,r);while(viewState.requestEvidenceCache.size>3)viewState.requestEvidenceCache.delete(viewState.requestEvidenceCache.keys().next().value);}
-      catch(error){if(source.detail?.id===detail.id&&sequence===viewState.requestEvidenceSequence&&dialog.open)dialog.innerHTML=`<div class="dialog-head"><h2 id="request-title">Request evidence unavailable</h2></div><div class="dialog-body">${notice(error.message,'warning')}</div><div class="dialog-footer"><button class="button" data-action="close-dialog">Back to test details</button></div>`;return;}
+      catch(error){
+        if(source.detail?.id!==detail.id||sequence!==viewState.requestEvidenceSequence||!dialog.open)return;
+        // Standalone reports embed only a subset of full records. The compact row still carries warnings.
+        const summary=hasResponseWarning(compact)?`${renderRequestWarning(compact)}
+          <p class="request-identity">${requestIdentityContent(compact,report.requests)}</p>
+          <p>${escape(compact.target)} · Response: ${escape(compact.status)}</p>`:'';
+        dialog.innerHTML=`<div class="dialog-head"><h2 id="request-title">${summary?'Request summary':'Request evidence unavailable'}</h2></div>
+          <div class="dialog-body">${summary}${notice(error.message,'warning')}</div>
+          <div class="dialog-footer"><button class="button" data-action="close-dialog">${$('#test-dialog')?.open?'Back to test details':'Close'}</button></div>`;
+        return;
+      }
     }
   }
   if(!r)return;
@@ -2246,7 +2282,7 @@ function handleSpotKeydown(event) {
   const next=event.key==='Home'?0:event.key==='End'?spots.length-1:Math.max(0,Math.min(spots.length-1,index+delta));
   spot.setAttribute('tabindex','-1');spots[next].setAttribute('tabindex','0');spots[next].focus();return true;
 }
-const reportActions=new Set(['refresh-performance','keep-run','request-input','toggle-checks','compare-saved','compare-run','show-timeouts','timeout-setting','show-failing','show-inconclusive','rerun','choose-next-checks','baseline-dialog']);
+const reportActions=new Set(['refresh-performance','keep-run','request-input','toggle-checks','compare-saved','compare-run','show-timeouts','show-response-warnings','timeout-setting','show-failing','show-inconclusive','rerun','choose-next-checks','baseline-dialog']);
 async function runReportAction(action,event) {
   if(action==='refresh-performance'){loadPerformance({force:true});return true;}
   if(action==='keep-run'){await actions.keepRun();return true;}
@@ -2255,6 +2291,7 @@ async function runReportAction(action,event) {
   if(action==='compare-saved'){await actions.compareWithBaseline();return true;}
   if(action==='compare-run'){const saved=(source.baselines || []).find(item=>item.run_id===source.detail?.id);await actions.runAgain({baseline:saved?.id});return true;}
   if(action==='show-timeouts'){showTimedOutRequests();return true;}
+  if(action==='show-response-warnings'){showFilteredRequests('response_warnings');return true;}
   if(action==='timeout-setting'){const {timeoutKey:key,timeoutSetting:setting}=event.target.closest('[data-action]').dataset,warning=timeoutWarnings(source.detail).find(warning=>warning.key===key);if(warning&&(warning.settings || [warning.setting]).includes(setting)&&!(warning.fixture_settings || []).some(item=>item.setting===setting))await actions.runAgain({focusPath:setting});return true;}
   if(action==='show-failing')showFailingRequests();if(action==='show-inconclusive'){chooseReportTab('results',{anchor:false});const findings=$('#failing-requests');findings?.scrollIntoView?.({block:'start'});findings?.focus({preventScroll:true});}if(action==='rerun')await actions.runAgain();if(action==='choose-next-checks')await actions.chooseNextChecks();if(action==='baseline-dialog')actions.saveBaseline();
   return true;
