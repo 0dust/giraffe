@@ -147,6 +147,7 @@ from .timing import (
 )
 from .timing import missing_timing as _missing_timing
 from .timing import timing_violations as _timing_violations
+from .transport import inference_header_bindings
 
 logger = logging.getLogger(__name__)
 # A context-local sink lets web runs persist evidence without changing request()
@@ -2374,6 +2375,11 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     if connection_failures:
         observations["summary"] = "; ".join(connection_failures)
     config_values = public_config.model_dump(mode="json")
+    # Record the effective overrides so a saved pair cannot mistake a duplicate
+    # default header for a single custom header.
+    for target_config in config_values["targets"]:
+        target_config["api_key_env"], target_config["headers_env"] = inference_header_bindings(
+            target_config["api_key_env"], target_config["headers_env"])
     workload_identity, shared_workload_hash = build_workload_identity(config)
     fixture_values = {key: [spec.model_dump() for spec in specs] for key, specs in fixtures.items()}
     # An unused optional field must not invalidate existing baseline fingerprints.

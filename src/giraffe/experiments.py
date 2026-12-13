@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable
 from datetime import datetime
+from functools import cache
 import json
 import math
 from pathlib import Path
@@ -21,6 +22,7 @@ from .reporting import (
     _LOAD_POINT_FIELDS, _acceptance_status, _load_work_comparison, _recorded_url, compare_baseline,
 )
 from .telemetry import derive_server_metrics
+from .transport import inference_header_bindings
 
 
 _ORDERS = ("AB", "BA")
@@ -138,7 +140,7 @@ def _endpoint_preflights(report, targets, identities):
     for name, identity in identities.items():
         if counts["targets"][name]["sent"] != sent[name] + by_target[name] or (by_target[name] and not identity):
             raise ValueError("Incomplete endpoint traffic")
-    return [(identity, by_target[name]) for name, identity in identities.items() if by_target[name]]
+    return [(name, by_target[name]) for name in identities if by_target[name]]
 
 
 def _inference_headers(target):
@@ -152,6 +154,9 @@ def _inference_headers(target):
         if not isinstance(name, str) or not name or name.lower() in bindings or not isinstance(ref, str) or not ref:
             raise ValueError("Ambiguous inference header bindings")
         bindings[name.lower()] = ref
+    key, custom = inference_header_bindings(key, headers)
+    if custom != headers:
+        raise ValueError("Unverified default header overrides")
     return key, tuple(sorted(bindings.items()))
 
 
@@ -167,7 +172,6 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
 
     targets = {_mapping(item).get("name"): _mapping(item) for item in config.get("targets") or []}
     endpoint = origin(_recorded_url(targets[target].get("url")))
-    selected_headers = _inference_headers(targets[target])
     identities = {}
     for name, peer in targets.items():
         url = _recorded_url(peer.get("url"))
@@ -175,9 +179,15 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
         if endpoint is None or peer_endpoint is None:
             identities[name] = None
         elif peer_endpoint == endpoint:
-            headers = selected_headers if name == target else _inference_headers(peer)
-            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"), headers)
-    preflights = _endpoint_preflights(report, targets, identities)
+            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"))
+
+    # A later target matters only if it also sent a preflight or relevant work.
+    @cache
+    def headers(name):
+        return _inference_headers(targets[name])
+
+    preflights = [(identities[name], headers(name), count)
+                  for name, count in _endpoint_preflights(report, targets, identities)]
 
     start, end = window["sending_start_ms"], window["sending_end_ms"]
     if start is None or window["drain_seconds"] is None:
@@ -210,14 +220,14 @@ def _same_endpoint_traffic(report, config, target, point_id, window):
             # only the time remaining when that probe was prepared.
             timeout = config["request_timeout_seconds"]
             evidence_fields = tuple(record.workload.get("evidence_fields") or ())
-        work = (identity, record.scenario, load, record.fixture_id, record.input_chars,
+        work = (identity, headers(record.target), record.scenario, load, record.fixture_id, record.input_chars,
                 record.requested_max_tokens, timeout, record.stream, evidence_fields)
         if completion is not None and completion <= start + WINDOW_TOLERANCE_MS:
             earlier.append((dispatch, completion, work))
         else:
             overlapping[work] += 1
 
-    return selected_headers, preflights, (earlier, overlapping)
+    return headers(target), preflights, (earlier, overlapping)
 
 
 def _dispatch_times(rows):
@@ -394,6 +404,11 @@ def _compare_pair(order, a, b, target, point_id):
         warnings.append("Deployment evidence changed without a declared setting change.")
 
     config_a, config_b = (_mapping(run.manifest.get("config")) for run in (a_report, b_report))
+    if any("proxy" not in cfg or (cfg["proxy"] is not None and not isinstance(cfg["proxy"], str))
+           for cfg in (config_a, config_b)):
+        reasons.append("The recorded inference proxy settings are unavailable.")
+    elif config_a["proxy"] != config_b["proxy"]:
+        reasons.append("The recorded inference proxy settings differ.")
     a_obs, b_obs = a_side["observation"], b_side["observation"]
     if a_obs is not None and b_obs is not None:
         if a_obs["condition"] != b_obs["condition"]:

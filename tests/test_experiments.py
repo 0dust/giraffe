@@ -132,6 +132,8 @@ def test_unfinished_report_still_identifies_a_reused_run(tmp_path):
     ("overlapping", "same", "headers", False),
     ("preceding", "same", "headers", False),
     ("subsequent", "same", "headers", True),
+    ("subsequent", "same", "ambiguous", True),
+    ("overlapping", "same", "ambiguous", False),
     ("overlapping", "different", "headers", True),
     ("overlapping", "same", "schedule", False),
     ("preceding", "same", "timeout", False),
@@ -158,6 +160,8 @@ def test_peer_traffic_before_or_during_the_selected_window(
         config["targets"].append({**target, "name": "peer", "url": peer_url})
         if run is b and changed == "headers":
             config["targets"][-1]["headers_env"] = {"X-Route": "ROUTE_B"}
+        if changed == "ambiguous":
+            config["targets"][-1]["headers_env"] = {"X-Tier": "TIER", "x-tier": "OTHER"}
         peer = run.requests[0]
         run.requests.append(peer.model_copy(update={
             "id": "peer-request", "target": "peer", "dispatch_ms": start,
@@ -174,7 +178,10 @@ def test_peer_traffic_before_or_during_the_selected_window(
     else:
         assert pair["status"] == "invalid"
         assert pair["deltas"] is None
-        assert "Traffic at the selected endpoint differs before or during the Load window." in pair["reasons"]
+        if changed == "ambiguous":
+            assert any("could not be established" in reason for reason in pair["reasons"])
+        else:
+            assert "Traffic at the selected endpoint differs before or during the Load window." in pair["reasons"]
 
 
 @pytest.mark.parametrize("order", ["AB", "BA"])
@@ -584,6 +591,8 @@ def test_preparation_order_matches_pairwise_serial_constraints():
 @pytest.mark.parametrize(("change", "matched"), [
     ("case-and-order", True), ("header-name", False), ("key-ref", False),
     ("metrics-only", True), ("duplicate", False), ("peer-preflight", False),
+    ("empty-key", True), ("ambiguous-preflight", False),
+    ("ambiguous-authorization", False), ("ambiguous-accept", False),
 ])
 def test_inference_bindings_are_scoped_to_participating_targets(tmp_path, change, matched):
     a, b = _report("a", 0), _report("b", 1)
@@ -596,6 +605,17 @@ def test_inference_bindings_are_scoped_to_participating_targets(tmp_path, change
         right["headers_env"]["X-Backend"] = right["headers_env"].pop("x-route")
     elif change == "key-ref":
         right["api_key_env"] = "PRIVATE_KEY"
+    elif change in ("ambiguous-authorization", "ambiguous-accept"):
+        # Without canonical overrides the saved settings could have sent two headers.
+        header = change.removeprefix("ambiguous-")
+        left["api_key_env"] = right["api_key_env"] = "PRIVATE_KEY"
+        left["headers_env"] = {header.title(): "PRIVATE_OVERRIDE"}
+        right["headers_env"] = {header: "PRIVATE_OVERRIDE"}
+    elif change == "empty-key":
+        right["api_key_env"] = ""
+    elif change == "ambiguous-preflight":
+        for run in (a, b):
+            run.manifest["config"]["targets"][1]["headers_env"] = {"X-Tier": "TIER", "x-tier": "OTHER"}
     elif change == "metrics-only":
         right["metrics_headers_env"] = {"X-Tier": "PRIVATE_METRICS"}
     elif change == "duplicate":

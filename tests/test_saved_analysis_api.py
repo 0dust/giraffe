@@ -552,3 +552,28 @@ def test_experiment_preserves_changed_measurement_status_with_same_value(tmp_pat
     assert field["baseline"]["configured"] == {"value": 4096, "status": "unverified"}
     assert field["current"]["configured"] == {"value": 4096, "status": "stale"}
     assert "PRIVATE_" not in response.text
+
+
+@pytest.mark.parametrize(("before", "after", "matched"), [
+    (None, "http://PRIVATE_PROXY:8888", False),
+    ("http://PRIVATE_PROXY:8888", "http://PRIVATE_PROXY:9999", False),
+    ("http://PRIVATE_PROXY:8888", "http://PRIVATE_PROXY:8888", True),
+])
+def test_experiment_checks_proxy_privately_in_cli_and_browser(tmp_path, capsys, before, after, matched):
+    paths = []
+    for minute, (name, proxy) in enumerate((("a", before), ("b", after))):
+        report, path = _saved_load(tmp_path, name, minute)
+        report.manifest["config"]["proxy"] = proxy
+        path.write_text(report.model_dump_json())
+        paths.append(str(path))
+
+    assert main(["experiment", "--target", "local", "--point", "point", "--pair", "AB", *paths, "--json"]) == 0
+    response = _experiment(_browser(tmp_path), _pair("a", "b"))
+    assert response.status_code == 200
+    for output in (capsys.readouterr().out, response.text):
+        assert "PRIVATE_PROXY" not in output
+        pair, = json.loads(output)["pairs"]
+        assert (pair["status"] == "matched") is matched, pair["reasons"]
+        if not matched:
+            assert any("proxy" in reason.lower() for reason in pair["reasons"])
+            assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None

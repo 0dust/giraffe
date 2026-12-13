@@ -239,3 +239,43 @@ def test_inference_header_binding_change_blocks_deltas(save_recipe_report, capsy
     assert any("header" in issue.lower() for issue in pair["reasons"])
     assert pair["deltas"] is pair["group_deltas"] is pair["repeatability"] is None
     assert "PRIVATE_VALUE" not in output and "ROUTE_" not in output
+
+
+def test_custom_headers_override_defaults_in_requests_and_comparison(save_recipe_report, capsys, monkeypatch):
+    import httpx
+
+    sent = []
+    send = httpx.AsyncClient.send
+
+    async def capture(client, request, **kwargs):
+        if request.url.path.endswith("/chat/completions"):
+            sent.append((request.headers.get_list("authorization"), request.headers.get_list("accept")))
+        return await send(client, request, **kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", capture)
+    monkeypatch.setenv("PRIVATE_AUTH", "custom-auth")
+    monkeypatch.setenv("PRIVATE_ACCEPT", "application/json")
+    for name, auth, accept in (("a", "Authorization", "Accept"), ("b", "authorization", "aCCEPT")):
+        def configure(config):
+            config["targets"][0].update(api_key_env=f"UNUSED_{name}",
+                                        headers_env={auth: "PRIVATE_AUTH", accept: "PRIVATE_ACCEPT"})
+            config["load_test"]["schedule"]["duration_seconds"] = 3
+            config["load_test"]["pass_criteria"]["min_valid_responses"] = 4
+
+        if name == "a":
+            monkeypatch.setenv("UNUSED_a", "ignored")
+        else:
+            monkeypatch.delenv("UNUSED_b", raising=False)
+        sent.clear()
+        save_recipe_report(name, "off", configure)
+        assert sent and all(row == (["custom-auth"], ["application/json"]) for row in sent), sent
+
+    capsys.readouterr()
+    assert main(["experiment", "--target", "vllm", "--point",
+                 "load_primary_combinations_short_short_constant_r2",
+                 "--pair", "AB", "a", "b", "--json"]) == 0
+    output = capsys.readouterr().out
+    pair, = json.loads(output)["pairs"]
+    assert pair["status"] == "matched", pair["reasons"]
+    assert pair["deltas"]["completion_p50_ms"] == pytest.approx(0)
+    assert "PRIVATE_" not in output and "custom-auth" not in output

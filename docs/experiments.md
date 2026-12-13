@@ -169,7 +169,10 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
   can warm the server during preflight. For targets sharing a scheme, host
   and port, Giraffe withholds deltas when recorded inference preflights,
   earlier workload order or traffic during the window differ. It checks
-  paths, API versions and inference header bindings for participating targets.
+  paths, API versions and effective inference header bindings for participating
+  targets. Different recorded proxy settings also prevent a match. Verify
+  environment proxy settings separately, since the report records only the
+  explicit proxy configuration.
   Header names are case-insensitive. The comparison checks the variable names
   in `headers_env` and `api_key_env`. It cannot detect a change in the value
   behind the same variable name. Both reports must include complete request
