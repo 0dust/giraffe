@@ -286,7 +286,7 @@ def planned_conditions(config: Any, *,
     authoritative lifecycle events replace them under the same target/id key.
     Setup, calibration and warm-up remain request/check evidence only.
     """
-    from .cancellation_recipe import BACKEND_STEP, cancellation_recipe
+    from .cancellation_recipe import cancellation_recipe
     from .fixtures import builtin_fixtures
     from .gateway_access import eligible_probe_count
     from .load_test import scheduled_count, test_points
@@ -348,11 +348,9 @@ def planned_conditions(config: Any, *,
         add("scale_down_long", config.scale_down.long_cohort_size, "upper_bound")
         add("scale_down_followup")
     if "cancellation" in selected:
+        # Only the fixed steps are planned conditions. Runtime evidence decides which backend requests exist.
         for step in cancellation_recipe(config.effective_check("cancellation"), builtin_fixtures(config)["limits"]):
-            # Backend verification conditions are created at run time (planned=None):
-            # runtime evidence decides which of its requests exist.
-            if step.scenario != BACKEND_STEP:
-                add(step.scenario, step.count, step.kind)
+            add(step.scenario, step.count, step.kind)
     for identifier in ("recovery_baseline", "sustained", "recovery"):
         row = plan_rows.get(identifier)
         if row and row["requests_per_target"] != 0:

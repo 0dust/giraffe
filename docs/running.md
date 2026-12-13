@@ -85,6 +85,36 @@ its follow-up (`limits.backend_cancel`, `limits.backend_cancel.followup`, former
 `max_output_tokens` lets a reasoning model stream before the probe is cancelled. A larger allowance does not force a longer answer
 and still needs room alongside the prompt in the model's context window.
 
+### Server stop evidence
+
+Selecting Cancellation always checks whether the server stopped the cancelled request.
+A client disconnect alone cannot show that, so Giraffe reads the server's own record of
+the request. It needs Giraffe on the server's machine (a `localhost` URL), a declared
+engine (`metrics_profile` or deployment runtime) and that engine's evidence:
+
+- **vLLM:** start vLLM with `--scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler`,
+  Giraffe installed in the server's Python environment, `GIRAFFE_TRACE_FILE` (an existing
+  file) and `GIRAFFE_TRACE_MODEL` (the served model name); set
+  `test_options.cancellation.trace_file` to that file.
+- **SGLang:** run `giraffe sglang-traces --output FILE` (the `sglang-tracing` extra) with
+  SGLang exporting OTLP traces to `127.0.0.1:4318`; set `test_options.cancellation.trace_file`
+  to `FILE`.
+- **Ollama:** `test_options.cancellation.server_log` can show capacity release, which
+  leaves server stop inconclusive. Evidence that the server continued to the full output
+  budget can fail server stop. Giraffe needs the target to declare
+  `deployment.serving` `parallelism: 1` and `exclusive: true`; without them no probe is sent.
+
+Other engines report no per-request termination. When the settings do not qualify the
+target for server-stop probes, Giraffe sends no extra server-stop requests and reports
+why server stop is **inconclusive**. Cancellation is inconclusive unless another part
+fails, such as a wrong streamed answer. Either verdict makes CI exit non-zero with the
+default `--fail-on inconclusive`. A reply that finishes before the cancellation trigger
+(`cancel_after_chunks`, default 5 generated chunks) leaves cancellation unverified: "Reply finished before cancellation could be exercised."
+The request plan counts server-stop requests only for targets that meet these settings, and
+that count is an upper bound: it drops to 0 when the trace file or Ollama log cannot be read
+at run time, which the plan does not check because it is often previewed before the server
+starts.
+
 ### Reasoning models
 
 YAML `request_options` are defaults for ordinary requests: a fixture or request-pack

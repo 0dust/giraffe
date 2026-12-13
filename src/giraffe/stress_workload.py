@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 
 from . import clock
-from .cancellation_recipe import BACKEND_STEP, cancellation_recipe
+from .cancellation_recipe import cancellation_recipe
 from .fixtures import deterministic_options, traffic_fixtures
 from .request_outcome import request_outcome
 
@@ -40,9 +40,10 @@ async def execute_cancellation(run, target, client, effective, options, *, built
         probe_timeout = min(options["deadline_probe_ms"] / 1000, effective.request_timeout_seconds)
         run.observations[target.name]["deadline_probe_ms"] = probe_timeout * 1000
         await run.request(target, client, deadline_spec, timeout_override=probe_timeout)
-    if BACKEND_STEP in planned:
-        from giraffe.backend_cancellation import exercise
-        await exercise(run, target, client, fixtures)
+    from .backend_cancellation import exercise
+
+    # The exercise records why verification is unavailable and only sends for eligible targets.
+    await exercise(run, target, client, fixtures)
 
 
 def prepare_recovery(run, target, effective, *, builtin_fixtures):

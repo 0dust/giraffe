@@ -36,6 +36,7 @@ from .answer_evaluation import (
 )
 from .check_catalog import CHECK_CATALOG
 from .check_finalization import (
+    apply_cancellation_unfinished,
     apply_client_errors,
     apply_interruptions,
     apply_preparation_blockers,
@@ -45,6 +46,8 @@ from .check_verdicts import (
     access_remedy,
     answer_failures,
     answer_remedy,
+    cancellation_inconclusive_remedy,
+    cancellation_section_prefix,
     concurrency_caveat,
     load_pass,
     mechanism_remedy,
@@ -170,6 +173,14 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
     if "consistency" in config.checks and config.consistency and config.consistency.logprobs is None:
         versions["consistency"] = WORKLOAD_VERSIONS["consistency"]
     workload_identity = {"workload_versions": versions, "settings": workload_settings}
+    if "cancellation" in config.checks:
+        from .cancellation_recipe import probe_runtime
+
+        versions["cancellation"] = WORKLOAD_VERSIONS["cancellation"]
+        workload_identity["server_stop_targets"] = {
+            target.name: runtime for target in config.targets
+            if (runtime := probe_runtime(config, target)) is not None
+        }
     conversations = []
     if "sessions" in config.checks and config.sessions:
         conversations.append(config.sessions)
@@ -379,9 +390,8 @@ class _Run:
         self.memory_limit_reason = None
         self.endpoint_abort_reasons = {}
         self.client_error_reasons = {}
-        # Keep typed setup and backend causes alongside their observations.
+        # Store the restart cause alongside its observation.
         self.restart_reasons = {}
-        self.backend_cancellation_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -1593,10 +1603,11 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 [r for r in all_records if r.scenario == "client_deadline"],
                 metrics, stream=config.stream,
                 cancel_after_chunks=run.config.effective_check("cancellation")["cancel_after_chunks"],
+                planned_samples=config.samples,
                 backend=observations.get("backend_cancellation", {
-                    "status": "unverified", "summary": "Backend verification was not enabled."}),
+                    "reason": "not_run", "attempted": 0, "probes": []}),
                 deadline_probe_ms=observations.get("deadline_probe_ms"),
-                warm=warm, backend_reason=run.backend_cancellation_reasons.get(target.name),
+                warm=warm,
             )
         elif check_id == "recovery":
             from .stress_evaluation import evaluate_recovery
@@ -1610,7 +1621,12 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             pack, control_reasons = _pack_results(run, target)
             metrics["request_pack"] = pack
             status, summary, why = pack_verdict(status, summary, pack, why, control_reasons, stream=config.stream)
-        if status == "pass" and check_id in run.unfinished[target.name]:
+        unfinished = check_id in run.unfinished[target.name]
+        if check_id == "cancellation":
+            if unfinished and "cancellation_results" in metrics:
+                status, summary, why = apply_cancellation_unfinished(status, summary, metrics, why)
+            summary = cancellation_section_prefix(metrics) + summary
+        elif unfinished and status == "pass":
             status, summary, why = ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
                                     [rc.reason("unfinished")])
             metrics["reason_code"] = "unfinished"
@@ -1718,14 +1734,19 @@ def _deadline_remediation(config):
     return action
 
 
+def _suggested_budget(config, plan):
+    # Use the same per-target allowances as the preview, without making a bounded plan exact.
+    return plan.get("suggested_request_limit") or plan["required_request_limit"] or max(
+        plan["known_total"], (plan["conservative_requests_per_target"]
+                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+
+
 def _budget_remediation(config, check_id):
     if check_id == "load":
         return {"action": "set_limit", "limit": "max_duration", "clear": "max_requests"}
     from .planning import count_plan
     plan = count_plan(config)
-    planned = plan["required_request_limit"] or max(
-        plan["known_total"], (plan["conservative_requests_per_target"]
-                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+    planned = _suggested_budget(config, plan)
     if check_id == "gateway_attribution":
         planned = max(planned, plan.get("attribution_request_limit", 0))
     return {"action": "set_limit", "limit": "max_requests",
@@ -1748,9 +1769,7 @@ def _budget_guidance(config, check_id=None):
     if check_id == "load":
         return ("Allow the configured Load test sending windows, local preparation, and outstanding request timeouts; "
                 "set the request limit (Maximum requests) using observed throughput. Duration-based requests have no fixed count.")
-    planned = plan["required_request_limit"] or max(
-        plan["known_total"], (plan["conservative_requests_per_target"]
-                              - plan["adaptive_estimates"].get("concurrency", 0)) * len(config.targets))
+    planned = _suggested_budget(config, plan)
     amount = f"to at least {max(planned, config.max_requests + 1)}"
     return (f"Raise max_requests (or --max-requests) {amount}, "
             f"or select fewer checks. The plan has {plan['known_total']} known planned requests; adaptive traffic may need more.")
@@ -1912,6 +1931,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
                 summary += difference
 
     samples = max(2, config.samples, limits.min_samples)
+    cancellation = metrics.get("cancellation_results") or {}
+    followup_stage = cancellation.get("followup", {}).get("backend_stage")
     if check.id == "gpu":
         # GPU samples are exporter readings, never scored completion answers.
         remedy = ("configure a reachable GPU metrics exporter with fresh per-device samples "
@@ -1919,11 +1940,16 @@ def _verdict_summary(check, config, records, budget, engine=None):
                   "inspect reported device errors before rerunning")
     elif check.status == "fail" and metrics.get("answer_verdict"):
         verdict = metrics["answer_verdict"]
-        remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"])
+        remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"],
+                                   cancellation.get("server_stopped"), followup_stage=followup_stage)
                   if verdict["kind"] == "mechanism"
                   else answer_remedy(check.id, verdict["kind"], metrics["answer_misses"], metrics["answer_failures"]))
     elif check.status == "fail" and check.id in {"cancellation", "recovery"} and metrics.get("mechanism_cause"):
-        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [])
+        remedy = mechanism_remedy(check.id, metrics["mechanism_cause"], [],
+                                  cancellation.get("server_stopped"), followup_stage=followup_stage)
+    elif (check.id == "cancellation" and check.status == "inconclusive"
+          and (cancellation_remedy := cancellation_inconclusive_remedy(metrics))):
+        remedy = cancellation_remedy
     elif check.status == "fail" and metrics.get("concurrency_role") == "untested":
         remedy = ("compare the expected and received answers, then rerun with --simultaneous-limit 1 --default-concurrency 1 to see whether the "
                   "misses depend on concurrent load")

@@ -58,6 +58,15 @@ If an imported baseline run ID exceeds that limit, the baseline regression
 reason omits the ID. The baseline check still carries the full ID in
 `metrics.baseline_run_id`.
 
+Cancellation reports five section statuses in `metrics.cancellation_results`.
+The overall result can pass when all five pass. Its reasons list any verified
+mechanism failures in verdict order, starting with `server_stop_failed` when
+matching server evidence shows that a cancelled request kept running. When the
+server-stop section determines an inconclusive verdict, its code is
+`backend_unverified`. An unrun cap probe is `cap_not_run`, an incomplete set of
+follow-ups is `followup_not_run`, and unscored completed answers are
+`missing_judgments`.
+
 ## Baseline comparability
 
 `report.json` exposes `baseline.targets[].comparability` and the worst target verdict
@@ -134,7 +143,6 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `request_pack_differs` | `not_comparable` | Request pack identity differs. |
 | `judge_incomplete` | `unknown` | Judge results are incomplete. |
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
-| `cancellation_grading_differs` | `not_comparable` | Cancellation verdict definitions differ. |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
