@@ -332,6 +332,10 @@ def test_undeclared_access_reason_is_recorded_and_run_suite_matches_production(m
     assert strict[0] not in {"blocked", "internal_error"} and strict[1] is None
     assert {row["reason"] for row in strict[3]} == {"new_reason"}
     assert production == strict
+    # Both cases still match their declared expectation; only the reason is undeclared.
+    assert strict[0] == "pass" and ("gateway_access", "pass") in strict[2]
+    assert sorted((row["expected"], row["observed"], row["status"]) for row in strict[3]) == [
+        ("allow", "allow", "pass"), ("deny", "deny", "pass")]
 
 
 async def test_expected_allow_but_recognized_denial_fails(monkeypatch):

@@ -563,7 +563,7 @@ async def _strict_offer_violation_run_suite_scenario(monkeypatch, tmp_path):
         report = await runner.run_suite(cfg, on_scale_down_control=controls.append)
         check, = (check for check in report.checks if check.id == 'scale_down')
         followups = sum(record.scenario == 'scale_down_followup' for record in report.requests)
-        return check.status, [control.phase for control in controls], followups
+        return check.status, check.summary.split(';')[0], [control.phase for control in controls], followups
 
     control = await outcome()
     assert take_violations() == []
@@ -572,4 +572,5 @@ async def _strict_offer_violation_run_suite_scenario(monkeypatch, tmp_path):
     assert await outcome() == control
     violations = take_violations()
     assert violations and set(violations) == {"Undeclared offer transition: 'dispatching' -> 'started'"}
-    assert control[1] == ['finished'] and control[2] > 0
+    # The fixture's continuity evidence is incomplete, so both runs end inconclusive for that reason.
+    assert control[:3] == ('inconclusive', 'Continuity: inconclusive', ['finished']) and control[3] > 0
