@@ -2709,9 +2709,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         if failures or load_failures:
             status = "fail"
             summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
-            baseline_reasons = [rc.reason("baseline_regression", metric_regressions=len(failures),
-                                 load_regressions=len(load_failures), baseline_run_id=baseline.run_id,
-                                 uncompared_reason_codes=reason_codes)]
+            baseline_reasons = [
+                rc.reason("baseline_regression", metric_regressions=len(failures), load_regressions=len(load_failures),
+                          uncompared_reason_codes=reason_codes, baseline_run_id=baseline.run_id)
+                if len(baseline.run_id) <= rc.MAX_REASON_STR_CHARS else
+                rc.reason("baseline_regression", metric_regressions=len(failures), load_regressions=len(load_failures),
+                          uncompared_reason_codes=reason_codes)]
             if load_failures:
                 summary += f" {len(load_failures)} previously acceptable tested load(s) now fail."
             if verdict_reasons:

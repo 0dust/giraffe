@@ -206,9 +206,10 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Journal recovery (evidence._recovered_report).
     "giraffe_stopped_before_finish": ReasonSpec(frozenset({INCONCLUSIVE}), required={"requests_recorded": "int"}),
     # Baseline comparison check (reporting.compare_baseline).
+    # Imported run IDs can exceed the reason string limit. The full ID is always in metrics["baseline_run_id"].
     "baseline_regression": ReasonSpec(frozenset({FAIL}), required={
-        "metric_regressions": "int", "load_regressions": "int", "baseline_run_id": "str",
-        "uncompared_reason_codes": "list[str]"}, values={"uncompared_reason_codes": "BASELINE_REASON_CODES"}),
+        "metric_regressions": "int", "load_regressions": "int", "uncompared_reason_codes": "list[str]"},
+        optional={"baseline_run_id": "str"}, values={"uncompared_reason_codes": "BASELINE_REASON_CODES"}),
     "baseline_nothing_comparable": ReasonSpec(
         frozenset({INCONCLUSIVE}), required={"reason_codes": "list[str]", "missing_checks": "list[str]"},
         optional={"load_reason_code": "str", "min_samples": "int"},
