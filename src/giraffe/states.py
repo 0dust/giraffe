@@ -9,9 +9,100 @@ from .availability import CAUSES
 logger = logging.getLogger(__name__)
 # Tests turn this on so undeclared lifecycle states and comparison reasons fail instead of logging.
 STRICT_TRANSITIONS = False
-# Undeclared offer, policy, access and multi-user writes seen under STRICT_TRANSITIONS; tests fail on them at teardown.
+# Guards that run inside workload tasks record violations in strict mode so tests fail at teardown.
 STRICT_VIOLATIONS: list[str] = []
 
+
+# Tokenizer provenance, preparation observations, plan estimates, and judging evidence.
+TOKENIZER_SOURCE_TARGET_MODEL: Final = "target_model"
+TOKENIZER_SOURCE_REMEMBERED_MAPPING: Final = "remembered_mapping"
+TOKENIZER_SOURCE_SERVER_MODEL_ROOT: Final = "server_model_root"
+TOKENIZER_SOURCE_HUB_RESOLUTION: Final = "hub_resolution"
+TOKENIZER_SOURCE_BUILTIN_FALLBACK: Final = "builtin_fallback"
+TOKENIZER_SOURCE_CONFIGURED: Final = "configured"
+TOKENIZER_SOURCE_BUILTIN: Final = "builtin"
+TOKENIZER_SOURCES: Final = (
+    TOKENIZER_SOURCE_TARGET_MODEL,
+    TOKENIZER_SOURCE_REMEMBERED_MAPPING,
+    TOKENIZER_SOURCE_SERVER_MODEL_ROOT,
+    TOKENIZER_SOURCE_HUB_RESOLUTION,
+    TOKENIZER_SOURCE_BUILTIN_FALLBACK,
+    TOKENIZER_SOURCE_CONFIGURED,
+    TOKENIZER_SOURCE_BUILTIN,
+)
+
+TOKENIZER_CALIBRATION_CALIBRATED: Final = "calibrated"
+TOKENIZER_CALIBRATION_UNAVAILABLE: Final = "unavailable"
+TOKENIZER_CALIBRATION_STATUSES: Final = (
+    TOKENIZER_CALIBRATION_CALIBRATED,
+    TOKENIZER_CALIBRATION_UNAVAILABLE,
+)
+
+TOKENIZER_CALIBRATION_REASON_TOKENIZER_UNAVAILABLE: Final = "tokenizer_unavailable"
+TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH: Final = "minimum_prompt_length"
+TOKENIZER_CALIBRATION_REASON_INPUT_SIZING_UNAVAILABLE: Final = "input_sizing_unavailable"
+TOKENIZER_CALIBRATION_REASON_CONTEXT_WINDOW_EXCEEDED: Final = "context_window_exceeded"
+TOKENIZER_CALIBRATION_REASONS: Final = (
+    TOKENIZER_CALIBRATION_REASON_TOKENIZER_UNAVAILABLE,
+    TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH,
+    TOKENIZER_CALIBRATION_REASON_INPUT_SIZING_UNAVAILABLE,
+    TOKENIZER_CALIBRATION_REASON_CONTEXT_WINDOW_EXCEEDED,
+)
+
+RESIDENCY_UNKNOWN: Final = "unknown"
+RESIDENCY_RESIDENT: Final = "resident"
+RESIDENCY_NOT_RESIDENT: Final = "not_resident"
+RESIDENCY_STATES: Final = (
+    RESIDENCY_UNKNOWN,
+    RESIDENCY_RESIDENT,
+    RESIDENCY_NOT_RESIDENT,
+)
+
+RESIDENCY_BEFORE_PREPARATION: Final = "before_preparation"
+RESIDENCY_AFTER_PREPARATION: Final = "after_preparation"
+RESIDENCY_PHASES: Final = (
+    RESIDENCY_BEFORE_PREPARATION,
+    RESIDENCY_AFTER_PREPARATION,
+)
+
+PLAN_CONFIDENCE_LOW: Final = "low"
+PLAN_CONFIDENCE_MEDIUM: Final = "medium"
+PLAN_CONFIDENCE_HIGH: Final = "high"
+PLAN_CONFIDENCE: Final = (
+    PLAN_CONFIDENCE_LOW,
+    PLAN_CONFIDENCE_MEDIUM,
+    PLAN_CONFIDENCE_HIGH,
+)
+
+JUDGING_STOP_CANCELLED: Final = "cancelled"
+JUDGING_STOP_PHASE_DEADLINE: Final = "phase_deadline"
+JUDGING_STOP_REASONS: Final = (
+    JUDGING_STOP_CANCELLED,
+    JUDGING_STOP_PHASE_DEADLINE,
+)
+
+JUDGE_VOTE_ERROR_CANCELLED: Final = JUDGING_STOP_CANCELLED
+JUDGE_VOTE_ERROR_PHASE_DEADLINE: Final = JUDGING_STOP_PHASE_DEADLINE
+JUDGE_VOTE_ERROR_NOT_EVALUATED: Final = "not_evaluated"
+JUDGE_VOTE_ERROR_TIMEOUT: Final = "timeout"
+JUDGE_VOTE_ERROR_HTTP_ERROR: Final = "http_error"
+JUDGE_VOTE_ERROR_REQUEST_FAILED: Final = "request_failed"
+JUDGE_VOTE_ERROR_TRUNCATED_RESPONSE: Final = "truncated_response"
+JUDGE_VOTE_ERROR_INVALID_COMPLETION: Final = "invalid_completion"
+JUDGE_VOTE_ERROR_INVALID_VERDICT: Final = "invalid_verdict"
+JUDGE_VOTE_ERROR_CLIENT_INITIALIZATION: Final = "client_initialization"
+JUDGE_VOTE_ERROR_REASONS: Final = (
+    JUDGE_VOTE_ERROR_CANCELLED,
+    JUDGE_VOTE_ERROR_PHASE_DEADLINE,
+    JUDGE_VOTE_ERROR_NOT_EVALUATED,
+    JUDGE_VOTE_ERROR_TIMEOUT,
+    JUDGE_VOTE_ERROR_HTTP_ERROR,
+    JUDGE_VOTE_ERROR_REQUEST_FAILED,
+    JUDGE_VOTE_ERROR_TRUNCATED_RESPONSE,
+    JUDGE_VOTE_ERROR_INVALID_COMPLETION,
+    JUDGE_VOTE_ERROR_INVALID_VERDICT,
+    JUDGE_VOTE_ERROR_CLIENT_INITIALIZATION,
+)
 
 # Check / run verdict: report.json overall/checks[].status and CLI JSON outcome (models.Status).
 CHECK_PASS: Final = "pass"
@@ -560,6 +651,42 @@ def _undeclared(message: str) -> None:
         STRICT_VIOLATIONS.append(message)
 
 
+def check_tokenizer_source(source: str) -> None:
+    """Flag an undeclared tokenizer source."""
+    if source not in TOKENIZER_SOURCES:
+        _undeclared(f"Undeclared tokenizer source: {source!r}")
+
+
+def check_residency_state(state: str) -> None:
+    """Flag an undeclared residency state."""
+    if state not in RESIDENCY_STATES:
+        _undeclared(f"Undeclared residency state: {state!r}")
+
+
+def check_plan_confidence(confidence: str) -> None:
+    """Flag an undeclared plan confidence."""
+    if confidence not in PLAN_CONFIDENCE:
+        _undeclared(f"Undeclared plan confidence: {confidence!r}")
+
+
+def check_judging_stop_reason(reason: str | None) -> None:
+    """Flag an undeclared judging stop reason when judging stopped early."""
+    if reason is not None and reason not in JUDGING_STOP_REASONS:
+        _undeclared(f"Undeclared judging stop reason: {reason!r}")
+
+
+def check_judge_vote_error_reason(reason: str) -> None:
+    """Flag an undeclared judge vote error reason."""
+    if reason not in JUDGE_VOTE_ERROR_REASONS:
+        _undeclared(f"Undeclared judge vote error reason: {reason!r}")
+
+
+def check_tokenizer_calibration(status: str, reason: str | None) -> None:
+    """Check the saved calibration vocabulary, including success without a reason."""
+    if status not in TOKENIZER_CALIBRATION_STATUSES or (reason is not None and reason not in TOKENIZER_CALIBRATION_REASONS):
+        _undeclared(f"Undeclared tokenizer calibration: {status!r} / {reason!r}")
+
+
 def check_gateway_policy_outcome(qualification: str, status: str) -> None:
     """Flag an undeclared qualification or qualification/status pair."""
     if status in GATEWAY_POLICY_STATUSES.get(qualification, ()):
@@ -715,6 +842,14 @@ def recovery_state(state: str | None, *, error_kind: str | None, journal_intact:
 
 def describe() -> dict:
     return {
+        "tokenizer_sources": list(TOKENIZER_SOURCES),
+        "tokenizer_calibration_statuses": list(TOKENIZER_CALIBRATION_STATUSES),
+        "tokenizer_calibration_reasons": list(TOKENIZER_CALIBRATION_REASONS),
+        "residency_states": list(RESIDENCY_STATES),
+        "residency_phases": list(RESIDENCY_PHASES),
+        "plan_confidence": list(PLAN_CONFIDENCE),
+        "judging_stop_reasons": list(JUDGING_STOP_REASONS),
+        "judge_vote_error_reasons": list(JUDGE_VOTE_ERROR_REASONS),
         "gateway_policy_qualifications": sorted(GATEWAY_POLICY_QUALIFICATIONS),
         "gateway_access_expected": sorted(GATEWAY_ACCESS_EXPECTED),
         "gateway_access_observations": sorted(GATEWAY_ACCESS_OBSERVATIONS),

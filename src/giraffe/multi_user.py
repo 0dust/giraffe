@@ -733,7 +733,7 @@ async def execute(run, target, client):
                 if key not in calibration:
                     calibration[key] = await calibrate(run, target, client, load_settings, *key)
                     observation["calibrations"].append(calibration[key])
-                if calibration[key]["status"] not in {"calibrated"}:
+                if calibration[key]["status"] != states.TOKENIZER_CALIBRATION_CALIBRATED:
                     reason = calibration[key].get("reason") or "input preparation unavailable"
                     break
         sequences = {}

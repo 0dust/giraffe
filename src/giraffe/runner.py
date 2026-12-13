@@ -1019,8 +1019,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
         run.observations[target.name]["deployment"] = await deployment.snapshot(target, config, run.deadline, run.stop,
                     **({"run_start": run.start} if "scale_down" in config.checks else {}))
         run.observations[target.name]["deployment"]["model_residency"] = {
-            "before_preparation": run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
-            "after_preparation": deployment.unknown_residency(target, "Preparation did not reach the second observation."),
+            states.RESIDENCY_BEFORE_PREPARATION: run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
+            states.RESIDENCY_AFTER_PREPARATION: deployment.unknown_residency(target, "Preparation did not reach the second observation."),
         }
         run.observations[target.name]["deployment"]["model_placement"] = deployment.unknown_placement(
             target, "No inference request succeeded, so placement was not observed.")
@@ -1142,7 +1142,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                                     "completed" if complete_evidence else "unavailable", evidence.get("reason"))
                     run.finish_condition(target.name, states.SETUP_PROBE_PERFORMANCE_EVIDENCE, reason=evidence.get("reason"),
                                          verdict="pass" if complete_evidence else "inconclusive")
-            run.observations[target.name]["deployment"]["model_residency"]["after_preparation"] = (
+            run.observations[target.name]["deployment"]["model_residency"][states.RESIDENCY_AFTER_PREPARATION] = (
                 await deployment.model_residency(target, config, deadline=run.deadline, stop=run.stop))
             if warm_batch := run.response_batches.get("warm"):
                 await execute_batch(run, target, client, warm_batch)
@@ -2056,13 +2056,15 @@ async def _stop_judging(evaluation, run):
     records = [record for record in run.records if record.fixture_id in judged
                and request_outcome(record) == "ok"]
     votes = [vote for record in records if record.judgement for vote in record.judgement.votes]
+    stop_reason = states.JUDGING_STOP_CANCELLED
+    states.check_judging_stop_reason(stop_reason)
     return {"eligible_requests": len(records), "scored_requests": sum(r.score is not None for r in records),
             "passed_requests": sum(r.score is True for r in records),
             "failed_requests": sum(r.score is False for r in records),
             "inconclusive_requests": sum(r.score is None for r in records), "skipped_requests": 0,
             "ties": 0, "judge_calls_total": len(records) * len(run.config.judging.judges),
             "judge_calls_completed": len(votes), "judge_calls_errors": sum(v.status == "error" for v in votes),
-            "duration_seconds": None, "stop_reason": "cancelled"}
+            "duration_seconds": None, "stop_reason": stop_reason}
 
 
 async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, on_scale_down_control=None, preflight_counts=None) -> RunReport:

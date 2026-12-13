@@ -509,6 +509,7 @@ Polling checks user stop, duration, all endpoints unresponsive, error threshold,
 
 After inference finishes, a user stop latches only when no cause exists: it never replaces a request budget. User-stop polling, forced cancellation, and the judging stop path follow the same phase rule. The duration checks continue to use the inference deadline during judging.
 For example, with `max_requests=1`, cancelling during judging leaves `observations.stop_cause.kind` as `request_budget` and sets `observations.judging.stop_reason` to `cancelled`. With no earlier cause, a judging-only user stop latches `user`.
+See [Judging stop and vote error reasons](#judging-stop-and-vote-error-reasons) for the separate judging outcome.
 
 `report.json` `observations.stop_cause` is the raw latched cause as `{"kind", "text", "scope"}`, or null when no cause was latched. It records the cause across inference and judging. A user cause can have `scope: "gateway"`; other causes have null scope.
 `abort_reason` is the verdict-relevant stop text: it may be null for a budget-only or optional memory stop. On `run_stopping`, it is raw cause text; on `run_finished`, it is verdict text. A recovered report's `abort_reason` is free text describing the interruption and recorded request count, not a fixed stop reason; read its `observations.stop_cause.kind` for the cause.
@@ -711,10 +712,97 @@ Where you see it: condition rows and condition API/event `reason`.
 
 Aggregation compares these fixed values exactly. For reason text emitted by source-hashed workloads, it also retains the case-insensitive markers `run stopped`, `time limit`, `request budget`, `cancelled`, and `aborted`. A stopped condition aggregates to `stopped` if any request started, or `skipped` otherwise, unless an explicit verdict or request failure takes precedence.
 
+## Tokenizer source and calibration
+
+Load calibration records in `observations.targets.*.load_test.calibrations[]` and
+context preparation records in `observations.targets.*.context_calibration.preparations[]`
+use these `tokenizer_source` values.
+
+| Value | Meaning |
+| --- | --- |
+| `target_model` | Selected from the served model name. |
+| `remembered_mapping` | Selected from a previously successful endpoint and model mapping. |
+| `server_model_root` | Selected from server model metadata. |
+| `hub_resolution` | Resolved to an exact or repository-suffix Hugging Face Hub match. |
+| `builtin_fallback` | Automatic resolution or loading fell back to the built-in tokenizer. |
+| `configured` | Selected from an explicit tokenizer setting, or inferred from a tokenizer setting when preparation has no recorded source. |
+| `builtin` | Explicitly selected built-in tokenizer, or the default when neither a tokenizer setting nor a source is recorded. |
+
+Use `auto` in configuration to request automatic selection. The local
+calibration record's `status` is `calibrated` or `unavailable`. Its optional
+`reason_code` is null or one of the following values.
+
+| Value | Meaning |
+| --- | --- |
+| `tokenizer_unavailable` | Local tokenizer preparation could not complete. |
+| `minimum_prompt_length` | Calibration succeeded with the minimum prompt, which exceeded the requested token target. |
+| `input_sizing_unavailable` | Bounded sizing attempts could not reach an acceptable prompt length. |
+| `context_window_exceeded` | The minimum context prompt plus reserved output exceeded the window. |
+
+The `reason` field is explanatory text. The `states` keys are
+`tokenizer_sources`, `tokenizer_calibration_statuses` and `tokenizer_calibration_reasons`.
+
+## Model residency
+
+`observations.targets.*.deployment.model_residency` has two ordered phases,
+`before_preparation` and `after_preparation`. Each has its own `state`.
+
+| Value | Meaning |
+| --- | --- |
+| `unknown` | Runtime inventory was unavailable, invalid, disabled, unsupported or not yet collected. |
+| `resident` | The requested model appeared in a valid runtime inventory. |
+| `not_resident` | A valid runtime inventory did not list the requested model. |
+
+Both phases retain their source, collection time and scope. The reproduction
+export retains these observations, and the HTML report includes them in its
+deployment snapshot. See [Model residency around preparation](workloads.md#model-residency-around-preparation)
+for what the inventory can establish. The `states` keys are `residency_phases`
+and `residency_states`.
+
+## Plan confidence
+
+The plan's duration estimate uses `low`, `medium` or `high` for `confidence`.
+Unknown duration components, uncertain observations or an empty estimate lead
+to `low`. Otherwise, confidence is `high` when fixed duration accounts for at
+least 80% of the duration midpoint and drain uncertainty accounts for at most
+20%. Of the remaining estimates, those with a range wider than the midpoint
+have `low` confidence and the rest have `medium` confidence. The `states` key is
+`plan_confidence`.
+
+## Judging stop and vote error reasons
+
+When a judging summary is saved, `observations.judging.stop_reason` is null
+for normal completion, `cancelled` for a stop signal or cancellation, or
+`phase_deadline` when judging reaches its own time limit. Read
+`observations.stop_cause` for the separately latched run stop. For example,
+when the judging phase reaches its time limit after inference completes normally,
+`stop_reason` is `phase_deadline` and `stop_cause` can be null.
+
+A judge vote's `error_category` uses these values.
+
+| Value | Meaning |
+| --- | --- |
+| `cancelled` | The judge request or judging phase was cancelled. |
+| `phase_deadline` | The vote was unfinished when judging reached its phase deadline. |
+| `not_evaluated` | An unfinished vote had no recorded judging stop reason. |
+| `timeout` | The individual judge request timed out. |
+| `http_error` | The judge request failed with an HTTP error response. |
+| `request_failed` | The judge request otherwise failed or produced an invalid record. |
+| `truncated_response` | The judge response reported a length limit. |
+| `invalid_completion` | The judge response did not report a normal finish. |
+| `invalid_verdict` | The judge output failed the verdict JSON contract. |
+| `client_initialization` | The judge client could not initialize. |
+
+The `states` keys are `judging_stop_reasons` and `judge_vote_error_reasons`.
+
 ## Reading states from a program
 
 `giraffe describe` and GET `/api/capabilities` include a `states` block with vocabularies, transitions, stop reasons and exit codes, plus `recovery_states` and `recovery_max_attempts`.
 Its `exit_codes` maps verdicts to codes and includes `cancelled`, `usage_error` and `default` keys. Stop reasons are open to free text.
+
+Guards for tokenizer source and calibration, residency state, plan confidence,
+judging stop reason and vote errors log undeclared values. In strict test mode,
+they also record a violation for pytest to report during teardown.
 
 Run detail, history, events, start and cancel responses include `terminal`.
 It is true for `completed`, `interrupted` and `error`: no process is working on the run.
