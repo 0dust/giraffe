@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 import httpx
 import pytest
 
-from giraffe import clock, runner
+from giraffe import clock, reason_codes, runner
 from giraffe.client import LLMClient
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import DEFAULT_CHECKS, RequestRecord, RequestSpec, RunConfig, Target
@@ -218,8 +218,8 @@ async def test_real_client_closes_after_answer_chunks_and_keeps_exact_server_id(
 def trace_client(path, mode, *, trace_fields=None):
     """A fake SGLang endpoint whose backend-cancel probes write ``mode``'s trace rows to ``path``."""
     class Client:
-        def __init__(self, *args, max_connections=None):
-            pass
+        def __init__(self, target, config, *, max_connections=None):
+            self.config = config
 
         async def __aenter__(self):
             return self
@@ -245,6 +245,14 @@ def trace_client(path, mode, *, trace_fields=None):
             now = clock.time_ns()
             cancel_mono = None
             if spec.cancel_after_chunks:
+                if mode == "generation_exhausted":
+                    return RequestRecord(
+                        id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
+                        check_ids=spec.check_ids, target="local", started_at=datetime.now(timezone.utc).isoformat(),
+                        status="completed", valid=False, finish_reason="length",
+                        requested_max_tokens=spec.max_tokens or self.config.effective_check("cancellation")["max_output_tokens"],
+                        error_code=reason_codes.REASONING_BUDGET_EXHAUSTED,
+                    )
                 if mode in {"generation_error", "generation_timeout"}:
                     return RequestRecord(
                         id=spec.fixture_id, fixture_id=spec.fixture_id, scenario=spec.scenario,
@@ -362,11 +370,18 @@ def test_runner_preserves_probe_evidence_and_honest_coverage(monkeypatch, tmp_pa
         assert check.metrics["cancellation_results"]["followup"]["status"] == "fail"
         assert check.metrics["mechanism_cause"] == "followup_failed"
     if mode in {"generation_error", "generation_timeout"}:
-        # A failed generation is inference health (follow-up), never server-stop evidence.
+        # The generation request failed. Both follow-ups succeeded.
         assert backend["status"] == "inconclusive" and backend["verified"] == 0
         assert (backend["probes"][0]["status"], backend["probes"][0]["failure"]) == ("inconclusive", "generation")
-        assert "failed" in backend["followup_summary"]
         assert backend["probes"][0]["followup_valid"]
+        followup = check.metrics["cancellation_results"]["followup"]
+        assert (followup["completed"], followup["attempted"], followup["backend_stage"]) == (2, 2, "generation")
+        diagnosis = ("server-stop probe's generation request timed out" if mode == "generation_timeout"
+                     else "server-stop probe's generation request failed")
+        assert diagnosis in backend["followup_summary"]
+        assert diagnosis in followup["summary"]
+        assert diagnosis in check.summary
+        assert "inspect the server-stop probe's generation request and fix the server error or timeout" in check.summary
         assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "inconclusive"
         assert check.metrics["cancellation_results"]["answer"]["status"] == "pass"
     if mode == "answer_mismatch":
@@ -395,6 +410,21 @@ def _virtual_trace_run(monkeypatch, tmp_path, mode, max_requests):
                        test_options={"cancellation": {"samples": 1, "trace_file": str(path), "trace_wait_seconds": .02}})
     report = run_virtual(monkeypatch, runner.run_suite(config))
     return next(c for c in report.checks if c.id == "cancellation")
+
+
+def test_exhausted_server_stop_generation_names_budget_without_failing(monkeypatch, tmp_path):
+    check = _virtual_trace_run(monkeypatch, tmp_path, "generation_exhausted", 20)
+    backend = check.metrics["backend_cancellation"]
+    probe, = backend["probes"]
+    assert probe["budget"] == "generation" and probe["followup_valid"]
+    assert (check.status, check.metrics["mechanism_cause"]) == ("inconclusive", "reasoning_budget")
+    followup = check.metrics["cancellation_results"]["followup"]
+    assert (followup["completed"], followup["attempted"], followup["backend_stage"]) == (2, 2, "generation")
+    diagnosis = "server-stop probe's generation request exhausted its output budget"
+    assert diagnosis in backend["followup_summary"]
+    assert diagnosis in followup["summary"]
+    assert diagnosis in check.summary
+    assert "raise max_output_tokens" in check.summary
 
 
 @pytest.mark.parametrize("max_requests", range(1, 11))

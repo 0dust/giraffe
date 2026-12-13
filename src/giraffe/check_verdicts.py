@@ -485,6 +485,13 @@ def cancellation_inconclusive_remedy(metrics: dict) -> str | None:
     return None
 
 
+_BACKEND_FAILURE_STEPS = {
+    "reference": "inspect the failed uncancelled Ollama reference request and fix the server error",
+    "generation": "inspect the server-stop probe's generation request and fix the server error or timeout",
+    "followup": "inspect the failed server-stop probe's follow-up request and fix the server error or timeout",
+}
+
+
 def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], server_stopped: dict | None = None,
                      *, followup_stage: str | None = None) -> str:
     """The next step for the cancellation/recovery mechanism, chosen by its recorded cause code.
@@ -497,8 +504,8 @@ def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], serv
         step = "inspect the failed requests' HTTP or protocol errors and fix the server or timeout cause"
     elif cause is None and problems:
         step = "inspect the slow requests and server load during sustained traffic"
-    elif cause == "followup_failed" and followup_stage == "reference":
-        step = "inspect the failed uncancelled Ollama reference request and fix the server error"
+    elif cause == "followup_failed" and followup_stage in _BACKEND_FAILURE_STEPS:
+        step = _BACKEND_FAILURE_STEPS[followup_stage]
     elif cause == "server_no_trace_configured" and server_stopped.get("runtime") in _TRACE_SETUP:
         step = _TRACE_SETUP[server_stopped["runtime"]]
     elif cause == "server_no_matching_trace" and server_stopped.get("runtime") in _NO_MATCH:

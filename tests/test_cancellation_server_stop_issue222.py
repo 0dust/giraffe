@@ -993,7 +993,8 @@ def test_each_request_outcome_keeps_its_own_meaning(monkeypatch, runtime, step, 
     genuine = outcome in {"failed", "timeout"}
     stopped, after, summary = _check_cell(evidence, genuine=genuine)
     if genuine:  # Controls: a genuine failure still fails the follow-up section.
-        assert after["reason"] == "followup_failed" and "failed" in summary["followup_summary"]
+        diagnosis = "timed out" if outcome == "timeout" and step == "probe" else "failed"
+        assert after["reason"] == "followup_failed" and diagnosis in summary["followup_summary"]
     elif outcome == "budget_exhausted":
         assert after["reason"] == "reasoning_budget" and "budget" in summary["followup_summary"]
     elif step == "control":  # Not the reference's own end: no probe runs, nothing failed.

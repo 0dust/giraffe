@@ -6,7 +6,7 @@ section can never contradict the overall verdict.
 """
 from __future__ import annotations
 
-from .backend_cancellation import (PROBE_PRECEDENCE, REPLY_FINISHED, followup_failures, followup_state,
+from .backend_cancellation import (PROBE_PRECEDENCE, REPLY_FINISHED, followup_issue, followup_state,
                                    reply_finished, request_sent)
 from .check_verdicts import cancellation_pass
 from .request_outcome import request_outcome
@@ -90,24 +90,20 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
     outcomes = [request_outcome(r) for r in probes if request_sent(r)]
     probe_errors = any(outcome in states.REQUEST_OUTCOME_ERRORS for outcome in outcomes)
     missing = max(0, planned - len(outcomes))
-    backend_failed = followup_failures(backend)
-    backend_followups = [probe for probe in backend.get("probes", []) if probe.get("followup_id")]
-    unfollowed = [probe for probe in backend.get("probes", []) if followup_state(probe) == "not_run"]
-    spent = any(followup_state(probe) == "budget" for probe in backend.get("probes", []))
+    backend_probes = backend.get("probes", [])
+    backend_failure = followup_issue(backend_probes, "failure")
+    backend_followups = [probe for probe in backend_probes if probe.get("followup_id")]
+    unfollowed = [probe for probe in backend_probes if followup_state(probe) == "not_run"]
     result = {"title": "Cancellation — verify follow-up",
               "completed": outcomes.count("ok") + sum(bool(p.get("followup_valid")) for p in backend_followups),
               "attempted": len(outcomes) + len(backend_followups),
               "not_run": missing + sum(not p.get("followup_id") for p in unfollowed)}
-    if probe_errors or backend_failed:
-        reference = next((probe for probe in backend_failed if probe.get("failure") == "reference"), None)
+    if probe_errors or backend_failure is not None:
         if probe_errors:
             text = "follow-up requests failed after client cancellation"
-        elif reference is not None:
-            summary = reference["server_stop"]["summary"]
-            text = summary[:1].lower() + summary[1:].rstrip(".")
-            result["backend_stage"] = "reference"
         else:
-            text = "a server-stop probe or its follow-up request failed"
+            result["backend_stage"], summary = backend_failure
+            text = summary[:1].lower() + summary[1:].rstrip(".")
         return result | {"status": "fail", "reason": "followup_failed", "facts": [("followup_failed", text)],
                          "summary": _cap(text) + "."}
     if not outcomes:
@@ -118,11 +114,12 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
                          "summary": "A server-stop probe's follow-up did not complete before the run ended"
                                     + (f" ({cause.rstrip('.')})" if cause else "")
                                     + ", so inference after that cancellation is unverified."}
-    reference = next((probe for probe in backend.get("probes", []) if probe.get("budget") == "reference"), None)
-    if reference is not None:
-        return result | {"status": "inconclusive", "reason": "reasoning_budget", "backend_stage": "reference",
-                         "summary": reference["server_stop"]["summary"]}
-    if spent or any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
+    backend_budget = followup_issue(backend_probes, "budget")
+    if backend_budget is not None:
+        stage, summary = backend_budget
+        return result | {"status": "inconclusive", "reason": "reasoning_budget", "backend_stage": stage,
+                         "summary": summary}
+    if any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
         return result | {"status": "inconclusive", "reason": "reasoning_budget",
                          "summary": "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."}
     if missing or any(outcome != "ok" for outcome in outcomes):

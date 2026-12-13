@@ -263,6 +263,8 @@ def _record_probe(evidence: dict, record: RequestRecord, control: RequestRecord 
     health = _health(record)
     if health in {"failure", "budget"}:
         probe[health] = "generation"
+    if health == "failure":
+        probe["generation_outcome"] = request_outcome(record)
     if control:
         probe["control_id"] = control.id
     evidence["attempted"] += 1
@@ -522,9 +524,19 @@ def followup_state(probe: dict) -> str:
     return "ok" if probe.get("followup_valid") else "not_run"
 
 
-def followup_failures(backend: dict) -> list[dict]:
-    """Server-stop probes whose reference, generation or follow-up request failed (not server stop itself)."""
-    return [probe for probe in backend.get("probes", []) if followup_state(probe) == "failure"]
+def followup_issue(probes: list[dict], outcome: str) -> tuple[str, str] | None:
+    """The stage and diagnosis of the first server-stop request with this inference outcome."""
+    probe = next((probe for probe in probes if followup_state(probe) == outcome), None)
+    if probe is None:
+        return None
+    stage = probe[outcome]
+    if stage == "reference":
+        return stage, probe["server_stop"]["summary"]
+    request = "generation" if stage == "generation" else "follow-up"
+    if outcome == "failure":
+        ended = "timed out" if stage == "generation" and probe.get("generation_outcome") == "timeout" else "failed"
+        return stage, f"The server-stop probe's {request} request {ended}."
+    return stage, f"The server-stop probe's {request} request exhausted its output budget before an answer."
 
 
 def backend_summary(backend: dict) -> dict:
@@ -548,16 +560,9 @@ def backend_summary(backend: dict) -> dict:
             if backend.get("runtime") == "ollama" else
             "Every probe has a matching terminal abort within the cleanup deadline."))
     states_ = [followup_state(probe) for probe in probes]
-    reference = next((probe for probe in probes if probe.get("failure") == "reference"), None)
-    if reference is None and "failure" not in states_:
-        reference = next((probe for probe in probes if probe.get("budget") == "reference"), None)
-    if reference is not None:
-        result["followup_summary"] = reference["server_stop"]["summary"]
-    elif "failure" in states_:
-        result["followup_summary"] = "A server-stop probe's reference, generation or follow-up request failed."
-    elif "budget" in states_:
-        result["followup_summary"] = ("Reasoning exhausted a server-stop probe's output budget before an answer, "
-                                      "so inference after it is unverified.")
+    issue = followup_issue(probes, "failure") or followup_issue(probes, "budget")
+    if issue is not None:
+        result["followup_summary"] = issue[1]
     elif "not_run" in states_:
         cause = next((probe["interrupted_by"] for probe in probes if probe.get("interrupted_by")), None)
         result["followup_summary"] = ("A server-stop probe's follow-up did not complete before the run ended"
