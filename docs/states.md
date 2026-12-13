@@ -37,6 +37,27 @@ Where you see it: `report.json` `overall` and `checks[].status`, CLI JSON `outco
 | `blocked` | `error` |
 | `skipped`, `inconclusive` | `skipped` |
 
+### Check verdict reasons
+
+In `report.json`, `checks[].reasons` is an ordered list of machine-readable
+objects with a `code` and `params`. The first entry names the cause that set
+the final check status. Later entries add context. Use `checks[].status` to
+read the verdict. Passing checks omit `reasons`. An inconclusive result can
+also omit it when its check type lacks structured reasons or the report was
+saved before those reasons were added.
+
+For example, a First answer failure based on two timing violations outside
+client scheduling delays can report this entry:
+
+```json
+{"code": "timing_limit_exceeded", "params": {"violations": 2, "qualified": true}}
+```
+
+Configuration identifiers in reason parameters are limited to 256 characters.
+If an imported baseline run ID exceeds that limit, the baseline regression
+reason omits the ID. The baseline check still carries the full ID in
+`metrics.baseline_run_id`.
+
 ## Baseline comparability
 
 `report.json` exposes `baseline.targets[].comparability` and the worst target verdict

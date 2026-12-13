@@ -1,4 +1,5 @@
 """Run the autouse guards in fresh pytest processes, including deliberate leaks."""
+import os
 from pathlib import Path
 
 import pytest
@@ -136,6 +137,45 @@ def test_guard_fails_on_unconsumed_strict_violation(pytester, source):
     result = guarded_run(pytester, source)
     result.assert_outcomes(passed=1, errors=1)
     result.stdout.fnmatch_lines(["*Undeclared state writes*", "*Undeclared *"])
+
+
+def test_guard_reports_a_contained_backend_reason_violation(pytester, monkeypatch):
+    checkout = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("PYTHONPATH", str(checkout), prepend=os.pathsep)
+    result = guarded_run(pytester, """
+        from giraffe import backend_cancellation, states
+        from giraffe.sglang_traces import TraceUnusable
+        from tests.test_backend_cancellation import _cancellation
+        from tests.test_runner import client
+
+        def evaluate_open_failure(monkeypatch, client, trace_file, error):
+            attempts = []
+            def cannot_open(path):
+                attempts.append(path)
+                raise error
+            monkeypatch.setattr(backend_cancellation, "TraceTail", cannot_open)
+            check = _cancellation(monkeypatch, client, {"metrics_profile": "sglang"},
+                                  {"trace_file": trace_file})
+            assert attempts == [trace_file]
+            assert "service" in client.closed
+            return check
+
+        def test_untyped(monkeypatch, client, tmp_path):
+            evaluate_open_failure(monkeypatch, client, str(tmp_path / "traces.jsonl"), ValueError("no cause"))
+
+        def test_typed(monkeypatch, client, tmp_path):
+            assert states.STRICT_VIOLATIONS == []
+            check = evaluate_open_failure(monkeypatch, client, str(tmp_path / "traces.jsonl"),
+                                          TraceUnusable("trace_unreadable", "no trace"))
+            assert check.reasons[0].code == "backend_unverified"
+            assert check.reasons[0].params == {"backend_cause": "trace_unreadable"}
+    """)
+    result.assert_outcomes(passed=2, errors=1)
+    result.stdout.fnmatch_lines([
+        "*ERROR at teardown of test_untyped*",
+        "*Undeclared state writes*",
+        "*Backend evidence open failure has no backend_cause: ValueError('no cause')*",
+    ])
 
 
 def test_guard_accepts_consumed_strict_violation(pytester):

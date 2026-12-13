@@ -7,15 +7,15 @@ import json
 from sys import float_info
 from typing import TypedDict
 
-from . import states
+from . import reason_codes as rc, states
 from .check_verdicts import correctness_sentence
 from .first_answer import (FIRST_ANSWER_TIMINGS, REASSESSMENT_KEY, TIMING_MEASUREMENT_VERSION,
                            FirstAnswerRunFacts, passing_blocker,
                            reassessment_health, unique_evidence_ids, validate_user_stop)
 from .fixtures import without_answer_excerpts
-from .models import CURRENT_SCHEMA, Limits, RequestRecord, RunReport
+from .models import CURRENT_SCHEMA, Limits, Reason, RequestRecord, RunReport
 from .overlap import NEEDS_STREAM, max_evidenced_overlap
-from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_verdict_text
+from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_overlap_missing, pack_verdict_text
 from .request_outcome import preparation_failure_reason, request_outcome
 from .response_evaluation import ordinary_check_records, ordinary_response_records
 from .stats import cannot_meet_correctness
@@ -62,18 +62,21 @@ def evaluate_answer_counts(counts: dict, limits: Limits, *, concurrency: int, st
                            parallelism_requested: bool, evidenced_overlap: int, unfinished: bool,
                            restart_blocker: str | None, client_error: str | None,
                            pack_active: bool = False, scoring_disabled: bool = False,
-                           precise_reason: bool = False) -> tuple[str, str, dict]:
+                           precise_reason: bool = False) -> tuple[str, str, dict, list[Reason]]:
     """Shared correctness and JSON criteria, without excerpts or transport diagnostics."""
     metrics = {key: counts[key] for key in _COUNT_KEYS}
+    # Only saved reassessment supplies these text-only blockers. Live finalization owns their reasons.
     if restart_blocker is not None:
-        return "blocked", restart_blocker, metrics
+        return "blocked", restart_blocker, metrics, []
     if client_error:
-        return "blocked", client_error, metrics
+        return "blocked", client_error, metrics, []
     attempted, completed, scored, correct = (counts[key] for key in _COUNT_KEYS)
     if not attempted:
+        why = [rc.reason("no_applicable_requests_completed")]
         if unfinished:
             metrics["reason_code"] = "unfinished"
-        return "inconclusive", "No applicable requests completed within the run budget.", metrics
+            why = [rc.reason("unfinished")]
+        return "inconclusive", "No applicable requests completed within the run budget.", metrics, why
 
     metrics["accuracy"] = correct / scored if scored else None
     if not pack_active:
@@ -86,48 +89,65 @@ def evaluate_answer_counts(counts: dict, limits: Limits, *, concurrency: int, st
     if lacking_overlap and not parallelism_requested:
         metrics["concurrency_evidence"] = "not observed — server concurrency is unverified"
     if accuracy_fails:
-        return "fail", sentence + ".", metrics
+        why = [rc.reason(
+            "correctness_below_limit", correct=correct, scored=scored, min_correctness=limits.min_correctness)]
+        return "fail", sentence + ".", metrics, why
     if lacking_overlap and parallelism_requested:
         metrics["reason_code"] = "missing_concurrent_answers"
         qualification = (f"; {NEEDS_STREAM}." if not stream else
                          " (client overlap alone does not show server concurrency).")
+        why = [rc.reason("missing_concurrent_answers", stream=stream, configured_concurrency=concurrency,
+                         evidenced_overlap=evidenced_overlap)]
         return "inconclusive", ("Known-answer checks were not exercised concurrently: no scored answer's streamed response "
                                 "overlapped another outside recorded client scheduling delays" + qualification
-                                + " Server concurrency is unverified."), metrics
+                                + " Server concurrency is unverified."), metrics, why
     if scoring_disabled:
         metrics["reason_code"] = "scoring_disabled"
-        return "inconclusive", "Some request-pack cases have scoring disabled; answer correctness cannot be established.", metrics
+        why = [rc.reason("scoring_disabled")]
+        return "inconclusive", "Some request-pack cases have scoring disabled; answer correctness cannot be established.", metrics, why
     if completed != attempted or scored < completed or not scored:
         if counts["cancelled"]:
             metrics["reason_code"] = "cancelled"
-        return "inconclusive", "Some fixtures have no complete, locally scored answer.", metrics
+            why = [rc.reason("cancelled", cancelled=counts["cancelled"])]
+        else:
+            why = [rc.reason("missing_judgments", scored=scored, attempted=attempted, completed=completed)]
+        return "inconclusive", "Some fixtures have no complete, locally scored answer.", metrics, why
     if unfinished:
         metrics["reason_code"] = "unfinished"
-        return "inconclusive", "This check was unfinished when a run budget or stop condition was reached.", metrics
+        why = [rc.reason("unfinished")]
+        return "inconclusive", "This check was unfinished when a run budget or stop condition was reached.", metrics, why
     sentence += "."
     if not pack_active and concurrency > 1 and evidenced_overlap >= 2:
         sentence += " Answers were checked while requests overlapped."
-    return "pass", sentence, metrics
+    return "pass", sentence, metrics, []
 
 
 def evaluate_correctness(records: list[RequestRecord], limits: Limits, *, concurrency: int, stream: bool,
                          parallelism_requested: bool, evidenced_overlap: int, unfinished: bool,
                          restart_blocker: str | None, client_error: str | None,
                          precise_reason: bool = False) -> tuple[str, str, dict]:
-    return evaluate_answer_counts(answer_counts(records), limits, concurrency=concurrency, stream=stream,
+    status, reason, metrics, _ = evaluate_answer_counts(
+        answer_counts(records), limits, concurrency=concurrency, stream=stream,
         parallelism_requested=parallelism_requested, evidenced_overlap=evidenced_overlap,
         unfinished=unfinished, restart_blocker=restart_blocker, client_error=client_error, precise_reason=precise_reason)
+    return status, reason, metrics
 
 
-def evaluate_pack(target_records, specs, limits, concurrency, delays, *, preview, use_load, request_stats):
+def evaluate_pack(target_records, specs, limits, concurrency, delays, *,
+                  preview, use_load, request_stats) -> tuple[dict, list[Reason]]:
     quiet = [r for r in target_records if r.scenario == "pack_control"]
     cases = []
+    control_error = control_miss = False
     for spec in specs:
         records = [r for r in quiet if r.fixture_id == spec.fixture_id]
-        valid = [r for r in records if request_outcome(r) == "ok"]
+        outcomes = [(r, request_outcome(r)) for r in records]
+        valid = [r for r, outcome in outcomes if outcome == "ok"]
         scored = [r for r in valid if r.score is not None]
-        failed = any(request_outcome(r) in states.REQUEST_OUTCOME_ERRORS for r in records) or any(
-            r.score is False for r in scored)
+        errored = any(outcome in states.REQUEST_OUTCOME_ERRORS for _, outcome in outcomes)
+        missed = any(r.score is False for r in scored)
+        control_error |= errored
+        control_miss |= missed
+        failed = errored or missed
         preparation_reason = preparation_failure_reason(records)
         status = "fail" if failed else "pass" if scored and not preparation_reason else "inconclusive"
         cases.append({"case_id": spec.workload["case_id"], "quiet": {
@@ -167,21 +187,32 @@ def evaluate_pack(target_records, specs, limits, concurrency, delays, *, preview
             "unique_effective_requests": preview["unique_effective_requests"],
             "repeated_requests_per_target": preview["repeated_requests_per_target"]}
     describe_pack_passes(pack, target_records, use_load=use_load, concurrency=concurrency)
-    return pack
+    control_reasons = []
+    if control_error:
+        control_reasons.append(rc.reason("requests_failed", phase="pack_serial"))
+    if control_miss:
+        control_reasons.append(rc.reason("correctness_below_limit", phase="pack_serial"))
+    return pack, control_reasons
 
 
-def pack_verdict(status: str, summary: str, pack: dict) -> tuple[str, str]:
+def pack_verdict(status: str, summary: str, pack: dict, why: list[Reason], control_reasons: list[Reason], *,
+                 stream: bool) -> tuple[str, str, list[Reason]]:
     if pack["control_status"] == "fail" and status != "blocked":
         status, summary = "fail", pack_verdict_text(pack, "control_fail")
+        why = control_reasons
     elif pack["control_status"] != "pass" and status == "pass":
         status, summary = "inconclusive", pack_verdict_text(pack, "control_incomplete")
+        why = [rc.reason("pack_coverage_incomplete", phase="serial")]
     elif pack["loaded_status"] == "fail":
         status, summary = "fail", pack_verdict_text(pack, "repeat_fail")
+        why = [rc.reason("correctness_below_limit", phase="pack_repeat")]
     elif pack["loaded_status"] != "pass" and status == "pass":
         status, summary = "inconclusive", pack_verdict_text(pack, "repeat_incomplete")
+        why = [rc.reason("missing_concurrent_answers", stream=stream) if pack_overlap_missing(pack)
+               else rc.reason("pack_coverage_incomplete", phase="repeat")]
     elif status == "pass":
         summary = pack_verdict_text(pack, "pass")
-    return status, summary + observed_pack_traffic(pack)
+    return status, summary + observed_pack_traffic(pack), why
 
 
 def correctness_reason_text(text: str, retention: str) -> str:
