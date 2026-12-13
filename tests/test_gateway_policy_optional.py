@@ -8,6 +8,7 @@ import pytest
 from giraffe.models import RunConfig
 from giraffe.planning import request_plan
 from giraffe.runner import run_suite
+from tests.reasons import assert_reason_codes, assert_reasons
 from tests.virtual_clock import run_virtual
 
 
@@ -432,6 +433,17 @@ async def test_optional_policy_preserves_shared_traffic_at_run_limits(monkeypatc
             ("proxy", "initial"), ("proxy", "warm"), ("second", "initial"), ("second", "warm"),
             ("proxy", "gateway_policy"), ("second", "gateway_policy"),
         ]
+        second_policy = next(check for check in report.checks if check.id == "gateway_policy" and check.target == "second")
+        if case == "multi_target":
+            # The user stopped the run during the first target's probes; the second sent none.
+            assert_reasons(second_policy, "gateway_not_exercised", sentence="No policy traffic was dispatched.",
+                           stopped_by="user")
+            assert_reason_codes(second_policy, [("gateway_not_exercised", {"stopped_by": "user"})])
+        else:
+            # Each target carries its own stop label: a budget stop here, a credential issue there.
+            assert_reasons(second_policy, "identity_credentials_unavailable",
+                           sentence="Required policy identity credentials are unavailable.")
+            assert_reason_codes(second_policy, ["identity_credentials_unavailable"])
         if case == "target_partial":
             assert report.abort_reason is None
             assert report.limits_reached == ["max_requests"]
@@ -442,6 +454,9 @@ async def test_optional_policy_preserves_shared_traffic_at_run_limits(monkeypatc
             assert summary["qualification"] == "unverified"
             assert summary["stop_reason"] == "The target request limit interrupted the configured gateway policy probes."
             assert summary["stop_reason"] in policy.summary
+            assert_reasons(policy, "budget_limited",
+                           sentence="The target request limit interrupted the configured gateway policy probes.")
+            assert len(policy.reasons) == 1
     else:
         assert sent[:3] == [("proxy", "Bearer shared-secret")] * 3
         assert report.abort_reason is None
@@ -451,6 +466,8 @@ async def test_optional_policy_preserves_shared_traffic_at_run_limits(monkeypatc
         if case == "supported_partial":
             assert sent[3][1] in {"Bearer limited-secret", "Bearer peer-secret"}
             assert policy.metrics["gateway_policy"]["stop_reason"] == "maximum request budget reached"
+            assert_reasons(policy, "budget_limited", sentence="maximum request budget reached")
+            assert len(policy.reasons) == 1
         if case in {"unsupported", "supported_at_cap", "supported_partial"}:
             from giraffe.reporting import compare_baseline
 
@@ -462,6 +479,9 @@ async def test_optional_policy_preserves_shared_traffic_at_run_limits(monkeypatc
             else:
                 if case == "supported_at_cap":
                     assert "no slots" in policy.summary
+                    assert_reasons(policy, "budget_limited",
+                                   sentence="The request limit left no slots for the configured gateway policy probes.")
+                    assert len(policy.reasons) == 1
                 assert report.limits_reached == ["max_requests"]
                 assert report.observations["request_limit_scopes"] == ["gateway"]
                 assert all(row["status"] == "inconclusive" for row in target["comparisons"]

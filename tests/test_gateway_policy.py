@@ -420,7 +420,11 @@ def test_excluded_local_outcomes_do_not_count_as_gateway_failures_or_pass(monkey
             id="excluded", status="failed", valid=False, finish_reason="length",
             output="", reasoning="thinking", error="response contained no useful answer output", error_code="no_answer_output"))
     records = [*state.records, extra]
-    summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], records)
+    why = []
+    summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], records, why)
+    # Hand-built record: the excluded sentence's label leads, in summary["reasons"] order.
+    assert [item.code for item in why] == (["not_dispatched", "policy_timing_unavailable"]
+                                           if excluded == "not_dispatched" else ["reasoning_budget_exhausted"])
     peer = next(user for user in summary["users"] if user["identity"] == "peer")
     assert peer["other_failures"] == 0
     original = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], state.records)
@@ -440,9 +444,12 @@ def test_local_preparation_failure_does_not_hide_proven_gateway_violation(monkey
     original = next(record for record in state.records if record.identity == "limited")
     extra = original.model_copy(update=dict(
         id="not-sent", status="failed", valid=False, not_dispatched=True, dispatch_ms=None))
+    why = []
     summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"],
-                        [*state.records, extra])
+                        [*state.records, extra], why)
     assert summary["status"] == "fail"
+    assert [item.code for item in why] == [
+        "policy_limit_exceeded" if behavior == "overadmit" else "rejected_before_allowance"]
     assert summary["qualification"] == "observed_failure"
     original_summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"],
                                  state.records)

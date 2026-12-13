@@ -11,6 +11,7 @@ from giraffe.caps import MAX_GATEWAY_USAGE_TOKENS
 from giraffe.client import LLMClient
 from giraffe.models import RunConfig
 from giraffe.runner import _Run
+from tests.reasons import assert_reason_codes, assert_reasons
 
 
 def config(**changes):
@@ -306,6 +307,17 @@ async def test_observed_mismatch_is_distinct_from_incomplete_evidence(monkeypatc
     _, _, check, _, reads = await exercise(monkeypatch, mode)
     assert check.status == status and check.metrics["state"] == state
     assert len(reads) <= 24
+    if state in {"verified", "unavailable"}:
+        assert not check.reasons if state == "verified" else check.reasons[0].code == "spend_logs_unavailable"
+        return
+    if state == "mismatch":
+        assert_reasons(check, "attribution_mismatch", mismatched_requests=check.metrics["mismatched_requests"],
+                       sentence="Marked requests have different gateway identity or token attribution.")
+    else:
+        assert_reasons(check, "attribution_evidence_incomplete", planned=2, observed=2,
+                       unverified_requests=check.metrics["unverified_requests"],
+                       sentence="Some marked requests lack complete attribution evidence.")
+    assert len(check.reasons) == 1
 
 
 @pytest.mark.parametrize("bob_header", [
@@ -319,6 +331,8 @@ async def test_same_resolved_key_cannot_exercise_two_identities(monkeypatch, bob
     assert not requests and not reads and not run.records
     assert check.status == "inconclusive" and check.metrics["state"] == "unverified"
     assert "distinct" in check.summary
+    assert_reasons(check, "credentials_not_distinct", sentence="Selected aliases must resolve to distinct LiteLLM keys.")
+    assert_reason_codes(check, ["credentials_not_distinct"])
     assert "secret-ALICE" not in check.model_dump_json()
 
 
@@ -433,9 +447,17 @@ async def test_missing_gateway_never_sends_inference(profile, state):
         cfg.targets[0].gateway.profile = profile
     run = _Run(cfg, None, None)
     await execute(run, cfg.targets[0], None)
-    assert not run.records and result(run, cfg.targets[0]).metrics["state"] == state
+    check = result(run, cfg.targets[0])
+    assert not run.records and check.metrics["state"] == state
+    if profile is None:
+        assert_reasons(check, "gateway_not_configured", sentence="Gateway evidence endpoint and credentials are not configured.")
+    else:
+        assert_reasons(check, "gateway_profile_unsupported",
+                       sentence="No supported attribution adapter selected for this gateway profile.")
+    assert len(check.reasons) == 1
     cfg.checks = []
     assert result(run, cfg.targets[0]).metrics["state"] == "not_selected"
+    assert_reason_codes(result(run, cfg.targets[0]), ["not_selected"])
 
 
 async def test_budget_cutoff_preserves_inconclusive_partial_attribution(monkeypatch):
@@ -448,6 +470,9 @@ async def test_budget_cutoff_preserves_inconclusive_partial_attribution(monkeypa
     assert check.metrics["planned_requests"] == 2
     assert check.metrics["matched_requests"] == 1
     assert len(reads) <= gateway_attribution.MAX_PAGES * 3
+    assert_reasons(check, "budget_limited",
+                   sentence="The request limit left too few slots for the configured attribution probes.")
+    assert_reason_codes(check, ["budget_limited"])
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -505,7 +530,11 @@ async def test_missing_observer_reference_sends_no_requests(monkeypatch):
     monkeypatch.delenv("OBSERVER", raising=False)
     run = _Run(cfg, None, None)
     await execute(run, cfg.targets[0], None)
-    assert not run.records and result(run, cfg.targets[0]).metrics["state"] == "unavailable"
+    check = result(run, cfg.targets[0])
+    assert not run.records and check.metrics["state"] == "unavailable"
+    assert_reasons(check, "identity_credentials_unavailable",
+                   sentence="Gateway reader or selected identity credentials are unavailable.")
+    assert_reason_codes(check, ["identity_credentials_unavailable"])
 
 
 def test_conflicting_repeated_row_and_anonymous_attribution_are_unverified():
