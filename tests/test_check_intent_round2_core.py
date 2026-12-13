@@ -18,6 +18,7 @@ from giraffe.overlap import evidenced_overlap, max_evidenced_overlap, output_win
 from giraffe.timing import exceeded_unfinished
 from tests.test_check_intent_core import DONE, FakeClient, cfg, check, ev, install, one, words
 from tests.test_concurrent_load import run_load_virtual
+from tests.test_runner import stopped_evidence
 
 
 def record(name="r", **extra):
@@ -118,7 +119,7 @@ def test_v5_cancellation_counts_reasoning_generation(monkeypatch, separate):
         parts = [ev(reasoning="hm") if separate else ev("<think>hm"), .002,
                  ev(reasoning=" more") if separate else ev(" more"), .5, ev("answer"), ev(finish="stop"), DONE]
         install(monkeypatch, lambda payload: parts)
-        config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+        config = cancellation_config()
         spec = RequestSpec(fixture_id="cancel", scenario="client_cancel", check_ids=["cancellation"],
             messages=[], cancel_after_chunks=2)
         from giraffe.client import LLMClient
@@ -128,29 +129,41 @@ def test_v5_cancellation_counts_reasoning_generation(monkeypatch, separate):
         assert r.generation_chunks == 2 and r.first_reasoning_ms <= r.client_cancelled_ms
         run = runner._Run(config, None, None)
         run.records = cancellation_records(r)
+        run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
         result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
         assert result.status == "pass", result.summary
 
     run_load_virtual(monkeypatch, virtual_body())
 
 
+def cancellation_config():
+    # The synthetic records below include one ordinary follow-up.
+    return cfg(checks=["cancellation"], test_options={"cancellation": {"samples": 1, "cancel_after_chunks": 2}})
+
+
 def cancellation_records(cancel=None):
     return [cancel or record("cancel", scenario="client_cancel", check_ids=["cancellation"], status="cancelled",
                 valid=False, finish_reason=None, client_cancelled_at_ns=1, generation_chunks=2,
                 first_reasoning_ms=1, first_output_ms=None, client_cancelled_ms=3),
-        record("control", scenario="stop_control", check_ids=["cancellation"], fixture_id="limits.stop_control.v1", output="blue [END] green"),
-        record("stop", scenario="limits", check_ids=["cancellation"], fixture_id="limits.stop.v1", output="blue"),
+        record("control", scenario="stop_control", check_ids=["cancellation"], fixture_id="limits.stop_control.v1",
+               output="blue [END] green", score=None),
+        record("stop", scenario="limits", check_ids=["cancellation"], fixture_id="limits.stop.v1", output="blue", score=None),
+        record("held_cap", scenario="limits", check_ids=["cancellation"], fixture_id="limits.output_cap.v1", score=None,
+               requested_max_tokens=8, completion_tokens=3),
         record("baseline", scenario="cancellation_baseline", check_ids=["cancellation"]),
         record("probe", scenario="cancellation_probe", check_ids=["cancellation"])]
 
 
 def test_v5_generation_evidence_must_precede_cancellation():
-    config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+    config = cancellation_config()
     run = runner._Run(config, None, None)
     run.records = cancellation_records()
     run.records[0].first_reasoning_ms = 4
+    run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
     assert result.status == "inconclusive"
+    assert result.metrics["cancellation_results"]["client_cancelled"]["reason"] == "not_exercised"
+    assert result.metrics["cancellation_results"]["followup"]["status"] == "pass"
 
 
 @pytest.mark.parametrize("separate", [False, True])
@@ -275,12 +288,13 @@ def test_v11_zero_reasoning_tokens_are_unknown_with_reasoning(monkeypatch, separ
 
 @pytest.mark.parametrize("usage, expected", [(3, "fail"), (8, "pass"), (9, "fail")])
 def test_v12_budget_caps_still_require_consistent_usage(usage, expected):
-    config = cfg(checks=["cancellation"], test_options={"cancellation": {"cancel_after_chunks": 2}})
+    config = cancellation_config()
     run = runner._Run(config, None, None)
     cap = record("cap", scenario="limits", fixture_id="limits.output_cap.v1", check_ids=["cancellation"],
         valid=False, output="", reasoning="thinking", finish_reason="length", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",
-        requested_max_tokens=8, completion_tokens=usage, output_tokens=0)
+        requested_max_tokens=8, completion_tokens=usage, output_tokens=0, score=None)
     run.records = [*cancellation_records(), cap]
+    run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
     assert result.status == expected, result.summary
     assert result.metrics["reasoning_budget_exhausted"] == 1

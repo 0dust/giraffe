@@ -620,6 +620,19 @@ def _main(argv: list[str] | None = None) -> int:
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
+        if args.command == "idle-unload":
+            from giraffe.idle_unload import observe
+            from giraffe.measurement_text import idle_unload_lines
+            from giraffe.terminal_summary import Terminal
+
+            result = observe(args.state_file, model=args.model, idle_timeout=args.idle_timeout,
+                             observe_for=args.observe_for, min_release_bytes=args.min_release_bytes)
+            exit_code = states.EXIT_CODES[result["outcome"]]
+            if json_output:
+                emit(result["outcome"], exit_code, result=result)
+            else:
+                print(Terminal(sys.stdout).render(idle_unload_lines(result)))
+            return exit_code
         if args.command == "score-reply":
             from giraffe.measurement_text import reply_plan_lines, reply_score_lines
             from giraffe.reply_scoring import ScoreConfig, score_plan, score_reply
@@ -928,12 +941,20 @@ def _main(argv: list[str] | None = None) -> int:
             summary = comparison_summary(compared)
             status = summary["comparison_status"]
             exit_code = states.EXIT_CODES[status]
+            host_memory = {target.get("target"): target.get("host_memory") for target in compared.baseline.get("targets", [])}
             if json_output:
-                emit(status, exit_code, run_id=current.run_id, comparison=summary)
+                emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory)
             else:
+                from giraffe.summary_text import host_memory_comparison_lines
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                for name, comparison in host_memory.items():
+                    lines = host_memory_comparison_lines(comparison)
+                    if lines and len(host_memory) > 1:
+                        print(f"{name}:")
+                    for line in lines:
+                        print(f"  {line}" if len(host_memory) > 1 else line)
             return exit_code
         if args.command == "recheck":
             from giraffe.measurement_text import recheck_lines

@@ -9,12 +9,12 @@ from pathlib import Path
 
 import pytest
 
-from giraffe import report_export, run_wire
+from giraffe import report_export, resources, run_wire
 from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
 from giraffe.cli_parser import load_report
 from giraffe.conditions import ConditionRequestIndex
 from giraffe.models import CheckResult, RequestRecord, RunReport
-from giraffe.reporting import scenario_measurements, write_report
+from giraffe.reporting import compare_baseline, scenario_measurements, write_report
 from tests.performance_fixture import synthetic_report_1000
 
 ROOT = Path(__file__).parents[1]
@@ -216,3 +216,101 @@ def test_export_meta_carries_no_absolute_home_path(tmp_path, monkeypatch):
                                            generated_at="2026-11-29T00:00:00+00:00")
     assert payload["meta"]["source"] == {"report_sha256": "0" * 64, "run_dir": "~/run"}
     assert str(tmp_path) not in json.dumps({key: payload[key] for key in ("next_run", "meta")})
+
+
+def test_host_memory_comparison_and_export_keep_only_public_evidence(tmp_path, capsys):
+    from giraffe.cli import main
+
+    gib = 1024**3
+    sentinel = "PRIVATE-HOST-ROUTE"
+    baseline = synthetic_report_1000()
+    current = baseline.model_copy(deep=True, update={"run_id": "current"})
+    target = "SYNTHETIC"
+    swap = {"state": "not_measured", "reason": "The host exporter returned no fresh matching swap samples."}
+
+    for report, peak in ((baseline, 20), (current, 15)):
+        report.observations["targets"][target]["host_memory"] = {
+            "scope": "host-wide", "source": "node_exporter", "private_route": sentinel,
+            "host": {"label": "gpu node", "os": "Linux", "reported_node": sentinel},
+            "window": {"definition": "node_exporter scrapes while this target's requests ran",
+                       "interval_seconds": 5.0, "elapsed_seconds": 10.0,
+                       "started_at": "2026-10-20T00:00:00Z", "finished_at": "2026-10-20T00:00:10Z",
+                       "requests": 1000, "cut_requests": 0, "overlapping_targets": False,
+                       "workload": {"load": 1000, sentinel: 1}, "routing": {"via": sentinel}},
+            "ram": {"definition": "linux-memtotal-minus-memavailable", "unit": "bytes",
+                    "start_used_bytes": 10 * gib, "peak_used_bytes": peak * gib,
+                    "peak_total_bytes": 64 * gib, "end_used_bytes": 12 * gib,
+                    "samples": 3, "attempted": 3, "coverage_complete": True, "metadata": [sentinel]},
+            "swap": {**swap, "raw_sample": sentinel},
+        }
+
+    compared = compare_baseline(current, baseline)
+    entry = compared.baseline["targets"][0]["host_memory"]
+    assert sentinel not in json.dumps(entry)
+    assert compared.overall == current.overall
+    assert entry["metrics"]["ram"]["difference_bytes"] == -5 * gib
+    assert (entry["metrics"]["ram"]["baseline"]["peak_used_bytes"],
+            entry["metrics"]["ram"]["current"]["peak_used_bytes"]) == (20 * gib, 15 * gib)
+    assert entry["metrics"]["swap"]["reason"] == (
+        "Not measured in either run: the host exporter returned no fresh matching swap samples")
+
+    # A saved comparison can contain unrelated fields even if new comparisons project them.
+    entry["private_route"] = sentinel
+    entry["metrics"]["ram"]["private_route"] = sentinel
+    entry["metrics"]["ram"]["current"]["private_route"] = sentinel
+    entry["metrics"]["swap"]["difference_bytes"] = sentinel
+    entry["baseline"]["window"]["elapsed_seconds"] = {"raw": sentinel}
+    entry["metrics"]["ram"]["current"]["end_used_bytes"] = 2**1024
+    write_report(baseline, tmp_path / "before")
+    write_report(compared, tmp_path / "after")
+    saved = load_report(tmp_path / "after")
+    api = run_wire.api_report(saved)
+    payload = report_export.export_payload(saved, tmp_path / "after", source_sha256="0" * 64)
+    assert sentinel not in json.dumps(api)
+    assert sentinel not in json.dumps(payload)
+    assert payload["detail"]["report"]["baseline"] == api["baseline"]
+    memory = api["observations"]["targets"][target]["host_memory"]
+    assert memory["source"] == "node_exporter" and memory["host"] == {"label": "gpu node", "os": "Linux"}
+    assert memory["window"] == {
+        "definition": "node_exporter scrapes while this target's requests ran",
+        "interval_seconds": 5.0, "elapsed_seconds": 10.0,
+        "started_at": "2026-10-20T00:00:00Z", "finished_at": "2026-10-20T00:00:10Z",
+        "requests": 1000, "cut_requests": 0, "overlapping_targets": False,
+    }
+    assert memory["ram"] == {
+        "definition": "linux-memtotal-minus-memavailable", "unit": "bytes",
+        "start_used_bytes": 10 * gib, "peak_used_bytes": 15 * gib,
+        "peak_total_bytes": 64 * gib, "end_used_bytes": 12 * gib,
+        "samples": 3, "attempted": 3, "coverage_complete": True,
+    }
+    assert memory["swap"] == swap
+    public_comparison = api["baseline"]["targets"][0]["host_memory"]
+    assert public_comparison["metrics"]["ram"]["difference_bytes"] == -5 * gib
+    assert "end_used_bytes" not in public_comparison["metrics"]["ram"]["current"]
+    assert saved.observations["targets"][target]["host_memory"]["window"]["workload"]["load"] == 1000
+
+    main(["compare", str(tmp_path / "after" / "report.json"), "--baseline",
+          str(tmp_path / "before" / "report.json"), "--output-format", "json"])
+    output = capsys.readouterr().out
+    assert sentinel not in output
+    assert json.loads(output)["host_memory"][target]["metrics"]["ram"]["difference_bytes"] == -5 * gib
+
+
+@pytest.mark.parametrize(("missing", "reason"), [
+    ("workload", "request coverage"),
+    ("interval_seconds", "Sampling source, window, or interval is missing"),
+    ("samples", "Host-reading counts are missing"),
+])
+def test_host_memory_cannot_compare_runs_with_missing_evidence(missing, reason):
+    ram = {"definition": "linux-memtotal-minus-memavailable", "unit": "bytes",
+           "start_used_bytes": 1, "peak_used_bytes": 2, "peak_total_bytes": 4,
+           "samples": 2, "attempted": 2, "coverage_complete": True}
+    window = {"definition": "test window", "interval_seconds": 5, "requests": 3, "cut_requests": 0,
+              "workload": {"serving": 3}}
+    (ram if missing == "samples" else window).pop(missing)
+    record = {"source": "node_exporter", "window": window, "ram": ram}
+    comparison = resources.host_memory_comparison(record, record)
+    metric = comparison["metrics"]["ram"]
+    assert metric["baseline"]["peak_used_bytes"] == metric["current"]["peak_used_bytes"] == 2
+    assert metric["difference_bytes"] is None
+    assert reason in metric["reason"] and "Rerun" in metric["reason"]

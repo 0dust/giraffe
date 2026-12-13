@@ -1,8 +1,9 @@
-"""Text views of fixed-reply scores, saved-run reassessments and paired load measurements."""
+"""Text views of standalone measurements, saved-run reassessments and paired load measurements."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
+from datetime import datetime, timezone
 
 from .launch_settings import setting_change_text
 from .models import SHAPES, load_shape_label
@@ -15,6 +16,28 @@ def _value(value: object) -> str:
     if isinstance(value, float):
         return f"{value:.6g}"
     return str(value)
+
+
+def idle_unload_lines(result: dict) -> list[str]:
+    def timestamp(ms: int | None) -> str:
+        if ms is None:
+            return "unknown"
+        return datetime.fromtimestamp(ms / 1000, timezone.utc).isoformat(timespec="milliseconds")
+
+    elapsed = result["elapsed_seconds"]
+    lines = [
+        f"{result['outcome'].upper()} {result['model']!a} - {result['reason']}",
+        f"Source: {result['source']}",
+        f"Idle start: {timestamp(result['idle_since_ms'])}",
+        f"Timeout: {result['idle_timeout']}s   Window: {result['observe_for']}s",
+        f"Elapsed: {str(elapsed) + 's' if elapsed is not None else 'unknown'}",
+        f"Unloaded at: {timestamp(result['unloaded_at_ms'])}",
+    ]
+    if result["min_release_bytes"] is not None:
+        released = result["released_bytes"]
+        lines.append(f"Process GPU release (bytes): {released if released is not None else 'unknown'}"
+                     f"   Minimum: {result['min_release_bytes']}")
+    return lines
 
 
 def reply_plan_lines(plan: dict) -> list[str]:
