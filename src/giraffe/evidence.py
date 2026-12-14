@@ -428,8 +428,10 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                         record.sent = value["sent"]
                     record._budget_exempt = value.get("budget_exempt", False)
                     record._budget_exemption = value.get("budget_exemption")
-                    # The journal precedes judging; never infer a judge outcome.
-                    if record.judgement is not None or (record.evaluation and record.evaluation.scorer == "judge"):
+                    # The journal precedes judging; never infer a judge outcome. A must_not_contain
+                    # failure was decided locally and is never judged.
+                    if not record.forbidden_matches and (record.judgement is not None
+                                                         or (record.evaluation and record.evaluation.scorer == "judge")):
                         record.score, record.score_message, record.judgement = None, None, None
                     records[record.id] = record
                 elif value.get("type") == "stop_cause":

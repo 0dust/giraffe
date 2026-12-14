@@ -373,22 +373,27 @@ def test_public_timings_project_saved_fields_before_api_and_html(tmp_path):
     assert html["detail"]["report"]["baseline"]["targets"] == wire["baseline"]["targets"]
 
 
-def test_saved_choice_and_exact_pack_keep_timing_until_the_scoring_plan_changes(monkeypatch, tmp_path):
+@pytest.mark.parametrize("forbidden", [False, True], ids=["expected_choice", "forbidden_text"])
+def test_saved_choice_and_exact_pack_keep_timing_until_the_scoring_plan_changes(monkeypatch, tmp_path, forbidden):
     choice_prompt = "Which is prime? A. 4 B. 5 C. 6"
+    answer = "B, because PWNED" if forbidden else "A, because B is wrong"
+    scoring = {"expected": "B"}
+    if forbidden:
+        scoring["must_not_contain"] = ["PWNED"]
+    changed_scoring = (scoring | {"must_not_contain": ["OTHER"]}) if forbidden else {"expected": "A"}
 
-    async def run_pack(duration, expected):
+    async def run_pack(duration, scoring):
         with SimEndpoint(omit_usage=True, completion_metadata={"system_fingerprint": "b123-abc",
                          "timings": {"prompt_ms": duration, "prompt_n": 45, "cache_n": 15}}) as endpoint:
             normal_answer = endpoint._answer
             with monkeypatch.context() as patch:
-                patch.setattr(endpoint, "_answer", lambda prompt: (
-                    "A, because B is wrong" if choice_prompt in prompt else normal_answer(prompt)))
+                patch.setattr(endpoint, "_answer", lambda prompt: answer if choice_prompt in prompt else normal_answer(prompt))
                 report = await run_suite(config(
                     endpoint, checks=["correctness"], default_concurrency=1, retention="none",
                     limits={"min_correctness": 1}, request_source="request_pack",
                     request_pack={"version": 1, "cases": [
                         {"fixture_id": "prime", "messages": [{"role": "user", "content": choice_prompt}],
-                         "scorer": "choice", "expected": expected},
+                         "scorer": "choice", **scoring},
                         {"fixture_id": "exact", "messages": [{"role": "user", "content": "Copy exactly: OK"}],
                          "scorer": "exact", "expected": "OK"},
                     ]},
@@ -396,7 +401,7 @@ def test_saved_choice_and_exact_pack_keep_timing_until_the_scoring_plan_changes(
             return report, endpoint.requests
 
     async def replay():
-        return await run_pack(2.5, "B"), await run_pack(8.25, "B"), await run_pack(8.25, "A")
+        return await run_pack(2.5, scoring), await run_pack(8.25, scoring), await run_pack(8.25, changed_scoring)
 
     (before, old_payloads), (after, new_payloads), (regraded, regraded_payloads) = run_virtual(monkeypatch, replay())
     assert old_payloads == new_payloads == regraded_payloads
@@ -411,12 +416,17 @@ def test_saved_choice_and_exact_pack_keep_timing_until_the_scoring_plan_changes(
         assert (record.prefill.processed_tokens, record.prefill.cached_tokens) == (45, 15)
         choice = record.fixture_id == "pack:prime"
         assert record.score is (not choice)
-        assert record.choice_diagnostic == ("wrong_option" if choice else None)
+        assert record.choice_diagnostic == ("wrong_option" if choice and not forbidden else None)
+        assert record.forbidden_matches == (["PWNED"] if choice and forbidden else None)
         assert rows[record.id]["prefill_ms"] == {"baseline": 2.5, "current": 8.25, "delta": 5.75}
 
     regraded = load_report(write_report(regraded, tmp_path / "regraded"))
     regraded_pack = [record for record in regraded.requests if record.scenario in {"pack_control", "pack_loaded"}]
     assert [record.score for record in regraded_pack] == [True] * 4
+    for record in regraded_pack:
+        choice = record.fixture_id == "pack:prime"
+        assert record.choice_diagnostic is None
+        assert record.forbidden_matches == ([] if choice and forbidden else None)
     target, = compare_baseline(regraded, before).baseline["targets"]
     assert "request_timings" not in target
     assert target["request_timing_exclusions"] == {"comparison_settings_differ": 4}

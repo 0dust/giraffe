@@ -688,6 +688,10 @@ def _main(argv: list[str] | None = None) -> int:
             if args.request_pack_file is not None:
                 embed_request_pack_file(validation_input, args.request_pack_file)
             config = RunConfig.model_validate(validation_input)
+            from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
+            if custom_fixtures_used(config):
+                # The file run would load: its errors surface here with run's message.
+                load_custom_fixtures(config.custom_fixtures)
             from giraffe.planning import request_plan
             from giraffe.latency import load_observations
 

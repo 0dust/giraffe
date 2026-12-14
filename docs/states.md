@@ -67,6 +67,25 @@ server-stop section determines an inconclusive verdict, its code is
 follow-ups is `followup_not_run`, and unscored completed answers are
 `missing_judgments`.
 
+The interaction checks report these verdict reasons, among others. Check
+metrics retain the supporting per-case evidence.
+
+| Check | Example reason | Evidence |
+| --- | --- | --- |
+| Prefix | `prefix_reuse_not_observed` | A majority of planned repeats did not show reuse. Prefix is observational, so a failing evaluation is reported as inconclusive. |
+| Sessions | `session_concurrency_below_two` | The configured concurrency did not allow two conversations to overlap. |
+| Consistency | `strict_consistency_violated` | Completed answers varied within a level or against the level-1 comparison. |
+| Tools | `tool_fixture_failed` | One or more fixture and delivery-mode cases failed. The reason lists the failed components and counts the cases. |
+
+Multi-user reports established failures in summary order. A failed per-user
+criterion uses `user_criteria_failed`, including a failed recovery comparison.
+Fairness uses `delivery_fairness_failed` with the highest failed ratio, its
+limit, and the window role when one exists. A failed matched noisy-neighbor
+comparison uses `noisy_neighbor_interference_failed`. A failed cancellation
+follow-up uses `followup_failed` with the simulated user ID. Measurement-only
+runs use `missing_acceptance_limit`. Missing acceptance evidence uses
+`multi_user_evidence_incomplete`.
+
 ## Baseline comparability
 
 `report.json` exposes `baseline.targets[].comparability` and the worst target verdict
