@@ -356,6 +356,7 @@ class _Run:
         for _ in range(pool_size):
             self.slots.put_nowait(None)
         self.records: list[RequestRecord] = []
+        self.ollama_targets: set[str] = set()
         self.timeout_watch = TimeoutWatch()
         self.record_sink = record_sink.get()
         self.stop_cause_sink = stop_cause_sink.get()
@@ -2541,6 +2542,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                    if "gateway_access" in workload_identity["workload_versions"] else {}),
                 **({"gateway_policy_workload_version": workload_identity["workload_versions"]["gateway_policy"]}
                    if "gateway_policy" in workload_identity["workload_versions"] else {}),
+                **({"prefill_workload_version": workload_identity["workload_versions"]["prefill"]}
+                   if "prefill" in workload_identity["workload_versions"] else {}),
                 **({"request_pack": pack_identity(config)} if run.pack_specs else {}),
                 "workload_selection": {key: "selected" if key in public_config.checks else "not selected"
                                        for key in PUBLIC_CHECK_NAMES if key not in CORE_CHECKS},

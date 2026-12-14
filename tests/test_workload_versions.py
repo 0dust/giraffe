@@ -18,7 +18,7 @@ from giraffe.workload_versions import WORKLOAD_VERSIONS
 NONCE = "0" * 32
 PINNED = {
     "prefix": (1, "721d473c4755c1ffd6c23b4fd4606805923e034c79b5452f6108b1a6072d025a"),
-    "prefill": (1, "8f31e84cbc2770941e0c78b64df1b4ed40a9ba23b675193f89b444b402d6eae8"),
+    "prefill": (2, "f9f81bce5bd72a2ce2bf1a49e69f2a5b8aa3e42408250efa8db3285142fc9a69"),
     "consistency": (1, "e370b46d376d786cb54035d025c6400a8c701f66431d352ba5f1602c98e0856f"),
     "tools": (1, "a6cea9e42a2277e0ed896442835f247ffe991b0c0e73cf5c2bdc59cf0ff7001d"),
     "fixed_sessions": (1, "84e2056aa1e6fb8068c2848480478dfdc4e39f41e1e66512d2d37a4a02815b1d"),
@@ -53,7 +53,15 @@ def _prefix():
 
 def _prefill():
     config = runner._check_config(_config(checks=["prefill"], prefill={"input_tokens": [1024, 4096]}), "prefill")
-    return _requests(prefill.prefill_requests(config, {1024: 3800, 4096: 16000}, nonce=lambda: NONCE))
+    return _requests(
+        request
+        for length, filler in ((1024, 3800), (4096, 16000))
+        for request in prefill.length_requests(
+            config, length,
+            [prefill.prompt_messages(filler, f"{index:032d}") for index in range(config.prefill.cold_repeats)],
+            [length] * config.prefill.cold_repeats, tokenizer="test", token_count_scope="chat_template",
+        )
+    )
 
 
 def _consistency():

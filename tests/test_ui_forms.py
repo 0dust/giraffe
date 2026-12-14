@@ -1458,6 +1458,25 @@ assert.equal(keyMetric(partial),'local');
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.realtime(reason="executes the browser form module in a Node subprocess")
+def test_prefill_profile_serializes_prompt_lengths_and_preserves_untouched_settings():
+    from tests.test_ux_catalogue import browser_logic
+
+    browser_logic(r"""
+config.prefill={input_tokens:[2048,8192],cold_repeats:5,max_tokens:8};
+const values=new Map();
+assert.equal(JSON.stringify(configureProfiles(config,values,bootstrap.profile_defaults).prefill),JSON.stringify(config.prefill));
+values.set('profile_edits_prefill','["input_tokens","cold_repeats"]');
+values.set('profile_prefill_input_tokens','1024, 4096');
+values.set('profile_prefill_cold_repeats','3');
+const edited=configureProfiles(config,values,bootstrap.profile_defaults).prefill;
+assert.equal(JSON.stringify(edited),JSON.stringify({input_tokens:[1024,4096],cold_repeats:3,max_tokens:8}));
+values.set('profile_prefill_input_tokens','1024, wrong');
+assert.throws(()=>configureProfiles(config,values,bootstrap.profile_defaults),/Prompt lengths/);
+assert.equal(JSON.stringify(config.prefill.input_tokens),'[2048,8192]');
+""")
+
+
 def test_tool_profile_serializer_preserves_custom_data_and_invalid_drafts():
     from tests.test_ux_catalogue import browser_logic
 

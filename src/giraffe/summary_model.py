@@ -19,7 +19,7 @@ from .deployment import placement_visible, redact_url
 from .check_verdicts import caveat_text
 from .models import CHECK_NAMES, CheckResult, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
-from .prefill import PREFILL_SOURCES, summary_text as prefill_summary_text
+from .prefill import DEFINITION_ID, PREFILL_SCOPE, PREFILL_SOURCE, THRESHOLDS, summary_text as prefill_summary_text
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
@@ -27,30 +27,79 @@ ATTENTION_ORDER = {status: rank for rank, status in enumerate((
 OPTIONAL_SCENARIOS = frozenset({states.PREPARATION_RUNTIME_METRICS_DISCOVERY, states.SETUP_PROBE_PERFORMANCE_EVIDENCE})
 
 
-def prefill_for_display(prefill: dict, summary: str = "") -> tuple[dict, str]:
-    """Withhold a saved prefill rate if its source cannot support the displayed scope."""
-    def measurement(row: dict, source: str, rate_key: str) -> dict:
-        if row.get("state") != states.PREFILL_MEASURED or (
-                row.get("source") == source and row.get("scope") == PREFILL_SOURCES[source]["scope"]):
-            return row
-        return {**row, "state": states.PREFILL_UNAVAILABLE, "source": None, rate_key: None,
-                "reason": "The saved prefill measurement source is missing or incompatible. Rerun the check."}
+def prefill_for_display(prefill: Any, summary: str = "") -> tuple[dict, str]:
+    """Project saved results without reclassifying requests or changing the recorded verdict."""
+    missing = "Saved prompt processing evidence is missing or incomplete. Rerun the check."
+    incompatible = "The saved prefill measurement definition is missing or incompatible. Rerun the check."
+    source_missing = "The saved prefill measurement source is missing or incompatible. Rerun the check."
+    if not isinstance(prefill, dict):
+        return {"lengths": [], "notice": missing}, missing
+
+    known_definition = prefill.get("definition") == {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
+    entries = prefill.get("lengths")
+    if not isinstance(entries, list):
+        return {"lengths": [], "notice": missing}, missing
+
+    def measurement(candidate: Any, label: str) -> dict:
+        row = candidate if isinstance(candidate, dict) else {}
+        def numeric(key: str) -> bool:
+            value = row.get(key)
+            return (type(value) is int and 0 <= value < 2**53
+                    or type(value) is float and 0 <= value < 2**53)
+
+        count, planned = row.get("n"), row.get("planned")
+        reason = None
+        if row.get("state") == states.PREFILL_MEASURED:
+            if not known_definition:
+                reason = incompatible
+            elif row.get("source") != PREFILL_SOURCE or row.get("scope") != PREFILL_SCOPE:
+                reason = source_missing
+            elif (type(count) is not int or type(planned) is not int or not 1 <= count <= planned < 2**53
+                  or not numeric("median_tokens_per_second") or row["median_tokens_per_second"] == 0):
+                reason = missing
+        elif row.get("state") != states.PREFILL_UNAVAILABLE:
+            reason = missing
+        result = {
+            key: row[key] for key in ("n", "planned", "first_output_n", "first_output_median_ms",
+                                      "median_tokens_per_second", "input_tokens_median",
+                                      "processed_tokens_median", "cached_tokens_median", "prompt_ms_median")
+            if numeric(key)
+        }
+        result.update(
+            label=row.get("label") if isinstance(row.get("label"), str) else label,
+            reason=reason or (row.get("reason") if isinstance(row.get("reason"), str) else None),
+            state=states.PREFILL_UNAVAILABLE if reason else row["state"],
+            notes=[note for note in row["notes"] if isinstance(note, str)] if isinstance(row.get("notes"), list) else [],
+            first_output_text=row.get("first_output_text") if isinstance(row.get("first_output_text"), str) else "",
+        )
+        if result["state"] == states.PREFILL_MEASURED:
+            result.update(source=PREFILL_SOURCE, scope=PREFILL_SCOPE)
+        else:
+            result.pop("median_tokens_per_second", None)
+        return result
 
     lengths = []
-    for entry in prefill.get("lengths", []):
-        conditions = {key: measurement(row, "llamacpp.timings", "median_tokens_per_second")
-                      for key, row in entry["conditions"].items()}
-        item = {**entry, "conditions": conditions}
-        if aggregate := entry.get("aggregate"):
-            item["aggregate"] = measurement(aggregate, "llamacpp.metrics", "tokens_per_second")
-        lengths.append(item)
-    result = {**prefill, "lengths": lengths}
-    if receipt := prefill.get("latest_receipt"):
-        result["latest_receipt"] = measurement(receipt, "mtplx.latest", "tokens_per_second")
-    if summary and lengths != prefill.get("lengths", []):
-        recorded = prefill_summary_text(prefill["lengths"])
-        summary = summary.replace(recorded, prefill_summary_text(lengths), 1)
-    return result, summary
+    cold_changed = False
+    for entry in entries:
+        length = entry.get("requested_input_tokens") if isinstance(entry, dict) else None
+        if type(length) is not int or not 0 < length < 2**53:
+            cold_changed = True
+            continue
+        conditions = entry.get("conditions")
+        conditions = conditions if isinstance(conditions, dict) else {}
+        cold = measurement(conditions.get("cold"), "Cold")
+        original_cold = conditions.get("cold")
+        cold_changed |= not isinstance(original_cold, dict) or (
+            cold["state"], cold["reason"]) != (original_cold.get("state"), original_cold.get("reason"))
+        lengths.append({"requested_input_tokens": length, "conditions": {
+            "cold": cold, "cache_hit": measurement(conditions.get("cache_hit"), "Cache hit")}})
+    if not lengths:
+        return {"lengths": [], "notice": missing}, missing
+    if cold_changed:
+        summary = prefill_summary_text(lengths)
+        if isinstance(note := prefill.get("note"), str) and note:
+            summary += f" · {note}"
+    return {"lengths": lengths}, summary
 
 
 def detail_lines(text: str | None) -> list[tuple[bool, str]]:
@@ -438,8 +487,8 @@ def _check_lines(report: RunReport, targets: list[str]) -> list[CheckLine]:
     rows = []
     for position, (check, note) in enumerate(checks_with_baseline_notes(report)):
         summary = check.summary
-        if check.id == "prefill" and (prefill := check.metrics.get("prefill")):
-            _, summary = prefill_for_display(prefill, summary)
+        if check.id == "prefill" and "prefill" in check.metrics:
+            _, summary = prefill_for_display(check.metrics["prefill"], summary)
         rows.append(CheckLine(check.target, check.id, check_name(check), check.status, " ".join(summary.split()),
                               position, " ".join(note.split()), caveat_text(check.caveat),
                               "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail))))
@@ -496,8 +545,8 @@ def _sections(report: RunReport) -> list[ExtraSection]:
             sections.append(ExtraSection("gateway_access", check.target, policy))
         if check.id == "multi_user" and (users := check.metrics.get("multi_user")):
             sections.append(ExtraSection("multi_user", check.target, users))
-        if check.id == "prefill" and (prefill := check.metrics.get("prefill")):
-            projected, _ = prefill_for_display(prefill)
+        if check.id == "prefill" and "prefill" in check.metrics:
+            projected, _ = prefill_for_display(check.metrics["prefill"])
             sections.append(ExtraSection("prefill", check.target, projected))
     if report.baseline:
         sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report),

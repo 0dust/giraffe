@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import uuid
 from collections import Counter
 from contextlib import asynccontextmanager
@@ -17,9 +18,10 @@ import httpx
 
 from giraffe import clock
 from . import host_memory, reason_codes as rc, states
+from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
-from .models import RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
+from .models import PrefillEvidence, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
 from .stop_cause import stopping_fields
@@ -35,6 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("giraffe.runner")
 _RATE_LIMIT_FALLBACK_SECONDS = 1.0
+_LLAMACPP_BUILD = re.compile(r"b[0-9]+-[0-9a-f]+")
 _transport_sent_callback = ContextVar("giraffe_transport_sent_callback", default=None)
 _request_budget_slot = ContextVar("giraffe_request_budget_slot", default=None)
 
@@ -349,6 +352,26 @@ def timeout_origin(run: _Run, spec):
                 and run.config.effective_check(check)["request_timeout_seconds"] == timeout):
             return "check", check, None
     return "run", None, None
+
+
+def _qualify_prefill(run: _Run, target: Target, record: RequestRecord) -> None:
+    fingerprint = record._system_fingerprint
+    if fingerprint == "fp_ollama":
+        run.ollama_targets.add(target.name)
+    candidate = record._prefill_candidate
+    record._prefill_candidate = None
+    if candidate is None:
+        return
+    if not PrefillEvidence.request_is_eligible(status=record.status, http_status=record.http_status,
+                                              identity=record.identity, scenario=record.scenario):
+        return
+    engines = target_engines(run, target)
+    if engines and engines != {"llamacpp"}:
+        return
+    # A response can identify its own engine when a target mixes backends.
+    if (_LLAMACPP_BUILD.fullmatch(fingerprint or "")
+            or engines == {"llamacpp"} and target.name not in run.ollama_targets):
+        record.prefill = candidate
 
 
 async def request(
@@ -801,6 +824,7 @@ async def request(
             finally:
                 run.records.append(record)
                 run._observe_placement(target, record)
+                _qualify_prefill(run, target, record)
                 if record.scenario not in states.SETUP_PROBE_SCENARIOS:
                     run.saved_counts[record.target] += 1
                     run._publish_request_counts()
@@ -866,6 +890,8 @@ async def request(
                     "max_stream_gap_ms", "input_tokens", "output_tokens",
                     "completion_tokens", "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
                 })
+                if record.prefill is not None:
+                    request_snapshot["prefill"] = record.prefill.measurements()
                 if record.outcome == "budget_exhausted":
                     # Preserve the budget predicate when live reports rebuild records,
                     # without retaining any response or reasoning content.
@@ -931,6 +957,9 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
                 index = next_index
                 next_index += 1
                 spec = run._spec(specs[index % len(specs)], scenario, checks)
+                if scenario == "pack_loaded":
+                    # Repeated questions use planned position regardless of completion order.
+                    spec.workload = {**spec.workload, "request_index": index, "concurrency": concurrency}
                 try:
                     results[index] = await run.request(
                         target, client, spec, request_parameters=request_parameters)

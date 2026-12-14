@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from tests.fake_endpoint import FakeEndpoint
 from giraffe.models import (
@@ -690,6 +691,57 @@ async def test_workload_and_deployment_drafts_survive_sync_and_remain_opt_in(tmp
         assert seen[0].checks == ["correctness"]
         assert seen[0].prefix.repeats == 7
         assert seen[0].targets[0].deployment.runtime == {"version": "custom-runtime"}
+
+
+@pytest.mark.parametrize(("checks", "expected_window"), [
+    (["prefill"], None),
+    (["load", "prefill"], None),
+    (["load"], 4096),
+])
+async def test_browser_launch_does_not_reuse_context_window_across_prefill_routes(
+    tmp_path, monkeypatch, checks, expected_window,
+):
+    seen = []
+
+    async def connect(body):
+        assert body.headers_env == {"X-Route": "PREVIEW_ROUTE"}
+        return {
+            "status": "connected",
+            "model": body.model,
+            "context_window": {"value": 4096, "source": "/v1/models"},
+        }
+
+    async def probe(configuration):
+        assert configuration.targets[0].headers_env == {"X-Route": "RUN_ROUTE"}
+        return {}
+
+    def capture(configuration):
+        seen.append(configuration._preflight_context_windows.get("local"))
+        # The launch has resolved the window before validation. Stop before
+        # storage and worker startup so the test has no real-time dependency.
+        raise HTTPException(422, "Test stopped at plan validation")
+
+    monkeypatch.setenv("PREVIEW_ROUTE", "preview-backend")
+    monkeypatch.setenv("RUN_ROUTE", "run-backend")
+    monkeypatch.setattr("giraffe.web.check_connection", connect)
+    monkeypatch.setattr("giraffe.web.probe_context_windows", probe)
+    monkeypatch.setattr("giraffe.web._validated_plan", capture)
+    values = config(checks=checks, prefill={"input_tokens": [8192]})
+    target = values["targets"][0]
+    app = create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://localhost:8787") as client:
+        connection = await client.post("/api/targets/test-connection", json={
+            "url": target["url"], "model": target["model"], "headers_env": {"X-Route": "PREVIEW_ROUTE"},
+        })
+        assert connection.status_code == 200, connection.text
+        assert connection.json()["context_window"]["value"] == 4096
+        target["headers_env"] = {"X-Route": "RUN_ROUTE"}
+        response = await client.post("/api/runs", json={"config": values})
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Test stopped at plan validation"
+    assert len(seen) == 1
+    assert (seen[0]["value"] if seen[0] else None) == expected_window
 
 
 async def test_selected_checks_and_custom_settings_reach_runner_exactly(tmp_path, monkeypatch):

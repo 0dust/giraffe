@@ -1587,11 +1587,6 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     sample_counts = {}
     if "prefix" in selected:
         sample_counts["prefix.repeats (excluding first use)"] = config.prefix.repeats - 1
-    if "prefill" in selected:
-        minimum = config.effective_check("prefill")["limits"]["min_samples"]
-        if config.prefill.cold_repeats < minimum:
-            warnings.append(f"{CATALOGUE_NAMES['prefill']}: prefill.cold_repeats={config.prefill.cold_repeats:,} is below "
-                            f"min_samples={minimum:,}; each median rests on fewer samples.")
     if "consistency" in selected:
         if config.consistency.logprobs:
             sample_counts["consistency.logprob measured samples"] = config.consistency.repetitions * corpus_width(config.consistency)

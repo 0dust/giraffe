@@ -21,6 +21,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
 from urllib.parse import urlsplit
 
 import httpx
+from pydantic import ValidationError
 
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
@@ -29,7 +30,6 @@ from .caps import (
 )
 from giraffe.models import PrefillEvidence, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
-from giraffe.prefill import LLAMACPP_BUILD
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
@@ -293,28 +293,6 @@ def _has_post_finish_delta_payload(delta: dict[str, Any]) -> bool:
 
 def _token_count(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
-
-
-def _finite_number(value: Any) -> float | None:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return None
-    try:
-        number = float(value)
-    except OverflowError:
-        return None
-    return number if math.isfinite(number) and number >= 0 else None
-
-
-def _prefill_evidence(timings: dict[str, Any], build: str | None) -> PrefillEvidence | None:
-    """Read llama.cpp response ``timings`` prompt fields; a field of the wrong type stays unknown."""
-    evidence = PrefillEvidence(
-        processed_tokens=_token_count(timings.get("prompt_n")),
-        cached_tokens=_token_count(timings.get("cache_n")),
-        duration_ms=_finite_number(timings.get("prompt_ms")),
-        reported_tokens_per_second=_finite_number(timings.get("prompt_per_second")),
-        build=build if build and LLAMACPP_BUILD.fullmatch(build) else None)
-    fields = ("processed_tokens", "cached_tokens", "duration_ms", "reported_tokens_per_second")
-    return evidence if any(getattr(evidence, field) is not None for field in fields) else None
 
 
 def _gateway_token_count(value: Any) -> int | None:
@@ -863,9 +841,17 @@ class LLMClient:
             record.response_body_bytes += size
             if self.on_response is not None and spec.identity is None:
                 self.on_response()
+        request_options = {k: v for k, v in payload.items() if k not in {"model", "messages"}}
         record.request_hash = hashlib.sha256(json.dumps({
-            "messages": spec.messages, "options": {k: v for k, v in payload.items() if k not in {"model", "messages"}},
+            "messages": spec.messages, "options": request_options,
         }, sort_keys=True).encode()).hexdigest()
+        if spec.check_ids == ["prefill"]:
+            from .prefill import shape_messages
+
+            if (normalized_messages := shape_messages(spec)) is not None:
+                record.workload["prefill_shape_hash"] = hashlib.sha256(json.dumps({
+                    "messages": normalized_messages, "options": request_options,
+                }, sort_keys=True).encode()).hexdigest()
         record.history_hash = hashlib.sha256(json.dumps(spec.messages[:-1], sort_keys=True).encode()).hexdigest()
         start = preparation_start
         tool_parts: dict[int, dict] = {}
@@ -875,6 +861,9 @@ class LLMClient:
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
         usage_consistent = True
+        fingerprint_conflict = False
+        prefill_candidate = None
+        observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
         reads_truncated = False
         read_id = 0
@@ -1035,7 +1024,7 @@ class LLMClient:
 
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
-            nonlocal pending_live_first, finish_read_id
+            nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
@@ -1050,9 +1039,23 @@ class LLMClient:
             if isinstance(model, str) and model:
                 record.observed_model = model
             fingerprint = data.get("system_fingerprint")
-            if isinstance(fingerprint, str) and 0 < len(fingerprint) <= MAX_SERVER_ID_CHARS:
-                if record._system_fingerprint != "fp_ollama" or "prefill" not in spec.check_ids:
+            if isinstance(fingerprint, str) and fingerprint:
+                if len(fingerprint) > MAX_SERVER_ID_CHARS:
+                    fingerprint_conflict = True
+                else:
+                    if record._system_fingerprint is not None and record._system_fingerprint != fingerprint:
+                        fingerprint_conflict = True
                     record._system_fingerprint = fingerprint
+            timings = data.get("timings")
+            if observe_prefill and isinstance(timings, dict):
+                # Servers can put these fields in a final event with empty choices.
+                try:
+                    prefill_candidate = PrefillEvidence(
+                        source="llamacpp.timings", scope="per_request", duration_ms=timings.get("prompt_ms"),
+                        processed_tokens=timings.get("prompt_n"), cached_tokens=timings.get("cache_n"),
+                    )
+                except ValidationError:
+                    prefill_candidate = None
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend
@@ -1106,11 +1109,6 @@ class LLMClient:
                         previous_reasoning, previous_output = reasoning_tokens, output_tokens
             elif usage is not None:
                 usage_consistent = False
-            # Engine prompt-processing timings arrive beside usage, often in a chunk without choices.
-            # Only Prompt processing speed requests keep them; other checks' records stay unchanged.
-            timings = data.get("timings")
-            if isinstance(timings, dict) and "prefill" in spec.check_ids:
-                record.prefill = _prefill_evidence(timings, record._system_fingerprint)
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):
                 raise _ProtocolError(rc.INVALID_CHOICES, "response is missing completion choices")
@@ -1722,6 +1720,8 @@ class LLMClient:
                 if record.workload.get("equality") == "whitespace":
                     answer = " ".join(answer.split())
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
+            if not fingerprint_conflict:
+                record._prefill_candidate = prefill_candidate
             observe("terminal")
             if spec.identity is not None:
                 from .identities import discard_identity_response

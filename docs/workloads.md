@@ -602,108 +602,60 @@ rate uses total output usage divided by total request time and remains separate.
 Older request records without boundary counts cannot establish the corrected
 generation pace, while their saved timing and total usage remain readable.
 
+## Server prefill time on ordinary requests
+
+For supported llama.cpp responses, **Timing & transport details** in a run or
+its standalone HTML report shows **Server prefill time** from the server's
+`timings.prompt_ms` beside **Time to first answer**. The optional
+`requests[].prefill` JSON object records `source`, `scope`, `duration_ms`,
+`processed_tokens` (new) and `cached_tokens` (reused). A missing count is
+unknown. Zero means the server reported none.
+
+A baseline comparison shows separate timing changes for uniquely matched
+requests with equal new and cached token counts consistent with reported
+usage. The requests must share their payload, workload condition, timing
+method, routing bindings and relevant traffic at the same endpoint. Preflights
+and earlier or overlapping requests can affect the comparison. The traffic
+evidence covers Giraffe's client activity. It cannot establish simultaneous
+server execution or the value behind a saved credential reference. Missing or
+conflicting evidence can leave either timing comparison unavailable. These
+diagnostics do not change run acceptance or baseline verdicts.
+
 ## Prompt processing speed
 
-Select `prefill` to see how fast the engine reads prompts of each length. The check
-itself is an observation: it never fails the run, and without `--baseline` a run that
-selects only observations is inconclusive (exit 2). Eligible failures contribute
-to the shared Access and Serving checks and count toward `stop_after_errors`.
-For example, HTTP 503 is a Serving error and HTTP 401 or 403 can affect Access.
-Prefill successes leave the ordinary Access and Serving sample cohorts unchanged.
-Response timeouts and context-length rejections are tracked as prefill observations.
-With `--baseline`, a material slowdown or an increase in eligible failures can
-fail the Baseline check and the run. See [examples/prefill.yaml](https://github.com/0dust/giraffe/blob/main/examples/prefill.yaml).
+Select `prefill` to measure the median prompt processing rate at each prompt
+length on a supported endpoint. Edit the endpoint and served model in
+[examples/prefill.yaml](../examples/prefill.yaml).
 
 ```yaml
 checks: [prefill]
 prefill:
-  input_tokens: [2048, 8192]  # 1-8 increasing lengths, 1,024-262,144 tokens each
-  cold_repeats: 5             # prompts with a fresh opening line per length
-  max_tokens: 8               # output cap per request
+  input_tokens: [2048, 8192]
+  cold_repeats: 5
+  max_tokens: 8
 ```
 
-For each length Giraffe sizes the prompt with the selected tokenizer (from its own
-preparation allowance, separate from the other checks'), sends
-`cold_repeats` prompts that differ only in their first line, then one exact repeat
-of the last, one request at a time. The default sends 12 requests. A length whose
-prompt plus output cap exceeds the known context window is not sent. A context-length
-rejection stops that length and the longer ones.
+At each length, Giraffe sizes a prompt with the selected tokenizer, sends five
+prompts with unique opening lines, then sends one exact repeat of the last
+prompt. The example plans 12 requests, one at a time. A prepared prompt plus
+its output cap must fit a known context window. The unique openings limit cache
+reuse, and the response counts show how much the server actually reused.
 
-The rate is the engine's own `timings.prompt_n / (timings.prompt_ms / 1000)` from
-llama.cpp responses. Giraffe never derives it from time to first answer, which is
-reported beside it. The timings count only when the target identifies llama.cpp, or,
-with no engine identified, the response's `system_fingerprint` is llama.cpp's own
-`b<build>-<commit>` build marker. Each response is classified once when it arrives, under the
-definition `prefill-v1`:
+Giraffe divides newly processed tokens by server prefill time in seconds.
+It uses the same per-request timing evidence described above. When the
+response supplies usage counts, they must agree with the new and cached token
+counts. Eligible fresh prompts
+reuse at most 10% of prompt tokens, and an exact repeat needs at least 50%
+reuse to qualify. The report shows the eligible sample count and median rate
+for each length. Missing or conflicting evidence leaves the affected rate
+unavailable.
 
-| Condition | Requirement |
-| --- | --- |
-| Cold sample | A unique prompt, HTTP 200, all four timing fields, a reported rate within 1% of `prompt_n / (prompt_ms / 1000)`, `usage.prompt_tokens` equal to `prompt_n + cache_n`, and at most 10% of the prompt cached. |
-| Cache-hit sample | The exact repeat, the same timing checks, and at least 50% of the prompt cached. |
-
-Every other response is excluded with a reason, listed in
-[states.md](states.md#prompt-processing-speed). The check passes when every length
-has at least one cold sample and the planned check completes. Partial execution
-leaves the result inconclusive. Cache-hit rows show new and cached tokens. Open the row's details
-to see the rate reported for the exact repeat.
-If unique prompts report more than 10% cached tokens, check whether llama-server
-runs with `--cache-reuse`, which can reuse matching chunks after a changed first line.
-
-When llama.cpp `/metrics` is available, a server-wide row per length shows the change
-in `llamacpp:prompt_tokens_total` over `llamacpp:prompt_seconds_total` across the cold
-requests. It includes any other traffic on the server. An MTPLX server shows its latest
-completed request's prefill rate. Both rows are shown separately and never compared.
-
-Other engines report Unavailable. Ollama and vLLM support is not available yet.
-
-Against a baseline, each length compares the cold rate (higher is better), cold time
-to first answer and the error rate among observed unique prompts. Time to first answer is
-compared only on answered responses whose cache counts (engine timings and
-`usage.prompt_tokens_details.cached_tokens`) confirm a cold prompt; responses without
-cache counts are shown but not compared. A changed definition, source, scope or
-cold-sample availability makes the row inconclusive, as does a median engine-reported
-input token count or median newly processed token count that differs by more than 10%
-from the baseline, over the cold samples for the rate and over the compared responses
-for time to first answer. Newly processed tokens come from complete engine timings (both
-`prompt_n` and `cache_n`), or else from `usage.prompt_tokens` minus cached tokens, the
-same sources the cache state reads; a response missing those counts makes
-the row inconclusive because Giraffe cannot establish comparable work. The report
-shows each run's measurements and sample counts and withholds the change. A higher
-error rate can fail the Baseline check on its own, even
-when failed prompts leave too few cold samples to compare the rate; without a comparable
-rate an unchanged error rate is inconclusive, and time to first answer is compared only
-beside a comparable rate.
-
-A fail must rest on evidence about the same prompt on the same server. Per length, if
-the two runs sent different request shapes (fixture, prompt characters, output cap or
-streaming, for example after a tokenizer change), one inconclusive row names the
-difference and nothing else is compared. Otherwise more timeouts or context-length
-rejections than in the baseline can fail the Baseline check in a "Failed prompts"
-row, even without cold samples. The row shows the failed count among observed
-outcomes in each run. Timeouts count only when the current timeout is at least
-the baseline's. To establish a regression, the increase must still hold if every
-unobserved baseline outcome and every baseline HTTP 429 had been a failure.
-
-HTTP and connection errors count through the error rate. Rates and their sample
-counts exclude HTTP 429 responses and prompts without an observed outcome.
-When either run has such missing evidence, an error rate increase must still
-hold if all unknown baseline outcomes had been errors and all unknown current
-outcomes had been answers. With a shorter current timeout, timeouts are omitted
-from both runs' error rates.
-
-When the baseline measured a length and this run did not, a "Prompt length supported"
-row replaces the rate and first-answer rows. A local window skip fails this row only
-if both windows were fresh when checked and the baseline's median engine input plus
-the same output cap fit the old window but exceed the new one. The prepared character
-count, local token count, tokenizer and counting scope must also match. Otherwise the
-row is inconclusive. A collector must supply a timezone-aware `collected_at` timestamp
-less than an hour old for its window to count as fresh. The saved comparison uses
-freshness at run time, so opening a report later preserves the result.
-
-Cache-hit, server-wide and latest-request rows are never
-compared. Adding or changing the `prefill` block changes the run settings, so record a
-new baseline first. To compare a server flag such as llama-server `--batch-size` or
-`--ubatch-size`, keep the Giraffe configuration identical and change only the server.
+A baseline comparison shows descriptive differences for cold rates at matching
+workload positions with comparable token counts, request settings, routing and
+traffic. The comparison can withhold a difference when that evidence is missing
+or incompatible. Prompt processing speed is an optional observation. A
+completed Prefill-only run is inconclusive and exits with status 2 by default,
+even when the baseline comparison reports matched cold-rate differences.
 
 ## Workload settings and evidence
 
@@ -712,6 +664,7 @@ new baseline first. To compare a server flag such as llama-server `--batch-size`
 | `load_test.workloads` | Combinations, seeded mixed traffic, active-stream interference and token stress | Point tables report delivered windows, load evidence, errors, valid responses, latency, throughput and token coverage. |
 | `load_test.patterns` | Maintained concurrency, constant/Poisson arrivals and bursts | Arrival timing starts at the planned arrival, including dispatch delay. Reports distinguish scheduled, sent, locally dropped, late and unsent work. Local delivery gaps are not endpoint errors. |
 | `prefix` | Shared prefix plus deterministic independent prose controls, then increasing fixed history | Order, character shape, observed input tokens, separate first/repeat timing and `usage.prompt_tokens_details.cached_tokens` when provided. No cache flushing; first use is not proof of an empty cache. Missing cache usage means reuse is unverified; independent controls must report less than the reuse threshold. Controls match characters; observed token counts disclose tokenizer-dependent differences. |
+| `prefill` | Unique opening lines and an exact repeat at each configured length | New and reused token counts, server prefill time and the resulting rate when supported. |
 | `sessions` | Fixed-history or live-response conversations, sequential turns and bounded concurrent sessions | Live history appends the completed final answer after stripping inline reasoning; fixed history uses the seeded session name at every turn. Sessions refill as each conversation finishes. Per-turn metrics, IDs, history/request hashes, requested delay and actual dispatch are saved. Failed/cancelled/truncated turns stop the session. Required history is never cropped. Conservative character admission can stop before the server context limit; actual tokens remain separate. |
 | `consistency` | Identical independent requests, sequentially then at selected load levels | SHA-256 answer hashes and modal agreement fraction are computed before retention removes bodies. Equality is byte-for-byte by default; whitespace normalization is explicit. Correctness, errors and repeatability stay separate. Variation is inconclusive unless `strict: true` makes it fail; full agreement can pass. Temperature/seed support is requested, not universally verified. |
 | `tool_calling` / `checks: [tools]` | Automatic tool selection using the built-in Delhi weather request or configured `tool_checks.fixtures` | Separate response protocol, tool-call and optional assistant-text outcomes. Calls must match the expected count, names, argument schemas and any exact argument values; call order is not enforced. No tool is executed. |
@@ -725,7 +678,8 @@ to the workload fixture hash in the manifest, together with explicit versions in
 `gateway_policy`, `scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
 version when server-visible requests or schedules change; source formatting does
 not affect identity. Each request builder has its own key. `prefix` covers Prefix
-requests; `consistency` covers ordinary Answer consistency, while its logprob path
+requests. `prefill` covers the controlled prompt lengths and repeats.
+`consistency` covers ordinary Answer consistency, while its logprob path
 uses only `logprob`. `tools` covers single-response tool requests, including forced
 diagnostics; conversation-only tool checks use only `tool_conversations`.
 `cancellation` covers the Cancellation request workload. Its fingerprint also

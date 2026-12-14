@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import contextlib
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
 import errno
 from fractions import Fraction
+from functools import cache
 import json
 import logging
 import math
@@ -16,7 +18,7 @@ from pathlib import Path
 import random
 import re
 import shutil
-import statistics
+from sys import float_info
 import tempfile
 from typing import Any
 from urllib.parse import SplitResult
@@ -27,11 +29,13 @@ from . import reason_codes as rc, states
 from .backend_cancellation import server_stop_blocker
 from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
-                   MAX_FAILURE_SUMMARY_CHARS)
+                   MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
+from .load_observations import WINDOW_TOLERANCE_MS
 from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
+from .request_measurements import prompt_work, qualified_first_output
 from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
@@ -47,6 +51,7 @@ from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evid
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
+from .transport import inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +75,8 @@ def _rate(record: RequestRecord) -> float | None:
 def _groups(records: list[RequestRecord], target: str) -> dict[tuple[str, str], list[RequestRecord]]:
     groups: dict[tuple[str, str], list[RequestRecord]] = defaultdict(list)
     for record in records:
-        if record.identity is not None:
-            continue  # Credential probes are not throughput/latency workloads.
+        if record.identity is not None or "prefill" in record.check_ids:
+            continue
         if (record.target == target and (record.traffic_rate_rps is None or "multi_user" in record.check_ids)
                 and record.scenario not in {"client_cancel", "client_deadline", "sglang_cancel", "backend_cancel"}):
             for check in record.check_ids:
@@ -299,6 +304,85 @@ def _recorded_url(value: Any) -> SplitResult | None:
         except ValueError:
             pass
     return None
+
+
+def _endpoint_targets(config, target):
+    def origin(url):
+        if url is None:
+            return None
+        try:
+            return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
+        except ValueError:
+            return None
+
+    targets = {}
+    for value in config.get("targets") or []:
+        item = value if isinstance(value, dict) else {}
+        targets[item.get("name")] = item
+    endpoint = origin(_recorded_url(targets[target].get("url")))
+    identities = {}
+    for name, peer in targets.items():
+        url = _recorded_url(peer.get("url"))
+        peer_endpoint = origin(url)
+        if endpoint is None or peer_endpoint is None:
+            identities[name] = None
+        elif peer_endpoint == endpoint:
+            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"))
+
+    return targets, identities
+
+
+def _endpoint_preflights(report, targets, identities):
+    # CLI probes run in configured target order before *any* workload, even for
+    # targets measured later. Only the accounting snapshot retains these sends.
+    counts = known_request_counts(report.observations.get("request_counts"))
+    if not counts or not counts["complete"] or counts["targets"].keys() != targets.keys():
+        raise ValueError("Incomplete request counts")
+    key = states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT
+    by_target = {name: row["budget_exempt_by_reason"].get(key, 0) for name, row in counts["targets"].items()}
+    if sum(by_target.values()) != counts["budget_exempt_by_reason"].get(key, 0):
+        raise ValueError("Inconsistent preflight counts")
+    sent = Counter(record.target for record in report.requests if record.sent)
+    for name, identity in identities.items():
+        if counts["targets"][name]["sent"] != sent[name] + by_target[name] or (by_target[name] and not identity):
+            raise ValueError("Incomplete endpoint traffic")
+    return [(name, by_target[name]) for name in identities if by_target[name]]
+
+
+def _inference_headers(target):
+    # Compare references only. Never resolve credentials while reading a saved run.
+    headers = target["headers_env"]
+    key = target.get("api_key_env")
+    if not isinstance(headers, dict) or (key is not None and not isinstance(key, str)):
+        raise ValueError("Invalid inference header bindings")
+    bindings = {}
+    for name, ref in headers.items():
+        if not isinstance(name, str) or not name or name.lower() in bindings or not isinstance(ref, str) or not ref:
+            raise ValueError("Ambiguous inference header bindings")
+        bindings[name.lower()] = ref
+    key, custom = inference_header_bindings(key, headers)
+    if custom != headers:
+        raise ValueError("Unverified default header overrides")
+    return key, tuple(sorted(bindings.items()))
+
+
+def _serial_order_conflicts(times, other, *, require_non_overlap=False):
+    # A long in-flight request can sit beside a pair that ran in series.
+    # Sweep completions so every strict precedence relation is checked.
+    other_boundary = 1 if require_non_overlap else 0
+    tolerance = WINDOW_TOLERANCE_MS if require_non_overlap else 0
+    finished = sorted((end, start, other[key][other_boundary]) for key, (start, end) in times.items() if key in other)
+    latest = -math.inf
+    next_finished = 0
+    for key, (start, end) in times.items():
+        if key not in other:
+            continue
+        while (next_finished < len(finished) and finished[next_finished][0] <= start
+               and finished[next_finished][1] < start):
+            latest = max(latest, finished[next_finished][2])
+            next_finished += 1
+        if latest > other[key][0] + tolerance:
+            yield end
 
 
 def _target_url_reason(current: SplitResult | None, baseline: SplitResult | None) -> str:
@@ -641,19 +725,6 @@ def _timing_quality(report, target, records, metrics):
                    legacy_max_lag_ms=report.observations.get("generator_max_lag_ms", 0))
 
 
-def _client_delay_text(label, quality):
-    if quality["scope"] == "legacy_run_maximum":
-        delay = (f"{label} recorded a run-wide maximum client scheduling delay of "
-                 f"{quality['max_overlapping_lag_ms']:.0f} ms (threshold {quality['threshold_ms']:.0f} ms). "
-                 "Request-level overlap was not recorded; the legacy fallback conservatively qualifies all samples.")
-    else:
-        delay = (f"{label} client scheduling delay overlaps "
-                 f"{quality['affected_requests']}/{quality['total_requests']} requests for this metric "
-                 f"(maximum overlapping delay {quality['max_overlapping_lag_ms']:.0f} ms; "
-                 f"threshold {quality['threshold_ms']:.0f} ms).")
-    return delay + " Some waiting time may come from Giraffe, so endpoint timing attribution is uncertain."
-
-
 def _valid_completion(record: RequestRecord, check: str | None) -> bool:
     if check == "multi_user":
         return _user_valid_completion(record)
@@ -835,7 +906,7 @@ def _compare_metric(
         result["reason"] = f"Needs at least {minimum} measured samples in each run."
         return result
     higher_is_better = name in {"correctness_rate", "valid_completion_rate", "output_tokens_per_second",
-                               "generation_tokens_per_second", "prefill_tokens_per_second"}
+                               "generation_tokens_per_second"}
     direction = -1 if higher_is_better else 1
     threshold = rate_threshold if is_rate and rate_threshold is not None else threshold
     # Rates use percentage points, avoiding undefined percentages for a zero baseline error rate.
@@ -1827,386 +1898,6 @@ def _compare_user_fairness(current, previous, current_records, old_records, *, d
             "reason": text, "evidence_ids": evidence}
 
 
-_PREFILL_FAILURE_TEXT = {"timeout": "timed out", "context_rejected": "were rejected for context length"}
-
-
-def _prefill_server_failure(record):
-    from .response_evaluation import context_rejection
-
-    if record.http_status == 429 or request_outcome(record) in states.REQUEST_OUTCOME_EXCLUDED:
-        return None
-    if context_rejection(record):
-        return "context_rejected"
-    return "timeout" if request_outcome(record) == "timeout" else None
-
-
-def _prefill_server_failures(cohorts, length, observed, missing, limited, timeouts):
-    failures = [[record for record in cohort if _prefill_server_failure(record)] for cohort in cohorts]
-    if len(failures[0]) <= len(failures[1]):
-        return None
-    reason = None
-    if timeouts:
-        failures = [[record for record in records if _prefill_server_failure(record) != "timeout"]
-                    for records in failures]
-        if len(failures[0]) <= len(failures[1]):
-            reason = f"The current request timeout {timeouts[0]:g} s is shorter than the baseline's {timeouts[1]:g} s."
-    current, old = failures
-    values = tuple(f"{len(records)} of {count}" for records, count in zip(failures, observed))
-    if reason is not None:
-        return "inconclusive", reason, current, values
-    kinds = Counter(map(_prefill_server_failure, current))
-    reason = (" and ".join(f"{count} of {observed[0]} cold prompts {_PREFILL_FAILURE_TEXT[kind]}"
-                          for kind, count in kinds.items())
-              + f" at {length:,} tokens; the baseline had {len(old) or 'none'}.")
-    # Unobserved baseline outcomes and HTTP 429s could each conceal a failure.
-    if len(current) > len(old) + missing[1] + limited[1]:
-        if limited[1] and missing[1]:
-            reason += " The increase holds even if every rate-limited or missing baseline outcome had failed."
-        elif any(limited):
-            reason += " Rate-limited requests (HTTP 429) are left out; the increase holds even if they had failed."
-        elif missing[1]:
-            reason += " The increase holds even if every missing baseline outcome had failed."
-        return "fail", reason, current, values
-    if limited[1]:
-        reason += (f" The baseline had {limited[1]} rate-limited request{'s' if limited[1] != 1 else ''} (HTTP 429)"
-                   " at this length.")
-    if missing[1]:
-        reason += (f" The baseline is missing {missing[1]} of "
-                   f"{observed[1] + missing[1]} planned prompt outcomes at this length.")
-    return "inconclusive", reason + " The missing outcomes could account for the increase.", current, values
-
-
-def _withhold_prefill_delta(row):
-    for key in ("observed_delta", "observed_change", "worsening", "worsening_interval_95"):
-        row.pop(key, None)
-
-
-def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate_threshold):
-    """Compare cold prompt processing per length from the classifications stored at run time.
-
-    Cache-hit, server-wide and latest-request rows are shown in each run, never compared. A fail rests only on
-    evidence about the same prompt on the same server: different request shapes make a length one inconclusive
-    ``request_shapes`` row. The increase in timeouts or context rejections must hold even if every unobserved
-    baseline prompt had failed. A length the baseline measured fails
-    ``prefill_length_supported`` only when both runs report a fresh server context window, the current one smaller.
-    HTTP 429 is never an error or a failed prompt.
-    Error rates use observed outcomes, with missing planned outcomes included only in the bound for regression.
-    Without a comparable prefill rate, the error rate can fail but never pass. First answer is compared only
-    beside a comparable rate. Its cohort includes answered responses with cache counts that confirm a cold prompt.
-    """
-    from .prefill import (COLD, DEFINITION_ID, INPUT_TOKEN_TOLERANCE, PREFILL_SOURCES, THRESHOLDS,
-                          first_answer_rows, new_tokens, prefill_rate, rate_limited, shorter_timeout)
-
-    if reasons or not any("prefill" in run.manifest.get("config", {}).get("checks", [])
-                          for run in (report, baseline)):
-        return []
-
-    def missing_evidence(scenario, label, reason):
-        return {"check": "prefill", "scenario": scenario, "scenario_label": label,
-                "metric": "prefill_evidence_missing", "status": "inconclusive", "reason": reason,
-                "evidence_ids": []}
-
-    checks = [next((check for check in run.checks if check.id == "prefill" and check.target == target), None)
-              for run in (report, baseline)]
-    if None in checks:
-        return [missing_evidence("prefill", "Prompt processing speed", "The saved prefill check is missing; rerun it.")]
-
-    def saved_prefill(run, check):
-        summary = check.metrics.get("prefill")
-        config = (run.manifest.get("config") or {}).get("prefill")
-        if not isinstance(summary, dict) or not isinstance(config, dict) or "cold_repeats" not in config:
-            return None
-        try:
-            settings = Prefill.model_validate(config)
-        except ValidationError:
-            return None
-        raw_lengths = summary.get("lengths")
-        if not isinstance(raw_lengths, list):
-            return None
-        entries = {}
-        for entry in raw_lengths:
-            if not isinstance(entry, dict) or type(length := entry.get("requested_input_tokens")) is not int:
-                return None
-            conditions = entry.get("conditions")
-            if (length in entries or not isinstance(conditions, dict)
-                    or not isinstance(conditions.get(COLD), dict)):
-                return None
-            entries[length] = entry
-        return summary.get("definition"), settings, entries
-
-    saved = [saved_prefill(run, check) for run, check in zip((report, baseline), checks)]
-    if None in saved:
-        return [missing_evidence("prefill", "Prompt processing speed",
-                                 "Saved prefill settings or results are missing or invalid; rerun the check.")]
-    definitions, settings, length_entries = zip(*saved)
-
-    def unique(run, length):
-        return [record for record in run.requests if record.target == target and "prefill" in record.check_ids
-                and record.workload.get("prefill_length") == length and record.workload.get("planned_cache") == "unique"]
-
-    def cold_evidence_differs(condition, request_counts, qualified_count):
-        saved_ids, sample_count = condition.get("request_ids"), condition.get("n")
-        return (
-            not isinstance(saved_ids, list)
-            or any(not isinstance(request_id, str) for request_id in saved_ids)
-            or Counter(saved_ids) != request_counts or request_counts.total() != len(request_counts)
-            or type(sample_count) is not int or sample_count != qualified_count
-            or (condition.get("state") == states.PREFILL_MEASURED) != bool(qualified_count)
-        )
-
-    def shapes(records):
-        counts = Counter((r.fixture_id, r.input_chars, r.requested_max_tokens, r.stream) for r in records)
-        return {shape: Fraction(count, len(records)) for shape, count in counts.items()}
-
-    def work_warning(current, old):
-        """Median input and newly processed tokens must agree within the prefill tolerance, independent of speed.
-
-        Missing counts are not a measured change: they leave the work unverified, under their own warning."""
-        if not current or not old:
-            return None  # No samples on one side: that row is already inconclusive for that.
-        counts = [[(r.input_tokens, new_tokens(r)) for r in records] for records in (current, old)]
-        if any(None in pair for side in counts for pair in side):
-            return {"code": "work_evidence_missing", "message": (
-                "Engine-reported input or new-token counts are missing for some samples; work cannot be compared.")}
-        for index in range(2):
-            medians = [statistics.median(pair[index] for pair in side) for side in counts]
-            if not medians[1] or abs(medians[0] - medians[1]) > INPUT_TOKEN_TOLERANCE * medians[1]:
-                return {"code": "input_work_changed", "message": (
-                    f"Engine-reported input or newly processed tokens differ by more than {INPUT_TOKEN_TOLERANCE:.0%}; "
-                    "timing is not like-for-like.")}
-        return None
-
-    def shape_difference(current, old):
-        fields = ("fixture", "prompt characters", "output cap", "streaming")
-        differ = [name for index, name in enumerate(fields) if {k[index] for k in current} != {k[index] for k in old}]
-        return (f"Request shapes differ ({', '.join(differ) or 'proportions'}): the prompts sent are not the same, "
-                "so failed prompts and timing are not compared.")
-
-    def window_text(window, source):
-        return f"{window:,} tokens ({source})" if window else "not known"
-
-    cold_repeats = [config.cold_repeats for config in settings]
-    definition = {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
-    rate_source = "llamacpp.timings"
-    expected_scope = PREFILL_SOURCES[rate_source]["scope"]
-    observed_outcomes = (states.REQUEST_OUTCOME_ERRORS | {"ok", "budget_exhausted"})
-    rows = []
-    lengths = sorted(set().union(*(config.input_tokens for config in settings)))
-    for length in lengths:
-        scenario, label = f"prefill_cold_{length}", f"Cold · {length:,} tokens"
-        saved_records = unique(report, length), unique(baseline, length)
-        counts = [Counter(record.id for record in records) for records in saved_records]
-        # Repeated IDs cannot support additional outcomes, and the copies may conflict.
-        cohorts = [[record for record in records if ids[record.id] == 1]
-                   for records, ids in zip(saved_records, counts)]
-        missing_summary = any(length not in entries for entries in length_entries)
-        entries = [entries.get(length, {"conditions": {COLD: {}}}) for entries in length_entries]
-        conditions = [entry["conditions"][COLD] for entry in entries]
-        invalid_summary = missing_summary or any(
-            type(count := condition.get("planned")) is not int or count != planned
-            or condition.get("state") not in (states.PREFILL_MEASURED, states.PREFILL_UNAVAILABLE)
-            for condition, planned in zip(conditions, cold_repeats)
-        )
-        if invalid_summary:
-            rows.append(missing_evidence(scenario, label,
-                                         "Saved results are missing or inconsistent for this planned length; rerun the check."))
-        measured = [condition.get("state") == states.PREFILL_MEASURED for condition in conditions]
-        rates = [[(r, rate) for r in records if r.workload.get("prefill_condition") == COLD
-                  and (rate := prefill_rate(r)) is not None] for records in cohorts]
-        invalid_records = any(cold_evidence_differs(condition, ids, len(samples))
-                              for condition, ids, samples in zip(conditions, counts, rates))
-        evidence_reason = "Saved cold request IDs or sample counts do not match the request evidence; rerun the check."
-        if invalid_records and not invalid_summary:
-            rows.append(missing_evidence(scenario, label, evidence_reason))
-        observed = [sum(rate_limited(r) or request_outcome(r) in observed_outcomes for r in cohort)
-                    for cohort in cohorts]
-
-        def outcome_row(metric, status, reason, evidence, values, *, samples):
-            return {"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": metric,
-                    "current": values[0], "baseline": values[1], "status": status,
-                    "worsening": {"pass": 0, "fail": 100}.get(status), "reason": reason,
-                    "current_samples": samples[0], "baseline_samples": samples[1],
-                    "evidence_ids": [record.id for record in evidence]}
-
-        def coverage_row():
-            """The baseline measured this length and this run did not. Only direct server evidence fails it: this run
-            skipped the length because prompt plus output cap exceed its window, and both runs carry a fresh reported
-            context window, the current one smaller, for the same prepared prompt and output cap."""
-            (window, source), (old_window, old_source) = [
-                (value if type(value := entry.get("window")) is int and value > 0 else None,
-                 entry.get("window_source"))
-                for entry in entries
-            ]
-            values = [condition.get("state") for condition in conditions]
-            size, cap = entries[0].get("local_input_tokens"), settings[0].max_tokens
-            excluded = conditions[0].get("excluded")
-            skipped = (isinstance(excluded, dict) and excluded.get("window_exceeded") and type(size) is int
-                       and window and size + cap > window)
-            reason = f"Measured in the baseline, not in this run: {conditions[0].get('reason')}"
-            if (skipped and source == old_source == "reported" and old_window and window < old_window
-                    and cap == settings[1].max_tokens):
-                # No current request was sent. Compare its prepared shape to the actual baseline
-                # requests, then check the server's count in case local sizing overestimated it.
-                chars = entries[0].get("input_chars")
-                same_prompt = (chars is not None and {r.input_chars for r in cohorts[1]} == {chars}
-                               and all(entries[0].get(key) is not None and entries[0][key] == entries[1].get(key)
-                                       for key in ("tokenizer", "token_count_scope", "local_input_tokens")))
-                measured_size = (statistics.median(r.input_tokens for r, _ in rates[1]) if rates[1] else None)
-                if not same_prompt:
-                    reason += " Prompt size or tokenizer evidence differs or is missing."
-                elif (invalid_records or definitions[1] != definition
-                      or conditions[1].get("source") != rate_source or conditions[1].get("scope") != expected_scope
-                      or measured_size is None or conditions[1].get("input_tokens_median") != measured_size):
-                    reason += " The saved baseline engine input count could not be verified."
-                elif measured_size + cap <= window:
-                    reason += (f" The baseline's median of {measured_size:,} input tokens plus the "
-                               f"{cap}-token output cap still fits the reported window.")
-                elif measured_size + cap > old_window:
-                    reason += (f" The baseline's median of {measured_size:,} input tokens plus the "
-                               f"{cap}-token output cap already exceeded its reported window.")
-                else:
-                    return outcome_row("prefill_length_supported", "fail", (
-                        f"The server now reports a {window:,}-token context window, smaller than the baseline's "
-                        f"{old_window:,}; {length:,}-token prompts no longer fit."), cohorts[0], values, samples=observed)
-            if window or old_window:
-                reason += (f" Context window: current {window_text(window, source)}, "
-                           f"baseline {window_text(old_window, old_source)}.")
-            return outcome_row("prefill_length_supported", "inconclusive", reason, cohorts[0], values, samples=observed)
-
-        if any(len(cohort) > planned for planned, cohort in zip(cold_repeats, cohorts)):
-            if not (invalid_records or invalid_summary):
-                rows.append(missing_evidence(scenario, label, "Saved requests exceed the planned prompt count; rerun the check."))
-            continue
-
-        if all(cohorts) and shapes(cohorts[0]) != shapes(cohorts[1]):
-            rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
-                         "status": "inconclusive", "reason": shape_difference(shapes(cohorts[0]), shapes(cohorts[1])),
-                         "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
-                         "evidence_ids": [record.id for record in cohorts[0]]})
-            continue
-        if not cohorts[0] and measured[1] and not measured[0] and not invalid_summary:
-            rows.append(coverage_row())
-            continue
-        if not all(cohorts):
-            rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
-                         "status": "inconclusive", "reason": "Missing or different request shapes or proportions.",
-                         "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
-                         "evidence_ids": [record.id for record in cohorts[0]]})
-            continue
-        missing = [planned - count for planned, count in zip(cold_repeats, observed)]
-        limited = [sum(map(rate_limited, cohort)) for cohort in cohorts]
-        timeouts = shorter_timeout(*cohorts)
-        if failures := _prefill_server_failures(cohorts, length, observed, missing, limited, timeouts):
-            rows.append(outcome_row("prefill_server_failures", *failures, samples=observed))
-        if invalid_summary:
-            continue
-        lost = measured[1] and not measured[0]
-        if lost:
-            rows.append(coverage_row())
-
-        defined = [[r for r in cohort if r.workload.get("prefill_definition") == DEFINITION_ID]
-                   for cohort in cohorts]
-        definition_changed = (any(saved != definition for saved in definitions)
-                              or any(len(records) != len(cohort) for records, cohort in zip(defined, cohorts))
-                              or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
-        invalid_rate = any(
-            len(samples) != sum(r.workload.get("prefill_condition") == COLD for r in records)
-            or (samples and (condition.get("source") != rate_source or condition.get("scope") != expected_scope))
-            for samples, records, condition in zip(rates, defined, conditions)
-        )
-        cold = [[record for record, _ in samples] for samples in rates]
-        answered = [first_answer_rows(records, COLD, verified=True) for records in defined]
-        # A shorter current deadline leaves timeouts out of both populations.
-        evaluated = states.REQUEST_OUTCOME_ERRORS | {"ok"}
-        if timeouts:
-            evaluated = evaluated - {"timeout"}
-        attempted = [[r for r in cohort if not rate_limited(r) and request_outcome(r) in evaluated]
-                     for cohort in cohorts]
-        values = {
-            "prefill_tokens_per_second": [[rate for _, rate in samples] for samples in rates],
-            "first_output_ms": [[r.first_output_ms for r in records] for records in answered],
-            "error_rate": [_metric_values(records, check="prefill")["error_rate"] for records in attempted],
-        }
-        if lost:
-            # No current cold samples: only the error rate is compared beside the coverage row.
-            values = {"error_rate": values["error_rate"]}
-        rate_status = None
-        for metric, (current, old) in values.items():
-            uncertain_outcomes = metric == "error_rate" and any(missing + limited)
-            if not current and not old and not uncertain_outcomes and not (
-                    metric == "prefill_tokens_per_second" and (invalid_rate or definition_changed)):
-                continue
-            row = _compare_metric(metric, current, old, minimum, threshold, rate_threshold=rate_threshold)
-            warnings = []
-            initial_uncertainty = row["reason"] if row["status"] == "inconclusive" else None
-            if uncertain_outcomes:
-                # The least favorable interpretation establishes a bound without entering hypothetical
-                # outcomes into the observed rates, sample counts or intervals.
-                unknown = [not_seen + shed for not_seen, shed in zip(missing, limited)]
-                bound = _compare_metric(metric, current + [0.0] * unknown[0], old + [1.0] * unknown[1],
-                                        minimum, threshold, rate_threshold=rate_threshold)
-                if bound["status"] == "fail" and current and old:
-                    omitted = ("HTTP 429 responses and missing outcomes" if any(missing) and any(limited)
-                               else "missing outcomes" if any(missing) else "HTTP 429 responses")
-                    row.update(status="fail", worsening=row["observed_change"], reason=(
-                        f"The observed error rates exclude {omitted}. Even treating them as answers "
-                        "in this run and errors in the baseline, the increase holds either way."))
-                else:
-                    row["status"] = "inconclusive"
-                    if any(limited):
-                        warnings.append({"code": "rate_limited", "message": (
-                            "Requests at this length were rate limited (HTTP 429). The observed rates exclude "
-                            "these requests and the error rate comparison is inconclusive.")})
-                    if any(missing):
-                        warnings.append({"code": "prompt_outcome_missing", "message": (
-                            f"The error rate comparison is inconclusive with {missing[0]} current and "
-                            f"{missing[1]} baseline planned prompt outcomes missing.")})
-            if (metric != "prefill_tokens_per_second" and rate_status not in {"pass", "fail"}
-                    and not (metric == "error_rate" and row["status"] == "fail")):
-                # Errors and first answers alone do not establish a passing prompt processing comparison;
-                # a higher error rate fails on its own, since failed prompts are what remove the rate samples.
-                warnings.append({"code": "prefill_rate_not_comparable",
-                                 "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
-            if metric != "error_rate":
-                if invalid_records:
-                    warnings.append({"code": "prefill_evidence_missing", "message": evidence_reason})
-                if definition_changed:
-                    warnings.append({"code": "measurement_definition_changed", "message": (
-                        "The prefill definition, source, scope or cold-sample availability differs between the runs.")})
-                if invalid_rate and metric == "prefill_tokens_per_second":
-                    warnings.append({"code": "prefill_timing_evidence_invalid", "message": (
-                        "Saved cold classifications or measurement sources lack valid prefill timing evidence.")})
-                if work := work_warning(*(answered if metric == "first_output_ms" else cold)):
-                    warnings.append(work)
-            if metric == "first_output_ms":
-                if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
-                    warnings.append({"code": "timing_version",
-                                     "message": "Client timing measurement boundaries differ; rerun the baseline."})
-                # Client-observed time; the engine rate row does not depend on client scheduling.
-                row["timing_quality"] = quality = {
-                    label: _timing_quality(run, target, records, ("first_output_ms",))
-                    for label, run, records in (("Current", report, answered[0]), ("Baseline", baseline, answered[1]))}
-                warnings.extend({"code": "client_delayed", "message": _client_delay_text(label, q)}
-                                for label, q in quality.items() if q["status"] == "client_delayed")
-            if warnings:
-                row["status"] = "inconclusive"
-                if initial_uncertainty:
-                    warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
-                row["reason"] = " ".join(warning["message"] for warning in warnings)
-                if metric != "error_rate":
-                    _withhold_prefill_delta(row)
-            if metric == "prefill_tokens_per_second":
-                rate_status = row["status"]  # final status, after definition and input-work warnings
-            if metric == "error_rate" and timeouts:
-                row["reason"] = (f"{row['reason']} Timeouts are left out of both runs: the current request timeout "
-                                 f"{timeouts[0]:g} s is shorter than the baseline's {timeouts[1]:g} s.")
-            evidence = {"error_rate": attempted[0], "first_output_ms": answered[0]}.get(metric, cold[0])
-            row.update(check="prefill", scenario=scenario, scenario_label=label, warnings=warnings,
-                       evidence_ids=[record.id for record in evidence])
-            rows.append(row)
-    return rows
-
-
 def _compare_user_delivery(report, baseline, target, reasons, threshold, slot_changes, *, details=None):
     current, previous = _user_measurements(report, target), _user_measurements(baseline, target)
     rows, incomplete = [], []
@@ -2629,6 +2320,397 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
     return rows
 
 
+def _ordinary_timing_request(record):
+    return (record.identity is None and "prefill" not in record.check_ids
+            and record.scenario not in states.SETUP_PROBE_SCENARIOS)
+
+
+def _request_timing_key(record):
+    if not _ordinary_timing_request(record) or not _is_workload_digest(record.request_hash):
+        return None
+    position = record.workload.get("request_index")
+    if (record.scenario == "pack_loaded" or position is not None) and (type(position) is not int or position < 0):
+        return None
+    return (record.scenario, record.condition_id, record.fixture_id, record.request_hash, record.stream,
+            tuple(sorted(record.check_ids)), record.traffic_class, record.traffic_rate_rps, position)
+
+
+def _request_workload(record):
+    # Token probes and run-relative arrival and readiness times describe execution.
+    # The saved condition and request hash identify the planned work.
+    return {key: value for key, value in record.workload.items()
+            if key not in {"token_evidence", "scheduled_ms", "ready_ms"}}
+
+
+def _request_work_index(records):
+    # Index failed and unmeasured siblings too. Dropping one can turn an
+    # ambiguous repeat into an apparently unique match.
+    pairs = {}
+    ids = Counter(record.id for record in records)
+    for record in records:
+        key = _request_timing_key(record)
+        if key is not None:
+            pairs[key] = record if key not in pairs and ids[record.id] == 1 else None
+    return pairs
+
+
+def _request_start(record):
+    start = record.dispatch_ms
+    if start is None or not math.isfinite(start) or start < 0:
+        raise ValueError("Unknown request dispatch")
+    return start
+
+
+def _request_timing_window(record):
+    start, end = _request_start(record), record.completed_ms
+    if end is None or not math.isfinite(end) or end < start:
+        raise ValueError("Unknown request completion")
+    return start, end
+
+
+def _prefill_traffic_key(record):
+    """Match the generated workload across runs without serving its random nonce again."""
+    data = record.workload
+    length, order, planned_cache = (data.get(key) for key in ("prefill_length", "order", "planned_cache"))
+    if (record.check_ids != ["prefill"] or record.identity is not None
+            or type(length) is not int or length != record.requested_input_tokens
+            or record.fixture_id != f"prefill.{length}.v1"
+            or type(order) is not int or order < 0
+            or planned_cache not in ("unique", "repeat")
+            or not _is_workload_digest(shape := data.get("prefill_shape_hash"))):
+        return None
+    band = "cold" if planned_cache == "unique" else "cache_hit"
+    if record.scenario != f"prefill_{band}_{length}":
+        return None
+    return shape, order, planned_cache
+
+
+def _request_endpoint_history(run, config, target):
+    """Index relevant routing, preparation and request intervals within a recorded origin."""
+    targets, identities = _endpoint_targets(config, target)
+    if not identities.get(target):
+        raise ValueError("Unknown request endpoint")
+
+    @cache
+    def route(name, identity=None):
+        peer = targets[name]
+        if identity is not None:
+            bindings = peer["test_identities"][identity]
+        else:
+            bindings = peer
+        return identities[name], peer.get("route"), peer.get("parent"), _inference_headers(bindings)
+
+    preflights = [(route(name), count) for name, count in _endpoint_preflights(run, targets, identities)]
+    rows = []
+    unknown_from = math.inf
+    for record in run.requests:
+        if record.sent is False:
+            continue
+        if record.target not in targets:
+            raise ValueError("Unknown traffic target")
+        if record.target not in identities:
+            continue
+        start = _request_start(record)
+        try:
+            if not identities[record.target] or record.sent is not True:
+                raise ValueError("Unknown endpoint traffic")
+            start, end = _request_timing_window(record)
+        except ValueError:
+            # A late dispatch with incomplete completion evidence can only
+            # affect a sample that reaches that dispatch.
+            unknown_from = min(unknown_from, start)
+            continue
+        try:
+            if not _is_workload_digest(record.request_hash):
+                raise ValueError("Unknown request payload")
+            timeout = (config["request_timeout_seconds"] if record.scenario == states.SETUP_PROBE_PERFORMANCE_EVIDENCE
+                       else record.request_timeout_seconds)
+            work = (route(record.target, record.identity), record.scenario, record.condition_id,
+                    record.fixture_id, _prefill_traffic_key(record) or record.request_hash, record.stream, timeout,
+                    record.traffic_class, record.traffic_rate_rps, record.workload.get("request_index"),
+                    record.http_status, request_outcome(record),
+                    json.dumps(record.load_point, sort_keys=True, allow_nan=False))
+            hash(work)  # Refuse malformed saved plan positions before indexing traffic.
+        except (KeyError, TypeError, ValueError):
+            # A later request with unknown work does not affect earlier samples.
+            work = object()
+        rows.append((start, end, work))
+    # Completion only breaks ties between occurrences of identical work
+    # dispatched at the same instant. Later persistence order is irrelevant.
+    rows.sort(key=lambda row: row[:2])
+    times = {}
+    seen = Counter()
+    for start, end, work in rows:
+        seen[work] += 1
+        occurrence = work, seen[work]
+        times[occurrence] = (start, end)
+    return route(target), preflights, times, unknown_from
+
+
+def _traffic_prefixes(current, baseline):
+    """Test equality of chronological work prefixes without materializing one per request."""
+    ranks = {work: index for index, (_, work) in enumerate(baseline, 1)}
+    maximum = 0
+    shared = [True]
+    for length, (_, work) in enumerate(current, 1):
+        maximum = max(maximum, ranks.get(work, len(baseline) + 1))
+        # Equal-length prefixes contain the same work exactly when every
+        # current occurrence appears within the baseline prefix.
+        shared.append(maximum == length and length <= len(baseline))
+    return shared
+
+
+def _request_traffic_comparison(report, baseline, config, old_config, target):
+    if any("proxy" not in cfg or (cfg["proxy"] is not None and not isinstance(cfg["proxy"], str))
+           for cfg in (config, old_config)):
+        raise ValueError("Unknown inference proxy")
+    if (config["proxy"] != old_config["proxy"]
+            or (config.get("restart_target") == target) != (old_config.get("restart_target") == target)):
+        return None
+    routing, probes, times, unknown_from = _request_endpoint_history(report, config, target)
+    old_routing, old_probes, old_times, old_unknown = _request_endpoint_history(baseline, old_config, target)
+    if routing != old_routing or probes != old_probes:
+        return None
+
+    def boundaries(intervals, index):
+        return sorted(((interval[index], work) for work, interval in intervals.items()), key=lambda row: row[0])
+
+    starts, ends = boundaries(times, 0), boundaries(times, 1)
+    old_starts, old_ends = boundaries(old_times, 0), boundaries(old_times, 1)
+    start_prefixes = _traffic_prefixes(starts, old_starts)
+    end_prefixes = _traffic_prefixes(ends, old_ends)
+    conflict = min(_serial_order_conflicts(times, old_times, require_non_overlap=True), default=math.inf)
+    old_conflict = min(_serial_order_conflicts(old_times, times, require_non_overlap=True), default=math.inf)
+    start_times, end_times, old_start_times, old_end_times = (
+        [time for time, _ in rows] for rows in (starts, ends, old_starts, old_ends)
+    )
+
+    def reason(current, old):
+        try:
+            start, end = _request_timing_window(current)
+            old_start, old_end = _request_timing_window(old)
+        except ValueError:
+            return "endpoint_traffic_unavailable"
+        if unknown_from < end - WINDOW_TOLERANCE_MS or old_unknown < old_end - WINDOW_TOLERANCE_MS:
+            return "endpoint_traffic_unavailable"
+        began = bisect_left(start_times, end - WINDOW_TOLERANCE_MS)
+        old_began = bisect_left(old_start_times, old_end - WINDOW_TOLERANCE_MS)
+        finished = bisect_right(end_times, start + WINDOW_TOLERANCE_MS)
+        old_finished = bisect_right(old_end_times, old_start + WINDOW_TOLERANCE_MS)
+        if (began != old_began or not start_prefixes[began]
+                or finished != old_finished or not end_prefixes[finished]
+                or start + WINDOW_TOLERANCE_MS >= conflict
+                or old_start + WINDOW_TOLERANCE_MS >= old_conflict):
+            return "endpoint_traffic_differs"
+        return None
+
+    return reason
+
+
+def _request_timings(current, previous, traffic, *, settings_differ=False):
+    measured = [record for record in current if record.prefill is not None and _ordinary_timing_request(record)]
+    if not measured:
+        return [], {}
+    if settings_differ:
+        return [], {"comparison_settings_differ": len(measured)}
+    traffic_reason, traffic_error = traffic()
+    if traffic_error:
+        return [], {traffic_error: len(measured)}
+
+    current_index, previous_index = _request_work_index(current), _request_work_index(previous)
+    rows = []
+    exclusions = Counter()
+
+    def change(before, after):
+        return {"baseline": before, "current": after, "delta": after - before}
+
+    for record in measured:
+        key = _request_timing_key(record)
+        old = previous_index.get(key)
+        if current_index.get(key) is not record or old is None or record.load_point != old.load_point:
+            exclusions["request_work_differs"] += 1
+        elif _request_workload(record) != _request_workload(old):
+            exclusions["request_work_differs"] += 1
+        elif (work := prompt_work(record)) is None or work != prompt_work(old):
+            exclusions["prefill_evidence_unavailable"] += 1
+        elif reason := traffic_reason(record, old):
+            exclusions[reason] += 1
+        else:
+            first = None
+            if record.timing_schema == old.timing_schema and all(map(qualified_first_output, (record, old))):
+                first = change(old.first_output_ms, record.first_output_ms)
+            rows.append({"request_id": record.id, "baseline_request_id": old.id,
+                         "scenario": record.scenario, "fixture_id": record.fixture_id,
+                         "prefill_ms": change(old.prefill.duration_ms, record.prefill.duration_ms),
+                         "first_output_ms": first})
+    return rows, dict(exclusions)
+
+
+PREFILL_RATE_EXCLUSION_LABELS = {
+    "comparison_settings_differs": "Comparison settings differ",
+    "prefill_evidence_unavailable": "Prefill evidence unavailable",
+    "prefill_evidence_invalid": "Saved prefill evidence is inconsistent",
+    "prefill_definition_differs": "Prefill measurement version differs or is unavailable",
+    "request_work_differs": "Prompt work or request settings differ",
+    "endpoint_traffic_unavailable": "Endpoint traffic evidence unavailable",
+    "endpoint_traffic_differs": "Endpoint traffic or routing differs",
+}
+
+
+def _prefill_settings(config):
+    if not isinstance(checks := config.get("checks"), list) or "prefill" not in checks:
+        return None
+    raw = config.get("prefill")
+    if not isinstance(raw, dict) or not {"input_tokens", "cold_repeats", "max_tokens"} <= raw.keys():
+        return None
+    try:
+        return Prefill.model_validate(raw)
+    except ValidationError:
+        return None
+
+
+def _prefill_saved_positions(run, target, settings):
+    from .first_answer import TIMING_MEASUREMENT_VERSION
+    from .prefill import COLD, DEFINITION_ID, THRESHOLDS
+    from .workload_versions import WORKLOAD_VERSIONS
+
+    checks = [check for check in run.checks if check.target == target and check.id == "prefill"]
+    if len(checks) != 1 or not is_supported_schema(run.schema_version):
+        return {}, "prefill_evidence_unavailable"
+    timing_version = run.manifest.get("timing_measurement_version")
+    if type(timing_version) is not int or timing_version != TIMING_MEASUREMENT_VERSION:
+        return {}, "endpoint_traffic_unavailable"
+    check = checks[0]
+    summary = check.metrics.get("prefill")
+    if not isinstance(summary, dict) or not isinstance(entries := summary.get("lengths"), list):
+        return {}, "prefill_evidence_invalid"
+    version = run.manifest.get("prefill_workload_version")
+    if (type(version) is not int or version != WORKLOAD_VERSIONS["prefill"]
+            or summary.get("definition") != {"id": DEFINITION_ID, "thresholds": THRESHOLDS}):
+        return {}, "prefill_definition_differs"
+    if run.manifest.get("outcome_counting_version") != states.OUTCOME_COUNTING_VERSION:
+        return {}, "prefill_evidence_unavailable"
+
+    ids = Counter(record.id for record in run.requests)
+    members = Counter(check.evidence_ids)
+    by_length = defaultdict(list)
+    for record in run.requests:
+        if record.target != target or "prefill" not in record.check_ids:
+            continue
+        length = record.workload.get("prefill_length")
+        if type(length) is int and record.workload.get("planned_cache") == "unique":
+            by_length[length].append(record)
+    digests = Counter(record.request_hash for cohort in by_length.values() for record in cohort
+                      if _is_workload_digest(record.request_hash))
+
+    saved = defaultdict(list)
+    for entry in entries:
+        if isinstance(entry, dict) and type(length := entry.get("requested_input_tokens")) is int:
+            saved[length].append(entry)
+    positions = {}
+    for length in settings.input_tokens:
+        if len(saved[length]) != 1:
+            continue
+        conditions = saved[length][0].get("conditions")
+        cold = conditions.get(COLD) if isinstance(conditions, dict) else None
+        if (not isinstance(cold, dict) or type(cold.get("planned")) is not int
+                or cold["planned"] != settings.cold_repeats
+                or not isinstance(request_ids := cold.get("request_ids"), list)
+                or any(not isinstance(value, str) for value in request_ids)
+                or Counter(request_ids) != Counter(record.id for record in by_length[length])):
+            continue
+        cohort = {}
+        for record in by_length[length]:
+            if (not record.id or ids[record.id] != 1 or members[record.id] != 1
+                    or not _is_workload_digest(record.request_hash) or digests[record.request_hash] != 1
+                    or (key := _prefill_traffic_key(record)) is None
+                    or key[1] >= settings.cold_repeats or key[1] in cohort):
+                break
+            cohort[key[1]] = record
+        else:
+            positions[length] = (cohort, cold)
+    return positions, None
+
+
+def _compare_prefill_rates(report, baseline, target, config, old_config, traffic, *, settings_differ):
+    """Describe cold rates only when each planned position has comparable saved evidence."""
+    from .prefill import DEFINITION_ID, PREFILL_SCOPE, PREFILL_SOURCE, prefill_rate
+
+    latest, prior = _prefill_settings(config), _prefill_settings(old_config)
+    if latest is None and prior is None:
+        return []
+    current, current_error = _prefill_saved_positions(report, target, latest) if latest else ({}, None)
+    old, old_error = _prefill_saved_positions(baseline, target, prior) if prior else ({}, None)
+    # The allowed lengths come from the actual saved settings, never model defaults.
+    lengths = sorted(set(latest.input_tokens if latest else ()) | set(prior.input_tokens if prior else ()))
+
+    def compare_pair(record, previous):
+        if record is None or previous is None:
+            return "prefill_evidence_unavailable", None
+        if (record.workload.get("prefill_definition") != DEFINITION_ID
+                or previous.workload.get("prefill_definition") != DEFINITION_ID):
+            return "prefill_definition_differs", None
+        rate, old_rate = prefill_rate(record), prefill_rate(previous)
+        if rate is None or old_rate is None:
+            return "prefill_evidence_unavailable", None
+        if (_prefill_traffic_key(record) != _prefill_traffic_key(previous)
+                or record.requested_max_tokens != latest.max_tokens
+                or previous.requested_max_tokens != prior.max_tokens
+                or prompt_work(record, allow_budget_exhausted=True)
+                != prompt_work(previous, allow_budget_exhausted=True)):
+            return "request_work_differs", None
+        if any(type(timeout) not in (int, float) or not 0 < timeout <= float_info.max
+               for timeout in (record.request_timeout_seconds, previous.request_timeout_seconds)):
+            return "endpoint_traffic_unavailable", None
+        endpoint_reason, traffic_error = traffic()
+        if reason := traffic_error or endpoint_reason(record, previous):
+            return reason, None
+        return None, (rate, old_rate)
+
+    def agrees(summary, planned, rate):
+        saved_rate = summary.get("median_tokens_per_second")
+        return (type(summary.get("n")) is int and summary["n"] == planned
+                and summary.get("state") == states.PREFILL_MEASURED
+                and (summary.get("source"), summary.get("scope")) == (PREFILL_SOURCE, PREFILL_SCOPE)
+                and type(saved_rate) in (int, float) and 0 < saved_rate <= float_info.max
+                and math.isclose(saved_rate, rate, rel_tol=1e-9))
+
+    result = []
+    for length in lengths:
+        planned = max(settings.cold_repeats for settings in (latest, prior)
+                      if settings is not None and length in settings.input_tokens)
+        exclusions = Counter()
+        matched = []
+        change = None
+        reason = current_error or old_error
+        if (settings_differ or latest is None or prior is None or length not in latest.input_tokens
+                or length not in prior.input_tokens or latest.cold_repeats != prior.cold_repeats
+                or latest.max_tokens != prior.max_tokens):
+            reason = "comparison_settings_differs"
+        elif reason is None and (length not in current or length not in old):
+            reason = "prefill_evidence_invalid"
+        if reason is not None:
+            exclusions[reason] = planned
+        else:
+            (current_positions, current_summary), (old_positions, old_summary) = current[length], old[length]
+            for position in range(planned):
+                reason, rates = compare_pair(current_positions.get(position), old_positions.get(position))
+                if reason:
+                    exclusions[reason] += 1
+                else:
+                    matched.append(rates)
+            if len(matched) == planned:
+                after, before = (median(side) for side in zip(*matched))
+                if agrees(current_summary, planned, after) and agrees(old_summary, planned, before):
+                    change = {"baseline": before, "current": after, "delta": after - before}
+                else:
+                    matched.clear()
+                    exclusions["prefill_evidence_invalid"] = planned
+        result.append({"input_tokens": length, "matched": len(matched), "planned": planned,
+                       "tokens_per_second": change, "exclusions": dict(exclusions)})
+    return result
+
+
 def _cancellation_grading(check: CheckResult | None) -> int | None:
     results = check.metrics.get("cancellation_results") if check else None
     if not isinstance(results, dict):
@@ -2715,6 +2797,13 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                   "Gateway attribution compares qualified identity and token outcomes without a confidence interval. "
                   "Gateway policy acceptance compares qualified observations under matching declarations without timing inference.",
     }
+    timed_records, old_timed_records = defaultdict(list), defaultdict(list)
+    if any(record.prefill is not None for record in report.requests):
+        for record in report.requests:
+            timed_records[record.target].append(record)
+        for record in baseline.requests:
+            old_timed_records[record.target].append(record)
+
     for target in targets or [{"name": "unknown"}]:
         name = target["name"]
         target_reasons = list(reasons)
@@ -2877,14 +2966,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         user_rows, user_reasons = _compare_user_delivery(
             report, baseline, name, target_reasons, threshold, slot_changes, details=user_details)
         rows.extend(user_rows)
-        # The engine's prefill clock is independent of changes to client timing boundaries.
-        prefill_reasons = [reason for reason in target_reasons
-                           if target_details.get(reason, {}).get("code") != "timing_method_differs"]
-        rows.extend(_compare_prefill(report, baseline, name, prefill_reasons, minimum, threshold, rate_threshold))
         qualified_user_probes = {row["scenario"] for row in user_rows if row.get("timing_exposure_qualified")}
         # Optional observations and checks without inference/acceptance cohorts
         # do not participate in baseline verdicts or sample-collection guidance.
-        non_request_checks = {"gpu", "scale_down"}
+        non_request_checks = {"gpu", "scale_down", "prefill"}
         non_verdict_checks = non_request_checks | {
             check.id for run in (report, baseline) for check in run.checks
             if check.target == name and not check.required
@@ -2926,7 +3011,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                        "to record the current cancellation answer grading.")
         if not target_reasons:
             for check, scenario in sorted(group_keys):
-                if check in {"gateway_policy", "prefill"}:
+                if check == "gateway_policy":
                     continue
                 if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
                     continue
@@ -3097,10 +3182,24 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                     warn("load_not_delivered", message, preserve_failure=label == "Current")
                         quality = {"Current": _timing_quality(report, name, current_samples, (timing_metric,)),
                                    "Baseline": _timing_quality(baseline, name, old_samples, (timing_metric,))}
+                        delayed_runs = [label for label, item in quality.items() if item["status"] == "client_delayed"]
                         row["timing_quality"] = quality
-                        for label, q in quality.items():
-                            if q["status"] == "client_delayed":
-                                warn("client_delayed", _client_delay_text(label, q))
+                        if delayed_runs:
+                            for label in delayed_runs:
+                                q = quality[label]
+                                if q["scope"] == "legacy_run_maximum":
+                                    delay = (f"{label} recorded a run-wide maximum client scheduling delay of "
+                                             f"{q['max_overlapping_lag_ms']:.0f} ms "
+                                             f"(threshold {q['threshold_ms']:.0f} ms). "
+                                             "Request-level overlap was not recorded; the legacy fallback "
+                                             "conservatively qualifies all samples.")
+                                else:
+                                    delay = (f"{label} client scheduling delay overlaps "
+                                             f"{q['affected_requests']}/{q['total_requests']} requests for this metric "
+                                             f"(maximum overlapping delay {q['max_overlapping_lag_ms']:.0f} ms; "
+                                             f"threshold {q['threshold_ms']:.0f} ms).")
+                                warn("client_delayed", delay + " Some waiting time may come from Giraffe, "
+                                     "so endpoint timing attribution is uncertain.")
                         if check == "load" and timing_metric in {"latency_ms", "first_output_ms"}:
                             completed_counts = [sum(request_outcome(r) == "ok" for r in cohort)
                                                 for cohort in (current_records, old_records)]
@@ -3170,15 +3269,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         covered.difference_update(row["check"] for row in rows
                                   if row["check"] in SHARED_BASELINE_EXCLUDED_WORKLOADS
                                   and row["status"] == "inconclusive")
+        missing_checks = sorted(selected_checks - covered)
         load_failures = [row for row in (load_tests or {}).get("points", []) if row["status"] == "fail"]
         point_count = sum(row["status"] in {"pass", "fail"}
                           for row in (load_tests or {}).get("points", []))
-        if not point_count and not any(row["check"] != "prefill" for row in assessed) and any(
-                row["metric"] == "prefill_evidence_missing" for row in rows):
-            # A malformed optional prefill summary cannot establish a comparison by itself.
-            selected_checks.add("prefill")
-            covered.discard("prefill")
-        missing_checks = sorted(selected_checks - covered)
         if any(check.id == "scale_down" and check.target == name and check.status != "skipped"
                for run in (report, baseline) for check in run.checks):
             _comparison_reason(target_reasons, target_details, "Automatic scale-down comparison is unsupported: separate external removals are not interchangeable traffic measurements.",
@@ -3192,6 +3286,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                               if (load_tests or {}).get("reason_code") == "no_accepted_baseline" else
                               rc.reason("baseline_nothing_comparable", reason_codes=reason_codes,
                                         missing_checks=missing_checks))
+        show_no_verdict_metrics = False
         if failures or load_failures:
             status = "fail"
             summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
@@ -3207,8 +3302,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 summary += " Other scenarios could not be compared: " + " ".join(verdict_reasons)
         elif verdict_reasons:
             status = "inconclusive"
-            prefix = ("Nothing comparable between the runs. " if not assessed and not point_count
-                      else "Baseline comparison is inconclusive: ")
+            show_no_verdict_metrics = not assessed and not point_count
+            prefix = "" if show_no_verdict_metrics else "Baseline comparison is inconclusive: "
             baseline_reasons = ([nothing_comparable]
                        if not assessed and not point_count else
                        [rc.reason("baseline_partially_comparable", reason_codes=reason_codes,
@@ -3218,11 +3313,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 summary += " No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif missing_checks:
             status = "inconclusive"
-            prefix = "Nothing comparable between the runs. " if not assessed and not point_count else ""
+            show_no_verdict_metrics = not assessed and not point_count
             baseline_reasons = ([nothing_comparable]
                        if not assessed and not point_count else
                        [rc.reason("baseline_check_not_covered", missing_checks=missing_checks)])
-            summary = prefix + "No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
+            summary = "No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif (load_tests is not None and load_tests["status"] == "inconclusive"
               and load_tests.get("reason_code") != "no_accepted_baseline"):
             # A comparable point covers the selected check, but cannot establish
@@ -3236,7 +3331,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                  work_changed=acceptance_counts.get(states.LOAD_ACCEPTANCE_WORK_CHANGED, 0))]
         elif not assessed and not point_count:
             status = "inconclusive"
-            summary = "Nothing comparable between the runs."
+            show_no_verdict_metrics = True
+            summary = ""
             baseline_reasons = [nothing_comparable]
         else:
             status = "pass"
@@ -3268,6 +3364,40 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},
                  "comparisons": rows}
+
+        @cache
+        def traffic():
+            try:
+                reason = _request_traffic_comparison(report, baseline, config, old_config, name)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None, "endpoint_traffic_unavailable"
+            return reason, "endpoint_traffic_differs" if reason is None else None
+
+        request_timings, timing_exclusions = _request_timings(
+            timed_records[name], old_timed_records[name], traffic,
+            settings_differ=bool(identity_reasons) or any(
+                detail["code"] not in {"evaluation_failed", "judge_incomplete"}
+                for detail in reason_details.values()
+            ),
+        )
+        if request_timings:
+            entry["request_timings"] = request_timings
+        if timing_exclusions:
+            entry["request_timing_exclusions"] = timing_exclusions
+        prefill_rates = _compare_prefill_rates(
+            report, baseline, name, config, old_config, traffic,
+            settings_differ=bool(identity_reasons) or any(
+                detail["code"] in {"config_invalid", "config_unsupported"} for detail in reason_details.values()
+            ),
+        )
+        if prefill_rates:
+            entry["prefill_rates"] = prefill_rates
+        if show_no_verdict_metrics:
+            headline = ("No pass/fail metrics were comparable. Prompt processing rates are reported separately."
+                        if any(row["tokens_per_second"] is not None for row in prefill_rates)
+                        else "Nothing comparable between the runs.")
+            summary = f"{headline} {summary.lstrip()}" if summary else headline
+            entry["summary"] = summary
         entry["comparability"] = states.worst_baseline_comparability([
             states.baseline_comparability([detail["code"] for detail in entry["reason_details"]]),
             _load_point_comparability(load_tests)])
@@ -3751,11 +3881,6 @@ def _summary_signed(value: float) -> str:
     return f"{rounded:+,f}".removesuffix(".0")
 
 
-# Comparison rows whose values are recorded outcomes ("1 of 5", a cold-sample state), not measurements
-# (``outcomeMetrics`` in static/run-view.mjs): their change is an outcome change and their reason is shown.
-OUTCOME_METRICS = frozenset({"prefill_server_failures", "prefill_length_supported"})
-
-
 def _summary_change(row: dict[str, Any]) -> str:
     change = row.get("observed_change")
     if isinstance(change, (int, float)) and math.isfinite(change):
@@ -3772,8 +3897,7 @@ def _summary_change(row: dict[str, Any]) -> str:
         return str(change).replace("_", " ").capitalize()
     before, after = row.get("baseline"), row.get("current")
     metric = row.get("metric", "")
-    if (metric == "attribution_outcome" or metric in OUTCOME_METRICS
-            or (metric == "policy_acceptance" and row.get("check") == "gateway_access")):
+    if metric == "attribution_outcome" or (metric == "policy_acceptance" and row.get("check") == "gateway_access"):
         return ("Not comparable" if row.get("status") == "inconclusive" else
                 "Same outcome" if before == after else "Outcome changed")
     if metric == "policy_acceptance":
@@ -3784,8 +3908,6 @@ def _summary_change(row: dict[str, Any]) -> str:
         return "Same qualification" if before == after else "Qualification changed"
     if not all(isinstance(value, (int, float)) and math.isfinite(value) for value in (before, after)):
         return "Not recorded"
-    if row.get("check") == "prefill":
-        return "Not comparable"
     delta = after - before
     if delta == 0:
         return "No change"
@@ -3797,8 +3919,88 @@ def _summary_change(row: dict[str, Any]) -> str:
     return f"{_summary_signed(delta * 100 / before)}%"
 
 
+_REQUEST_TIMING_EXCLUSION_CODES = (
+    "request_work_differs", "prefill_evidence_unavailable", "comparison_settings_differ",
+    "endpoint_traffic_unavailable", "endpoint_traffic_differs",
+)
+
+
+def _public_timing_change(value, *, positive=False):
+    if not isinstance(value, dict):
+        return None
+    change = {key: value.get(key) for key in ("baseline", "current", "delta")}
+    if any(type(number) not in (int, float) or not -float_info.max <= number <= float_info.max
+           for number in change.values()):
+        return None
+    before, after = change["baseline"], change["current"]
+    if min(before, after) < 0 or (positive and min(before, after) == 0):
+        return None
+    return change if math.isclose(change["delta"], after - before, rel_tol=1e-9) else None
+
+
+def _public_request_timings(rows):
+    if not isinstance(rows, list):
+        return []
+    projected = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        identity = {key: row.get(key) for key in ("request_id", "baseline_request_id", "scenario", "fixture_id")}
+        if any(not isinstance(value, str) or not 0 < len(value) <= MAX_SANITIZE_STRING_CHARS
+               for value in identity.values()):
+            continue
+        if prefill := _public_timing_change(row.get("prefill_ms"), positive=True):
+            projected.append({**identity, "prefill_ms": prefill,
+                              "first_output_ms": _public_timing_change(row.get("first_output_ms"))})
+    return projected
+
+
+def _public_prefill_rates(rows):
+    if not isinstance(rows, list):
+        return []
+    projected = {}
+    duplicates = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        length, matched, planned = (row.get(key) for key in ("input_tokens", "matched", "planned"))
+        if (any(type(value) is not int for value in (length, matched, planned))
+                or not 1024 <= length <= 262144 or not 0 <= matched <= planned <= 20 or planned == 0):
+            continue
+        exclusions = row.get("exclusions")
+        counts = {}
+        if isinstance(exclusions, dict):
+            counts = {code: count for code in PREFILL_RATE_EXCLUSION_LABELS
+                      if type(count := exclusions.get(code)) is int and 0 < count <= planned}
+        if sum(counts.values()) != planned - matched:
+            continue
+        change = _public_timing_change(row.get("tokens_per_second"), positive=True)
+        if change is None and matched == planned:
+            continue
+        if length in projected:
+            duplicates.add(length)
+        projected[length] = {"input_tokens": length, "matched": matched, "planned": planned,
+                             "tokens_per_second": change if matched == planned else None, "exclusions": counts}
+    # Two reports can each contribute eight distinct planned lengths.
+    return [projected[length] for length in sorted(projected.keys() - duplicates)] if len(projected) <= 16 else []
+
+
 def comparison_target_for_display(target: dict) -> dict:
-    """Project saved host evidence and expand a historical URL reason when its details are available."""
+    """Project saved comparison diagnostics and expand a recorded URL reason."""
+    if "request_timings" in target or "request_timing_exclusions" in target:
+        target = dict(target)
+        if timings := _public_request_timings(target.pop("request_timings", None)):
+            target["request_timings"] = timings
+        exclusions = target.pop("request_timing_exclusions", None)
+        if isinstance(exclusions, dict):
+            counts = {code: count for code in _REQUEST_TIMING_EXCLUSION_CODES
+                      if type(count := exclusions.get(code)) is int and 0 < count < 2**53}
+            if counts:
+                target["request_timing_exclusions"] = counts
+    if "prefill_rates" in target:
+        target = dict(target)
+        if rates := _public_prefill_rates(target.pop("prefill_rates")):
+            target["prefill_rates"] = rates
     if "host_memory" in target:
         target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."
@@ -3868,10 +4070,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "max_stream_gap_p95_ms": "Longest pause per response · p95",
               "output_tokens_per_second": "Output rate, including initial wait",
               "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
-              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome",
-              "prefill_tokens_per_second": "Prefill rate", "prefill_length_supported": "Prompt length supported",
-              "prefill_server_failures": "Failed prompts"}
-    core_metrics = ["prefill_tokens_per_second", "correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
+              "output_chars": "Answer length · characters", "attribution_outcome": "Attribution outcome"}
+    core_metrics = ["correctness_rate", "latency_ms", "first_output_ms", "valid_completion_rate", "error_rate"]
     rows = []
     # Checks that reuse one request sample record the same measurement; merge them like other scopes.
     scope_fields = {"check", "scenario", "scenario_label", "condition_id", "load_point", "evidence_ids", "_evidence_id"}
@@ -3896,7 +4096,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                        "gateway-policy-outcomes" if check == "gateway_policy" and metric == "policy_acceptance" else
                        "load-acceptance" if (row["_evidence_id"] or "").startswith("comparison-load-") else
                        "answers" if metric in {"correctness_rate", "output_tokens", "output_chars"} else
-                       "delivery" if metric in {"valid_completion_rate", "error_rate", "prefill_server_failures"} else
+                       "delivery" if metric in {"valid_completion_rate", "error_rate"} else
                        "timing" if metric in labels else "comparison")
             row_status = row.get("status") or "inconclusive"
             row_reason = " ".join(dict.fromkeys(filter(None, [row.get("reason"), *(
@@ -3923,10 +4123,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                          "evidence_id": row["_evidence_id"]}
             changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
             severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
-            empty = metric != "prefill_evidence_missing" and display["baseline"] == display["current"] == "Not recorded"
-            # Prefill rate is that check's headline: shown even when it did not move.
-            priority = (display["verdict"] == "Observed result", empty, severity,
-                        not changed and metric != "prefill_tokens_per_second",
+            empty = display["baseline"] == display["current"] == "Not recorded"
+            priority = (display["verdict"] == "Observed result", empty, severity, not changed,
                         core_metrics.index(metric) if metric in core_metrics else len(core_metrics))
             evidence = json.dumps({name: value for name, value in row.items()
                                    if name not in scope_fields}, sort_keys=True)

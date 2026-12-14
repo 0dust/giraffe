@@ -698,48 +698,23 @@ Discovery remembers runtime scrape outcomes except `run_stopped`, which returns 
 
 | Value | Meaning |
 | --- | --- |
-| `measured` | At least one qualified sample supplied the value. |
-| `unavailable` | No qualified evidence; the reason states what the engine reported. |
+| `measured` | At least one eligible request supplied a rate for the prompt length and condition. |
+| `unavailable` | The run lacks eligible timing and token counts for that length and condition. |
 
-Where you see it: the Prompt processing speed check's `metrics.prefill.lengths[].conditions.cold.state` and `.cache_hit.state`, `.aggregate.state` and `metrics.prefill.latest_receipt.state`.
-
-Each length records the context window that can skip it (`window`, in tokens) and where it came from (`window_source`):
-
-| Value | Meaning |
-| --- | --- |
-| `reported` | Runtime discovery, a configured collector or this run's preflight probe supplied a window collected less than an hour before the length was checked. |
-| `stale` | A server report at least an hour old or already marked stale. |
-| `unverified` | Other reports, including those with missing, invalid, timezone-free or future collection times. |
-| `configured` | User-supplied deployment metadata, including the target's `deployment.serving.context_limit`, as recorded by deployment discovery. |
-| `declared` | The target's `deployment.serving.context_limit` read directly, when no deployment discovery was recorded. |
-| `null` | No window is known. |
-
-Any known window skips a length that does not fit. A skipped length can fail the baseline only if both windows are `reported` and the baseline's median engine input plus the same output cap fit the old window but exceed the new one. Prompt characters, local token count, tokenizer and counting scope must match. Missing evidence makes this comparison inconclusive.
-
-A request that is not a cold or cache-hit sample records one exclusion in `workload.prefill_exclusion`:
+The Prompt processing speed check records the state in
+`metrics.prefill.lengths[].conditions.cold.state` and
+`metrics.prefill.lengths[].conditions.cache_hit.state`. The condition's
+`excluded` counts explain gaps in the measured samples.
 
 | Value | Meaning |
 | --- | --- |
-| `no_engine_timing` | The response had no engine prompt-processing timing. |
-| `unqualified_engine` | The response carried timings, but Giraffe identified a server engine whose timing fields are not qualified. |
-| `inconsistent_timing` | Timing fields were incomplete, their rate disagreed with the reported rate by more than 1%, or usage prompt tokens differed from new plus cached tokens. |
-| `partial_reuse` | Cached tokens were above 10% of a unique prompt or below 50% of an exact repeat. |
-| `failed` | The request did not complete with HTTP 200. |
-| `context_rejected` | The server rejected the prompt for context length. |
-| `window_exceeded` | The prepared prompt plus output cap exceeded the known context window, so it was not sent. |
-| `not_sent` | The request was not sent or did not finish: preparation was unavailable, Giraffe cancelled or stopped it, or a run limit or earlier rejection stopped the length. |
-
-Each record also stores its cached share in `workload.prefill_cache`, from qualified engine timings and from `usage.prompt_tokens_details.cached_tokens`, independent of whether the engine rate qualified; `workload.prefill_cache_source` names the sources (`timings`, `usage` or `timings+usage`) and is absent when there are none:
-
-| Value | Meaning |
-| --- | --- |
-| `uncached` | Every source reports at most 10% of the prompt cached. Confirms a cold first answer on a unique prompt. |
-| `partial` | Every source reports more than 10% and less than 50% cached. |
-| `cached` | Every source reports at least 50% cached. Confirms a cache-hit first answer on the exact repeat. |
-| `conflicting` | Timings and usage fall in different bands; the first answer is left out of the condition. |
-| `unknown` | No cache counts were reported; the first answer is shown but never compared with a baseline. |
-
-Classification is recorded when each response arrives. Thresholds belong to the definition `prefill-v1`; changing one changes the definition.
+| `no_engine_timing` | The request lacks request-linked engine timing. |
+| `inconsistent_timing` | The timing or counts are invalid, or the counts conflict with the response usage. |
+| `partial_reuse` | Reuse exceeds 10% for a fresh prompt or falls below 50% for an exact repeat. |
+| `failed` | The request failed to complete successfully. |
+| `context_rejected` | The endpoint rejected the request for context length. |
+| `window_exceeded` | The prepared prompt plus output cap exceeds the known context window. |
+| `not_sent` | The planned request was left unsent. |
 
 ## Gateway attribution state
 

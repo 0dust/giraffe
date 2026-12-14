@@ -375,8 +375,13 @@ class _Scenario:
             usage["prompt_tokens_details"] = {"cached_tokens": endpoint.cached_tokens}
         timing = endpoint._prefill_timings(prompt) if endpoint.timings is not None else {}
         if timing:
-            usage["prompt_tokens"] = timing["timings"]["prompt_n"] + timing["timings"]["cache_n"]
-            usage["prompt_tokens_details"] = {"cached_tokens": timing["timings"]["cache_n"]}
+            fields = timing["timings"]
+            usage["prompt_tokens"] = fields["prompt_n"] + fields["cache_n"]
+            usage["prompt_tokens_details"] = {"cached_tokens": fields["cache_n"]}
+            duration = fields.get("prompt_ms")
+            # Pace synthetic timing without waiting for implausible test data.
+            if type(duration) in (int, float) and 0 < duration <= 1000:
+                yield ("wait", duration / 1000)
         yield ("wait", endpoint.first_token_delay)
         if not payload.get("stream"):
             yield from self._json(200, {
@@ -384,7 +389,8 @@ class _Scenario:
                 "model": payload["model"],
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": output},
                              "finish_reason": finish}],
-                **({} if endpoint.omit_usage else {"usage": usage}), **timing,
+                **({} if endpoint.omit_usage else {"usage": usage}),
+                **timing, **endpoint.completion_metadata,
             })
             return
         yield _head(200, [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("Connection", "close")])
@@ -398,7 +404,7 @@ class _Scenario:
             }
             yield ("data", ("data: " + json.dumps(data) + "\n\n").encode())
 
-        yield from event({"role": "assistant"})
+        yield from event({"role": "assistant"}, **endpoint.initial_completion_metadata)
         continuous = payload.get("stream_options", {}).get("continuous_usage_stats", False)
         include_usage = payload.get("stream_options", {}).get("include_usage", False)
         for index, piece in enumerate(pieces, 1):
@@ -408,6 +414,8 @@ class _Scenario:
             yield from event({"content": piece}, **extra)
             yield ("wait", endpoint.chunk_delay)
         yield from event({}, finish, **({} if endpoint.omit_usage else {"usage": usage}), **timing)
+        if endpoint.completion_metadata:
+            yield from event({}, **({"choices": []} | endpoint.completion_metadata))
         if mode != "truncated":
             yield ("data", b"data: [DONE]\n\n")
 
@@ -424,6 +432,8 @@ class FakeEndpoint:
         service_slots: int | None = None,
         cached_tokens: int | None = None,
         omit_usage: bool = False,
+        completion_metadata: dict[str, Any] | None = None,
+        initial_completion_metadata: dict[str, Any] | None = None,
         response_delay=None,
         timings: dict[str, Any] | None = None,
     ):
@@ -435,6 +445,8 @@ class FakeEndpoint:
         self.prompt_tokens_total = 0
         self.prompt_seconds_total = 0.
         self.omit_usage = omit_usage
+        self.completion_metadata = completion_metadata or {}
+        self.initial_completion_metadata = initial_completion_metadata or {}
         self.cached_tokens = cached_tokens
         self.response_delay = response_delay
         self.mode = mode

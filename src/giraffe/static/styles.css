@@ -173,6 +173,7 @@ td small { display: block; color: var(--text-3); margin-top: 2px; font-size: 12p
 .metric-table { margin-top: 18px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); }
 .metric-table h3 { padding: 14px 16px 0; display: flex; gap: 10px; align-items: baseline; }
 .prefill-results th { white-space: normal; }
+.prefill-results > .hint { padding: 8px 16px; }
 @media (max-width: 900px) {
   .prefill-results thead { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); }
   .prefill-results table, .prefill-results tbody { display: block; }
@@ -1854,6 +1855,18 @@ main > #report-results { padding-top:20px; }
 .comparison-table .fail { color:var(--fail); }
 .comparison-table .pass { color:var(--pass); }
 .comparison-table .inconclusive { color:var(--unknown); }
+:is(.request-timing-comparison, .prefill-rate-comparison) { container-type:inline-size; }
+.request-timing-comparison .text-button { white-space:normal; overflow-wrap:anywhere; text-align:left; }
+@container (max-width:700px) {
+  :is(.request-timing-comparison, .prefill-rate-comparison) thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  :is(.request-timing-comparison, .prefill-rate-comparison) tbody tr { display:grid; gap:6px; padding:12px 0; border-top:1px solid var(--line); }
+  :is(.request-timing-comparison, .prefill-rate-comparison) :is(th,td) { padding:0; border:0; white-space:normal; }
+  :is(.request-timing-comparison, .prefill-rate-comparison) td { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  :is(.request-timing-comparison, .prefill-rate-comparison) td::before { display:block; color:var(--text-2); font-size:12px; }
+  .request-timing-comparison td:nth-child(2)::before { content:"Time to first answer" / ""; }
+  .request-timing-comparison td:nth-child(3)::before { content:"Server prefill time" / ""; }
+  .prefill-rate-comparison td:nth-child(3)::before { content:"Median rate" / ""; }
+}
 .live-progress { font:14px/1.6 var(--mono); margin-top:16px; }
 .live-activity { margin-top:16px; padding:14px 18px; }
 .live-activity > summary { cursor:pointer; color:var(--text-2); }

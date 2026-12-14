@@ -8,28 +8,21 @@ from giraffe.stats import distribution
 from giraffe.models import RequestSpec
 from giraffe.local_tokenizer import prepare_messages
 
-def context_window_fact(target, observation=None):
-    """``context_window`` plus the deployment fact behind it, with its ``kind`` (None for the target's declaration)."""
+def context_window(target, observation=None):
     deployment = (observation or {}).get("deployment") or {}
     facts = deployment.get("fields", {}).get("serving.context_limit", {})
     for kind in ("reported", "configured"):
         fact = facts.get(kind, {})
         value = fact.get("value")
         if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-            return (int(value), f"deployment.fields.serving.context_limit.{kind} ({fact.get('provenance', kind)})",
-                    {**fact, "kind": kind})
+            return int(value), f"deployment.fields.serving.context_limit.{kind} ({fact.get('provenance', kind)})"
     serving = target.deployment.serving
     value = serving.get("context_limit")
     if isinstance(value, dict):
         value = value.get("value")
     if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
-        return int(value), "deployment.serving.context_limit", None
-    return None, None, None
-
-
-def context_window(target, observation=None):
-    value, source, _ = context_window_fact(target, observation)
-    return value, source
+        return int(value), "deployment.serving.context_limit"
+    return None, None
 
 
 _LOAD_QUESTION = "Question: what is the box label? Start your reply with the label"
