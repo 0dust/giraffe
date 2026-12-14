@@ -1103,9 +1103,18 @@ def _main(argv: list[str] | None = None) -> int:
         preflight_targets = [target for target in config.targets
                              if not gateway_only or config.restart_target == target.name]
         preflight_counts: dict[str, int] = {}
+        gpu_block = None
         if args.command == "run" and not args.skip_preflight and preflight_targets:
             from giraffe.deployment import preparation_residency
             config._preparation_residency = asyncio.run(preparation_residency(config))
+            # The connection test itself can load a model. Measure the whole suite first
+            # and let the normal report writer persist even a blocked starting state.
+            if any(target.starting_gpu_memory for target in config.targets):
+                from giraffe.starting_gpu_memory import check_starting_gpu_memory, starting_gpu_memory_block
+
+                config._preflight_gpu_memory = asyncio.run(check_starting_gpu_memory(config))
+                gpu_block = starting_gpu_memory_block(config._preflight_gpu_memory)
+
             async def preflight():
                 for target in preflight_targets:
                     try:
@@ -1120,12 +1129,12 @@ def _main(argv: list[str] | None = None) -> int:
                         _warn(warning)
                 return None
 
-            blocked = asyncio.run(preflight())
+            blocked = None if gpu_block else asyncio.run(preflight())
             if blocked:
                 target, message = blocked
                 return _blocked_before_start(config, args, directory, emit if json_output else None,
                                              "preflight_failed", message, target=target)
-        if args.command == "run" and not args.skip_preflight and "load" in config.checks:
+        if args.command == "run" and not args.skip_preflight and not gpu_block and "load" in config.checks:
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
             config._preflight_context_windows = windows

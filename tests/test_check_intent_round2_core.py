@@ -162,8 +162,29 @@ def test_v5_generation_evidence_must_precede_cancellation():
     run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
     result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
     assert result.status == "inconclusive"
+    assert result.metrics["mechanism_cause"] == "not_exercised"
     assert result.metrics["cancellation_results"]["client_cancelled"]["reason"] == "not_exercised"
     assert result.metrics["cancellation_results"]["followup"]["status"] == "pass"
+
+
+def test_cancellation_missing_a_planned_followup_is_inconclusive():
+    config = cfg(checks=["cancellation"], test_options={"cancellation": {"samples": 2, "cancel_after_chunks": 2}})
+    run = runner._Run(config, None, None)
+    run.records = cancellation_records()
+    run.observations[config.targets[0].name]["backend_cancellation"] = stopped_evidence()
+    result = next(c for c in runner._checks(run, config.targets[0]) if c.id == "cancellation")
+    assert result.status == "inconclusive"
+    sections = result.metrics["cancellation_results"]
+    followup = sections["followup"]
+    assert followup["status"] == "inconclusive"
+    assert followup["reason"] == "followup_not_run"
+    assert followup["not_run"] == 1
+    answer = sections["answer"]
+    assert answer["status"] == "inconclusive"
+    assert answer["label"] == "Some follow-ups not completed, copy score passed"
+    assert "1 of 2 client follow-ups were not sent" in answer["summary"]
+    assert answer["replies_received"] == answer["replies_attempted"] == 1
+    assert answer["evidence_ids"] == ["probe"]
 
 
 @pytest.mark.parametrize("separate", [False, True])

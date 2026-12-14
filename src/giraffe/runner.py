@@ -41,6 +41,7 @@ from .check_finalization import (
     apply_interruptions,
     apply_preparation_blockers,
     bind_first_answer_inputs,
+    blocked_before_checks,
 )
 from .check_verdicts import (
     access_remedy,
@@ -114,7 +115,7 @@ from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
 from .request_pack import pack_identity, pack_preview, pack_specs
-from .resources import SAMPLING, PhaseSampler, peak_rss_bytes
+from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
     evaluate_access,
     evaluate_context,
@@ -1524,6 +1525,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             records = first_answer_records(all_records)
         else:
             records = ordinary_check_records(ordinary, check_id)
+        evidence_ids = [r.id for r in records]
         metrics = _stats(records, separate_rate_limits=check_id == "serving")
         status, summary, why = "pass", "Observed requests met configured checks.", []
         caveat = detail = None
@@ -1606,18 +1608,20 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target))
         elif check_id == "cancellation":
             from .stress_evaluation import evaluate_cancellation
-            status, summary, metrics, detail, why = evaluate_cancellation(
+            options = run.config.effective_check("cancellation")
+            status, summary, metrics, detail, why, warm_evidence_ids = evaluate_cancellation(
                 records,
                 [r for r in all_records if r.scenario == "client_cancel"],
                 [r for r in all_records if r.scenario == "client_deadline"],
                 metrics, stream=config.stream,
-                cancel_after_chunks=run.config.effective_check("cancellation")["cancel_after_chunks"],
+                cancel_after_chunks=options["cancel_after_chunks"],
                 planned_samples=config.samples,
                 backend=observations.get("backend_cancellation", {
                     "reason": "not_run", "attempted": 0, "probes": []}),
                 deadline_probe_ms=observations.get("deadline_probe_ms"),
                 warm=warm,
             )
+            evidence_ids = list(dict.fromkeys([*evidence_ids, *warm_evidence_ids]))
         elif check_id == "recovery":
             from .stress_evaluation import evaluate_recovery
             status, summary, metrics, detail, why = evaluate_recovery(
@@ -1634,7 +1638,6 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         if check_id == "cancellation":
             if unfinished and "cancellation_results" in metrics:
                 status, summary, why = apply_cancellation_unfinished(status, summary, metrics, why)
-            summary = cancellation_section_prefix(metrics) + summary
         elif unfinished and status == "pass":
             status, summary, why = ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
                                     [rc.reason("unfinished")])
@@ -1644,7 +1647,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         result.append(CheckResult(id=check_id, target=target.name, title=title, status=status,
                                   required=not optional and check_id in config.checks,
                                   summary=summary, caveat=caveat, detail=detail, metrics=metrics,
-                                  evidence_ids=[r.id for r in records], reasons=why))
+                                  evidence_ids=evidence_ids, reasons=why))
     from giraffe.workloads import results
     workload_results = results(run, target, _stats, _timing_violations, _missing_timing)
     for check in workload_results:
@@ -1664,13 +1667,26 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
     disconnected = connection_summary(all_records, target.url)
     stop_kind = states.STOP_REASON_KIND.get(getattr(run, "reason", None))
     for check in checks:
+        prefix = ""
+        copy_note = ""
+        if check.id == "cancellation" and "cancellation_results" in check.metrics:
+            prefix = cancellation_section_prefix(check.metrics)
+            answer = check.metrics["cancellation_results"]["answer"]
+            if check.status in {"pass", "inconclusive"} and answer.get("copy_cause"):
+                label = answer["label"]
+                copy_note = f" Follow-up answer: {label[:1].lower() + label[1:]}."
+                check.detail = answer["summary"]
         if check.status not in states.PROBLEM_STATUSES:
+            check.summary = prefix + check.summary + copy_note
             continue
         config = _check_config(run.config, check.id)
         if check.finding_summary is None:
-            check.finding_summary = check.summary
+            check.finding_summary = prefix + check.summary + copy_note
         evidence = set(check.evidence_ids)
         records = [r for r in all_records if r.id in evidence]
+        if check.id == "cancellation":
+            # Warm evidence explains answer attribution. Guidance uses only cancellation's own requests.
+            records = [r for r in records if check.id in r.check_ids]
         interrupted = (check.id in run.unfinished[target.name] and check.status == "inconclusive"
                        and check.metrics.get("reason_code") in {"unfinished", "cancelled", "run_stopped",
                                                                "budget_limited", "time_limited"})
@@ -1711,7 +1727,8 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
                              "then rerun the unfinished checks.")
             check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
         elif check.id != "load":
-            check.summary = _verdict_summary(check, config, records, budget, remedy_engine(run, target))
+            # Section labels describe measured evidence. Guidance uses the verdict's own cause.
+            check.summary = prefix + _verdict_summary(check, config, records, budget, remedy_engine(run, target)) + copy_note
         if disconnected:
             check.finding_summary = disconnected + "."
             check.remediation = {"action": "review_check", "check": "access", "code": "endpoint_unavailable"}
@@ -2081,14 +2098,26 @@ async def run_suite(config: RunConfig, *, progress: Callable[[dict], None] | Non
     from .local_tokenizer import ensure_tokenizers
     residency = config._preparation_residency
     config._preparation_residency = {}
+    # Consume CLI evidence once. A second scrape after its inference preflight
+    # could see the model it just loaded and incorrectly block a valid start.
+    starting_memory = config._preflight_gpu_memory
+    config._preflight_gpu_memory = {}
     if not residency:
         residency = await preparation_residency(config, stop=stop_event)
     await ensure_tokenizers(config)
+    if not starting_memory and any(target.starting_gpu_memory for target in config.targets):
+        from .starting_gpu_memory import check_starting_gpu_memory
+
+        # A Python caller can report previous connection probes without a
+        # starting measurement. A later scrape cannot establish that state.
+        unavailable = ("A preflight request was already sent before the GPU memory check."
+                       if preflight_counts and any(preflight_counts.values()) else None)
+        starting_memory = await check_starting_gpu_memory(config, stop_event=stop_event, unavailable_reason=unavailable)
     with PhaseSampler("traffic") as sampler:
         try:
             return await _run_suite(config, progress=progress, stop_event=stop_event,
                                     sampler=sampler, residency=residency, on_scale_down_control=on_scale_down_control,
-                                    preflight_counts=preflight_counts)
+                                    preflight_counts=preflight_counts, starting_memory=starting_memory)
         except Exception:
             logger.exception("Unexpected suite failure")
             raise
@@ -2134,7 +2163,35 @@ async def _stop_judging(evaluation, run):
             "duration_seconds": None, "stop_reason": stop_reason}
 
 
-async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, on_scale_down_control=None, preflight_counts=None) -> RunReport:
+def _base_manifest(config: RunConfig) -> dict:
+    config_values = config.model_dump(mode="json")
+    # Record the effective overrides so a saved pair cannot mistake a duplicate
+    # default header for a single custom header.
+    for target_config in config_values["targets"]:
+        target_config["api_key_env"], target_config["headers_env"] = inference_header_bindings(
+            target_config["api_key_env"], target_config["headers_env"])
+    return {"config": config_values,
+            "invocation": {"source": "python_api", "argv": None},
+            "timing_measurement_version": TIMING_MEASUREMENT_VERSION,
+            "outcome_counting_version": states.OUTCOME_COUNTING_VERSION}
+
+
+def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: RunConfig) -> RunReport:
+    """Save an unmet prerequisite as a completed, blocked run."""
+    run.emit("run_started")
+    if not run.sent_total():
+        summary += " No test requests were sent."
+    checks = blocked_before_checks(run.config, summary)
+    report = RunReport(run_id=run.run_id, started_at=started_at, finished_at=_now(), overall="blocked",
+                       manifest=_base_manifest(public_config),
+                       checks=checks, observations={"targets": run.observations, "summary": summary,
+                                                   "request_counts": run.request_counts()})
+    run.emit("run_finished", **finished_fields(None, None), target_abort_reasons={})
+    return report
+
+
+async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, starting_memory,
+                     on_scale_down_control=None, preflight_counts=None) -> RunReport:
     """Run the built-in suite with one shared load budget and preserve partial evidence."""
     outer_cancellation = None
     suite_task = asyncio.current_task()
@@ -2174,6 +2231,19 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         for _ in range(count):
             run.note_sent(target, states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT)
     run.run_id = run_id
+    for name, reading in starting_memory.items():
+        run.observations[name]["starting_gpu_memory"] = reading
+    # A blocked prerequisite applies even to optional checks and must prevent
+    # every target's restart, readiness and deferred traffic.
+    # An explicit Stop during the scrape takes the usual cancellation path.
+    if starting_memory and not run.stop.is_set():
+        from .starting_gpu_memory import starting_gpu_memory_block
+
+        if summary := starting_gpu_memory_block(starting_memory):
+            reason = "The starting GPU memory prerequisite blocked the run before host memory sampling began."
+            for observation in run.observations.values():
+                observation["host_memory"] = not_measured_host_memory(reason)
+            return _blocked_suite(run, started_at, summary, public_config=public_config)
     sampler.run = run
     if "scale_down" in config.checks:
         from .scale_down import ScaleDownController
@@ -2451,12 +2521,6 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         [r for r in run.records if r.target == target.name], target.url))]
     if connection_failures:
         observations["summary"] = "; ".join(connection_failures)
-    config_values = public_config.model_dump(mode="json")
-    # Record the effective overrides so a saved pair cannot mistake a duplicate
-    # default header for a single custom header.
-    for target_config in config_values["targets"]:
-        target_config["api_key_env"], target_config["headers_env"] = inference_header_bindings(
-            target_config["api_key_env"], target_config["headers_env"])
     workload_identity, shared_workload_hash = build_workload_identity(config)
     fixture_values = {key: [spec.model_dump() for spec in specs] for key, specs in fixtures.items()}
     # An unused optional field must not invalidate existing baseline fingerprints.
@@ -2470,10 +2534,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                                    ("requested_input_tokens", None), ("requested_output_tokens", None)):
                 if spec[field] == default:
                     del spec[field]
-    manifest = {"config": config_values,
-                "invocation": {"source": "python_api", "argv": None},
-                "timing_measurement_version": TIMING_MEASUREMENT_VERSION,
-                "outcome_counting_version": states.OUTCOME_COUNTING_VERSION,
+    manifest = {**_base_manifest(public_config),
                 **({"gateway_access_workload_version": workload_identity["workload_versions"]["gateway_access"]}
                    if "gateway_access" in workload_identity["workload_versions"] else {}),
                 **({"gateway_policy_workload_version": workload_identity["workload_versions"]["gateway_policy"]}

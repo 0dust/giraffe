@@ -718,6 +718,9 @@ function settingDestination(path) {
   if(['samples','max_output_tokens','context_limit','default_concurrency'].includes(path))return {name:'config_editor',label:human(path).toLowerCase(),step};
   const sections={scale_down:'scale_down',load_test:'load',sessions:'sessions',consistency:'consistency',prefix:'prefix',tool_checks:'tools'};
   if(parts.length===1&&sections[root]||root==='test_options'&&parts.length===2)return {section:true,check:sections[root]||parts[1],step,label:root==='test_options'?`${human(parts[1]).toLowerCase()} settings`:`${human(sections[root]).toLowerCase()} settings`};
+  if(root==='targets'&&parts[1]==='0'&&parts[2]==='starting_gpu_memory'){
+    return {step:1,name:parts[3]==='devices'?'gpu_devices':'max_starting_gpu_memory_mib',label:'Starting GPU memory'};
+  }
   if(root==='stream'){step=1;}
   else if(root==='retention'){step=3;}
   else if(root==='targets'){if(parts[1]!=='0')return {name:'config_editor',label:'advanced configuration'};name=parts[2]==='tokenizer'&&$('#new-run-form')?.elements.tokenizer?.value==='custom'?'tokenizer_custom':parts[2];step=1;}
@@ -1875,6 +1878,11 @@ function validateRunForm(form,step=null) {
       if(!$('input[name="check"]',card).checked)continue;
       if(input.closest('[data-test-settings]')&&!input.closest('[data-profile-settings]')&&form.elements[`test_mode_${id}`]?.value!=='custom')continue;
     }
+    if(input.name==='max_starting_gpu_memory_mib'||input.name==='gpu_devices'){
+      const limit=startingGpuMemory(form);
+      const invalid=input.name==='gpu_devices'?limit?.devices.some(device=>!device):limit&&!Number.isSafeInteger(limit.max_mib);
+      input.setCustomValidity?.(invalid?(input.name==='gpu_devices'?'Enter GPU indices or UUIDs separated by commas.':'Enter a nonnegative whole number of MiB.'):'');
+    }
     if(['url','model','name'].includes(input.name))input.setCustomValidity?.(String(input.value || '').trim()?'':`Enter ${input.name==='url'?'an endpoint URL':input.name==='model'?'a model name, or use Test connection to detect it':'a target name'}.`);
     const fieldset=input.closest('fieldset'),disabled=input.disabled,fieldsetDisabled=fieldset?.disabled;
     if(fieldset)fieldset.disabled=false;input.disabled=false;
@@ -1984,9 +1992,12 @@ function evaluatorReadiness(config) {
   return {needed,ready,label:needed?(ready?'Configured':'Configuration needed'):'Not needed'};
 }
 
+function answerCheckOptions(selected,keys=Object.keys(answerChecks)) {
+  return keys.map(key=>`<option value="${key}" ${key===selected?'selected':''}>${answerChecks[key]}</option>`).join('');
+}
 function renderAnswerChecks(config) {
   const selected=selectedDatasetCases(),readiness=evaluatorReadiness({...config,request_source:'request_pack'});
-  return `<section class="answer-checks">${selected.length?`<div class="dataset-bulk">${selectField('dataset_bulk_scorer',`Answer check for ${number(selected.length)} selected ${selected.length===1?'question':'questions'}`,'<option value="judge">AI evaluator · accepts correct paraphrases</option><option value="exact">Exact match</option><option value="contains">Contains text</option><option value="none">No answer check · removes expected answers</option>',{controlId:'dataset-bulk-scorer'})}<button type="button" class="button small" data-action="apply-answer-check">Apply to selected</button><button type="button" class="text-button" data-action="clear-question-selection">Clear selection</button></div>`:''}<div class="evaluator-status" id="question-manager-evaluator-status"><p>${escape(readiness.label)}</p><button type="button" class="text-button" data-action="configure-evaluator">${readiness.ready?'Edit evaluator':'Configure evaluator'}</button></div></section>`;
+  return `<section class="answer-checks">${selected.length?`<div class="dataset-bulk">${selectField('dataset_bulk_scorer',`Answer check for ${number(selected.length)} selected ${selected.length===1?'question':'questions'}`,'<option value="judge">AI evaluator · accepts correct paraphrases</option>'+answerCheckOptions(null,['exact','contains','choice'])+'<option value="none">No answer check · removes expected answers</option>',{controlId:'dataset-bulk-scorer'})}<button type="button" class="button small" data-action="apply-answer-check">Apply to selected</button><button type="button" class="text-button" data-action="clear-question-selection">Clear selection</button></div>`:''}<div class="evaluator-status" id="question-manager-evaluator-status"><p>${escape(readiness.label)}</p><button type="button" class="text-button" data-action="configure-evaluator">${readiness.ready?'Edit evaluator':'Configure evaluator'}</button></div></section>`;
 }
 function renderBuiltinQuestions(config,{expanded=false}={}) {
   const questions=state.bootstrap.builtin_questions || (state.bootstrap.builtin_question_example?[state.bootstrap.builtin_question_example]:[]);
@@ -2061,7 +2072,7 @@ function updateQuestionManagerList() {
   const bulk=$('#question-manager-checks');if(bulk)bulk.innerHTML=renderAnswerChecks(state.config);
 }
 function renderQuestionManager() {
-  const filters=`<div class="fields question-filters">${field('question_search','Search questions',questionManagerContext.search,{type:'search',help:''})}${selectField('question_scorer_filter','Answer check','<option value="all">All answer checks</option>'+Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${questionManagerContext.scorer===key?'selected':''}>${label}</option>`).join(''),{help:''})}</div>`;
+  const filters=`<div class="fields question-filters">${field('question_search','Search questions',questionManagerContext.search,{type:'search',help:''})}${selectField('question_scorer_filter','Answer check','<option value="all">All answer checks</option>'+answerCheckOptions(questionManagerContext.scorer),{help:''})}</div>`;
   renderSetupWorkspace('Manage questions',`<section id="question-manager"><div class="pack-actions actions"><button type="button" class="button primary" data-action="add-example">Add question</button><button type="button" class="button" data-action="import-pack">Import CSV / JSON</button><button type="button" class="text-button" data-action="sample-dataset">Use sample questions</button></div>${filters}<div id="question-manager-checks">${renderAnswerChecks(state.config)}</div><div id="question-manager-list">${questionManagerList()}</div><div id="question-manager-error" class="error-message" role="alert" hidden></div></section>`,{backAction:'setup',backLabel:'Back to test setup'});
 }
 function openBuiltinExamples() {
@@ -2142,6 +2153,7 @@ function readExampleMessages(){const values=exampleEditorValues();return Array.f
 function exampleScorerHint(scorer) {
   return ({
     exact:'Exact match: Capitalization and punctuation must match. Extra whitespace is ignored.',
+    choice:'Enter one letter (A–Z) in either case. For B, the first nonblank line can be “B”, “B.”, “(B)”, “Answer: B” or “B, because …”. An explanation may follow. Competing choices fail.',
     contains:'Contains text: The expected text must appear with matching capitalization and word or numeric boundaries. This does not check the whole answer.',
     json:'JSON check: The answer must match the schema and, when provided, the expected JSON value.',
     judge:'AI evaluator: Configure an evaluator model and endpoint. It checks whether the answer matches the expected meaning.',
@@ -2159,7 +2171,7 @@ function openExampleEditor(index=null) {
     let suffix=1;while(datasetCases().some(item=>item.fixture_id===`example-${suffix}`))suffix++;
     const item=clone(previous || {fixture_id:`example-${suffix}`,messages:[{role:'user',content:''}],scorer:'judge',expected:'',weight:1,options:{},max_tokens:null});
     state.datasetEditor={index,item,expectedFormat:item.scorer==='json'?'json':'text',scorer:item.scorer,revision:state.configRevision,route:state.routeVersion};
-    renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(item.messages)}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div class="example-check">${selectField('example_scorer','Answer check',Object.entries(answerChecks).map(([key,label])=>`<option value="${key}" ${item.scorer===key?'selected':''}>${label}</option>`).join(''),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
+    renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(item.messages)}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div class="example-check">${selectField('example_scorer','Answer check',answerCheckOptions(item.scorer),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
     syncExampleScorer();focusSetupWorkspace('[name="message_0_content"]');
   }catch(error){configError(error);}
 }
@@ -2212,8 +2224,8 @@ function downloadDatasetSample(format) {
   link.href=url;link.download=sample.name;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 function importMappingValues(){const form=$('#dataset-import-form');return {input_field:form?.elements.input_field?.value || null,expected_field:form?.elements.expected_field?.value || null,scorer:form?.elements.import_scorer?.value || 'judge'};}
-function renderDatasetImportTable(preview) {
-  const cases=preview?.request_pack?.cases.slice(0,5);
+function renderDatasetImportTable(preview, mappingDirty=false) {
+  const cases=!mappingDirty&&preview?.request_pack?.cases.slice(0,5);
   if(cases)return `<div class="dataset-table import-table"><table><thead><tr><th>Input</th><th>Expected answer</th><th>Answer check</th></tr></thead><tbody>${cases.map(item=>`<tr><td>${item.messages.map(message=>`<p>${item.messages.length>1?`<small>${escape(message.role)}</small>`:''}${escape(message.content)}</p>`).join('')}</td><td>${Object.hasOwn(item,'expected')?escape(typeof item.expected==='string'?item.expected:JSON.stringify(item.expected)):'Not set'}</td><td>${answerChecks[item.scorer]}</td></tr>`).join('')}</tbody></table></div>`;
   const columns=preview?.columns || [];
   return `<div class="dataset-table import-table"><table><thead><tr>${columns.map(column=>`<th>${escape(column)}</th>`).join('')}</tr></thead><tbody>${(preview?.preview_rows || []).map(row=>`<tr>${row===null||typeof row!=='object'||Array.isArray(row)?`<td colspan="${Math.max(1,columns.length)}">Invalid row: ${escape(JSON.stringify(row))}</td>`:columns.map(column=>`<td>${escape(typeof row[column]==='string'?row[column]:JSON.stringify(row[column]))}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
@@ -2223,7 +2235,7 @@ function renderDatasetImport() {
   const options=value=>'<option value="">Choose a column</option>'+columns.map(column=>`<option value="${escape(column)}" ${value===column?'selected':''}>${escape(column)}</option>`).join('');
   const errors=(preview?.errors || []).map(error=>`<li>${error.row!=null?`Row ${number(error.row)} · `:''}${escape(error.field)}: ${escape(error.message)}</li>`).join('');
   const count=preview?.request_pack?.cases.length;
-  const content=`<div class="dialog-body"><input type="file" id="request-pack-file" accept=".csv,.json,text/csv,application/json" hidden><div class="actions"><button type="button" class="button" data-action="choose-question-file">Choose CSV / JSON file</button></div>${renderDatasetImportHelp()}<p class="hint">${escape(draft.name || 'No file selected')} · up to 1 MiB / 1,000 questions. Review the preview before replacing your current questions.</p>${draft.loading?'<p role="status">Reading dataset…</p>':''}${columns.length?`<div class="fields dataset-mapping">${selectField('input_field','Question column',options(mapping.input_field))}${selectField('expected_field','Expected answer column',options(mapping.expected_field))}${selectField('import_scorer','Answer check',`<option value="judge" ${mapping.scorer!=='exact'?'selected':''}>AI evaluator</option><option value="exact" ${mapping.scorer==='exact'?'selected':''}>Exact match</option>`,{hint:exampleScorerHint(mapping.scorer==='exact'?'exact':'judge')})}</div><button type="button" class="button small" data-action="preview-dataset-mapping" ${draft.loading?'disabled':''}>Preview mapping</button><p class="hint">Choose the question and answer columns, then check the preview.</p>`:''}${errors?`<div class="notice error"><ul>${errors}</ul></div>`:''}${draft.mappingDirty?'<p class="hint">Columns changed. Check the preview again before importing.</p>':''}${preview?.request_pack&&!draft.mappingDirty?`<p class="pack-summary">${number(count)} questions ready to import.</p>`:''}${preview?.preview_rows?.length?`<details class="dataset-import-preview" open><summary>Preview · first ${number(preview.preview_rows.length)} rows</summary>${renderDatasetImportTable(preview)}</details>`:''}<div id="dataset-error" class="error-message" role="alert" ${draft.error?'':'hidden'}>${escape(draft.error || '')}</div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-import">Cancel</button><button type="submit" class="button primary" ${!preview?.request_pack||draft.loading||draft.mappingDirty?'disabled':''}>${count==null?'Replace current questions':`Replace current questions with ${count===1?'this question':`these ${number(count)} questions`}`}</button></div>`;
+  const content=`<div class="dialog-body"><input type="file" id="request-pack-file" accept=".csv,.json,text/csv,application/json" hidden><div class="actions"><button type="button" class="button" data-action="choose-question-file">Choose CSV / JSON file</button></div>${renderDatasetImportHelp()}<p class="hint">${escape(draft.name || 'No file selected')} · up to 1 MiB / 1,000 questions. Review the preview before replacing your current questions.</p>${draft.loading?'<p role="status">Reading dataset…</p>':''}${columns.length?`<div class="fields dataset-mapping">${selectField('input_field','Question column',options(mapping.input_field))}${selectField('expected_field','Expected answer column',options(mapping.expected_field))}${selectField('import_scorer','Answer check',answerCheckOptions(mapping.scorer || 'judge',['judge','exact','choice']),{hint:exampleScorerHint(mapping.scorer || 'judge')})}</div><button type="button" class="button small" data-action="preview-dataset-mapping" ${draft.loading?'disabled':''}>Preview mapping</button><p class="hint">Choose the question and answer columns, then check the preview.</p>`:''}${errors?`<div class="notice error"><ul>${errors}</ul></div>`:''}${draft.mappingDirty?'<p class="hint">Columns changed or a different answer check was selected. Preview the mapping again before importing.</p>':''}${preview?.request_pack&&!draft.mappingDirty?`<p class="pack-summary">${number(count)} questions ready to import.</p>`:''}${preview?.preview_rows?.length?`<details class="dataset-import-preview" open><summary>Preview · first ${number(preview.preview_rows.length)} rows</summary>${renderDatasetImportTable(preview,draft.mappingDirty)}</details>`:''}<div id="dataset-error" class="error-message" role="alert" ${draft.error?'':'hidden'}>${escape(draft.error || '')}</div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-import">Cancel</button><button type="submit" class="button primary" ${!preview?.request_pack||draft.loading||draft.mappingDirty?'disabled':''}>${count==null?'Replace current questions':`Replace current questions with ${count===1?'this question':`these ${number(count)} questions`}`}</button></div>`;
   const form=$('#dataset-import-form');
   if(form?.isConnected){const top=window.scrollY||0,left=window.scrollX||0;patchHTML(form,content);window.scrollTo?.({top,left,behavior:'instant'});}
   else renderSetupWorkspace('Import CSV / JSON',`<form id="dataset-import-form">${content}</form>`,{backAction:'questions',backLabel:'Back to questions'});
@@ -2460,7 +2472,8 @@ function syncSetupStep({focus=false}={}) {
   const step=state.setupStep;
   const titles=['Point Giraffe at an endpoint.','Set limits and choose checks.','Ready for launch.'];
   const heading=$('#setup-title');if(heading)heading.textContent=titles[step-1];
-  const lede=$('#setup-lede');if(lede)lede.textContent=['Paste your model server’s address. Giraffe sends one tiny request to check it.','Pick what to test. Each check sends a limited number of requests.','Nothing is sent until you press Launch. You can stop at any time.'][step-1];
+  const connectHint=discoveryOnly($('#new-run-form'))?'Paste your model server’s address. Connect lists models without sending an inference request.':'Paste your model server’s address. Giraffe sends one tiny request to check it.';
+  const lede=$('#setup-lede');if(lede)lede.textContent=[connectHint,'Pick what to test. Each check sends a limited number of requests.','Nothing is sent until you press Launch. You can stop at any time.'][step-1];
   syncSetupIdentity();
   const blueprint=$('#run-blueprint');if(blueprint)blueprint.hidden=step!==2&&state.configView!=='json';
   for(const panel of $$('[data-setup-panel]'))panel.hidden=Number(panel.dataset.setupPanel)!==step;
@@ -2553,7 +2566,7 @@ function renderReviewScope(payload) {
   if(usesPack&&!cases.length)problems.push({msg:'Add a question or choose built-in examples.',fields:['request_pack']});
   if(usesPack&&cases.some(item=>item.scorer==='judge')&&!judgesReady(config))problems.push({msg:'Configure the AI evaluator for questions that need it.',fields:['judging']});
   const restart=payload.mode==='cold-start'?targets.find(target=>target.name===payload.restart_target):null;
-  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div></dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
+  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div>${target.starting_gpu_memory?`<div><dt>GPU limit</dt><dd>${escape(target.starting_gpu_memory.max_mib)} MiB per device before testing · ${escape(target.starting_gpu_memory.devices.join(', '))}</dd></div>`:''}</dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
 }
 function browseCheckIntent(category) {
   if(!checkGroups.some(group=>group.id===category))return;
@@ -2684,6 +2697,17 @@ async function resolveTokenizerSelection(key,sequence,route) {
     state.tokenizerSelection={key,route,status:'error',message:controller.signal.aborted?'Tokenizer check timed out. Edit the Token ID or pick Automatic.':error.message};renderTokenizerSelection();
   }finally{clearTimeout(timeout);}
 }
+function startingGpuMemory(form) {
+  const raw=form?.elements.max_starting_gpu_memory_mib?.value.trim() || '';
+  const devices=form?.elements.gpu_devices?.value.trim() || '';
+  if(!raw&&!devices)return null;
+  // Keep partial edits visible across setup steps. Only both blanks turn the check off.
+  return {max_mib:/^\d+$/.test(raw)&&Number.isSafeInteger(Number(raw))?Number(raw):raw,
+    devices:devices.split(',').map(id=>id.trim())};
+}
+function discoveryOnly(form) {
+  return Boolean(startingGpuMemory(form)||state.config?.targets?.slice(1).some(target=>target.starting_gpu_memory));
+}
 function modelDiscoveryKey() {
   const form=$('#new-run-form');if(!form)return null;
   return JSON.stringify({url:form.elements.url.value.trim(),model:form.elements.model.value.trim() || null,
@@ -2705,7 +2729,7 @@ function renderModelDiscovery() {
   const discovery=currentDiscovery();
   const model=$('#new-run-form')?.elements.model.value.trim();
   button.disabled=discovery?.status===DISCOVERY.PENDING||hasJsonChanges();button.textContent=discovery?.status===DISCOVERY.PENDING?'Connecting…':discovery?.status===DISCOVERY.CONNECTED?'Reconnect':'Connect';button.classList.toggle('handshaking',discovery?.status===DISCOVERY.PENDING);
-  button.classList.toggle('primary',!model);button.classList.toggle('small',Boolean(model));button.title='Sends one short request (32-token limit).';
+  button.classList.toggle('primary',!model);button.classList.toggle('small',Boolean(model));button.title=discoveryOnly($('#new-run-form'))?'Lists models without sending an inference request.':'Sends one short request (32-token limit).';
   status.textContent=discovery?.message || '';
   status.classList.toggle('error',discovery?.status===DISCOVERY.ERROR);status.classList.toggle('connected',discovery?.status===DISCOVERY.CONNECTED);status.classList.toggle('unverified',discovery?.status===DISCOVERY.UNVERIFIED);
   const choice=$('#connection-model-choice'),manual=$('#manual-model-field'),options=$('#model-options');
@@ -2728,11 +2752,23 @@ async function testConnection() {
   url?.setCustomValidity(url.value.trim()?'':'Enter an endpoint URL.');
   if(!url?.checkValidity()){url?.reportValidity();return;}
   const key=modelDiscoveryKey(),sequence=++state.modelDiscoverySequence,route=state.routeVersion;
+  const listOnly=discoveryOnly(form);
   state.connectionTestsInFlight++;
-  state.modelDiscovery={key,route,status:DISCOVERY.PENDING,models:[],message:'Checking your endpoint. A model may take a moment to load…'};renderModelDiscovery();
+  state.modelDiscovery={key,route,status:DISCOVERY.PENDING,models:[],message:listOnly?'Looking for models…':'Checking your endpoint. A model may take a moment to load…'};renderModelDiscovery();
   try{
-    const api_key=apiKeyFor(url.value);
-    const result=await api('/api/targets/test-connection',{method:'POST',body:JSON.stringify({...JSON.parse(key),...(state.autoModel&&state.autoModel===JSON.parse(key).model?{discovered:true}:{}),...(api_key?{api_key}:{})})});
+    const {model,request_options,...endpoint}=JSON.parse(key),api_key=apiKeyFor(url.value);
+    if(api_key)endpoint.api_key=api_key;
+    let result;
+    if(listOnly){
+      // An ordinary connection test can load the model before the starting memory sample.
+      const {models,message}=await api('/api/targets/models',{method:'POST',body:JSON.stringify(endpoint)});
+      if(!models.length)throw new Error(message);
+      const selected=model || (models.length===1?models[0]:null);
+      if(selected&&!models.includes(selected))throw new Error('The server did not list this model. Verify its name or enter it manually.');
+      result={models,message,model:selected,status:selected?DISCOVERY.UNVERIFIED:DISCOVERY.NEEDS_MODEL};
+    }else{
+      result=await api('/api/targets/test-connection',{method:'POST',body:JSON.stringify({...endpoint,model,request_options,...(state.autoModel&&state.autoModel===model?{discovered:true}:{})})});
+    }
     if(sequence!==state.modelDiscoverySequence||route!==state.routeVersion||key!==modelDiscoveryKey())return;
     if(DISCOVERY_USABLE.includes(result.status)){
       if(!JSON.parse(key).model)state.autoModel=result.model;
@@ -2926,6 +2962,11 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   <details class="connection-auth" id="connection-auth"><summary class="api-key-row"><span class="api-key-label">API key (optional)</span><span class="row-value api-key-value">${apiKeyFor(target.url)?'Set for this tab':escape(target.api_key_env)||'Not set'}</span><span class="row-action api-key-action"><span class="when-closed">Edit</span><span class="when-open">Close</span></span></summary>${field('api_key','API key (optional)','',{type:'password',placeholder:'Paste your API key',hint:'',help:'Kept in memory for this tab. Never included in saved setups or reports. Paste it again after reloading. Leave blank for an open endpoint.'})}<button type="button" class="text-button" data-action="clear-api-key">Clear key</button>${field('api_key_env','API key environment variable',apiKeyFor(target.url)?'':target.api_key_env,{placeholder:'OPENAI_API_KEY',hint:''})}</details>
   ${renderField('tokenizer','Token ID / tokenizer',`<select id="field-tokenizer" name="tokenizer" aria-describedby="tokenizer-status">${[['auto','Automatic'],['builtin','builtin'],['custom','Custom']].map(([value,label])=>`<option value="${value}" ${tokenizerMode===value?'selected':''}>${label}</option>`).join('')}</select><div id="tokenizer-custom-field" ${tokenizerMode==='custom'?'':'hidden'}>${field('tokenizer_custom','Tokenizer name',tokenizerName,{placeholder:'Qwen/Qwen2.5-7B-Instruct',hint:''}).replace('autocomplete="off"','autocomplete="off" maxlength="512" aria-describedby="tokenizer-status"')}</div><p id="tokenizer-status" class="hint" role="status" aria-live="polite"></p>`,{hint:'',help:"Used to size prompts. Automatic uses the model's own tokenizer when it can be found, otherwise builtin. builtin uses tiktoken o200k_base, included with Giraffe; its counts are approximate. Custom loads a Hugging Face model ID or local path and needs giraffe-llm[hf-tokenizer]."})}
   <div class="fields">${field('metrics_url','Server metrics URL (optional)',target.metrics_url,{type:'url',hint:'',placeholder:'http://localhost:8000/metrics'})}${field('host_metrics_url','Host metrics URL (optional)',target.host_metrics_url,{type:'url',hint:'',placeholder:'http://localhost:9100/metrics'})}${selectField('stream','Streaming',`<option value="true" ${c.stream?'selected':''}>On</option><option value="false" ${c.stream?'':'selected'}>Off</option>`,{hint:''})}</div>
+  <details class="setup-disclosure" ${target.starting_gpu_memory?'open':''}><summary>Starting GPU memory limit (optional)</summary>
+  <div class="details-content"><div class="fields">
+  ${field('max_starting_gpu_memory_mib','Maximum per GPU (MiB)',target.starting_gpu_memory?.max_mib,{placeholder:'1024',hint:'Includes loaded models. Set zero to require 0 MiB in use.'})}
+  ${field('gpu_devices','Serving GPUs',target.starting_gpu_memory?.devices.join(', '),{placeholder:'0, 1',hint:'Enter indices or GPU UUIDs, separated by commas.'})}
+  </div><p class="hint">Use timestamped DCGM memory readings from the server metrics URL on the same host, or its default /metrics. A missing, stale or over-limit reading blocks the entire run. Connect only lists models while this limit is set. Clear both fields to turn it off.</p></div></details>
   </div></div></div>
   ${(c.targets || []).length>1?`<div class="notice multi-target-notice"><strong>${c.targets.length} endpoints configured.</strong> This connection test checks the first endpoint. The run checks all configured endpoints.</div>`:''}
   </div></section></div>
@@ -2961,6 +3002,11 @@ function readForm(allowEmpty=false,{gatewayAccessDraft=null,metricsProfile=null}
   if(!config.targets?.length)throw new Error('Configuration must contain at least one target.');
   const first=config.targets[0],previous={...first},previousTargetName=first.name;for(const key of ['url','model','name'])first[key]=String(data.get(key) || '').trim();
   if(form.elements.api_key_env)first.api_key_env=form.elements.api_key_env.value.trim() || (apiKeyFor(first.url)?'GIRAFFE_API_KEY':null);
+  if(form.elements.max_starting_gpu_memory_mib){
+    const limit=startingGpuMemory(form);
+    if(limit)first.starting_gpu_memory=limit;
+    else delete first.starting_gpu_memory;
+  }
   if(form.elements.metrics_url)first.metrics_url=form.elements.metrics_url.value.trim() || null;
   retargetMetricsProfile(previous,first,metricsProfile);
   first.tokenizer=tokenizerChoice();
@@ -4080,7 +4126,7 @@ document.addEventListener('input',event=>{if(handleSavedAnalysisEdit(event))retu
   if(['url','api_key_env','api_key'].includes(event.target.name))updateAPIKeySummary();
   if(['url','api_key_env','api_key'].includes(event.target.name)&&state.autoModel&&$('#new-run-form').elements.model.value===state.autoModel){$('#new-run-form').elements.model.value='';state.autoModel=null;}
   if(event.target.name==='model')state.autoModel=null;
-  if(['url','model','api_key_env','api_key'].includes(event.target.name))invalidateModelDiscovery();
+  if(['url','model','api_key_env','api_key','max_starting_gpu_memory_mib','gpu_devices'].includes(event.target.name))invalidateModelDiscovery();
   if(event.target.name==='tokenizer_custom')scheduleTokenizerSelection();
   if(['max_requests','max_duration_seconds','concurrency','max_memory_mb'].includes(event.target.name)){state.limitValues ||= {};state.limitValues[event.target.name]=event.target.value;}
   if(event.target.id==='config-editor')state.jsonDraft=event.target.value;
