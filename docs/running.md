@@ -442,6 +442,8 @@ than 10 percentage points in either share makes both rows inconclusive, since
 missing timing samples can hide a change in the request mix. Endpoints that never
 report cached tokens show no split rows. The full comparison shows both rows,
 including an inconclusive result for a group with too few measured samples.
+When a split row lacks enough comparable evidence, Giraffe retains each run's
+median, sample count and evidence while withholding the change and its interval.
 The terminal summary highlights up to three comparisons and prints sample
 counts and unknown cache counts for any split rows among those highlights.
 

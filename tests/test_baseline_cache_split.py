@@ -1,4 +1,6 @@
 """First-answer time is compared separately for cached and uncached prompts (#291)."""
+import json
+
 import pytest
 
 import giraffe.reporting as reporting
@@ -43,6 +45,9 @@ def test_uncached_regression_hidden_by_pooled_median_fails_the_baseline():
     assert (cached["baseline"], cached["current"], cached["status"]) == (20, 20, "pass")
     assert uncached["current_samples"] == 5 and cached["current_samples"] == 14
     assert uncached["cache_unknown_samples"] == {"current": 0, "baseline": 0}
+    assert uncached["observed_change"] == uncached["worsening"] == 100
+    assert not uncached.get("change_withheld")
+    assert "First-answer time is also compared separately" in compared.baseline["method"]
     assert baseline_check(compared).status == compared.baseline["status"] == "fail"
     assert compared.overall == "fail"
 
@@ -80,6 +85,7 @@ def test_no_reported_cache_hit_adds_no_rows_and_keeps_the_verdict(evidence):
     assert baseline_check(compared).metrics == baseline_check(reference).metrics
     assert baseline_check(compared).summary == baseline_check(reference).summary
     assert comparison_summary(compared)["rows"] == comparison_summary(reference)["rows"]
+    assert "cache" not in compared.baseline["method"].lower()
 
 
 @pytest.mark.parametrize("all_cached", [True, False], ids=["all-hits", "only-hit-untimed"])
@@ -173,6 +179,8 @@ def test_too_few_cached_samples_is_inconclusive_without_a_not_comparable_count()
     cached = serving["first_output_cached_ms"]
     assert cached["status"] == "inconclusive"
     assert cached["reason"].startswith("Needs at least 5 measured samples")
+    assert cached["change_withheld"]
+    assert "observed_change" not in cached
     assert serving["first_output_uncached_ms"]["status"] == "pass"
     check = baseline_check(compared)
     assert check.status == "pass"
@@ -196,6 +204,7 @@ def test_unknown_cache_evidence_is_counted_and_qualifies_split_rows(unknown, unc
     codes = [warning["code"] for warning in row["warnings"]]
     assert ("cache_evidence_missing" in codes) is (unknown == 8)
     assert row["status"] == expected
+    assert bool(row.get("change_withheld")) is (expected == "inconclusive")
 
 
 def test_cached_cohort_with_different_requests_is_not_like_for_like():
@@ -208,6 +217,7 @@ def test_cached_cohort_with_different_requests_is_not_like_for_like():
     assert serving["first_output_ms"]["status"] == "pass"
     cached = serving["first_output_cached_ms"]
     assert cached["status"] == "inconclusive"
+    assert cached["change_withheld"]
     assert "requested_work_changed" in [w["code"] for w in cached["warnings"]]
 
 
@@ -414,6 +424,7 @@ def test_metric_values_split_uses_arrival_clock_and_partitions_first_answers():
                for index, cached in enumerate((0, 5, None, 11, 0))]
     timing = {}
     values = _metric_values(records, timing_records=timing)
+    assert values == _metric_values(records)
     assert values["first_output_ms"] == [20, 21, 22, 23, 24]
     assert values["first_output_uncached_ms"] == [20, 24]
     assert values["first_output_cached_ms"] == [21]
@@ -528,6 +539,54 @@ def test_changed_cache_hit_share_does_not_fail_the_uncached_row():
     assert "cache_share_changed" in [w["code"] for w in uncached["warnings"]]
     assert not [row for row in compared.baseline["targets"][0]["comparisons"]
                 if row["metric"] in SPLIT and row["status"] == "fail"]
+
+
+def unmatched_cache_split():
+    current = cache_report(uncached_ms=200)
+    return compare_baseline(current, cache_report("baseline", cached=0))
+
+
+def test_unmatched_split_withholds_change_in_json_and_summary():
+    compared = unmatched_cache_split()
+    payload = json.loads(compared.model_dump_json())
+    comparisons = payload["baseline"]["targets"][0]["comparisons"]
+    uncached = next(row for row in comparisons if row["metric"] == "first_output_uncached_ms")
+    assert uncached["change_withheld"] is True
+    assert not {"observed_delta", "observed_change", "worsening", "worsening_interval_95"} & uncached.keys()
+    assert (uncached["baseline"], uncached["current"]) == (100, 200)
+    assert (uncached["baseline_samples"], uncached["current_samples"]) == (19, 5)
+    assert uncached["evidence_ids"] == [request.id for request in compared.requests[14:]]
+    assert "cache-hit share" in uncached["reason"]
+
+    # Put the unqualified secondary row in the summary's limited display.
+    target = compared.baseline["targets"][0]
+    target["comparisons"] = [uncached]
+    target["observed_outputs"] = []
+    assert comparison_summary(compared)["rows"][0]["change"] == "Not comparable"
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_browser_does_not_recompute_unmatched_cache_split_delta():
+    uncached = rows(unmatched_cache_split())["first_output_uncached_ms"]
+    run_render_checks(f"""
+const html=comparisonTable([{json.dumps(uncached)}]);
+assert(html.includes('<dt>Change</dt><dd>Not comparable</dd>'));
+assert(!html.includes('+100%'));
+assert(!html.includes('95% interval'));
+assert(html.includes('Cache-hit share changed between runs.'));
+""")
+
+
+def test_matched_split_keeps_change_when_sample_variation_crosses_threshold():
+    current = cache_report()
+    for request in current.requests[-2:]:
+        request.first_output_ms = 200
+    uncached = rows(compare_baseline(current, cache_report("baseline")))["first_output_uncached_ms"]
+    assert uncached["status"] == "inconclusive"
+    assert "Sample variation" in uncached["reason"]
+    assert uncached["observed_change"] == 0
+    assert uncached["worsening_interval_95"] == [0, 100]
+    assert not uncached.get("change_withheld")
 
 
 def test_split_rows_keep_the_load_points_shape_mix_qualification():

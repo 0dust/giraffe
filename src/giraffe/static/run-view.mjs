@@ -209,6 +209,7 @@ export function comparisonOutputs(target) {
   return rows;
 }
 export function comparisonChange(row) {
+  if(row.change_withheld)return 'Not comparable';
   if(row.metric==='attribution_outcome'||(row.metric==='policy_acceptance'&&row.check==='gateway_access')){
     return row.status==='inconclusive'?'Not comparable':row.current===row.baseline?'Same outcome':'Outcome changed';
   }

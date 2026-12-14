@@ -706,14 +706,22 @@ def _metric_values(records: list[RequestRecord], *, check: str | None = None,
     def timing_values(name, measure):
         values = []
         cohort = []
+        split_by_cache = name == "first_output_ms"
+        split_values = {"uncached": [], "cached": []} if split_by_cache else {}
+        split_records = {"uncached": [], "cached": []} if split_by_cache and timing_records is not None else {}
         for record in completed:
             if (value := measure(record)) is not None:
                 values.append(value)
                 if timing_records is not None:
                     cohort.append(record)
+                if split_by_cache and (reuse := _prompt_cache_reuse(record)) is not None:
+                    split_values[reuse].append(value)
+                    if timing_records is not None:
+                        split_records[reuse].append(record)
         if timing_records is not None:
             timing_records[name] = cohort
-        return values
+            timing_records.update({f"first_output_{reuse}_ms": records for reuse, records in split_records.items()})
+        return {name: values, **{f"first_output_{reuse}_ms": samples for reuse, samples in split_values.items()}}
 
     timing = {
         "latency_ms": lambda r: clock_value(r, "arrival_elapsed_ms", "elapsed_ms"),
@@ -724,11 +732,7 @@ def _metric_values(records: list[RequestRecord], *, check: str | None = None,
     }
     values = {}
     for name, measure in timing.items():
-        values[name] = timing_values(name, measure)
-        if name == "first_output_ms":
-            for split, reuse in (("first_output_uncached_ms", "uncached"), ("first_output_cached_ms", "cached")):
-                values[split] = timing_values(
-                    split, lambda r, reuse=reuse, measure=measure: measure(r) if _prompt_cache_reuse(r) == reuse else None)
+        values.update(timing_values(name, measure))
     return {
         "valid_completion_rate": [float(success) for success in valid],
         "error_rate": [float(_user_error(r) if check == "multi_user" else outcome in states.REQUEST_OUTCOME_ERRORS)
@@ -2375,9 +2379,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                   "Intervals describe within-run variation, not cross-run environmental stability. "
                   "Per-user shared-window delivery compares observed common-window rates without a confidence interval. "
                   "Gateway attribution compares qualified identity and token outcomes without a confidence interval. "
-                  "Gateway policy acceptance compares qualified observations under matching declarations without timing inference. "
-                  "First-answer time is also compared separately for requests with zero and with any reported cached prompt tokens; "
-                  "requests without usable cache evidence are counted as unknown.",
+                  "Gateway policy acceptance compares qualified observations under matching declarations without timing inference.",
     }
     for target in targets or [{"name": "unknown"}]:
         name = target["name"]
@@ -2830,6 +2832,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                         if initial_uncertainty:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                         row["reason"] = " ".join(warning["message"] for warning in warnings)
+                    # Comparable but variable samples retain their computed interval.
+                    if split and row["status"] == "inconclusive" and (warnings or "worsening_interval_95" not in row):
+                        row["change_withheld"] = True
+                        for field in ("observed_delta", "observed_change", "worsening", "worsening_interval_95"):
+                            row.pop(field, None)
                     row["warnings"] = warnings
                     row.update(check=check, scenario=scenario,
                                output_work={"current": current_output, "baseline": old_output},
@@ -3005,6 +3012,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     comparison["status"] = overall_status(baseline_checks)
     comparison["comparability"] = states.worst_baseline_comparability([
         entry["comparability"] for entry in comparison["targets"]])
+    if any(row["metric"] in _CACHE_SPLIT_METRICS for entry in comparison["targets"] for row in entry["comparisons"]):
+        comparison["method"] += (" First-answer time is also compared separately for requests with zero and with any "
+                                 "reported cached prompt tokens; requests without usable cache evidence are counted as unknown.")
     result.baseline = comparison
     interrupted = {(item["target"], item["id"]) for item in
                    result.observations.get("resources", {}).get("memory_interrupted_checks", [])}
@@ -3468,6 +3478,8 @@ def _summary_signed(value: float) -> str:
 
 
 def _summary_change(row: dict[str, Any]) -> str:
+    if row.get("change_withheld"):
+        return "Not comparable"
     change = row.get("observed_change")
     if isinstance(change, (int, float)) and math.isfinite(change):
         unit = " percentage points" if row.get("change_unit") == "percentage_points" else "%"
