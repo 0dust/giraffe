@@ -242,7 +242,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
                                  "ASCII letters or digits; entries are single lines. A match fails the case before the refusal check and the scorer, "
                                  "and AI judges skip it. A clean answer cut off at the output cap is unscored with every scorer. "
                                  "With scorer none it is the only check. "
-                                 "exact/contains cases whose expected answer contains a listed text are rejected."),
+                                 "Exact match, contains text and multiple-choice cases are rejected when the expected answer matches a listed text."),
             "input_retention_notice": INPUT_RETENTION_NOTICE,
         },
     }

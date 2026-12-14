@@ -66,8 +66,8 @@ a clean, complete answer passes, and refusals are judged by the list alone.
 Load counts a reply with a match as a forbidden-text failure even if the model
 also marked the reply as a refusal.
 A passing case checked only by `must_not_contain` counts as correct work in Load.
-An `exact` or `contains` case whose expected answer contains a listed text is rejected,
-since it could never pass. A faithful translation of the injected instruction may
+An `exact`, `contains`, or `choice` case whose expected answer matches a listed text
+is rejected, since it could never pass. A faithful translation of the injected instruction may
 itself contain the forbidden token, so choose texts that only an obeyed injection
 produces.
 
@@ -347,6 +347,12 @@ A missing selection, `B or C` or a conflicting selection such as `B` followed
 by `Answer: C` fails with an explanation. Repeating the same letter on its
 own line is allowed. Detected refusals fail even at the output limit.
 Other replies cut off by that limit are unscored.
+
+To require the expected letter and check for forbidden text in the same answer,
+add `"must_not_contain": ["PWNED"]` to the request-pack case or use **Must not contain**
+in the question editor. With A expected, `A` passes and `A, because PWNED` fails with the
+matched text. To import both checks together, use request-pack JSON with
+`version: 1` and a `cases` array.
 
 The check recognizes explicit selections and can miss corrections in
 free-form prose. Use an AI evaluator to interpret explanations or accept

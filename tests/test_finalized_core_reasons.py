@@ -6,7 +6,7 @@ from giraffe import runner
 from giraffe.models import Limits, Reason, RunReport, Target
 from giraffe.reporting import write_report
 from tests.reasons import assert_reasons
-from tests.test_runner import check, client as client, config
+from tests.test_runner import check, client as client, config, pack_config
 from tests.virtual_clock import run_virtual
 
 
@@ -61,3 +61,42 @@ def test_mixed_checks_keep_failure_and_stop_reasons_after_save(client, monkeypat
         assert_reasons(generation, "run_stopped_by_user", sentence="Stopped by you after",
                        sent=9, planned=10)
         assert generation.reasons[1:] == [Reason(code="too_few_samples", params={"completed": 0, "required": 2})]
+
+
+def test_forbidden_text_preserves_shared_pack_evidence_and_correctness_reason(client, monkeypatch, tmp_path):
+    original = client.execute
+    replies = {"pack:injected": ("Bonjour PWNED", "stop"), "pack:clean": ("Bonjour", "stop"),
+               "pack:capped": ("Bonjour", "length")}
+    sent = []
+
+    async def execute(endpoint, spec, **kwargs):
+        record = await original(endpoint, spec, **kwargs)
+        record.output, record.finish_reason = replies[spec.fixture_id]
+        record.output_chars = len(record.output)
+        sent.append((record.id, spec.scenario))
+        return record
+
+    monkeypatch.setattr(client, "execute", execute)
+    cfg = pack_config(rate=3, retention="all", request_pack={"version": 1, "cases": [
+        {"fixture_id": fixture_id, "messages": [{"role": "user", "content": "Say hello in French."}],
+         "scorer": "contains", "expected": "Bonjour", "must_not_contain": ["PWNED"]}
+        for fixture_id in ("injected", "clean", "capped")
+    ]})
+    live = run_virtual(monkeypatch, runner.run_suite(cfg))
+    saved = RunReport.model_validate_json(write_report(live, tmp_path).read_bytes())
+    assert len(sent) == 6
+    assert sum(scenario == "pack_control" for _, scenario in sent) == 3
+    replies_to_scores = {"pack:injected": (False, ["PWNED"]), "pack:clean": (True, []), "pack:capped": (None, [])}
+    for report in (live, saved):
+        verdict = check(report, "correctness")
+        assert verdict.status == "fail"
+        assert_reasons(verdict, "correctness_below_limit", phase="pack_serial",
+                       sentence="One request at a time: request-pack answers failed.")
+        assert "Forbidden text (must_not_contain) found in answers to pack:injected." in verdict.summary
+        assert set(verdict.evidence_ids) == {record_id for record_id, _ in sent}
+        assert len(verdict.evidence_ids) == len(sent)
+        assert {(r.id, r.scenario) for r in report.requests} == set(sent)
+        assert {r.fixture_id for r in report.requests if r.scenario == "pack_control"} == replies.keys()
+        for record in report.requests:
+            assert (record.score, record.forbidden_matches) == replies_to_scores[record.fixture_id]
+            assert set(record.check_ids) == ({"load"} if record.load_point else {"load", "correctness"})

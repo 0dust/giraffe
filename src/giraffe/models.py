@@ -1471,8 +1471,8 @@ ForbiddenTexts = Annotated[
 
 
 def validate_forbidden_texts(scorer: str, expected: Any, must_not_contain: list[str] | None) -> None:
-    """Reject an exact/contains case whose own expected answer contains a forbidden text: it could never pass."""
-    if must_not_contain is None or scorer not in {"exact", "contains"} or not isinstance(expected, str):
+    """Reject a case whose required text or choice is itself forbidden."""
+    if must_not_contain is None or scorer not in {"exact", "contains", "choice"} or not isinstance(expected, str):
         return
     from giraffe.fixtures import forbidden_matches
 

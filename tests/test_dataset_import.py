@@ -151,6 +151,25 @@ def test_choice_import_roundtrips_through_saved_questions(text, format):
     assert saved["request_pack"] == imported["request_pack"]
 
 
+def test_request_pack_import_validates_forbidden_text_with_choice():
+    case = {"fixture_id": "item", "messages": [{"role": "user", "content": "Pick one"}],
+            "scorer": "choice", "expected": " a ", "must_not_contain": ["PWNED"]}
+
+    def preview():
+        return preview_dataset(json.dumps({"version": 1, "cases": [case]}), "json")
+
+    result = preview()
+    assert not result["errors"]
+    imported, = result["request_pack"]["cases"]
+    assert (imported["scorer"], imported["expected"], imported["must_not_contain"]) == ("choice", "A", ["PWNED"])
+
+    case["must_not_contain"] = ["a"]
+    result = preview()
+    assert result["request_pack"] is None
+    error, = result["errors"]
+    assert error["row"] == 1 and "this case can never pass" in error["message"]
+
+
 @pytest.mark.parametrize("text,format", [
     ("q,key\nx,A\ny,private-answer", "csv"),
     ('[{"q":"x","key":"A"},{"q":"y","key":"private-answer"}]', "json"),

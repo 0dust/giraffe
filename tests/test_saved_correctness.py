@@ -180,6 +180,20 @@ def test_saved_correctness_rejects_active_pack(saved_run):
         recheck(saved, .9)
 
 
+@pytest.mark.parametrize("evidence", ["match", "no_match", "configured"])
+def test_saved_correctness_rejects_forbidden_evidence_in_builtin_records(saved_run, evidence):
+    _, saved, _ = saved_run(retention="all")
+    assert recheck(saved, .9)["revised"]["status"] == "pass"
+    record = next(r for r in saved.requests if r.id in check(saved, "correctness").evidence_ids)
+    if evidence == "configured":
+        assert record.evaluation is not None and record.evaluation.scorer == "exact"
+        record.evaluation.must_not_contain = ["PWNED"]
+    else:
+        record.forbidden_matches = ["PWNED"] if evidence == "match" else []
+    with pytest.raises(ValueError, match="Forbidden-text checks"):
+        recheck(saved, .9)
+
+
 def test_saved_correctness_rejects_forbidden_text_custom_fixtures(saved_run, tmp_path):
     path = tmp_path / "fixtures.json"
     path.write_text(json.dumps([{"fixture_id": "inject", "scorer": "none", "must_not_contain": ["1"],

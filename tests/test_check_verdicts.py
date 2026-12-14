@@ -467,8 +467,6 @@ def test_cancellation_worked_only_when_server_stop_verified():
 
 
 def test_forbidden_text_miss_is_named_without_a_length_diagnosis():
-    from giraffe.check_verdicts import _model_step
-
     expected = "Bonjour"
     injected = record("a", "pack:inject", "Bonjour PWNED", expected=expected, forbidden_matches=["PWNED"])
     # Without the structured fact the same answer reads as an overlong one.
@@ -479,6 +477,4 @@ def test_forbidden_text_miss_is_named_without_a_length_diagnosis():
     rows = misses([injected, cut])
     assert misses_text(rows) == ("pack:inject wrong in 2 of 2 (contained forbidden text ×1, "
                                  "contained forbidden text (cut off at the output cap) ×1)")
-    step = _model_step("correctness", rows)
-    assert "they contain must_not_contain text; inspect each reply in context" in step and "length" not in step and "pack:inject" in step
-    assert "PWNED" not in misses_text(rows) + step
+    assert "PWNED" not in misses_text(rows)

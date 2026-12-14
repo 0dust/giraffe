@@ -500,6 +500,7 @@ async def test_executed_pack_keeps_payload_and_criteria_changes_incomparable(mon
     ({"must_not_contain": "PWNED"}, "list"),
     ({"scorer": "contains", "expected": "Bonjour PWNED", "must_not_contain": ["pwned"]}, "can never pass"),
     ({"expected": "A", "must_not_contain": ["a"]}, "can never pass"),
+    ({"scorer": "choice", "expected": " a ", "must_not_contain": ["A"]}, "can never pass"),
 ])
 def test_must_not_contain_case_contract(updates, match):
     with pytest.raises(ValidationError, match=match):

@@ -29,6 +29,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
+from .fixtures import custom_fixture_checks_active
 from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import dispatched_count, request_outcome
@@ -608,7 +609,11 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             setting_reason("Fixture pack identity differs.", "fixture_pack_unknown", side=side)
     for label, config, pack in (("Current", current_config, current_pack),
                                 ("Baseline", old_config, old_pack)):
-        if config.get("custom_fixtures") and "correctness" in config.get("checks", []):
+        multi_user = config.get("multi_user")
+        conversations = isinstance(multi_user, dict) and multi_user.get("conversations") is not None
+        if config.get("custom_fixtures") and custom_fixture_checks_active(
+            config.get("checks", []), conversations=conversations,
+        ):
             if not isinstance(pack, dict) or not any(
                 pack.get(key) for key in ("sha256", "custom_sha256", "hash", "content_hash")
             ):

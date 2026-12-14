@@ -2101,8 +2101,7 @@ def _verdict_summary(check, config, records, budget, engine=None):
         }.get("serving" if check.id == "access" and check.status == "inconclusive" and not any(
             r.status == "failed" and r.http_status is None for r in records) else check.id,
               "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
-    if (forbidden and not only_forbidden and check.status == "fail" and remedy.strip()
-            and "must_not_contain text" not in remedy):  # answer_remedy may already name them
+    if forbidden and not only_forbidden and check.status == "fail" and remedy.strip():
         remedy = remedy.rstrip(".") + "; also " + forbidden_step(forbidden_fixtures(forbidden))
     return (summary.rstrip(".") + ". To conclude, " + remedy[:1].lower() + remedy[1:].rstrip(".") + "."
             if remedy.strip() else summary)

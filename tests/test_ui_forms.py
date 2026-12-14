@@ -1005,10 +1005,12 @@ assert.doesNotMatch(previewMarkup,/Known selected-check subtotal/);
 assert.equal((previewMarkup.match(/warmed workload/g)||[]).length,1);
 assert.match(previewMarkup,/Other selected checks/);
 // must_not_contain from pack_preview shows in the case details; none+list reads as an answer check.
-const forbiddenCases=[{fixture_id:'only',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null,must_not_contain:['PWNED','<b>']},{fixture_id:'plain',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null}];
+const choiceCase={fixture_id:'choice',scorer:'choice',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null,must_not_contain:['PWNED']};
+const forbiddenCases=[choiceCase,{fixture_id:'only',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null,must_not_contain:['PWNED','<b>']},{fixture_id:'plain',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null}];
 state.requestPreview={...state.requestPreview,data:{...state.requestPreview.data,cases:forbiddenCases}};
 renderRequestPreview();const forbiddenMarkup=nodes['#request-pack-preview'].innerHTML;
-assert(forbiddenMarkup.includes('weight 1 · Must not contain only</p>'));assert(forbiddenMarkup.includes('weight 1 · none</p>'));
+assert(forbiddenMarkup.includes('weight 1 · Must not contain only</p>'));assert(forbiddenMarkup.includes('weight 1 · No answer check</p>'));
+assert(forbiddenMarkup.includes('weight 1 · Multiple choice</p>'));
 assert(forbiddenMarkup.includes('&quot;must_not_contain&quot;: ['));assert(forbiddenMarkup.includes('&quot;PWNED&quot;'));assert(forbiddenMarkup.includes('&quot;&lt;b&gt;&quot;'));assert(!forbiddenMarkup.includes('<b>'));
 
 })()
@@ -1181,7 +1183,7 @@ const unscored=changeDatasetScorer(judged,'none');assert(!Object.hasOwn(unscored
 values.set('example_scorer','judge');values.set('example_expected','No value');values.set('example_rubric',' Require absence ');
 const edited=datasetCaseFromValues(original,values);assert.equal(edited.expected,'No value');assert.equal(edited.rubric,'Require absence');assert(!Object.hasOwn(edited,'schema'));assert.deepEqual(edited.messages,original.messages);assert.equal(original.expected,null);
 values.set('example_must_not_contain','PWNED\n\n  hacked \n');const forbidding=datasetCaseFromValues(original,values);assert.deepEqual(forbidding.must_not_contain,['PWNED','  hacked ']);
-for(const scorer of ['none','exact','json'])assert.deepEqual(changeDatasetScorer(forbidding,scorer).must_not_contain,['PWNED','  hacked ']);
+for(const scorer of ['none','exact','json','choice'])assert.deepEqual(changeDatasetScorer(forbidding,scorer).must_not_contain,['PWNED','  hacked ']);
 values.set('example_must_not_contain',' \n');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
 values.delete('example_must_not_contain');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
 const spaced={...forbidding,must_not_contain:['  PWNED ','\uFEFF','stay away']};
@@ -1207,6 +1209,20 @@ openSetupWorkspace=view=>{state.setupWorkspace||={};state.setupWorkspace.view=vi
 const pack={version:1,cases:[{fixture_id:'one',messages:[{role:'user',content:'<question>'}],scorer:'judge',expected:'<answer>',weight:1}]};
 changeRequestSource('request_pack');assert.equal(state.config.request_source,'request_pack');assert.equal(state.config.request_pack,null);assert(!nodes['#request-pack-file'].clicked);
 let markup=renderRequestSource(state.config);assert.match(markup,/My questions/);assert.match(markup,/data-action="manage-questions"/);assert.doesNotMatch(markup,/Add your first question|Enter a question and its expected answer, or use the sample questions to get started/);assert(!markup.includes('dataset-bulk-scorer'));
+const choice={...pack.cases[0],scorer:'choice',expected:'A',must_not_contain:['PWNED','<b>']};
+const choicePreview=renderDatasetImportTable({request_pack:{cases:[choice]}});
+assert.match(choicePreview,/Multiple choice/);assert.match(choicePreview,/Must not contain/);
+assert.match(choicePreview,/PWNED/);assert.match(choicePreview,/&lt;b&gt;/);assert(!choicePreview.includes('<b>'));
+state.config.request_pack={version:1,cases:[choice]};
+for(const id of ['example-expected-label','example-rubric-label','example-schema-label','example-expected-hint'])nodes['#'+id]={hidden:false,textContent:''};
+nodes['#dataset-example-form']={elements:{example_scorer:{value:'choice'},example_expected:{value:'A'}}};
+openExampleEditor(0);
+markup=nodes['#question-workspace-body'].innerHTML;
+assert(markup.includes('value="choice" selected>Multiple choice</option>'));
+assert.match(markup,/name="example_must_not_contain"/);assert.match(markup,/PWNED/);
+assert.match(markup,/one letter/);assert.match(markup,/ASCII letters and digits/);
+assert(!nodes['#example-expected-label'].hidden);
+openQuestionManager();state.config.request_pack=null;
 const calls=[];api=async(path,options)=>{calls.push({path,body:JSON.parse(options.body)});if(path==='/api/datasets/preview')return {columns:[],preview_rows:pack.cases,request_pack:pack,errors:[],needs_mapping:false};if(path==='/api/config/draft')return {config:JSON.parse(options.body)};throw Error('Unexpected endpoint');};
 await importRequestPack({name:'examples.json',size:20,text:async()=>JSON.stringify(pack)});
 assert.equal(state.config.request_pack,null);assert.equal(calls.length,1);assert.equal(calls[0].path,'/api/datasets/preview');assert.equal(state.setupWorkspace.view,'question-import');
@@ -1327,6 +1343,11 @@ html=renderEvaluationEvidence(record,{});assert.match(html,/Must not contain onl
 record.evaluation={messages:[],scorer:'contains',expected:'Bonjour',expected_provided:true,must_not_contain:['PWNED']};record.output='Bonjour PWNED';
 html=renderEvaluationEvidence(record,{});assert.match(html,/Contains text/);assert.match(html,/Expected answer/);assert.match(html,/Found in the answer/);
 html=runView.requestAnswerDifference(record);assert.equal(html,'<span class="answer-difference"><span><strong>Forbidden text found:</strong> &quot;PWNED&quot;</span></span>');
+record.evaluation={messages:[],scorer:'choice',expected:'A',expected_provided:true,must_not_contain:['PWNED']};record.output='A + PWNED';
+html=renderEvaluationEvidence(record,{});assert.match(html,/Multiple choice/);assert.match(html,/Found in the answer/);
+assert.match(runView.requestAnswerDifference(record),/Forbidden text found:.*PWNED/);
+record.forbidden_matches=[];record.output='A';
+assert.doesNotMatch(renderEvaluationEvidence(record,{}),/Found in the answer/);
 delete record.forbidden_matches;assert.match(runView.requestAnswerDifference(record),/Expected:/);
 assert.equal(answerCheckLabel({scorer:'none',must_not_contain:['x']}),'Must not contain only');assert.equal(answerCheckLabel({scorer:'none'}),'No answer check');assert.equal(answerCheckLabel({scorer:'exact',must_not_contain:['x']}),'Exact match');
 const old={manifest:{config:{request_source:'request_pack',request_pack:{cases:[{fixture_id:'city',messages:[{role:'user',content:'Capital?'}],scorer:'exact',expected:'Paris'}]}}}};

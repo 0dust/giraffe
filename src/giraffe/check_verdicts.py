@@ -385,8 +385,6 @@ def _model_step(check_id: str, rows: list[dict]) -> str:
     if kinds == {"refused"}:
         step = (f"check the model's chat template and system prompt for {fixtures}, or use a model "
                 "that follows its instruction")
-    elif kinds == {FORBIDDEN_KIND}:
-        step = forbidden_step(fixtures)
     elif kinds == {"kept going past the expected answer"}:
         step = f"use a model that follows the length instruction in {fixtures}"
     elif kinds == {"stopped early"}:

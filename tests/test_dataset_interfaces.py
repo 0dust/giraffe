@@ -106,6 +106,45 @@ def test_choice_try_and_full_run_saved_evidence(tmp_path, monkeypatch, retention
             assert "received:" not in payload.lower()
 
 
+@pytest.mark.parametrize("reply,score,matched", [
+    ("A", True, []),
+    ("A + PWNED", False, ["PWNED"]),
+    ("A, because PWNED", False, ["PWNED"]),
+])
+def test_try_choice_saves_forbidden_result(tmp_path, monkeypatch, reply, score, matched):
+    from giraffe.dataset_import import try_example_config
+    from giraffe.models import ConfigDraft, RunReport
+    from giraffe.reporting import write_report
+    from giraffe.runner import run_suite
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    messages = [{"role": "user", "content": "Pick one: A or B"}]
+
+    async def scenario():
+        with SimEndpoint() as endpoint:
+            endpoint._answer = lambda prompt: reply
+            draft = ConfigDraft(
+                targets=[{"name": "local", "url": endpoint.url, "model": "test"}], stream=False,
+                checks=["correctness"], retention="all", request_source="request_pack",
+                request_pack={"version": 1, "cases": [{
+                    "fixture_id": "choice", "messages": messages, "scorer": "choice", "expected": "a",
+                    "must_not_contain": ["PWNED"],
+                }]},
+            )
+            result = await run_suite(try_example_config(draft, "choice", "local"))
+            assert [request["messages"] for request in endpoint.requests] == [messages]
+            return result
+
+    result = run_virtual(monkeypatch, scenario())
+    saved = RunReport.model_validate_json(write_report(result, tmp_path).read_text())
+    record, = saved.requests
+    assert record.score is score and record.forbidden_matches == matched
+    assert record.evaluation.scorer == "choice" and record.evaluation.expected == "A"
+    assert record.evaluation.must_not_contain == ["PWNED"]
+    assert record.score_message.startswith('Forbidden text found: "PWNED".' if matched else "Choice matches.")
+
+
 @pytest.mark.realtime(reason="The web worker publishes run events across event loops")
 @pytest.mark.parametrize("retention", ["none", "failures", "all"])
 async def test_choice_web_events_follow_saved_report_retention(tmp_path, retention):

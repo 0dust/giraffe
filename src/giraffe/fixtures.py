@@ -14,6 +14,7 @@ import os
 import re
 import unicodedata
 from collections import Counter, deque
+from collections.abc import Iterable
 from pathlib import Path
 from string import ascii_letters, digits
 from typing import Any
@@ -1180,12 +1181,16 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         from giraffe.tool_checks import default_tool_fixture
         fixture = default_tool_fixture()
         expectation = ToolExpectation(tools=fixture.tools, expected_calls=fixture.expected_calls)
-    record = record.model_copy(update={"choice_diagnostic": None, "evaluation": EvaluationEvidence(
-        messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
-        expected_provided=spec.expected_provided or spec.expected is not None,
-        rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
-        must_not_contain=spec.must_not_contain,
-    ).model_copy(deep=True)})
+    record = record.model_copy(update={
+        "choice_diagnostic": None,
+        "forbidden_matches": None,
+        "evaluation": EvaluationEvidence(
+            messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
+            expected_provided=spec.expected_provided or spec.expected is not None,
+            rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
+            must_not_contain=spec.must_not_contain,
+        ).model_copy(deep=True),
+    })
     answer, stripped, unclosed = final_answer(record.output)
     if stripped:
         record = record.model_copy(update={"reasoning_stripped": True})
@@ -1307,16 +1312,17 @@ def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tu
                              finish_reason=record.finish_reason, output_tokens=tokens), None
 
 
-def custom_fixtures_used(config: RunConfig) -> bool:
-    """Whether a selected workload sends the custom fixture file's requests; its hash and validation follow this.
+def custom_fixture_checks_active(checks: Iterable[str], *, conversations: bool) -> bool:
+    """Whether the selected checks use custom fixtures if a file is configured."""
+    selected = set(checks)
+    return bool(selected & {"correctness", "scale_down", "load"}) or ("multi_user" in selected and not conversations)
 
-    Correctness, scale-down and Load always use the file. Multi-user uses it only for shaped traffic,
-    never for fixed conversations.
-    """
-    checks = set(config.checks)
-    return bool(config.custom_fixtures) and bool(
-        checks & {"correctness", "scale_down", "load"}
-        or ("multi_user" in checks and config.multi_user is not None and not config.multi_user.conversations))
+
+def custom_fixtures_used(config: RunConfig) -> bool:
+    """Whether the run sends the custom fixture file's requests."""
+    return bool(config.custom_fixtures) and custom_fixture_checks_active(
+        config.checks, conversations=bool(config.multi_user and config.multi_user.conversations),
+    )
 
 
 def load_custom_fixtures(path: str) -> list[RequestSpec]:
