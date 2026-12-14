@@ -26,7 +26,8 @@ from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SI
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
                    MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
                     MAX_FORBIDDEN_TEXTS, MAX_FORBIDDEN_TEXT_CHARS,
-                    MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS, MAX_METRICS_LABEL_CHARS)
+                    MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS, MAX_METRICS_LABEL_CHARS,
+                    MAX_SERVER_MESSAGE_CHARS)
 
 
 Status = Literal["pass", "fail", "inconclusive", "skipped", "blocked"]
@@ -1630,8 +1631,16 @@ class JudgeVote(PersistedModel):
     verdict: StrictBool | None = None
     status: Literal["completed", "error"]
     error_category: str | None = None
+    http_status: int | None = Field(default=None, description="HTTP status of an http_error vote.")
     reason: str | None = None
     observed_model: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_status(self, handler):
+        result = handler(self)
+        if self.http_status is None:
+            result.pop("http_status", None)
+        return result
 
 
 class RequestJudgement(PersistedModel):
@@ -2500,6 +2509,15 @@ class RequestRecord(PersistedModel):
         except ValidationError:
             return None
 
+    @field_validator("server_message", mode="wrap")
+    @classmethod
+    def optional_server_message(cls, value, handler):
+        try:
+            return handler(value)
+        except ValidationError:
+            # An invalid optional excerpt must not discard the request's measurements.
+            return None
+
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
@@ -2507,7 +2525,7 @@ class RequestRecord(PersistedModel):
             result.pop("response_warnings", None)
         for name in ("prefill", "identity", "gateway_evidence", "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "forbidden_matches", "choice_diagnostic", "error_code", "exception_class"):
+                     "forbidden_matches", "choice_diagnostic", "error_code", "exception_class", "server_message"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2552,6 +2570,11 @@ class RequestRecord(PersistedModel):
     # sentence states one.
     error_code: str | None = None
     exception_class: str | None = None
+    server_message: str | None = Field(
+        default=None,
+        max_length=MAX_SERVER_MESSAGE_CHARS,
+        description="Sanitized excerpt of a non-2xx response body, omitted when retention is none.",
+    )
     request_timeout_seconds: float | None = None
     deadline_source: Literal["run", "check", "load"] = "run"
     timeout_check: str | None = None

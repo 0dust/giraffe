@@ -1284,6 +1284,14 @@ Reports, UI job metadata, baseline diffs and reproduction exports keep secret
 reference names, not resolved secret values. Redactions are visible. Supply omitted
 credentials/settings manually when reproducing a run.
 
+When a server returns an HTTP error, failed run summaries can show a short
+excerpt under **Server said**. Response retention controls whether the excerpt
+appears in the terminal, run UI, saved report and HTML export. Use
+`--retention none` or `retention: none` to suppress it for the run. Excerpts
+can contain prompts or other private values echoed by the server, so review
+saved reports and HTML before sharing them. A standalone connection test in
+Setup can display the excerpt temporarily beside its diagnostic.
+
 ## Token probability consistency
 
 To score a supplied continuation instead of generated tokens, see

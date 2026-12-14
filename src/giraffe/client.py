@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import codecs
+import html
+import io
 import json
 import hashlib
 from contextlib import aclosing, asynccontextmanager
@@ -18,15 +21,18 @@ import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+import unicodedata
 
 import httpx
 from pydantic import ValidationError
 
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
+from .deployment import REDACTED, sanitize
 from .caps import (
-    MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
+    MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
+    MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
 from giraffe.models import PrefillEvidence, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
@@ -52,6 +58,18 @@ _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
+_SERVER_MESSAGE_SCAN_CHARS = 8192
+_SERVER_MESSAGE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_NON_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
+# Masked or labelled keys that gateways echo (LiteLLM "API Key = sk-...wxyz, Key Hash (Token)=<hex>").
+# A value of 8+ characters: "Invalid api key: please check" and "Token: expired" stay readable.
+_LABELLED_KEY = re.compile(r"(?i)(?:api[-_ ]?key|key[-_ ]?hash|token)(?:\s*\(token\))?\s*[=:]\s*[^\s,;]{8,}")
+_LABELLED_AUTH = re.compile(r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*\w+\s+[^\s,;]+")
+_LABELLED_COOKIE = re.compile(r"(?i)\b(?:set-)?cookie\s*[:=]\s*[^;\s=]+=.*")
+_EMBEDDED_JSON = re.compile(r'[\[{]\s*["\[{]')
+_SSE_LINE = re.compile(r"^(?:(?:data|event|id|retry)[^\S\r\n]*)?:", re.MULTILINE)
+_PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
 @dataclass(frozen=True)
@@ -134,6 +152,147 @@ def _headers(target: Target) -> dict[str, str]:
             raise error
         headers[header] = value
     return headers
+
+
+def _credential_values(target: Target, headers: httpx.Headers) -> list[str]:
+    """Find credential values on the sent request, including HTTPX-added cookies."""
+    values = set()
+    for name in {"authorization", "proxy-authorization", *target.headers_env}:
+        for value in headers.get_list(name):
+            values.add(value.strip())
+            parts = value.split(None, 1)
+            if len(parts) == 2:
+                scheme, token = parts
+                values.add(token)
+                if name.lower() in {"authorization", "proxy-authorization"} and scheme.lower() == "basic":
+                    try:
+                        decoded = base64.b64decode(token, validate=True).decode("utf-8")
+                    except ValueError:
+                        continue
+                    username, _, password = decoded.partition(":")
+                    values.update((decoded, username, password))
+    for cookie in headers.get_list("cookie"):
+        values.add(cookie)
+        for entry in cookie.split(";"):
+            name, separator, value = entry.strip().partition("=")
+            if separator and name:
+                values.update((entry.strip(), value.strip().strip('"')))
+    values.discard("")
+    return list(values | {quote(value, safe="") for value in values})
+
+
+def _json_error_message(value: Any) -> str | None:
+    """Only documented message fields; never request echoes such as FastAPI ``input``/``ctx``/``loc``."""
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        value = value[0]  # Gemini wraps its error object in a list
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return None
+    error, detail, message = value.get("error"), value.get("detail"), value.get("message")
+    candidates = [error.get("message") if isinstance(error, dict) else None,
+                  # NestJS/Spring: "error" is the status phrase, "message" the reason.
+                  message if isinstance(error, str) else None, error, detail,
+                  "; ".join(item["msg"] for item in detail if isinstance(item, dict) and isinstance(item.get("msg"), str))
+                  if isinstance(detail, list) else None, message]
+    return next((item for item in candidates if isinstance(item, str) and item.strip()), None)
+
+
+def _json_message(text: str) -> str | None:
+    try:
+        return _json_error_message(json.loads(text))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _sse_error_message(text: str) -> str | None:
+    data = []
+    with io.StringIO(text, newline=None) as lines:
+        for line in lines:
+            line = line.removesuffix("\n")
+            if not line and data:
+                break
+            field, _, value = line.partition(":")
+            if field == "data":
+                data.append(value.removeprefix(" "))
+    return _json_message("\n".join(data)) if data else None
+
+
+def _single_line(message: str) -> str:
+    if not message.isascii():
+        message = _SURROGATE.sub("\ufffd", message)
+        message = "".join(char for char in message if unicodedata.category(char) != "Cf")
+    return " ".join(_SERVER_MESSAGE_CONTROL.sub(" ", message).split(None, _SERVER_MESSAGE_SCAN_CHARS))
+
+
+def _canonical_percent_escapes(text: str) -> str:
+    return _PERCENT_ESCAPE.sub(lambda match: match[0].upper(), text)
+
+
+def _redact_credential_echoes(message: str, secrets: Iterable[str]) -> str | None:
+    values = {_canonical_percent_escapes(_single_line(secret)) for secret in secrets}
+    values.discard("")
+    longest = max(map(len, values), default=0)
+    if longest > _SERVER_MESSAGE_SCAN_CHARS:
+        return None
+    # Keep lookahead for any credential that starts before the scan limit.
+    # Never cut one in half and then try to match its original value.
+    scan = _SERVER_MESSAGE_SCAN_CHARS
+    canonical = _canonical_percent_escapes(message[:scan + longest])
+    spans = []
+    for value in values:
+        start = canonical.find(value)
+        while 0 <= start < scan:
+            spans.append((start, start + len(value)))
+            start = canonical.find(value, start + 1)
+    parts = []
+    end = 0
+    for start, stop in sorted(spans):
+        if start >= end:
+            parts.extend((message[end:start], REDACTED))
+        end = max(end, stop)
+    parts.append(message[end:scan])
+    return "".join(parts)
+
+
+def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = ()) -> str | None:
+    """A one-line, credential-redacted excerpt of a non-2xx response's own error message, or None."""
+    media_type = (content_type or "").partition(";")[0].strip().lower()
+    is_json = media_type == "application/json" or media_type.endswith("+json")
+    if not is_json and media_type not in {"", "text/plain", "text/html", "text/event-stream"}:
+        return None
+    try:
+        text = body.decode("utf-8-sig").strip(" \t\r\n")
+    except UnicodeDecodeError:
+        return None
+    if media_type == "text/event-stream" or _SSE_LINE.search(text):
+        message = _sse_error_message(text)
+    elif is_json or text[:1] in {"{", "[", '"'}:
+        # A JSON-looking body is never shown as plain text, even when it does not parse.
+        message = _json_message(text)
+    elif media_type == "text/html" or (media_type in {"", "text/plain"} and text.startswith("<")):
+        title = _HTML_TITLE.search(text, 0, _SERVER_MESSAGE_SCAN_CHARS)
+        message = html.unescape(title[1]) if title else None
+    elif (media_type in {"", "text/plain"} and not _NON_TEXT_CONTROL.search(text)
+          and not _EMBEDDED_JSON.search(text)):
+        message = text
+    else:
+        return None
+    if message is None:
+        return None
+    message = _redact_credential_echoes(_single_line(message), secrets)
+    if message is None:
+        return None
+    message = _LABELLED_AUTH.sub(REDACTED, message)
+    message = _LABELLED_COOKIE.sub(REDACTED, message)
+    message = sanitize(_LABELLED_KEY.sub(REDACTED, message))
+    if len(message) > MAX_SERVER_MESSAGE_CHARS:
+        cut = MAX_SERVER_MESSAGE_CHARS - 1
+        # Never leave a partial marker that reads like server text.
+        cut = next((match.start() for match in re.finditer(re.escape(REDACTED), message)
+                    if match.start() < cut < match.end()), cut)
+        message = message[:cut].rstrip() + "…"
+    return message or None
 
 
 async def _limited_body(response: httpx.Response, *, on_read=None, on_body=None) -> bytes:
@@ -1367,6 +1526,13 @@ class LLMClient:
                     observe_attribution()
                     if not 200 <= response.status_code < 300:
                         error_body = await _limited_body(response, on_body=body_received)
+                        if spec.identity is None and spec.scenario != "judging" and not probing:
+                            secrets = _credential_values(self.target, request.headers)
+                            # An unauthenticated denial may still echo a credential
+                            # from the server's own state.
+                            if secrets or response.status_code not in {401, 403}:
+                                record.server_message = server_error_message(
+                                    error_body, response.headers.get("content-type"), secrets=secrets)
                         if access_probe and response.status_code in (401, 403):
                             custom_header = self.config.gateway_access.auth_header
                             anonymous = (selected_headers.keys() == {"Accept"}
@@ -1393,7 +1559,7 @@ class LLMClient:
                                     record.workload["rejected_request_option"] = rejected_option
                                 if other_field_named:
                                     record.workload["rejected_other_field"] = True
-                            # Keep only the classification, never arbitrary server error text.
+                            # Classify from the full body, independently of the display excerpt.
                             body = error_body.decode("utf-8", errors="replace").lower()
                             try:
                                 payload = json.loads(body)
@@ -1423,8 +1589,7 @@ class LLMClient:
                                 reason="Logprob request field rejected." if rejected else "HTTP request failed; logprob support unverified.",
                                 requested_top_logprobs=spec.workload["top_logprobs"])
                         if response.status_code in {400, 413, 422} and spec.scenario.startswith(("context", "prefix_")):
-                            # Classify only documented engine rejections (vLLM/SGLang, TGI, llama.cpp);
-                            # never retain arbitrary server error text or echoed request content.
+                            # Classify documented engine rejections from vLLM/SGLang, TGI and llama.cpp.
                             body = error_body.decode("utf-8", errors="replace").lower()
                             if any(term in body for term in (
                                     "context length", "context_length", "maximum context", "too many tokens",
