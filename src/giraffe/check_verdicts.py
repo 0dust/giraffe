@@ -591,22 +591,24 @@ def _engine_key(value: str) -> str:
     return "vllm" if value.startswith("vllm") else {"llama.cpp": "llamacpp"}.get(value, value)
 
 
-def server_engine(run, target) -> str | None:
-    """Serving engine where Giraffe knows it; never a guess.
-
-    A consistent declaration (metrics profile, deployment discovery, deployment runtime engine) first;
-    conflicting declarations name nothing. Then the placement probe, then the response build marker
-    Ollama sends (``fp_ollama``), which the client keeps in memory only.
-    """
+def target_engines(run, target) -> set[str]:
+    """Engine declarations, or known placement when no declaration exists."""
     deployment = target.deployment
     declared = {_engine_key(value) for value in (target.metrics_profile, deployment.discovery,
                                                  deployment.runtime.get("engine"))
                 if isinstance(value, str) and value.lower() not in {"unknown", "none"}}
     if declared:
-        return next(iter(declared)) if len(declared) == 1 else None
+        return declared
     placement = (run.observations.get(target.name, {}).get("deployment") or {}).get("model_placement") or {}
-    if placement.get("runtime") in ENGINE_NAMES:
-        return placement["runtime"]
+    runtime = placement.get("runtime")
+    return {runtime} if runtime in ENGINE_NAMES else set()
+
+
+def server_engine(run, target) -> str | None:
+    """Prefer consistent declarations or placement, then Ollama's response marker."""
+    engines = target_engines(run, target)
+    if engines:
+        return next(iter(engines)) if len(engines) == 1 else None
     if any(r.target == target.name and r._system_fingerprint == "fp_ollama" for r in run.records):
         return "ollama"
     return None

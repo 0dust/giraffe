@@ -360,6 +360,7 @@ class _Run:
         for _ in range(pool_size):
             self.slots.put_nowait(None)
         self.records: list[RequestRecord] = []
+        self.ollama_targets: set[str] = set()
         self.timeout_watch = TimeoutWatch()
         self.record_sink = record_sink.get()
         self.stop_cause_sink = stop_cause_sink.get()

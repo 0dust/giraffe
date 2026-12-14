@@ -371,6 +371,7 @@ class _Scenario:
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": output},
                              "finish_reason": finish}],
                 **({} if endpoint.omit_usage else {"usage": usage}),
+                **endpoint.completion_metadata,
             })
             return
         yield _head(200, [("Content-Type", "text/event-stream"), ("Cache-Control", "no-cache"), ("Connection", "close")])
@@ -384,7 +385,7 @@ class _Scenario:
             }
             yield ("data", ("data: " + json.dumps(data) + "\n\n").encode())
 
-        yield from event({"role": "assistant"})
+        yield from event({"role": "assistant"}, **endpoint.initial_completion_metadata)
         continuous = payload.get("stream_options", {}).get("continuous_usage_stats", False)
         include_usage = payload.get("stream_options", {}).get("include_usage", False)
         for index, piece in enumerate(pieces, 1):
@@ -394,6 +395,8 @@ class _Scenario:
             yield from event({"content": piece}, **extra)
             yield ("wait", endpoint.chunk_delay)
         yield from event({}, finish, **({} if endpoint.omit_usage else {"usage": usage}))
+        if endpoint.completion_metadata:
+            yield from event({}, **({"choices": []} | endpoint.completion_metadata))
         if mode != "truncated":
             yield ("data", b"data: [DONE]\n\n")
 
@@ -410,9 +413,13 @@ class FakeEndpoint:
         service_slots: int | None = None,
         cached_tokens: int | None = None,
         omit_usage: bool = False,
+        completion_metadata: dict[str, Any] | None = None,
+        initial_completion_metadata: dict[str, Any] | None = None,
         response_delay=None,
     ):
         self.omit_usage = omit_usage
+        self.completion_metadata = completion_metadata or {}
+        self.initial_completion_metadata = initial_completion_metadata or {}
         self.cached_tokens = cached_tokens
         self.response_delay = response_delay
         self.mode = mode

@@ -648,6 +648,25 @@ rate uses total output usage divided by total request time and remains separate.
 Older request records without boundary counts cannot establish the corrected
 generation pace, while their saved timing and total usage remain readable.
 
+## Server prefill time on ordinary requests
+
+For supported llama.cpp responses, **Timing & transport details** in a run or
+its standalone HTML report shows **Server prefill time** from the server's
+`timings.prompt_ms` beside **Time to first answer**. The optional
+`requests[].prefill` JSON object records `source`, `scope`, `duration_ms`,
+`processed_tokens` (new) and `cached_tokens` (reused). A missing count is
+unknown. Zero means the server reported none.
+
+A baseline comparison shows separate timing changes for uniquely matched
+requests with equal new and cached token counts consistent with reported
+usage. The requests must share their payload, workload condition, timing
+method, routing bindings and relevant traffic at the same endpoint. Preflights
+and earlier or overlapping requests can affect the comparison. The traffic
+evidence covers Giraffe's client activity. It cannot establish simultaneous
+server execution or the value behind a saved credential reference. Missing or
+conflicting evidence can leave either timing comparison unavailable. These
+diagnostics do not change run acceptance or baseline verdicts.
+
 ## Workload settings and evidence
 
 | Setting | Behavior | Evidence and limitations |
