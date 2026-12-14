@@ -918,18 +918,22 @@ async def _restart(run: _Run, target: Target) -> bool:
                 await process.wait()
 
 
-_GPU_FAMILIES = {"memory", "utilization", "temperature", "throttling", "device_errors"}
-
-
 def _gpu_snapshot(snapshot):
-    samples = [s for s in snapshot.get("samples", []) if s["family"] in _GPU_FAMILIES]
-    families = {s["family"] for s in samples if not s["stale"]}
-    return {**snapshot, "samples": samples, "unavailable": sorted(set(_GPU_FAMILIES)-families)}
+    from giraffe.telemetry import GPU_FAMILIES, gpu_sample_usable
+
+    samples = [s for s in snapshot.get("samples", []) if s["family"] in GPU_FAMILIES]
+    families = {s["family"] for s in samples if gpu_sample_usable(s)}
+    # Clock-event rows are rolling counts kept outside samples; publishing them makes throttling available.
+    if snapshot.get("gpu_clock_counts"):
+        families.add("throttling")
+    return {**snapshot, "samples": samples, "unavailable": sorted(GPU_FAMILIES - families)}
 
 
 def _gpu_scraped(snapshot):
-    return snapshot.get("status") == "available" and any(
-        sample["family"] in _GPU_FAMILIES and not sample["stale"] for sample in snapshot.get("samples", []))
+    from giraffe.telemetry import gpu_sample_usable
+
+    return snapshot.get("status") == states.TELEMETRY_AVAILABLE and any(
+        gpu_sample_usable(sample) for sample in snapshot.get("samples", []))
 
 
 async def _metrics(run, target, phase):
@@ -1568,7 +1572,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 gpu_max_temperature_c=limits.gpu_max_temperature_c)
             window = observations.get("gpu_observation_window")
             metrics["observation_window"] = window
-            if window and not window["complete"] and status != "fail":
+            if window and not window["complete"] and status != "fail" and metrics["gpu_samples_seen"]:
                 status, summary = "inconclusive", ("GPU end scrape did not return fresh device samples; the observation window is incomplete."
                     if window.get("end_scrape_fresh") is False else "GPU observation window shorter than exporter refresh.")
                 why = [rc.reason("gpu_observation_window_incomplete", end_scrape_fresh=False,

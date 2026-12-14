@@ -190,7 +190,33 @@ export function markedAnswer(text,side,label,diff,{preview=false,spans=null}={})
   return `${preview&&side.more_before?'…':''}${html}${preview&&(side.more_after||side.end>until)?'…':''}`;
 }
 export function metric(label,value,detail=''){return `<div class="metric"><dt>${escape(label)}</dt><dd>${escape(value)}</dd>${detail?`<small>${escape(detail)}</small>`:''}</div>`;}
-export function renderGpuSnapshots(snapshots){return snapshots.map(snapshot=>`<div class="metric-table"><h3>${escape(human(snapshot.phase))} <span class="hint">${date(snapshot.collected_at)}</span></h3>${snapshot.reason?`<p class="hint" style="margin:12px 0">${escape(snapshot.reason)}</p>`:''}${snapshot.unavailable?.length?`<p class="hint" style="margin:12px 0">Unavailable: ${snapshot.unavailable.map(human).map(escape).join(', ')}</p>`:''}${snapshot.samples?.length?`<table><thead><tr><th>Metric</th><th>Value</th><th>Freshness</th></tr></thead><tbody>${snapshot.samples.map(s=>`<tr><td>${escape(s.name)}<small>${escape(s.labels)}</small></td><td class="mono">${number(s.value,3)}</td><td>${s.stale?'Stale':s.age_seconds==null?'Scrape only':`${number(s.age_seconds,1)}s old`}</td></tr>`).join('')}</tbody></table>`:''}</div>`).join('');}
+export function renderGpuSnapshots(snapshots) {
+  const row=(sample,value,freshness)=>{
+    const labels=Object.entries(sample.labels || {}).map(([key,val])=>`${key}=${val}`).join(' · ');
+    return `<tr><td>${escape(sample.name)}${labels?`<small>${escape(labels)}</small>`:''}</td><td class="mono">${escape(value)}</td><td>${escape(freshness)}</td></tr>`;
+  };
+  return snapshots.map(snapshot=>{
+    const phase=human(snapshot.phase);
+    const measurements=(snapshot.samples || []).map(sample=>row(sample,
+      sample.invalid_value?'Unavailable':[sample.value ?? '—',sample.unit].filter(part=>part!=null&&part!=='').join(' '),
+      sample.stale?'Stale':sample.age_seconds==null?'Scrape only':`${number(sample.age_seconds,1)} s old`));
+    const counts=(snapshot.gpu_clock_counts || []).map(sample=>{
+      const period=Number(sample.labels?.window_size_in_ms)/1000;
+      const window=Number.isFinite(period)&&period>0?` over ${number(period,3)} s`:'';
+      const source=sample.stale?'Stale · ':'';
+      return sample.labels?.clock_event
+        ?row(sample,sample.invalid_value?'Count unavailable':counted(sample.value,'sample'),`${source}Rolling count${window}`)
+        :row(sample,'Count unavailable',`${source}Exporter placeholder`);
+    });
+    const rows=[...measurements,...counts].join('');
+    return `<div class="metric-table" tabindex="0" role="region" aria-label="${escape(phase)} GPU telemetry">
+      <h3>${escape(phase)} <span class="hint">${date(snapshot.collected_at)}</span></h3>
+      ${snapshot.reason?`<p class="hint" style="margin:12px 0">${escape(snapshot.reason)}</p>`:''}
+      ${snapshot.unavailable?.length?`<p class="hint" style="margin:12px 0">Unavailable: ${snapshot.unavailable.map(human).map(escape).join(', ')}</p>`:''}
+      ${rows?`<table><thead><tr><th>Metric</th><th>Value</th><th>Freshness</th></tr></thead><tbody>${rows}</tbody></table>`:''}
+    </div>`;
+  }).join('');
+}
 export function loadAcceptanceChangeLabel(change, status) {
   if(change===undefined)return `Recorded: ${human(status||'inconclusive')}`;
   return ({gained:'Newly accepted',lost:'Lost',unchanged_accepted:'Still accepted',unchanged_not_accepted:'Still not accepted',not_established_in_baseline:'Not established in baseline',accepted_baseline_not_established:'Accepted now; not established in baseline',not_established_in_current:'Not established in current',not_established:'Not established',not_tested_in_baseline:'Not tested in baseline',not_tested_in_current:'Not tested in current',work_changed:'Requested work changed'})[change]||human(change||'inconclusive');
@@ -1312,7 +1338,7 @@ function renderCheck(check,report) {
     metrics.push(metric('Matched input / output tokens',`${number(m.prompt_tokens || 0)} / ${number(m.completion_tokens || 0)}`,'Final cumulative usage counted once per request'));
   }else if(check.id==='gpu'){
     const snapshots=m.snapshots || [],samples=snapshots.flatMap(s=>s.samples || []);
-    metrics.push(metric('Telemetry snapshots',`${m.completed ?? 0} / ${m.attempted ?? 0}`,'Snapshots containing reported samples'));
+    metrics.push(metric('Telemetry snapshots',`${m.completed ?? 0} / ${m.attempted ?? 0}`,'Snapshots containing reported GPU measurements'));
     metrics.push(metric('Samples observed',number(samples.length),`${samples.filter(s=>s.stale).length} stale samples`));
     metrics.push(metric('Unavailable families',number((m.unavailable_families || []).length),'Missing telemetry does not mean healthy'));
   }else if(['context','correctness','json'].includes(check.id)){

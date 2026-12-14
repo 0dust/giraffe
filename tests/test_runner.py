@@ -2315,7 +2315,7 @@ async def test_metrics_never_inherits_inference_credentials(monkeypatch, same_or
 
     def respond(request):
         seen.append(request)
-        return httpx.Response(200, text="DCGM_FI_DEV_GPU_UTIL 10\n")
+        return httpx.Response(200, text="DCGM_FI_DEV_GPU_UTIL_RATIO 0.1\n")
 
     def mock_client(**kwargs):
         return actual_client(**kwargs, transport=httpx.MockTransport(respond))
@@ -2328,7 +2328,345 @@ async def test_metrics_never_inherits_inference_credentials(monkeypatch, same_or
     assert 2 <= len(seen) <= 256
     assert all("Authorization" not in request.headers for request in seen)
     assert "local-test-key" not in report.model_dump_json()
-    assert check(report, "gpu").status == "inconclusive"  # Four missing observation families.
+    assert check(report, "gpu").status == "inconclusive"  # Three missing required families.
+
+
+def test_pre_4_9_exporter_names_reach_the_gpu_summary(monkeypatch):
+    async def scenario():
+        import httpx
+
+        actual_client = httpx.AsyncClient
+        text = "\n".join(f'{name}{{gpu="0",UUID="GPU-0"}} {value}' for name, value in (
+            ("DCGM_FI_DEV_FB_USED", 100), ("DCGM_FI_DEV_GPU_UTIL", 30), ("DCGM_FI_DEV_GPU_TEMP", 45),
+            ("DCGM_FI_DEV_CLOCK_THROTTLE_REASONS", 0), ("DCGM_FI_DEV_XID_ERRORS", 0)))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+            **kwargs, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=text))))
+        target = Target(name="service", model="local", url="http://localhost:1234",
+                        metrics_url="http://localhost:1234/metrics")
+        report = await runner.run_suite(config(targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=0))
+        result = check(report, "gpu")
+        assert result.status == "inconclusive"
+        assert [s["status"] for s in result.metrics["snapshots"]] and not result.metrics["devices"], result.summary
+        assert "4.9.0" in result.summary and "DCGM_FI_DEV_FB_USED_BYTES" in result.summary
+
+    run_virtual(monkeypatch, scenario(), exporter=True)
+
+
+def _gpu_clock_run(monkeypatch, clock_rows):
+    """A 30 s GPU observation whose nth exporter response carries clock_rows[min(n, last)]."""
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        rows = clock_rows[min(len(served), len(clock_rows) - 1)]
+        served.append(rows)
+        stamp = int(time.time() * 1000)
+        text = "\n".join([f"{name}{{{labels}}} {value} {stamp}" for name, value in (
+            ("DCGM_FI_DEV_FB_USED_BYTES", 100), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+            ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] + [
+            f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="{window}"{extra}}} {value} {stamp}'
+            for window, extra, value in rows])
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=30,
+        max_duration_seconds=60)), exporter=True)
+    window = report.observations["targets"]["service"]["gpu_observation_window"]
+    assert len(served) == 2 and window["complete"] and window["elapsed_seconds"] < 60
+    return check(report, "gpu")
+
+
+def test_gpu_unlabeled_zero_clock_rows_are_not_coverage(monkeypatch):
+    # Review 4892549433: this one row means both no clock events and no usable samples.
+    result = _gpu_clock_run(monkeypatch, [[("300000", "", 0)]])
+    assert result.status == "pass", result.summary
+    assert "clock_events_covered" not in result.metrics and result.metrics["clock_events_published"] is True
+    assert "rolling DCGM clock-event counts cannot prove none occurred" in result.summary
+
+
+def test_gpu_unlabeled_zero_is_not_a_baseline_for_later_clock_events(monkeypatch):
+    result = _gpu_clock_run(monkeypatch, [[("60000", "", 0)], [("60000", ',clock_event="hw_slowdown"', 3)]])
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert result.summary.startswith("Adverse clock events predate observation")
+    assert [w["clock_event"] for w in result.metrics["warnings"] if w.get("clock_history_unknown")] == ["hw_slowdown"]
+
+
+PLACEHOLDER = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h"} 0'
+
+
+def _gpu_paced_run(monkeypatch, scrapes, *, explicit_exporter=True):
+    """Untimestamped GPU scrapes at 0 s (start and sampler), 15 s and 30 s (sampler) and 33 s (end).
+
+    Each entry is (normal GPU series?, extra exposition lines). Three 11 s requests keep
+    the 15 s sampler running, and the end scrape follows them.
+    """
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        assert (request.method, request.url.path) == ("GET", "/metrics")
+        normal, extra = scrapes[len(served)]
+        served.append(clock.monotonic())
+        # An unmapped DCGM row keeps every body a recognized exposition, with or without the placeholder.
+        text = "\n".join([f"DCGM_FI_DEV_SM_CLOCK{{{labels}}} 1410"] + ([
+            f"{name}{{{labels}}} {value}" for name, value in (
+                ("DCGM_FI_DEV_FB_USED_BYTES", 100 + len(served)), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+                ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] if normal else []) + extra)
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(FakeClient, "delay", 11)
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics" if explicit_exporter else None)
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu", "serving"], metrics=True, gpu_min_observation_seconds=15,
+        metrics_interval_seconds=15, concurrency=1, max_duration_seconds=120, request_timeout_seconds=60)),
+        exporter=True)
+    assert [round(at - served[0]) for at in served] == [0, 0, 15, 30, 33]
+    return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
+
+
+@pytest.mark.parametrize("second_gpu", [False, True])
+def test_gpu_clock_only_middle_scrape_keeps_in_run_events(monkeypatch, second_gpu):
+    # The 10 s window at t=15 is inside the run and expires before the next measurement.
+    slowdown = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h",' \
+               'window_size_in_ms="10000",clock_event="hw_slowdown"} 3'
+    scrapes = [(i != 2, ([slowdown] if i == 2 else []) + (_dcgm_device("1", "fresh", i) if second_gpu else []))
+               for i in range(5)]
+    window, result = _gpu_paced_run(monkeypatch, scrapes)
+    assert window["complete"] and window["elapsed_seconds"] == 33
+    assert result.metrics["completed"] == (5 if second_gpu else 4)
+    assert result.status == "fail", result.summary
+    alert, = result.metrics["alerts"]
+    assert (alert["gpu"], alert["clock_event"], alert["value"], alert["snapshots"]) == ("0", "hw_slowdown", 3, [2])
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_only_end_scrape_is_not_fresh(monkeypatch, placeholder):
+    # dcgm-exporter 4.10 emits the unlabeled zero whenever its clock-event counts are empty.
+    # Review 4893049877: a placeholder-only end scrape once read as fresh and passed.
+    window, result = _gpu_paced_run(monkeypatch, [(True, [])] * 4 + [(False, [PLACEHOLDER] if placeholder else [])])
+    assert result.status == "inconclusive", result.summary
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.summary.startswith("GPU end scrape did not return fresh device samples")
+    # The placeholder proves the clock-event gauge is published, so it is not unavailable.
+    assert result.metrics["unavailable_families"] == ([] if placeholder else ["throttling"])
+    assert result.metrics["devices"][0]["disappeared_at_snapshot"] is None
+
+
+def test_gpu_blank_measurement_cannot_close_observation_window(monkeypatch):
+    blank = 'DCGM_FI_DEV_FB_USED_BYTES{gpu="0",UUID="GPU-0",hostname="h"} 9223372036854775792'
+    window, result = _gpu_paced_run(monkeypatch, [(True, [])] * 4 + [(False, [blank, PLACEHOLDER])])
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.status == "inconclusive"
+    assert_reasons(result, "gpu_observation_window_incomplete",
+                   sentence="GPU end scrape did not return fresh device samples", end_scrape_fresh=False)
+    assert "memory" in result.metrics["snapshots"][-1]["unavailable"]
+
+
+def test_discovered_gpu_exporter_keeps_sampling_after_clock_only_middle_scrape(monkeypatch):
+    scrapes = [(False, [PLACEHOLDER]) if index == 2 else
+               (True, _dcgm_device("1", "fresh", index)) for index in range(5)]
+    window, result = _gpu_paced_run(monkeypatch, scrapes, explicit_exporter=False)
+    assert FakeClient.scenarios == [("service", "initial"), ("service", "warm"), ("service", "warm")]
+    assert window["complete"] and window["end_scrape_fresh"]
+    assert result.status == "pass", result.summary
+    assert result.metrics["completed"] == 4
+    assert result.metrics["observed_gpu_count"] == 2
+    assert all(device["disappeared_at_snapshot"] is None for device in result.metrics["devices"])
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_does_not_start_the_clock_event_window(monkeypatch, placeholder):
+    slowdown = ['DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h",'
+                'window_size_in_ms="30000",clock_event="hw_slowdown"} 3']
+    start = (False, [PLACEHOLDER] if placeholder else [])
+    window, result = _gpu_paced_run(monkeypatch, [start, start, (True, slowdown), (True, slowdown), (True, slowdown)])
+    # Only 18 s separate the usable scrapes, so the 30 s count may predate the observation.
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert window["complete"] and window["elapsed_seconds"] == 18
+    assert result.summary.startswith("Adverse clock events predate observation")
+
+
+def _gpu_listing_run(monkeypatch, bodies, *, gpu_min_observation_seconds=30):
+    """A runner GPU observation whose nth exporter response is bodies[min(n, last)](n)."""
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    served = []
+
+    def respond(request):
+        body = bodies[min(len(served), len(bodies) - 1)](len(served))
+        served.append(body)
+        return httpx.Response(200, text=body)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=gpu_min_observation_seconds,
+        max_duration_seconds=60)), exporter=True)
+    return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
+
+
+def _dcgm_device(gpu, state, n, *, clock=None):
+    """Untimestamped dcgm-exporter rows for one device; memory changes per scrape n."""
+    labels = f'gpu="{gpu}",UUID="GPU-{gpu}",hostname="h"'
+    if state == "placeholder":
+        return [f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000"}} 0']
+    if state == "labeled":
+        # A GPU off the bus: dcgm-exporter 4.10 keeps its windowed rolling counts for up to W.
+        return [f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000",clock_event="{event}"}} {count}'
+                for event, count in (("gpu_idle", 280 - n), ("power_cap", 40 + n))]
+    if state == "absent":
+        return []
+    stamp = f" {int((time.time() - 600) * 1000)}" if state == "stale" else ""
+    lines = [f"{name}{{{labels}}} {value}{stamp}" for name, value in (
+        ("DCGM_FI_DEV_FB_USED_BYTES", 100 + n), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+        ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))]
+    return lines + ([f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000",clock_event="{clock[0]}"}} '
+                     f'{clock[1]}'] if clock else [])
+
+
+def _dcgm_body(devices, *, clock=None):
+    """devices: [(gpu, state)] in exposition order."""
+    return lambda n: "\n".join(['DCGM_FI_DEV_SM_CLOCK{gpu="9"} 1410'] + [
+        line for gpu, state in devices for line in _dcgm_device(gpu, state, n, clock=clock)])
+
+
+@pytest.mark.parametrize("order", [("0", "1"), ("1", "0")])
+@pytest.mark.parametrize("final,verdict", [("placeholder", "inconclusive"), ("labeled", "inconclusive"),
+                                           ("stale", "inconclusive"), ("absent", "fail")])
+def test_gpu_final_placeholder_keeps_the_device_listed(monkeypatch, order, final, verdict):
+    # Review 4897166061 (F1): GPU 0 has only the unlabeled clock-event zero in the final scrape.
+    start = _dcgm_body([(gpu, "fresh") for gpu in order])
+    end = _dcgm_body([(gpu, final if gpu == "0" else "fresh") for gpu in order])
+    window, result = _gpu_listing_run(monkeypatch, [start, end])
+    assert window["complete"] and window["end_scrape_fresh"]
+    assert result.status == verdict, result.summary
+    rows = {row["gpu"]: row for row in result.metrics["devices"]}
+    assert sorted(rows) == ["0", "1"]
+    assert (rows["0"]["disappeared_at_snapshot"] is not None) == (final == "absent")
+    assert rows["1"]["disappeared_at_snapshot"] is None
+    if verdict == "inconclusive":
+        assert result.summary.startswith("GPU device samples are stale or missing in the first or last")
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_gpu_end_scrape_with_only_labeled_counts_is_not_fresh(monkeypatch, devices):
+    # Review V4-1: every GPU lost at the end while the exporter keeps its labeled rolling counts.
+    gpus = [str(gpu) for gpu in range(devices)]
+    start = _dcgm_body([(gpu, "fresh") for gpu in gpus], clock=("gpu_idle", 280))
+    end = _dcgm_body([(gpu, "labeled") for gpu in gpus])
+    window, result = _gpu_listing_run(monkeypatch, [start, end])
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.status == "inconclusive", result.summary
+    assert result.summary.startswith("GPU end scrape did not return fresh device samples")
+    assert all(row["disappeared_at_snapshot"] is None and not row["fresh_in_first_and_last_snapshot"]
+               for row in result.metrics["devices"])
+    assert result.metrics["completed"] == 1
+    assert all("throttling" not in snap["unavailable"] for snap in result.metrics["snapshots"])
+
+
+def test_gpu_constant_rolling_clock_count_is_not_coverage(monkeypatch):
+    # Review 4897166068 (F2): two scrapes 30 s apart, the same gpu_idle=3 in a 300 s window.
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_body([("0", "fresh")], clock=("gpu_idle", 3))])
+    assert window["complete"] and window["elapsed_seconds"] == 30
+    assert result.status == "pass", result.summary
+    assert "clock_events_covered" not in result.metrics and result.metrics["clock_events_published"] is True
+    assert ("no new XID, configured temperature violation or repeated in-run adverse clock events were observed; "
+            "rolling DCGM clock-event counts cannot prove none occurred;") in result.summary
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_gpu_placeholders_only_keep_their_own_summary_through_the_runner(monkeypatch, devices):
+    body = _dcgm_body([(str(gpu), "placeholder") for gpu in range(devices)])
+    window, result = _gpu_listing_run(monkeypatch, [body])
+    assert window["complete"] is False and window["end_scrape_fresh"] is False
+    assert result.status == "inconclusive"
+    assert result.metrics["gpu_samples_seen"] is False and len(result.metrics["devices"]) == devices
+    assert_reasons(result, "gpu_clock_rows_only",
+                   sentence="GPU device(s) via DCGM_EXP_CLOCK_EVENTS_COUNT but publishes no GPU measurements",
+                   device_count=devices)
+
+
+def test_gpu_incomplete_window_override_still_applies_with_samples(monkeypatch):
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_body([("0", "fresh")])], gpu_min_observation_seconds=120)
+    assert window["complete"] is False and result.metrics["gpu_samples_seen"] is True
+    assert result.status == "inconclusive"
+    assert result.summary.startswith("GPU observation window shorter than exporter refresh.")
+
+
+def test_gpu_snapshot_view_marks_clock_counts_as_rolling(monkeypatch):
+    import json
+    import subprocess
+    from pathlib import Path
+
+    body = _dcgm_body([("0", "fresh"), ("1", "placeholder")], clock=("hw_slowdown", 2))
+    _, result = _gpu_listing_run(monkeypatch, [body])
+    snapshots = result.metrics["snapshots"]
+    assert all("throttling" not in snap["unavailable"] for snap in snapshots)
+    module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
+    script = (f"import {{renderGpuSnapshots}} from {json.dumps(module)}; "
+              f"console.log(renderGpuSnapshots({json.dumps(snapshots[-1:])}))")
+    html = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True,
+                          check=True).stdout
+    assert "Unavailable: " not in html and "DCGM_FI_DEV_FB_USED_BYTES" in html
+    assert html.count("Rolling count over 300 s") == 1
+    assert "Exporter placeholder" in html and "Count unavailable" in html
+    row = next(part for part in html.split("<tr>") if "Rolling count" in part)
+    assert '<td class="mono">2 samples</td>' in row
+
+
+def _dcgm_4_10_body(*, drop_measurements=()):
+    """The 4.10.0 default fixture plus the exporter's real unlabeled clock-event row for each GPU."""
+    import re
+    from pathlib import Path
+
+    fixture = (Path(__file__).parent / "fixtures" / "dcgm_exporter_4.10.0_default.prom").read_text()
+
+    def body(n):
+        lines = []
+        for line in fixture.splitlines():
+            if line.startswith("DCGM_FI_DEV_FB_USED_BYTES{"):
+                line = re.sub(r" \S+$", f" {72031739904 + n}", line)
+            if any(f'gpu="{gpu}"' in line for gpu in drop_measurements) and not line.startswith("#"):
+                continue
+            lines.append(line)
+        for gpu, uuid_, bus in (("0", "GPU-5f1c2a3e-0b7d-4c6e-9a10-1f2e3d4c5b60", "00000000:18:00.0"),
+                                ("1", "GPU-8a9b0c1d-2e3f-4a5b-8c7d-6e5f4a3b2c10", "00000000:2A:00.0")):
+            lines.append(f'DCGM_EXP_CLOCK_EVENTS_COUNT{{gpu="{gpu}",UUID="{uuid_}",pci_bus_id="{bus}",'
+                         f'device="nvidia{gpu}",modelName="NVIDIA H100 80GB HBM3",hostname="gpu-node-01",'
+                         'window_size_in_ms="300000"} 0')
+        return "\n".join(lines)
+    return body
+
+
+@pytest.mark.parametrize("final_drop,verdict", [((), "pass"), (("0",), "inconclusive")])
+def test_gpu_dcgm_exporter_4_10_clock_event_rows_through_the_runner(monkeypatch, final_drop, verdict):
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_4_10_body(), _dcgm_4_10_body(drop_measurements=final_drop)])
+    assert window["complete"], window
+    assert result.status == verdict, result.summary
+    assert result.metrics["clock_events_published"] is True and len(result.metrics["devices"]) == 2
+    assert all(row["disappeared_at_snapshot"] is None for row in result.metrics["devices"])
+    listed = [row["labels"] for row in result.metrics["snapshots"][0]["gpu_clock_counts"]]
+    assert [entry["gpu"] for entry in listed] == ["0", "1"]
+    assert set(listed[0]) == {"gpu", "UUID", "pci_bus_id", "device", "modelName", "hostname", "window_size_in_ms"}
+    assert all("throttling" not in snap["unavailable"] for snap in result.metrics["snapshots"])
+    assert all(not sample["stale"] and sample["sample_timestamp_ms"] is None
+               for snap in result.metrics["snapshots"] for sample in snap["samples"])
 
 
 def test_stale_gpu_samples_are_unavailable(monkeypatch):
@@ -2338,8 +2676,8 @@ def test_stale_gpu_samples_are_unavailable(monkeypatch):
         actual_client = httpx.AsyncClient
         timestamp = int((time.time()-300)*1000)
         text = "\n".join(f"{name} 1 {timestamp}" for name in [
-            "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
-            "DCGM_FI_DEV_CLOCKS_EVENT_REASONS", "DCGM_FI_DEV_XID_ERRORS"])
+            "DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+            "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_FI_DEV_XID_ERROR"])
 
         def mock_client(**kwargs):
             return actual_client(**kwargs, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=text)))
@@ -2683,7 +3021,7 @@ def test_metrics_trickle_has_a_total_deadline(monkeypatch):
                 for index in range(1000):
                     await asyncio.sleep(.003)
                     chunks.append(index)
-                    yield b"DCGM_FI_DEV_GPU_UTIL 1\n"
+                    yield b"DCGM_FI_DEV_GPU_UTIL_RATIO 1\n"
 
         def mock_client(**kwargs):
             return actual_client(**kwargs, transport=httpx.MockTransport(
@@ -2730,8 +3068,8 @@ def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch
     # samples stay 30 s old under the virtual run, which spends no real seconds.
     timestamp = int((time.time() - 30) * 1000)
     metrics = "\n".join(f"{name} 1 {timestamp}" for name in [
-        "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
-        "DCGM_FI_DEV_CLOCKS_EVENT_REASONS", "DCGM_FI_DEV_XID_ERRORS",
+        "DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+        "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_FI_DEV_XID_ERROR",
     ])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
         **kwargs, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=metrics))))
@@ -2749,7 +3087,9 @@ def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch
     assert check(baseline, "gpu").status == "inconclusive"
     assert check(baseline, "gpu").metrics["warnings"][0]["historical_xid"] == 1
     assert check(strict, "gpu").status == "inconclusive"
-    assert len(check(strict, "gpu").metrics["unavailable_families"]) == 5
+    # The unlabeled clock-event row is a placeholder listing: it proves the gauge is published.
+    assert check(strict, "gpu").metrics["unavailable_families"] == ["device_errors", "memory", "temperature",
+                                                                    "utilization"]
     assert strict.observations["targets"]["service"]["serving_telemetry"]["snapshots"]
 
 

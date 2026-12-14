@@ -1157,28 +1157,82 @@ values can describe an earlier scheduler interval even when a scrape succeeds.
 Zero or absent gauges do not prove speculation is disabled, and a positive gauge
 does not establish activity during this run, request attribution or speedup.
 
-To block traffic until every selected GPU has a fresh reading within a configured
-limit, see [Limit GPU memory before starting](running.md#limit-gpu-memory-before-starting).
+To block inference traffic until every selected GPU has a fresh memory reading
+within a configured limit, see [Limit GPU memory before starting](running.md#limit-gpu-memory-before-starting).
+That preflight accepts both `DCGM_FI_DEV_FB_USED` (MiB) and
+`DCGM_FI_DEV_FB_USED_BYTES` (bytes).
 
-Published DCGM memory, utilization, temperature, throttle and device-error families
-remain available alongside serving series. GPU checks identify each device by
-`UUID` or `uuid` when available; otherwise they use the `gpu` index together with
-any exporter `Hostname` and `instance` labels. Every identified device must have
-every required family. A recent scrape alone has unknown source freshness: evidence requires values changing across at
-least two scrapes for that device, or explicit source timestamps within
-`metrics_max_age_seconds`. Missing families, missing both UUID and GPU-index labels,
-or unknown freshness are inconclusive. `gpu_min_observation_seconds` is an optional run setting
+Runtime GPU checks read the [dcgm-exporter 4.9.0 or newer default series](https://github.com/NVIDIA/dcgm-exporter/releases/tag/4.9.0):
+`DCGM_FI_DEV_FB_USED_BYTES` (memory, bytes), `DCGM_FI_DEV_GPU_UTIL_RATIO`
+(device utilization ratio, normally 0 to 1), `DCGM_FI_DEV_GPU_TEMP_CELSIUS` (temperature, Celsius)
+and `DCGM_FI_DEV_XID_ERROR` (last XID code). These families remain available
+alongside serving series and keep their exporter units. Kubernetes pod utilization
+ratios can exceed 1 when the exporter adds per-process readings. Giraffe preserves
+those values. An exporter or custom CSV that publishes only the older metric names cannot supply all four required
+measurements. GPU checks identify each device by `UUID` or `uuid` when available.
+Without a UUID, they use the `gpu` index together with any exporter hostname and
+`instance` labels. Every identified device must have memory, utilization,
+temperature and XID series. The scrape time alone leaves source freshness
+unknown. Evidence requires values changing across at least two scrapes for that
+device, or explicit source timestamps within
+`metrics_max_age_seconds`; an idle GPU with constant values stays inconclusive.
+Missing families, missing both UUID and GPU-index labels, or unknown freshness are
+inconclusive. `gpu_min_observation_seconds` is an optional run setting
 (default 30, minimum 0), independent of `metrics_interval_seconds`. Match it to your
 exporter's refresh period, for example `gpu_min_observation_seconds: 1` for a
 one-second exporter. GPU runs wait only for the remaining time between their first
 GPU sample and the final `end` scrape, bounded by the run deadline; a shorter window
 is inconclusive. No extra GPU `after` scrape is added: start, periodic and end
 scrapes all share `metrics_max_samples`, with a slot reserved for `end`. Constant pre-existing XID values are historical warnings;
-a new nonzero XID during observation fails. Hardware slowdown (0x8), software
-thermal (0x20), hardware thermal (0x40) and hardware power brake (0x80) fail only
-when observed in at least two snapshots. Idle, application clocks, software power
-cap (0x4) and sync boost are informational. If `targets[].deployment.hardware.gpu_count`
-declares more devices than observed, coverage is inconclusive.
+a new nonzero XID during observation fails.
+
+Clock events are optional. To check them, uncomment `DCGM_EXP_CLOCK_EVENTS_COUNT` in
+the exporter's counters CSV. Each value counts DCGM samples with that `clock_event`
+in the trailing `window_size_in_ms` window (default 5 minutes), so it can include
+samples from before the run. Giraffe counts only evidence from inside the
+observation, per device and `clock_event`. Between a device's first and last fresh
+measurements, Giraffe includes clock counts even from a scrape with no other
+GPU measurements. It counts increases between observations with the same window.
+Once the whole window falls within the run, the count also sets a lower bound
+on the number of in-run samples. These two sources of evidence can overlap.
+For example, a rise from zero to two in a fully observed window counts as two.
+The window ends at scrape time unless the exporter supplies a source timestamp.
+If the source clock runs ahead, Giraffe subtracts the largest observed lead
+for that device and event before deciding whether the whole window fits.
+Repeated readings at the same source time count once. Conflicting readings,
+stale counts and invalid rows cannot establish a zero or a rise. A delayed
+reading can still establish a lower bound if its entire window is in the run.
+
+Two or more in-run samples of the same adverse event (`hw_slowdown`,
+`sw_thermal`, `hw_thermal` or `hw_power_brake`) fail the check. One triggers
+a warning. A positive first count, including after a window change, is
+inconclusive if its window extends before observation and no
+repeated in-run events are established. This holds even if it later drops to
+zero. Untimestamped data may include about one exporter collection interval
+before the first GPU scrape. On runs longer than the window, two single samples about one
+window apart can read as one. Other `clock_event` values are informational. Giraffe
+never claims clock-event coverage: the exporter skips blank and invalid samples, so
+rolling counts cannot prove that no clock events occurred. A pass says either that
+no repeated in-run adverse clock events were observed, or, for devices without the
+series, that slowdown is not monitored (`clock_events_published`: `true`, `false`
+or `"partial"`).
+
+Every `DCGM_EXP_CLOCK_EVENTS_COUNT` row is a rolling count, not a measurement. The
+exporter also writes one unlabeled zero row both when no clock events occurred and
+when it had no usable samples; that row carries no count. A clock-event row names
+the device, so the device is not absent and gets a report row, and a scrape with
+only such rows still counts for absence and as the last GPU scrape. It never makes
+a device fresh, never starts the observation window or a device's first scrape, and
+does not count as a scraped snapshot in `completed`. A device with only clock-event
+rows in the last GPU scrape is inconclusive, not "disappeared"; one missing from it
+entirely fails. A GPU that leaves the bus keeps emitting these rows (the exporter's
+watch list is fixed at start, and labeled counts last up to one window), so with
+clock events enabled it reads as inconclusive, not "disappeared". The server
+`throttling` metric is the largest adverse rolling count and may include time
+before the run. If every scrape has only such rows, the check is
+inconclusive and says the exporter lists devices but publishes no GPU
+measurements. If `targets[].deployment.hardware.gpu_count` declares more devices
+than observed, coverage is inconclusive.
 `limits.gpu_max_temperature_c` optionally fails a device above the limit in at
 least two snapshots (not twice within one snapshot); stale/invalid samples do not
 count. Without a limit, `max_temperature_c` is a measurement only. Unpublished
@@ -1194,6 +1248,12 @@ also has a 1 MiB response limit and the global run deadline. Collection stops on
 cancellation. Sample/cardinality limits and collection gaps remain visible.
 Existing serving and GPU samples take priority over optional speculative-decoding
 counters within the same `metrics_max_series` bound, regardless of exporter order.
+Each runtime scrape retains up to `metrics_max_series` measurements and separately
+up to `metrics_max_series` clock rows. Clock rows use the same label limits.
+Excess clock rows mark the throttling family as truncated.
+Malformed GPU rows, including duplicate label keys, leave coverage incomplete.
+Such a scrape cannot establish that a device disappeared. If Giraffe rejects
+the initial XID row, the next valid XID may be historical.
 Reports identify which metric families lost samples or labels. Loss in optional
 counters does not invalidate complete GPU or serving evidence; incomplete GPU
 evidence cannot support a passing GPU check, even without a declared device count.

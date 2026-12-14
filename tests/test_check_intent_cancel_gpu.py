@@ -159,7 +159,7 @@ async def test_inline_reasoning_is_not_stop_answer_evidence(client, monkeypatch)
 
 
 def test_gpu_device_transient_absence_warns():
-    first = snapshot({"0": [100, 30, 45, 0, 0], "1": [100, 30, 45, 0, 0]}, timestamp=time.time()*1000)
+    first = snapshot({"0": [100, .3, 45, 0, 0], "1": [100, .3, 45, 0, 0]}, timestamp=time.time()*1000)
     metrics, status, summary, _reasons = telemetry.assess_gpu([first, snapshot(timestamp=time.time()*1000), first], 60)
     assert status == "pass"
     assert any("transiently absent" in w.get("reason", "") for w in metrics["warnings"])
@@ -168,9 +168,9 @@ def test_gpu_device_transient_absence_warns():
 
 def test_gpu_successful_scrape_without_gpu_families_is_ignored():
     first = snapshot(timestamp=time.time()*1000)
-    empty = first | {"status": "available", "samples": []}
-    metrics, status, summary, _reasons = telemetry.assess_gpu([first, empty], 60)
-    assert status == "pass"
+    empty = first | {"status": "available", "samples": [], "gpu_clock_counts": []}
+    metrics, status, _, reasons = telemetry.assess_gpu([first, empty], 60)
+    assert status == "pass" and reasons == []
     assert metrics["completed"] == 1
     assert metrics["observed_gpu_count"] == 1
 
@@ -216,12 +216,14 @@ async def test_gpu_observation_window_requires_fresh_successful_end(monkeypatch,
     assert window["elapsed_seconds"] == (5 if end_status == "available" else 2)
     result = next(r for r in runner._checks(run, target) if r.id == "gpu")
     assert result.status == ("pass" if end_status == "available" else "inconclusive")
+    assert [reason.code for reason in result.reasons] == (
+        [] if end_status == "available" else ["gpu_observation_window_incomplete"])
 
 
 @pytest.mark.parametrize("initial_xid", [None, 0, 31])
 def test_gpu_new_xid_is_not_hidden_by_error_labels(initial_xid):
     first = snapshot(timestamp=time.time()*1000)
-    second = snapshot({"0": [100, 30, 45, 0, 79]}, timestamp=time.time()*1000)
+    second = snapshot({"0": [100, .3, 45, 0, 79]}, timestamp=time.time()*1000)
     if initial_xid is None:
         first["samples"] = [s for s in first["samples"] if s["family"] != "device_errors"]
     else:
@@ -235,12 +237,13 @@ def test_gpu_new_xid_is_not_hidden_by_error_labels(initial_xid):
 
 @pytest.mark.parametrize("uuid", [False, True])
 def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
-    snaps = [snapshot(), snapshot({"0": [101, 30, 45, 0, 0]})]
+    snaps = [snapshot(), snapshot({"0": [101, .3, 45, 0, 0]})]
     for snap in snaps:
         other = snapshot()["samples"]
-        for samples, instance in ((snap["samples"], "nodeA"), (other, "nodeB")):
+        # Clock-event rolling counts carry the same device labels as the samples.
+        for samples, instance in ((snap["samples"] + snap["gpu_clock_counts"], "nodeA"), (other, "nodeB")):
             for sample in samples:
-                sample["labels"].update(instance="shared" if uuid else instance, Hostname="shared")
+                sample["labels"].update(instance="shared" if uuid else instance, hostname="shared")
                 if uuid:
                     sample["labels"]["UUID"] = "GPU-" + instance
         snap["samples"].extend(other)
@@ -253,7 +256,7 @@ def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
 def test_gpu_uuid_is_stable_across_instance_label_changes():
     snaps = [snapshot(timestamp=time.time()*1000), snapshot(timestamp=time.time()*1000)]
     for snap, instance in zip(snaps, ("before", "after")):
-        for sample in snap["samples"]:
+        for sample in snap["samples"] + snap["gpu_clock_counts"]:
             sample["labels"].update(UUID="GPU-stable", instance=instance)
     metrics, status, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert status == "pass"

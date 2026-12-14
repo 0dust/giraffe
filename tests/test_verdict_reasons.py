@@ -1003,7 +1003,9 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "client_disconnect_not_exercised", "stop_unverified", "usage_missing", "followup_delayed",
         "no_baseline_compare", "no_stream", "cap_not_run", "followup_not_run", "backend_unverified", "server_stop_failed",
         "sustained_not_fully_observed", "recovery_ratio_evidence_missing", "gpu_device_disappeared",
-        "gpu_device_errors", "gpu_xid_history_unknown", "gpu_telemetry_truncated", "gpu_coverage_short",
+        "gpu_device_errors", "gpu_xid_history_unknown", "gpu_clock_history_unknown", "gpu_telemetry_truncated",
+        "gpu_telemetry_malformed", "gpu_no_successful_scrape", "gpu_clock_rows_only", "gpu_measurements_absent",
+        "gpu_coverage_short",
         "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
         # Bounded workloads.
         "cache_reporting_not_discriminative", "cache_evidence_missing", "prefix_below_cache_block",
@@ -1047,6 +1049,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["client_delayed"] == [["inconclusive"], {}, {"violations": "int", "phase": "str"}, {
         "phase": ["continuity", "drain_window", "post_removal", "recovery"]}]
     assert snapshot["usage_missing"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code in ("gpu_clock_history_unknown", "gpu_telemetry_malformed", "gpu_no_successful_scrape",
+                 "gpu_measurements_absent"):
+        assert snapshot[code] == [["inconclusive"], {}, {}, {}]
+    assert snapshot["gpu_clock_rows_only"] == [["inconclusive"], {"device_count": "int"}, {}, {}]
     for code in ("cap_not_run", "followup_not_run"):
         assert snapshot[code] == [["inconclusive"], {}, {}, {}]
     assert snapshot["reasoning_budget_exhausted"][3]["fixture"] == ["followup", "generation", "reference", "stop"]
