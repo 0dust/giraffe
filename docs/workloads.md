@@ -1065,6 +1065,9 @@ values can describe an earlier scheduler interval even when a scrape succeeds.
 Zero or absent gauges do not prove speculation is disabled, and a positive gauge
 does not establish activity during this run, request attribution or speedup.
 
+To block traffic until every selected GPU has a fresh reading within a configured
+limit, see [Limit GPU memory before starting](running.md#limit-gpu-memory-before-starting).
+
 Published DCGM memory, utilization, temperature, throttle and device-error families
 remain available alongside serving series. GPU checks identify each device by
 `UUID` or `uuid` when available; otherwise they use the `gpu` index together with

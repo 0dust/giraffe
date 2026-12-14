@@ -9,7 +9,7 @@ _VALUE_FLAGS = frozenset("""
 --default-concurrency --max-requests --max-duration --max-memory --request-timeout
 --max-output-tokens --context-limit --samples --sustained-seconds --stop-after-errors
 --unresponsive-after-failures --unresponsive-for --checks --deployment-file
---metrics-url --host-metrics-url --metrics-api-key-env --metrics-profile --fixtures
+--metrics-url --max-starting-gpu-memory-mib --gpu-devices --host-metrics-url --metrics-api-key-env --metrics-profile --fixtures
 --request-pack --retention --ca-bundle --proxy --first-output-ms --latency-ms
 --stream-gap-ms --min-output-tokens-per-second --max-error-rate --min-correctness
 --case --target --regression-percent --regression-rate-points --baseline --baseline-name --output --save-config --output-format --runs-dir --restart
