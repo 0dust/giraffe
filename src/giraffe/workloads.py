@@ -7,7 +7,7 @@ import random
 import uuid
 from functools import partial
 
-from giraffe import clock, states
+from giraffe import clock, reason_codes as rc, states
 from giraffe.check_catalog import CHECK_CATALOG
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import refill, sample_count
@@ -252,7 +252,7 @@ def fixed_session_requests(config, settings, mode, index):
 
 async def execute_conversation(run, target, client, config, settings, mode, index, *,
                                items, prepared_inputs, plan=None, session_id=None,
-                               check="sessions", send=None, pause=None):
+                               check="sessions", send=None, pause=None, stop_codes=None):
     """Execute one isolated history; its caller owns user lifetime and admission."""
     history = []
     session_id = session_id or f"{target.name}:{mode}:{index}"
@@ -267,6 +267,13 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
     value = f"Session_{index:04d}_{mode}"
     item["seeded_value"] = value
     previous_completed_ms = None
+
+    def stop(code, message, *, unfinished=True):
+        item["stop_reason"] = message
+        if stop_codes is not None:
+            stop_codes[session_id] = code
+        if unfinished:
+            run.unfinished[target.name].add(check)
 
     def finalize_pause(record):
         item["turns"].append(record.id)
@@ -283,20 +290,18 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
         delay = sampled["think_time_seconds"]
         due = clock.monotonic() + delay
         if not run.allowed(target.name):
-            item["stop_reason"] = run.reason or "target request budget reached"
-            run.unfinished[target.name].add(check)
+            stop("run_limit", run.reason or "target request budget reached")
             break
         if pause is not None:
             if not await pause(delay):
-                item["stop_reason"] = "measurement window closed during turn pause"
+                stop("measurement_window_closed", "measurement window closed during turn pause", unfinished=False)
                 break
         else:
             await asyncio.sleep(
                 max(0, min(due - clock.monotonic(), run.deadline - clock.monotonic()))
             )
         if not run.allowed(target.name):
-            item["stop_reason"] = run.reason or "request budget reached during turn pause"
-            run.unfinished[target.name].add(check)
+            stop("run_limit", run.reason or "request budget reached during turn pause")
             break
         preparation = None
         if sampled["input_tokens"] is not None:
@@ -304,8 +309,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             preparation = prepared_inputs[(prepared_prompt, sampled["input_tokens"])]
             if (preparation["status"] != states.TOKENIZER_CALIBRATION_CALIBRATED
                     or preparation.get("reason_code") == states.TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH):
-                item["stop_reason"] = preparation.get("reason") or "requested input length could not be prepared"
-                run.unfinished[target.name].add(check)
+                stop("input_not_prepared", preparation.get("reason") or "requested input length could not be prepared")
                 break
         request = session_turn_request(
             config, settings, mode, index, turn, prompt, history,
@@ -314,21 +318,17 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             scheduled_ms=(due - run.start) * 1000, check=check,
         )
         if request.input_chars + budget + 32 > config.context_limit:
-            item["stop_reason"] = (
-                "history admission ceiling reached; required history not cropped"
-            )
-            run.unfinished[target.name].add(check)
+            stop("history_over_context", "history admission ceiling reached; required history not cropped")
             break
         record = (await send(request, finalize_pause) if send is not None else
                   await run.request(target, client, request, finalize_record=finalize_pause))
         if record is None:
-            item["stop_reason"] = run.reason or "request budget reached"
-            run.unfinished[target.name].add(check)
+            stop("run_limit", run.reason or "request budget reached")
             break
         previous_completed_ms = record.completed_ms
         if reasoning_budget(record):
-            item["stop_reason"] = "reasoning exhausted the output budget before an answer; session recall unverified"
-            run.unfinished[target.name].add(check)
+            stop("reasoning_budget_exhausted",
+                 "reasoning exhausted the output budget before an answer; session recall unverified")
             break
         if (
             not record.valid
@@ -337,17 +337,13 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             or (check == "multi_user" and record.finish_reason == "length")
             or record.score is False
         ):
-            item["stop_reason"] = (
-                "failed task/transport, cancelled or truncated turn; stopped without substitute answer"
-            )
-            run.unfinished[target.name].add(check)
+            stop("turn_failed", "failed task/transport, cancelled or truncated turn; stopped without substitute answer")
             break
         if (
             record.input_tokens is not None
             and record.input_tokens + budget > config.context_limit
         ):
-            item["stop_reason"] = "observed context budget reached"
-            run.unfinished[target.name].add(check)
+            stop("context_budget_reached", "observed context budget reached")
             break
         history = session_history(request, mode, value, record.output)
     item["completed_turns"] = len(item["turns"])
@@ -380,7 +376,8 @@ async def sessions(run, target, client):
 
     async def session(mode, index, plan=None):
         return await execute_conversation(run, target, client, config, settings, mode, index,
-            items=observation["sessions"], prepared_inputs=prepared_inputs, plan=plan)
+            items=observation["sessions"], prepared_inputs=prepared_inputs, plan=plan,
+            stop_codes=run.session_stop_codes)
 
     for mode in settings.modes:
         planned = sum(len(plan["turns"]) for plan in plans) if mixed else settings.sessions * len(settings.turns)
@@ -425,6 +422,7 @@ async def sessions(run, target, client):
             item["completed_turns"] = len(item["turns"])
             if item["completed_turns"] < item["planned_turns"] and not item["stop_reason"]:
                 item["stop_reason"] = run.reason or "session interrupted before all planned turns completed"
+                run.session_stop_codes[item["id"]] = "interrupted"
                 run.unfinished[target.name].add("sessions")
         for mode in settings.modes:
             skipped = any(item["mode"] == mode and item["stop_reason"] and
@@ -581,7 +579,7 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
 
 
 def _prefix_reuse(records, settings, minimum, stats):
-    status = "pass"
+    status, reason = "pass", None
     metrics = {}
     shared = [r for r in records if r.scenario == "prefix_shared"]
     independent = [r for r in records if r.scenario == "prefix_independent"]
@@ -601,23 +599,47 @@ def _prefix_reuse(records, settings, minimum, stats):
     metrics["cache_reuse_samples"] = len(verified)
     metrics["cache_repeat_misses"] = {"misses": misses, "observed": len(observed),
                                       "planned": settings.repeats - 1}
-    metrics["cache_controls_discriminative"] = bool(controls) and not any(reused(r) for r in controls)
+    controls_reused = any(reused(r) for r in controls)
+    metrics["cache_controls_discriminative"] = bool(controls) and not controls_reused
     counts = f"{misses} of {len(observed)} repeat misses."
-    if any(reused(r) for r in controls):
-        status, summary = "inconclusive", "cache reporting not discriminative: independent controls also report reuse; " + counts
+    if controls_reused:
+        status, summary, reason = (
+            "inconclusive", "cache reporting not discriminative: independent controls also report reuse; " + counts,
+            rc.reason("cache_reporting_not_discriminative", misses=misses, observed=len(observed)),
+        )
     elif len(controls) < minimum or len(controls) != settings.repeats:
-        status, summary = "inconclusive", "cache reuse unverified: missing independent-control cache evidence; " + counts
+        status, summary, reason = (
+            "inconclusive", "cache reuse unverified: missing independent-control cache evidence; " + counts,
+            rc.reason("cache_evidence_missing", side="controls", controls=len(controls),
+                      required=max(minimum, settings.repeats), misses=misses, observed=len(observed)),
+        )
     elif misses > (settings.repeats - 1) / 2:
         prefix_tokens = [r.input_tokens * r.workload.get("shared_prefix_chars", 0) / max(1, r.input_chars)
                          for r in observed]
-        if prefix_tokens and max(prefix_tokens) < 512:
-            status, summary = "inconclusive", "Prefix is estimated below 512 tokens; cache misses do not establish failed reuse; " + counts
+        max_prefix_tokens = max(prefix_tokens, default=None)
+        if max_prefix_tokens is not None and max_prefix_tokens < 512:
+            status, summary, reason = (
+                "inconclusive", "Prefix is estimated below 512 tokens; cache misses do not establish failed reuse; " + counts,
+                rc.reason("prefix_below_cache_block", max_prefix_tokens=max_prefix_tokens,
+                          misses=misses, observed=len(observed)),
+            )
         else:
-            status, summary = "fail", "no prefix reuse observed on a majority of repeats; " + counts
+            # CheckResult publishes Prefix as an optional observation.
+            status, summary, reason = (
+                "fail", "no prefix reuse observed on a majority of repeats; " + counts,
+                rc.reason("prefix_reuse_not_observed", misses=misses, observed=len(observed),
+                          planned=settings.repeats - 1),
+            )
     elif len(observed) < settings.repeats - 1:
-        status, summary = "inconclusive", "cache reuse unverified: missing repeated cache/token evidence; " + counts
+        status, summary, reason = (
+            "inconclusive", "cache reuse unverified: missing repeated cache/token evidence; " + counts,
+            rc.reason("cache_evidence_missing", side="repeats", misses=misses, observed=len(observed)),
+        )
     elif len(verified) < minimum:
-        status, summary = "inconclusive", "cache reuse unverified: insufficient repeats with substantial reuse; " + counts
+        status, summary, reason = (
+            "inconclusive", "cache reuse unverified: insufficient repeats with substantial reuse; " + counts,
+            rc.reason("insufficient_cache_reuse", verified=len(verified), required=minimum),
+        )
     else:
         summary = "Prefix reuse observed with discriminative independent controls; " + counts
     metrics["first_repeat"] = {
@@ -631,7 +653,7 @@ def _prefix_reuse(records, settings, minimum, stats):
         ),
         "interpretation": "First observed use is not proof of an empty cache; timing alone does not establish reuse.",
     }
-    return status, summary, metrics
+    return status, summary, reason, metrics
 
 
 def results(run, target, stats, violations, missing_timing, *, saturated=False):
@@ -664,13 +686,14 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
         quality = run_quality(run, records, target.name, configured_metrics(config.limits, check))
         prefix = _prefix_reuse(records, config.prefix, config.limits.min_samples, stats) if check == "prefix" else None
         rejected = [r for r in records if _context_rejection(r)] if check == "prefix" else []
-        status, summary, metrics = evaluate_workload(
+        status, summary, reason, metrics = evaluate_workload(
             check, records, config, quality, stats, violations, missing_timing,
             unfinished=check in run.unfinished[target.name],
             observation=run.observations[target.name],
             delays=scheduling_delay_windows(run) if check == "sessions" else None,
             prefix=prefix,
             prefix_rejected=rejected,
+            session_stop_codes=run.session_stop_codes if check == "sessions" else None,
         )
         result.append(
             CheckResult(
@@ -681,6 +704,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
                 summary=summary,
                 metrics=metrics,
                 evidence_ids=[r.id for r in records],
+                reasons=[reason] if reason is not None else [],
             )
         )
     return result

@@ -3,12 +3,15 @@ from __future__ import annotations
 import asyncio
 from itertools import combinations
 
-from giraffe import clock
-from giraffe.logprobs import compare_samples, comparison_status
+from giraffe import clock, reason_codes as rc
+from giraffe.logprobs import (DELTA_EXCEEDS_TOLERANCE, TOKEN_DIVERGENCE,
+                              compare_samples, comparison_verdict)
 from giraffe.overlap import NEEDS_STREAM, evidenced_overlap, peak_evidenced_concurrency, scheduling_delay_windows
 
 # Few near-certain tokens say nothing about probability consistency.
 MIN_COMPARED_POSITIONS = 32
+LOGPROBS_MISSING = "logprobs_missing"
+LOGPROB_FAIL_CAUSES = (TOKEN_DIVERGENCE, DELTA_EXCEEDS_TOLERANCE, LOGPROBS_MISSING)
 
 
 def sample_count(count, level):
@@ -171,9 +174,15 @@ async def run_logprob_consistency(run, target, client, fixtures):
 
 
 def summarize_logprobs(records, settings, *, min_samples=2):
+    return assess_logprobs(records, settings, min_samples=min_samples)[0]
+
+
+def assess_logprobs(records, settings, *, min_samples=2):
     options = settings.logprobs
     width = corpus_width(settings)
     conditions = []
+    fail_causes = set()
+    coverage_gaps = {}
     prefix_cache = {}
     measured = [r for r in records if r.workload.get('phase') == 'measured']
     def usable(r):
@@ -204,20 +213,27 @@ def summarize_logprobs(records, settings, *, min_samples=2):
                         and all(usable(r) and r.logprob_evidence.status == 'available' for r in cohort)
                         and len(available) >= min_samples
                         and comparison['compared_positions'] >= MIN_COMPARED_POSITIONS)
-            status = comparison_status(comparison, options, complete)
+            status, causes = comparison_verdict(comparison, options, complete)
+            fail_causes.update(causes)
             reasons = []
             truncated = sorted({r.requested_max_tokens for r in cohort if r.finish_reason == 'length'})
             if truncated:
+                coverage_gaps["output_budget_exhausted"] = None
                 reasons.append(f"The output budget ({', '.join(map(str, truncated))} tokens) was exhausted before the complete logprob passage; raise max_output_tokens.")
             if level > 1 and len(available) < min_samples:
-                reasons.append(NEEDS_STREAM if not any(r.stream for r in samples) else
-                               'Requested concurrency was not evidenced by overlapping server output.')
+                streamed = any(r.stream for r in samples)
+                if samples:
+                    coverage_gaps["overlap_not_evidenced" if streamed else "streaming_off"] = None
+                reasons.append('Requested concurrency was not evidenced by overlapping server output.'
+                               if streamed else NEEDS_STREAM)
             if comparison['compared_positions'] < MIN_COMPARED_POSITIONS:
+                coverage_gaps["too_few_positions"] = None
                 reasons.append(f"Fewer than {MIN_COMPARED_POSITIONS} token positions were compared.")
                 status = 'inconclusive' if status in {'pass', 'diagnostic'} else status
             if options.support == 'required' and any(r.logprob_evidence and
                     r.logprob_evidence.status in {'missing', 'rejected'} for r in cohort):
                 status = 'fail'
+                fail_causes.add(LOGPROBS_MISSING)
             conditions.append({'shape': shape, 'level': level, 'status': status, 'coverage_complete': complete,
                 'coverage_reasons': reasons,
                 'planned_requests': planned, 'issued_requests': len(samples),
@@ -239,7 +255,8 @@ def summarize_logprobs(records, settings, *, min_samples=2):
                 samples = [r for r in measured if r.workload['input_bucket'] == shape and r.workload['level'] in {left, right} and usable(r) and r.workload.get('load_qualified', False) and (r.workload['level'] == 1 or r.stream)]
                 comparison = compare_samples(samples, cross=True, prefix_cache=prefix_cache)
                 complete = all(c['coverage_complete'] for c in conditions if c['shape'] == shape and c['level'] in {left, right})
-                cross_status = comparison_status(comparison, options, complete)
+                cross_status, causes = comparison_verdict(comparison, options, complete)
+                fail_causes.update(causes)
                 if comparison['compared_positions'] < MIN_COMPARED_POSITIONS and cross_status in {'pass', 'diagnostic'}:
                     cross_status = 'inconclusive'
                 cross_conditions.append({'shape': shape, 'levels': [left, right],
@@ -247,7 +264,14 @@ def summarize_logprobs(records, settings, *, min_samples=2):
     statuses = [item['status'] for item in conditions + cross_conditions]
     status = 'fail' if 'fail' in statuses else 'inconclusive' if 'inconclusive' in statuses else 'pass' if options.strict else 'diagnostic'
     deltas = [c['max_absolute_delta'] for c in cross_conditions if c['max_absolute_delta'] is not None]
-    return {'status': status, 'strict': options.strict,
+    reason = None
+    if status == "fail":
+        reason = rc.reason("logprob_consistency_failed",
+                           fail_causes=[cause for cause in LOGPROB_FAIL_CAUSES if cause in fail_causes])
+    elif status == "inconclusive":
+        reason = (rc.reason("logprob_comparison_incomplete", coverage_gaps=list(coverage_gaps))
+                  if coverage_gaps else rc.reason("logprob_comparison_incomplete"))
+    metrics = {'status': status, 'strict': options.strict,
             'max_cross_level_delta': max(deltas, default=None),
             'cross_level_token_divergences': sum(c['token_divergences'] for c in cross_conditions), 'tolerance': options.tolerance,
             'top_logprobs': options.top_logprobs, 'support': options.support,
@@ -255,3 +279,5 @@ def summarize_logprobs(records, settings, *, min_samples=2):
             'priming_rounds': options.priming_rounds, 'conditions': conditions, 'cross_conditions': cross_conditions,
             'within_level_interpretation': 'Run-to-run repeatability; cross_conditions compare concurrency against level 1.',
             'interpretation': 'Natural-log probability differences, not throughput or correctness. Client overlap does not establish server batch membership. Unknown alternatives are not probability zero.'}
+
+    return metrics, reason
