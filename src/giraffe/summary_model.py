@@ -17,7 +17,7 @@ from . import reason_codes as rc, states
 from .conditions import condition_labels
 from .deployment import placement_visible, redact_url
 from .check_verdicts import caveat_text
-from .models import CHECK_NAMES, CheckResult, RunReport, known_request_counts
+from .models import CHECK_NAMES, CheckResult, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 
@@ -70,7 +70,7 @@ class PerformanceBlock:
 
 @dataclass(frozen=True)
 class ExtraSection:
-    kind: str  # gateway_policy, gateway_attribution, gateway_access, multi_user or baseline
+    kind: str  # response_warnings, gateway_policy, gateway_attribution, gateway_access, multi_user or baseline
     target: str
     data: Any
 
@@ -93,6 +93,7 @@ class RunSummary:
     optional: list[OptionalItem] = field(default_factory=list)
     performance: list[PerformanceBlock] = field(default_factory=list)
     sections: list[ExtraSection] = field(default_factory=list)
+    load_workloads: dict[str, list[dict]] = field(default_factory=dict)  # target -> Load test workload summaries
     telemetry: dict[str, list[str]] = field(default_factory=dict)  # target -> snapshot statuses
     placement: dict[str, dict] = field(default_factory=dict)  # target -> model_placement record, when shown
     unselected: list[tuple[str, str]] = field(default_factory=list)  # (id, name)
@@ -440,8 +441,21 @@ def _placement(report: RunReport, targets: list[str]) -> dict[str, dict]:
     return found
 
 
+def response_warning_summary(report: RunReport) -> dict[str, int | list[ResponseWarning]] | None:
+    """Count saved requests with warnings and collect the warning codes they carry."""
+    count = 0
+    observed: set[ResponseWarning] = set()
+    for record in report.requests:
+        if record.response_warnings:
+            count += 1
+            observed.update(record.response_warnings)
+    return {"count": count, "observed": sorted(observed)} if count else None
+
+
 def _sections(report: RunReport) -> list[ExtraSection]:
     sections = []
+    if warnings := response_warning_summary(report):
+        sections.append(ExtraSection("response_warnings", "", warnings))
     for check in report.checks:
         if check.id == "gateway_policy" and (policy := check.metrics.get("gateway_policy")):
             sections.append(ExtraSection("gateway_policy", check.target, policy))
@@ -455,6 +469,12 @@ def _sections(report: RunReport) -> list[ExtraSection]:
         sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report),
                                                       "targets": report.baseline.get("targets", [])}))
     return sections
+
+
+def _load_workloads(report: RunReport) -> dict[str, list[dict]]:
+    """The workload summaries recorded in each target's Load test metrics."""
+    return {check.target: check.metrics["workloads"] for check in report.checks
+            if check.id == "load" and check.metrics.get("workloads")}
 
 
 def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_path: Path | None = None,
@@ -472,7 +492,7 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         note=" ".join(_summary_text(report).split()), checks=_check_lines(report, targets),
         optional=[OptionalItem(target_name, name, reason) for target_name in targets
                   for name, reason in _optional_measurements(report, target_name)],
-        performance=_performance(report), sections=_sections(report), telemetry=_telemetry(report, targets),
+        performance=_performance(report), sections=_sections(report), load_workloads=_load_workloads(report), telemetry=_telemetry(report, targets),
         placement=_placement(report, targets),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
         directory=directory)

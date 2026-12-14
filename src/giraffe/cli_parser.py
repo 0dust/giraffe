@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -18,7 +20,7 @@ import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, RunConfig, RunReport
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -74,6 +76,16 @@ class ArgumentParser(argparse.ArgumentParser):
         raise UsageError(message)
 
 
+def local_state_file(value: str) -> Path:
+    # Check the raw argument before Path normalizes URL and UNC separators.
+    path = Path(value)
+    if not value.strip() or value.replace("\\", "/").startswith("//") or (
+        not path.drive and re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", value.lstrip())
+    ):
+        raise argparse.ArgumentTypeError("provide a local file path without a URL scheme or network share")
+    return path
+
+
 def nonnegative(value: str) -> int:
     number = int(value)
     if number < 0:
@@ -124,6 +136,24 @@ def parser() -> argparse.ArgumentParser:
     app.add_argument("--version", action="version", version=__version__)
     commands = app.add_subparsers(dest="command", required=True)
     commands.add_parser("describe", help="Print checks, defaults and the full configuration schema as JSON")
+    idle = commands.add_parser("idle-unload", help="Observe idle unloading without contacting the service",
+                               description="Read live local snapshots of an already loaded model. "
+                                           "Both times count from the last completed request.")
+    idle.add_argument("--state-file", type=local_state_file, required=True, metavar="PATH",
+                      help="Local JSON snapshot refreshed by the model controller")
+    idle.add_argument("--model", required=True, help="Exact model identifier in the snapshot")
+    idle.add_argument("--idle-timeout", type=int, required=True, metavar="SECONDS",
+                      help="Expected idle timeout in whole seconds (at least 1)")
+    idle.add_argument("--observe-for", type=int, required=True, metavar="SECONDS",
+                      help="End of the idle window, later than the timeout and at most 86400 seconds")
+    idle.add_argument("--min-release-bytes", type=int, metavar="BYTES",
+                      help="Also require a drop of at least this many process GPU bytes")
+    score = commands.add_parser("score-reply", help="Measure token score drift for a fixed reply on vLLM",
+                                description="Replay a fixed continuation on a baseline and optional candidate vLLM target.")
+    score.add_argument("--config", required=True, type=Path,
+                       help="YAML/JSON with prompt, continuation, repeats, baseline and optional candidate (- reads stdin)")
+    score.add_argument("--preview", action="store_true",
+                       help="Show the request plan without resolving credentials or sending traffic")
     marker = commands.add_parser("mark-scale-down", help="Mark an external replica removal in an active run")
     marker.add_argument("run_dir", type=Path)
     marker.add_argument("--event-id", required=True)
@@ -152,7 +182,7 @@ def parser() -> argparse.ArgumentParser:
     importer.add_argument("--file", required=True, type=Path)
     importer.add_argument("--input-field")
     importer.add_argument("--expected-field")
-    importer.add_argument("--scorer", choices=["judge", "exact"], default="judge")
+    importer.add_argument("--scorer", choices=DATASET_SCORERS, default="judge")
     trial = commands.add_parser("try-example", help="Run one dataset example against one target")
     trial.add_argument("--config", required=True, type=Path)
     trial.add_argument("--case", required=True, dest="fixture_id")
@@ -253,6 +283,10 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
+        run.add_argument("--max-starting-gpu-memory-mib", type=int, metavar="MIB",
+                         help="Block before inference if any selected GPU exceeds this MiB limit or cannot be verified (first target)")
+        run.add_argument("--gpu-devices", metavar="DEVICES",
+                         help="Comma-separated GPU indices or GPU- UUIDs for --max-starting-gpu-memory-mib (first target)")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
         run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
@@ -341,7 +375,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     experiment.add_argument("--pair", required=True, action="append", nargs=3,
                             metavar=("ORDER", "A_REPORT", "B_REPORT"),
                             help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
-    for command in (recheck, experiment):
+    for command in (idle, score, recheck, experiment):
         command.add_argument("--output-format", choices=["text", "json"], default="text",
                              help="Result format on stdout")
         command.add_argument("--json", action="store_const", const="json", dest="output_format",
@@ -417,10 +451,40 @@ def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None
     return deepcopy(config)
 
 
-def load_configuration(path: Path) -> dict:
+def _unique_reply_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise yaml.YAMLError()
+        fields[key] = value
+    return fields
+
+
+class _ReplyLoader(yaml.SafeLoader):
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        # Check explicit fields before YAML expands merges so inherited defaults can be overridden.
+        _unique_reply_fields((key.value, value) for key, value in node.value)
+        return node
+
+
+def _parse_reply_config(raw: str | bytes):
+    # YAML folds literal U+0085 and splits JSON surrogate pairs, changing fixed text.
+    try:
+        try:
+            return json.loads(raw, object_pairs_hook=_unique_reply_fields)
+        except json.JSONDecodeError:
+            return yaml.load(raw, Loader=_ReplyLoader)
+    except (ValueError, LookupError, AttributeError, TypeError, OverflowError, RecursionError):
+        # Tagged YAML constructors can raise built-in exceptions containing private text.
+        raise yaml.YAMLError() from None
+
+
+def load_configuration(path: Path, *, preserve_json_text: bool = False) -> dict:
     if path != Path("-") and not path.exists():
         raise ValueError(f"config file not found: {path}")
-    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_bytes())
+    raw = sys.stdin.read() if path == Path("-") else path.read_bytes()
+    values = _parse_reply_config(raw) if preserve_json_text else yaml.safe_load(raw)
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values
@@ -466,7 +530,8 @@ def reject_removed_command(arguments: list[str]) -> None:
 # Flags that only describe a new target; a saved or file configuration already has its targets.
 TARGET_FLAGS = ("url", "model", "api_key_env")
 # Flags that change the first configured target.
-FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url")
+FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url",
+                      "max_starting_gpu_memory_mib", "gpu_devices")
 # RunConfig fields set by a flag of another name, and the flags that leave a field unset.
 FIELD_DESTINATIONS = {"concurrency": "simultaneous_limit"}
 UNSET_FLAGS = {"no_max_requests": "max_requests", "no_max_duration": "max_duration_seconds",
@@ -562,14 +627,31 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
         embed_request_pack_file(values, args.request_pack_file)
     if args.command == "cold-start":
         values["restart_target"] = args.restart
-    if getattr(args, "deployment_file", None):
-        from giraffe.deployment import load_metadata
-        values["targets"][0].setdefault("deployment", {}).update(load_metadata(args.deployment_file))
-    for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
-        if getattr(args, key, None) is not None:
-            values["targets"][0][key] = getattr(args, key)
+    targets = values["targets"]
+    if isinstance(targets, list) and targets and isinstance(targets[0], dict):
+        _apply_first_target_flags(args, targets[0])
     args._configuration_input = values
     return RunConfig.model_validate(values)
+
+
+def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:
+    if args.deployment_file:
+        from giraffe.deployment import load_metadata
+        target.setdefault("deployment", {}).update(load_metadata(args.deployment_file))
+    for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
+        if getattr(args, key) is not None:
+            target[key] = getattr(args, key)
+    if args.max_starting_gpu_memory_mib is None and args.gpu_devices is None:
+        return
+    guard = target.get("starting_gpu_memory")
+    if guard is not None and not isinstance(guard, dict):
+        raise ValueError("starting_gpu_memory must be an object with max_mib and devices")
+    settings = dict(guard or {})
+    if args.max_starting_gpu_memory_mib is not None:
+        settings["max_mib"] = args.max_starting_gpu_memory_mib
+    if args.gpu_devices is not None:
+        settings["devices"] = [device.strip() for device in args.gpu_devices.split(",")]
+    target["starting_gpu_memory"] = settings
 
 
 def discover_model(args: argparse.Namespace, values: dict | None = None, target: dict | None = None) -> str:

@@ -242,8 +242,11 @@ def test_saved_correctness_keeps_late_blockers(saved_run, monkeypatch, cause, wr
         def blocked(run, target):
             if cause == "client":
                 run.observations[target.name]["client_error"] = reason
+                run.client_error_reasons[target.name] = runner.rc.reason(
+                    "client_setup_failed", setup_cause="http_client_error")
             else:
                 run.observations[target.name]["restart"] = {"status": runner.states.RESTART_BLOCKED, "reason": reason}
+                run.restart_reasons[target.name] = runner.rc.reason("restart_not_ready")
             return checks(run, target)
 
         monkeypatch.setattr(runner, "_checks", blocked)

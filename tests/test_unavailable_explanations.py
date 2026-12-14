@@ -620,17 +620,23 @@ IDENTITY_OWNERS = {
 }
 
 
+def load_point_id(pattern='concurrent', level=1):
+    return f'load_primary_combinations_short_short_{pattern}_' + (f'r{level}' if pattern == 'constant' else f'c{level}')
+
+
 def identity_report(check='load', pattern='concurrent', completion='late'):
+    # Only the load executor records schedule rows here; they name its point.
     end = 1500 if completion == 'late' else 500
-    r = record(check_ids=[check], scenario=f'{check}_c1', stream=True, timing_schema=1,
+    point = load_point_id(pattern)
+    r = record(check_ids=[check], scenario=point if check == 'load' else f'{check}_c1', stream=True, timing_schema=1,
                end=end, first_output_ms=10, scheduled_ms=0 if pattern == 'constant' else None,
-               load_point=({'point_id': 'load_c1', 'source': 'primary', 'pattern': pattern}
+               load_point=({'point_id': point, 'source': 'primary', 'pattern': pattern}
                            if check == 'load' else None),
                workload={'pattern': pattern} if check == 'load' else {})
-    transitions = [dict(stage_id='send', kind='arrival_rate' if pattern == 'constant' else 'concurrency',
+    transitions = [dict(stage_id=point, kind='arrival_rate' if pattern == 'constant' else 'concurrency',
                         start_ms=0, end_ms=1000, check_id=check,
                         **({'intended_rate_rps': 1} if pattern == 'constant' else {'intended_concurrency': 1})),
-                   dict(stage_id='drain', kind='drain', start_ms=1000, end_ms=2000, check_id=check)]
+                   dict(stage_id=point + '.drain', kind='drain', start_ms=1000, end_ms=2000, check_id=check)] if check == 'load' else []
     value = report([r], config={'targets': [{'name': 't'}], 'checks': list(CHECK_NAMES)},
                    observations={'targets': {'t': {'schedule_transitions': transitions}}})
     value.manifest['effective_checks'] = {name: {} for name in CHECK_NAMES}
@@ -643,20 +649,17 @@ def test_stage_dispatch_identity_survives_completion_in_drain():
     windows = value.performance['targets'][0]['windows']
     assert all(w['check_ids'] == ['load'] and w['cohort_check'] == 'load' for w in windows)
     stage = next(w for w in windows if w['id'].startswith('stage:0:'))
-    assert (stage['dispatch_count'], stage['completion_count']) == (1, 0)
+    # The stage runs through its own drain, so the reply finishing there is the stage's.
+    assert (stage['dispatch_count'], stage['completion_count'], stage['end_ms']) == (1, 1, 2000)
     full = next(w for w in windows if w['kind'] == 'full')
     assert (full['dispatch_count'], full['completion_count']) == (1, 1)
     rows = summary(value, window=stage['id'])['metrics']
+    assert rows['response_latency']['value'] == 1500
     for key in ('goodput', 'latency_attainment', 'offered_rate', 'drops', 'highest_acceptable_rate'):
         row = rows[key]
         assert row['cause'] != 'not_applicable' or 'fixed concurrency' in row['reason']
         assert 'not a' not in row['reason']
-    row = rows['goodput']
-    assert row['cause'] == 'too_few_samples'
-    assert 'dispatched 1 request' in row['reason']
-    assert 'finished after it ended (during drain)' in row['reason']
-    assert 'load_test.schedule.duration_seconds' in row['action']
-    assert len(row['reason']) <= 200 and len(row['action']) <= 170
+        assert 'during drain' not in (row['reason'] or '')
 
 
 @pytest.mark.parametrize('check,pattern', [('load', 'concurrent'), ('load', 'constant'),
@@ -667,10 +670,8 @@ def test_window_identity_is_cohort_scoped_and_never_vacuous(check, pattern, comp
     for window in value.performance['targets'][0]['windows']:
         records = value.requests
         population = (records if window['kind'] == 'full' else
-                      [r for r in records if window['start_ms'] <= r.completed_ms <= window['end_ms']
-                       and (window.get('end_inclusive') or r.completed_ms < window['end_ms'])])
-        dispatched = [r for r in records if window['kind'] == 'full'
-                      or window['start_ms'] <= r.dispatch_ms < window['end_ms']]
+                      [r for r in records if window['start_ms'] <= r.dispatch_ms < window['sending_end_ms']])
+        dispatched = population
         facts = WindowFacts(value, window, population, population, population, [], window['duration_s'],
                             population, cohort=records, dispatched=dispatched)
         assert facts.owned_checks == frozenset({check})
@@ -707,8 +708,9 @@ def test_g1_explanations_never_contradict_window_identity(check, pattern, comple
     value = identity_report(check, pattern, completion)
     target = value.performance['targets'][0]
     windows = list(target['windows'])
-    empty = dict(windows[0], id='send-empty', kind='stage', start_ms=3000, end_ms=4000,
-                 includes_drain=False, dispatch_count=0, completion_count=0, request_count=0)
+    # A later point that admitted no request: its stage population is empty.
+    empty = dict(windows[0], id='send-empty', kind='stage', stage_id=load_point_id(level=2), start_ms=3000, sending_end_ms=4000, end_ms=4000,
+                 sending_s=1, drain_s=0, dispatch_count=0, completion_count=0, request_count=0)
     windows.append(empty)
     selected = value.manifest['effective_checks']
     owner_explanations = {}
@@ -730,10 +732,6 @@ def test_g1_explanations_never_contradict_window_identity(check, pattern, comple
             for applies, forbidden in IDENTITY_CONTRADICTIONS:
                 if applies(owner_check, window, selected):
                     assert not re.search(forbidden, row['reason'] or ''), (window['id'], key, row)
-    # Also cover a drain-only selected interval without any dispatch in it.
-    if completion == 'late':
-        drain = next(w for w in windows if w.get('includes_drain') and w['kind'] == 'stage')
-        assert drain['dispatch_count'] == 0 and drain['completion_count'] == 1
 
 
 
@@ -1034,13 +1032,14 @@ def test_missing_saved_window_identity_keys_fall_back_to_cohort():
 
 def test_stage_schedule_pattern_wins_over_other_patterns_in_the_cohort():
     value = identity_report()
-    value.requests = [record('held', start=0, end=500, check_ids=['load'],
-                             load_point={'point_id': 'held', 'source': 'primary', 'pattern': 'concurrent'}),
-                      record('arrival', start=2000, end=2500, check_ids=['load'], scheduled_ms=2000,
-                             load_point={'point_id': 'arrival', 'source': 'primary', 'pattern': 'constant'})]
+    held, arrival = load_point_id('concurrent'), load_point_id('constant')
+    value.requests = [record('held', start=0, end=500, check_ids=['load'], scenario=held,
+                             load_point={'point_id': held, 'source': 'primary', 'pattern': 'concurrent'}),
+                      record('arrival', start=2000, end=2500, check_ids=['load'], scheduled_ms=2000, scenario=arrival,
+                             load_point={'point_id': arrival, 'source': 'primary', 'pattern': 'constant'})]
     value.observations['targets']['t']['schedule_transitions'] = [
-        dict(stage_id='held', kind='concurrency', start_ms=0, end_ms=1000, check_id='load', intended_concurrency=1),
-        dict(stage_id='arrival', kind='arrival_rate', start_ms=2000, end_ms=3000, check_id='load', intended_rate_rps=1)]
+        dict(stage_id=held, kind='concurrency', start_ms=0, end_ms=1000, check_id='load', intended_concurrency=1),
+        dict(stage_id=arrival, kind='arrival_rate', start_ms=2000, end_ms=3000, check_id='load', intended_rate_rps=1)]
     value.performance = build_performance(value)
     sending = next(w for w in value.performance['targets'][0]['windows'] if w['id'].startswith('stage:0:'))
     rows = summary(value, window=sending['id'])['metrics']
@@ -1066,15 +1065,16 @@ def test_exporter_route_survives_availability_and_privacy_guards(url, safe):
 
 
 def stopped_stage_report():
-    rows = [record('clean', start=0, end=500, check_ids=['load'], scenario='load_c1',
+    first, second = load_point_id(level=1), load_point_id(level=2)
+    rows = [record('clean', start=0, end=500, check_ids=['load'], scenario=first,
                    stream=True, timing_schema=1, first_output_ms=10, answer_reads=1,
-                   load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'concurrent'},
+                   load_point={'point_id': first, 'source': 'primary', 'pattern': 'concurrent'},
                    workload={'pattern': 'concurrent'}),
-            record('stopped', start=1100, end=1500, check_ids=['load'], scenario='load_c1',
+            record('stopped', start=1100, end=1500, check_ids=['load'], scenario=second,
                    status='cancelled', valid=False, termination_reason='run_duration_limit',
-                   load_point={'point_id': 'load_c1', 'source': 'primary', 'pattern': 'concurrent'})]
-    transitions = [dict(stage_id=f's{i}', label=f'C{i+1}', kind='concurrency',
-                        start_ms=i*1000, end_ms=(i+1)*1000, intended_concurrency=i+1) for i in range(2)]
+                   load_point={'point_id': second, 'source': 'primary', 'pattern': 'concurrent'})]
+    transitions = [dict(stage_id=point, label=f'C{i+1}', kind='concurrency',
+                        start_ms=i*1000, end_ms=(i+1)*1000, intended_concurrency=i+1) for i, point in enumerate((first, second))]
     return report(rows, config={'targets': [{'name': 't'}], 'checks': ['load']},
                   observations={'targets': {'t': {'schedule_transitions': transitions}}},
                   abort_reason=states.STOP_MAX_DURATION, limits_reached=['max_duration_seconds'])
@@ -1083,15 +1083,18 @@ def stopped_stage_report():
 def test_stop_attribution_uses_selected_stage_requests_only():
     value = stopped_stage_report()
     clean = value.model_copy(update={'abort_reason': None, 'limits_reached': []})
+    first_point = load_point_id(level=1)
+    assert [w['stage_id'] for w in value.performance['targets'][0]['windows'] if w['kind'] == 'stage'] == [
+        first_point, load_point_id(level=2)]
     for window in value.performance['targets'][0]['windows']:
         if window['kind'] != 'stage':
             continue
         rows = summary(value, window=window['id'])['metrics']
         for label, predicate, forbidden in EVIDENCE_CONTRADICTIONS:
-            if label == 'stop requires own-window evidence' and predicate({'stop_affected': window['stage_id'] != 's0'}):
+            if label == 'stop requires own-window evidence' and predicate({'stop_affected': window['stage_id'] != first_point}):
                 for row in rows.values():
                     assert not re.search(forbidden, str((row.get('reason'), row.get('action'))))
-        if window['stage_id'] == 's0':
+        if window['stage_id'] == first_point:
             expected = summary(clean, window=window['id'])['metrics']
             for key, row in rows.items():
                 assert (row.get('cause'), row.get('reason'), row.get('action')) == (

@@ -237,7 +237,7 @@ export function configureTests(source, values, checks, {allowEmpty=false, allowI
     for (const name of packCorrectness ? [] : check.option_fields) {
       if (!values.has(`test_${check.id}_${name}`)) continue;
       const raw = values.get(`test_${check.id}_${name}`);
-      const value = ['trace_file','server_log','backend_verification'].includes(name) ? (String(raw || '').trim() || null) : numeric(raw, name, allowInvalid);
+      const value = ['trace_file','server_log'].includes(name) ? (String(raw || '').trim() || null) : numeric(raw, name, allowInvalid);
       if (value !== null && value === optionValue(source, check, name)) continue;
       // A saved override still owns its value when the global setting happens
       // to match it. Blank options and Reset remain explicit ways to inherit.

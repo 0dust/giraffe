@@ -280,6 +280,9 @@ Missing GPU telemetry and missing or inactive prefix caching do not change the
 verdict. GPU hardware faults and an exceeded configured temperature limit can
 still fail the run. Prompt cache evidence never fails the run.
 
+For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)
+to measure how the same supplied reply scores across replays and model versions.
+
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)
 after supplying existing test identity environment references. Network failures
@@ -346,6 +349,10 @@ Use `--checks` with `json` to add the structured-JSON check, and `--verbose` to 
 diagnostic stages and RAM measurements. JSON reports retain those measurements.
 
 Results are **pass**, **fail**, **inconclusive**, **skipped** or **blocked**. Missing delivery or measurement evidence stays inconclusive. Inspect the request evidence before attributing a failure to your inference server.
+
+To check whether a model unloads on schedule without waking it, use
+[`giraffe idle-unload`](https://github.com/0dust/giraffe/blob/main/docs/running.md#verify-idle-unloading)
+with a live local snapshot from your model controller.
 
 ## Documentation
 

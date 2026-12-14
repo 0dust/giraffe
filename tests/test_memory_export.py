@@ -157,8 +157,9 @@ def test_empty_requests_streams_valid_identical_json(tmp_path, legacy_export):
     expected = json.loads(legacy_export._old_storage_limited(legacy_export._old_retained(report), 0))
     json_path = write_report(report, tmp_path, max_run_storage=0)
     loaded = RunReport.model_validate_json(json_path.read_text())
-    # New writes aggregate final evidence, then loading uses that stored snapshot.
-    assert loaded.requests == RunReport.model_validate(expected).requests
+    # New writes aggregate final evidence, then loading uses that stored snapshot. The legacy
+    # writer kept a performance block for the dropped requests, so compare its requests only.
+    assert loaded.requests == [RequestRecord.model_validate(row) for row in expected["requests"]]
     assert loaded.conditions == []
     assert loaded.performance["available_targets"] == []
     assert json.loads(json_path.read_text())["performance"] == loaded.performance

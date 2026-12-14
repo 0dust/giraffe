@@ -117,6 +117,31 @@ def giraffe_resource_guard():
             pytest.fail("\n".join(errors), pytrace=False)
 
 
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item, nextitem):
+    """Fail on undeclared state writes after every finalizer this item's teardown ran.
+
+    Offer, gateway policy/access and multi-user guards record instead of raising inside
+    workload tasks. Module and session finalizers run in the last item's teardown, so a
+    violation they record is reported there, never on a test in the next module.
+    """
+    try:
+        result = yield
+    except BaseException:
+        if message := _undeclared_state_writes():
+            # Keep the original teardown failure; pytest prints this section beside it.
+            item.add_report_section("teardown", "undeclared state writes", message)
+        raise
+    if message := _undeclared_state_writes():
+        pytest.fail(message, pytrace=False)
+    return result
+
+
+def _undeclared_state_writes():
+    violations, states.STRICT_VIOLATIONS[:] = list(states.STRICT_VIOLATIONS), []
+    return violations and "Undeclared state writes:\n" + "\n".join(dict.fromkeys(violations))
+
+
 @pytest_asyncio.fixture(autouse=True)
 async def giraffe_task_guard(giraffe_resource_guard):
     """Inspect before pytest closes its loop and would silently cancel orphans."""

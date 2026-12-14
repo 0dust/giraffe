@@ -7,7 +7,7 @@ import random
 import uuid
 from functools import partial
 
-from giraffe import clock
+from giraffe import clock, states
 from giraffe.check_catalog import CHECK_CATALOG
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import refill, sample_count
@@ -302,7 +302,8 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
         if sampled["input_tokens"] is not None:
             prepared_prompt = prompt if workload else session_prompt(prompt, turn, value)
             preparation = prepared_inputs[(prepared_prompt, sampled["input_tokens"])]
-            if preparation["status"] != "calibrated" or preparation.get("reason_code") == "minimum_prompt_length":
+            if (preparation["status"] != states.TOKENIZER_CALIBRATION_CALIBRATED
+                    or preparation.get("reason_code") == states.TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH):
                 item["stop_reason"] = preparation.get("reason") or "requested input length could not be prepared"
                 run.unfinished[target.name].add(check)
                 break

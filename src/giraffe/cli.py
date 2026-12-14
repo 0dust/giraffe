@@ -620,6 +620,40 @@ def _main(argv: list[str] | None = None) -> int:
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
+        if args.command == "idle-unload":
+            from giraffe.idle_unload import observe
+            from giraffe.measurement_text import idle_unload_lines
+            from giraffe.terminal_summary import Terminal
+
+            result = observe(args.state_file, model=args.model, idle_timeout=args.idle_timeout,
+                             observe_for=args.observe_for, min_release_bytes=args.min_release_bytes)
+            exit_code = states.EXIT_CODES[result["outcome"]]
+            if json_output:
+                emit(result["outcome"], exit_code, result=result)
+            else:
+                print(Terminal(sys.stdout).render(idle_unload_lines(result)))
+            return exit_code
+        if args.command == "score-reply":
+            from giraffe.measurement_text import reply_plan_lines, reply_score_lines
+            from giraffe.reply_scoring import ScoreConfig, score_plan, score_reply
+            from giraffe.terminal_summary import Terminal
+
+            validation_input = load_configuration(args.config, preserve_json_text=True)
+            scoring = ScoreConfig.model_validate(validation_input)
+            if args.preview:
+                plan = score_plan(scoring)
+                if json_output:
+                    emit("preview", 0, request_plan=plan)
+                else:
+                    print(Terminal(sys.stdout).render(reply_plan_lines(plan)))
+                return 0
+            result = asyncio.run(score_reply(scoring))
+            exit_code = 0 if result["status"] == "measured" else states.EXIT_CODES["inconclusive"]
+            if json_output:
+                emit(result["status"], exit_code, report=result)
+            else:
+                print(Terminal(sys.stdout).render(reply_score_lines(result)))
+            return exit_code
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,
@@ -911,12 +945,20 @@ def _main(argv: list[str] | None = None) -> int:
             summary = comparison_summary(compared)
             status = summary["comparison_status"]
             exit_code = states.EXIT_CODES[status]
+            host_memory = {target.get("target"): target.get("host_memory") for target in compared.baseline.get("targets", [])}
             if json_output:
-                emit(status, exit_code, run_id=current.run_id, comparison=summary)
+                emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory)
             else:
+                from giraffe.summary_text import host_memory_comparison_lines
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                for name, comparison in host_memory.items():
+                    lines = host_memory_comparison_lines(comparison)
+                    if lines and len(host_memory) > 1:
+                        print(f"{name}:")
+                    for line in lines:
+                        print(f"  {line}" if len(host_memory) > 1 else line)
             return exit_code
         if args.command == "recheck":
             from giraffe.measurement_text import recheck_lines
@@ -1065,9 +1107,18 @@ def _main(argv: list[str] | None = None) -> int:
         preflight_targets = [target for target in config.targets
                              if not gateway_only or config.restart_target == target.name]
         preflight_counts: dict[str, int] = {}
+        gpu_block = None
         if args.command == "run" and not args.skip_preflight and preflight_targets:
             from giraffe.deployment import preparation_residency
             config._preparation_residency = asyncio.run(preparation_residency(config))
+            # The connection test itself can load a model. Measure the whole suite first
+            # and let the normal report writer persist even a blocked starting state.
+            if any(target.starting_gpu_memory for target in config.targets):
+                from giraffe.starting_gpu_memory import check_starting_gpu_memory, starting_gpu_memory_block
+
+                config._preflight_gpu_memory = asyncio.run(check_starting_gpu_memory(config))
+                gpu_block = starting_gpu_memory_block(config._preflight_gpu_memory)
+
             async def preflight():
                 for target in preflight_targets:
                     try:
@@ -1082,12 +1133,12 @@ def _main(argv: list[str] | None = None) -> int:
                         _warn(warning)
                 return None
 
-            blocked = asyncio.run(preflight())
+            blocked = None if gpu_block else asyncio.run(preflight())
             if blocked:
                 target, message = blocked
                 return _blocked_before_start(config, args, directory, emit if json_output else None,
                                              "preflight_failed", message, target=target)
-        if args.command == "run" and not args.skip_preflight and "load" in config.checks:
+        if args.command == "run" and not args.skip_preflight and not gpu_block and "load" in config.checks:
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
             config._preflight_context_windows = windows

@@ -67,14 +67,14 @@ from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, cond
 from giraffe.deployment import probe_context_windows, safe_config
 from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
 from giraffe.latency import load_observations
-from giraffe.models import ConfigDraft, CleanupCriteria, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker
+from giraffe.models import ConfigDraft, CleanupCriteria, DatasetScorer, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
 from giraffe.preflight import APIKeyInput, ConnectionTest, ModelDiscovery, PreflightError, TokenizerSelection, attach_api_key
 from giraffe.preflight import check_connection as _check_connection, discover_models as _discover_models
 from giraffe.reporting import (refresh_saved_observations, compare_baseline, report_write_warning, reproduction_export,
-                               save_failure_summary, write_comparison_report, write_report)
+                               retained_check, save_failure_summary, write_comparison_report, write_report)
 from giraffe.report_stream import expanded_report_chunks
 from giraffe.request_pack import pack_preview
 from giraffe.resources import PhaseSampler, SAMPLING
@@ -795,7 +795,7 @@ class DatasetPreview(Model):
     format: Literal["csv", "json"]
     input_field: str | None = None
     expected_field: str | None = None
-    scorer: Literal["judge", "exact"] = "judge"
+    scorer: DatasetScorer = "judge"
 
 
 class TryExample(SessionCredentials):
@@ -2516,7 +2516,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     report.observations.setdefault("client_timing_health", {}).update(pauses)
                     for check in report.checks:
                         progress({"event": "check_finished", "target": check.target,
-                                  "check": check.model_dump(mode="json")})
+                                  "check": retained_check(check, config.retention).model_dump(mode="json")})
                     # Pass the exception as data: asyncio may replace a task's
                     # CancelledError when it crosses a Future/loop boundary.
                 finally:

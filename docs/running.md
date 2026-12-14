@@ -85,6 +85,96 @@ its follow-up (`limits.backend_cancel`, `limits.backend_cancel.followup`, former
 `max_output_tokens` lets a reasoning model stream before the probe is cancelled. A larger allowance does not force a longer answer
 and still needs room alongside the prompt in the model's context window.
 
+### Server stop evidence
+
+Selecting Cancellation always checks whether the server stopped the cancelled request.
+A client disconnect alone cannot show that, so Giraffe reads the server's own record of
+the request. It needs Giraffe on the server's machine (a `localhost` URL), a declared
+engine (`metrics_profile` or deployment runtime) and that engine's evidence:
+
+- **vLLM:** start vLLM with `--scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler`,
+  Giraffe installed in the server's Python environment, `GIRAFFE_TRACE_FILE` (an existing
+  file) and `GIRAFFE_TRACE_MODEL` (the served model name); set
+  `test_options.cancellation.trace_file` to that file.
+- **SGLang:** run `giraffe sglang-traces --output FILE` (the `sglang-tracing` extra) with
+  SGLang exporting OTLP traces to `127.0.0.1:4318`; set `test_options.cancellation.trace_file`
+  to `FILE`.
+- **Ollama:** `test_options.cancellation.server_log` can show capacity release, which
+  leaves server stop inconclusive. Evidence that the server continued to the full output
+  budget can fail server stop. Giraffe needs the target to declare
+  `deployment.serving` `parallelism: 1` and `exclusive: true`; without them no probe is sent.
+
+Other engines report no per-request termination. When the settings do not qualify the
+target for server-stop probes, Giraffe sends no extra server-stop requests and reports
+why server stop is **inconclusive**. Cancellation is inconclusive unless another part
+fails, such as a wrong streamed answer. Either verdict makes CI exit non-zero with the
+default `--fail-on inconclusive`. A reply that finishes before the cancellation trigger
+(`cancel_after_chunks`, default 5 generated chunks) leaves cancellation unverified: "Reply finished before cancellation could be exercised."
+The request plan counts server-stop requests only for targets that meet these settings, and
+that count is an upper bound: it drops to 0 when the trace file or Ollama log cannot be read
+at run time, which the plan does not check because it is often previewed before the server
+starts.
+
+### Limit GPU memory before starting
+
+To keep another workload or a previous run from changing your starting conditions,
+set a maximum for the total memory already in use on **each** serving GPU.
+Include any model you intentionally keep loaded. A reading equal to the limit
+passes. Zero requires zero usage. Leave both settings unset to disable the check
+(the default).
+
+```sh
+giraffe run --url http://serve:8000/v1 --model my-model \
+  --metrics-url http://serve:9400/metrics \
+  --max-starting-gpu-memory-mib 1024 --gpu-devices 0,1
+```
+
+In the local UI, expand **Starting GPU memory limit** under the connection settings
+and enter the maximum in MiB and the serving GPUs. With this limit enabled,
+**Connect** lists models without sending an inference request, even when you
+enter a model name. If the list omits your model, enter its exact name and
+continue to choose checks without using **Connect**. The UI fields and CLI flags
+edit the first target. To protect multiple targets, configure each one in YAML
+or JSON. Use quoted indices or exact `GPU-` UUIDs from the exporter, one selector
+per device.
+
+```yaml
+config_version: 2
+targets:
+  - name: local
+    url: http://serve:8000/v1
+    model: my-model
+    metrics_url: http://serve:9400/metrics
+    starting_gpu_memory:
+      max_mib: 1024
+      devices: ["0", "1"]
+```
+
+Giraffe reads the target's `metrics_url` on the same hostname (another port is
+fine), or `/metrics` on the target origin. Use an exporter that measures the
+serving GPUs directly. The endpoint must publish device-wide
+`DCGM_FI_DEV_FB_USED` (MiB) or `DCGM_FI_DEV_FB_USED_BYTES` (bytes) with the
+original sample time in [Prometheus text format](https://prometheus.io/docs/instrumenting/exposition_formats/#text-format-details).
+The final field below illustrates the Unix timestamp in milliseconds.
+
+```text
+DCGM_FI_DEV_FB_USED{gpu="0"} 512 1797120000000
+DCGM_FI_DEV_FB_USED{gpu="1"} 1536 1797120000000
+```
+
+[DCGM can return cached values](https://docs.nvidia.com/datacenter/dcgm/latest/learn/getting-started-for-application-developers/index.html).
+An exporter without sample timestamps cannot establish freshness. Keep the
+original field timestamp when relaying readings. The maximum age is
+`metrics_max_age_seconds` (default 60 seconds), including the GPU check's override
+when selected. Clocks may differ by up to five seconds into the future.
+
+Giraffe checks every configured limit before the connection probe, restart,
+readiness or warm-up. The limit applies even with `--skip-preflight` and works
+independently of the optional `gpu` check. One over-limit reading, missing or
+stale sample, or ambiguous device blocks the whole run before any inference.
+The saved report records each device's source, sample time, measured MiB,
+limit and outcome under `observations.targets.<name>.starting_gpu_memory`.
+
 ### Reasoning models
 
 YAML `request_options` are defaults for ordinary requests: a fixture or request-pack
@@ -185,13 +275,14 @@ giraffe ui --port 8768 --runs-dir runs/local --config examples/local.yaml
 ```
 
 Paste the endpoint in **Connect** and choose **Connect** (**Reconnect** after a
-successful test). If model listing
-returns one model, it is selected automatically; otherwise choose or enter a
-model. An explicitly entered model skips discovery. The test sends at most one
-short completion with a 32-token cap and a 15-second total timeout. It checks for
-a usable response, not accuracy or load capacity, and creates no run report.
-Editing the endpoint, model or authentication clears the result. A manually
-specified model can be used without a successful connection test.
+successful test). If model listing returns one model, Giraffe selects it
+automatically. Otherwise, choose or enter a model. With a starting GPU memory
+limit, **Connect** lists models and defers inference until the run. Without a
+limit, an explicitly entered model skips discovery. The connection test can
+then send one short completion with a 32-token cap and a 15-second total timeout
+to check for a usable response. **Connect** creates no run report. Editing the
+endpoint, model or authentication clears the result. A manually specified model
+can be used without a successful connection test.
 
 **Checks** initially shows the full catalog. Without `--config`, `access`,
 `serving`, `correctness` and `first_output` are selected. Use **Selected** to show only
@@ -268,6 +359,26 @@ giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+### Response warnings
+
+If the run summary shows response warnings, select **Show flagged requests**
+in the browser or HTML report to see the affected replies under **Individual
+requests**. Each request counts once, even if both warnings apply. Giraffe
+saves the `response_warnings` codes in `report.json` even with `--retention none`
+and answer checking off.
+
+- `repeated_tail` flags at least eight consecutive copies of the same text at
+  the end of the answer or just before trailing whitespace. The pattern contains
+  a letter or digit, spans at most 256 characters and repeats across at least
+  64 characters.
+- `excessive_whitespace` flags at least 16 trailing line breaks after an answer.
+  CRLF counts as one break. Giraffe also counts standalone CR and LF, vertical
+  tab, form feed, next line (NEL), line separator and paragraph separator.
+
+These patterns can be intentional. The warnings leave scores, request status
+and stop reasons unchanged. Throughput still uses reported token counts,
+including tokens spent on repeated text or blank lines.
+
 ## Run a saved run again
 
 `giraffe run --from RUN_DIR` (or `--from REPORT.json`, a saved report file) reruns the
@@ -276,7 +387,7 @@ one the UI's **Run again** uses. The targets (endpoint, model and key) come from
 run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
 `--checks` replaces the checks:
 
-`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
+`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
 
 ```sh
 giraffe run --from runs/before
@@ -368,6 +479,34 @@ Answer lengths are observations, not better/worse judgments.
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.
+
+Each target's **Deployment** section in the Runs UI and `giraffe run --baseline`
+shows host-wide RAM and swap used for the baseline and current runs. The
+comparison shows the start and peak usage, the capacity at the peak, and how
+many readings covered each metric on each side. `giraffe compare` includes the
+same evidence in text and JSON. If
+`targets[].host_metrics_url` is set, Giraffe uses the node_exporter scrapes taken
+while that target's requests ran, also for an SSH-forwarded or other local port.
+Otherwise Giraffe samples a local target on macOS or Linux when a request
+window opens and roughly once per second while requests are in flight. A local
+target uses `localhost` or a loopback address. A remote target without an
+exporter has no host measurements.
+
+A reading is due if it starts while the target has requests in flight. A local
+read must also finish in that same window. Restarts, preparation, idle time and
+scoring are outside the window. Local sampling includes deferred gateway probes.
+If requests run after exporter sampling stops, Giraffe shows the available
+measurements and withholds the peak difference. If the exporter hit its sample
+limit, raise `metrics_max_samples` or `metrics_interval_seconds`.
+
+Giraffe compares RAM and swap independently. A peak difference requires matching
+sources, definitions, units, windows and intervals. Both runs must cover the
+same portion of the workload without an interrupted request. Timed windows must
+have the same configured length, even when throughput differs. Every reading due
+must succeed, with one fresh series per gauge from a single host for exporters.
+Other targets on the same host must overlap in both runs or neither. Host
+memory includes all processes on that host. It is separate from Giraffe's own
+memory and never changes the comparison outcome.
 
 **Show** filters measurements by **All measurements**, **With warnings**, or
 **Without warnings**. A result without warnings can still be a regression.
@@ -572,6 +711,96 @@ tokenizer. Explicitly configuring an HF tokenizer without the extra fails with
 an install hint; automatic resolution silently falls back to built-in sizing.
 The UI verifies a typed **Token ID / tokenizer** before continuing. **Automatic**
 and **builtin** need no setup check; Automatic resolves when the run starts.
+
+## Verify idle unloading
+
+Use `giraffe idle-unload` when your model controller can publish its own residency
+and request activity to a local file. Giraffe reads only that file. It skips
+preflight, discovery and inference, so even a gateway that counts status checks
+as traffic sees no requests from the check.
+
+Stop other clients and probes, start the publisher below, then load the model
+with one request. Wait for a fresh snapshot showing the request finished.
+Start the command while the model is still loaded and **before** the idle timeout.
+
+```sh
+giraffe idle-unload --state-file ./chat.json --model chat \
+  --idle-timeout 60 --observe-for 75 --json
+```
+
+Both times are whole seconds **since the last completion**, including time before
+Giraffe started. Here the expected unload window is 60 through 75 seconds,
+inclusive. Allow time for the controller's timer and teardown. Choose
+`1 <= idle-timeout < observe-for <= 86400`. Giraffe waits for the first sample
+covering the end, allowing up to two extra seconds for delivery. Use
+`--json` or `--output-format json` for the outcome, exit code and a
+`result` with the timing, source, stable `reason_code` and readable reason.
+See [command outcomes](states.md#idle-unload-command-outcomes).
+
+### Publish model state
+
+**Publish every half second**, including after unload. Samples more than
+two seconds old, gaps over two seconds and future timestamps invalidate the
+check. Use a private local directory, one writer and the same clock as Giraffe.
+
+Adapt this POSIX example to your controller's in-memory state. Take one coherent
+reading under the same lock that protects admission, completion and lifecycle
+events. On Windows, use `giraffe.run_files.replace_run_file(pending, path)`
+in place of `pending.replace(path)` to handle concurrent readers.
+
+```python
+import json
+import time
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+def publish(state, path=Path("chat.json")):
+    with state.lock:
+        snapshot = {
+            "model": state.model,
+            "load_id": state.load_id,
+            "observed_at_ms": time.time_ns() // 1_000_000,
+            "idle_since_ms": state.last_completion_ms,
+            "idle_activity_count": state.idle_activity_count,
+            "activity_count": state.activity_count,
+            "in_flight": state.in_flight,
+            "resident": state.resident,
+            "unloaded_at_ms": state.unloaded_at_ms,
+        }
+    with TemporaryDirectory(dir=path.parent) as directory:
+        pending = Path(directory) / "snapshot"
+        pending.write_text(json.dumps(snapshot, allow_nan=False), encoding="utf-8")
+        pending.replace(path)
+```
+
+Publish one regular file of at most 16 KiB with exactly these fields and, if
+needed, the pair below. Each timestamp is an integer Unix time in milliseconds.
+
+- `model` is the exact model name. Give each load a unique string `load_id`
+  that survives unload and changes on reload or controller restart. Clear
+  the previous idle timestamp and counter snapshot on each new load. Wait
+  for a request to finish on that load before establishing a new idle start.
+- Increment `activity_count` on **every** admission or timer reset, including
+  gateway probes between samples. Track active requests in `in_flight`.
+- When a request finishes and `in_flight` reaches zero, record `idle_since_ms`
+  and copy `activity_count` into `idle_activity_count` under the same lock.
+  Keep this copy fixed until the next such completion. Both counters must be
+  positive integers and equal from the first sample through the last. This
+  catches even a timer reset between completion and Giraffe's first read.
+- `resident` is a boolean from the runtime. Keep `unloaded_at_ms` null while
+  loaded, then record the actual unload completion time. A live process can
+  outlast its model. If you lack these events or complete traffic coverage,
+  this source is unsuitable. Never refresh timestamps on cached telemetry.
+
+To verify GPU memory release as well, add `--min-release-bytes 1073741824`
+for a 1 GiB minimum drop from the initial to the closing sample. Include a
+stable string `process_id` identifying the dedicated serving process incarnation
+(e.g. PID plus start time) and its nonnegative integer `process_gpu_bytes` in
+every sample. Whole-device totals cannot establish this drop. GPU memory
+can keep changing until the closing sample, including during the two-second
+delivery allowance. Only the unload event has to fall inside the configured
+window. Without this option the result covers residency alone. Neither
+observation proves why the model unloaded.
 
 ## Scale-down continuity
 
