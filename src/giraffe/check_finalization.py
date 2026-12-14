@@ -36,7 +36,9 @@ def apply_preparation_blockers(checks: list[CheckResult], target_records: list[R
     # Apply this after verdict wording and across delegated/early check branches.
     # Check membership also covers local failures filtered out of timing evidence.
     for check in checks:
-        if check.status != "pass":
+        preparation_only = (check.id == "cancellation" and check.status == "inconclusive"
+                            and check.metrics.get("mechanism_cause") == "not_dispatched")
+        if check.status != "pass" and not preparation_only:
             continue
         reassessment = check.metrics.get(REASSESSMENT_KEY)
         if reassessment is not None:
@@ -52,6 +54,8 @@ def apply_preparation_blockers(checks: list[CheckResult], target_records: list[R
             check.summary = check.finding_summary = preparation_reason
             check.metrics["reason_code"] = "not_dispatched"
             check.reasons = rc.lead(rc.reason("not_dispatched"), check.reasons)
+            if preparation_only:
+                check.remediation = {"action": "review_check", "check": check.id, "code": "not_dispatched"}
 
 
 def apply_client_errors(run: _Run, checks: list[CheckResult]) -> None:

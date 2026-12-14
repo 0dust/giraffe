@@ -1523,6 +1523,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             records = first_answer_records(all_records)
         else:
             records = ordinary_check_records(ordinary, check_id)
+        evidence_ids = [r.id for r in records]
         metrics = _stats(records, separate_rate_limits=check_id == "serving")
         status, summary, why = "pass", "Observed requests met configured checks.", []
         caveat = detail = None
@@ -1605,18 +1606,20 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target))
         elif check_id == "cancellation":
             from .stress_evaluation import evaluate_cancellation
-            status, summary, metrics, detail, why = evaluate_cancellation(
+            options = run.config.effective_check("cancellation")
+            status, summary, metrics, detail, why, warm_evidence_ids = evaluate_cancellation(
                 records,
                 [r for r in all_records if r.scenario == "client_cancel"],
                 [r for r in all_records if r.scenario == "client_deadline"],
                 metrics, stream=config.stream,
-                cancel_after_chunks=run.config.effective_check("cancellation")["cancel_after_chunks"],
+                cancel_after_chunks=options["cancel_after_chunks"],
                 planned_samples=config.samples,
                 backend=observations.get("backend_cancellation", {
                     "reason": "not_run", "attempted": 0, "probes": []}),
                 deadline_probe_ms=observations.get("deadline_probe_ms"),
                 warm=warm,
             )
+            evidence_ids = list(dict.fromkeys([*evidence_ids, *warm_evidence_ids]))
         elif check_id == "recovery":
             from .stress_evaluation import evaluate_recovery
             status, summary, metrics, detail, why = evaluate_recovery(
@@ -1633,7 +1636,6 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         if check_id == "cancellation":
             if unfinished and "cancellation_results" in metrics:
                 status, summary, why = apply_cancellation_unfinished(status, summary, metrics, why)
-            summary = cancellation_section_prefix(metrics) + summary
         elif unfinished and status == "pass":
             status, summary, why = ("inconclusive", "This check was unfinished when a run budget or stop condition was reached.",
                                     [rc.reason("unfinished")])
@@ -1643,7 +1645,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
         result.append(CheckResult(id=check_id, target=target.name, title=title, status=status,
                                   required=not optional and check_id in config.checks,
                                   summary=summary, caveat=caveat, detail=detail, metrics=metrics,
-                                  evidence_ids=[r.id for r in records], reasons=why))
+                                  evidence_ids=evidence_ids, reasons=why))
     from giraffe.workloads import results
     workload_results = results(run, target, _stats, _timing_violations, _missing_timing)
     for check in workload_results:
@@ -1663,13 +1665,26 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
     disconnected = connection_summary(all_records, target.url)
     stop_kind = states.STOP_REASON_KIND.get(getattr(run, "reason", None))
     for check in checks:
+        prefix = ""
+        copy_note = ""
+        if check.id == "cancellation" and "cancellation_results" in check.metrics:
+            prefix = cancellation_section_prefix(check.metrics)
+            answer = check.metrics["cancellation_results"]["answer"]
+            if check.status in {"pass", "inconclusive"} and answer.get("copy_cause"):
+                label = answer["label"]
+                copy_note = f" Follow-up answer: {label[:1].lower() + label[1:]}."
+                check.detail = answer["summary"]
         if check.status not in states.PROBLEM_STATUSES:
+            check.summary = prefix + check.summary + copy_note
             continue
         config = _check_config(run.config, check.id)
         if check.finding_summary is None:
-            check.finding_summary = check.summary
+            check.finding_summary = prefix + check.summary + copy_note
         evidence = set(check.evidence_ids)
         records = [r for r in all_records if r.id in evidence]
+        if check.id == "cancellation":
+            # Warm evidence explains answer attribution. Guidance uses only cancellation's own requests.
+            records = [r for r in records if check.id in r.check_ids]
         interrupted = (check.id in run.unfinished[target.name] and check.status == "inconclusive"
                        and check.metrics.get("reason_code") in {"unfinished", "cancelled", "run_stopped",
                                                                "budget_limited", "time_limited"})
@@ -1710,7 +1725,8 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
                              "then rerun the unfinished checks.")
             check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
         elif check.id != "load":
-            check.summary = _verdict_summary(check, config, records, budget, remedy_engine(run, target))
+            # Section labels describe measured evidence. Guidance uses the verdict's own cause.
+            check.summary = prefix + _verdict_summary(check, config, records, budget, remedy_engine(run, target)) + copy_note
         if disconnected:
             check.finding_summary = disconnected + "."
             check.remediation = {"action": "review_check", "check": "access", "code": "endpoint_unavailable"}

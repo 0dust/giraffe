@@ -836,18 +836,19 @@ function requestOutcome(record) {
 }
 function renderCancellationResults(metrics){
   const results=metrics.cancellation_results;
+  if(!results)return notice('Separate cancellation results were not recorded.');
   const counts={
     client_cancelled:result=>`${result.cancelled} / ${result.attempted} cancelled after ${result.cancel_after_chunks} chunks`,
     output_limits:result=>`Output cap ${result.output_cap} · stop sequence ${result.stop_sequence}${result.failed_requests?` · ${counted(result.failed_requests,'request')} failed`:''}`,
     followup:result=>`${result.completed} / ${result.attempted} follow-ups completed`,
     server_stopped:result=>`${result.verified} / ${result.attempted} native aborts verified`,
-    answer:result=>`${result.correct} / ${result.scored} answers correct`,
+    answer:result=>`${result.replies_received} / ${result.replies_attempted} replies received · ${result.copy_correct} / ${result.copy_scored} answers correct`,
   };
   const sections=Object.entries(counts);
-  if(!sections.every(([key])=>results?.[key]))return notice('This older report lacks one or more cancellation verdicts. Rerun Limits and cancellation to record all five verdicts.');
+  if(!sections.every(([key])=>results[key])||results.answer.grading_version!==2||!results.answer.label)return notice('Rerun Limits and cancellation to record all five cancellation verdicts with follow-up answer grading.');
   return sections.map(([key,format])=>{
-    const result=results[key],count=format(result);
-    return `<section class="check-detail-head" aria-label="${escape(result.title)}"><div class="check-detail-heading"><h3>${escape(result.title)}</h3>${badge(result.status)}</div><p>${escape(result.summary)}</p><p class="hint">${escape(count)}</p></section>`;
+    const result=results[key],answer=key==='answer';
+    return `<section class="check-detail-head" aria-label="${escape(result.title)}"><div class="check-detail-heading${answer?' cancellation-followup-heading':''}"><h3>${escape(result.title)}</h3>${badge(result.status,answer?result.label:undefined)}</div><p>${escape(result.summary)}</p><p class="hint">${escape(format(result))}</p></section>`;
   }).join('');
 }
 function renderJudgement(judgement) {
@@ -1140,7 +1141,7 @@ function resultGuidance(report) {
   if(!report.baseline&&report.overall==='pass'&&checks.some(check=>check.status==='pass')&&checks.every(check=>check.status==='pass'||unselectedCheck(check,report)))return 'The recorded checks met their configured limits. Save a baseline to compare your next change. This result applies to the endpoint and traffic tested here.';
   return '';
 }
-function keyMetric(check,report){if(check.status==='skipped')return report&&unselectedCheck(check,report)?'Not selected':check.summary || 'No result recorded';const m=check.metrics || {};if(check.id==='gateway_attribution')return `${human(m.state || 'unverified')} · ${number(m.matched_requests || 0)} / ${number(m.observed_requests || 0)} matched`;if(check.id==='load')return counted(m.points?.length||0,'load test');if(check.id==='cancellation'&&m.cancellation_results?.server_stopped&&m.cancellation_results.answer)return `Server stopped: ${human(m.cancellation_results.server_stopped.status)} · Answer: ${human(m.cancellation_results.answer.status)}`;if(['context','correctness','json'].includes(check.id)&&m.scored)return `${m.correct} / ${m.scored} correct`;if(check.id==='first_output')return `${ms(m.first_output_p95_ms)} p95 · ${m.attempted || 0} requests`;if(check.id==='generation')return `${ms(m.p95_ms)} p95 · ${m.attempted || 0} requests`;return m.attempted!=null?`${number(m.attempted)} requests · ${check.target}`:check.target;}
+function keyMetric(check,report){if(check.status==='skipped')return report&&unselectedCheck(check,report)?'Not selected':check.summary || 'No result recorded';const m=check.metrics || {},cancel=m.cancellation_results;if(check.id==='gateway_attribution')return `${human(m.state || 'unverified')} · ${number(m.matched_requests || 0)} / ${number(m.observed_requests || 0)} matched`;if(check.id==='load')return counted(m.points?.length||0,'load test');if(check.id==='cancellation'&&cancel?.server_stopped&&cancel.answer?.grading_version===2&&cancel.answer.label)return `Server stopped: ${human(cancel.server_stopped.status)} · Follow-up answer: ${cancel.answer.label}`;if(['context','correctness','json'].includes(check.id)&&m.scored)return `${m.correct} / ${m.scored} correct`;if(check.id==='first_output')return `${ms(m.first_output_p95_ms)} p95 · ${m.attempted || 0} requests`;if(check.id==='generation')return `${ms(m.p95_ms)} p95 · ${m.attempted || 0} requests`;return m.attempted!=null?`${number(m.attempted)} requests · ${check.target}`:check.target;}
 function timingFailureReason(record,check,report,violations) {
   if(!violations.has(record.id))return '';
   if(check.status==='pass')return 'Over configured limit';

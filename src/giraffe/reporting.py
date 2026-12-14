@@ -24,6 +24,7 @@ from pydantic import ValidationError
 
 from . import reason_codes as rc, states
 from .backend_cancellation import server_stop_blocker
+from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
@@ -2234,6 +2235,49 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
     return rows
 
 
+def _cancellation_grading(check: CheckResult | None) -> int | None:
+    results = check.metrics.get("cancellation_results") if check else None
+    if not isinstance(results, dict):
+        return None
+    statuses = (states.CHECK_PASS, states.CHECK_FAIL, states.CHECK_INCONCLUSIVE)
+    for key in CANCELLATION_SECTIONS:
+        section = results.get(key)
+        if not isinstance(section, dict) or section.get("status") not in statuses:
+            return None
+    answer = results["answer"]
+    counts = correct, scored, attempted = [answer.get(key) for key in ("correct", "scored", "attempted")]
+    evidence = answer.get("evidence_ids")
+    if (not all(type(count) is int for count in counts) or not 0 <= correct <= scored <= attempted
+            or not isinstance(evidence, list) or not all(isinstance(rid, str) and rid for rid in evidence)):
+        return None
+    if "grading_version" not in answer:
+        # The historical answer row had one cohort and no copy, reply, or attribution fields.
+        if (answer.keys() == {"title", "status", "summary", "correct", "scored", "attempted", "evidence_ids"}
+                and len(evidence) == attempted):
+            return 1
+        return None
+    version = answer["grading_version"]
+    if type(version) is not int or version != ANSWER_GRADING_VERSION:
+        return None
+    counts = copy_correct, copy_scored, copy_attempted, received, sent = [
+        answer.get(key) for key in ("copy_correct", "copy_scored", "copy_attempted", "replies_received",
+                                    "replies_attempted")]
+    if not all(type(count) is int and count >= 0 for count in counts):
+        return None
+    facts, label = answer.get("facts"), answer.get("label")
+    if (not isinstance(label, str) or not label
+            or not isinstance(facts, list) or not all(isinstance(fact, str) for fact in facts)
+            or "copy_cause" not in answer or not isinstance(answer["copy_cause"], (str, type(None)))):
+        return None
+    # Client copy probes are a subset of both the graded cohort and the follow-up requests.
+    if (0 <= copy_correct <= copy_scored <= copy_attempted <= min(attempted, sent)
+            and copy_correct <= correct and copy_scored - copy_correct <= scored - correct
+            and copy_scored <= received <= sent <= len(evidence)
+            and copy_attempted - copy_scored <= attempted - scored):
+        return version
+    return None
+
+
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
     from .gateway_policy import VERSION as POLICY_VERSION
@@ -2251,6 +2295,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     access_only = all(
         isinstance(checks := cfg.get("checks"), list) and "gateway_access" in checks
         and not any(_uses_shared_request_options(cfg, check) for check in checks)
+        for cfg in (config, old_config)
+    )
+    cancellation_selected = any(
+        isinstance(checks := cfg.get("checks"), list) and "cancellation" in checks
         for cfg in (config, old_config)
     )
     old_targets = {t["name"]: t for t in old_config.get("targets", [])}
@@ -2461,11 +2509,28 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     for point_id, shapes in counts.items()}
         current_shares, old_shares = load_shape_shares(report), load_shape_shares(baseline)
         current_groups, old_groups = _groups(report.requests, name), _groups(baseline.requests, name)
+        group_keys = set(current_groups) | set(old_groups)
+        cancellation_reason = None
+        cancellation_side = None
+        if cancellation_selected and "cancellation" not in non_verdict_checks:
+            cancellation_checks = [
+                next((check for check in run.checks if check.id == "cancellation" and check.target == name
+                      and check.status != states.CHECK_SKIPPED), None)
+                for run in (report, baseline)
+            ]
+            current_grade, old_grade = map(_cancellation_grading, cancellation_checks)
+            if current_grade is None or old_grade is None:
+                cancellation_reason = "Cancellation grading is missing or invalid. Rerun the affected cancellation checks."
+                cancellation_side = _missing_side(current_grade, old_grade)
+            elif current_grade != old_grade:
+                cancellation_side = "current" if current_grade < old_grade else "baseline"
+                cancellation_reason = (f"Cancellation verdict definitions differ. Rerun the {cancellation_side} run "
+                                       "to record the current cancellation answer grading.")
         if not target_reasons:
-            for check, scenario in sorted(set(current_groups) | set(old_groups)):
+            for check, scenario in sorted(group_keys):
                 if check == "gateway_policy":
                     continue
-                if check in non_verdict_checks:
+                if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
                     continue
                 current_records = current_groups.get((check, scenario), [])
                 old_records = old_groups.get((check, scenario), [])
@@ -2674,6 +2739,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                     for key in ("user_id", "population", "profile", "window_id", "role", "trigger", "heavy_profile", "cohort")})
                         row["timing_origin"] = "user_ready"
                     rows.append(row)
+        if cancellation_reason:
+            _comparison_reason(target_reasons, target_details, cancellation_reason,
+                               "cancellation_grading_differs", side=cancellation_side)
         target_reasons.extend(user_reasons)
         for text in dict.fromkeys(slot_changes.values()):
             _comparison_reason(target_reasons, target_details, text, "user_slots_differs")
@@ -2702,7 +2770,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                ("correctness", "json", "context", "tools", "consistency")},
         }
         request_paths = ((set(CHECK_NAMES) - non_request_checks)
-                         | {check for check, _ in set(current_groups) | set(old_groups)})
+                         | {check for check, _ in group_keys})
         selected_checks = {check.id for check in report.checks
                            if check.target == name and check.id != "baseline" and check.required
                            and check.status != "skipped"

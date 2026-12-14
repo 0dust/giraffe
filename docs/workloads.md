@@ -439,6 +439,13 @@ confirmed. One exception: without streaming (`stream: false` or `--no-stream`) n
 be cancelled, so a failed answer part leaves the overall verdict inconclusive; a failed
 output limit or follow-up still fails it.
 
+The answer part reports copy misses and compares them with scored replies to the same
+fixture under matching settings before cancellation. A fixture that was right before
+cancellation and wrong afterward fails the answer part. A miss already seen before
+cancellation can still pass the answer part, with the miss shown in the report.
+Without a comparable score, the cause remains unknown. A passing cancellation verdict
+requires confirmed server stop.
+
 Built-in correctness and JSON with effective check concurrency above one require
 observed overlap of at least two scored requests; otherwise they are inconclusive
 ("not exercised concurrently"). Effective concurrency one measures serial behavior.

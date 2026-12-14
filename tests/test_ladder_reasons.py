@@ -969,6 +969,11 @@ def test_unexercised_cancellation_names_each_condition_that_held(monkeypatch, cl
     assert_reasons(check, "client_disconnect_not_exercised", unexercised=unexercised,
                    sentence="Client disconnect or follow-up inference could not be exercised.")
     assert check.reasons[0].params == {"unexercised": unexercised}
+    if followup:
+        answer = check.metrics["cancellation_results"]["answer"]
+        assert answer["status"] == "inconclusive"
+        assert (answer["replies_attempted"], answer["copy_scored"]) == (0, 0)
+        assert answer["label"] == "No follow-up sent"
 
 
 def test_cancellation_usage_missing_counts_the_requests(monkeypatch, client):
@@ -993,10 +998,19 @@ def test_cancellation_without_streaming(monkeypatch, client):
                    sentence="client cancellation requires streaming")
 
 
-def test_cancellation_unscored_answers(monkeypatch, client):
+@pytest.mark.parametrize("scenario,scored,attempted,copy_scored", [
+    ("cancellation_probe", 0, 2, 0),
+    ("cancellation_baseline", 2, 3, 2),
+])
+def test_cancellation_unscored_answers(monkeypatch, client, scenario, scored, attempted, copy_scored):
     stop_verified(monkeypatch)
-    unscored(monkeypatch, "cancellation_probe")
-    assert_reasons(suite(monkeypatch, client, "cancellation"), "missing_judgments", scored=1, attempted=3,
+    unscored(monkeypatch, scenario)
+    check = suite(monkeypatch, client, "cancellation")
+    assert check.status == "inconclusive"
+    answer = check.metrics["cancellation_results"]["answer"]
+    assert answer["status"] == "inconclusive"
+    assert (answer["copy_scored"], answer["copy_attempted"]) == (copy_scored, 2)
+    assert_reasons(check, "missing_judgments", scored=scored, attempted=attempted,
                    sentence="Some completed answer fixtures could not be scored.")
 
 
@@ -1170,25 +1184,45 @@ def test_wrong_answers_name_their_cause(monkeypatch, client):
     check = suite(monkeypatch, client, "recovery", wrong("sustained"))
     assert_reasons(check, "correctness_below_limit", answer_kind="uncontrolled", phase="sustained",
                    sentence="so the cause (model or sustained traffic) is unknown")
-    stop_verified(monkeypatch)
-    check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
-    assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
-                   sentence="Cancellation worked; answers went wrong with cancellation")
 
 
-def test_failed_mechanism_leads_wrong_answers(monkeypatch, client):
+def test_copy_miss_without_a_matching_control_stays_visible(monkeypatch, client):
     def change(spec, result):
-        wrong("short.copy.v2")(spec, result)
+        if spec.fixture_id == "short.copy.v2":
+            wrong("cancellation_probe")(spec, result)
+
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "pass" and check.reasons == []
+    sections = check.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    answer = sections["answer"]
+    assert answer["status"] == "pass" and answer["copy_cause"] == "uncontrolled"
+    assert answer["label"] == "Reply received, copy score failed"
+    assert (answer["copy_correct"], answer["copy_scored"]) == (1, 2)
+    assert "short.copy.v2 wrong in 1 of 1" in answer["summary"]
+
+
+@pytest.mark.parametrize("scenarios,phase", [
+    (("cancellation_probe",), "after_cancellation"),
+    (("cancellation_baseline",), "baseline"),
+    (("cancellation_baseline", "cancellation_probe"), None),
+])
+def test_failed_mechanism_leads_wrong_answers(monkeypatch, client, scenarios, phase):
+    def change(spec, result):
+        wrong_in(*scenarios)(spec, result)
         reply("limits.output_cap.v1", **FAILED)(spec, result)
     check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "fail"
     assert_reasons(check, "requests_failed", phase="output_limit",
                    sentence="Cancellation failed: output-limit requests failed; answers were also wrong")
-    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="after_cancellation")
+    params = {"phase": phase} if phase else {}
+    assert check.reasons[1:] == [rc.reason("correctness_below_limit", answer_kind="mechanism", **params)]
 
 
 def test_unverified_mechanism_follows_wrong_answers(monkeypatch, client):
     def change(spec, result):
-        wrong("cancellation_probe")(spec, result)
+        wrong_after_matching_baseline(spec, result)
         reply("cancellation_baseline", first_output_ms=None)(spec, result)
     check = suite(monkeypatch, client, "cancellation", change)
     assert_reasons(check, "correctness_below_limit", answer_kind="mechanism", phase="after_cancellation",
@@ -1197,17 +1231,17 @@ def test_unverified_mechanism_follows_wrong_answers(monkeypatch, client):
 
 
 def test_wrong_answer_fails_without_server_stop_evidence(monkeypatch, client):
-    check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
+    check = suite(monkeypatch, client, "cancellation", wrong_after_matching_baseline)
     assert check.status == "fail"
     sections = check.metrics["cancellation_results"]
     assert (sections["server_stopped"]["status"], sections["server_stopped"]["reason"]) == (
         "inconclusive", "runtime_undeclared",
     )
     assert sections["answer"]["status"] == "fail"
-    assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
+    assert_reasons(check, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
                    sentence="Cancellation not fully verified (server stop inconclusive)")
     assert check.reasons == [
-        rc.reason("correctness_below_limit", answer_kind="mixed", phase="after_cancellation"),
+        rc.reason("correctness_below_limit", answer_kind="condition", phase="after_cancellation"),
         rc.reason("backend_unverified", backend_cause="runtime_unconfirmed"),
     ]
 
@@ -1242,12 +1276,6 @@ def wrong_in(*scenarios):
 
 
 @pytest.mark.parametrize("check_id,scenarios,phase,sentence", [
-    ("cancellation", ("cancellation_baseline",), "baseline",
-     "Cancellation worked; short.code.v2 wrong 1 of 1 only before any cancellation, right with it (1 of 1)."),
-    ("cancellation", ("cancellation_probe",), "after_cancellation",
-     "Cancellation worked; answers went wrong with cancellation: short.code.v2 wrong in 1 of 1"),
-    ("cancellation", ("cancellation_baseline", "cancellation_probe"), None,
-     "Cancellation worked; answers went wrong with cancellation: the model answered short.code.v2 wrong"),
     ("recovery", ("recovery_baseline",), "baseline",
      "Recovery worked; sustained.copy.v3 wrong 2 of 2 only before any sustained traffic, right with it (2 of 2)."),
     ("recovery", ("sustained",), "sustained",
@@ -1258,8 +1286,6 @@ def wrong_in(*scenarios):
      "Recovery worked; the model answered sustained.copy.v3 wrong in 2 of 2, and also before any sustained traffic"),
 ])
 def test_answer_phase_is_the_window_of_the_wrong_answers(monkeypatch, client, check_id, scenarios, phase, sentence):
-    if check_id == "cancellation":
-        stop_verified(monkeypatch)
     check = suite(monkeypatch, client, check_id, wrong_in(*scenarios))
     if phase is None:
         assert_reasons(check, "correctness_below_limit", sentence=sentence)
@@ -1268,22 +1294,78 @@ def test_answer_phase_is_the_window_of_the_wrong_answers(monkeypatch, client, ch
         assert_reasons(check, "correctness_below_limit", phase=phase, sentence=sentence)
 
 
-def test_answer_phase_reads_the_wrong_answers_not_the_warm_up_controls(monkeypatch, client):
-    """A warm-up miss is a control, not one of the check's answers: only the probe misses set the phase."""
+def wrong_after_matching_baseline(spec, result):
+    if spec.fixture_id == "short.code.v2":
+        wrong("cancellation_probe")(spec, result)
+
+
+def test_cancellation_mismatch_with_its_control_has_the_followup_phase(monkeypatch, client):
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", wrong_after_matching_baseline)
+    assert check.status == "fail"
+    assert_reasons(check, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                   sentence="Cancellation worked; answers went wrong only with cancellation: "
+                            "short.code.v2 wrong in 1 of 1")
+
+
+def test_cancellation_retains_uncontrolled_miss_when_a_controlled_miss_fails(monkeypatch, client):
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
+    assert check.status == "fail"
+    answer = check.metrics["cancellation_results"]["answer"]
+    assert answer["status"] == "fail" and answer["copy_cause"] == "mixed"
+    assert (answer["copy_correct"], answer["copy_scored"]) == (0, 2)
+    assert "short.code.v2 wrong in 1 of 1, but right before it (1 of 1)" in answer["summary"]
+    assert "short.copy.v2 wrong in 1 of 1" in answer["summary"]
+    assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
+                   sentence="Cancellation worked; answers went wrong with cancellation")
+
+
+@pytest.mark.parametrize("scenarios,cause,sentence", [
+    (("cancellation_baseline",), None,
+     "short.code.v2 wrong 1 of 1 only before any cancellation, right with it (1 of 1)"),
+    (("cancellation_baseline", "cancellation_probe"), "model",
+     "the model answered short.code.v2 wrong in 1 of 1, and also before any cancellation (1 of 1)"),
+])
+def test_cancellation_misses_already_seen_at_baseline_remain_visible(monkeypatch, client, scenarios, cause, sentence):
+    def change(spec, result):
+        if spec.fixture_id == "short.code.v2":
+            wrong_in(*scenarios)(spec, result)
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "pass" and check.reasons == []
+    sections = check.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    answer = sections["answer"]
+    assert answer["status"] == "pass" and answer["copy_cause"] == cause
+    assert sentence in answer["summary"]
+
+
+def test_matching_warm_up_control_keeps_the_copy_miss_visible_without_a_verdict_reason(monkeypatch, client):
     from tests.test_runner import check as check_of
     from tests.virtual_clock import run_virtual
     execute = client.execute
 
     async def changed(self, spec, **kwargs):
         result = await execute(self, spec, **kwargs)
-        wrong_in("warm", "cancellation_probe")(spec, result)
+        if spec.fixture_id == "short.copy.v2":
+            wrong_in("warm", "cancellation_probe")(spec, result)
         return result
     monkeypatch.setattr(client, "execute", changed)
     stop_verified(monkeypatch)
     report = run_virtual(monkeypatch, runner.run_suite(config(checks=["serving", "cancellation"])))
-    assert_reasons(check_of(report, "cancellation"), "correctness_below_limit", answer_kind="model",
-                   phase="after_cancellation",
-                   sentence="Cancellation worked; the model answered short.code.v2 wrong in 1 of 1")
+    check = check_of(report, "cancellation")
+    assert check.status == "pass" and check.reasons == []
+    sections = check.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    answer = sections["answer"]
+    assert answer["status"] == "pass" and answer["copy_cause"] == "model"
+    assert answer["label"] == "Reply received, copy score failed"
+    assert "short.copy.v2 wrong in 1 of 1, and also before any cancellation (1 of 1)" in answer["summary"]
+    probes = {r.id for r in report.requests if r.scenario == "cancellation_probe"}
+    warm_control, = [r.id for r in report.requests if r.scenario == "warm" and r.fixture_id == "short.copy.v2"]
+    assert set(answer["evidence_ids"]) == probes
+    assert warm_control in check.evidence_ids
 
 
 def slow_in(*scenarios):

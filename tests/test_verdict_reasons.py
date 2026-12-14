@@ -417,6 +417,18 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                 if isinstance(node.value, ast.Call):
                     called = ast.unparse(node.value.func)
                     positions = RETURN_POSITIONS.get(called) if name == "_checks" else None
+                    if name == "evaluate_cancellation" and called == "_finish":
+                        # Cancellation unpacks the overlay to inspect its final status and attach evidence.
+                        args = node.value.args
+                        if len(args) <= 6 or ast.unparse(args[6]) != local:
+                            problems.append(f"{module}:{node.lineno}: {name} calls _finish without reasons")
+                        status_pos, reason_pos = RETURN_POSITIONS[called]
+                        targets = [ast.unparse(item) for item, _ in written]
+                        if len(targets) <= reason_pos or targets[reason_pos] != local:
+                            problems.append(f"{module}:{node.lineno}: {name} discards _finish's reasons")
+                        if len(targets) <= status_pos or targets[status_pos] != "final_status":
+                            problems.append(f"{module}:{node.lineno}: {name} discards _finish's status")
+                        continue
                     if name == "evaluate_cancellation" and called == "sections_of.cancellation_verdict":
                         positions = RETURN_POSITIONS["cancellation_verdict"]
                     if positions:
@@ -611,6 +623,14 @@ def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
     ("stress_evaluation.py", "evaluate_cancellation", "status, summary, cause, why = sections_of.cancellation_verdict(",
      "status, summary, cause, _ = sections_of.cancellation_verdict(",
      "evaluate_cancellation discards sections_of.cancellation_verdict's reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation",
+     '"cancellation", records, warm, status, summary, metrics, why,',
+     '"cancellation", records, warm, status, summary, metrics, [],',
+     "evaluate_cancellation calls _finish without reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation", "final_status, summary, metrics, detail, why = _finish(",
+     "final_status, summary, metrics, detail, _ = _finish(", "evaluate_cancellation discards _finish's reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation", "final_status, summary, metrics, detail, why = _finish(",
+     "_, summary, metrics, detail, why = _finish(", "evaluate_cancellation discards _finish's status"),
     ("backend_cancellation.py", "server_stop_result", '"reason": "kept_running",', '',
      "server_stop_result writes status \"'fail'\" without reasons"),
     ("backend_cancellation.py", "server_stop_result", '"reason": reason, "summary": summary or',
