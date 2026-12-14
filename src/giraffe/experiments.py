@@ -17,15 +17,15 @@ from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
 from .evidence import _has_non_finite
 from .load_observations import WINDOW_TOLERANCE_MS, observe_load
-from .models import SHAPES, RunReport, known_request_counts, load_shape_label
+from .models import SHAPES, RunReport, load_shape_label
 from .performance import SPEC_DECODE_ROWS
 from .reporting import (
-    _LOAD_POINT_FIELDS, _acceptance_status, _different_output_work, _input_work_changed,
-    _load_work_comparison, _output_work, _recorded_url, compare_baseline,
+    _LOAD_POINT_FIELDS, _acceptance_status, _different_output_work, _endpoint_preflights,
+    _endpoint_targets, _inference_headers, _input_work_changed,
+    _load_work_comparison, _output_work, _serial_order_conflicts, compare_baseline,
 )
 from .request_outcome import request_outcome
 from .telemetry import derive_server_metrics
-from .transport import inference_header_bindings
 
 
 _ORDERS = ("AB", "BA")
@@ -129,40 +129,6 @@ def _load_records(report, target, point_id):
             and (record.load_point or {}).get("point_id") == point_id]
 
 
-def _endpoint_preflights(report, targets, identities):
-    # CLI probes run in configured target order before *any* workload, even for
-    # targets measured later. Only the accounting snapshot retains these sends.
-    counts = known_request_counts(report.observations.get("request_counts"))
-    if not counts or not counts["complete"] or counts["targets"].keys() != targets.keys():
-        raise ValueError("Incomplete request counts")
-    key = states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT
-    by_target = {name: row["budget_exempt_by_reason"].get(key, 0) for name, row in counts["targets"].items()}
-    if sum(by_target.values()) != counts["budget_exempt_by_reason"].get(key, 0):
-        raise ValueError("Inconsistent preflight counts")
-    sent = Counter(record.target for record in report.requests if record.sent)
-    for name, identity in identities.items():
-        if counts["targets"][name]["sent"] != sent[name] + by_target[name] or (by_target[name] and not identity):
-            raise ValueError("Incomplete endpoint traffic")
-    return [(name, by_target[name]) for name in identities if by_target[name]]
-
-
-def _inference_headers(target):
-    # Compare references only. Never resolve credentials while reading a saved run.
-    headers = target["headers_env"]
-    key = target.get("api_key_env")
-    if not isinstance(headers, dict) or (key is not None and not isinstance(key, str)):
-        raise ValueError("Invalid inference header bindings")
-    bindings = {}
-    for name, ref in headers.items():
-        if not isinstance(name, str) or not name or name.lower() in bindings or not isinstance(ref, str) or not ref:
-            raise ValueError("Ambiguous inference header bindings")
-        bindings[name.lower()] = ref
-    key, custom = inference_header_bindings(key, headers)
-    if custom != headers:
-        raise ValueError("Unverified default header overrides")
-    return key, tuple(sorted(bindings.items()))
-
-
 def _competing_overlaps(measured, competing):
     """Compare the share of measured requests in flight with each competing request."""
     if not measured:
@@ -191,24 +157,7 @@ def _competing_overlaps(measured, competing):
 
 def _same_endpoint_traffic(report, config, target, point_id, window):
     """Compare earlier preparation and concurrent work, excluding the point being measured."""
-    def origin(url):
-        if url is None:
-            return None
-        try:
-            return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
-        except ValueError:
-            return None
-
-    targets = {_mapping(item).get("name"): _mapping(item) for item in config.get("targets") or []}
-    endpoint = origin(_recorded_url(targets[target].get("url")))
-    identities = {}
-    for name, peer in targets.items():
-        url = _recorded_url(peer.get("url"))
-        peer_endpoint = origin(url)
-        if endpoint is None or peer_endpoint is None:
-            identities[name] = None
-        elif peer_endpoint == endpoint:
-            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"))
+    targets, identities = _endpoint_targets(config, target)
 
     # A later target matters only if it also sent a preflight or relevant work.
     @cache
@@ -271,30 +220,14 @@ def _dispatch_times(rows):
     return times
 
 
-def _preserves_serial_order(times, other):
-    # A long concurrent request must not hide a serial sequence beside it.
-    # Sweep completions once, tracking how late that finished work started
-    # in the other run. Equal dispatch times do not establish an order.
-    finished = sorted((end, start, other[key][0]) for key, (start, end) in times.items())
-    latest = -math.inf
-    i = 0
-    for key, (start, _) in times.items():
-        while i < len(finished) and finished[i][0] <= start and finished[i][1] < start:
-            latest = max(latest, finished[i][2])
-            i += 1
-        if latest > other[key][0]:
-            return False
-    return True
-
-
 def _traffic_matches(a, b):
     earlier_a, during_a = a
     earlier_b, during_b = b
     if during_a != during_b or len(earlier_a) != len(earlier_b):
         return False
     left, right = _dispatch_times(earlier_a), _dispatch_times(earlier_b)
-    return (left.keys() == right.keys() and _preserves_serial_order(left, right)
-            and _preserves_serial_order(right, left))
+    return (left.keys() == right.keys() and next(_serial_order_conflicts(left, right), None) is None
+            and next(_serial_order_conflicts(right, left), None) is None)
 
 
 def _delta(a, b):

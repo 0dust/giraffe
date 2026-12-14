@@ -1836,6 +1836,17 @@ main > #report-results { padding-top:20px; }
 .comparison-table .fail { color:var(--fail); }
 .comparison-table .pass { color:var(--pass); }
 .comparison-table .inconclusive { color:var(--unknown); }
+.request-timing-comparison { container-type:inline-size; }
+.request-timing-comparison .text-button { white-space:normal; overflow-wrap:anywhere; text-align:left; }
+@container (max-width:700px) {
+  .request-timing-comparison thead { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  .request-timing-comparison tbody tr { display:grid; gap:6px; padding:12px 0; border-top:1px solid var(--line); }
+  .request-timing-comparison :is(th,td) { padding:0; border:0; white-space:normal; }
+  .request-timing-comparison td { font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
+  .request-timing-comparison td::before { display:block; color:var(--text-2); font-size:12px; }
+  .request-timing-comparison td:nth-child(2)::before { content:"Time to first answer" / ""; }
+  .request-timing-comparison td:nth-child(3)::before { content:"Server prefill time" / ""; }
+}
 .live-progress { font:14px/1.6 var(--mono); margin-top:16px; }
 .live-activity { margin-top:16px; padding:14px 18px; }
 .live-activity > summary { cursor:pointer; color:var(--text-2); }
