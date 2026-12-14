@@ -8,11 +8,21 @@ from . import reason_codes as rc, states
 from .check_verdicts import server_stop_only
 from .first_answer import (REASSESSMENT_KEY, REASSESSMENT_VERSION, first_answer_assessment_reason,
                            first_answer_inputs, first_answer_records, passing_blocker)
-from .models import CheckResult, Reason, RequestRecord, RunConfig
+from .models import INTERNAL_CHECK_NAMES, CheckResult, Reason, RequestRecord, RunConfig
 from .request_outcome import preparation_failure_reason
 
 if TYPE_CHECKING:
     from .runner import _Run
+
+
+def blocked_before_checks(config: RunConfig, summary: str) -> list[CheckResult]:
+    """A suite prerequisite applies to every selected check, including optional checks."""
+    checks = [CheckResult(id=check, title=INTERNAL_CHECK_NAMES[check], target=target.name, required=True,
+                          status="blocked", summary=summary, reasons=[rc.reason("run_blocked_before_check")])
+              for target in config.targets for check in config.checks]
+    for check in checks:
+        rc.check_reasons(check, labelled=True)
+    return checks
 
 
 def apply_cancellation_unfinished(status: str, summary: str, metrics: dict,
@@ -36,7 +46,9 @@ def apply_preparation_blockers(checks: list[CheckResult], target_records: list[R
     # Apply this after verdict wording and across delegated/early check branches.
     # Check membership also covers local failures filtered out of timing evidence.
     for check in checks:
-        if check.status != "pass":
+        preparation_only = (check.id == "cancellation" and check.status == "inconclusive"
+                            and check.metrics.get("mechanism_cause") == "not_dispatched")
+        if check.status != "pass" and not preparation_only:
             continue
         reassessment = check.metrics.get(REASSESSMENT_KEY)
         if reassessment is not None:
@@ -52,6 +64,8 @@ def apply_preparation_blockers(checks: list[CheckResult], target_records: list[R
             check.summary = check.finding_summary = preparation_reason
             check.metrics["reason_code"] = "not_dispatched"
             check.reasons = rc.lead(rc.reason("not_dispatched"), check.reasons)
+            if preparation_only:
+                check.remediation = {"action": "review_check", "check": check.id, "code": "not_dispatched"}
 
 
 def apply_client_errors(run: _Run, checks: list[CheckResult]) -> None:

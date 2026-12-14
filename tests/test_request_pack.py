@@ -482,3 +482,101 @@ async def test_executed_pack_keeps_payload_and_criteria_changes_incomparable(mon
     old = await runner.run_suite(pack_config())
     current = await runner.run_suite(pack_config(**{field: value}))
     assert _settings_reasons(current, old)
+
+
+def run_choice_pack(monkeypatch, *, scorer="choice", expected="B", reply="B\nBecause blue is a color."):
+    from giraffe.runner import run_suite
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    messages = [{"role": "user", "content": "Which is a color?\nA. Chair\nB. Blue"}]
+
+    class ChoiceEndpoint(SimEndpoint):
+        @staticmethod
+        def _answer(prompt):
+            if prompt == messages[0]["content"]:
+                return reply
+            return SimEndpoint._answer(prompt)
+
+    with ChoiceEndpoint(first_token_delay=.01, chunk_delay=.005) as endpoint:
+        configured = config([case(messages=messages, scorer=scorer, expected=expected)],
+                            traffic={"rates": [3], "duration_seconds": 1},
+                            concurrency=1, max_memory_mb=0)
+        configured.targets[0].url = endpoint.url
+        with monkeypatch.context() as clock_patch:
+            report = run_virtual(clock_patch, run_suite(configured, preflight_counts={}))
+        payloads = list(endpoint.requests)
+    return configured, report, messages, payloads
+
+
+@pytest.mark.parametrize(("reply", "correct"), [
+    ("B\nBecause blue is a color.", True),
+    ("A, because B is wrong.", False),
+])
+def test_choice_pack_load_and_correctness_share_scored_requests(monkeypatch, reply, correct):
+    from giraffe.planning import request_plan
+
+    configured, report, messages, payloads = run_choice_pack(monkeypatch, reply=reply)
+    plan = request_plan(configured)
+    counts = {row["id"]: row["requests_per_target"] for row in plan["rows"]}
+    assert counts["pack_control"] == 1
+    assert "pack_loaded" not in counts
+    assert plan["load_test"]["expected_scheduled_requests"] == 3
+    probe_messages = [{"role": "user", "content": "Reply with 1."}]
+    assert [payload["messages"] for payload in payloads] == [probe_messages, *([messages] * 4)]
+    assert len(report.requests) == len(payloads) == 5
+    probe, = [record for record in report.requests if record.scenario == "performance_evidence_probe"]
+    assert probe.sent and not probe.check_ids
+
+    control, = [record for record in report.requests if record.scenario == "pack_control"]
+    loaded = [record for record in report.requests if record.load_point]
+    assert len(loaded) == 3
+    diagnostic = None if correct else "wrong_option"
+    for record in [control, *loaded]:
+        assert record.sent and record.score is correct
+        assert record.choice_diagnostic == diagnostic
+
+    checks = {check.id: check for check in report.checks}
+    correctness, load = checks["correctness"], checks["load"]
+    loaded_ids = {record.id for record in loaded}
+    assert set(load.evidence_ids) == loaded_ids
+    assert set(correctness.evidence_ids) == loaded_ids | {control.id}
+    assert correctness.status == ("pass" if correct else "fail")
+    result, = correctness.metrics["request_pack"]["cases"]
+    assert result["quiet"]["scored"] == 1
+    assert result["quiet"]["correct"] == int(correct)
+    assert result["loaded"]["scored"] == 3
+    assert result["loaded"]["correct"] == 3 * int(correct)
+    group, = load.metrics["points"][0]["groups"]
+    assert group["scored"] == 3
+    assert group["correct"] == 3 * int(correct)
+
+
+@pytest.mark.parametrize(("scorer", "expected", "matches"), [
+    ("choice", "B", True),
+    ("choice", "A", False),
+    ("exact", "B", False),
+])
+def test_saved_choice_pack_comparison_uses_effective_scorer_and_answer(
+    monkeypatch, tmp_path, scorer, expected, matches,
+):
+    from giraffe.experiments import compare_pairs
+    from giraffe.reporting import write_report
+
+    _, a, _, _ = run_choice_pack(monkeypatch, expected="b")
+    _, b, _, _ = run_choice_pack(monkeypatch, scorer=scorer, expected=expected)
+    assert (a.manifest["request_pack"] == b.manifest["request_pack"]) is matches
+    a_path = write_report(a, tmp_path / "a")
+    b_path = write_report(b, tmp_path / "b")
+    load = next(check for check in a.checks if check.id == "load")
+    point, = load.metrics["points"]
+    pair, = compare_pairs([("AB", str(a_path), str(b_path))],
+                          target="local", point_id=point["id"])["pairs"]
+    if matches:
+        assert pair["status"] == "matched", pair["reasons"]
+        assert pair["deltas"]["correct_fraction"] == 0
+    else:
+        assert pair["status"] == "invalid"
+        assert any("request pack" in reason.lower() or "workload" in reason.lower()
+                   for reason in pair["reasons"])
+        assert pair["deltas"] is None

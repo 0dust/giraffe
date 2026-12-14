@@ -20,7 +20,7 @@ import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, RunConfig, RunReport
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -182,7 +182,7 @@ def parser() -> argparse.ArgumentParser:
     importer.add_argument("--file", required=True, type=Path)
     importer.add_argument("--input-field")
     importer.add_argument("--expected-field")
-    importer.add_argument("--scorer", choices=["judge", "exact"], default="judge")
+    importer.add_argument("--scorer", choices=DATASET_SCORERS, default="judge")
     trial = commands.add_parser("try-example", help="Run one dataset example against one target")
     trial.add_argument("--config", required=True, type=Path)
     trial.add_argument("--case", required=True, dest="fixture_id")
@@ -283,6 +283,10 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
+        run.add_argument("--max-starting-gpu-memory-mib", type=int, metavar="MIB",
+                         help="Block before inference if any selected GPU exceeds this MiB limit or cannot be verified (first target)")
+        run.add_argument("--gpu-devices", metavar="DEVICES",
+                         help="Comma-separated GPU indices or GPU- UUIDs for --max-starting-gpu-memory-mib (first target)")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
         run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
@@ -526,7 +530,8 @@ def reject_removed_command(arguments: list[str]) -> None:
 # Flags that only describe a new target; a saved or file configuration already has its targets.
 TARGET_FLAGS = ("url", "model", "api_key_env")
 # Flags that change the first configured target.
-FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url")
+FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url",
+                      "max_starting_gpu_memory_mib", "gpu_devices")
 # RunConfig fields set by a flag of another name, and the flags that leave a field unset.
 FIELD_DESTINATIONS = {"concurrency": "simultaneous_limit"}
 UNSET_FLAGS = {"no_max_requests": "max_requests", "no_max_duration": "max_duration_seconds",
@@ -622,14 +627,31 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
         embed_request_pack_file(values, args.request_pack_file)
     if args.command == "cold-start":
         values["restart_target"] = args.restart
-    if getattr(args, "deployment_file", None):
-        from giraffe.deployment import load_metadata
-        values["targets"][0].setdefault("deployment", {}).update(load_metadata(args.deployment_file))
-    for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
-        if getattr(args, key, None) is not None:
-            values["targets"][0][key] = getattr(args, key)
+    targets = values["targets"]
+    if isinstance(targets, list) and targets and isinstance(targets[0], dict):
+        _apply_first_target_flags(args, targets[0])
     args._configuration_input = values
     return RunConfig.model_validate(values)
+
+
+def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:
+    if args.deployment_file:
+        from giraffe.deployment import load_metadata
+        target.setdefault("deployment", {}).update(load_metadata(args.deployment_file))
+    for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
+        if getattr(args, key) is not None:
+            target[key] = getattr(args, key)
+    if args.max_starting_gpu_memory_mib is None and args.gpu_devices is None:
+        return
+    guard = target.get("starting_gpu_memory")
+    if guard is not None and not isinstance(guard, dict):
+        raise ValueError("starting_gpu_memory must be an object with max_mib and devices")
+    settings = dict(guard or {})
+    if args.max_starting_gpu_memory_mib is not None:
+        settings["max_mib"] = args.max_starting_gpu_memory_mib
+    if args.gpu_devices is not None:
+        settings["devices"] = [device.strip() for device in args.gpu_devices.split(",")]
+    target["starting_gpu_memory"] = settings
 
 
 def discover_model(args: argparse.Namespace, values: dict | None = None, target: dict | None = None) -> str:

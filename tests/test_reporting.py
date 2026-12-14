@@ -721,6 +721,120 @@ def test_legacy_rate_reports_are_incomparable_with_new_generation_metrics():
     assert "Report schema versions differ." in result.baseline["targets"][0]["reasons"]
 
 
+@pytest.mark.parametrize("checks", [None, True, 1])
+def test_baseline_comparison_reports_invalid_saved_check_selection(checks):
+    current, previous = make_report(), make_report("baseline")
+    previous.manifest["config"]["checks"] = checks
+
+    result = compare_baseline(current, previous)
+
+    assert baseline_check(result).status == "inconclusive"
+    assert any(detail["code"] == "config_invalid" and detail["side"] == "baseline"
+               for detail in result.baseline["targets"][0]["reason_details"])
+
+
+def _record_cancellation_evidence(report, target="local"):
+    from giraffe.cancellation_results import answer, followup
+
+    records = [record.model_copy(update={
+        "target": target, "id": f"{record.id}-{target}-cancel",
+        "scenario": "cancellation_probe", "check_ids": ["cancellation"],
+    }) for record in report.requests if record.scenario == "warm"]
+    report.requests.extend(records)
+    health = followup(probes=records, planned=len(records), budget=set(), baseline=None,
+                      delayed=False, compared=True, backend={})
+    grade, _ = answer(records, [], health)
+    check = CheckResult(
+        id="cancellation", target=target, title="Limits and cancellation", status="inconclusive",
+        summary="Server stop was not checked.",
+        evidence_ids=[record.id for record in records],
+        metrics={"cancellation_results": {
+            "client_cancelled": {"status": "pass"}, "output_limits": {"status": "pass"},
+            "followup": health, "server_stopped": {"status": "inconclusive"}, "answer": grade,
+        }},
+    )
+    report.checks.append(check)
+    return check
+
+
+@pytest.mark.parametrize("current_row,previous_row", [
+    ("versioned", "historical"), ("historical", "versioned"),
+    (None, "historical"), ("versioned", None), (None, None), ("absent", "absent"), ("empty", "empty"),
+    ("invalid_section", "versioned"), ("invalid_status", "versioned"),
+    ("invalid_version", "versioned"), ("missing_section", "versioned"),
+    ("stripped_version", "stripped_version"), ("version_stub", "version_stub"),
+    ("negative_copy_correct", "versioned"), ("versioned", "inconsistent_replies"),
+    ("inconsistent_unscored", "versioned"), ("missing_label", "versioned"),
+    ("historical", "historical"), ("versioned", "versioned"),
+])
+def test_cancellation_comparison_requires_matching_grading(current_row, previous_row):
+    current, previous = make_report(), make_report("baseline")
+    for report, kind in ((current, current_row), (previous, previous_row)):
+        config = report.manifest["config"]
+        config["checks"] = ["correctness", "cancellation"]
+        config["targets"].append({**config["targets"][0], "name": "peer"})
+        _record_cancellation_evidence(report, "peer")
+        if kind == "empty":
+            continue
+        check = _record_cancellation_evidence(report)
+        results = check.metrics["cancellation_results"]
+        grade = results["answer"]
+        if kind == "absent":
+            report.checks.remove(check)
+        elif kind is None:
+            # Teardown can block the check after its requests have been recorded.
+            check.status = "blocked"
+            check.summary = "Client error"
+            del check.metrics["cancellation_results"]
+        elif kind == "historical":
+            results["answer"] = {key: grade[key] for key in
+                                 ("status", "correct", "scored", "attempted", "evidence_ids")}
+            results["answer"].update(title="Cancellation — verify answer", summary="Completed answers were scored.")
+        elif kind == "stripped_version":
+            del grade["grading_version"]
+        elif kind == "version_stub":
+            results["answer"] = {"status": grade["status"], "grading_version": grade["grading_version"]}
+        elif kind == "invalid_section":
+            results["followup"] = None
+        elif kind == "invalid_status":
+            grade["status"] = "skipped"
+        elif kind == "invalid_version":
+            grade["grading_version"] = "2"
+        elif kind == "missing_section":
+            del results["client_cancelled"]
+        elif kind == "negative_copy_correct":
+            grade["copy_correct"] = -1
+        elif kind == "inconsistent_replies":
+            grade["replies_attempted"] = grade["replies_received"] - 1
+        elif kind == "inconsistent_unscored":
+            grade["copy_correct"] -= 1
+            grade["copy_scored"] -= 1
+        elif kind == "missing_label":
+            del grade["label"]
+
+    result = compare_baseline(current, previous)
+    target, peer = result.baseline["targets"]
+    assert peer["status"] == "pass"
+    assert any(row["check"] == "cancellation" and row["status"] == "pass" for row in peer["comparisons"])
+    assert all(detail["code"] != "cancellation_grading_differs" for detail in peer["reason_details"])
+    assert any(row["check"] == "correctness" and row["metric"] == "correctness_rate"
+               and row["status"] == "pass" for row in target["comparisons"])
+    same_grading = current_row == previous_row and current_row in {"historical", "versioned"}
+    if same_grading:
+        assert baseline_check(result).status == "pass"
+        assert any(row["check"] == "cancellation" and row["status"] == "pass" for row in target["comparisons"])
+        return
+    assert baseline_check(result).status == "inconclusive"
+    assert all(row["check"] != "cancellation" for row in target["comparisons"])
+    reason, = (detail for detail in target["reason_details"] if detail["code"] == "cancellation_grading_differs")
+    if {current_row, previous_row} == {"historical", "versioned"}:
+        rerun = "current" if current_row == "historical" else "baseline"
+        assert reason["side"] == rerun
+        assert f"Rerun the {rerun}" in reason["text"]
+    else:
+        assert "Cancellation grading is missing or invalid" in reason["text"]
+
+
 def test_baseline_recorded_before_server_stop_was_always_checked_is_not_comparable():
     # A pre-#222 baseline recorded backend_verification; its cancellation verdict could pass without
     # server-stop evidence, so it must not be compared with a run where server stop is always checked.
@@ -729,6 +843,7 @@ def test_baseline_recorded_before_server_stop_was_always_checked_is_not_comparab
         report.manifest["config"]["checks"] = ["cancellation"]
         config = RunConfig.model_validate(report.manifest["config"])
         report.manifest["effective_checks"] = {"cancellation": config.effective_check("cancellation")}
+        _record_cancellation_evidence(report)
     assert "backend_verification" not in current.manifest["effective_checks"]["cancellation"]
     previous.manifest["effective_checks"]["cancellation"]["backend_verification"] = "off"
     for report in (current, previous):
@@ -736,6 +851,7 @@ def test_baseline_recorded_before_server_stop_was_always_checked_is_not_comparab
         assert baseline_check(result).status == "inconclusive"
         assert "Recorded effective_checks differs." in result.baseline["targets"][0]["reasons"]
     assert baseline_check(compare_baseline(current, current.model_copy(deep=True))).status == "pass"
+
 
 
 @pytest.mark.parametrize("change,expected", [
@@ -750,6 +866,7 @@ def test_cancellation_baselines_ignore_only_inactive_backend_settings(change, ex
     current, previous = make_report(), make_report("baseline")
     for report in (current, previous):
         report.manifest["config"]["checks"] = ["cancellation", "recovery"]
+        _record_cancellation_evidence(report)
         config = RunConfig.model_validate(report.manifest["config"])
         report.manifest["effective_checks"] = {
             name: config.effective_check(name) for name in config.checks

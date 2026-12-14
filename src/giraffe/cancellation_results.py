@@ -6,14 +6,17 @@ section can never contradict the overall verdict.
 """
 from __future__ import annotations
 
+import re
+
 from . import reason_codes as rc, states
 from .backend_cancellation import (PROBE_PRECEDENCE, REPLY_FINISHED, followup_issue, followup_state,
                                    reply_finished, request_sent, server_stop_reason)
-from .check_verdicts import cancellation_pass
+from .check_verdicts import cancellation_pass, fixture_attribution, followup_misses
 from .models import Reason
 from .request_outcome import request_outcome
 
 ORDER = ("client_cancelled", "output_limits", "followup", "server_stopped", "answer")
+ANSWER_GRADING_VERSION = 2
 NOT_EXERCISED = "Client disconnect or follow-up inference could not be exercised."
 
 
@@ -95,10 +98,17 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
     backend_failure = followup_issue(backend_probes, "failure")
     backend_followups = [probe for probe in backend_probes if probe.get("followup_id")]
     unfollowed = [probe for probe in backend_probes if followup_state(probe) == "not_run"]
+    backend_missing = sum(not p.get("followup_id") for p in unfollowed)
+    backend_budget = followup_issue(backend_probes, "budget")
+    baseline_budget = bool(baseline and baseline.id in budget)
     result = {"title": "Cancellation — verify follow-up",
               "completed": outcomes.count("ok") + sum(bool(p.get("followup_valid")) for p in backend_followups),
               "attempted": len(outcomes) + len(backend_followups),
-              "not_run": missing + sum(not p.get("followup_id") for p in unfollowed)}
+              "not_run": missing + backend_missing, "client_not_run": missing, "backend_not_run": backend_missing,
+              "delayed": delayed, "baseline_budget": baseline_budget,
+              "backend_issues": {outcome: {"stage": issue[0], "summary": issue[1]}
+                                 for outcome, issue in (("failure", backend_failure), ("budget", backend_budget))
+                                 if issue is not None}}
     if probe_errors or backend_failure is not None:
         if probe_errors:
             text = "follow-up requests failed after client cancellation"
@@ -115,14 +125,17 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
                          "summary": "A server-stop probe's follow-up did not complete before the run ended"
                                     + (f" ({cause.rstrip('.')})" if cause else "")
                                     + ", so inference after that cancellation is unverified."}
-    backend_budget = followup_issue(backend_probes, "budget")
     if backend_budget is not None:
         stage, summary = backend_budget
         return result | {"status": "inconclusive", "reason": "reasoning_budget", "backend_stage": stage,
                          "summary": summary}
-    if any(r.id in budget for r in probes) or (baseline and baseline.id in budget):
+    if any(r.id in budget for r in probes):
         return result | {"status": "inconclusive", "reason": "reasoning_budget",
                          "summary": "Reasoning exhausted the follow-up output budget before an answer; follow-up inference is unverified."}
+    if baseline_budget:
+        return result | {"status": "inconclusive", "reason": "reasoning_budget",
+                         "budget_phase": rc.ANSWER_WINDOWS[baseline.scenario],
+                         "summary": "Reasoning exhausted the pre-cancellation baseline's output budget before an answer; follow-up delay cannot be compared."}
     if missing or any(outcome != "ok" for outcome in outcomes):
         return result | {"status": "inconclusive", "reason": "followup_not_run",
                          "summary": "The run ended before all planned follow-ups after client cancellation completed."}
@@ -136,18 +149,112 @@ def followup(*, probes: list, planned: int, budget: set, baseline, delayed: bool
                      "summary": "Follow-up requests after cancellation completed without delay."}
 
 
-def answer(records: list, budget: set) -> dict:
-    """Completed stop/follow-up answers, scored; interrupted partial outputs are never graded."""
-    answers = [r for r in records
-               if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
+def _reply_diagnostics(followups: list, sent: list, outcomes: dict[str, str], health: dict) -> tuple[str, dict[str, str]]:
+    clients = [r for r in sent if r.scenario == "cancellation_probe"]
+    backend = [r for r in sent if r.scenario == "backend_cancel_followup"]
+    client_errors = sum(outcomes[r.id] in states.REQUEST_OUTCOME_ERRORS for r in clients)
+    backend_errors = sum(outcomes[r.id] in states.REQUEST_OUTCOME_ERRORS for r in backend)
+    client_budget = sum(outcomes[r.id] == "budget_exhausted" for r in clients)
+    backend_budget = sum(outcomes[r.id] == "budget_exhausted" for r in backend)
+    incomplete = sum(outcome in {"cancelled", "intentional_stop"} for outcome in outcomes.values())
+    client_prep = sum(r.not_dispatched and r.scenario == "cancellation_probe" for r in followups)
+    backend_prep = sum(r.not_dispatched and r.scenario == "backend_cancel_followup" for r in followups)
+    prep = client_prep + backend_prep
+    client_unsent = max(0, health["client_not_run"] - client_prep)
+    backend_unsent = max(0, health["backend_not_run"] - backend_prep)
+    details = {key: text for key, present, text in (
+        ("client_error", client_errors, f"{client_errors} of {len(clients)} follow-up requests failed after client cancellation"),
+        ("backend_error", backend_errors, f"{backend_errors} of {len(backend)} backend follow-up requests failed"),
+        ("client_unsent", client_unsent, f"{client_unsent} of {len(clients) + health['client_not_run']} client follow-ups were not sent"),
+        ("backend_unsent", backend_unsent, f"{backend_unsent} backend follow-up{'s were' if backend_unsent > 1 else ' was'} "
+                                           "not sent; inference after cancellation is unverified"),
+        ("not_dispatched", prep, f"{prep} follow-up{'s' if prep > 1 else ''} could not be prepared locally "
+                                  f"and {'were' if prep > 1 else 'was'} not sent"),
+        ("incomplete", incomplete, f"{incomplete} of {len(sent)} follow-up requests did not complete"),
+        ("probe_budget", client_budget, f"{client_budget} of {len(clients)} follow-ups ran out of output budget before an answer"),
+        ("backend_budget", backend_budget, f"{backend_budget} backend follow-up{'s' if backend_budget > 1 else ''} "
+                                           "ran out of output budget before an answer"),
+        ("delayed", health["delayed"],
+         "follow-up first output was delayed after cancellation; the server may still be generating cancelled requests"),
+        ("baseline_budget", health["baseline_budget"],
+         "reasoning exhausted the pre-cancellation baseline's output budget before an answer; follow-up delay cannot be compared"),
+        ("no_compare", health["reason"] == "no_baseline_compare",
+         "follow-up first output could not be compared with a pre-cancellation baseline"),
+    ) if present}
+    if client_errors or backend_errors:
+        label = "Follow-up request failed"
+    elif client_unsent or backend_unsent or prep or incomplete:
+        label = "Some follow-ups not completed"
+    elif backend_budget:
+        label = "Reply without an answer"
+    elif health["delayed"]:
+        label = "Reply delayed"
+    elif any(outcome in {"ok", "budget_exhausted"} for outcome in outcomes.values()):
+        label = "Reply received"
+    else:
+        label = "No reply received"
+    return label, details
+
+
+def answer(records: list, failures: list[dict], health: dict) -> tuple[dict, set[str]]:
+    """Grade post-cancellation copies and retain the fixtures whose attribution is shown."""
+    followups = [r for r in records if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+    sent = [r for r in followups if request_sent(r)]
+    outcomes = {r.id: request_outcome(r) for r in sent}
+    probes = [r for r in sent if r.scenario == "cancellation_probe"]
+    scored = [r for r in probes if outcomes[r.id] == "ok" and r.score is not None]
+    wrong = {r.fixture_id for r in scored if r.score is False}
+    kinds = {row["fixture_id"]: fixture_attribution(row) for row in failures}
+    caused = [row for row in failures if row["fixture_id"] in wrong and kinds[row["fixture_id"]] == "condition"]
+    other = [row for row in failures if kinds[row["fixture_id"]] != "condition"
+             and (row["fixture_id"] in wrong or kinds[row["fixture_id"]] == "baseline")]
+    copy_kinds = {kinds[fixture] for fixture in wrong}
+    copy_cause = (next(iter(copy_kinds)) if len(copy_kinds) == 1 else "mixed") if copy_kinds else None
+    correct = sum(r.score is True for r in scored)
+    answers = [r for r in records if request_sent(r)
+               and r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
                and (r.scenario in {"cancellation_baseline", "cancellation_probe"} or r.score is not None)]
-    scored = [r for r in answers if r.score is not None and r.id not in budget]
-    wrong = [r for r in scored if r.score is False]
-    status = "fail" if wrong else "pass" if scored and len(scored) == len(answers) else "inconclusive"
-    return {"title": "Cancellation — verify answer", "status": status,
-            "summary": "Completed stop/follow-up answers are scored separately; interrupted partial outputs are not graded.",
-            "correct": sum(r.score is True for r in scored), "scored": len(scored),
-            "attempted": len(answers), "evidence_ids": [r.id for r in answers]}
+    judgments = [r for r in answers if request_outcome(r) == "ok" and r.score is not None]
+    other_unscored = len(answers) - len(judgments) - (len(probes) - len(scored))
+    complete = bool(scored) and not health["client_not_run"] and len(judgments) == len(answers)
+    status = "fail" if caused else "pass" if complete else "inconclusive"
+    copy_label = ("copy score failed" if wrong else "copy score passed" if scored and len(scored) == len(probes) else
+                  "copy score incomplete" if scored else "no scored answer")
+    reply_label, facts = _reply_diagnostics(followups, sent, outcomes, health)
+    faults = {key: facts.pop(key) for key in ("client_error", "backend_error") if key in facts}
+    for outcome, issue in health["backend_issues"].items():
+        stage = issue["stage"]
+        if stage != "followup":
+            destination = faults if outcome == "failure" else facts
+            destination[f"backend_{stage}_{outcome}"] = issue["summary"].rstrip(".")
+    if caused:
+        faults["cancel_caused_miss"] = followup_misses(caused, probes)
+    if unscored := sum(outcomes[r.id] == "ok" and r.score is None for r in probes):
+        facts["unscored"] = f"{unscored} of {len(probes)} answers could not be scored"
+    if other_unscored:
+        facts["other_unscored"] = f"{other_unscored} answer{'s' if other_unscored > 1 else ''} outside the follow-up probes could not be scored"
+    if other:
+        facts["other_miss"] = followup_misses(other, probes)
+    facts = faults | facts
+    clauses = list(facts.values())
+    if health["status"] == "pass" and status == "pass":
+        clauses.insert(0, "follow-up replies received")
+    elif health["status"] != "pass" and not clauses:
+        clauses.append(health["summary"].rstrip("."))
+    if not clauses:
+        clauses.append(f"{correct} of {len(scored)} follow-up answers correct")
+    summary = "; ".join(clauses)
+    if re.match(r"[a-z][a-z-]* ", summary):
+        summary = _cap(summary)
+    return ({"title": "Follow-up answer", "grading_version": ANSWER_GRADING_VERSION,
+             "status": status, "label": f"{reply_label}, {copy_label}" if sent else "No follow-up sent",
+             "summary": summary + ".", "facts": list(facts),
+             "copy_cause": copy_cause, "copy_correct": correct, "copy_scored": len(scored),
+             "copy_attempted": len(probes), "correct": sum(r.score is True for r in judgments),
+             "scored": len(judgments), "attempted": len(answers),
+             "replies_received": sum(outcome in {"ok", "budget_exhausted"} for outcome in outcomes.values()),
+             "replies_attempted": len(sent), "evidence_ids": [r.id for r in followups]},
+            {row["fixture_id"] for row in caused + other})
 
 
 def cancellation_verdict(sections: dict, metrics: dict, stream: bool) -> tuple[str, str, str | None, list[Reason]]:
@@ -173,8 +280,9 @@ def cancellation_verdict(sections: dict, metrics: dict, stream: bool) -> tuple[s
         cause = client["reason"] if finished else "not_exercised"
         return "inconclusive", summary, cause, [rc.reason("client_disconnect_not_exercised", unexercised=unexercised)]
     if after["reason"] == "reasoning_budget":
-        return "inconclusive", after["summary"], after["reason"], [
-            rc.reason("reasoning_budget_exhausted", fixture=after.get("backend_stage", "followup"))]
+        why = (rc.reason("reasoning_budget_exhausted", phase=after["budget_phase"]) if "budget_phase" in after
+               else rc.reason("reasoning_budget_exhausted", fixture=after.get("backend_stage", "followup")))
+        return "inconclusive", after["summary"], after["reason"], [why]
     if limits["status"] != "pass":
         if limits["reason"] == "reasoning_budget":
             why = rc.reason("reasoning_budget_exhausted", fixture="stop")
@@ -196,7 +304,9 @@ def cancellation_verdict(sections: dict, metrics: dict, stream: bool) -> tuple[s
             why = rc.reason("no_baseline_compare")
         return "inconclusive", after["summary"], after["reason"], [why]
     if answered["status"] == "inconclusive":
-        why = rc.reason("missing_judgments", scored=answered["scored"], attempted=answered["attempted"])
+        why = (rc.reason("missing_judgments", scored=answered["scored"], attempted=answered["attempted"])
+               if "other_unscored" in answered["facts"] else
+               rc.reason("missing_judgments", scored=answered["copy_scored"], attempted=answered["copy_attempted"]))
         return "inconclusive", "Some completed answer fixtures could not be scored.", "unscored_answers", [why]
     if server["status"] != "pass":
         why = server_stop_reason(metrics["backend_cancellation"], server)
