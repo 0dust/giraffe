@@ -712,10 +712,9 @@ request settings, routing and traffic. Compare saved runs with
 `giraffe compare runs/after --baseline runs/before` to see the rates, matched
 sample counts, and reasons for unavailable comparisons. Capture a fresh
 baseline for Prefill rate comparisons using the v3 measurement definition.
-Prompt processing speed
-is an optional observation. A completed Prefill-only run is inconclusive and
-exits with status 2 by default, even when the baseline comparison reports
-matched cold-rate differences.
+Prompt processing speed is an optional observation. A completed Prefill-only
+run is inconclusive and exits with status 2 by default, even when the baseline
+comparison reports matched cold-rate differences.
 
 ## Workload settings and evidence
 

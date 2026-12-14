@@ -142,6 +142,20 @@ def test_compare_saved_prefill_rates(tmp_path, monkeypatch, capsys, local_tokeni
             assert (row["matched"], row["exclusions"]) == (0, {"prefill_build_differs": 3})
             assert row["tokens_per_second"] is None
 
+
+def test_compare_omits_prefill_rates_for_ordinary_reports(tmp_path, capsys):
+    baseline, current = (tmp_path / f"{name}.json" for name in ("before", "after"))
+    for path in (baseline, current):
+        report = RunReport(run_id=path.stem, started_at="now", finished_at="now", overall="pass", manifest={})
+        path.write_text(report.model_dump_json())
+
+    args = ["compare", str(current), "--baseline", str(baseline)]
+    assert main([*args, "--output-format", "json"]) == 2
+    assert "prefill_rates" not in json.loads(capsys.readouterr().out)
+    assert main(args) == 2
+    assert "Matched prompt processing rates" not in capsys.readouterr().out
+
+
 def test_existing_report_directory_rejected_before_network(tmp_path, capsys):
     (tmp_path / "report.json").write_text("existing")
     assert main(["run", "--url", "http://localhost", "--model", "tiny",
