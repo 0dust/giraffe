@@ -265,6 +265,7 @@ def test_catalog_rejects_duplicate_ids():
 
 # A work probe replaces expensive traffic after dispatch. The other rows run
 # their short fake requests through the regular runner and assert the scenarios.
+@pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize(("check", "work", "family", "work_probe", "eval_probe"), [
     ("access", ("initial",), "responses", None, "runner.evaluate_access"),
     ("serving", ("initial", "warm"), "responses", None, "runner.evaluate_serving"),
