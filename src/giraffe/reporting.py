@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import contextlib
 from copy import deepcopy
 from decimal import Decimal, ROUND_HALF_UP
 import errno
 from fractions import Fraction
+from functools import cache
 import json
 import logging
 import math
@@ -16,6 +18,7 @@ from pathlib import Path
 import random
 import re
 import shutil
+from sys import float_info
 import tempfile
 from typing import Any
 from urllib.parse import SplitResult
@@ -26,9 +29,10 @@ from . import reason_codes as rc, states
 from .backend_cancellation import server_stop_blocker
 from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
-                   MAX_FAILURE_SUMMARY_CHARS)
+                   MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
+from .load_observations import WINDOW_TOLERANCE_MS
 from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
 from .request_outcome import dispatched_count, request_outcome
@@ -46,6 +50,7 @@ from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evid
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
+from .transport import inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +303,85 @@ def _recorded_url(value: Any) -> SplitResult | None:
         except ValueError:
             pass
     return None
+
+
+def _endpoint_targets(config, target):
+    def origin(url):
+        if url is None:
+            return None
+        try:
+            return url.scheme, url.hostname, url.port or (443 if url.scheme == "https" else 80)
+        except ValueError:
+            return None
+
+    targets = {}
+    for value in config.get("targets") or []:
+        item = value if isinstance(value, dict) else {}
+        targets[item.get("name")] = item
+    endpoint = origin(_recorded_url(targets[target].get("url")))
+    identities = {}
+    for name, peer in targets.items():
+        url = _recorded_url(peer.get("url"))
+        peer_endpoint = origin(url)
+        if endpoint is None or peer_endpoint is None:
+            identities[name] = None
+        elif peer_endpoint == endpoint:
+            identities[name] = (name, peer_endpoint, url.path, url.query, peer.get("model"))
+
+    return targets, identities
+
+
+def _endpoint_preflights(report, targets, identities):
+    # CLI probes run in configured target order before *any* workload, even for
+    # targets measured later. Only the accounting snapshot retains these sends.
+    counts = known_request_counts(report.observations.get("request_counts"))
+    if not counts or not counts["complete"] or counts["targets"].keys() != targets.keys():
+        raise ValueError("Incomplete request counts")
+    key = states.REQUEST_BUDGET_EXEMPTION_PREFLIGHT
+    by_target = {name: row["budget_exempt_by_reason"].get(key, 0) for name, row in counts["targets"].items()}
+    if sum(by_target.values()) != counts["budget_exempt_by_reason"].get(key, 0):
+        raise ValueError("Inconsistent preflight counts")
+    sent = Counter(record.target for record in report.requests if record.sent)
+    for name, identity in identities.items():
+        if counts["targets"][name]["sent"] != sent[name] + by_target[name] or (by_target[name] and not identity):
+            raise ValueError("Incomplete endpoint traffic")
+    return [(name, by_target[name]) for name in identities if by_target[name]]
+
+
+def _inference_headers(target):
+    # Compare references only. Never resolve credentials while reading a saved run.
+    headers = target["headers_env"]
+    key = target.get("api_key_env")
+    if not isinstance(headers, dict) or (key is not None and not isinstance(key, str)):
+        raise ValueError("Invalid inference header bindings")
+    bindings = {}
+    for name, ref in headers.items():
+        if not isinstance(name, str) or not name or name.lower() in bindings or not isinstance(ref, str) or not ref:
+            raise ValueError("Ambiguous inference header bindings")
+        bindings[name.lower()] = ref
+    key, custom = inference_header_bindings(key, headers)
+    if custom != headers:
+        raise ValueError("Unverified default header overrides")
+    return key, tuple(sorted(bindings.items()))
+
+
+def _serial_order_conflicts(times, other, *, require_non_overlap=False):
+    # A long in-flight request can sit beside a pair that ran in series.
+    # Sweep completions so every strict precedence relation is checked.
+    other_boundary = 1 if require_non_overlap else 0
+    tolerance = WINDOW_TOLERANCE_MS if require_non_overlap else 0
+    finished = sorted((end, start, other[key][other_boundary]) for key, (start, end) in times.items() if key in other)
+    latest = -math.inf
+    next_finished = 0
+    for key, (start, end) in times.items():
+        if key not in other:
+            continue
+        while (next_finished < len(finished) and finished[next_finished][0] <= start
+               and finished[next_finished][1] < start):
+            latest = max(latest, finished[next_finished][2])
+            next_finished += 1
+        if latest > other[key][0] + tolerance:
+            yield end
 
 
 def _target_url_reason(current: SplitResult | None, baseline: SplitResult | None) -> str:
@@ -2235,6 +2319,239 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
     return rows
 
 
+def _ordinary_timing_request(record):
+    return (record.identity is None and "prefill" not in record.check_ids
+            and record.scenario not in states.SETUP_PROBE_SCENARIOS)
+
+
+def _request_timing_key(record):
+    if not _ordinary_timing_request(record) or not _is_workload_digest(record.request_hash):
+        return None
+    position = record.workload.get("request_index")
+    if (record.scenario == "pack_loaded" or position is not None) and (type(position) is not int or position < 0):
+        return None
+    return (record.scenario, record.condition_id, record.fixture_id, record.request_hash, record.stream,
+            tuple(sorted(record.check_ids)), record.traffic_class, record.traffic_rate_rps, position)
+
+
+def _prompt_work(record):
+    timing = record.prefill
+    if (record.http_status != 200 or record.sent is not True or request_outcome(record) != "ok"
+            or timing is None or timing.source != "llamacpp.timings" or timing.scope != "per_request"
+            or type(timing.duration_ms) not in (int, float)
+            or not math.isfinite(timing.duration_ms) or timing.duration_ms <= 0):
+        return None
+    counts = timing.processed_tokens, timing.cached_tokens
+    if (any(type(count) is not int or count < 0 for count in counts)
+            or sum(counts) == 0 or record.input_tokens not in (None, sum(counts))
+            or record.cached_prompt_tokens not in (None, counts[1])):
+        return None
+    return counts
+
+
+def _request_workload(record):
+    # Token probes and run-relative arrival and readiness times describe execution.
+    # The saved condition and request hash identify the planned work.
+    return {key: value for key, value in record.workload.items()
+            if key not in {"token_evidence", "scheduled_ms", "ready_ms"}}
+
+
+def _request_work_index(records):
+    # Index failed and unmeasured siblings too. Dropping one can turn an
+    # ambiguous repeat into an apparently unique match.
+    pairs = {}
+    ids = Counter(record.id for record in records)
+    for record in records:
+        key = _request_timing_key(record)
+        if key is not None:
+            pairs[key] = record if key not in pairs and ids[record.id] == 1 else None
+    return pairs
+
+
+def _request_start(record):
+    start = record.dispatch_ms
+    if start is None or not math.isfinite(start) or start < 0:
+        raise ValueError("Unknown request dispatch")
+    return start
+
+
+def _request_timing_window(record):
+    start, end = _request_start(record), record.completed_ms
+    if end is None or not math.isfinite(end) or end < start:
+        raise ValueError("Unknown request completion")
+    return start, end
+
+
+def _request_endpoint_history(run, config, target):
+    """Index relevant routing, preparation and request intervals within a recorded origin."""
+    targets, identities = _endpoint_targets(config, target)
+    if not identities.get(target):
+        raise ValueError("Unknown request endpoint")
+
+    @cache
+    def route(name, identity=None):
+        peer = targets[name]
+        if identity is not None:
+            bindings = peer["test_identities"][identity]
+        else:
+            bindings = peer
+        return identities[name], peer.get("route"), peer.get("parent"), _inference_headers(bindings)
+
+    preflights = [(route(name), count) for name, count in _endpoint_preflights(run, targets, identities)]
+    rows = []
+    unknown_from = math.inf
+    for record in run.requests:
+        if record.sent is False:
+            continue
+        if record.target not in targets:
+            raise ValueError("Unknown traffic target")
+        if record.target not in identities:
+            continue
+        start = _request_start(record)
+        try:
+            if not identities[record.target] or record.sent is not True:
+                raise ValueError("Unknown endpoint traffic")
+            start, end = _request_timing_window(record)
+        except ValueError:
+            # A late dispatch with incomplete completion evidence can only
+            # affect a sample that reaches that dispatch.
+            unknown_from = min(unknown_from, start)
+            continue
+        try:
+            if not _is_workload_digest(record.request_hash):
+                raise ValueError("Unknown request payload")
+            timeout = (config["request_timeout_seconds"] if record.scenario == states.SETUP_PROBE_PERFORMANCE_EVIDENCE
+                       else record.request_timeout_seconds)
+            work = (route(record.target, record.identity), record.scenario, record.condition_id,
+                    record.fixture_id, record.request_hash, record.stream, timeout,
+                    record.traffic_class, record.traffic_rate_rps, record.workload.get("request_index"),
+                    record.http_status, request_outcome(record),
+                    json.dumps(record.load_point, sort_keys=True, allow_nan=False))
+            hash(work)  # Refuse malformed saved plan positions before indexing traffic.
+        except (KeyError, TypeError, ValueError):
+            # A later request with unknown work does not affect earlier samples.
+            work = object()
+        rows.append((start, end, work))
+    # Completion only breaks ties between occurrences of identical work
+    # dispatched at the same instant. Later persistence order is irrelevant.
+    rows.sort(key=lambda row: row[:2])
+    times = {}
+    seen = Counter()
+    for start, end, work in rows:
+        seen[work] += 1
+        occurrence = work, seen[work]
+        times[occurrence] = (start, end)
+    return route(target), preflights, times, unknown_from
+
+
+def _traffic_prefixes(current, baseline):
+    """Test equality of chronological work prefixes without materializing one per request."""
+    ranks = {work: index for index, (_, work) in enumerate(baseline, 1)}
+    maximum = 0
+    shared = [True]
+    for length, (_, work) in enumerate(current, 1):
+        maximum = max(maximum, ranks.get(work, len(baseline) + 1))
+        # Equal-length prefixes contain the same work exactly when every
+        # current occurrence appears within the baseline prefix.
+        shared.append(maximum == length and length <= len(baseline))
+    return shared
+
+
+def _request_traffic_comparison(report, baseline, config, old_config, target):
+    if any("proxy" not in cfg or (cfg["proxy"] is not None and not isinstance(cfg["proxy"], str))
+           for cfg in (config, old_config)):
+        raise ValueError("Unknown inference proxy")
+    if (config["proxy"] != old_config["proxy"]
+            or (config.get("restart_target") == target) != (old_config.get("restart_target") == target)):
+        return None
+    routing, probes, times, unknown_from = _request_endpoint_history(report, config, target)
+    old_routing, old_probes, old_times, old_unknown = _request_endpoint_history(baseline, old_config, target)
+    if routing != old_routing or probes != old_probes:
+        return None
+
+    def boundaries(intervals, index):
+        return sorted(((interval[index], work) for work, interval in intervals.items()), key=lambda row: row[0])
+
+    starts, ends = boundaries(times, 0), boundaries(times, 1)
+    old_starts, old_ends = boundaries(old_times, 0), boundaries(old_times, 1)
+    start_prefixes = _traffic_prefixes(starts, old_starts)
+    end_prefixes = _traffic_prefixes(ends, old_ends)
+    conflict = min(_serial_order_conflicts(times, old_times, require_non_overlap=True), default=math.inf)
+    old_conflict = min(_serial_order_conflicts(old_times, times, require_non_overlap=True), default=math.inf)
+    start_times, end_times, old_start_times, old_end_times = (
+        [time for time, _ in rows] for rows in (starts, ends, old_starts, old_ends)
+    )
+
+    def reason(current, old):
+        try:
+            start, end = _request_timing_window(current)
+            old_start, old_end = _request_timing_window(old)
+        except ValueError:
+            return "endpoint_traffic_unavailable"
+        if unknown_from < end - WINDOW_TOLERANCE_MS or old_unknown < old_end - WINDOW_TOLERANCE_MS:
+            return "endpoint_traffic_unavailable"
+        began = bisect_left(start_times, end - WINDOW_TOLERANCE_MS)
+        old_began = bisect_left(old_start_times, old_end - WINDOW_TOLERANCE_MS)
+        finished = bisect_right(end_times, start + WINDOW_TOLERANCE_MS)
+        old_finished = bisect_right(old_end_times, old_start + WINDOW_TOLERANCE_MS)
+        if (began != old_began or not start_prefixes[began]
+                or finished != old_finished or not end_prefixes[finished]
+                or start + WINDOW_TOLERANCE_MS >= conflict
+                or old_start + WINDOW_TOLERANCE_MS >= old_conflict):
+            return "endpoint_traffic_differs"
+        return None
+
+    return reason
+
+
+def _qualified_first_output(record):
+    first, total = record.first_output_ms, record.elapsed_ms
+    return (first is not None and math.isfinite(first) and math.isfinite(total)
+            and 0 <= first <= total + WINDOW_TOLERANCE_MS and total > 0)
+
+
+def _request_timings(current, previous, traffic, *, settings_differ=False):
+    measured = [record for record in current if record.prefill is not None and _ordinary_timing_request(record)]
+    if not measured:
+        return [], {}
+    if settings_differ:
+        return [], {"comparison_settings_differ": len(measured)}
+    try:
+        traffic_reason = traffic()
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return [], {"endpoint_traffic_unavailable": len(measured)}
+    if traffic_reason is None:
+        return [], {"endpoint_traffic_differs": len(measured)}
+
+    current_index, previous_index = _request_work_index(current), _request_work_index(previous)
+    rows = []
+    exclusions = Counter()
+
+    def change(before, after):
+        return {"baseline": before, "current": after, "delta": after - before}
+
+    for record in measured:
+        key = _request_timing_key(record)
+        old = previous_index.get(key)
+        if current_index.get(key) is not record or old is None or record.load_point != old.load_point:
+            exclusions["request_work_differs"] += 1
+        elif _request_workload(record) != _request_workload(old):
+            exclusions["request_work_differs"] += 1
+        elif (work := _prompt_work(record)) is None or work != _prompt_work(old):
+            exclusions["prefill_evidence_unavailable"] += 1
+        elif reason := traffic_reason(record, old):
+            exclusions[reason] += 1
+        else:
+            first = None
+            if record.timing_schema == old.timing_schema and all(map(_qualified_first_output, (record, old))):
+                first = change(old.first_output_ms, record.first_output_ms)
+            rows.append({"request_id": record.id, "baseline_request_id": old.id,
+                         "scenario": record.scenario, "fixture_id": record.fixture_id,
+                         "prefill_ms": change(old.prefill.duration_ms, record.prefill.duration_ms),
+                         "first_output_ms": first})
+    return rows, dict(exclusions)
+
+
 def _cancellation_grading(check: CheckResult | None) -> int | None:
     results = check.metrics.get("cancellation_results") if check else None
     if not isinstance(results, dict):
@@ -2321,6 +2638,13 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                   "Gateway attribution compares qualified identity and token outcomes without a confidence interval. "
                   "Gateway policy acceptance compares qualified observations under matching declarations without timing inference.",
     }
+    timed_records, old_timed_records = defaultdict(list), defaultdict(list)
+    if any(record.prefill is not None for record in report.requests):
+        for record in report.requests:
+            timed_records[record.target].append(record)
+        for record in baseline.requests:
+            old_timed_records[record.target].append(record)
+
     for target in targets or [{"name": "unknown"}]:
         name = target["name"]
         target_reasons = list(reasons)
@@ -2879,6 +3203,18 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},
                  "comparisons": rows}
+        request_timings, timing_exclusions = _request_timings(
+            timed_records[name], old_timed_records[name],
+            lambda: _request_traffic_comparison(report, baseline, config, old_config, name),
+            settings_differ=bool(identity_reasons) or any(
+                detail["code"] not in {"evaluation_failed", "judge_incomplete"}
+                for detail in reason_details.values()
+            ),
+        )
+        if request_timings:
+            entry["request_timings"] = request_timings
+        if timing_exclusions:
+            entry["request_timing_exclusions"] = timing_exclusions
         entry["comparability"] = states.worst_baseline_comparability([
             states.baseline_comparability([detail["code"] for detail in entry["reason_details"]]),
             _load_point_comparability(load_tests)])
@@ -3400,8 +3736,54 @@ def _summary_change(row: dict[str, Any]) -> str:
     return f"{_summary_signed(delta * 100 / before)}%"
 
 
+_REQUEST_TIMING_EXCLUSION_CODES = (
+    "request_work_differs", "prefill_evidence_unavailable", "comparison_settings_differ",
+    "endpoint_traffic_unavailable", "endpoint_traffic_differs",
+)
+
+
+def _public_timing_change(value, *, positive=False):
+    if not isinstance(value, dict):
+        return None
+    change = {key: value.get(key) for key in ("baseline", "current", "delta")}
+    if any(type(number) not in (int, float) or not -float_info.max <= number <= float_info.max
+           for number in change.values()):
+        return None
+    before, after = change["baseline"], change["current"]
+    if min(before, after) < 0 or (positive and min(before, after) == 0):
+        return None
+    return change if math.isclose(change["delta"], after - before, rel_tol=1e-9) else None
+
+
+def _public_request_timings(rows):
+    if not isinstance(rows, list):
+        return []
+    projected = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        identity = {key: row.get(key) for key in ("request_id", "baseline_request_id", "scenario", "fixture_id")}
+        if any(not isinstance(value, str) or not 0 < len(value) <= MAX_SANITIZE_STRING_CHARS
+               for value in identity.values()):
+            continue
+        if prefill := _public_timing_change(row.get("prefill_ms"), positive=True):
+            projected.append({**identity, "prefill_ms": prefill,
+                              "first_output_ms": _public_timing_change(row.get("first_output_ms"))})
+    return projected
+
+
 def comparison_target_for_display(target: dict) -> dict:
-    """Project saved host evidence and expand a historical URL reason when its details are available."""
+    """Project saved comparison diagnostics and expand a recorded URL reason."""
+    if "request_timings" in target or "request_timing_exclusions" in target:
+        target = dict(target)
+        if timings := _public_request_timings(target.pop("request_timings", None)):
+            target["request_timings"] = timings
+        exclusions = target.pop("request_timing_exclusions", None)
+        if isinstance(exclusions, dict):
+            counts = {code: count for code in _REQUEST_TIMING_EXCLUSION_CODES
+                      if type(count := exclusions.get(code)) is int and 0 < count < 2**53}
+            if counts:
+                target["request_timing_exclusions"] = counts
     if "host_memory" in target:
         target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."

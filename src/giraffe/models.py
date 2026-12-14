@@ -9,6 +9,7 @@ from fractions import Fraction
 from functools import cached_property
 import math
 import re
+import sys
 from typing import Annotated, Any, Literal, get_args, get_origin
 from urllib.parse import SplitResult, urlsplit
 
@@ -18,7 +19,7 @@ from pydantic_core import PydanticCustomError
 from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
 
 
-from . import __version__
+from . import __version__, states
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -2394,16 +2395,63 @@ ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
 ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
 
 
+class PrefillEvidence(PersistedModel):
+    """Engine-reported prompt processing for one completed request."""
+
+    source: Literal["llamacpp.timings"]
+    scope: Literal["per_request"]
+    duration_ms: float = Field(gt=0)
+    processed_tokens: int | None = None
+    cached_tokens: int | None = None
+
+    @field_validator("processed_tokens", "cached_tokens", mode="before")
+    @classmethod
+    def exact_count(cls, value):
+        # JSON and JavaScript must agree on each exact count.
+        return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+    @field_validator("duration_ms", mode="before")
+    @classmethod
+    def finite_duration(cls, value):
+        # Bound before conversion so an oversized integer cannot overflow.
+        if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+            raise ValueError("Prefill duration must be a finite positive number")
+        return float(value)
+
+    @staticmethod
+    def request_is_eligible(*, status, http_status, identity, scenario) -> bool:
+        return (status == states.REQUEST_COMPLETED and type(http_status) is int and http_status == 200
+                and identity is None and isinstance(scenario, str) and scenario not in states.SETUP_PROBE_SCENARIOS)
+
+    def measurements(self) -> dict:
+        return self.model_dump()
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
+
+    @field_validator("prefill", mode="wrap")
+    @classmethod
+    def optional_prefill(cls, value, handler, info: ValidationInfo):
+        # Optional diagnostics cannot invalidate other evidence in a saved record.
+        if value is None or not PrefillEvidence.request_is_eligible(
+            status=info.data.get("status"), http_status=info.data.get("http_status"),
+            identity=info.data.get("identity"), scenario=info.data.get("scenario"),
+        ):
+            return None
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
 
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
         if not self.response_warnings:
             result.pop("response_warnings", None)
-        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
+        for name in ("prefill", "identity", "gateway_evidence", "retry_after_seconds", "sent",
+                     "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "choice_diagnostic", "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
@@ -2417,6 +2465,7 @@ class RequestRecord(PersistedModel):
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
+    _prefill_candidate: PrefillEvidence | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -2435,6 +2484,7 @@ class RequestRecord(PersistedModel):
     started_at: str
     status: Literal["completed", "failed", "timeout", "cancelled"]
     http_status: int | None = None
+    prefill: PrefillEvidence | None = None
     retry_after_seconds: float | None = Field(default=None, ge=0)
     sent: StrictBool | None = Field(
         default=None,
