@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 
 from .models import Limits, RequestRecord
+from .request_outcome import request_outcome
 
 INTERVAL_MS = 50
 MIN_DELAY_MS = 100
@@ -191,3 +192,44 @@ def run_quality(run, records: list[RequestRecord], target: str, metrics: tuple[s
     return qualify(records, health.snapshot() if health is not None else None,
                    threshold([r for r in run.records if r.target == target]), metrics,
                    legacy_max_lag_ms=run.max_lag_ms, phase_intervals=phase_intervals)
+
+
+def timing_violations(records: list[RequestRecord], limits: Limits, *, unfinished: bool = False) -> list[str]:
+    failures = []
+    for record in records:
+        if request_outcome(record) != "ok":
+            if unfinished and exceeded_unfinished(record, limits):
+                failures.append(record.id)
+            continue
+        if limits.first_output_ms and record.first_output_ms is not None and record.first_output_ms > limits.first_output_ms:
+            failures.append(record.id)
+        elif limits.latency_ms and record.elapsed_ms > limits.latency_ms:
+            failures.append(record.id)
+        elif limits.stream_gap_ms and record.max_stream_gap_ms is not None and record.max_stream_gap_ms > limits.stream_gap_ms:
+            failures.append(record.id)
+        elif (limits.min_output_tokens_per_second
+              and (rate := record.generation_tokens_per_second) is not None
+              and rate < limits.min_output_tokens_per_second):
+            failures.append(record.id)
+    return failures
+
+
+def missing_timing(records: list[RequestRecord], limits: Limits) -> list[str]:
+    missing = set()
+    for record in records:
+        if request_outcome(record) != "ok":
+            continue
+        if limits.first_output_ms is not None and record.first_output_ms is None:
+            missing.add("first_output_ms")
+        if (limits.stream_gap_ms is not None and record.stream_gap_applicable
+                and (not record.stream or record.max_stream_gap_ms is None or record.answer_reads < 2)):
+            missing.add("stream_gap_ms")
+        if (limits.min_output_tokens_per_second is not None
+                and record.output_tokens != 1 and record.generation_tokens_per_second is None):
+            missing.add("generation_tokens_per_second")
+        if limits.latency_ms is not None and record.elapsed_ms <= 0:
+            missing.add("latency_ms")
+    if (limits.min_output_tokens_per_second is not None
+            and not any(r.generation_tokens_per_second is not None for r in records)):
+        missing.add("generation_tokens_per_second")
+    return sorted(missing)

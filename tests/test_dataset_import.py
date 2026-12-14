@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from giraffe.dataset_import import preview_dataset, try_example_config
-from giraffe.models import ConfigDraft, RunConfig
+from giraffe.models import ConfigDraft, RequestPackCase, RequestSpec, RunConfig
 from giraffe.request_pack import pack_specs
 from tests.test_judge_interfaces import judged_config
 
@@ -116,3 +116,44 @@ def test_try_example_does_not_collect_host_telemetry():
     selected = try_example_config(draft, draft.request_pack.cases[0].fixture_id, draft.targets[0].name)
     assert selected.targets[0].host_metrics_url is None
     assert draft.targets[0].host_metrics_url == "http://host/metrics"
+
+
+@pytest.mark.parametrize("text,format", [
+    ("question,answer\nPick A or B, b \n", "csv"),
+    ('[{"question":"Pick A or B","answer":" b "}]', "json"),
+])
+def test_choice_import_roundtrips_through_saved_questions(text, format):
+    imported = preview_dataset(text, format, input_field="question", expected_field="answer",
+                               scorer="choice")
+    assert not imported["errors"] and not imported["warnings"]
+    case, = imported["request_pack"]["cases"]
+    assert case["scorer"] == "choice" and case["expected"] == "B"
+    assert case["messages"] == [{"role": "user", "content": "Pick A or B"}]
+    saved = preview_dataset(json.dumps(imported["request_pack"]), "json")
+    assert saved["request_pack"] == imported["request_pack"]
+
+
+@pytest.mark.parametrize("text,format", [
+    ("q,key\nx,A\ny,private-answer", "csv"),
+    ('[{"q":"x","key":"A"},{"q":"y","key":"private-answer"}]', "json"),
+])
+def test_choice_import_identifies_invalid_row_without_echoing_input(text, format):
+    result = preview_dataset(text, format, input_field="q", expected_field="key", scorer="choice")
+    assert result["request_pack"] is None
+    error, = result["errors"]
+    assert (error["row"], error["field"]) == (2, "key")
+    assert "A-Z" in error["message"] and "private-answer" not in error["message"]
+
+
+@pytest.mark.parametrize("model,extra", [
+    (RequestPackCase, {}),
+    (RequestSpec, {"scenario": "request_pack", "check_ids": ["correctness"]}),
+])
+def test_choice_case_and_request_require_one_ascii_letter(model, extra):
+    data = dict(fixture_id="item", scorer="choice", messages=[{"role": "user", "content": "Pick"}])
+    assert model(**data, **extra, expected=" b ").expected == "B"
+    with pytest.raises(ValidationError, match="A-Z"):
+        model(**data, **extra)
+    for value in (None, "", " ", "A,B", "AB", "(B)", "1", "ı", "ſ", 2, ["B"]):
+        with pytest.raises(ValidationError, match="A-Z"):
+            model(**data, **extra, expected=value)

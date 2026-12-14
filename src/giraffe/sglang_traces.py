@@ -112,27 +112,50 @@ def serve(output: Path, port: int = 4318) -> None:
             pass
 
 
+class TraceUnusable(ValueError):
+    """Evidence that cannot be opened for one stated reason; ``cause`` is a registered ``backend_cause``."""
+
+    def __init__(self, cause: str, message: str):
+        super().__init__(message)
+        self.cause = cause
+
+
 class TraceTail:
     """Bounded incremental reads; rotation and truncation invalidate evidence."""
 
     def __init__(self, path: str):
         self.path = Path(path)
-        info = self.path.stat()
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE_BYTES:
-            raise ValueError("trace evidence must be a regular file of at most 16 MiB")
+        try:
+            info = self.path.stat()
+        except ValueError as exc:  # an embedded NUL: a path the operator must fix
+            raise TraceUnusable("trace_unreadable", "trace evidence path is invalid") from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise TraceUnusable("trace_unreadable", "trace evidence must be a regular file of at most 16 MiB")
+        if info.st_size > MAX_FILE_BYTES:
+            raise TraceUnusable("trace_too_large", "trace evidence must be a regular file of at most 16 MiB")
         self.identity = (info.st_dev, info.st_ino)
         self.offset = info.st_size
+        self.snapshot_end = self.offset
         self.pending = b""
+
+    @property
+    def has_more(self) -> bool:
+        """Bytes left in this poll's snapshot, excluding concurrent appends."""
+        return self.offset < self.snapshot_end
 
     def read(self) -> list[dict]:
         with self.path.open("rb") as source:
             info = os.fstat(source.fileno())
-            if (info.st_dev, info.st_ino) != self.identity or info.st_size < self.offset:
+            if (info.st_dev, info.st_ino) != self.identity or info.st_size < self.snapshot_end:
                 raise ValueError("trace file rotated or truncated")
             if info.st_size > MAX_FILE_BYTES:
                 raise ValueError("trace file exceeded the 16 MiB limit")
+            if not self.has_more:
+                self.snapshot_end = info.st_size
             source.seek(self.offset)
-            data = source.read(64 * 1024)
+            data = source.read(min(64 * 1024, self.snapshot_end - self.offset))
+            if not data and self.has_more:
+                raise ValueError("trace file truncated during read")
             self.offset += len(data)
         lines = (self.pending + data).split(b"\n")
         self.pending = lines.pop()

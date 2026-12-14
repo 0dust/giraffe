@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 
 import httpx
 
-from giraffe import clock, outbound
+from giraffe import clock, outbound, reason_codes as rc
 from . import states
 from .caps import (
     MAX_DEPLOYMENT_HISTORY, MAX_METRICS_BODY_BYTES, MAX_METRICS_LABELS,
@@ -141,13 +141,25 @@ HOST = {
     "node_cpu_seconds_total": ("host_cpu_seconds", "counter", "seconds"),
     "node_memory_MemTotal_bytes": ("host_ram_total", "gauge", "bytes"),
     "node_memory_MemAvailable_bytes": ("host_ram_available", "gauge", "bytes"),
+    "node_memory_SwapTotal_bytes": ("host_swap_total", "gauge", "bytes"),
+    "node_memory_SwapFree_bytes": ("host_swap_free", "gauge", "bytes"),
     "node_uname_info": ("host_identity", "gauge", "info"),
 }
+# Protect one series per family even when CPU counters fill metrics_max_series. Additional RAM
+# and node series share the regular budget for single-run RAM sums and CPU identity checks.
+HOST_SINGLE_SERIES = {"host_swap_total", "host_swap_free"}
+HOST_RESERVED = HOST_SINGLE_SERIES | {"host_ram_total", "host_ram_available", "host_identity"}
+
+NUMBER = r"[-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?"
 LINE = re.compile(
-    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+([-+]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][-+]?\d+)?)(?:\s+(\d+(?:\.\d+)?))?\s*$"
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{.*?\})?\s+(" + NUMBER + r")(?:\s+(\d+(?:\.\d+)?))?\s*$"
 )
 LABEL = re.compile(r'([a-zA-Z_][a-zA-Z0-9_]*)="((?:\\.|[^"\\])*)"')
-SPEC_LABEL = re.compile(r'\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*"((?:\\[\\n"]|[^"\\])*)"\s*')
+_LABEL_IDENTIFIER = r'[a-zA-Z_][a-zA-Z0-9_]*'
+_LABEL_QUOTED = r'"(?:\\[\\n"]|[^"\\])*"'
+_LABEL_VALUE = r'\s*=\s*"((?:\\[\\n"]|[^"\\])*)"\s*'
+SPEC_LABEL = re.compile(rf'\s*({_LABEL_IDENTIFIER}){_LABEL_VALUE}')
+_SPEC_LABEL_WITH_QUOTED_NAME = re.compile(rf'\s*({_LABEL_IDENTIFIER}|{_LABEL_QUOTED}){_LABEL_VALUE}')
 SERVING_FAMILIES = {"cache_occupancy", "running", "waiting", "preemptions"}
 GPU_FAMILIES = {entry[0] for entry in GPU.values()}
 METRIC_FAMILIES = {entry[0] for mapping in (V1, LEGACY, SGLANG, *ENGINE_METRICS.values(), GPU, HOST)
@@ -175,6 +187,7 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
     devices cannot be enumerated from this endpoint; declared counts bound coverage.
     Every device must be fresh in the first and last GPU scrape; final or
     consecutive absences from complete GPU scrapes establish disappearance.
+    Returns the metrics, status, summary and the status's verdict reasons.
     """
     devices, series, alerts = {}, defaultdict(list), []
     temperatures = defaultdict(dict)
@@ -305,21 +318,28 @@ def assess_gpu(snapshots, max_age_seconds, *, gpu_count=None, gpu_max_temperatur
                     "gpu_max_temperature_c": gpu_max_temperature_c})
     qualifier = "this is not device health certification."
     if disappeared:
-        return metrics, "fail", "GPU device disappeared during the run (final or consecutive successful GPU scrapes); " + qualifier
+        return (metrics, "fail", "GPU device disappeared during the run (final or consecutive successful GPU scrapes); " + qualifier,
+                [rc.reason("gpu_device_disappeared")])
     if alerts:
-        return metrics, "fail", "GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation; " + qualifier
+        return (metrics, "fail", "GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation; " + qualifier,
+                [rc.reason("gpu_device_errors", alerts=sorted({alert["family"] for alert in alerts}))])
     if any(warning.get("history_unknown") for warning in warnings):
-        return metrics, "inconclusive", "Initial XID history is unknown; cannot distinguish a historical XID from a new error; " + qualifier
+        return (metrics, "inconclusive", "Initial XID history is unknown; cannot distinguish a historical XID from a new error; " + qualifier,
+                [rc.reason("gpu_xid_history_unknown")])
     if truncated:
-        return metrics, "inconclusive", "GPU telemetry was truncated; retained devices cannot establish complete coverage; " + qualifier
+        return (metrics, "inconclusive", "GPU telemetry was truncated; retained devices cannot establish complete coverage; " + qualifier,
+                [rc.reason("gpu_telemetry_truncated")])
     if isinstance(gpu_count, int) and not isinstance(gpu_count, bool) and observed_count < gpu_count:
-        return metrics, "inconclusive", f"GPU telemetry covers {observed_count} devices, fewer than the declared {gpu_count}; " + qualifier
+        return (metrics, "inconclusive", f"GPU telemetry covers {observed_count} devices, fewer than the declared {gpu_count}; " + qualifier,
+                [rc.reason("gpu_coverage_short", observed=observed_count, declared=gpu_count)])
     if any(not row["fresh_in_first_and_last_snapshot"] for row in rows):
-        return metrics, "inconclusive", "GPU device samples are stale or missing in the first or last successful scrape; " + qualifier
+        return (metrics, "inconclusive", "GPU device samples are stale or missing in the first or last successful scrape; " + qualifier,
+                [rc.reason("gpu_samples_stale")])
     if not rows or any(row["missing_families"] or row["unknown_freshness_families"] or
                        not row["identity_verified"] for row in rows):
-        return metrics, "inconclusive", "GPU observations lack per-device coverage or freshness evidence; " + qualifier
-    return metrics, "pass", "Fresh GPU telemetry covers every observed device without new XID, repeated adverse slowdown or configured temperature violations; " + qualifier
+        return (metrics, "inconclusive", "GPU observations lack per-device coverage or freshness evidence; " + qualifier,
+                [rc.reason("gpu_coverage_unverified")])
+    return metrics, "pass", "Fresh GPU telemetry covers every observed device without new XID, repeated adverse slowdown or configured temperature violations; " + qualifier, []
 
 
 def _metrics_headers(target):
@@ -340,14 +360,20 @@ def _metrics_headers(target):
     return headers
 
 
-def _spec_labels(raw_labels):
+def strict_labels(raw_labels, *, allow_quoted_names=False):
     content = (raw_labels or "{}")[1:-1].strip()
+    pattern = _SPEC_LABEL_WITH_QUOTED_NAME if allow_quoted_names else SPEC_LABEL
     labels, offset = {}, 0
     while offset < len(content):
-        match = SPEC_LABEL.match(content, offset)
-        if not match or match[1] in labels:
+        match = pattern.match(content, offset)
+        if not match:
             return None
-        labels[match[1]] = match[2]
+        name, value = match.groups()
+        if name.startswith('"'):
+            name = name[1:-1]
+        if name in labels:
+            return None
+        labels[name] = value
         offset = match.end()
         if offset == len(content):
             break
@@ -485,6 +511,7 @@ def parse(body, target, config, *, host=False):
     )
     mapping = HOST if host else profile | GPU
     samples, recognized, truncated_families, invalid_families = [], 0, set(), set()
+    reserved = set()
     lines = body.splitlines()
     passes = (False, True) if mapping.keys() & OPTIONAL_SPEC_DECODE.keys() else (False,)
     for optional in passes:
@@ -509,11 +536,13 @@ def parse(body, target, config, *, host=False):
                 if name in OPTIONAL_SPEC_DECODE:
                     invalid_families.add(family)
                 continue
-            if len(samples) >= config.metrics_max_series:
+            if host and family in HOST_RESERVED and family not in reserved:
+                reserved.add(family)
+            elif (host and family in HOST_SINGLE_SERIES) or len(samples) - len(reserved) >= config.metrics_max_series:
                 truncated_families.add(family)
                 continue
             if name in OPTIONAL_SPEC_DECODE:
-                parsed_labels = _spec_labels(raw_labels)
+                parsed_labels = strict_labels(raw_labels)
                 if parsed_labels is None:
                     invalid_families.add(family)
                     continue
@@ -530,9 +559,7 @@ def parse(body, target, config, *, host=False):
                 labels[key] = value[:MAX_METRICS_LABEL_CHARS]
             timestamp = float(raw_time) if raw_time else None
             age = time.time() - timestamp / 1000 if timestamp is not None else None
-            max_age = (config.effective_check("gpu")["metrics_max_age_seconds"]
-                       if family in GPU_FAMILIES and "gpu" in config.checks
-                       else config.metrics_max_age_seconds)
+            max_age = config.gpu_metrics_max_age_seconds() if family in GPU_FAMILIES else config.metrics_max_age_seconds
             stale = age is not None and (age > max_age or age < -5)
             samples.append(
                 {
@@ -609,10 +636,54 @@ def _parse_body(body, target, config, *, host=False):
     return parse(body.decode("utf-8"), target, config, host=host)
 
 
+def runtime_metrics_url(target):
+    # A single same-origin conventional route is safe to discover.
+    return target.metrics_url or str(httpx.URL(target.url).copy_with(path="/metrics", query=None, fragment=None))
+
+
+async def read_runtime_metrics(config, target, url, timeout, parse_body):
+    """Use the same bounded, metrics-only transport for observation and pre-run checks."""
+    result = {}
+    try:
+        async with asyncio.timeout(timeout):
+            client = await asyncio.to_thread(_metrics_client, config, target, timeout)
+            async with client:
+                async with client.stream("GET", url) as response:
+                    result["http_status"] = response.status_code
+                    if response.status_code in {401, 403}:
+                        result.update({
+                            "status": states.TELEMETRY_AUTHENTICATION_DENIED,
+                            "reason": f"Metrics endpoint {redact_url(url)} denied access (HTTP {response.status_code}); inference credentials were not forwarded.",
+                        })
+                        return result
+                    if response.status_code == 404:
+                        result.update({
+                            "status": states.TELEMETRY_ENDPOINT_ABSENT,
+                            "reason": f"Metrics endpoint {redact_url(url)} returned HTTP 404; no runtime exporter was available at that route.",
+                        })
+                        return result
+                    response.raise_for_status()
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        if len(body) + len(chunk) > MAX_METRICS_BODY_BYTES:
+                            result.update({
+                                "status": states.TELEMETRY_RESPONSE_LIMIT,
+                                "reason": "Statistics response exceeds 1 MiB.",
+                            })
+                            return result
+                        body.extend(chunk)
+        result.update(await asyncio.to_thread(parse_body, body, target, config))
+    except (httpx.HTTPError, OSError, ValueError, UnicodeError, TimeoutError) as exc:
+        logger.debug("Statistics collection failed", exc_info=True)
+        result.update(
+            status=states.TELEMETRY_CONNECTION_FAILURE,
+            reason=f"Statistics unavailable ({type(exc).__name__}); instrumentation state unknown.",
+        )
+    return result
+
+
 async def _scrape_runtime(run, target, phase, *, force=False):
-    # A single same-origin conventional route is safe to discover. Never scan
-    # ports, follow redirects, or forward inference credentials to an exporter.
-    url = target.metrics_url or str(httpx.URL(target.url).copy_with(path="/metrics", query=None, fragment=None))
+    url = runtime_metrics_url(target)
     result = {
         "phase": phase,
         "collected_at": stamp(),
@@ -630,41 +701,10 @@ async def _scrape_runtime(run, target, phase, *, force=False):
     remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
     if run.stop.is_set() or remaining <= 0:
         return result | {"status": states.TELEMETRY_RUN_STOPPED, "reason": "Run stopped or deadline reached."}
-    try:
-        async with asyncio.timeout(remaining):
-            client = await asyncio.to_thread(_metrics_client, run.config, target, remaining)
-            async with client:
-                async with client.stream("GET", url) as response:
-                    result["http_status"] = response.status_code
-                    if response.status_code in {401, 403}:
-                        result.update({
-                            "status": states.TELEMETRY_AUTHENTICATION_DENIED,
-                            "reason": f"Metrics endpoint {redact_url(url)} denied access (HTTP {response.status_code}); inference credentials were not forwarded.",
-                        })
-                        return _remember_discovery(run, target, result)
-                    if response.status_code == 404:
-                        result.update({
-                            "status": states.TELEMETRY_ENDPOINT_ABSENT,
-                            "reason": f"Metrics endpoint {redact_url(url)} returned HTTP 404; no runtime exporter was available at that route.",
-                        })
-                        return _remember_discovery(run, target, result)
-                    response.raise_for_status()
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        if len(body) + len(chunk) > MAX_METRICS_BODY_BYTES:
-                            result.update({
-                                "status": states.TELEMETRY_RESPONSE_LIMIT,
-                                "reason": "Statistics response exceeds 1 MiB.",
-                            })
-                            return _remember_discovery(run, target, result)
-                        body.extend(chunk)
-        result.update(await asyncio.to_thread(_parse_body, body, target, run.config))
-    except (httpx.HTTPError, OSError, ValueError, UnicodeError, TimeoutError) as exc:
-        logger.debug("Statistics collection failed", exc_info=True)
-        result.update(
-            status=states.TELEMETRY_CONNECTION_FAILURE,
-            reason=f"Statistics unavailable ({type(exc).__name__}); instrumentation state unknown.",
-        )
+    result.update(await read_runtime_metrics(run.config, target, url, remaining, _parse_body))
+    if result["status"] in {states.TELEMETRY_AUTHENTICATION_DENIED, states.TELEMETRY_ENDPOINT_ABSENT,
+                            states.TELEMETRY_RESPONSE_LIMIT}:
+        return _remember_discovery(run, target, result)
     instrument = (
         (run.observations[target.name].get("deployment") or {})
         .get("fields", {})
@@ -705,48 +745,58 @@ async def sample_during(run, target, *, stop_event: asyncio.Event):
                 limitations.append(reason)
 
     last = None
-    while not stop_event.is_set() and not run.stop.is_set() and clock.monotonic() < run.deadline:
-        if len(data["snapshots"]) >= run.config.metrics_max_samples - 1:
-            data["sample_limit_reached"] = True
-            lifecycle_limit_reached()
-            return
-        phase = (
-            ",".join(
-                sorted(
-                    s for (name, s), count in run.active.items() if name == target.name and count
-                )
-            )
-            or "between phases"
-        )
-        snap = await scrape(run, target, phase)
-        if last is not None:
-            data["collection_gaps_seconds"].append(snap["elapsed_seconds"] - last)
-        last = snap["elapsed_seconds"]
-        data["snapshots"].append(snap)
-        deployment_history = run.observations[target.name]["deployment_history"]
-        collect_lifecycle = lifecycle_history is not None and len(lifecycle_history) < lifecycle_limit
-        if (
-            not stop_event.is_set() and target.deployment.collector_url
-            and (len(deployment_history) < MAX_DEPLOYMENT_HISTORY or collect_lifecycle)
-        ):
-            kwargs = {"run_start": run.start} if lifecycle_enabled else {}
-            observed = await snapshot(target, run.config, run.deadline, run.stop, **kwargs)
-            if len(deployment_history) < MAX_DEPLOYMENT_HISTORY:
-                deployment_history.append(observed)
-            if collect_lifecycle:
-                lifecycle_history.append({key: observed[key] for key in
-                    ("scale_down_lifecycle", "scale_down_limitations") if key in observed})
-            elif lifecycle_enabled:
+    attempts = data.setdefault("host_scrape_attempts", []) if target.host_metrics_url else None
+    scrape_options = {"host_attempts": attempts} if attempts is not None else {}
+    try:
+        while not stop_event.is_set() and not run.stop.is_set() and clock.monotonic() < run.deadline:
+            if len(data["snapshots"]) >= run.config.metrics_max_samples - 1:
+                data["sample_limit_reached"] = True
                 lifecycle_limit_reached()
-        # A transport cancellation scope can consume Task.cancel() while
-        # finishing a scrape. The target's explicit stop still ends sampling
-        # before another interval wait, without stopping peer targets.
-        if stop_event.is_set():
-            return
-        try:
-            await asyncio.wait_for(run.stop.wait(), run.config.metrics_interval_seconds)
-        except TimeoutError:
-            pass
+                return
+            phase = (
+                ",".join(
+                    sorted(
+                        s for (name, s), count in run.active.items() if name == target.name and count
+                    )
+                )
+                or "between phases"
+            )
+            snap = await scrape(run, target, phase, **scrape_options)
+            if last is not None:
+                data["collection_gaps_seconds"].append(snap["elapsed_seconds"] - last)
+            last = snap["elapsed_seconds"]
+            data["snapshots"].append(snap)
+            if attempts is not None:
+                # Keep only a reference once the combined snapshot has been saved.
+                del attempts[-1]["host"]
+                attempts[-1]["snapshot"] = len(data["snapshots"]) - 1
+            deployment_history = run.observations[target.name]["deployment_history"]
+            collect_lifecycle = lifecycle_history is not None and len(lifecycle_history) < lifecycle_limit
+            if (
+                not stop_event.is_set() and target.deployment.collector_url
+                and (len(deployment_history) < MAX_DEPLOYMENT_HISTORY or collect_lifecycle)
+            ):
+                kwargs = {"run_start": run.start} if lifecycle_enabled else {}
+                observed = await snapshot(target, run.config, run.deadline, run.stop, **kwargs)
+                if len(deployment_history) < MAX_DEPLOYMENT_HISTORY:
+                    deployment_history.append(observed)
+                if collect_lifecycle:
+                    lifecycle_history.append({key: observed[key] for key in
+                        ("scale_down_lifecycle", "scale_down_limitations") if key in observed})
+                elif lifecycle_enabled:
+                    lifecycle_limit_reached()
+            # A transport cancellation scope can consume Task.cancel() while
+            # finishing a scrape. The target's explicit stop still ends sampling
+            # before another interval wait, without stopping peer targets.
+            if stop_event.is_set():
+                return
+            try:
+                await asyncio.wait_for(run.stop.wait(), run.config.metrics_interval_seconds)
+            except TimeoutError:
+                pass
+    finally:
+        if attempts is not None:
+            data["host_sampling_stopped_at"] = clock.monotonic() - run.start
 
 
 def summarize(data, threshold):
@@ -855,11 +905,22 @@ async def _scrape_host(run, target, phase):
     return result
 
 
-async def scrape(run, target, phase, *, force=False):
+async def scrape(run, target, phase, *, force=False, host_attempts=None):
     runtime = _scrape_runtime(run, target, phase, force=force)
     if not target.host_metrics_url:
         return await runtime
-    result, host = await asyncio.gather(runtime, _scrape_host(run, target, phase))
+
+    async def collect_host():
+        # gather schedules both coroutines. Timestamp the actual host start, even if cancelled,
+        # and preserve a finished host reading if the runtime scrape is still pending at teardown.
+        if host_attempts is None:
+            return await _scrape_host(run, target, phase)
+        attempt = {"elapsed_seconds": clock.monotonic() - run.start}
+        host_attempts.append(attempt)
+        attempt["host"] = await _scrape_host(run, target, phase)
+        return attempt["host"]
+
+    result, host = await asyncio.gather(runtime, collect_host())
     result["host"] = host
     result["host_configured"] = True
     return result
@@ -907,7 +968,10 @@ def _counter_intervals(snapshots, families, *, matching=True):
         a, b = _fresh_families(left, families), _fresh_families(right, families)
         identity_changed = (left.get("reported_host_identities") != right.get("reported_host_identities")
                             or left.get("host_identity") != right.get("host_identity"))
-        if identity_changed or elapsed <= 0 or not a or not b or any(a[f].keys() != b[f].keys() for f in families):
+        identity_truncated = "host_cpu_seconds" in families and any(
+            "host_identity" in (snap.get("truncated_families") or []) for snap in (left, right))
+        if (identity_changed or identity_truncated or elapsed <= 0 or not a or not b
+                or any(a[f].keys() != b[f].keys() for f in families)):
             excluded += 1
             continue
         if matching and any(a[f].keys() != a[families[0]].keys() for f in families):
@@ -1366,3 +1430,80 @@ def _derive_host(snapshots, configured):
             if not row.get("action"):
                 row["action"] = "Check that node_exporter exposes fresh node_cpu_seconds_total samples; run more requests between scrapes."
     return rows
+
+
+HOST_MEMORY_FAMILIES = {"ram": ("host_ram_total", "host_ram_available", "linux-memtotal-minus-memavailable"),
+                        "swap": ("host_swap_total", "host_swap_free", "linux-swaptotal-minus-swapfree")}
+
+
+def _host_memory_reading(host, metric):
+    """(nodename, series labels, total, used) when a scrape has one host and one fresh total/free series."""
+    total_family, free_family, _ = HOST_MEMORY_FAMILIES[metric]
+    fresh = _fresh_families(host, [total_family, free_family])
+    nodes = host.get("reported_host_identities") or [host.get("host_identity")]
+    if (not fresh or len(nodes) != 1 or "host_identity" in (host.get("truncated_families") or [])
+            or len(fresh[total_family]) != 1 or fresh[total_family].keys() != fresh[free_family].keys()):
+        return None
+    (labels, total), = fresh[total_family].items()
+    for sample in host["samples"]:
+        if sample["family"] == "host_identity" and not sample.get("stale"):
+            identity = sample["labels"]
+            if any(key in identity and identity[key] != value for key, value in labels):
+                return None
+    free = fresh[free_family][labels]
+    return (nodes[0], labels, int(total), int(total - free)) if 0 <= free <= total else None
+
+
+def host_memory_from_snapshots(serving_telemetry, spans):
+    """Host RAM and swap start, peak and end over the node_exporter scrapes due in this target's request spans.
+
+    Same record shape and comparison path as the local sampler in ``resources``. A scrape attempt is due
+    when it started inside a span, whether or not it was saved. Coverage is complete when every due
+    attempt gave one fresh series from one host and host sampling had not stopped before the last span
+    ended. One host identity must hold across every used scrape, RAM and swap together.
+    """
+    from .resources import HOST_METRICS, _HostWindow, in_spans
+    data = serving_telemetry or {}
+    snapshots = data.get("snapshots") or []
+    due = [attempt for attempt in data.get("host_scrape_attempts") or [] if in_spans(attempt["elapsed_seconds"], spans)]
+    hosts = [(snapshots[attempt["snapshot"]] if "snapshot" in attempt else attempt).get("host") or {} for attempt in due]
+    stopped_at, late = data.get("host_sampling_stopped_at"), None
+    if spans and stopped_at is not None and (spans[-1][1] is None or spans[-1][1] > stopped_at):
+        late = (f"Sample limit reached after {stopped_at:.0f} s; raise metrics_max_samples or metrics_interval_seconds."
+                if data.get("sample_limit_reached") else "Requests ran after host sampling stopped.")
+    window, identities = _HostWindow(), set()
+    # A peer still contributes load when it exposes uname without memory gauges.
+    reported_nodes = {name for host in hosts for name in host.get("reported_host_identities") or []}
+    ambiguous = any("host_identity" in (host.get("truncated_families") or []) for host in hosts)
+    for attempt, host in zip(due, hosts):
+        reading = {}
+        for metric in HOST_METRICS:
+            value = _host_memory_reading(host, metric)
+            if value is not None:
+                node, labels, total, used = value
+                identities.add((node, labels))
+                reading[metric] = {"total_bytes": total, "used_bytes": used,
+                                   "definition": HOST_MEMORY_FAMILIES[metric][2]}
+        window.add(reading, attempt["elapsed_seconds"])
+    periods = sorted({host["collection_period_seconds"] for host in hosts if "collection_period_seconds" in host})
+    collected = [host["collected_at"] for host in hosts if host.get("collected_at")]
+    node = next(iter(identities))[0] if len(identities) == 1 else None
+    result = {"scope": "host-wide", "source": "node_exporter",
+              "host": {"label": node or "configured host exporter", "os": None},
+              "window": {"definition": "node_exporter scrapes while this target's requests ran",
+                         "interval_seconds": periods[0] if len(periods) == 1 else None,
+                         "elapsed_seconds": (window.last - window.first) if window.attempted else None,
+                         "started_at": collected[0] if collected else None,
+                         "finished_at": collected[-1] if collected else None}}
+    if not ambiguous and len(reported_nodes) == 1:
+        result["host"]["reported_node"] = next(iter(reported_nodes))
+    for metric in HOST_METRICS:
+        if len(identities) > 1:
+            reason = ("Conflicting host identities in one scrape." if len(due) == 1
+                      else "Host identity changed between scrapes.")
+            result[metric] = {"state": "not_measured", "reason": reason}
+            continue
+        result[metric] = window.metric(metric, (
+            "No host scrape ran while this target's requests were in flight." if not due else
+            f"The host exporter returned no fresh matching {'RAM' if metric == 'ram' else metric} samples."), late)
+    return result

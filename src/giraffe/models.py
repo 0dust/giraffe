@@ -24,7 +24,7 @@ from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SI
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
                    MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
-                   MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS)
+                   MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS, MAX_METRICS_LABEL_CHARS)
 
 
 Status = Literal["pass", "fail", "inconclusive", "skipped", "blocked"]
@@ -69,10 +69,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "7"
+CURRENT_SCHEMA = "8"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -848,6 +848,23 @@ def parse_target_url(value: str) -> SplitResult:
     return parsed
 
 
+GPU_DEVICE_PATTERN = r"^(?:0|[1-9][0-9]*|GPU-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)$"
+
+
+class StartingGPUMemory(Model):
+    max_mib: StrictInt = Field(ge=0, le=2**53 - 1, description="Maximum total memory already used on each selected device, in MiB.")
+    devices: list[Annotated[str, Field(pattern=GPU_DEVICE_PATTERN, max_length=MAX_METRICS_LABEL_CHARS)]] = Field(
+        min_length=1, max_length=MAX_SANITIZE_ITEMS, json_schema_extra={"uniqueItems": True},
+        description="Serving GPU indices as strings or exact GPU- UUIDs from the target's metrics endpoint.")
+
+    @field_validator("devices")
+    @classmethod
+    def unique_devices(cls, devices: list[str]) -> list[str]:
+        if len(devices) != len(set(devices)):
+            raise ValueError("Select each serving GPU only once")
+        return devices
+
+
 class Target(Model):
     tokenizer: str | None = Field(default=None, min_length=1,
         description="Prompt sizing tokenizer: null or auto resolves the served model name and falls back to builtin; builtin uses tiktoken o200k_base. A model ID or local directory remains an optional CLI override. Tokenizer assets download and cache locally; no inference is used for sizing.")
@@ -865,6 +882,7 @@ class Target(Model):
     parent: str | None = None
     identity: dict[str, str] = Field(default_factory=dict)
     metrics_url: str | None = None
+    starting_gpu_memory: StartingGPUMemory | None = None
     host_metrics_url: str | None = Field(default=None, description="Optional node_exporter Prometheus-text URL for server host CPU/RAM; independent of runtime metrics credentials.")
     metrics_api_key_env: str | None = None
     metrics_headers_env: dict[str, str] = Field(default_factory=dict)
@@ -880,12 +898,14 @@ class Target(Model):
         return reject_removed_keys(value, REMOVED_TARGET_SETTINGS)
 
     @model_serializer(mode="wrap")
-    def serialize_optional_identity_settings(self, handler):
+    def serialize_optional_settings(self, handler):
         result = handler(self)
         if not self.test_identities:
             result.pop("test_identities", None)
         if self.gateway is None:
             result.pop("gateway", None)
+        if self.starting_gpu_memory is None:
+            result.pop("starting_gpu_memory", None)
         return result
 
     @field_validator("tokenizer", mode="before")
@@ -1042,7 +1062,6 @@ class CheckOptions(Model):
     metrics_max_age_seconds: float | None = Field(default=None, gt=0)
     cancel_after_ms: float | None = Field(default=None, gt=0)
     deadline_probe_ms: float | None = Field(default=None, gt=0)
-    backend_verification: Literal["off", "required"] | None = None
     server_log: str | None = Field(default=None, max_length=4096)
     trace_file: str | None = Field(default=None, max_length=4096)
     cancel_after_chunks: int | None = Field(default=None, ge=1, le=128)
@@ -1061,7 +1080,7 @@ CHECK_OPTION_FIELDS = {
     "context": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "correctness": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
     "json": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
-    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms", "backend_verification",
+    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms",
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
@@ -1434,14 +1453,27 @@ class ToolEvaluation(ToolContractModel):
     content: ToolCheckOutcome
 
 
+DatasetScorer = Literal["judge", "exact", "choice"]
+DATASET_SCORERS = get_args(DatasetScorer)
+
+
+def _validate_choice_expected(value: Any, info: ValidationInfo) -> Any:
+    if info.data.get("scorer") != "choice":
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]", value.strip()):
+        raise ValueError("Multiple choice requires one expected letter (A-Z)")
+    return value.strip().upper()
+
+
 class RequestPackCase(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True,
                               serialize_by_alias=True)
     fixture_id: str = Field(min_length=1)
     messages: list[RequestPackMessage] = Field(min_length=1)
     weight: float = Field(default=1, gt=0)
-    scorer: Literal["none", "exact", "contains", "json", "judge"]
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "judge"]
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     rubric: str | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
@@ -1781,6 +1813,7 @@ class RunConfig(Model):
     prefix: Prefix | None = None
     load_test: LoadTestSettings = Field(default_factory=LoadTestSettings)
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
+    _preflight_gpu_memory: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
     _preflight_context_windows: dict = PrivateAttr(default_factory=dict)
     _concurrency_warnings: list[dict[str, Any]] = PrivateAttr(default_factory=list)
@@ -2011,7 +2044,7 @@ class RunConfig(Model):
         if check_id == "load":
             return self.load_test.model_dump(mode="json")
         options = self.test_options.get(check_id, CheckOptions())
-        special_defaults = {"backend_verification": "off", "cancel_after_ms": 100, "deadline_probe_ms": 50,
+        special_defaults = {"cancel_after_ms": 100, "deadline_probe_ms": 50,
                             "cancel_after_chunks": 5, "cleanup_seconds": 5,
                             "trace_wait_seconds": 10}
         resolved = {}
@@ -2043,6 +2076,12 @@ class RunConfig(Model):
         supplied = self.limits.model_fields_set | (options.limits.model_fields_set if options and options.limits else set())
         return [name for name, value in self.effective_check(check_id).get("limits", {}).items()
                 if value is not None and name not in supplied]
+
+    def gpu_metrics_max_age_seconds(self) -> float:
+        """A disabled GPU check's draft override must not affect starting conditions."""
+        if "gpu" in self.checks:
+            return self.effective_check("gpu")["metrics_max_age_seconds"]
+        return self.metrics_max_age_seconds
 
     def effective_response(self) -> dict[str, Any]:
         """Response validity owns shared initial/warm requests.
@@ -2179,6 +2218,18 @@ class RunConfig(Model):
         return {name: value.model_dump(exclude_unset=True) for name, value in options.items()}
 
 
+def _check_config(config: RunConfig, check_id: str) -> RunConfig:
+    """Apply one check’s effective settings while retaining its timeout source."""
+    effective = config.effective_check(check_id)
+    resolved = config.model_copy(update={
+        key: Limits.model_validate(value) if key == "limits" else value
+        for key, value in effective.items() if key in RunConfig.model_fields
+    })
+    options = config.test_options.get(check_id)
+    resolved._request_timeout_check = check_id if options and options.request_timeout_seconds is not None else None
+    return resolved
+
+
 class DraftTarget(Target):
     """An endpoint being configured may not have a model selected yet."""
 
@@ -2210,8 +2261,9 @@ class RequestSpec(Model):
     scenario: str
     check_ids: list[str]
     messages: list[dict[str, Any]]
-    scorer: Literal["none", "exact", "contains", "json", "tool", "judge", "label"] = "none"
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "tool", "judge", "label"] = "none"
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     expected_provided: bool = False
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None
@@ -2338,6 +2390,10 @@ class GatewayResponseEvidence(PersistedModel):
     saturation_percent: float | None = Field(default=None, ge=0, le=100)
 
 
+ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
+ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -2345,8 +2401,10 @@ class RequestRecord(PersistedModel):
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
+        if not self.response_warnings:
+            result.pop("response_warnings", None)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "error_code", "exception_class"):
+                     "choice_diagnostic", "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2417,6 +2475,8 @@ class RequestRecord(PersistedModel):
     last_output_ms: float | None = None
     answer_chunks: int = 0
     generation_chunks: int = 0
+    # Generation chunks of the stream read that carried finish_reason; None when read ends are unknown.
+    final_read_generation_chunks: int | None = Field(default=None, ge=0)
     answer_reads: int = 0
     answer_chars: int = 0
     first_read_answer_chars: int = 0
@@ -2436,10 +2496,13 @@ class RequestRecord(PersistedModel):
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
+    response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None
     answer_diff: AnswerDiff | None = None
+    # Diagnostic for a scored choice miss. No answer letters are stored here.
+    choice_diagnostic: ChoiceDiagnostic | None = None
     refused: bool = False
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
@@ -2524,60 +2587,62 @@ class RequestRecord(PersistedModel):
         return None
 
     @property
-    def tpot_direct_reason(self) -> str | None:
+    def token_timing_reason(self) -> tuple[str, str] | None:
+        """Why streamed logprobs cannot time this reply's answer arrivals (ITL and direct TPOT)."""
         if not self.timing_schema:
-            return "Timing schema predates client content-event collection."
+            return "no_timing", "Timing schema predates client content-event collection."
         if not self.stream:
-            return "Non-streamed replies do not provide token arrival timing."
+            return "not_streamed", "Reply was not streamed."
         if not self.valid or self.status != "completed":
-            return "A valid completed answer and matching usage are required."
+            return "not_complete", "A valid completed reply is required."
         if self.output_tokens is None:
-            return "Answer-token usage is missing or includes unseparated reasoning."
+            if self.completion_tokens is None:
+                return "no_usage", "Reply carried no token counts."
+            return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1 or self.streamed_answer_tokens == 1:
-            return "Single-token answers have no subsequent-token interval."
+            return "short_answer", "Single-token answers have no subsequent-token interval."
         if self.output_events_truncated or self.read_timestamps_truncated:
-            return "Receipt-event evidence was truncated; collect a shorter response."
+            return "truncated", "Receipt-event evidence was truncated; collect a shorter response."
         if self.reasoning_stripped:
-            return "Inline reasoning lacks an independently aligned answer-token population."
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        if not events or events[0].get("token_count") != 1:
-            return "The first answer event is not proven to contain exactly one token; collect aligned streamed logprobs."
+            return "reasoning_inline", "Inline reasoning lacks an independently aligned answer-token population."
         if self.streamed_answer_tokens is None:
-            return "Streamed token-boundary evidence does not match answer usage."
-        if (len(events) < 2 or len({event["read_id"] for event in events}) != len(events)
-                or events[-1]["at_ms"] <= events[0]["at_ms"]):
-            return "Buffered answer events do not supply independent token arrival times."
+            return "unproven_tokens", "Streamed logprobs do not account for every answer token or do not match usage."
+        reads = {event["read_id"] for event in self.output_events if event["kind"] == "answer"}
+        if len(reads) < 2:
+            return "single_arrival", "Every answer token arrived in one network read."
         return None
+
+    @property
+    def answer_arrivals(self) -> list[tuple[float, int]] | None:
+        """(receipt ms, proven tokens) per answer-bearing network read."""
+        if self.token_timing_reason is not None:
+            return None
+        arrivals = {}
+        for event in self.output_events:
+            if event["kind"] == "answer":
+                at, tokens = arrivals.get(event["read_id"], (event["at_ms"], 0))
+                arrivals[event["read_id"]] = at, tokens + event["token_count"]
+        return list(arrivals.values())
 
     @property
     def tpot_direct_ms(self) -> float | None:
-        """Mean answer-token interval, excluding one proven first-event token.
+        """Mean answer-token interval after the first answer read.
 
-        Later multi-token events retain their actual shared receipt timestamp;
-        this mean is not an observed individual-token latency distribution.
+        Tokens in the first read all arrived at its receipt time, so none of them
+        has an interval; later reads keep their actual shared receipt time.
         """
-        if self.tpot_direct_reason is not None:
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        return (events[-1]["at_ms"] - events[0]["at_ms"]) / (self.streamed_answer_tokens - 1)
-
-    @property
-    def itl_reason(self) -> str | None:
-        reason = self.tpot_direct_reason
-        if reason is not None:
-            return reason
-        if any(event.get("token_count") != 1 for event in self.output_events
-               if event["kind"] == "answer"):
-            return "Multi-token answer events lack individual token arrival timestamps."
-        return None
+        return (arrivals[-1][0] - arrivals[0][0]) / (self.streamed_answer_tokens - arrivals[0][1])
 
     @property
     def itl_ms(self) -> list[float] | None:
-        """Only proven one-token, independent-read events yield token ITL."""
-        if self.itl_reason is not None:
+        """Gaps between answer arrivals; tokens sharing a network read form one arrival."""
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        times = [event["at_ms"] for event in self.output_events if event["kind"] == "answer"]
-        return [right - left for left, right in zip(times, times[1:])]
+        return [right[0] - left[0] for left, right in zip(arrivals, arrivals[1:])]
 
     @property
     def stream_gap_applicable(self) -> bool:
@@ -2744,6 +2809,10 @@ class RunReport(PersistedModel):
     def _source_schema(self) -> str | int | None:
         return CURRENT_SCHEMA
 
+    @cached_property
+    def _invalid_reassessment_inputs(self) -> set[tuple[str, str]]:
+        return set()
+
     schema_version: str = CURRENT_SCHEMA
     suite_version: str = __version__
     run_id: str
@@ -2768,11 +2837,17 @@ class RunReport(PersistedModel):
         report = handler(value)
         if isinstance(value, dict):
             report._source_schema = value.get("schema_version")
+            from .answer_evaluation import invalid_reassessment_inputs
+            report._invalid_reassessment_inputs = invalid_reassessment_inputs(value, report)
         return report
 
     @model_validator(mode="after")
     def aggregate_performance(self, info: ValidationInfo):
-        self._stored_derived = "performance" in self.model_fields_set
+        from .performance import PERFORMANCE_SCHEMA
+
+        # A stored summary is a cache: trust it only when this code derived it the same way.
+        self._stored_derived = ("performance" in self.model_fields_set
+                                and self.performance.get("performance_schema") == PERFORMANCE_SCHEMA)
         if not (info.context or {}).get("metadata_only"):
             from .performance import build_performance
             from .conditions import aggregate_conditions, scheduled_multi_user_window
@@ -2781,8 +2856,8 @@ class RunReport(PersistedModel):
 
             refresh_saved_pack_labels(self)
             missing = {"performance", "conditions"} - self.model_fields_set
-            if "performance" in missing or self._stored_derived:
-                self.performance = build_performance(self)
+            # Reuses a current stored summary; derives a missing or stale one from request evidence.
+            self.performance = build_performance(self)
             if "conditions" in missing or any(
                     row.get("planned_kind") != "exact" and scheduled_multi_user_window(row.get("condition_id"))
                     for row in self.conditions):
@@ -2811,8 +2886,9 @@ class RunReport(PersistedModel):
         if error := report_schema_error(value["schema_version"]):
             raise PydanticCustomError("report_schema", "{message}", {"message": error})
         value = {**value, "schema_version": str(value["schema_version"])}
-        if not {"performance", "conditions"} <= value.keys():
-            value["observations"] = {**value.get("observations", {}), "derived_recomputed": True}
+        observations = value.get("observations", {})
+        if isinstance(observations, dict) and not {"performance", "conditions"} <= value.keys():
+            value["observations"] = {**observations, "derived_recomputed": True}
         return value
 
     @model_validator(mode="before")

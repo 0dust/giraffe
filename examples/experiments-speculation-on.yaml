@@ -1,0 +1,49 @@
+config_version: 2
+targets:
+  - name: vllm
+    url: http://127.0.0.1:8000/v1
+    model: Qwen/Qwen2.5-1.5B-Instruct
+    metrics_profile: vllm-v1
+    metrics_url: http://127.0.0.1:8000/metrics
+    deployment:
+      discovery: vllm
+      serving:
+        context_limit: 4096
+      launch_command:
+        - vllm
+        - serve
+        - Qwen/Qwen2.5-1.5B-Instruct
+        - --max-model-len
+        - "4096"
+        - --max-num-seqs
+        - "8"
+        - --speculative-config
+        - '{"method":"ngram","num_speculative_tokens":3}'
+      intended_change: serving.launch_arguments.--speculative-config
+checks: [load]
+stream: true
+request_options:
+  stream_options:
+    include_usage: true
+    continuous_usage_stats: true
+concurrency: 8
+context_limit: 4096
+load_test:
+  request_timeout_seconds: 30
+  workloads:
+    combinations:
+      selected: [short_short]
+  patterns:
+    concurrent:
+      enabled: false
+    constant:
+      enabled: true
+    rates: [2]
+  schedule:
+    duration_seconds: 30
+  pass_criteria:
+    max_first_answer_ms: 2000
+    max_completion_ms: 10000
+    max_error_percent: 0
+    min_correct_percent: 100
+    min_valid_responses: 20
