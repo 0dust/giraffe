@@ -102,6 +102,7 @@ async def test_failure_detaches_sampler_and_queued_callbacks_are_noops(monkeypat
     before = list(events)
     await asyncio.sleep(0)
     assert events == before
+    assert runs[0].host_tracker is None
     assert runs[0].memory_sampling_done
     assert not runs[0].memory_limit_reached
     assert samplers[0].on_sample is None

@@ -89,7 +89,7 @@ def gpu_snap(util=10, xid=0, two=False):
 
 def test_serving_only_scrape_does_not_make_gpu_disappear():
     middle = {"status": "absent_families", "samples": []}
-    metrics, status, _ = telemetry.assess_gpu([gpu_snap(), middle, gpu_snap(20)], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([gpu_snap(), middle, gpu_snap(20)], 60)
     assert status == "pass" and not metrics["alerts"]
 
 
@@ -98,7 +98,7 @@ def test_gpu_absence_requires_final_or_consecutive_gpu_scrapes(misses, final, st
     snaps = [gpu_snap(two=True), *[gpu_snap(20) for _ in range(misses)]]
     if not final:
         snaps.append(gpu_snap(30, two=True))
-    metrics, actual, _ = telemetry.assess_gpu(snaps, 60)
+    metrics, actual, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert actual == status
     if status == "pass":
         assert any("absent" in warning.get("reason", "") for warning in metrics["warnings"])
@@ -109,7 +109,7 @@ def test_stale_xid_does_not_hide_later_fresh_change():
     for sample in mid["samples"]:
         if sample["family"] == "device_errors":
             sample["stale"] = True
-    metrics, status, _ = telemetry.assess_gpu([gpu_snap(), mid, gpu_snap(30, 79)], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([gpu_snap(), mid, gpu_snap(30, 79)], 60)
     assert status == "fail"
     assert any(a["family"] == "device_errors" and a["value"] == 79 for a in metrics["alerts"])
 
@@ -120,7 +120,7 @@ def test_unknown_initial_xid_is_not_a_proven_new_error(unknown):
     if unknown == "truncated":
         first["samples"] = [s for s in first["samples"] if s["family"] != "device_errors"]
         first["series_limit_reached"] = True
-    metrics, status, _ = telemetry.assess_gpu([first, gpu_snap(20, 79), gpu_snap(30, 79)], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([first, gpu_snap(20, 79), gpu_snap(30, 79)], 60)
     assert status == "inconclusive"
     assert any("unknown" in w.get("reason", "").lower() for w in metrics["warnings"])
 
@@ -131,7 +131,7 @@ def test_later_truncation_cannot_erase_proven_initial_xid_absence():
     middle = gpu_snap(20)
     middle["samples"] = [s for s in middle["samples"] if s["family"] != "device_errors"]
     middle["series_limit_reached"] = True
-    metrics, status, _ = telemetry.assess_gpu([first, middle, gpu_snap(30, 79)], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([first, middle, gpu_snap(30, 79)], 60)
     assert status == "fail"
     assert any(a["family"] == "device_errors" for a in metrics["alerts"])
 

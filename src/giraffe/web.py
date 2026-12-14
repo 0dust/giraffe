@@ -52,6 +52,10 @@ from . import states
 from giraffe import __version__
 
 from . import baselines
+from .analysis_wire import (
+    ExperimentRequest, ExperimentResponse, RecheckRequest, RecheckResponse,
+    public_experiment, public_reason, public_recheck,
+)
 from .caps import (
     MAX_BASELINE_NAME_CHARS, MAX_LIVE_CONDITIONS, MAX_LIVE_EVENTS,
     MAX_LIVE_PHASES, MAX_LIVE_REQUESTS,
@@ -63,14 +67,14 @@ from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, cond
 from giraffe.deployment import probe_context_windows, safe_config
 from giraffe.fixtures import load_custom_fixtures
 from giraffe.latency import load_observations
-from giraffe.models import ConfigDraft, CleanupCriteria, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker
+from giraffe.models import ConfigDraft, CleanupCriteria, DatasetScorer, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
 from giraffe.preflight import APIKeyInput, ConnectionTest, ModelDiscovery, PreflightError, TokenizerSelection, attach_api_key
 from giraffe.preflight import check_connection as _check_connection, discover_models as _discover_models
 from giraffe.reporting import (refresh_saved_observations, compare_baseline, report_write_warning, reproduction_export,
-                               save_failure_summary, write_comparison_report, write_report)
+                               retained_check, save_failure_summary, write_comparison_report, write_report)
 from giraffe.report_stream import expanded_report_chunks
 from giraffe.request_pack import pack_preview
 from giraffe.resources import PhaseSampler, SAMPLING
@@ -791,7 +795,7 @@ class DatasetPreview(Model):
     format: Literal["csv", "json"]
     input_field: str | None = None
     expected_field: str | None = None
-    scorer: Literal["judge", "exact"] = "judge"
+    scorer: DatasetScorer = "judge"
 
 
 class TryExample(SessionCredentials):
@@ -2512,7 +2516,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     report.observations.setdefault("client_timing_health", {}).update(pauses)
                     for check in report.checks:
                         progress({"event": "check_finished", "target": check.target,
-                                  "check": check.model_dump(mode="json")})
+                                  "check": retained_check(check, config.retention).model_dump(mode="json")})
                     # Pass the exception as data: asyncio may replace a task's
                     # CancelledError when it crosses a Future/loop boundary.
                 finally:
@@ -3203,6 +3207,99 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             with performance_lock:
                 return _json_response(selected_performance(identifier, target, window, snapshot))
         return await run_in_threadpool(select)
+
+    def read_analysis_report(identifier: str) -> RunReport:
+        directory = _directory(root, identifier)
+        path = directory / "report.json"
+        # Analysis only needs lifecycle facts, without the History event projection.
+        try:
+            meta = read_run_metadata(directory / ".web.json")
+        except UnreadableMetadataError:
+            raise HTTPException(404, "Saved run status is unavailable") from None
+        state, events = meta.get("state"), meta.get("events", [])
+        if ((state is not None and state not in states.RUN_STATES)
+                or not isinstance(events, list) or any(not isinstance(event, dict) for event in events)):
+            raise HTTPException(404, "Saved run status is unavailable")
+        if state in states.RUN_IN_PROGRESS_STATES and run_alive(directory, meta):
+            raise HTTPException(409, "Wait for the run to finish before analyzing its report")
+
+        def revision():
+            try:
+                if _directory(root, identifier) == directory and not _storage.is_link(path):
+                    return _file_revision(path)
+            except (OSError, HTTPException):
+                pass
+            return None
+
+        before = revision()
+        try:
+            report = _report(path)
+        except (AttributeError, KeyError, TypeError, OverflowError):
+            # Legacy readers can raise on incompatible nested saved aggregates.
+            raise HTTPException(404, "Report unavailable or unreadable") from None
+        finally:
+            if revision() != before:
+                raise HTTPException(409, "The saved report changed while it was read. Refresh History and try again.") from None
+        if before is None:
+            raise HTTPException(404, "Report unavailable")
+        return report
+
+    @app.post("/api/runs/{identifier}/recheck", response_model=RecheckResponse, response_model_exclude_unset=True)
+    async def recheck_saved_run(identifier: str, body: RecheckRequest):
+        def recheck():
+            report = read_analysis_report(identifier)
+            if not report.finished_at.strip():
+                raise HTTPException(422, "The saved report does not record a finished run")
+            try:
+                if body.first_output_ms is not None:
+                    from .first_answer import recheck_first_answer
+
+                    check_id = "first_output"
+                    result = recheck_first_answer(report, target=body.target, first_output_ms=body.first_output_ms)
+                else:
+                    from .answer_evaluation import recheck_correctness
+
+                    check_id = "correctness"
+                    result = recheck_correctness(report, target=body.target, min_correctness=body.min_correctness)
+            except ValueError as exc:
+                raise HTTPException(422, public_reason(str(exc))) from None
+            except (AttributeError, KeyError, TypeError, OverflowError):
+                raise HTTPException(422, "The saved evidence is invalid for recheck") from None
+            try:
+                return public_recheck(result, check_id)
+            except ValidationError:
+                raise HTTPException(422, "The saved evidence is invalid for recheck") from None
+
+        async with start_lock:
+            admit("compare")
+            return await run_in_threadpool(recheck)
+
+    @app.post("/api/experiments", response_model=ExperimentResponse)
+    async def compare_experiment(body: ExperimentRequest):
+        def read_side(identifier):
+            try:
+                return read_analysis_report(identifier), None
+            except HTTPException as exc:
+                reason = {
+                    404: "The saved report is unavailable. Refresh History and try again.",
+                    410: "The saved report uses an incompatible schema.",
+                    409: exc.detail,
+                    422: exc.detail,
+                }[exc.status_code]
+                return None, reason
+
+        def compare():
+            from .experiments import compare_saved_pairs
+
+            result = compare_saved_pairs(
+                ((pair.order, pair.a_id, pair.b_id) for pair in body.pairs),
+                target=body.target, point_id=body.point_id, reader=read_side,
+            )
+            return public_experiment(result)
+
+        async with start_lock:
+            admit("compare")
+            return await run_in_threadpool(compare)
 
     @app.post("/api/runs/{identifier}/compare")
     async def compare_saved_run(identifier: str, body: CompareRun):

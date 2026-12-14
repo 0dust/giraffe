@@ -23,12 +23,15 @@ from urllib.parse import SplitResult
 from pydantic import ValidationError
 
 from . import reason_codes as rc, states
+from .backend_cancellation import server_stop_blocker
+from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
+from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
-from .request_outcome import request_outcome
+from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
@@ -155,6 +158,11 @@ def _comparison_manifest(manifest: dict) -> dict:
         if checks.intersection(resolved.checks):
             settings = getattr(resolved, field)
             config[field] = settings.model_dump(mode="json") if hasattr(settings, "model_dump") else settings
+    if "cancellation" in resolved.checks:
+        # The engines whose server-stop evidence this run read: the run's own per-target eligibility.
+        value["server_stop_runtimes"] = sorted({runtime for target in resolved.targets
+                                                for reason, runtime in [server_stop_blocker(resolved, target)]
+                                                if reason is None})
     effective = {name: resolved.effective_check(name) for name in resolved.checks}
     if "effective_checks" not in value:
         value["effective_checks"] = effective
@@ -455,13 +463,20 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
                 # The runner schedules every client disconnect by useful chunks;
                 # the legacy millisecond option never reaches an executed request.
                 inactive = {"cancel_after_ms"}
-                if cancellation.get("backend_verification", "off") == "off":
-                    inactive.update({"backend_verification", "trace_file", "server_log", "trace_wait_seconds"})
+                # An evidence setting counts only where some probed target reads it: trace_file for
+                # SGLang/vLLM, server_log for Ollama, the wait and cleanup limits for any probed target.
+                runtimes = manifest.get("server_stop_runtimes")
+                if runtimes is not None and not {"sglang", "vllm"} & set(runtimes):
+                    inactive.add("trace_file")
+                if runtimes is not None and "ollama" not in runtimes:
+                    inactive.add("server_log")
+                if runtimes == []:
+                    inactive.add("trace_wait_seconds")
                     if "recovery" not in manifest.get("config", {}).get("checks", []):
                         inactive.add("cleanup_seconds")
                     elif isinstance(cancellation.get("cleanup_seconds"), (int, float)):
-                        # Recovery waits at most five seconds. Backend verification,
-                        # when enabled, also uses the unbounded value as a verdict limit.
+                        # Recovery waits at most five seconds. Server-stop probes, when a
+                        # target is probed, also use the unbounded value as a verdict limit.
                         cancellation = {**cancellation, "cleanup_seconds": min(5, cancellation["cleanup_seconds"])}
                 value = {**value, "cancellation": {
                     name: setting for name, setting in cancellation.items() if name not in inactive
@@ -515,13 +530,6 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         if current != old:
             setting_reason(f"Run setting {key} differs.", "setting_differs", key,
                            current, old)
-    if any(config.get("test_options", {}).get("cancellation", {}).get("backend_verification") == "required"
-           for config in (current_config, old_config)):
-        cancellation_grading = [{check.target: "cancellation_results" in check.metrics
-                                 for check in item.checks if check.id == "cancellation"}
-                                for item in (report, baseline)]
-        if cancellation_grading[0] != cancellation_grading[1]:
-            setting_reason("Cancellation verdict definitions differ; rerun the baseline with separate server-stop and answer grading.", "cancellation_grading_differs")
     key = "test_options"
     # Saved drafts and explicit defaults do not change executed work.
     if not ("effective_checks" in current_manifest and "effective_checks" in old_manifest) and (
@@ -1178,8 +1186,15 @@ def _compare_load_tests(
         return None
 
     def points(value):
-        return {tuple(point.get(name) for name in _LOAD_POINT_FIELDS): point
-                for point in (value or {}).get("points", []) if point.get("pattern") != "interference"}
+        indexed = {}
+        for point in (value or {}).get("points", []):
+            if point.get("pattern") == "interference":
+                continue
+            bursts = point.get("bursts")
+            burst_key = frozenset(bursts.items()) if isinstance(bursts, dict) else bursts
+            key = (*[point.get(name) for name in _LOAD_POINT_FIELDS if name != "bursts"], burst_key)
+            indexed[key] = point
+        return indexed
 
     def incomplete(point):
         for field, message in (("not_run", "test was not run"), ("cut_short", "test was cut short"),
@@ -1208,9 +1223,18 @@ def _compare_load_tests(
         return states.LOAD_ACCEPTANCE_NOT_ESTABLISHED
 
     def records_for(run, point):
-        ids = set(point.get("request_ids", []))
+        # Local preparation failures still identify requested work, but were never dispatched.
+        references = point.get("request_ids", [])
+        ids = set(references)
         records = [r for r in run.requests if r.target == target and r.id in ids]
-        if len(records) != point.get("dispatched", 0) or len(ids) != point.get("dispatched", 0):
+        if len(ids) != len(references) or len(records) != len(ids) or {r.id for r in records} != ids:
+            return None
+        if dispatched_count(records) != point.get("dispatched", 0):
+            return None
+        # Rounded point IDs in older reports could pool requests from distinct
+        # rates. Filtering out those requests cannot repair the saved verdict.
+        rate = point.get("rate")
+        if rate is not None and any((r.load_point or {}).get("rate") not in (None, rate) for r in records):
             return None
         return records
 
@@ -2211,6 +2235,49 @@ def _compare_gateway_access(current, baseline, declarations, incompatibility, *,
     return rows
 
 
+def _cancellation_grading(check: CheckResult | None) -> int | None:
+    results = check.metrics.get("cancellation_results") if check else None
+    if not isinstance(results, dict):
+        return None
+    statuses = (states.CHECK_PASS, states.CHECK_FAIL, states.CHECK_INCONCLUSIVE)
+    for key in CANCELLATION_SECTIONS:
+        section = results.get(key)
+        if not isinstance(section, dict) or section.get("status") not in statuses:
+            return None
+    answer = results["answer"]
+    counts = correct, scored, attempted = [answer.get(key) for key in ("correct", "scored", "attempted")]
+    evidence = answer.get("evidence_ids")
+    if (not all(type(count) is int for count in counts) or not 0 <= correct <= scored <= attempted
+            or not isinstance(evidence, list) or not all(isinstance(rid, str) and rid for rid in evidence)):
+        return None
+    if "grading_version" not in answer:
+        # The historical answer row had one cohort and no copy, reply, or attribution fields.
+        if (answer.keys() == {"title", "status", "summary", "correct", "scored", "attempted", "evidence_ids"}
+                and len(evidence) == attempted):
+            return 1
+        return None
+    version = answer["grading_version"]
+    if type(version) is not int or version != ANSWER_GRADING_VERSION:
+        return None
+    counts = copy_correct, copy_scored, copy_attempted, received, sent = [
+        answer.get(key) for key in ("copy_correct", "copy_scored", "copy_attempted", "replies_received",
+                                    "replies_attempted")]
+    if not all(type(count) is int and count >= 0 for count in counts):
+        return None
+    facts, label = answer.get("facts"), answer.get("label")
+    if (not isinstance(label, str) or not label
+            or not isinstance(facts, list) or not all(isinstance(fact, str) for fact in facts)
+            or "copy_cause" not in answer or not isinstance(answer["copy_cause"], (str, type(None)))):
+        return None
+    # Client copy probes are a subset of both the graded cohort and the follow-up requests.
+    if (0 <= copy_correct <= copy_scored <= copy_attempted <= min(attempted, sent)
+            and copy_correct <= correct and copy_scored - copy_correct <= scored - correct
+            and copy_scored <= received <= sent <= len(evidence)
+            and copy_attempted - copy_scored <= attempted - scored):
+        return version
+    return None
+
+
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
     from .gateway_policy import VERSION as POLICY_VERSION
@@ -2228,6 +2295,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     access_only = all(
         isinstance(checks := cfg.get("checks"), list) and "gateway_access" in checks
         and not any(_uses_shared_request_options(cfg, check) for check in checks)
+        for cfg in (config, old_config)
+    )
+    cancellation_selected = any(
+        isinstance(checks := cfg.get("checks"), list) and "cancellation" in checks
         for cfg in (config, old_config)
     )
     old_targets = {t["name"]: t for t in old_config.get("targets", [])}
@@ -2287,6 +2358,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         configuration_diff = deployment_diff(current_deployment, old_deployment)
         placement = placement_comparison((current_deployment or {}).get("model_placement"),
                                          (old_deployment or {}).get("model_placement"))
+        current_observed = report.observations.get("targets", {}).get(name)
+        baseline_observed = baseline.observations.get("targets", {}).get(name)
+        host_memory = host_memory_comparison((current_observed or {}).get("host_memory"),
+                                             (baseline_observed or {}).get("host_memory"),
+                                             current_target=current_observed is not None,
+                                             baseline_target=baseline_observed is not None)
         consistency_changes = []
         for check in report.checks:
             if check.target == name and check.id == "consistency":
@@ -2432,11 +2509,28 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     for point_id, shapes in counts.items()}
         current_shares, old_shares = load_shape_shares(report), load_shape_shares(baseline)
         current_groups, old_groups = _groups(report.requests, name), _groups(baseline.requests, name)
+        group_keys = set(current_groups) | set(old_groups)
+        cancellation_reason = None
+        cancellation_side = None
+        if cancellation_selected and "cancellation" not in non_verdict_checks:
+            cancellation_checks = [
+                next((check for check in run.checks if check.id == "cancellation" and check.target == name
+                      and check.status != states.CHECK_SKIPPED), None)
+                for run in (report, baseline)
+            ]
+            current_grade, old_grade = map(_cancellation_grading, cancellation_checks)
+            if current_grade is None or old_grade is None:
+                cancellation_reason = "Cancellation grading is missing or invalid. Rerun the affected cancellation checks."
+                cancellation_side = _missing_side(current_grade, old_grade)
+            elif current_grade != old_grade:
+                cancellation_side = "current" if current_grade < old_grade else "baseline"
+                cancellation_reason = (f"Cancellation verdict definitions differ. Rerun the {cancellation_side} run "
+                                       "to record the current cancellation answer grading.")
         if not target_reasons:
-            for check, scenario in sorted(set(current_groups) | set(old_groups)):
+            for check, scenario in sorted(group_keys):
                 if check == "gateway_policy":
                     continue
-                if check in non_verdict_checks:
+                if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
                     continue
                 current_records = current_groups.get((check, scenario), [])
                 old_records = old_groups.get((check, scenario), [])
@@ -2645,6 +2739,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                     for key in ("user_id", "population", "profile", "window_id", "role", "trigger", "heavy_profile", "cohort")})
                         row["timing_origin"] = "user_ready"
                     rows.append(row)
+        if cancellation_reason:
+            _comparison_reason(target_reasons, target_details, cancellation_reason,
+                               "cancellation_grading_differs", side=cancellation_side)
         target_reasons.extend(user_reasons)
         for text in dict.fromkeys(slot_changes.values()):
             _comparison_reason(target_reasons, target_details, text, "user_slots_differs")
@@ -2673,7 +2770,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                ("correctness", "json", "context", "tools", "consistency")},
         }
         request_paths = ((set(CHECK_NAMES) - non_request_checks)
-                         | {check for check, _ in set(current_groups) | set(old_groups)})
+                         | {check for check, _ in group_keys})
         selected_checks = {check.id for check in report.checks
                            if check.target == name and check.id != "baseline" and check.required
                            and check.status != "skipped"
@@ -2709,9 +2806,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         if failures or load_failures:
             status = "fail"
             summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
-            baseline_reasons = [rc.reason("baseline_regression", metric_regressions=len(failures),
-                                 load_regressions=len(load_failures), baseline_run_id=baseline.run_id,
-                                 uncompared_reason_codes=reason_codes)]
+            baseline_reasons = [
+                rc.reason("baseline_regression", metric_regressions=len(failures), load_regressions=len(load_failures),
+                          uncompared_reason_codes=reason_codes, baseline_run_id=baseline.run_id)
+                if len(baseline.run_id) <= rc.MAX_REASON_STR_CHARS else
+                rc.reason("baseline_regression", metric_regressions=len(failures), load_regressions=len(load_failures),
+                          uncompared_reason_codes=reason_codes)]
             if load_failures:
                 summary += f" {len(load_failures)} previously acceptable tested load(s) now fail."
             if verdict_reasons:
@@ -2774,7 +2874,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "client_delayed_runs": saturated_runs,
                  "generator_saturated_runs": saturated_runs,
                  "identity_changes": identity_changes, "configuration_diff": configuration_diff,
-                 "placement": placement,
+                 "placement": placement, "host_memory": host_memory,
                  "consistency_changes": consistency_changes,
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},
@@ -2810,6 +2910,31 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     return refresh_performance(result, force=True)
 
 
+def retained_check(check: CheckResult, policy: str) -> CheckResult:
+    """Apply response retention before publishing a live or saved check."""
+    from .answer_evaluation import CORRECTNESS_REASSESSMENT_KEY, correctness_reason_text
+
+    if policy != "none":
+        return check
+    summary = _without_answer_excerpts(check.summary)
+    detail = _without_answer_excerpts(check.detail) if check.detail else check.detail
+    scenarios = check.metrics.get("scenarios", {})
+    changed = {}
+    for name, scenario in scenarios.items():
+        cleaned = _without_answer_excerpts(scenario["summary"])
+        if cleaned != scenario["summary"]:
+            changed[name] = {**scenario, "summary": cleaned}
+    finding = check.finding_summary
+    if finding and CORRECTNESS_REASSESSMENT_KEY in check.metrics:
+        finding = correctness_reason_text(finding, policy)
+    if summary == check.summary and detail == check.detail and not changed and finding == check.finding_summary:
+        return check
+    metrics = {**check.metrics, "scenarios": {**scenarios, **changed}} if changed else check.metrics
+    return check.model_copy(update={
+        "summary": summary, "detail": detail, "finding_summary": finding, "metrics": metrics,
+    })
+
+
 def _retained(report: RunReport) -> RunReport:
     from .invocation import safe_invocation
     from copy import deepcopy
@@ -2824,19 +2949,7 @@ def _retained(report: RunReport) -> RunReport:
         result.baseline = sanitize(result.baseline, bounded=False)
     policy = result.manifest.get("config", {}).get("retention", "failures")
     if policy == "none":
-        result.checks = []
-        for check in report.checks:
-            summary = _without_answer_excerpts(check.summary)
-            # The detail layer carries the same Expected/received excerpts as a summary can.
-            detail = _without_answer_excerpts(check.detail) if check.detail else check.detail
-            scenarios = check.metrics.get("scenarios", {})
-            changed = {name: {**scenario, "summary": _without_answer_excerpts(scenario["summary"])}
-                       for name, scenario in scenarios.items()
-                       if _without_answer_excerpts(scenario["summary"]) != scenario["summary"]}
-            metrics = ({**check.metrics, "scenarios": {**scenarios, **changed}}
-                       if changed else check.metrics)
-            result.checks.append(check.model_copy(update={"summary": summary, "detail": detail, "metrics": metrics})
-                                 if summary != check.summary or detail != check.detail or changed else check)
+        result.checks = [retained_check(check, policy) for check in report.checks]
     failed_evidence = {rid for check in result.checks if check.status in {"fail", "blocked", "inconclusive"}
                        for rid in check.evidence_ids}
     result.requests = []
@@ -3123,12 +3236,18 @@ def _multi_user_export(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def _comparison_load_label(point):
-    from .load_test import LOAD_TITLES
+    from .load_test import LOAD_TITLES, workload_title
 
     shape, pattern = point.get("shape") or point.get("workload"), point.get("pattern")
-    short_during_long = point.get("interference_mode") == "short_during_long"
-    label = ("Short request during an active long answer" if short_during_long else
-             load_shape_label(shape) if shape in SHAPES else LOAD_TITLES.get(point.get("type"), str(shape)))
+    mode = point.get("interference_mode")
+    short_during_long = mode == "short_during_long"
+    kind = point.get("type")
+    if short_during_long:
+        label = workload_title("interference", mode)
+    elif shape in SHAPES:
+        label = load_shape_label(shape)
+    else:
+        label = workload_title(kind) if kind in LOAD_TITLES else str(shape)
     traffic = {"constant": "constant arrivals", "poisson": "Poisson arrivals", "bursts": "bursts",
                "interference": "short-answer comparison"}.get(pattern, str(pattern))
     if pattern == "concurrent":
@@ -3282,7 +3401,9 @@ def _summary_change(row: dict[str, Any]) -> str:
 
 
 def comparison_target_for_display(target: dict) -> dict:
-    """Expand a historical URL reason when its structured evidence survived retention."""
+    """Project saved host evidence and expand a historical URL reason when its details are available."""
+    if "host_memory" in target:
+        target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."
     if old not in target.get("reasons", []):
         return target

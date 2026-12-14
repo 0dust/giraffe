@@ -21,8 +21,10 @@ from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
+from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
+from giraffe.summary_model import headline_detail, response_warning_summary, run_headline
 from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnreadableError, is_link,
                              journal_intact, open_run_file, read_metadata, report_facts,
                              run_recovery as storage_run_recovery, run_size)
@@ -32,7 +34,7 @@ COMPACT_REQUEST_FIELDS = frozenset({
     "id", "target", "fixture_id", "scenario", "condition_id", "check_ids", "status",
     "valid", "score", "elapsed_ms", "first_output_ms", "max_stream_gap_ms", "dispatch_ms", "completed_ms",
     "started_at", "completed_at", "intentional", "http_status", "error", "error_code", "score_message",
-    "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
+    "output_chars", "stream", "finish_reason", "response_warnings", "input_tokens", "output_tokens", "evaluation_error",
     "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
     "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
     "load_point", "workload"})
@@ -156,6 +158,14 @@ def api_report(report: RunReport) -> dict:
     result = report.model_dump(mode="json", exclude={"requests"})
     if (baseline := result.get("baseline")) and baseline.get("targets"):
         baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+    targets = result["observations"].get("targets")
+    if isinstance(targets, dict):
+        for observation in targets.values():
+            if isinstance(observation, dict) and "host_memory" in observation:
+                observation["host_memory"] = public_host_memory(observation["host_memory"])
+    result["finding"] = {"headline": run_headline(report), "detail": headline_detail(report)}
+    if warnings := response_warning_summary(report):
+        result["response_warning_summary"] = warnings
     result["comparison_summary"] = comparison_summary(report)
     result["scenario_measurements"] = scenario_measurements(report)
     counts = (known_request_counts(report.observations.get("request_counts"))

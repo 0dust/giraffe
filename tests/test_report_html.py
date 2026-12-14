@@ -79,6 +79,25 @@ def test_export_with_older_embedded_renderer_is_stale(tmp_path, monkeypatch):
         report_export._renderer_version.cache_clear()
 
 
+def test_download_recomputes_embedded_performance_after_a_schema_change(tmp_path, monkeypatch):
+    from giraffe import performance, report_export
+
+    directory = saved_run(tmp_path)
+    assert write_report_html(directory).status == WRITTEN
+    assert is_current(directory)
+    # The measurement definition can change while report.json and the UI assets stay identical.
+    monkeypatch.setattr(performance, "PERFORMANCE_SCHEMA", performance.PERFORMANCE_SCHEMA + 1)
+    report_export._renderer_version.cache_clear()
+    try:
+        assert not is_current(directory)
+        download = tmp_path / "download.html"
+        assert write_report_html(directory, output=download, reuse_current=True).status == WRITTEN
+        embedded = page_payload(download.read_text(encoding="utf-8"))["performance"]
+        assert {value["performance_schema"] for value in embedded["values"]} == {performance.PERFORMANCE_SCHEMA}
+    finally:
+        report_export._renderer_version.cache_clear()
+
+
 def test_an_export_page_of_another_format_is_never_current(tmp_path):
     directory = saved_run(tmp_path)
     (directory / "report.html").write_text('<!doctype html><meta name="giraffe-export" content="1"><title>old</title>')
