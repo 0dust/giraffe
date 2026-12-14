@@ -738,12 +738,17 @@ _CACHE_SPLIT_METRICS = {"first_output_uncached_ms": "first_output_ms",
                         "first_output_cached_ms": "first_output_ms"}
 
 
-def _prompt_cache_reuse(record: RequestRecord) -> str | None:
-    """'cached' or 'uncached' from reported cached prompt tokens; None when evidence is missing or unusable."""
-    uncached = _uncached_input_tokens(record)
-    if uncached is None:
-        return None
-    return "cached" if record.cached_prompt_tokens > 0 else "uncached"
+def _split_prompt_work(record: RequestRecord) -> tuple[int, int] | None:
+    """Resolve the processed and cached counts used to classify and qualify split rows."""
+    processed = _uncached_input_tokens(record)
+    cached = record.cached_prompt_tokens
+    if record.prefill is not None and _ordinary_timing_request(record):
+        if processed is None:
+            return _prompt_work(record)
+        if (timing := _qualified_prompt_timing(record)) is not None and (
+                timing.processed_tokens not in (None, processed) or timing.cached_tokens not in (None, cached)):
+            return None
+    return (processed, cached) if processed is not None else None
 
 
 def _cache_split_evidence(check, current, old, current_timing, old_timing):
@@ -757,9 +762,9 @@ def _cache_split_evidence(check, current, old, current_timing, old_timing):
         if classified:
             measured_shares.append(Fraction(hits, classified))
         if len(timing["first_output_ms"]) != len(records):
-            counts = Counter(_prompt_cache_reuse(r) for r in records if _valid_completion(r, check))
-            hits = counts["cached"]
-            classified = hits + counts["uncached"]
+            work = [_split_prompt_work(r) for r in records if _valid_completion(r, check)]
+            classified = sum(counts is not None for counts in work)
+            hits = sum(counts[1] > 0 for counts in work if counts is not None)
         if classified:
             reported_shares.append(Fraction(hits, classified))
 
@@ -798,9 +803,12 @@ def _metric_values(records: list[RequestRecord], *, check: str | None = None,
                 values.append(value)
                 if timing_records is not None:
                     cohort.append(record)
-                if split_by_cache and (reuse := _prompt_cache_reuse(record)) is not None:
+                if split_by_cache and (work := _split_prompt_work(record)) is not None:
+                    reuse = "cached" if work[1] > 0 else "uncached"
                     split_values[reuse].append(value)
                     if timing_records is not None:
+                        if record.input_tokens is None or record.cached_prompt_tokens is None:
+                            record = record.model_copy(update={"input_tokens": sum(work), "cached_prompt_tokens": work[1]})
                         split_records[reuse].append(record)
         if timing_records is not None:
             timing_records[name] = cohort
@@ -2394,12 +2402,19 @@ def _request_timing_key(record):
             tuple(sorted(record.check_ids)), record.traffic_class, record.traffic_rate_rps, position)
 
 
-def _prompt_work(record):
+def _qualified_prompt_timing(record):
     timing = record.prefill
-    if (record.http_status != 200 or record.sent is not True or request_outcome(record) != "ok"
-            or timing is None or timing.source != "llamacpp.timings" or timing.scope != "per_request"
+    if (timing is None or record.http_status != 200 or record.sent is not True or request_outcome(record) != "ok"
+            or timing.source != "llamacpp.timings" or timing.scope != "per_request"
             or type(timing.duration_ms) not in (int, float)
             or not math.isfinite(timing.duration_ms) or timing.duration_ms <= 0):
+        return None
+    return timing
+
+
+def _prompt_work(record):
+    timing = _qualified_prompt_timing(record)
+    if timing is None:
         return None
     counts = timing.processed_tokens, timing.cached_tokens
     if (any(type(count) is not int or count < 0 for count in counts)

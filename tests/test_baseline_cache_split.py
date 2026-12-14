@@ -4,9 +4,10 @@ import json
 import pytest
 
 import giraffe.reporting as reporting
-from giraffe.models import CheckResult, RequestRecord
+from giraffe.cli_parser import load_report
+from giraffe.models import CheckResult, PrefillEvidence, RequestRecord
 from giraffe.multi_user_metrics import summarize
-from giraffe.reporting import _metric_values, compare_baseline, comparison_summary
+from giraffe.reporting import _metric_values, compare_baseline, comparison_summary, write_report
 from tests.test_reporting import baseline_check, make_report
 from tests.test_ux_results import run_render_checks
 
@@ -59,6 +60,99 @@ def test_split_row_evidence_ids_are_exactly_its_cohort():
     assert serving["first_output_cached_ms"]["evidence_ids"] == [r.id for r in current.requests[:14]]
     assert baseline_check(compare_baseline(current, cache_report("baseline"))).evidence_ids == [
         r.id for r in current.requests[14:]]
+
+
+def set_prefill(record, processed, reused):
+    record.sent = True
+    record.prefill = PrefillEvidence(source="llamacpp.timings", scope="per_request", duration_ms=2.5,
+                                     processed_tokens=processed, cached_tokens=reused)
+
+
+def use_prefill_counts(report):
+    for record in report.requests:
+        reused = record.cached_prompt_tokens
+        set_prefill(record, record.input_tokens - reused, reused)
+        record.input_tokens = record.cached_prompt_tokens = None
+
+
+@pytest.mark.parametrize("baseline_prefill", [True, False], ids=["prefill-only", "cross-source"])
+def test_prefill_counts_compare_saved_first_answers(tmp_path, baseline_prefill):
+    current, old = cache_report(uncached_ms=200), cache_report("baseline")
+    use_prefill_counts(current)
+    if baseline_prefill:
+        use_prefill_counts(old)
+    current, old = [load_report(write_report(report, tmp_path / report.run_id)) for report in (current, old)]
+    assert [(r.input_tokens, r.cached_prompt_tokens, r.prefill.processed_tokens, r.prefill.cached_tokens)
+            for r in current.requests] == [(None, None, 20, 80)] * 14 + [(None, None, 100, 0)] * 5
+    snapshots = [report.model_dump(mode="json") for report in (current, old)]
+    compared = compare_baseline(current, old)
+    serving = rows(compared)
+    uncached = serving["first_output_uncached_ms"]
+    cached = serving["first_output_cached_ms"]
+    assert (uncached["baseline"], uncached["current"], uncached["status"]) == (100, 200, "fail")
+    assert (cached["baseline"], cached["current"], cached["status"]) == (20, 20, "pass")
+    for row, requests in ((uncached, current.requests[14:]), (cached, current.requests[:14])):
+        assert row["current_samples"] == row["baseline_samples"] == len(requests)
+        assert row["evidence_ids"] == [r.id for r in requests]
+        assert row["cache_unknown_samples"] == {"current": 0, "baseline": 0}
+    assert compared.overall == baseline_check(compared).status == "fail"
+    assert [report.model_dump(mode="json") for report in (current, old)] == snapshots
+
+    slower_prefill = current.model_copy(deep=True)
+    for record in slower_prefill.requests:
+        record.prefill.duration_ms = 25
+    slower = compare_baseline(slower_prefill, old)
+    assert rows(slower) == serving
+    assert slower.checks == compared.checks
+    assert slower.overall == compared.overall
+
+
+@pytest.mark.parametrize(("usage", "prefill"), [
+    ((100, 0), (50, 50)),
+    ((100, None), (110, 0)),
+    ((None, None), (100, None)),
+    ((None, 50), (50, None)),
+], ids=["conflicting-reuse", "conflicting-total", "partial-prefill", "incomplete-sources"])
+def test_unusable_prefill_counts_leave_first_answers_unknown(usage, prefill):
+    current, old = cache_report(uncached_ms=200), cache_report("baseline")
+    for record in current.requests[14:]:
+        record.input_tokens, record.cached_prompt_tokens = usage
+        set_prefill(record, *prefill)
+    compared = compare_baseline(current, old)
+    serving = rows(compared)
+    for metric in SPLIT:
+        assert serving[metric]["cache_unknown_samples"] == {"current": 5, "baseline": 0}
+    uncached = serving["first_output_uncached_ms"]
+    assert (uncached["current_samples"], uncached["baseline_samples"]) == (0, 5)
+    assert not uncached["evidence_ids"]
+    assert uncached["status"] == "inconclusive"
+    assert uncached["change_withheld"] and "observed_change" not in uncached
+    assert compared.overall != "fail"
+
+
+def test_same_total_prefill_counts_can_process_different_prompt_work():
+    current, old = cache_report(cached_ms=40), cache_report("baseline")
+    for report in (current, old):
+        use_prefill_counts(report)
+    for record in current.requests[:14]:
+        set_prefill(record, 50, 50)
+    compared = compare_baseline(current, old)
+    cached = rows(compared)["first_output_cached_ms"]
+    assert cached["current_samples"] == cached["baseline_samples"] == 14
+    assert cached["evidence_ids"] == [r.id for r in current.requests[:14]]
+    assert cached["status"] == "inconclusive"
+    assert cached["change_withheld"] and "observed_change" not in cached
+    assert "input_work_changed" in {warning["code"] for warning in cached["warnings"]}
+
+
+def test_duration_only_prefill_does_not_displace_complete_usage():
+    current, old = cache_report(uncached_ms=200), cache_report("baseline")
+    expected = compare_baseline(current, old)
+    for record in current.requests + old.requests:
+        set_prefill(record, None, None)
+    actual = compare_baseline(current, old)
+    assert rows(actual) == rows(expected)
+    assert actual.checks == expected.checks
 
 
 @pytest.mark.parametrize("evidence", [0, None, 101], ids=["zero", "absent", "exceeds-input"])

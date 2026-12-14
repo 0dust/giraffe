@@ -426,15 +426,17 @@ each run (or the configured minimum, if higher); small runs retain their median
 comparisons. P95 uses the same workload, client-timing, and uncertainty checks,
 and also checks for changes in the tails of observed input and output lengths.
 
-When any valid completion in either run reports a positive cached prompt token count
-(`usage.prompt_tokens_details.cached_tokens`), first useful output is also
-compared separately for **uncached prompt** requests (zero cached tokens) and
+When any valid completion in either run provides usable evidence of a cache hit,
+first useful output is also compared separately for **uncached prompt** requests (zero cached tokens) and
 **cached prompt** requests (any cached tokens), so fast cache hits cannot hide an
 uncached slowdown. Each split row checks its own requests' workload, and a
 regression in either can fail the baseline check. Split rows do not add
 coverage or change the comparable and not-comparable metric counts. Responses
-without usable cache evidence count as unknown and are left out of both rows;
-when more than 10% of a run's first-answer samples are unknown, the split rows
+without usable cache evidence count as unknown and are left out of both rows.
+Giraffe uses reported usage (`usage.prompt_tokens_details.cached_tokens`) or
+qualified llama.cpp per-request prompt counts when usage is incomplete.
+Conflicting counts are unknown.
+When more than 10% of a run's first-answer samples are unknown, the split rows
 carry a warning and a pass becomes inconclusive. Giraffe checks the cache-hit
 share among valid completions and separately among measured first answers,
 using only requests with known cache evidence in each group. A change of more
