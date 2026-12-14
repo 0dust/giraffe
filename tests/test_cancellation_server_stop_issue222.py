@@ -639,8 +639,11 @@ _LOCAL_OLLAMA = Target(name="local", model="m", url="http://localhost:11434/v1",
     "reference, expected, followup, server_stop",
     [
         ("exhausted", "inconclusive", "reasoning_budget", ("inconclusive", "incomplete")),
+        ("exhausted_with_override", "inconclusive", "reasoning_budget", ("inconclusive", "incomplete")),
         ("failed", "fail", "followup_failed", ("inconclusive", "incomplete")),
         ("capped", "fail", "completed", ("fail", "kept_running")),
+        ("exhausted_after_failed_stop", "fail", "reasoning_budget", ("fail", "kept_running")),
+        ("exhausted_with_cap_violation", "fail", "reasoning_budget", ("inconclusive", "incomplete")),
     ],
 )
 def test_ollama_reference_and_server_stop_survive_saved_run(
@@ -648,13 +651,19 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
 ):
     from datetime import datetime, timezone
 
-    from giraffe.models import RunReport
+    from giraffe.cli_parser import load_report
     from giraffe.reporting import write_report
 
     path = tmp_path / "server.log"
     path.write_text('Listening on 127.0.0.1:11434\nmsg=load request="{Operation:commit Parallel:1 KvSize:1024}"\n')
-    settings = config(targets=[_LOCAL_OLLAMA], checks=["cancellation"], test_options={"cancellation": {
-        "samples": 2, "server_log": str(path)}})
+    override = reference == "exhausted_with_override"
+    reference_cap = 72 if override else 128
+    options = {"samples": 2, "server_log": str(path)}
+    if override:
+        options["max_output_tokens"] = reference_cap
+    checks = ["cancellation"] if reference == "failed" else ["serving", "cancellation"]
+    settings = config(targets=[_LOCAL_OLLAMA], checks=checks, max_output_tokens=128,
+                      test_options={"cancellation": options})
     backend_sends = []
     original = FakeClient.execute
     reference_tokens = None
@@ -671,9 +680,16 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
             backend_sends.append(spec.scenario)
         record = await original(self, spec, **kwargs)
         if spec.scenario == "backend_cancel_control":
-            if reference == "exhausted":
-                record.valid, record.output, record.finish_reason = False, "", "length"
-                record.error_code = rc.REASONING_BUDGET_EXHAUSTED
+            if followup == "reasoning_budget" and (reference != "exhausted_after_failed_stop"
+                                                   or reference_tokens is not None):
+                return record.model_copy(update={
+                    "valid": False, "output": "", "finish_reason": "length",
+                    "output_chars": 0, "first_read_answer_chars": 0, "answer_reads": 0, "answer_chunks": 0,
+                    "first_output_ms": None, "last_output_ms": None,
+                    "first_read_output_tokens": None, "last_read_output_tokens": None,
+                    "output_tokens": 0, "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
+                    "error_code": rc.REASONING_BUDGET_EXHAUSTED,
+                })
             elif reference == "failed":
                 record.status, record.valid, record.http_status = "failed", False, 500
             else:
@@ -686,41 +702,58 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
             admission(started, cache=0)
         elif spec.scenario == "backend_cancel_followup":
             admission(clock.time_ns(), cache=100 + reference_tokens)
+        elif reference == "exhausted_with_cap_violation" and spec.fixture_id.startswith("limits.output_cap"):
+            record.completion_tokens = spec.max_tokens + 1
         return record
 
     monkeypatch.setattr(FakeClient, "execute", execute)
     report = run_virtual(monkeypatch, runner.run_suite(settings))
     result = check(report, "cancellation", "local")
     assert result.status == report.overall == expected
+    if "serving" in checks:
+        assert check(report, "serving", "local").status == "pass"
     sections = result.metrics["cancellation_results"]
     assert sections["followup"]["reason"] == followup
     stopped = sections["server_stopped"]
     assert (stopped["status"], stopped["reason"]) == server_stop
-    if reference == "capped":
+    backend_requests = [r for r in report.requests if r.scenario.startswith("backend_cancel")]
+    assert [r.scenario for r in backend_requests] == backend_sends
+    backend = result.metrics["backend_cancellation"]
+    assert len(backend["probes"]) == backend_sends.count("backend_cancel_control")
+    trial = ["backend_cancel_control", "backend_cancel", "backend_cancel_followup"]
+    if server_stop == ("fail", "kept_running"):
         assert_reasons(result, "server_stop_failed", sentence="the server kept generating a cancelled request")
-        assert backend_sends == ["backend_cancel_control", "backend_cancel", "backend_cancel_followup"] * 2
+    if reference == "capped":
+        assert backend_sends == trial * 2
     else:
-        assert backend_sends == ["backend_cancel_control"]
-        record, = (r for r in report.requests if r.scenario.startswith("backend_cancel"))
+        prior = trial if reference == "exhausted_after_failed_stop" else []
+        assert backend_sends == prior + ["backend_cancel_control"]
+        record = backend_requests[-1]
         assert record.sent and record.id in result.evidence_ids
-        backend = result.metrics["backend_cancellation"]
-        probe, = backend["probes"]
-        outcome = "budget" if reference == "exhausted" else "failure"
+        assert record.requested_max_tokens == reference_cap
+        probe = backend["probes"][-1]
+        outcome = "budget" if followup == "reasoning_budget" else "failure"
         assert (probe["control_id"], probe["stage"], probe[outcome]) == (record.id, "reference", "reference")
-        diagnosis = ("uncancelled Ollama reference exhausted its output budget" if reference == "exhausted"
+        if prior:
+            assert backend["probes"][0]["server_stop"]["reason"] == "kept_running"
+        diagnosis = ("uncancelled Ollama reference exhausted its output budget" if outcome == "budget"
                      else "uncancelled Ollama reference failed")
         assert diagnosis in backend["followup_summary"] and "before the server-stop probe could run" in backend["followup_summary"]
         assert sections["followup"]["backend_stage"] == "reference"
         assert diagnosis in sections["followup"]["summary"]
-        if reference == "exhausted":
+        if expected == "inconclusive":
             assert_reasons(result, "reasoning_budget_exhausted", fixture="reference",
                            sentence="uncancelled Ollama reference exhausted its output budget")
-        else:
+            remedy = ("raise test_options.cancellation.max_output_tokens above 72" if override
+                      else "raise max_output_tokens")
+            assert remedy in result.summary
+        elif reference == "failed":
             assert_reasons(result, "followup_failed", sentence="uncancelled Ollama reference failed")
-        remedy = ("raise max_output_tokens" if reference == "exhausted" else "inspect the failed uncancelled Ollama reference request")
-        assert remedy in result.summary
+            assert "inspect the failed uncancelled Ollama reference request" in result.summary
+        elif reference == "exhausted_with_cap_violation":
+            assert_reasons(result, "output_cap_exceeded", sentence="the server exceeded the requested output cap")
 
-    saved = RunReport.model_validate_json(write_report(report, tmp_path / "run").read_bytes())
+    saved = load_report(write_report(report, tmp_path / "run"))
     restored = check(saved, "cancellation", "local")
     assert restored.status == saved.overall == expected
     assert restored.summary == result.summary
@@ -728,6 +761,10 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
     assert restored.evidence_ids == result.evidence_ids
     assert restored.metrics["cancellation_results"] == result.model_dump(mode="json")["metrics"]["cancellation_results"]
     assert restored.metrics["backend_cancellation"] == result.metrics["backend_cancellation"]
+    if followup == "reasoning_budget":
+        saved_reference = next(r for r in saved.requests if r.id == record.id)
+        assert saved_reference.outcome == "budget_exhausted"
+        assert saved_reference.requested_max_tokens == reference_cap
 
 
 _OLLAMA_UNDECLARED = Target(name="local", model="m", url="http://localhost:11434/v1", metrics_profile="ollama")
