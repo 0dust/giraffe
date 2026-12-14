@@ -13,7 +13,7 @@ from giraffe.fixtures import SUITE_VERSION, builtin_fixtures
 from giraffe.models import (
     CHECK_LIMIT_FIELDS, CHECK_NAMES, CHECK_OPTION_FIELDS, DEFAULT_CHECKS, CheckOptions, CleanupCriteria, Limits,
     RunConfig, RunReport, Prefix, Prefill, Sessions, MultiUser, Consistency, LoadTestSettings, JudgingConfig, JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
-    DEFAULT_CONSISTENCY_OUTPUT_TOKENS, SHAPES, RequestPack, session_workload_presets,
+    DEFAULT_CONSISTENCY_OUTPUT_TOKENS, SHAPES, DATASET_SCORERS, RequestPack, session_workload_presets,
 )
 from giraffe.caps import (MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
                           MAX_TOOL_CONFIG_BYTES, MAX_LIVE_REQUESTS, MAX_SESSION_TURN_CHARS)
@@ -236,7 +236,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
         "datasets": {
             "preview_api": "POST /api/datasets/preview",
             "preview_fields": ["text", "format", "input_field", "expected_field", "scorer"],
-            "import_cli": "giraffe import-dataset --file FILE [--input-field FIELD --expected-field FIELD --scorer judge|exact]",
+            "import_cli": f"giraffe import-dataset --file FILE [--input-field FIELD --expected-field FIELD --scorer {'|'.join(DATASET_SCORERS)}]",
             "formats": ["csv", "json"], "flat_rows_require_explicit_mapping": True,
             "try_example_api": "POST /api/runs/try-example",
             "try_example_fields": ["config", "fixture_id", "target_name"],
@@ -248,6 +248,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
             "max_bytes": MAX_REQUEST_PACK_BYTES, "max_cases": MAX_REQUEST_PACK_CASES,
             "scorers": {
                 "exact": "Case-sensitive text equality after normalizing whitespace.",
+                "choice": "One letter (A-Z), case-insensitive, on the first nonblank answer line. Explanations may follow. The same letter may repeat. Missing or conflicting selections fail. Free-form corrections may go undetected. Refusals fail even when truncated. Other truncated replies are unscored.",
                 "contains": "Case-sensitive text after normalizing whitespace, with alphanumeric boundaries; does not validate the full answer. Preview warns when expected text occurs in the case messages.",
                 "json": "JSON schema validation and, when supplied, structural equality to the complete expected JSON value; numeric representations compare equally, booleans remain distinct.",
                 "judge": "Reference-answer AI correctness after traffic, excluding inline reasoning, reasoning-only outputs and truncated answers; complete panel strict majority, ties/errors unscored.",

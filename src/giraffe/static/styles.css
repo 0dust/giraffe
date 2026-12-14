@@ -110,6 +110,7 @@ ul, ol { margin: 0; }
 .workspace-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
 .setup-workspace .dialog-body { padding: 0; max-height: none; overflow: visible; }
 .setup-workspace .dialog-footer { padding: 24px 0 0; border: 0; }
+#dataset-import-form .dialog-footer button[type=submit] { white-space: normal; }
 .setup-workspace .judging-editor { max-width: 760px; }
 .question-setup-status { margin: 16px 0; display: grid; gap: 8px; }
 .question-setup-status > div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
@@ -956,6 +957,9 @@ dialog::backdrop { background: rgba(5,5,6,.6); backdrop-filter: blur(6px); -webk
 .check-detail-head { padding: 22px 24px 18px; display: grid; gap: 8px; border-bottom: 1px solid var(--line); }
 .check-detail-heading { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
 .check-detail-heading h2 { font-size: 20px; letter-spacing: -.02em; outline: none; }
+.cancellation-followup-heading { flex-wrap: wrap; row-gap: 8px; min-width: 0; }
+.cancellation-followup-heading .status { max-width: 100%; min-height: 24px; height: auto; padding-block: 3px; white-space: normal; }
+.cancellation-followup-heading .status-icon { flex: none; }
 .check-detail-head > p { color: var(--text-2); font-size: 13.5px; }
 .metrics-grid { display: grid; grid-template-columns: repeat(3, minmax(0,1fr)); gap: 1px; background: var(--line); }
 .metric { padding: 18px 22px; background: var(--surface); display: grid; gap: 4px; align-content: start; }

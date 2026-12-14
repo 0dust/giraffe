@@ -24,7 +24,7 @@ from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SI
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
                    MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
-                   MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS)
+                   MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS, MAX_METRICS_LABEL_CHARS)
 
 
 Status = Literal["pass", "fail", "inconclusive", "skipped", "blocked"]
@@ -865,6 +865,23 @@ def parse_target_url(value: str) -> SplitResult:
     return parsed
 
 
+GPU_DEVICE_PATTERN = r"^(?:0|[1-9][0-9]*|GPU-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)$"
+
+
+class StartingGPUMemory(Model):
+    max_mib: StrictInt = Field(ge=0, le=2**53 - 1, description="Maximum total memory already used on each selected device, in MiB.")
+    devices: list[Annotated[str, Field(pattern=GPU_DEVICE_PATTERN, max_length=MAX_METRICS_LABEL_CHARS)]] = Field(
+        min_length=1, max_length=MAX_SANITIZE_ITEMS, json_schema_extra={"uniqueItems": True},
+        description="Serving GPU indices as strings or exact GPU- UUIDs from the target's metrics endpoint.")
+
+    @field_validator("devices")
+    @classmethod
+    def unique_devices(cls, devices: list[str]) -> list[str]:
+        if len(devices) != len(set(devices)):
+            raise ValueError("Select each serving GPU only once")
+        return devices
+
+
 class Target(Model):
     tokenizer: str | None = Field(default=None, min_length=1,
         description="Prompt sizing tokenizer: null or auto resolves the served model name and falls back to builtin; builtin uses tiktoken o200k_base. A model ID or local directory remains an optional CLI override. Tokenizer assets download and cache locally; no inference is used for sizing.")
@@ -882,6 +899,7 @@ class Target(Model):
     parent: str | None = None
     identity: dict[str, str] = Field(default_factory=dict)
     metrics_url: str | None = None
+    starting_gpu_memory: StartingGPUMemory | None = None
     host_metrics_url: str | None = Field(default=None, description="Optional node_exporter Prometheus-text URL for server host CPU/RAM; independent of runtime metrics credentials.")
     metrics_api_key_env: str | None = None
     metrics_headers_env: dict[str, str] = Field(default_factory=dict)
@@ -897,12 +915,14 @@ class Target(Model):
         return reject_removed_keys(value, REMOVED_TARGET_SETTINGS)
 
     @model_serializer(mode="wrap")
-    def serialize_optional_identity_settings(self, handler):
+    def serialize_optional_settings(self, handler):
         result = handler(self)
         if not self.test_identities:
             result.pop("test_identities", None)
         if self.gateway is None:
             result.pop("gateway", None)
+        if self.starting_gpu_memory is None:
+            result.pop("starting_gpu_memory", None)
         return result
 
     @field_validator("tokenizer", mode="before")
@@ -1452,14 +1472,27 @@ class ToolEvaluation(ToolContractModel):
     content: ToolCheckOutcome
 
 
+DatasetScorer = Literal["judge", "exact", "choice"]
+DATASET_SCORERS = get_args(DatasetScorer)
+
+
+def _validate_choice_expected(value: Any, info: ValidationInfo) -> Any:
+    if info.data.get("scorer") != "choice":
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]", value.strip()):
+        raise ValueError("Multiple choice requires one expected letter (A-Z)")
+    return value.strip().upper()
+
+
 class RequestPackCase(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True,
                               serialize_by_alias=True)
     fixture_id: str = Field(min_length=1)
     messages: list[RequestPackMessage] = Field(min_length=1)
     weight: float = Field(default=1, gt=0)
-    scorer: Literal["none", "exact", "contains", "json", "judge"]
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "judge"]
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     rubric: str | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
@@ -1800,6 +1833,7 @@ class RunConfig(Model):
     prefill: Prefill | None = None
     load_test: LoadTestSettings = Field(default_factory=LoadTestSettings)
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
+    _preflight_gpu_memory: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
     _preflight_context_windows: dict = PrivateAttr(default_factory=dict)
     _concurrency_warnings: list[dict[str, Any]] = PrivateAttr(default_factory=list)
@@ -2065,6 +2099,12 @@ class RunConfig(Model):
         return [name for name, value in self.effective_check(check_id).get("limits", {}).items()
                 if value is not None and name not in supplied]
 
+    def gpu_metrics_max_age_seconds(self) -> float:
+        """A disabled GPU check's draft override must not affect starting conditions."""
+        if "gpu" in self.checks:
+            return self.effective_check("gpu")["metrics_max_age_seconds"]
+        return self.metrics_max_age_seconds
+
     def effective_response(self) -> dict[str, Any]:
         """Response validity owns shared initial/warm requests.
 
@@ -2243,8 +2283,9 @@ class RequestSpec(Model):
     scenario: str
     check_ids: list[str]
     messages: list[dict[str, Any]]
-    scorer: Literal["none", "exact", "contains", "json", "tool", "judge", "label"] = "none"
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "tool", "judge", "label"] = "none"
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     expected_provided: bool = False
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None
@@ -2386,6 +2427,7 @@ class PrefillEvidence(PersistedModel):
 
 
 ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
+ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
 
 
 class RequestRecord(PersistedModel):
@@ -2398,7 +2440,7 @@ class RequestRecord(PersistedModel):
         if not self.response_warnings:
             result.pop("response_warnings", None)
         for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "error_code", "exception_class", "prefill"):
+                     "choice_diagnostic", "error_code", "exception_class", "prefill"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2495,6 +2537,8 @@ class RequestRecord(PersistedModel):
     score: bool | None = None
     score_message: str | None = None
     answer_diff: AnswerDiff | None = None
+    # Diagnostic for a scored choice miss. No answer letters are stored here.
+    choice_diagnostic: ChoiceDiagnostic | None = None
     refused: bool = False
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None

@@ -36,7 +36,7 @@ def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
 
 
-def miss_kind(record) -> str:
+def miss_kind(record: RequestRecord) -> str:
     """Why one scored answer was wrong, in a user's words (never a server fault)."""
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
@@ -46,6 +46,8 @@ def miss_kind(record) -> str:
         return "refused"
     if record.finish_reason == "length":
         return "cut off at the output cap"
+    if record.choice_diagnostic is not None:
+        return "wrong choice" if record.choice_diagnostic == "wrong_option" else "unclear choice"
     if evaluation is not None and evaluation.scorer == "json":
         if "differs from the expected" in message:
             return "wrong JSON values"
@@ -262,12 +264,23 @@ def _row_text(group: str, row: dict, miss: dict | None, scope: str, condition: s
     if group == "condition":
         return (f"{wrong}, but right before it ({row['control_scored']} of {row['control_scored']})"
                 if not row["control_failed"] else f"{wrong}, versus {before} before it")
+    if condition == CONDITION["cancellation"]:
+        return f"{wrong}, no comparable scored answer before cancellation"
     return f"{wrong}, never ran without {condition}"
 
 
 def _group_text(group: str, rows: list[dict], by_fixture: dict, scope: str, condition: str) -> str:
     return ("the model " if group == "model" else "") + "; ".join(
         _row_text(group, row, by_fixture.get(row["fixture_id"]), scope, condition) for row in rows)
+
+
+def followup_misses(failures: list[dict], records: list) -> str:
+    """Wrong cancellation follow-ups, each fixture named once with its evidenced cause, in the verdict's wording."""
+    by_fixture = {row["fixture_id"]: row for row in misses(records)}
+    groups = {}
+    for row in failures:
+        groups.setdefault(fixture_attribution(row), []).append(row)
+    return "; ".join(_group_text(group, rows, by_fixture, "", CONDITION["cancellation"]) for group, rows in groups.items())
 
 
 def answer_verdict(check_id: str, kind: str, failures: list[dict], records: list, metrics: dict, limits,

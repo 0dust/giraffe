@@ -549,7 +549,7 @@ def test_describe_exposes_pack_contract(capsys):
     pack = json.loads(capsys.readouterr().out)["request_pack"]
     assert pack["version"] == 1
     assert pack["max_bytes"] == 1048576 and pack["max_cases"] == 1000
-    assert set(pack["scorers"]) == {"exact", "contains", "json", "none", "judge"}
+    assert set(pack["scorers"]) == {"exact", "contains", "choice", "json", "none", "judge"}
     assert pack["schema"]["properties"]["version"] == {"const": 1, "title": "Version", "type": "integer"}
 
 

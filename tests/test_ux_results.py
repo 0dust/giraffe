@@ -698,6 +698,17 @@ assert.doesNotMatch(rendered,/<img src=x/);
 """)
 
 
+@pytest.mark.realtime(reason="renders blocked prefill evidence in a Node subprocess")
+def test_blocked_prefill_shows_its_reason_without_unrecorded_metrics():
+    run_render_checks(r"""
+const blockedPrefill={id:'prefill',target:'local',status:'blocked',required:false,
+  summary:'The starting GPU memory prerequisite blocked this check.',metrics:{},evidence_ids:[]};
+const markup=renderCheck(blockedPrefill,report([blockedPrefill]));
+assert.match(markup,/The starting GPU memory prerequisite blocked this check/);
+assert.doesNotMatch(markup,/undefined|0 \/ 0|Lengths measured|Prompt processing by length|Requests completed/);
+""")
+
+
 def test_comparison_warning_filter_is_independent_of_regression_status():
     run_render_checks(r"""
 const row=(metric,status,warnings=[])=>({check:'load',scenario:'same',metric,status,warnings,baseline:10,current:20});

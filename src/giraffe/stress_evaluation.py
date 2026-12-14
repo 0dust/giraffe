@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 
 from . import cancellation_results as sections_of
 from . import reason_codes as rc
@@ -43,7 +44,7 @@ def _problem_reason(code: str, records: list[RequestRecord]) -> Reason:
 
 
 def _finish(check_id, records, warm, status, summary, metrics, why, *, answer_failed,
-            answer_summary, limits=None, saturated=False):
+            answer_summary, limits=None, saturated=False, preselected_failures=None):
     mechanism = {"status": status, "summary": summary, "cause": metrics["mechanism_cause"]}
     mechanism_why = why
     if answer_failed and status != "fail":
@@ -55,8 +56,13 @@ def _finish(check_id, records, warm, status, summary, metrics, why, *, answer_fa
         exhausted = set(metrics.get("reasoning_budget_request_ids", ()))
         answered = [r for r in records if r.id not in exhausted
                     and r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}]
-        control = [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS]
-        failures = answer_failures(answered, control)
+        scored_answers = answered
+        failures = preselected_failures
+        if failures is None:
+            control = [r for r in warm + answered if r.scenario in CONTROL_SCENARIOS]
+            failures = answer_failures(answered, control)
+        else:
+            scored_answers = [r for r in answered if request_outcome(r) == "ok"]
         if check_id == "recovery" and metrics["accuracy"] is not None and metrics["accuracy"] >= limits.min_correctness:
             failures = []
         if failures:
@@ -69,12 +75,12 @@ def _finish(check_id, records, warm, status, summary, metrics, why, *, answer_fa
                     problems["timing_exceeded"] = [r for r in answered if r.id in slow_ids]
             problem_codes = list(problems)
             kind = answer_attribution(failures, mechanism, problem_codes)
-            metrics.update(answer_failures=failures, answer_misses=misses(answered),
+            metrics.update(answer_failures=failures, answer_misses=misses(scored_answers),
                            answer_verdict={"kind": kind, "mechanism": mechanism, "problems": problem_codes})
-            summary, parts = answer_verdict(check_id, kind, failures, answered, metrics, limits,
+            summary, parts = answer_verdict(check_id, kind, failures, scored_answers, metrics, limits,
                                             mechanism, problem_codes)
             detail = "\n".join(parts)
-            phase = _window_phase([r for r in answered if r.score is False])
+            phase = _window_phase([r for r in scored_answers if r.score is False])
             answer = (rc.reason("correctness_below_limit", answer_kind=kind, phase=phase) if phase
                       else rc.reason("correctness_below_limit", answer_kind=kind))
 
@@ -90,11 +96,33 @@ def _finish(check_id, records, warm, status, summary, metrics, why, *, answer_fa
     return status, summary, metrics, detail, why
 
 
+def _cancellation_answer_failures(
+    records: list[RequestRecord], warm: list[RequestRecord],
+) -> tuple[list[dict], list[RequestRecord]]:
+    """Compare completed, scored cancellation answers and retain the selected controls."""
+    answered = [r for r in records
+                if r.scenario not in {"client_cancel", "client_deadline", "backend_cancel"}
+                and request_outcome(r) == "ok"]
+    # Probe settings qualify controls even when the probe failed. Without a probe for a fixture,
+    # the check's own pre-cancellation baseline can still establish its settings.
+    probe_settings = defaultdict(set)
+    baseline_settings = defaultdict(set)
+    for r in records:
+        if r.scenario == "cancellation_probe":
+            probe_settings[r.fixture_id].add((r.requested_max_tokens, r.stream))
+        elif r.scenario == "cancellation_baseline":
+            baseline_settings[r.fixture_id].add((r.requested_max_tokens, r.stream))
+    control = [r for r in [*warm, *answered] if r.scenario in CONTROL_SCENARIOS
+               and request_outcome(r) == "ok"
+               and (probe_settings.get(r.fixture_id) or baseline_settings.get(r.fixture_id))
+               == {(r.requested_max_tokens, r.stream)}]
+    return answer_failures(answered, control), control
+
+
 def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream,
                           cancel_after_chunks, planned_samples, backend, deadline_probe_ms, warm):
     metrics = dict(base_metrics)
     probes = [r for r in records if r.scenario == "cancellation_probe"]
-    baseline = next((r for r in records if r.scenario == "cancellation_baseline"), None)
     # Reasoning spent the whole output budget: the cap held, but there is no answer to judge.
     budget = {r.id for r in records if reasoning_budget(r)}
     # Aggregates come from the captured evidence, including reports cut short.
@@ -133,6 +161,7 @@ def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream
     failed_limits = [r.id for r in records if r.scenario == "limits"
                      and request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
     # Follow-up delay against a same-fixture baseline exposes leaked generation on shared slots.
+    baseline = next((r for r in records if r.scenario == "cancellation_baseline"), None)
     first_probe = next((r for r in probes if baseline and r.fixture_id == baseline.fixture_id), None)
     before = baseline.first_output_ms if baseline and request_outcome(baseline) == "ok" else None
     after = first_probe.first_output_ms if first_probe and request_outcome(first_probe) == "ok" else None
@@ -140,7 +169,6 @@ def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream
     delayed = threshold is not None and after is not None and after > threshold
     metrics["followup_delay"] = {"baseline_first_output_ms": before, "followup_first_output_ms": after,
                                  "threshold_ms": threshold, "delayed": delayed}
-    # Judge the cancellation mechanism without the answers; wrong answers are attributed separately.
     sections = {
         "client_cancelled": sections_of.client_cancelled(cancelled, cancel_after_chunks, stream),
         "output_limits": sections_of.output_limits(
@@ -152,17 +180,32 @@ def evaluate_cancellation(records, cancelled, deadlines, base_metrics, *, stream
                                          compared=threshold is not None and after is not None,
                                          backend=backend),
         "server_stopped": server_stop_result(backend),
-        "answer": sections_of.answer(records, budget),
     }
+    failures, answer_controls = _cancellation_answer_failures(records, warm)
+    sections["answer"], attributed_fixtures = sections_of.answer(records, failures, sections["followup"])
     metrics["cancellation_results"] = sections
     if sections["output_limits"]["status"] == "fail" or sections["followup"]["status"] == "fail":
         metrics["output_cap_violations"] = bad_caps
         metrics["failed_limit_requests"] = failed_limits
     status, summary, cause, why = sections_of.cancellation_verdict(sections, metrics, stream)
+    preparation_failures = sum(r.not_dispatched for r in records
+                               if r.scenario in {"cancellation_probe", "backend_cancel_followup"})
+    if (cause in {"followup_not_run", "not_exercised"} and sections["server_stopped"]["status"] == "pass"
+            and sections["output_limits"]["status"] == "pass" and sections["client_cancelled"]["status"] == "pass"
+            and preparation_failures and preparation_failures == sections["followup"]["not_run"]
+            and sections["followup"]["completed"] == sections["followup"]["attempted"]):
+        cause = "not_dispatched"
     metrics["mechanism_cause"] = cause
-    return _finish("cancellation", records, warm, status, summary, metrics, why,
-                   answer_failed=sections["answer"]["status"] == "fail" and stream,
-                   answer_summary="Answers after client cancellation failed their fixtures.")
+    final_status, summary, metrics, detail, why = _finish(
+        "cancellation", records, warm, status, summary, metrics, why,
+        answer_failed=sections["answer"]["status"] == "fail" and stream,
+        answer_summary="Answers after client cancellation failed their fixtures.", preselected_failures=failures,
+    )
+    if final_status == "fail":
+        attributed_fixtures = {row["fixture_id"] for row in failures}
+    warm_evidence_ids = [r.id for r in answer_controls if r.scenario == "warm"
+                         and r.score is not None and r.fixture_id in attributed_fixtures]
+    return final_status, summary, metrics, detail, why, warm_evidence_ids
 
 
 def evaluate_recovery(records, base_metrics, config, quality, *, sustained_budget,

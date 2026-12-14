@@ -725,6 +725,8 @@ export function resultActions(report,{completePass=false,savedBaseline=null}={})
   if(savedBaseline&&completePass)return '<button class="button primary" data-action="compare-run">Compare a new run</button>';
   if(completePass)return '<button class="button primary" data-action="baseline-dialog">Save baseline</button>';
   if(failed.some(c=>checkHasFailingRequests(c,report)))return '<button class="button primary" data-action="show-failing">Show failing requests</button>';
+  const gpuBlocked=Object.values(report.observations?.targets || {}).some(target=>target?.starting_gpu_memory?.status==='blocked');
+  if(gpuBlocked&&failed.some(c=>c.status==='blocked'))return '<button class="button primary" data-action="show-inconclusive">Show blocked checks</button>';
   if(report.checks.some(c=>c.id!=='baseline'&&['inconclusive','blocked'].includes(c.status)))return '<button class="button primary" data-action="show-inconclusive">Show inconclusive checks</button>';
   return '';
 }
@@ -785,7 +787,7 @@ export function runOutcome(run) {
   if(run.state==='cancelled'||run.state===RUN.COMPLETED&&(run.abort_reason||run.report?.abort_reason||run.summary?.abort_reason))return 'stopped';
   return activeState(run)||[RUN.ERROR,'failed','cancelled',RUN.INTERRUPTED].includes(run.state)?run.state:run.overall || run.state;
 }
-export const answerChecks={judge:'AI evaluator',exact:'Exact match',contains:'Contains text',json:'JSON check',none:'No answer check'};
+export const answerChecks={judge:'AI evaluator',exact:'Exact match',contains:'Contains text',choice:'Multiple choice',json:'JSON check',none:'No answer check'};
 
 export function liveNodeKey(node) {
   if(node.nodeType!==1)return '#text';
@@ -872,18 +874,19 @@ function requestOutcome(record) {
 }
 function renderCancellationResults(metrics){
   const results=metrics.cancellation_results;
+  if(!results)return notice('Separate cancellation results were not recorded.');
   const counts={
     client_cancelled:result=>`${result.cancelled} / ${result.attempted} cancelled after ${result.cancel_after_chunks} chunks`,
     output_limits:result=>`Output cap ${result.output_cap} · stop sequence ${result.stop_sequence}${result.failed_requests?` · ${counted(result.failed_requests,'request')} failed`:''}`,
     followup:result=>`${result.completed} / ${result.attempted} follow-ups completed`,
     server_stopped:result=>`${result.verified} / ${result.attempted} native aborts verified`,
-    answer:result=>`${result.correct} / ${result.scored} answers correct`,
+    answer:result=>`${result.replies_received} / ${result.replies_attempted} replies received · ${result.copy_correct} / ${result.copy_scored} answers correct`,
   };
   const sections=Object.entries(counts);
-  if(!sections.every(([key])=>results?.[key]))return notice('This older report lacks one or more cancellation verdicts. Rerun Limits and cancellation to record all five verdicts.');
+  if(!sections.every(([key])=>results[key])||results.answer.grading_version!==2||!results.answer.label)return notice('Rerun Limits and cancellation to record all five cancellation verdicts with follow-up answer grading.');
   return sections.map(([key,format])=>{
-    const result=results[key],count=format(result);
-    return `<section class="check-detail-head" aria-label="${escape(result.title)}"><div class="check-detail-heading"><h3>${escape(result.title)}</h3>${badge(result.status)}</div><p>${escape(result.summary)}</p><p class="hint">${escape(count)}</p></section>`;
+    const result=results[key],answer=key==='answer';
+    return `<section class="check-detail-head" aria-label="${escape(result.title)}"><div class="check-detail-heading${answer?' cancellation-followup-heading':''}"><h3>${escape(result.title)}</h3>${badge(result.status,answer?result.label:undefined)}</div><p>${escape(result.summary)}</p><p class="hint">${escape(format(result))}</p></section>`;
   }).join('');
 }
 function renderJudgement(judgement) {
@@ -1176,7 +1179,7 @@ function resultGuidance(report) {
   if(!report.baseline&&report.overall==='pass'&&checks.some(check=>check.status==='pass')&&checks.every(check=>check.status==='pass'||unselectedCheck(check,report)))return 'The recorded checks met their configured limits. Save a baseline to compare your next change. This result applies to the endpoint and traffic tested here.';
   return '';
 }
-function keyMetric(check,report){if(check.status==='skipped')return report&&unselectedCheck(check,report)?'Not selected':check.summary || 'No result recorded';const m=check.metrics || {};if(check.id==='gateway_attribution')return `${human(m.state || 'unverified')} · ${number(m.matched_requests || 0)} / ${number(m.observed_requests || 0)} matched`;if(check.id==='load')return counted(m.points?.length||0,'load test');if(check.id==='prefill'&&m.prefill)return `${number(m.prefill.lengths.filter(entry=>entry.conditions.cold.state==='measured').length)} / ${number(m.prefill.lengths.length)} lengths measured`;if(check.id==='cancellation'&&m.cancellation_results?.server_stopped&&m.cancellation_results.answer)return `Server stopped: ${human(m.cancellation_results.server_stopped.status)} · Answer: ${human(m.cancellation_results.answer.status)}`;if(['context','correctness','json'].includes(check.id)&&m.scored)return `${m.correct} / ${m.scored} correct`;if(check.id==='first_output')return `${ms(m.first_output_p95_ms)} p95 · ${m.attempted || 0} requests`;if(check.id==='generation')return `${ms(m.p95_ms)} p95 · ${m.attempted || 0} requests`;return m.attempted!=null?`${number(m.attempted)} requests · ${check.target}`:check.target;}
+function keyMetric(check,report){if(check.status==='skipped')return report&&unselectedCheck(check,report)?'Not selected':check.summary || 'No result recorded';const m=check.metrics || {},cancel=m.cancellation_results;if(check.id==='gateway_attribution')return `${human(m.state || 'unverified')} · ${number(m.matched_requests || 0)} / ${number(m.observed_requests || 0)} matched`;if(check.id==='load')return counted(m.points?.length||0,'load test');if(check.id==='prefill'&&m.prefill)return `${number(m.prefill.lengths.filter(entry=>entry.conditions.cold.state==='measured').length)} / ${number(m.prefill.lengths.length)} lengths measured`;if(check.id==='cancellation'&&cancel?.server_stopped&&cancel.answer?.grading_version===2&&cancel.answer.label)return `Server stopped: ${human(cancel.server_stopped.status)} · Follow-up answer: ${cancel.answer.label}`;if(['context','correctness','json'].includes(check.id)&&m.scored)return `${m.correct} / ${m.scored} correct`;if(check.id==='first_output')return `${ms(m.first_output_p95_ms)} p95 · ${m.attempted || 0} requests`;if(check.id==='generation')return `${ms(m.p95_ms)} p95 · ${m.attempted || 0} requests`;return m.attempted!=null?`${number(m.attempted)} requests · ${check.target}`:check.target;}
 function timingFailureReason(record,check,report,violations) {
   if(!violations.has(record.id))return '';
   if(check.status==='pass')return 'Over configured limit';
@@ -1219,7 +1222,8 @@ function requestAnswerDifference(record) {
   const body=hasBody?answerExcerpt(received)+(note?`<small class="hint">${escape(note)}</small>`:''):`<span class="hint">${escape(note||(record.output===undefined?'Open request for response evidence':record.status==='completed'?'Empty response':'No response recorded'))}</span>`;
   const exact=storedAnswerDiff(record);
   if(exact&&(hasBody||exact.diff.kind==='empty'))return `<span class="answer-difference"><span><strong>Expected:</strong> <span class="answer-diff-text">${markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff,{preview:true})}</span></span><span><strong>Received:</strong> <span class="answer-diff-text">${markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{preview:true,spans:exact.spans})}</span>${note?`<small class="hint">${escape(note)}</small>`:''}</span>${exact.diff.summary?`<small class="answer-diff-summary">${escape(exact.diff.summary)}</small>`:''}</span>`;
-  return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span></span>`;
+  const choiceSummary=evaluation.scorer==='choice'&&record.score_message;
+  return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span>${choiceSummary?`<small class="answer-diff-summary">${escape(choiceSummary)}</small>`:''}</span>`;
 }
 function renderLoadAcceptance(targets,sectionPrefix='results') {
   const tested=targets.map((target,index)=>({target,index})).filter(({target})=>target.load_test||target.load_exclusions?.length);
@@ -1318,9 +1322,12 @@ function renderCheck(check,report) {
     metrics.push(metric('Samples observed',number(samples.length),`${samples.filter(s=>s.stale).length} stale samples`));
     metrics.push(metric('Unavailable families',number((m.unavailable_families || []).length),'Missing telemetry does not mean healthy'));
   }else if(check.id==='prefill'){
-    const p=m.prefill||{},lengths=p.lengths||[];
-    metrics.push(metric('Lengths measured',`${lengths.filter(entry=>entry.conditions.cold.state==='measured').length} / ${lengths.length}`,'Cold samples from the engine\'s own timings'));
-    metrics.push(metric('Engine',`${p.engine_label} · ${p.engine_version||'not reported'}`,`${p.builds?.length?`Build ${p.builds.join(', ')} · `:''}Definition ${p.definition?.id||'unknown'}`));
+    const p=m.prefill;
+    if(p){
+      const lengths=p.lengths;
+      metrics.push(metric('Lengths measured',`${lengths.filter(entry=>entry.conditions.cold.state==='measured').length} / ${lengths.length}`,'Cold samples from the engine\'s own timings'));
+      metrics.push(metric('Engine',`${p.engine_label} · ${p.engine_version||'not reported'}`,`${p.builds?.length?`Build ${p.builds.join(', ')} · `:''}Definition ${p.definition?.id||'unknown'}`));
+    }
   }else if(['context','correctness','json'].includes(check.id)){
     metrics.push(metric('Known answers correct',`${m.correct ?? 0} / ${m.scored ?? 0}`,`Required accuracy: ${number((limits.min_correctness ?? 1)*100,1)}%`));
     metrics.push(metric('Completed responses',`${m.completed ?? 0} / ${m.attempted ?? 0}`,'Completion and correctness are distinct'));
@@ -1345,7 +1352,7 @@ function renderCheck(check,report) {
   const extras=Object.fromEntries(Object.entries(m).filter(([k,v])=>!['multi_user','gateway_policy','prefill'].includes(k)&&!(check.id==='gateway_attribution'&&k==='identities')&&(typeof v==='object'&&v!==null || ['backend_cancellation','near_limit_coverage','tls','tls_expiry'].includes(k))));
   return `<div class="check-detail-head"><div class="check-detail-heading"><h2>${escape(checkGuide[check.id]?.name || check.title)}</h2>${badge(check.status)}</div><p>${escape(check.summary)}</p>${!check.required?'<p class="hint">Optional check</p>':''}</div>
   ${check.id==='cancellation'&&check.status!=='skipped'?renderCancellationResults(m):''}
-  ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check,report)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:`<dl class="metrics-grid">${metrics.join('')}</dl>`}
+  ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check,report)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:(check.id==='prefill'&&!m.prefill?'':`<dl class="metrics-grid">${metrics.join('')}</dl>`)}
   ${check.id==='cancellation'&&m.backend_cancellation?.attempted>0?`<div class="notice" style="margin:20px 24px 0">${escape(m.backend_cancellation.summary)}${m.backend_cancellation.followup_summary?` ${escape(m.backend_cancellation.followup_summary)}`:''} Physical device memory reclamation is not measured.</div>`:''}
   ${check.id==='recovery'?`<div class="notice" style="margin:20px 24px 0">Sustained traffic was configured for ${number(config.sustained_seconds,1)} seconds. Results describe this bounded observation period.</div>`:''}
   ${m.logprobs?renderLogprobResults(m.logprobs):''}
@@ -2092,6 +2099,24 @@ function renderAnsweredBy(report,target) {
   const value=parts.length?`${parts.map((part,index)=>`<span class="mono">${index?'· ':''}${escape(part)}</span>`).join(' ')}${row.other_replicas?` <span class="hint">· other replicas ${escape(row.other_replicas)}</span>`:''}`:'<span class="hint">Not reported by the server</span>';
   return `<p class="deployment-answered-by"><strong>Answered by</strong> ${value}</p>`;
 }
+function renderStartingGpuMemory(report) {
+  return Object.entries(report.observations?.targets || {}).map(([name,target])=>{
+    const limit=target?.starting_gpu_memory;
+    if(!Array.isArray(limit?.devices))return '';
+    const rows=limit.devices.map(row=>{
+      const sample=new Date(row.sample_timestamp_ms);
+      const time=row.sample_timestamp_ms!=null&&Number.isFinite(sample.getTime())?sample.toISOString():'Unavailable';
+      const identity=[row.gpu!=null?`GPU ${row.gpu}`:'',row.uuid].filter(Boolean).join(' · ')||row.device;
+      const result=row.status==='pass'?'Within limit':row.status==='over_limit'?'Above limit':'Unverified';
+      return `<tr><th scope="row">${escape(identity)}</th><td class="mono">${row.used_mib==null?'Unavailable':number(row.used_mib,10)+' MiB'}</td>
+        <td>${result}${row.status==='unverified'?`<small>${escape(row.reason)}</small>`:''}</td><td>${time}<small>${escape(row.metric)}</small></td></tr>`;
+    }).join('');
+    return `<details class="report-reference starting-gpu-memory" ${limit.status==='blocked'?'open':''}>
+      <summary>Starting GPU memory · ${escape(name)} · ${number(limit.max_mib)} MiB limit per device · ${escape(human(limit.status))}</summary>
+      <div class="metric-table" tabindex="0" role="region" aria-label="Starting GPU memory for ${escape(name)}">
+      <p class="hint">${escape(limit.source)}</p><table><thead><tr><th>Device</th><th>Used</th><th>Result</th><th>Source sample (UTC)</th></tr></thead><tbody>${rows}</tbody></table></div></details>`;
+  }).join('');
+}
 function renderReport() {
   const d=source.detail,report=d.report;
   const config=reportConfig(report),checks=report.checks.filter(c=>c.id!=='baseline');
@@ -2104,6 +2129,7 @@ function renderReport() {
   const entering=viewState.enteredRun!==d.id;viewState.enteredRun=d.id;
   const compareButton=d.state===RUN.COMPLETED?`<button class="button" data-action="compare-saved">${report.baseline?'Change baseline':'Compare with baseline'}</button>`:'';
   env.patch($('#main'),`<div class="page-heading result-heading ${absolute}${entering?' is-entering':''}"><div><div class="eyebrow">Run <span class="mono">${escape(d.id)}</span></div><h1>${escape(absolute==='error'?'Run could not finish':mainFinding(report))}</h1>${renderGuidance(report,d)}<div class="run-meta"><span><strong>${escape((config.targets || []).map(t=>t.model).join(', '))}</strong></span><span>${date(report.started_at)}</span><span>${duration(report)}</span></div>${renderRequestCounts(report,d)}<p class="hint">${escape((config.targets || []).map(t=>t.url).filter(Boolean).join(' · '))}</p>${renderCoverageLimits(report)}</div><div class="actions">${savedBaseline?`<p class="baseline-saved"><span aria-hidden="true">✓</span> Saved as baseline <strong>${escape(savedBaseline.name)}</strong></p>`:''}${resultActions(report,{completePass,savedBaseline})}<button class="button" data-action="rerun">${icon('repeat')} Run again</button>${compareButton}</div></div>
+  ${renderStartingGpuMemory(report)}
   ${renderBaselineSummary(report,absolute)}
   ${d.error?notice(d.error,d.state===RUN.ERROR?'error':'warning'):''}${storageOmission(report)}${d.auto_cleanup?.deleted?.length?notice(`Automatic cleanup deleted runs: ${d.auto_cleanup.deleted.map(escape).join(', ')}`):''}
   ${renderResponseWarnings(report.response_warning_summary)}
