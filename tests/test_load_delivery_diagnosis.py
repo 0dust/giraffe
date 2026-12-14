@@ -639,6 +639,29 @@ def test_refusals_count_only_in_the_conditions_the_cause_names():
     assert "refusal messages" in summary and "batching" not in summary
 
 
+def test_forbidden_breakdown_includes_loaded_misses_when_only_the_baseline_is_named():
+    run, config, points, by_id = _clean_points()
+    base, loaded = by_id["short_long_concurrent_c1"], by_id["short_long_concurrent_c4"]
+    _wrong(base, "case-a", wrong=2)
+    _wrong(loaded, "case-a", wrong=2)
+    loaded["groups"][0]["fixtures"][0]["forbidden"] = 2
+    summary, _, _ = _summary(run, config, points)
+    assert "forbidden text appeared in 2 of 4 wrong answers" in summary
+    assert "must_not_contain" in summary and REMEDY in summary
+
+
+def test_forbidden_and_refused_misses_get_separate_counts_and_guidance():
+    run, config, points, by_id = _clean_points()
+    run.config.retention = "none"
+    point = by_id["short_long_concurrent_c4"]
+    _wrong(point, "case-a", wrong=3, refused=1)
+    point["groups"][0]["fixtures"][0]["forbidden"] = 2
+    summary, _, _ = _summary(run, config, points)
+    assert "model refusals accounted for 1 of 3 wrong answers" in summary
+    assert "forbidden text appeared in 2 of 3 wrong answers" in summary
+    assert "must_not_contain" in summary and "response retention" in summary
+
+
 def test_load_label_handles_conditions_without_a_rate():
     assert load_test._load_label({"pattern": "concurrent", "level": 4}) == "4 concurrent"
     assert load_test._load_label({"pattern": "constant", "rate": 2}) == "2 req/s"

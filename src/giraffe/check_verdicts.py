@@ -36,8 +36,29 @@ def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
 
 
+FORBIDDEN_KIND = "contained forbidden text"
+
+
+def forbidden_fixtures(records: list) -> str:
+    return ", ".join(sorted({r.fixture_id for r in records if r.forbidden_matches}))
+
+
+def forbidden_sentence(records: list) -> str:
+    """Plain verdict wording for wrong answers that contained must_not_contain text (texts stay in the evidence)."""
+    return f"Forbidden text (must_not_contain) found in answers to {forbidden_fixtures(records)}."
+
+
+def forbidden_step(fixtures: str) -> str:
+    # Observed fact only: why the model produced the text is for the reader to judge from each reply.
+    return f"review the answers to {fixtures}: they contain must_not_contain text; inspect each reply in context"
+
+
 def miss_kind(record: RequestRecord) -> str:
     """Why one scored answer was wrong, in a user's words (never a server fault)."""
+    if record.forbidden_matches:
+        # Configured texts are not repeated here; the request evidence names them.
+        return (f"{FORBIDDEN_KIND} (cut off at the output cap)" if record.finish_reason == "length"
+                else FORBIDDEN_KIND)
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
     evaluation = record.evaluation

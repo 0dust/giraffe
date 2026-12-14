@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
 import math
 import platform
@@ -15,7 +14,6 @@ from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import asdict
 from datetime import datetime, timezone
-from pathlib import Path
 from types import MappingProxyType
 from typing import Callable, Iterable
 
@@ -50,6 +48,9 @@ from .check_verdicts import (
     cancellation_inconclusive_remedy,
     cancellation_section_prefix,
     concurrency_caveat,
+    forbidden_fixtures,
+    forbidden_sentence,
+    forbidden_step,
     load_pass,
     mechanism_remedy,
     misses,
@@ -76,7 +77,8 @@ from .first_answer import (
 from .fixtures import (
     FIXTURE_VERSION,
     TRUNCATED_ANSWER,
-    load_custom_fixtures,
+    custom_fixture_snapshot,
+    custom_fixtures_used,
     reasoning_budget,
     score_response,
 )
@@ -344,6 +346,10 @@ class _Run:
         self.stop = stop_event or asyncio.Event()
         self.start = clock.monotonic()
         self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
+        self.load_custom_specs: list[RequestSpec] = []
+        self.custom_sha256: str | None = None
+        if custom_fixtures_used(config):
+            self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
         self.ceiling_constrains_pool = config.concurrency is not None and peak["peak"] > config.concurrency
@@ -408,6 +414,7 @@ class _Run:
         self.preparation_residency = {}
         self.placement_tasks: dict[str, asyncio.Task | None] = {}
         self.unfinished = defaultdict(set)
+        self.session_stop_codes: dict[str, str] = {}
         self.observations = {t.name: {
                                      "restart": None, "metrics": []}
                              for t in config.targets}
@@ -911,18 +918,22 @@ async def _restart(run: _Run, target: Target) -> bool:
                 await process.wait()
 
 
-_GPU_FAMILIES = {"memory", "utilization", "temperature", "throttling", "device_errors"}
-
-
 def _gpu_snapshot(snapshot):
-    samples = [s for s in snapshot.get("samples", []) if s["family"] in _GPU_FAMILIES]
-    families = {s["family"] for s in samples if not s["stale"]}
-    return {**snapshot, "samples": samples, "unavailable": sorted(set(_GPU_FAMILIES)-families)}
+    from giraffe.telemetry import GPU_FAMILIES, gpu_sample_usable
+
+    samples = [s for s in snapshot.get("samples", []) if s["family"] in GPU_FAMILIES]
+    families = {s["family"] for s in samples if gpu_sample_usable(s)}
+    # Clock-event rows are rolling counts kept outside samples; publishing them makes throttling available.
+    if snapshot.get("gpu_clock_counts"):
+        families.add("throttling")
+    return {**snapshot, "samples": samples, "unavailable": sorted(GPU_FAMILIES - families)}
 
 
 def _gpu_scraped(snapshot):
-    return snapshot.get("status") == "available" and any(
-        sample["family"] in _GPU_FAMILIES and not sample["stale"] for sample in snapshot.get("samples", []))
+    from giraffe.telemetry import gpu_sample_usable
+
+    return snapshot.get("status") == states.TELEMETRY_AVAILABLE and any(
+        gpu_sample_usable(sample) for sample in snapshot.get("samples", []))
 
 
 async def _metrics(run, target, phase):
@@ -1561,7 +1572,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 gpu_max_temperature_c=limits.gpu_max_temperature_c)
             window = observations.get("gpu_observation_window")
             metrics["observation_window"] = window
-            if window and not window["complete"] and status != "fail":
+            if window and not window["complete"] and status != "fail" and metrics["gpu_samples_seen"]:
                 status, summary = "inconclusive", ("GPU end scrape did not return fresh device samples; the observation window is incomplete."
                     if window.get("end_scrape_fresh") is False else "GPU observation window shorter than exporter refresh.")
                 why = [rc.reason("gpu_observation_window_incomplete", end_scrape_fresh=False,
@@ -1596,7 +1607,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 parallelism_requested=run.config.parallelism_requested(check_id),
                 evidenced_overlap=concurrency_evidence, unfinished=False,
                 restart_blocker=None, client_error=None, pack_active=pack_active,
-                scoring_disabled=check_id == "correctness" and any(spec.scorer == "none" for spec in run.pack_specs),
+                scoring_disabled=check_id == "correctness" and not all(spec.answer_checked for spec in run.pack_specs),
             )
             metrics.update(assessed)
             metrics["fixtures"] = sorted({r.fixture_id for r in records})
@@ -1945,12 +1956,19 @@ def _verdict_summary(check, config, records, budget, engine=None):
         if failures:
             summary += " Answer checks failed: " + "; ".join(
                 f"{row['fixture_id']} ({row['failed']}/{row['scored']})" for row in failures) + "."
+    forbidden = [r for r in records if r.score is False and r.forbidden_matches]
+    only_forbidden = bool(forbidden) and all(r.forbidden_matches for r in records if r.score is False)
+    if (check.status == "fail" or answer_failed) and forbidden:
+        # Stated in the default summary; the texts themselves are in the detail and request evidence.
+        summary += " " + forbidden_sentence(forbidden)
     if check.status == "fail" or answer_failed:
         mismatch = next((r for r in records if r.score is False and r.evaluation
-                         and r.evaluation.expected_provided), None)
+                         and (r.forbidden_matches or r.evaluation.expected_provided)), None)
         if mismatch:
-            from .fixtures import excerpt_lines, record_answer_difference
-            difference = record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected)[0]
+            from .fixtures import excerpt_lines, forbidden_message, record_answer_difference
+            # A forbidden-text failure never compared the expected answer, so it has no diff to show.
+            difference = (" " + forbidden_message(mismatch) if mismatch.forbidden_matches else
+                          record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected)[0])
             if check.detail is not None:
                 check.detail = (check.detail + "\n" + excerpt_lines(difference)).strip()
             else:
@@ -1964,6 +1982,9 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = ("configure a reachable GPU metrics exporter with fresh per-device samples "
                   f"and allow at least {config.gpu_min_observation_seconds:g} seconds for observation; "
                   "inspect reported device errors before rerunning")
+    elif check.status == "fail" and only_forbidden:
+        # Not a format mismatch or a concurrency effect: the model obeyed text it must not produce.
+        remedy = forbidden_step(forbidden_fixtures(forbidden)) + ", then rerun the same cases"
     elif check.status == "fail" and metrics.get("answer_verdict"):
         verdict = metrics["answer_verdict"]
         remedy = (mechanism_remedy(check.id, verdict["mechanism"].get("cause"), verdict["problems"],
@@ -2015,7 +2036,7 @@ def _verdict_summary(check, config, records, budget, engine=None):
                              if name != "recovery_max_ratio" else f"limits.{name}" for name in options)
         remedy = f"set {option} to your service's acceptance target and rerun"
     elif reason == "scoring_disabled":
-        remedy = "configure an answer scorer for each unscored request-pack case, then complete both passes; performance measurements remain available without answer scoring"
+        remedy = "configure an answer scorer or must_not_contain for each unscored request-pack case, then complete both passes; performance measurements remain available without answer scoring"
     elif metrics.get("request_pack") and check.status == "inconclusive" and (
             not metrics["request_pack"]["coverage_complete"] or not metrics["request_pack"]["all_cases_scored"]):
         remedy = ("finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; "
@@ -2086,6 +2107,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
         }.get("serving" if check.id == "access" and check.status == "inconclusive" and not any(
             r.status == "failed" and r.http_status is None for r in records) else check.id,
               "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
+    if forbidden and not only_forbidden and check.status == "fail" and remedy.strip():
+        remedy = remedy.rstrip(".") + "; also " + forbidden_step(forbidden_fixtures(forbidden))
     return (summary.rstrip(".") + ". To conclude, " + remedy[:1].lower() + remedy[1:].rstrip(".") + "."
             if remedy.strip() else summary)
 
@@ -2150,7 +2173,7 @@ async def _stop_judging(evaluation, run):
         evaluation.add_done_callback(lambda task: None if task.cancelled() else task.exception())
     judged = {spec.fixture_id for spec in run.pack_specs if spec.scorer == "judge"}
     records = [record for record in run.records if record.fixture_id in judged
-               and request_outcome(record) == "ok"]
+               and not record.forbidden_matches and request_outcome(record) == "ok"]
     votes = [vote for record in records if record.judgement for vote in record.judgement.votes]
     stop_reason = states.JUDGING_STOP_CANCELLED
     states.check_judging_stop_reason(stop_reason)
@@ -2275,10 +2298,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     fixtures = builtin_fixtures(config)
     fixtures = {key: [value] if isinstance(value, RequestSpec) else list(value)
                 for key, value in fixtures.items()}
-    custom_hash = None
-    if config.custom_fixtures and set(config.checks) & {"correctness", "scale_down"}:
-        fixtures["correctness"].extend(load_custom_fixtures(config.custom_fixtures))
-        custom_hash = hashlib.sha256(Path(config.custom_fixtures).read_bytes()).hexdigest()
+    if run.load_custom_specs and set(config.checks) & {"correctness", "scale_down"}:
+        fixtures["correctness"].extend(run.load_custom_specs)
     if "scale_down" in config.checks:
         from .scale_down import resolve_fixtures
         resolve_fixtures(config.scale_down, fixtures)
@@ -2546,7 +2567,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                 "default_check_limits": {name: public_config.default_limit_fields(name) for name in public_config.checks},
                 "effective_initial": public_config.effective_initial(),
                 "fixture_pack": {"version": FIXTURE_VERSION, "custom": config.custom_fixtures,
-                                 "custom_sha256": custom_hash,
+                                 "custom_sha256": run.custom_sha256,
                                  "builtin_sha256": (None if run.pack_specs and set(config.checks) <= {"load", "correctness"}
                                                     else fixture_hash(fixture_values)),
                                  "workload_fixture_sha256": fixture_hash(workload_identity), **shared_workload_hash},

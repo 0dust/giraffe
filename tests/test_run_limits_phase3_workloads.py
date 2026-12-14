@@ -95,7 +95,7 @@ def test_extended_check_pass_criteria_change_verdict_and_remain_isolated(check):
                   "mode": "complete" if index == 0 else "stream"},
     ) for index in range(2)]
     run = SimpleNamespace(config=config, records=records, max_lag_ms=0, pack_specs=[],
-        start=time.monotonic(), observations={"local": {}}, unfinished={"local": set()})
+        start=time.monotonic(), observations={"local": {}}, unfinished={"local": set()}, session_stop_codes={})
 
     def outcome():
         return results(run, config.targets[0], _stats, _timing_violations, _missing_timing)[0]

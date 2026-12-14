@@ -1256,6 +1256,43 @@ def test_custom_fixture_path_without_content_hash_is_not_comparable():
     assert "content hash" in baseline_check(result).summary
 
 
+@pytest.mark.parametrize("workload,custom_hash,comparable", [
+    ("load", None, False),
+    ("multi_user", None, False),
+    ("load", "b" * 64, True),
+    ("multi_user", "b" * 64, True),
+    ("fixed_conversations", None, True),
+])
+def test_custom_fixture_comparison_checks_hash_when_workload_uses_file(workload, custom_hash, comparable):
+    from tests.test_load_test_baseline import concurrent_report
+    from tests.test_multi_user_reporting import live_user_report, user_report
+
+    if workload == "load":
+        current = concurrent_report()
+    elif workload == "multi_user":
+        current = user_report()
+    else:
+        current = live_user_report(session_ids=True)
+        current.manifest["config"]["multi_user"]["conversations"] = {"modes": ["fixed"]}
+        for record in current.requests:
+            record.workload["mode"] = "fixed"
+    current.manifest["config"]["custom_fixtures"] = "/tmp/fixtures.json"
+    current.manifest["fixture_pack"].update(custom="/tmp/fixtures.json", custom_sha256=custom_hash)
+    previous = current.model_copy(deep=True, update={"run_id": "baseline"})
+    result = compare_baseline(current, previous)
+    target = result.baseline["targets"][0]
+    if comparable:
+        assert target["reason_details"] == []
+        assert result.baseline["status"] == "pass"
+    else:
+        assert [(detail["code"], detail["side"]) for detail in target["reason_details"]] == [
+            ("custom_fixtures_unhashed", "current"),
+            ("custom_fixtures_unhashed", "baseline"),
+        ]
+        assert target["comparability"] == "unknown"
+        assert result.baseline["status"] == "inconclusive"
+
+
 def test_same_custom_pack_content_can_move_between_directories():
     current, previous = make_report(), make_report("baseline")
     for report, path in ((current, "/tmp/current-fixtures.json"), (previous, "/tmp/old-fixtures.json")):

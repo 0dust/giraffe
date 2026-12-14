@@ -1523,25 +1523,25 @@ def fresh(devices=None, elapsed=0, age=0):
     return snapshot(devices, timestamp=(time.time() - age) * 1000, elapsed=elapsed)
 
 
-HEALTHY = [100, 30, 45, 0, 0]
+HEALTHY = [100, 0.3, 45, 0, 0]
 
 
 def test_gpu_failures():
     check = gpu([fresh({"0": HEALTHY, "1": HEALTHY}), fresh({"0": HEALTHY, "1": HEALTHY}, 1), fresh({"0": HEALTHY}, 2)])
     assert_reasons(check, "gpu_device_disappeared", sentence="GPU device disappeared during the run")
-    check = gpu([fresh(), fresh({"0": [100, 30, 45, 0, 79]}, 1)])
+    check = gpu([fresh(), fresh({"0": [100, 0.3, 45, 0, 79]}, 1)])
     assert_reasons(check, "gpu_device_errors", alerts=["device_errors"],
-                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
-    hot = {"0": [100, 30, 95, 0, 0]}
-    check = gpu([fresh(hot), fresh(hot, 1), fresh({"0": [100, 30, 95, 0, 79]}, 2)],
+                   sentence="GPU telemetry reports a new XID, repeated adverse clock events or configured temperature violation")
+    hot = {"0": [100, 0.3, 95, 0, 0]}
+    check = gpu([fresh(hot), fresh(hot, 1), fresh({"0": [100, 0.3, 95, 0, 79]}, 2)],
                 limits={"gpu_max_temperature_c": 90})
     assert_reasons(check, "gpu_device_errors", alerts=["device_errors", "temperature"],
-                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
+                   sentence="GPU telemetry reports a new XID, repeated adverse clock events or configured temperature violation")
 
 
 def test_gpu_unverified_coverage():
     from tests.test_gpu_reliability import combined_snapshot, snapshot
-    xid = {"0": [100, 30, 45, 0, 31]}
+    xid = {"0": [100, 0.3, 45, 0, 31]}
     assert_reasons(gpu([fresh(xid, age=600), fresh(xid, 1)]), "gpu_xid_history_unknown",
                    sentence="Initial XID history is unknown; cannot distinguish a historical XID from a new error")
     snap, _ = combined_snapshot(engines=1, devices=1, limit=1)
@@ -1553,6 +1553,77 @@ def test_gpu_unverified_coverage():
                    sentence="GPU device samples are stale or missing in the first or last successful scrape")
     assert_reasons(gpu([snapshot(), snapshot(elapsed=1)]), "gpu_coverage_unverified",
                    sentence="GPU observations lack per-device coverage or freshness evidence")
+
+
+def test_gpu_clock_event_verdicts():
+    from tests.test_gpu_reliability import snapshot
+
+    before = snapshot()
+    after = snapshot({"0": [101, 0.3, 45, (2, "hw_slowdown"), 0]}, elapsed=1)
+    check = gpu([before, after])
+    assert check.status == "fail"
+    assert_reasons(check, "gpu_device_errors", alerts=["throttling"],
+                   sentence="GPU telemetry reports a new XID, repeated adverse clock events or configured temperature violation")
+    assert check.reasons[0].params == {"alerts": ["throttling"]}
+
+    before = snapshot({"0": [100, 0.3, 45, (2, "hw_slowdown"), 0]})
+    check = gpu([before, after])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_clock_history_unknown",
+                   sentence="Adverse clock events predate observation or a gap in clock-event telemetry")
+    assert check.reasons[0].params == {}
+
+
+def test_gpu_missing_scrape_and_measurement_reasons():
+    from giraffe.models import RunConfig
+    from giraffe.telemetry import parse
+
+    target = Target(name="test", model="model", url="http://localhost:1234")
+    configured = RunConfig(targets=[target], checks=["gpu"])
+
+    check = gpu([])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_no_successful_scrape", sentence="No GPU telemetry scrape succeeded")
+    assert check.reasons[0].params == {}
+
+    scrape = parse("vllm:num_requests_running 1", target, configured)
+    check = gpu([scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_measurements_absent", sentence="No dcgm-exporter GPU series found")
+    assert check.reasons[0].params == {}
+
+    scrape = parse('DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",broken} 42', target, configured)
+    check = gpu([scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_telemetry_malformed",
+                   sentence="Malformed GPU telemetry rows prevent establishing complete coverage")
+    assert check.reasons[0].params == {}
+
+    scrape = parse('DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",window_size_in_ms="300000"} 0', target, configured)
+    check = gpu([scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_clock_rows_only", device_count=1,
+                   sentence="dcgm-exporter lists 1 GPU device(s) via DCGM_EXP_CLOCK_EVENTS_COUNT "
+                            "but publishes no GPU measurements")
+    assert check.reasons[0].params == {"device_count": 1}
+
+    check = gpu([fresh(), scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_samples_stale",
+                   sentence="GPU device samples are stale or missing in the first or last successful scrape")
+    assert check.reasons[0].params == {}
+
+
+def test_gpu_4_10_default_metrics_pass_without_verdict_reasons():
+    from tests.test_gpu_reliability import snapshot
+
+    before = snapshot({"0": [100, 0.3, 45, None, 0], "1": [120, 0.4, 50, None, 0]})
+    after = snapshot({"0": [101, 0.3, 45, None, 0], "1": [121, 0.4, 50, None, 0]}, elapsed=1)
+    check = gpu([before, after], gpu_count=2)
+    assert check.status == "pass"
+    assert check.reasons == []
+    assert check.metrics["observed_gpu_count"] == 2
+    assert check.metrics["clock_events_published"] is False
 
 
 def test_gpu_observation_window_incomplete():

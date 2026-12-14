@@ -168,7 +168,8 @@ def _request_outcome(records: list[RequestRecord], limits: Limits, evidence: Sca
     valid = [r for r in measured if r not in errors]
     if len(valid) < minimum:
         missing.append(f"Need {minimum} valid responses; observed {len(valid)}.")
-    correctness = [r for r in valid if r.evaluation is None or r.evaluation.scorer != "none"]
+    correctness = [r for r in valid if r.evaluation is None or r.evaluation.scorer != "none"
+                   or r.evaluation.must_not_contain is not None]
     scored = [r for r in correctness if r.score is not None]
     unscored = len(correctness) - len(scored)
     if correctness and (sum(r.score is True for r in scored) + unscored) / len(correctness) < limits.min_correctness:

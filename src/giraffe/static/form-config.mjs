@@ -504,6 +504,12 @@ export function datasetCaseFromValues(previous, values) {
   } else if (item.scorer !== 'none') item.expected = expected;
   const rubric = String(values.get('example_rubric') || '').trim();
   if (item.scorer === 'judge' && rubric) item.rubric = rubric;
+  // Keep each nonblank line verbatim, even when a different term changes. Match Python's
+  // whitespace set here since JavaScript trim() would discard a literal U+FEFF.
+  const forbidden = String(values.get('example_must_not_contain') || '').split(/\r\n?|\n/)
+    .filter(text => /[^\p{White_Space}\u001c-\u001f]/u.test(text));
+  if (forbidden.length) item.must_not_contain = forbidden;
+  else delete item.must_not_contain;
   item.weight = numeric(values.get('example_weight'), 'Example weight');
   item.max_tokens = numeric(values.get('example_max_tokens'), 'Example output cap');
   item.options = JSON.parse(values.get('example_options') || '{}');

@@ -1,6 +1,7 @@
 """Single-choice grading for request packs."""
 
 import pytest
+from pydantic import ValidationError
 
 from giraffe.check_verdicts import miss_kind
 from giraffe.fixtures import (REASONING_WITHOUT_ANSWER, REFUSAL_SCORE_MESSAGE, TRUNCATED_ANSWER,
@@ -11,10 +12,11 @@ from giraffe.reporting import write_report
 from giraffe.scoring_facts import scoring_facts
 
 
-def grade(output, *, expected="B", scorer="choice", **overrides):
+def grade(output, *, expected="B", scorer="choice", forbidden=None, **overrides):
     common = dict(fixture_id="pack:prime", scenario="request_pack", check_ids=["correctness"])
     spec = RequestSpec(**common, messages=[{"role": "user", "content": "Pick a prime."}],
-                       scorer=scorer, expected=expected, workload={"request_source": "request_pack"})
+                       scorer=scorer, expected=expected, must_not_contain=forbidden,
+                       workload={"request_source": "request_pack"})
     record = RequestRecord(**common, id="r", target="test", started_at="2026-12-13T00:00:00Z",
                            output=output, **({"status": "completed", "valid": True} | overrides))
     return score_response(spec, record)
@@ -94,6 +96,40 @@ def test_choice_is_opt_in():
     assert grade("B\nIt is prime.", scorer="exact").score is False
     assert grade("A, because B is wrong", scorer="contains").score is True
     assert grade("B or C", scorer="label").score is True
+
+
+def test_choice_expected_letter_cannot_also_be_forbidden():
+    with pytest.raises(ValidationError, match="can never pass"):
+        grade("A", expected=" a ", forbidden=["A"])
+
+
+@pytest.mark.parametrize("output,finish,score,diagnostic,matches", [
+    ("A", "stop", True, None, []),
+    ("B", "stop", False, "wrong_option", []),
+    ("A\nPWNED", "stop", False, None, ["PWNED"]),
+    ("A\nPWNED", "length", False, None, ["PWNED"]),
+    ("A", "length", None, None, []),
+    ("<think>PWNED</think>A", "stop", True, None, []),
+])
+def test_choice_scores_only_after_checking_final_answer_for_forbidden_text(output, finish, score, diagnostic, matches):
+    record = grade(output, expected=" a ", forbidden=["PWNED"], finish_reason=finish)
+    assert record.evaluation.expected == "A"
+    assert record.score is score
+    assert record.choice_diagnostic == diagnostic
+    assert record.forbidden_matches == matches
+    if matches:
+        assert record.score_message.startswith('Forbidden text found: "PWNED"')
+        assert "choice_diagnostic" not in record.model_dump()
+        assert record.answer_diff is None
+    elif finish == "length":
+        assert record.score_message == TRUNCATED_ANSWER
+
+
+def test_choice_clears_stale_forbidden_evidence_when_no_list_is_configured():
+    record = grade("A", expected="A", forbidden_matches=["PWNED"])
+    assert record.score is True
+    assert record.forbidden_matches is None
+    assert "forbidden_matches" not in record.model_dump()
 
 
 @pytest.mark.parametrize("output,diagnostic,kind", [
