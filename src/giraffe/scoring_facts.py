@@ -2,7 +2,7 @@
 from collections import Counter
 
 
-SCORERS = frozenset({"none", "exact", "contains", "json", "tool", "judge", "label"})
+SCORERS = frozenset({"none", "exact", "contains", "choice", "json", "tool", "judge", "label"})
 
 def _score_message_code(message):
     from .fixtures import REASONING_WITHOUT_ANSWER, REFUSAL_SCORE_MESSAGE, TRUNCATED_ANSWER
@@ -60,7 +60,7 @@ def _cause(record, facts, config):
     if facts["evaluation_error"]:
         return "evaluation_error", facts["evaluation_error"]
     scorer, message = facts["scorer"], facts["score_message_code"]
-    if scorer in (None, "none") or (not facts["expected"] and scorer in {"exact", "contains", "judge", "label"}):
+    if scorer in (None, "none") or (not facts["expected"] and scorer in {"exact", "contains", "choice", "judge", "label"}):
         return "no_expected", None
     if message in {"truncated", "reasoning_only"}:
         return message, None

@@ -36,7 +36,7 @@ def _percent(value: float) -> str:
     return f"{value:.1%}".replace(".0%", "%")
 
 
-def miss_kind(record) -> str:
+def miss_kind(record: RequestRecord) -> str:
     """Why one scored answer was wrong, in a user's words (never a server fault)."""
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
@@ -46,6 +46,8 @@ def miss_kind(record) -> str:
         return "refused"
     if record.finish_reason == "length":
         return "cut off at the output cap"
+    if record.choice_diagnostic is not None:
+        return "wrong choice" if record.choice_diagnostic == "wrong_option" else "unclear choice"
     if evaluation is not None and evaluation.scorer == "json":
         if "differs from the expected" in message:
             return "wrong JSON values"

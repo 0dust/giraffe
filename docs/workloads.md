@@ -287,6 +287,33 @@ Check a standalone dataset with its configuration before sending traffic:
 `giraffe validate --config giraffe.yaml --request-pack questions.json` (also
 accepted by `giraffe preview`).
 
+### Grade a multiple-choice answer
+
+Choose **Multiple choice** in Add question, Edit question or the CSV/JSON
+import preview. Enter one expected letter from A to Z. Giraffe saves it
+in uppercase and sends your prompt unchanged. In a request pack, set
+`"scorer": "choice"` and `"expected": "B"`. To preview a file with
+`question` and `answer` columns, run
+
+```sh
+giraffe import-dataset --file questions.csv --input-field question --expected-field answer --scorer choice
+```
+
+Try one and Answer correctness read the first nonblank line of the final
+answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B` and
+`B, because it is prime.` all select B. An explanation can follow on the
+next line. With B expected, `A, because B is wrong` fails as a wrong choice.
+A missing selection, `B or C` or a conflicting selection such as `B` followed
+by `Answer: C` fails with an explanation. Repeating the same letter on its
+own line is allowed. Detected refusals fail even at the output limit.
+Other replies cut off by that limit are unscored.
+
+The check recognizes explicit selections and can miss corrections in
+free-form prose. Use an AI evaluator to interpret explanations or accept
+several answers. The report keeps the expected letter with the question
+and shows the detected letter when response retention permits it. The
+summary may still show that letter if storage limits remove the response body.
+
 ### Replay saved prompts against vLLM
 
 Edit the endpoint and model in `examples/vllm.yaml` first, then save your prompts

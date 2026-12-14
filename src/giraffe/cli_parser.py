@@ -20,7 +20,7 @@ import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, RunConfig, RunReport
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -182,7 +182,7 @@ def parser() -> argparse.ArgumentParser:
     importer.add_argument("--file", required=True, type=Path)
     importer.add_argument("--input-field")
     importer.add_argument("--expected-field")
-    importer.add_argument("--scorer", choices=["judge", "exact"], default="judge")
+    importer.add_argument("--scorer", choices=DATASET_SCORERS, default="judge")
     trial = commands.add_parser("try-example", help="Run one dataset example against one target")
     trial.add_argument("--config", required=True, type=Path)
     trial.add_argument("--case", required=True, dest="fixture_id")

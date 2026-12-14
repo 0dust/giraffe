@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from giraffe.caps import MAX_DATASET_PREVIEW_ROWS
 
 from giraffe.models import (MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
-                            ConfigDraft, RequestPack, RunConfig)
+                            DATASET_SCORERS, ConfigDraft, RequestPack, RunConfig)
 from giraffe.request_pack import pack_warnings
 
 
@@ -45,11 +45,24 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
     def error(field, message, row=None):
         result["errors"].append({"row": row, "field": field, "message": message})
 
+    def set_pack(data, *, mapped=False):
+        try:
+            pack = RequestPack.model_validate(data)
+        except ValidationError as exc:
+            for item in exc.errors(include_input=False, include_context=False):
+                loc = item["loc"]
+                row = loc[1] + 1 if len(loc) > 1 and loc[0] == "cases" and isinstance(loc[1], int) else None
+                field = ".".join(map(str, loc[2:] if row else loc)) or "dataset"
+                error(expected_field if mapped and field == "expected" else field, item["msg"], row)
+            return
+        result["request_pack"] = pack.model_dump(mode="json")
+        result["warnings"] = pack_warnings(pack)
+
     try:
         if len(text.encode("utf-8")) > MAX_REQUEST_PACK_BYTES:
             raise ValueError("Dataset exceeds 1 MiB")
-        if scorer not in {"judge", "exact"}:
-            raise ValueError("Choose judge or exact scoring")
+        if scorer not in DATASET_SCORERS:
+            raise ValueError("Choose a scoring method from " + ", ".join(DATASET_SCORERS))
         if format == "json":
             parsed = json.loads(text.lstrip("\ufeff"), object_pairs_hook=_unique_object)
             # Reject non-finite numbers and lone surrogates before echoing raw
@@ -59,17 +72,9 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
             except (ValueError, UnicodeError) as exc:
                 raise ValueError("JSON must contain finite numbers and valid Unicode text") from exc
             if isinstance(parsed, dict):
-                try:
-                    pack = RequestPack.model_validate(parsed)
-                except ValidationError as exc:
-                    for item in exc.errors(include_input=False, include_context=False):
-                        loc = item["loc"]
-                        row = loc[1] + 1 if len(loc) > 1 and loc[0] == "cases" and isinstance(loc[1], int) else None
-                        field = ".".join(map(str, loc[2:] if row else loc)) or "dataset"
-                        error(field, item["msg"], row)
+                set_pack(parsed)
+                if result["errors"]:
                     return result
-                result["request_pack"] = pack.model_dump(mode="json")
-                result["warnings"] = pack_warnings(pack)
                 result["preview_rows"] = result["request_pack"]["cases"][:MAX_DATASET_PREVIEW_ROWS]
                 return result
             if not isinstance(parsed, list):
@@ -122,9 +127,7 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
                               "messages": [{"role": "user", "content": row[input_field]}],
                               "scorer": scorer, "expected": row[expected_field]})
         if not result["errors"]:
-            pack = RequestPack(version=1, cases=cases)
-            result["request_pack"] = pack.model_dump(mode="json")
-            result["warnings"] = pack_warnings(pack)
+            set_pack({"version": 1, "cases": cases}, mapped=True)
     except (ValueError, UnicodeError, csv.Error, RecursionError) as exc:
         message = "Invalid JSON; check the file syntax" if isinstance(exc, json.JSONDecodeError) else str(exc)
         error("dataset", message)
