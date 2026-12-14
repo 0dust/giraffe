@@ -779,6 +779,12 @@ class _Run:
             return self.endpoint_abort_reasons.get(target)
         return self.stop_cause_reason(target) if self.stop_cause is not None else None
 
+    def halt_kind(self, target: str) -> str:
+        """Read the target's stop kind, giving its own endpoint abort precedence."""
+        if self.endpoint_health[target]["abort_reason"]:
+            return states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
+        return self.stop_cause.kind if self.stop_cause is not None else "none"
+
     def refusal_reason(self, target: str):
         """The reason form of ``not allowed(target)``, read after ``allowed()`` (which latches the budget stop)."""
         halt = self.halt_reason(target)

@@ -86,6 +86,22 @@ follow-up uses `followup_failed` with the simulated user ID. Measurement-only
 runs use `missing_acceptance_limit`. Missing acceptance evidence uses
 `multi_user_evidence_incomplete`.
 
+Load reports the reason for the leading cause of its verdict first, then the
+remaining causes shown under Details. Reasons with identical codes and parameters
+appear once. A blocked condition can lead with `context_exceeded` and the known
+context window in tokens, or `internal_error` when execution failed. Inconclusive
+conditions can report `load_not_delivered` with the delivery cause, the highest
+requested level, and the highest evidenced overlap in that cause group. Each
+maximum is computed independently. Other inconclusive reasons include
+`incomplete_delivery` with counts of scheduled work that was never sent and
+`interference_comparison` with the missing comparison prerequisite. An established
+slowdown over the configured limit uses `interference_slowdown_exceeded`. If
+client scheduling delay overlaps that slowdown, the condition is inconclusive
+with `client_delayed`. Per-condition and per-shape evidence remains in
+`metrics.points`. For Load, a `run_stopped` reason with `stop_kind` set to
+`endpoints_unresponsive` can describe an abort of that target while other targets
+continue.
+
 ## Baseline comparability
 
 `report.json` exposes `baseline.targets[].comparability` and the worst target verdict

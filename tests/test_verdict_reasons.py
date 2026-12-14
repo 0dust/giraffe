@@ -112,16 +112,72 @@ def test_runtime_gate_rejects_each_rule(check, problem, monkeypatch, caplog):
 
 
 def test_runtime_gate_requires_reasons_only_for_labelled_checks():
-    unlabelled = _check("fail", check_id="load")
-    assert "load" not in rc.LABELLED_CHECKS
+    unlabelled = _check("fail", check_id="scale_down")
+    assert "scale_down" not in rc.LABELLED_CHECKS
     rc.check_reasons(unlabelled)
     with pytest.raises(AssertionError, match="no reason"):
         rc.check_reasons(unlabelled, labelled=True)
     # Reasons present on an unlabelled check are still checked.
     with pytest.raises(AssertionError, match="does not allow status"):
-        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="load"))
+        rc.check_reasons(_check("fail", [rc.reason("not_dispatched")], check_id="scale_down"))
     rc.check_reasons(_check("fail", [rc.reason("endpoint_unavailable", error_classes=["ConnectError"]),
-                                     rc.reason("not_dispatched")], check_id="load"))
+                                     rc.reason("not_dispatched")], check_id="scale_down"))
+
+
+@pytest.mark.parametrize("reason", [
+    rc.reason("cancelled"), rc.reason("client_delayed"), rc.reason("missing_acceptance_limit"),
+    rc.reason("missing_judgments"), rc.reason("missing_timing"), rc.reason("too_few_samples"),
+])
+def test_inconclusive_load_reason_cannot_lead_a_blocked_result(reason):
+    blocked = _check("blocked", [reason], check_id="load")
+    with pytest.raises(rc.ReasonViolation, match="does not allow status 'blocked'"):
+        rc.check_reasons(blocked)
+    blocked.reasons = rc.lead(rc.reason("internal_error"), blocked.reasons)
+    rc.check_reasons(blocked)
+
+
+@pytest.mark.parametrize(("report_usage", "drop_reasons"), [
+    pytest.param(True, False, id="pass"),
+    pytest.param(False, False, id="missing-timing"),
+    pytest.param(False, True, id="reason-removed"),
+])
+def test_live_load_reason_guard(monkeypatch, local_tokenizer, report_usage, drop_reasons):
+    from giraffe import load_test, runner
+    from tests.test_runner import FakeClient, check, load_config, load_group
+    from tests.virtual_clock import run_virtual
+
+    class LoadClient(FakeClient):
+        async def execute(self, spec, **kwargs):
+            record = await super().execute(spec, **kwargs)
+            if not report_usage:
+                record.output_tokens = None
+            return record
+
+    monkeypatch.setattr(runner, "LLMClient", LoadClient)
+    config = load_config(rate=4, duration=1, criteria={"min_generation_tokens_per_second": 1})
+    if drop_reasons:
+        evaluate = load_test.result
+
+        def omit_reasons(*args, **kwargs):
+            result = evaluate(*args, **kwargs)
+            assert result.status == "inconclusive"
+            assert_reasons(result, "missing_timing", sentence="required timing measurements missing")
+            return result.model_copy(update={"reasons": []})
+
+        monkeypatch.setattr(load_test, "result", omit_reasons)
+        with pytest.raises(rc.ReasonViolation, match=r"service/load \(inconclusive\): a non-pass check has no reason"):
+            run_virtual(monkeypatch, runner.run_suite(config))
+        return
+
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    result = check(report, "load")
+    if report_usage:
+        assert result.status == "pass"
+        assert "reasons" not in result.model_dump(mode="json")
+    else:
+        assert result.status == "inconclusive"
+        assert load_group(report)["missing_timing"]
+        assert_reasons(result, "missing_timing", sentence="required timing measurements missing")
 
 
 def test_run_rejects_a_missing_reason_from_the_multi_user_evaluator(monkeypatch, local_tokenizer):
@@ -190,6 +246,7 @@ VERDICT_FUNCTIONS = [
     ("workloads.py", "_prefix_reuse", None, "reason"),
     ("workloads.py", "results", None, "reason"),
     ("multi_user.py", "result", None, "reasons"),
+    ("load_test.py", "result", None, "reasons"),
     ("interaction_evaluation.py", "_evaluate_consistency", None, "reason"),
     ("interaction_evaluation.py", "_evaluate_sessions", None, "reason"),
     ("interaction_evaluation.py", "_evaluate_tools", None, "reason"),
@@ -219,14 +276,17 @@ RETURN_POSITIONS = {
     "_workload_limits": (0, 2),
     "_verdict": (0, 2),
 }
-# Non-literal status writes, keyed by function and the status expression's source text.
+# Non-literal status writes, keyed by function (or module:function) and the status expression's source text.
 # Exempt only from the literal rule: each must still pair reasons.
 NON_LITERAL_STATUSES = {
     ("compare_baseline", "status"): "the baseline ladder's local; every branch sets baseline_reasons",
     ("checks_with_baseline_notes", "states.CHECK_BLOCKED"): "the blocked constant",
     ("_checks", "status"): "the ladder's local, passed to CheckResult with why",
     ("results", "status"): "workload verdict returned by evaluate_workload",
-    ("result", "status"): "multi-user verdict returned by _verdict",
+    ("multi_user.py:result", "status"): "multi-user verdict returned by _verdict",
+    ("load_test.py:result", "aggregate([p['status'] for p in points])"):
+        "the aggregate of the condition statuses; _result_text returns reasons for its deciding conditions",
+    ("load_test.py:result", "status"): "the aggregate, passed to CheckResult with reasons",
     ("_evaluate_consistency", "probability_status"): "the logprob comparison returns this verdict with its reason",
     ("_workload_limits", "verdict"): "the workload's verdict and reason are unpacked together",
     ("evaluate_workload", "prefix"): "the prefix verdict and reason are unpacked together",
@@ -434,7 +494,9 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
 
         def judge(node, value, paired):
             kind = _status_kind(value)
-            key = (name, ast.unparse(value))
+            expression = ast.unparse(value)
+            qualified = (f"{module}:{name}", expression)
+            key = qualified if qualified in non_literal else (name, expression)
             if key in not_verdicts:
                 used.add(key)
                 return
@@ -538,7 +600,7 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                         break
     names = {fn for mod, fn, _, _ in functions if mod == module}
     for key in set(non_literal) | set(not_verdicts):
-        if key[0] in names and key not in used:
+        if any(key[0] in {name, f"{module}:{name}"} for name in names) and key not in used:
             problems.append(f"{module}: listed status {key} no longer exists")
     for key in allowed:
         if key[0] in names and key not in allowed_used:
@@ -707,6 +769,8 @@ def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
      "_evaluate_sessions writes status \"'inconclusive'\" without reasons"),
     ("workloads.py", "results", "status, summary, reason, metrics = evaluate_workload(",
      "status, summary, _, metrics = evaluate_workload(", "results discards evaluate_workload's reasons"),
+    ("load_test.py", "result", "reasons=reasons,", "reasons=[],",
+     "result writes status 'status' without reasons"),
 ])
 def test_pairing_gate_fails_when_a_real_evaluator_loses_its_reason(module, function, old, new, problem):
     source = (SRC / module).read_text(encoding="utf-8")
@@ -819,6 +883,77 @@ def test_every_mapping_table_maps_to_registered_codes_with_declared_params():
             code, fixed = (value, {}) if isinstance(value, str) else value
             spec = rc.VERDICT_REASONS[code]
             assert set(fixed) <= set(spec.required) | set(spec.optional)
+
+
+def _load_condition_verdicts(source):
+    """Status/code pairs, with the parameter names supplied by each group verdict."""
+    from giraffe.concurrent_load import window_cause
+
+    functions = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
+    for call in _scoped_nodes(functions["_score_group"], None):
+        if not (isinstance(call, ast.Call) and ast.unparse(call.func) == "result"):
+            continue
+        status, code = call.args[:2]
+        assert isinstance(status, ast.Constant), ast.unparse(call)
+        if status.value == "pass":
+            continue
+        if isinstance(code, ast.Constant):
+            yield status.value, code.value, {keyword.arg for keyword in call.keywords}
+        else:
+            assert isinstance(code, ast.Call) and ast.unparse(code.func) == "window_cause", ast.unparse(call)
+            for stop in (states.STOP_REQUEST_BUDGET, states.STOP_MAX_DURATION, states.STOP_ERROR_THRESHOLD):
+                yield status.value, window_cause(stop), None
+
+    owner = functions["_calculate_point"]
+    suites = _suites(owner)
+    for statement in _scoped_nodes(owner, None):
+        for name, code in _writes(statement):
+            if not isinstance(name, ast.Name) or name.id != "code" or _empty(code):
+                continue
+            if isinstance(code, ast.Constant):
+                [status] = [value.value for sibling in suites[id(statement)] for target, value in _writes(sibling)
+                            if isinstance(target, ast.Name) and target.id == "status" and isinstance(value, ast.Constant)]
+                yield status, code.value, None
+            else:
+                # Group decisions are covered above. The fallback labels an inconclusive comparison.
+                code = statement.value if code is None else code
+                assert isinstance(code, ast.Call) and ast.unparse(code.func) == "next", ast.unparse(statement)
+                yield "inconclusive", ast.literal_eval(code.args[1].elts[0]), None
+
+
+def _load_condition_reason_problems(source):
+    problems = set()
+    # These reasons get their required parameters from the target or point, outside the scorer.
+    group_independent = {"context_exceeded", "load_not_delivered"}
+    for status, code, params in _load_condition_verdicts(source):
+        mapped = rc.LOAD_POINT_REASONS.get(code)
+        reason_code = mapped[0] if isinstance(mapped, tuple) else mapped
+        spec = rc.VERDICT_REASONS.get(reason_code)
+        if spec is None or status not in spec.statuses:
+            problems.add(f"{status} Load condition {code!r} has no matching verdict reason")
+        elif params is not None and code not in group_independent:
+            if missing := set(spec.required) - params:
+                problems.add(f"Load group {code!r} lacks required reason params {sorted(missing)}")
+    return sorted(problems)
+
+
+def test_every_nonpass_load_condition_code_maps_to_a_reason_that_allows_its_status():
+    source = (SRC / "load_test.py").read_text(encoding="utf-8")
+    assert _load_condition_reason_problems(source) == []
+
+
+@pytest.mark.parametrize(("original", "replacement", "problem"), [
+    ('"fail", "calibration_failed",', '"fail", "unknown_calibration",',
+     "fail Load condition 'unknown_calibration' has no matching verdict reason"),
+    ('code = "interference_slowdown"', 'code = "missing_timing"',
+     "fail Load condition 'missing_timing' has no matching verdict reason"),
+    ('            count=sum(count == 0 for count in group["case_coverage"].values()),\n', '',
+     "Load group 'missing_case_coverage' lacks required reason params ['count']"),
+])
+def test_load_condition_code_gate_rejects_invalid_branch_reasons(original, replacement, problem):
+    source = (SRC / "load_test.py").read_text(encoding="utf-8")
+    assert source.count(original) == 1
+    assert _load_condition_reason_problems(source.replace(original, replacement)) == [problem]
 
 
 @pytest.mark.parametrize(("source", "problem"), [
@@ -1015,6 +1150,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "logprob_consistency_failed", "logprob_comparison_incomplete", "tool_fixture_failed",
         "tool_evaluation_unverified", "tool_coverage_incomplete", "user_criteria_failed", "delivery_fairness_failed",
         "noisy_neighbor_interference_failed", "multi_user_evidence_incomplete",
+        # Load.
+        "load_not_delivered", "context_exceeded", "calibration_failed", "incomplete_delivery", "input_not_calibrated",
+        "missing_case_coverage", "cached_input", "insufficient_coverage", "input_not_verified",
+        "interference_comparison", "interference_slowdown_exceeded",
     ])
     assert snapshot["unmapped_cause"][0] == ["blocked", "fail", "inconclusive", "skipped"]
     assert snapshot["client_setup_failed"] == [["blocked"], {"setup_cause": "str"}, {}, {"setup_cause": [
@@ -1046,7 +1185,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["baseline_partially_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "missing_checks": "models.CHECK_NAMES"}
     assert snapshot["baseline_check_not_covered"][3] == {"missing_checks": "models.CHECK_NAMES"}
-    assert snapshot["client_delayed"] == [["inconclusive"], {}, {"violations": "int", "phase": "str"}, {
+    assert snapshot["client_delayed"] == [["inconclusive"], {}, {
+        "violations": "int", "phase": "str", "slowdown": "float", "max_slowdown": "float"}, {
         "phase": ["continuity", "drain_window", "post_removal", "recovery"]}]
     assert snapshot["usage_missing"] == [["inconclusive"], {"count": "int"}, {}, {}]
     for code in ("gpu_clock_history_unknown", "gpu_telemetry_malformed", "gpu_no_successful_scrape",
@@ -1103,10 +1243,33 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                   "probe_timing": ("timing_limit_exceeded", {"phase": "recovery"})},
         "ANSWER_PROBLEM_REASONS": {"request_errors": "requests_failed",
                                    "timing_exceeded": "timing_limit_exceeded"},
+        "LOAD_POINT_REASONS": {
+            "budget_limited": "budget_limited", "time_limited": "time_limited", "run_stopped": "run_stopped",
+            "client_delay": "client_delayed", "incomplete_delivery": "incomplete_delivery", "cancelled": "cancelled",
+            "input_not_calibrated": "input_not_calibrated", "insufficient_responses": "too_few_samples",
+            "missing_judgments": "missing_judgments", "load_not_delivered": "load_not_delivered",
+            "not_dispatched": "not_dispatched", "internal_error": "internal_error",
+            "missing_case_coverage": "missing_case_coverage", "missing_timing": "missing_timing",
+            "cached_input": "cached_input", "insufficient_coverage": "insufficient_coverage",
+            "input_not_verified": "input_not_verified", "measure_only": "missing_acceptance_limit",
+            "comparison": "interference_comparison",
+            "incomparable_short_work": ("interference_comparison", {"causes": ["work_mismatch"]}),
+            "interference_slowdown": "interference_slowdown_exceeded", "context_exceeded": "context_exceeded",
+            "calibration_failed": "calibration_failed", "error_rate": "error_rate_exceeded",
+            "output_cap": "output_cap_exceeded", "correctness": "correctness_below_limit",
+            "timing": "timing_limit_exceeded",
+        },
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu",
-                                            "prefix", "sessions", "consistency", "tools", "multi_user"})
+                                            "prefix", "sessions", "consistency", "tools", "multi_user", "load"})
+    assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
+    assert snapshot["calibration_failed"] == [["fail"], {}, {}, {}]
+    assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
+    for code in ("load_not_delivered", "incomplete_delivery", "input_not_calibrated", "missing_case_coverage",
+                 "cached_input", "insufficient_coverage", "input_not_verified", "interference_comparison"):
+        assert snapshot[code][0] == ["inconclusive"], code
+    assert snapshot["missing_case_coverage"] == [["inconclusive"], {"count": "int"}, {}, {}]
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES

@@ -37,7 +37,10 @@ def summary(monkeypatch, *, causes, pattern="constant", budget=3, targets=1, rea
         points.append(point)
     run.observations[config.targets[0].name]["load_test"] = {"points": points}
     # Result aggregation must preserve the executor's complete condition records.
-    monkeypatch.setattr(load_test, "assess_point", lambda *args: None)
+    params = {"missing_case_coverage": {"count": 1},
+              "incomplete_delivery": {"not_sent": 2, "local_drops": 2, "late_arrivals": 0, "not_offered": 0}}
+    monkeypatch.setattr(load_test, "_assess_point", lambda _run, _target, _settings, point, _rows:
+                        params.get(point["reason_code"], {}))
     monkeypatch.setattr(load_test, "publish_point", lambda *args: None)
     return load_test.result(run, config.targets[0]), run
 
@@ -176,7 +179,7 @@ def test_default_twelve_duration_conditions_never_advertise_a_request_minimum(mo
         point.update(status='inconclusive', reason_code='budget_limited',
                      reason='Request budget reached', groups=[])
     run.observations['local']['load_test'] = {'points': points}
-    monkeypatch.setattr(load_test, 'assess_point', lambda *args: None)
+    monkeypatch.setattr(load_test, '_assess_point', lambda *args: {})
     monkeypatch.setattr(load_test, 'publish_point', lambda *args: None)
     check = load_test.result(run, config.targets[0])
     assert check.summary.startswith('12 of 12 load conditions unfinished: request budget reached.')
