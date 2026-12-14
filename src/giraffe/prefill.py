@@ -4,7 +4,8 @@ Each length sends ``cold_repeats`` prompts with a fresh first line, then one
 byte-identical repeat of the last. A response becomes a cold or cache-hit sample
 only when the engine's own timing and cache counts support that condition
 (definition ``prefill-v1``). Classification is stored on each record when it
-arrives; results, comparisons and exports read it and never classify again.
+arrives. Results and comparisons verify the saved classifications against the
+recorded evidence.
 """
 
 from __future__ import annotations
@@ -390,13 +391,15 @@ def first_answer_rows(rows, condition, *, verified=False):
     """Answered requests of a condition with a client-observed first answer, whatever their engine timing.
 
     Cache counts that contradict the condition (another band, or sources that disagree) are left out: such a
-    response is not a cold or cache-hit first answer. ``verified`` keeps only responses whose cache counts confirm
-    the condition, the cohort a baseline compares; the display also keeps responses with no cache counts."""
+    response is not a cold or cache-hit first answer. Both cohorts require the saved cache band to agree with
+    the recorded counts. ``verified`` keeps only confirmed responses, while the display also keeps responses
+    with no cache counts."""
     allowed = (CONDITION_CACHE[condition],) if verified else (CONDITION_CACHE[condition], "unknown")
     return [r for r in rows if r.workload.get("planned_cache") == PLANNED_CACHE[condition]
             and request_outcome(r) == "ok" and r.first_output_ms is not None
             and r.first_output_ms >= 0 and math.isfinite(r.first_output_ms)
-            and r.workload.get("prefill_cache") in allowed]
+            and r.workload.get("prefill_cache") in allowed
+            and cache_state(r, None)[0] == r.workload["prefill_cache"]]
 
 
 def first_answer_text(condition: str, row: dict) -> str:
@@ -580,9 +583,13 @@ def result(run, target):
         "lengths": lengths, "latest_receipt": data.get("latest_receipt"),
     }}
     unfinished = "prefill" in run.unfinished[target.name]
+    missing = any(row["excluded"].get("not_sent") for length in lengths for row in length["conditions"].values())
+    summary = summary_text(lengths)
+    if missing and any(entry["exclusion"] == "context_rejected" for entry in entries.values()):
+        summary += " · The server rejected a prompt for context length before the check finished."
     if unfinished:
         metrics["reason_code"] = "unfinished"
     return CheckResult(id="prefill", title="Prompt processing speed", target=target.name,
-                       status="pass" if measured and not unfinished else "inconclusive",
-                       summary=summary_text(lengths), reasons=[rc.reason("unfinished")] if unfinished else [],
+                       status="pass" if measured and not missing and not unfinished else "inconclusive",
+                       summary=summary, reasons=[rc.reason("unfinished")] if unfinished else [],
                        metrics=metrics, required=False, evidence_ids=[r.id for r in records])

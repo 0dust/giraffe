@@ -1944,6 +1944,16 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
         return [record for record in run.requests if record.target == target and "prefill" in record.check_ids
                 and record.workload.get("prefill_length") == length and record.workload.get("planned_cache") == "unique"]
 
+    def cold_evidence_differs(condition, request_counts, qualified_count):
+        saved_ids, sample_count = condition.get("request_ids"), condition.get("n")
+        return (
+            not isinstance(saved_ids, list)
+            or any(not isinstance(request_id, str) for request_id in saved_ids)
+            or Counter(saved_ids) != request_counts or request_counts.total() != len(request_counts)
+            or type(sample_count) is not int or sample_count != qualified_count
+            or (condition.get("state") == states.PREFILL_MEASURED) != bool(qualified_count)
+        )
+
     def shapes(records):
         counts = Counter((r.fixture_id, r.input_chars, r.requested_max_tokens, r.stream) for r in records)
         return {shape: Fraction(count, len(records)) for shape, count in counts.items()}
@@ -1976,12 +1986,19 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
         return f"{window:,} tokens ({source})" if window else "not known"
 
     cold_repeats = [config.cold_repeats for config in settings]
+    definition = {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
+    rate_source = "llamacpp.timings"
+    expected_scope = PREFILL_SOURCES[rate_source]["scope"]
     observed_outcomes = (states.REQUEST_OUTCOME_ERRORS | {"ok", "budget_exhausted"})
     rows = []
     lengths = sorted(set().union(*(config.input_tokens for config in settings)))
     for length in lengths:
         scenario, label = f"prefill_cold_{length}", f"Cold · {length:,} tokens"
-        cohorts = unique(report, length), unique(baseline, length)
+        saved_records = unique(report, length), unique(baseline, length)
+        counts = [Counter(record.id for record in records) for records in saved_records]
+        # Repeated IDs cannot support additional outcomes, and the copies may conflict.
+        cohorts = [[record for record in records if ids[record.id] == 1]
+                   for records, ids in zip(saved_records, counts)]
         missing_summary = any(length not in entries for entries in length_entries)
         entries = [entries.get(length, {"conditions": {COLD: {}}}) for entries in length_entries]
         conditions = [entry["conditions"][COLD] for entry in entries]
@@ -1994,6 +2011,13 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
             rows.append(missing_evidence(scenario, label,
                                          "Saved results are missing or inconsistent for this planned length; rerun the check."))
         measured = [condition.get("state") == states.PREFILL_MEASURED for condition in conditions]
+        rates = [[(r, rate) for r in records if r.workload.get("prefill_condition") == COLD
+                  and (rate := prefill_rate(r)) is not None] for records in cohorts]
+        invalid_records = any(cold_evidence_differs(condition, ids, len(samples))
+                              for condition, ids, samples in zip(conditions, counts, rates))
+        evidence_reason = "Saved cold request IDs or sample counts do not match the request evidence; rerun the check."
+        if invalid_records and not invalid_summary:
+            rows.append(missing_evidence(scenario, label, evidence_reason))
         observed = [sum(rate_limited(r) or request_outcome(r) in observed_outcomes for r in cohort)
                     for cohort in cohorts]
 
@@ -2027,11 +2051,13 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 same_prompt = (chars is not None and {r.input_chars for r in cohorts[1]} == {chars}
                                and all(entries[0].get(key) is not None and entries[0][key] == entries[1].get(key)
                                        for key in ("tokenizer", "token_count_scope", "local_input_tokens")))
-                measured_size = conditions[1].get("input_tokens_median")
+                measured_size = (statistics.median(r.input_tokens for r, _ in rates[1]) if rates[1] else None)
                 if not same_prompt:
                     reason += " Prompt size or tokenizer evidence differs or is missing."
-                elif type(measured_size) not in (int, float) or not math.isfinite(measured_size) or measured_size <= 0:
-                    reason += " The baseline has no engine input count."
+                elif (invalid_records or definitions[1] != definition
+                      or conditions[1].get("source") != rate_source or conditions[1].get("scope") != expected_scope
+                      or measured_size is None or conditions[1].get("input_tokens_median") != measured_size):
+                    reason += " The saved baseline engine input count could not be verified."
                 elif measured_size + cap <= window:
                     reason += (f" The baseline's median of {measured_size:,} input tokens plus the "
                                f"{cap}-token output cap still fits the reported window.")
@@ -2047,13 +2073,18 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                            f"baseline {window_text(old_window, old_source)}.")
             return outcome_row("prefill_length_supported", "inconclusive", reason, cohorts[0], values, samples=observed)
 
+        if any(len(cohort) > planned for planned, cohort in zip(cold_repeats, cohorts)):
+            if not (invalid_records or invalid_summary):
+                rows.append(missing_evidence(scenario, label, "Saved requests exceed the planned prompt count; rerun the check."))
+            continue
+
         if all(cohorts) and shapes(cohorts[0]) != shapes(cohorts[1]):
             rows.append({"check": "prefill", "scenario": scenario, "scenario_label": label, "metric": "request_shapes",
                          "status": "inconclusive", "reason": shape_difference(shapes(cohorts[0]), shapes(cohorts[1])),
                          "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
                          "evidence_ids": [record.id for record in cohorts[0]]})
             continue
-        if not cohorts[0] and measured[1] and not invalid_summary:
+        if not cohorts[0] and measured[1] and not measured[0] and not invalid_summary:
             rows.append(coverage_row())
             continue
         if not all(cohorts):
@@ -2061,9 +2092,6 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                          "status": "inconclusive", "reason": "Missing or different request shapes or proportions.",
                          "current_samples": len(cohorts[0]), "baseline_samples": len(cohorts[1]),
                          "evidence_ids": [record.id for record in cohorts[0]]})
-            continue
-        if any(len(cohort) > planned for planned, cohort in zip(cold_repeats, cohorts)):
-            rows.append(missing_evidence(scenario, label, "Saved requests exceed the planned prompt count; rerun the check."))
             continue
         missing = [planned - count for planned, count in zip(cold_repeats, observed)]
         limited = [sum(map(rate_limited, cohort)) for cohort in cohorts]
@@ -2076,23 +2104,14 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
         if lost:
             rows.append(coverage_row())
 
-        definition = {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
         defined = [[r for r in cohort if r.workload.get("prefill_definition") == DEFINITION_ID]
                    for cohort in cohorts]
         definition_changed = (any(saved != definition for saved in definitions)
                               or any(len(records) != len(cohort) for records, cohort in zip(defined, cohorts))
                               or any(conditions[0].get(key) != conditions[1].get(key) for key in ("source", "scope", "state")))
-        source = "llamacpp.timings"
-        expected_scope = PREFILL_SOURCES[source]["scope"]
-        rates = [[(r, rate) for r in records if r.workload.get("prefill_condition") == COLD
-                  and (rate := prefill_rate(r)) is not None] for records in defined]
-        if any(samples and (condition.get("state") != states.PREFILL_MEASURED or condition.get("n") == 0)
-               for samples, condition in zip(rates, conditions)):
-            rows.append(missing_evidence(scenario, label, "Saved cold sample counts contradict the request evidence; rerun the check."))
-            continue
         invalid_rate = any(
             len(samples) != sum(r.workload.get("prefill_condition") == COLD for r in records)
-            or (samples and (condition.get("source") != source or condition.get("scope") != expected_scope))
+            or (samples and (condition.get("source") != rate_source or condition.get("scope") != expected_scope))
             for samples, records, condition in zip(rates, defined, conditions)
         )
         cold = [[record for record, _ in samples] for samples in rates]
@@ -2149,6 +2168,8 @@ def _compare_prefill(report, baseline, target, reasons, minimum, threshold, rate
                 warnings.append({"code": "prefill_rate_not_comparable",
                                  "message": "No comparable prefill rate at this length; this row does not count toward the comparison."})
             if metric != "error_rate":
+                if invalid_records:
+                    warnings.append({"code": "prefill_evidence_missing", "message": evidence_reason})
                 if definition_changed:
                     warnings.append({"code": "measurement_definition_changed", "message": (
                         "The prefill definition, source, scope or cold-sample availability differs between the runs.")})
@@ -2905,7 +2926,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                        "to record the current cancellation answer grading.")
         if not target_reasons:
             for check, scenario in sorted(group_keys):
-                if check == "gateway_policy":
+                if check in {"gateway_policy", "prefill"}:
                     continue
                 if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
                     continue
@@ -3902,7 +3923,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                          "evidence_id": row["_evidence_id"]}
             changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
             severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
-            empty = display["baseline"] == display["current"] == "Not recorded"
+            empty = metric != "prefill_evidence_missing" and display["baseline"] == display["current"] == "Not recorded"
             # Prefill rate is that check's headline: shown even when it did not move.
             priority = (display["verdict"] == "Observed result", empty, severity,
                         not changed and metric != "prefill_tokens_per_second",

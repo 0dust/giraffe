@@ -24,7 +24,7 @@ from giraffe.reporting import comparison_summary, comparison_target_for_display,
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.stop_cause import stop_kind_of, stopping_fields
-from giraffe.summary_model import headline_detail, response_warning_summary, run_headline
+from giraffe.summary_model import headline_detail, prefill_for_display, response_warning_summary, run_headline
 from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnreadableError, is_link,
                              journal_intact, open_run_file, read_metadata, report_facts,
                              run_recovery as storage_run_recovery, run_size)
@@ -158,6 +158,9 @@ def api_report(report: RunReport) -> dict:
     result = report.model_dump(mode="json", exclude={"requests"})
     if (baseline := result.get("baseline")) and baseline.get("targets"):
         baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+    for check in result["checks"]:
+        if check["id"] == "prefill" and (prefill := check["metrics"].get("prefill")):
+            check["metrics"]["prefill"], check["summary"] = prefill_for_display(prefill, check["summary"])
     targets = result["observations"].get("targets")
     if isinstance(targets, dict):
         for observation in targets.values():

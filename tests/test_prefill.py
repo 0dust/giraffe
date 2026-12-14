@@ -407,9 +407,11 @@ def test_every_long_prompt_timing_out_fails_the_baseline(monkeypatch):
         if record.workload.get("prefill_length") == 2048:
             current.requests[index] = reclassify(record, status="timeout", first_output_ms=None, prefill=None,
                                                  cached_prompt_tokens=None, input_tokens=None)
+    restate(current, 2048)
     result = compare_baseline(current, baseline)
     row = prefill_rows(result)
-    assert row[("prefill_cold_2048", "prefill_tokens_per_second")]["status"] == "inconclusive"
+    assert row[("prefill_cold_2048", "prefill_length_supported")]["status"] == "inconclusive"
+    assert ("prefill_cold_2048", "prefill_tokens_per_second") not in row
     errors = row[("prefill_cold_2048", "error_rate")]
     assert errors["status"] == "fail" and "prefill_rate_not_comparable" not in {w["code"] for w in errors["warnings"]}
     assert result.baseline["status"] == "fail" and result.overall == "fail"
@@ -425,6 +427,7 @@ def test_failed_cold_prompts_with_defaults_fail_the_error_rate(monkeypatch, upda
     baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 5})] * 2)
     for index in [i for i, r in enumerate(current.requests) if r.scenario == "prefill_cold_1024"][:3]:
         current.requests[index] = reclassify(current.requests[index], **update)
+    restate(current, 1024)
     result = compare_baseline(current, baseline)
     row = prefill_rows(result)
     assert row[("prefill_cold_1024", "prefill_tokens_per_second")]["status"] == "inconclusive"
@@ -565,6 +568,7 @@ def test_cached_responses_never_enter_the_cold_first_answer(monkeypatch, variant
             cached = report is baseline and position < 15
             report.requests[index] = reclassify(record, first_output_ms=5.5 if cached else 105.5,
                                                 **(CACHED_ANSWERS[variant](record) if cached else {}))
+        restate(report, 1024)
     contaminated = [r for r in baseline.requests if r.scenario == "prefill_cold_1024" and r.first_output_ms == 5.5]
     assert len(contaminated) == 15 and {r.workload["prefill_cache"] for r in contaminated} == (
         {"conflicting"} if variant == "conflicting" else {"cached"})
@@ -583,6 +587,25 @@ def test_cached_responses_never_enter_the_cold_first_answer(monkeypatch, variant
     assert (shown["first_output_median_ms"], shown["first_output_n"], shown["first_output_verified_n"]) == (105.5, 5, 5)
 
 
+def test_saved_cache_contradiction_withholds_only_the_first_answer_comparison(monkeypatch):
+    baseline, current = runs(monkeypatch, plan(), plan())
+    payload = json.loads(current.model_dump_json())
+    for request in payload["requests"]:
+        if request["scenario"] == "prefill_cold_1024":
+            assert request["input_tokens"] == 1054
+            assert request["workload"]["prefill_cache"] == "uncached"
+            request.update(cached_prompt_tokens=800, first_output_ms=500.0)
+    restored = type(current).model_validate_json(json.dumps(payload))
+
+    compared = compare_baseline(restored, baseline)
+    row = prefill_rows(compared)
+    rate = row[("prefill_cold_1024", "prefill_tokens_per_second")]
+    first = row[("prefill_cold_1024", "first_output_ms")]
+    assert (rate["status"], rate["current_samples"]) == ("pass", 3)
+    assert (first["status"], first["current_samples"]) == ("inconclusive", 0)
+    assert compared.baseline["status"] != "fail"
+
+
 def test_the_compared_first_answer_cohort_feeds_its_quality_evidence_and_input_work(monkeypatch):
     baseline, current = runs(monkeypatch, *[plan(settings={"input_tokens": [1024], "cold_repeats": 13})] * 2)
     cold = [i for i, r in enumerate(current.requests) if r.scenario == "prefill_cold_1024"]
@@ -592,6 +615,7 @@ def test_the_compared_first_answer_cohort_feeds_its_quality_evidence_and_input_w
             current.requests[index] = reclassify(record, **CACHED_ANSWERS["usage_cached"](record))
         elif position < 8:  # confirmed cold, but the engine counted 200 more input tokens than its timings
             current.requests[index] = reclassify(record, input_tokens=1254)
+    restate(current, 1024)
     compared = [r for r in current.requests if r.scenario == "prefill_cold_1024"][1:]
     assert {r.workload["prefill_cache"] for r in compared} == {"uncached"}
     target = compare_baseline(current, baseline).baseline["targets"][0]
@@ -1111,6 +1135,7 @@ def test_partial_timing_frames_keep_a_first_answer_regression_failing(monkeypatc
             partial = record.prefill.model_copy(update={"processed_tokens": 800, "cached_tokens": None})
             current.requests[index] = reclassify(record, first_output_ms=50.5,
                                                  **({"prefill": partial} if record.workload["order"] < 3 else {}))
+    restate(current, 1024)
     row = {r["metric"]: r for r in compare_baseline(current, baseline).baseline["targets"][0]["comparisons"]
            if r["scenario"] == "prefill_cold_1024"}
     assert row["prefill_tokens_per_second"]["status"] == "pass"
@@ -1208,6 +1233,7 @@ def test_a_missing_timing_frame_keeps_the_first_answer_comparable(monkeypatch):
         current.requests[index] = reclassify(current.requests[index], first_output_ms=50.5,
                                              **({"prefill": None} if position == 0 else {}))
     assert current.requests[cold[0]].workload["prefill_cache"] == "uncached"
+    restate(current, 1024)
     row = {r["metric"]: r for r in compare_baseline(current, baseline).baseline["targets"][0]["comparisons"]
            if r["scenario"] == "prefill_cold_1024"}
     assert row["prefill_tokens_per_second"]["status"] == "pass"
@@ -1218,6 +1244,7 @@ def test_missing_usage_counts_leave_work_unverified_not_changed(monkeypatch):
     baseline, current = runs(monkeypatch, plan(), plan())
     index = next(i for i, r in enumerate(current.requests) if r.scenario == "prefill_cold_1024")
     current.requests[index] = reclassify(current.requests[index], input_tokens=None, cached_prompt_tokens=None)
+    restate(current, 1024)
     row = {r["metric"]: r for r in compare_baseline(current, baseline).baseline["targets"][0]["comparisons"]
            if r["scenario"] == "prefill_cold_1024"}
     codes = {w["code"] for w in row["first_output_ms"]["warnings"]}

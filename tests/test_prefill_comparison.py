@@ -5,7 +5,8 @@ import pytest
 from giraffe.reporting import compare_baseline, comparison_summary
 from giraffe.runner import run_suite
 from tests.sim_endpoint import SimEndpoint
-from tests.test_prefill import LLAMACPP, check, config, fail_cold, lengths, plan, prefill_rows, reclassify, restate, runs
+from tests.test_prefill import (LLAMACPP, check, config, drop_length, fail_cold, lengths, plan, prefill_rows,
+                                reclassify, restate, runs)
 from tests.virtual_clock import run_virtual
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -122,7 +123,6 @@ def test_client_timing_version_change_keeps_twenty_engine_rate_samples_comparabl
     assert "observed_change" not in first
 
 
-
 @pytest.mark.parametrize("changed", ["baseline", "both"])
 def test_missing_configured_length_cannot_be_hidden_by_passing_sibling(monkeypatch, changed):
     baseline, current = runs(monkeypatch, plan(), plan())
@@ -134,6 +134,7 @@ def test_missing_configured_length_cannot_be_hidden_by_passing_sibling(monkeypat
     assert rows["prefill_cold_1024", "prefill_tokens_per_second"]["status"] == "pass"
     assert rows["prefill_cold_2048", "prefill_evidence_missing"]["status"] == "inconclusive"
     assert result.baseline["status"] == "inconclusive"
+    assert comparison_summary(result)["rows"][0]["metric"] == "prefill_evidence_missing"
 
     if changed == "baseline":
         fail_cold(current, 2048, 3, "timeout")
@@ -143,7 +144,6 @@ def test_missing_configured_length_cannot_be_hidden_by_passing_sibling(monkeypat
         assert result.baseline["status"] == "fail"
 
 
-
 def test_malformed_optional_prefill_does_not_block_comparable_first_answer(monkeypatch):
     baseline, current = runs(monkeypatch, *[plan(checks=["prefill", "first_output"], samples=5)] * 2)
     check(baseline, "prefill").metrics["prefill"]["lengths"].pop()
@@ -151,7 +151,6 @@ def test_malformed_optional_prefill_does_not_block_comparable_first_answer(monke
     result = compare_baseline(current, baseline)
     assert prefill_rows(result)["prefill_cold_2048", "prefill_evidence_missing"]["status"] == "inconclusive"
     assert result.baseline["status"] == "pass"
-
 
 
 @pytest.mark.parametrize("state", [None, "unavailable"])
@@ -165,4 +164,112 @@ def test_missing_or_contradictory_cold_state_withholds_a_planned_length(monkeypa
     rows = prefill_rows(result)
     assert rows["prefill_cold_1024", "prefill_tokens_per_second"]["status"] == "pass"
     assert rows["prefill_cold_2048", "prefill_evidence_missing"]["status"] == "inconclusive"
+    assert result.baseline["status"] == "inconclusive"
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_missing_saved_prefill_checks_do_not_compare_orphaned_requests(monkeypatch, mixed):
+    checks = ["prefill", "first_output"] if mixed else ["prefill"]
+    baseline, current = runs(monkeypatch, *[plan(checks=checks, samples=5)] * 2)
+    for report in (baseline, current):
+        report.checks.remove(check(report, "prefill"))
+    for record in current.requests:
+        if record.scenario.startswith("prefill"):
+            record.first_output_ms *= 10
+    assert any(r.scenario.startswith("prefill_cache_hit") for r in current.requests)
+
+    result = compare_baseline(reloaded(current), reloaded(baseline))
+    assert set(prefill_rows(result)) == {("prefill", "prefill_evidence_missing")}
+    assert result.baseline["status"] == ("pass" if mixed else "inconclusive")
+    if mixed:
+        assert any(row["check"] == "first_output" and row["metric"] == "first_output_ms" and row["status"] == "pass"
+                   for row in result.baseline["targets"][0]["comparisons"])
+
+
+def reloaded(report):
+    return type(report).model_validate_json(report.model_dump_json())
+
+
+@pytest.mark.parametrize("side", ["baseline", "current"])
+@pytest.mark.parametrize("damage", ["absent", "partial", "duplicate", "bad_count", "missing_count"])
+def test_missing_or_inconsistent_cold_requests_cannot_pass(monkeypatch, side, damage):
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 3})] * 2)
+    condition = "prefill_cold_2048"
+    report = baseline if side == "baseline" else current
+    cold = lengths(report)[2048]["conditions"]["cold"]
+    indexes = [i for i, record in enumerate(report.requests) if record.scenario == condition]
+    assert cold["n"] == len(indexes) == 5
+    assert prefill_rows(compare_baseline(current, baseline))[condition, "prefill_tokens_per_second"]["status"] == "pass"
+    if damage == "absent":
+        report.requests = [record for record in report.requests if record.scenario != condition]
+    elif damage == "partial":
+        report.requests.pop(indexes[0])
+    elif damage == "duplicate":
+        report.requests[indexes[0]] = report.requests[indexes[1]]
+    else:
+        cold["n"] = 555 if damage == "bad_count" else None
+
+    result = compare_baseline(reloaded(current), reloaded(baseline))
+    rows = prefill_rows(result)
+    assert rows["prefill_cold_1024", "prefill_tokens_per_second"]["status"] == "pass"
+    assert rows[condition, "prefill_evidence_missing"]["status"] == "inconclusive"
+    assert not any(row["status"] == "pass" for (scenario, _), row in rows.items() if scenario == condition)
+    assert result.baseline["status"] == "inconclusive"
+
+
+@pytest.mark.parametrize(("kind", "metric"), [
+    ("timeout", "prefill_server_failures"), ("http_503", "error_rate"),
+])
+def test_missing_saved_cold_request_keeps_independent_failure_evidence(monkeypatch, kind, metric):
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 4})] * 2)
+    baseline.requests.remove(next(r for r in baseline.requests if r.scenario == "prefill_cold_2048"))
+    fail_cold(current, 2048, 5, kind)
+
+    result = compare_baseline(reloaded(current), reloaded(baseline))
+    rows = prefill_rows(result)
+    assert rows["prefill_cold_2048", "prefill_evidence_missing"]["status"] == "inconclusive"
+    assert rows["prefill_cold_2048", metric]["status"] == "fail"
+    assert result.baseline["status"] == "fail"
+
+
+@pytest.mark.parametrize("damage", ["input_count", "timing"])
+def test_skipped_length_requires_qualified_baseline_window_evidence(monkeypatch, damage):
+    settings = {"input_tokens": [1024]}
+    width = 5 if damage == "input_count" else 4
+    baseline, current = runs(monkeypatch, *[plan(settings=settings, timings={**LLAMACPP, "chars_per_token": width})] * 2)
+    drop_length(current, 1024, "window_exceeded", "Prompt was skipped.", "reported")
+    lengths(current)[1024]["window"] = 900
+    lengths(baseline)[1024].update(window_source="reported", window=8192)
+    key = "prefill_cold_1024", "prefill_length_supported"
+    original = prefill_rows(compare_baseline(current, baseline))[key]
+    if damage == "input_count":
+        assert original["status"] == "inconclusive"
+        assert "still fits" in original["reason"]
+        lengths(baseline)[1024]["conditions"]["cold"]["input_tokens_median"] = 1054
+    else:
+        assert original["status"] == "fail"
+        for record in baseline.requests:
+            if record.scenario == "prefill_cold_1024":
+                record.prefill = None
+
+    result = compare_baseline(reloaded(current), reloaded(baseline))
+    row = prefill_rows(result)[key]
+    assert row["status"] == "inconclusive"
+    assert result.baseline["status"] == "inconclusive"
+
+
+def test_duplicate_saved_failure_cannot_establish_a_regression(monkeypatch):
+    baseline, current = runs(monkeypatch, *[plan(settings={"cold_repeats": 5}, limits={"min_samples": 4})] * 2)
+    condition = "prefill_cold_2048"
+    fail_cold(current, 2048, 1, "timeout")
+    baseline.requests[:] = [r for r in baseline.requests if r.scenario != condition
+                            or r.id == lengths(baseline)[2048]["conditions"]["cold"]["request_ids"][0]]
+    indexes = [i for i, record in enumerate(current.requests) if record.scenario == condition]
+    for index in indexes[1:]:
+        current.requests[index] = current.requests[indexes[0]]
+
+    result = compare_baseline(reloaded(current), reloaded(baseline))
+    rows = prefill_rows(result)
+    assert rows[condition, "prefill_evidence_missing"]["status"] == "inconclusive"
+    assert (condition, "prefill_server_failures") not in rows
     assert result.baseline["status"] == "inconclusive"

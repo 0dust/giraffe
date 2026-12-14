@@ -423,12 +423,12 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
         if aggregate := entry.get("aggregate"):
             value = (f"{number(aggregate['tokens_per_second'])} tok/s" if aggregate["state"] == states.PREFILL_MEASURED
                      else f"Unavailable · {aggregate['reason']}")
-            lines.append((0, f"Server-wide · {length:,} tokens: {value} · {sources[aggregate['source']]}; "
+            lines.append((0, f"Server-wide · {length:,} tokens: {value} · {sources.get(aggregate.get('source'), '—')}; "
                              "includes other traffic; never compared"))
     if receipt := data.get("latest_receipt"):
         value = (f"{number(receipt['tokens_per_second'])} tok/s" if receipt["state"] == states.PREFILL_MEASURED
                  else f"Unavailable · {receipt['reason']}")
-        lines.append((0, f"Latest request on the server: {value} · {sources[receipt['source']]}; "
+        lines.append((0, f"Latest request on the server: {value} · {sources.get(receipt.get('source'), '—')}; "
                          "not linked to these requests; never compared"))
     builds = f" · build {', '.join(data['builds'])}" if data.get("builds") else ""
     lines.append((0, f"Definition {data['definition']['id']} · Engine {data['engine_label']} "
@@ -553,7 +553,11 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     for row in comparison["rows"]:
         lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
                          f"({row['change']}); {row['verdict']}"))
-        if row["metric"] in OUTCOME_METRICS and row["status"] in {"fail", "inconclusive"} and row["reason"]:
+        prefill = row["check"] == "prefill"
+        if prefill and row["samples"]:
+            lines.append((1, row["samples"]))
+        if row["reason"] and ((prefill and row["status"] == "inconclusive")
+                              or (row["metric"] in OUTCOME_METRICS and row["status"] in {"fail", "inconclusive"})):
             lines.append((1, row["reason"]))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))

@@ -19,11 +19,38 @@ from .deployment import placement_visible, redact_url
 from .check_verdicts import caveat_text
 from .models import CHECK_NAMES, CheckResult, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
+from .prefill import PREFILL_SOURCES, summary_text as prefill_summary_text
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
     states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE, states.CHECK_SKIPPED, states.CHECK_PASS))}
 OPTIONAL_SCENARIOS = frozenset({states.PREPARATION_RUNTIME_METRICS_DISCOVERY, states.SETUP_PROBE_PERFORMANCE_EVIDENCE})
+
+
+def prefill_for_display(prefill: dict, summary: str = "") -> tuple[dict, str]:
+    """Withhold a saved prefill rate if its source cannot support the displayed scope."""
+    def measurement(row: dict, source: str, rate_key: str) -> dict:
+        if row.get("state") != states.PREFILL_MEASURED or (
+                row.get("source") == source and row.get("scope") == PREFILL_SOURCES[source]["scope"]):
+            return row
+        return {**row, "state": states.PREFILL_UNAVAILABLE, "source": None, rate_key: None,
+                "reason": "The saved prefill measurement source is missing or incompatible. Rerun the check."}
+
+    lengths = []
+    for entry in prefill.get("lengths", []):
+        conditions = {key: measurement(row, "llamacpp.timings", "median_tokens_per_second")
+                      for key, row in entry["conditions"].items()}
+        item = {**entry, "conditions": conditions}
+        if aggregate := entry.get("aggregate"):
+            item["aggregate"] = measurement(aggregate, "llamacpp.metrics", "tokens_per_second")
+        lengths.append(item)
+    result = {**prefill, "lengths": lengths}
+    if receipt := prefill.get("latest_receipt"):
+        result["latest_receipt"] = measurement(receipt, "mtplx.latest", "tokens_per_second")
+    if summary and lengths != prefill.get("lengths", []):
+        recorded = prefill_summary_text(prefill["lengths"])
+        summary = summary.replace(recorded, prefill_summary_text(lengths), 1)
+    return result, summary
 
 
 def detail_lines(text: str | None) -> list[tuple[bool, str]]:
@@ -408,10 +435,14 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
 
 
 def _check_lines(report: RunReport, targets: list[str]) -> list[CheckLine]:
-    rows = [CheckLine(check.target, check.id, check_name(check), check.status, " ".join(check.summary.split()), position,
-                      " ".join(note.split()), caveat_text(check.caveat),
-                      "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail)))
-            for position, (check, note) in enumerate(checks_with_baseline_notes(report))]
+    rows = []
+    for position, (check, note) in enumerate(checks_with_baseline_notes(report)):
+        summary = check.summary
+        if check.id == "prefill" and (prefill := check.metrics.get("prefill")):
+            _, summary = prefill_for_display(prefill, summary)
+        rows.append(CheckLine(check.target, check.id, check_name(check), check.status, " ".join(summary.split()),
+                              position, " ".join(note.split()), caveat_text(check.caveat),
+                              "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail))))
     return [row for target in targets for row in sorted(
         (row for row in rows if row.target == target), key=lambda row: ATTENTION_ORDER.get(row.status, 3))]
 
@@ -466,7 +497,8 @@ def _sections(report: RunReport) -> list[ExtraSection]:
         if check.id == "multi_user" and (users := check.metrics.get("multi_user")):
             sections.append(ExtraSection("multi_user", check.target, users))
         if check.id == "prefill" and (prefill := check.metrics.get("prefill")):
-            sections.append(ExtraSection("prefill", check.target, prefill))
+            projected, _ = prefill_for_display(prefill)
+            sections.append(ExtraSection("prefill", check.target, projected))
     if report.baseline:
         sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report),
                                                       "targets": report.baseline.get("targets", [])}))
