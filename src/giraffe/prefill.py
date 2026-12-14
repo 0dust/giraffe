@@ -1,17 +1,21 @@
 """Measure request-attributed prompt processing for unique prompts and exact repeats."""
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import secrets
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
 
+from pydantic import ValidationError
+
 from giraffe import reason_codes as rc, states
 from giraffe.load_observations import WINDOW_TOLERANCE_MS
-from giraffe.models import CheckResult, RequestRecord, RequestSpec, _check_config
+from giraffe.models import CheckResult, Prefill, RequestRecord, RequestSpec, _check_config
 from giraffe.request_measurements import prompt_work, qualified_first_output
 from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection
@@ -20,14 +24,24 @@ from giraffe.stats import median
 COLD, CACHE_HIT = "cold", "cache_hit"
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
 CONDITION_LABELS = {COLD: "Cold", CACHE_HIT: "Cache hit"}
-DEFINITION_ID = "prefill-v2"
+PLANNED_LABELS = {COLD: "Unique prompt", CACHE_HIT: "Exact repeat"}
+DEFINITION_ID = "prefill-v3"
 PREFILL_SOURCE = "llamacpp.timings"
 PREFILL_SCOPE = "per_request"
+# These llama.cpp revisions use the per-request prompt timing and token counts
+# qualified by this measurement definition.
+_QUALIFIED_BUILD_DIGESTS = {
+    fingerprint: hashlib.sha256(fingerprint.encode("ascii")).hexdigest()
+    for fingerprint in ("b12257-17701e48d", "b13269-467be7e23")
+}
 THRESHOLDS = {"cold_max_cached_fraction": .10, "cache_hit_min_cached_fraction": .50}
 INPUT_TOKEN_TOLERANCE = .1
 
 EXCLUSION_TEXT = {
     "no_engine_timing": "no request-attributed engine timing",
+    "no_engine_build": "no supported llama.cpp build reported",
+    "mixed_engine_builds": "different llama.cpp builds",
+    "cancelled": "cancelled after sending",
     "inconsistent_timing": "invalid or inconsistent engine timing",
     "partial_reuse": "cache reuse outside the condition",
     "failed": "request failed",
@@ -35,6 +49,24 @@ EXCLUSION_TEXT = {
     "window_exceeded": "exceeds the context window",
     "not_sent": "not sent",
 }
+
+
+def qualified_build_digest(fingerprint: str | None) -> str | None:
+    """Return private matching evidence for an exact supported build marker."""
+    return _QUALIFIED_BUILD_DIGESTS.get(fingerprint)
+
+
+def saved_settings(config: dict) -> Prefill | None:
+    """Validate the saved settings without filling in missing measurement parameters."""
+    if not isinstance(config, dict) or not isinstance(checks := config.get("checks"), list) or "prefill" not in checks:
+        return None
+    raw = config.get("prefill")
+    if not isinstance(raw, dict) or not {"input_tokens", "cold_repeats", "max_tokens"} <= raw.keys():
+        return None
+    try:
+        return Prefill.model_validate(raw)
+    except ValidationError:
+        return None
 
 
 def scenario(condition: str, length: int) -> str:
@@ -174,7 +206,8 @@ async def execute(run, target, client):
                 run.finish_condition(target.name, scenario(condition, length))
 
 
-def _cache_matches(planned, processed, cached):
+def cache_matches(planned, processed, cached):
+    """Classify validated token counts with a positive total against the planned condition."""
     fraction = cached / (processed + cached)
     if planned == "unique":
         return fraction <= THRESHOLDS["cold_max_cached_fraction"]
@@ -184,18 +217,27 @@ def _cache_matches(planned, processed, cached):
 def _rate_observation(record: RequestRecord) -> tuple[float | None, str | None]:
     if context_rejection(record):
         return None, "context_rejected"
-    if record.sent is not True or request_outcome(record) in {"not_dispatched", "intentional_stop", "cancelled"}:
+    if record.sent is not True:
         return None, "not_sent"
+    if record.status == states.REQUEST_CANCELLED:
+        return None, "cancelled"
     if record.status != states.REQUEST_COMPLETED or record.http_status != 200:
         return None, "failed"
     if record.prefill is None:
         return None, "no_engine_timing"
+    if record.check_ids != ["prefill"] or record.prefill_build_sha256 not in _QUALIFIED_BUILD_DIGESTS.values():
+        return None, "no_engine_build"
     counts = prompt_work(record, allow_budget_exhausted=True)
     duration, elapsed = record.prefill.duration_ms, record.elapsed_ms
     if (record.workload.get("prefill_definition") != DEFINITION_ID or counts is None
             or not math.isfinite(elapsed) or elapsed <= 0 or duration > elapsed + WINDOW_TOLERANCE_MS):
         return None, "inconsistent_timing"
-    if not _cache_matches(record.workload.get("planned_cache"), *counts):
+    # llama.cpp ends its prompt timer when it produces the first generated token.
+    if record.first_output_ms is not None and (
+        not qualified_first_output(record) or duration > record.first_output_ms + WINDOW_TOLERANCE_MS
+    ):
+        return None, "inconsistent_timing"
+    if not cache_matches(record.workload.get("planned_cache"), *counts):
         return None, "partial_reuse"
     rate = counts[0] * 1000 / duration
     if not math.isfinite(rate) or rate <= 0:
@@ -217,19 +259,20 @@ def _first_answer_cache(record):
     timing = record.prefill
     if timing is not None and timing.processed_tokens is not None and timing.cached_tokens is not None:
         counts = prompt_work(record)
-        matches = counts is not None and _cache_matches(planned, *counts)
+        matches = counts is not None and cache_matches(planned, *counts)
         return matches, matches
     total, cached = record.input_tokens, record.cached_prompt_tokens
     if cached is None:
         return True, False
     matches = type(total) is int and type(cached) is int and 0 <= cached <= total and total > 0
-    matches = matches and _cache_matches(planned, total - cached, cached)
+    matches = matches and cache_matches(planned, total - cached, cached)
     return matches, matches
 
 
 def _condition(rows, condition, planned, entry):
     rows = [record for record in rows if record.workload.get("planned_cache") == PLANNED_CACHE[condition]]
     samples, rates, first_answers = [], [], []
+    builds = set()
     verified = 0
     excluded: Counter[str] = Counter()
     for record in rows:
@@ -239,19 +282,26 @@ def _condition(rows, condition, planned, entry):
         else:
             rates.append(rate)
             samples.append(record.prefill)
+            builds.add(record.prefill_build_sha256)
         answer, confirmed = _first_answer_cache(record)
         if answer:
             first_answers.append(record.first_output_ms)
             verified += confirmed
 
+    if len(builds) > 1:
+        excluded["mixed_engine_builds"] = len(samples)
+        samples.clear()
+        rates.clear()
     if missing := planned - len(rows):
         code = "window_exceeded" if entry.get("exclusion") == "window_exceeded" else "not_sent"
         excluded[code] += missing
     counts = "; ".join(f"{EXCLUSION_TEXT[code]} in {count} of {planned}" for code, count in excluded.items())
     label = CONDITION_LABELS[condition]
     sent_description = "unique prompts" if condition == COLD else "exact repeats"
-    if first_answers and not (samples or verified):
-        label = f"{'Unique prompt' if condition == COLD else 'Exact repeat'} · cache unverified"
+    if not (samples or verified):
+        label = PLANNED_LABELS[condition]
+        if first_answers:
+            label += " · cache unverified"
     input_median = median(e.processed_tokens + e.cached_tokens for e in samples)
     requested = entry["requested_input_tokens"]
     notes = [f"Excluded: {counts}."] if samples and counts else []
@@ -275,6 +325,42 @@ def _condition(rows, condition, planned, entry):
         "reason": reason, "notes": notes,
         "request_ids": [record.id for record in rows],
     }
+
+
+def condition_summary_matches(
+    summary: dict, rows: Iterable[RequestRecord], *, condition: str, length: int, planned: int,
+    include_first_output: bool = False,
+) -> bool:
+    """Check saved aggregates and covered request IDs against the supplied records."""
+    if not isinstance(summary, dict):
+        return False
+    expected = _condition(rows, condition, planned, {"requested_input_tokens": length})
+    ids, saved_ids = expected["request_ids"], summary.get("request_ids")
+    if (len(ids) > planned or len(set(ids)) != len(ids) or not isinstance(saved_ids, list)
+            or len(saved_ids) != len(ids) or any(not isinstance(record_id, str) for record_id in saved_ids)
+            or Counter(saved_ids) != Counter(ids)):
+        return False
+    excluded = summary.get("excluded")
+    if (not isinstance(excluded, dict) or any(type(count) is not int for count in excluded.values())
+            or excluded != expected["excluded"]):
+        return False
+    fields = (
+        "state", "n", "planned", "source", "scope", "input_tokens_median", "processed_tokens_median",
+        "cached_tokens_median", "prompt_ms_median", "median_tokens_per_second",
+    )
+    if include_first_output:
+        fields += ("first_output_median_ms", "first_output_n", "first_output_verified_n", "label")
+    for field in fields:
+        if field not in summary:
+            return False
+        value, correct = summary[field], expected[field]
+        if field in {"n", "planned", "first_output_n", "first_output_verified_n"} and type(value) is not int:
+            return False
+        if isinstance(correct, (int, float)) and type(value) not in (int, float):
+            return False
+        if value != correct:
+            return False
+    return True
 
 
 def summary_text(lengths):
@@ -308,7 +394,7 @@ def result(run, target):
     metrics = {"prefill": {"definition": {"id": DEFINITION_ID, "thresholds": dict(THRESHOLDS)}, "lengths": lengths}}
     summary = summary_text(lengths)
     complete = all(
-        not row["excluded"].get("not_sent") and not row["excluded"].get("window_exceeded")
+        not (row["excluded"].keys() & {"not_sent", "window_exceeded", "cancelled"})
         for length in lengths for row in length["conditions"].values()
     )
     if context_rejected_at is not None and any(

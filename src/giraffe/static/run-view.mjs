@@ -503,6 +503,10 @@ export function isSetupCondition(condition) {
   return [condition.load_type,condition.kind,condition.phase,condition.cohort,p.cohort,p.phase].some(value=>/^(setup|preparation|priming|calibration|warmup|warm_up|warm-up)$/i.test(String(value || '')))
     || /^(?:warm|warmup|warm_up|warm-up|recovery_prime)$|^(?:setup|warmup|warm_up)(?:_|$)|(?:^|_)calibration(?:_|$)/.test(id);
 }
+function prefillScenarioName(id) {
+  const match=/^prefill_(cold|cache_hit)_(\d+)$/.exec(id);
+  return match?`${match[1]==='cold'?'Unique prompt':'Exact repeat'} · ${number(Number(match[2]))} tokens`:'';
+}
 export function conditionDisplayName(condition,summary) {
   const point=loadPointIdentity(condition.id || ''),p=condition.parameters || {};
   if(point?.shape)return loadShapeLabel(point.shape).replace(' → ',' / ').replace(/\/ ([A-Z])/,(_,letter)=>'/ '+letter.toLowerCase());
@@ -511,7 +515,7 @@ export function conditionDisplayName(condition,summary) {
   if(point?.type==='interference')return /\.baseline(?:\.|$)/.test(condition.id)?'Short answers alone':'Short answers with a long request';
   const input=condition.input || p.input_shape,output=condition.output || p.output_shape;
   if(input&&output)return `${human(input)} input / ${String(output).toLowerCase()} output`;
-  const name=summary.name || condition.label || phaseName(condition.id);
+  const name=prefillScenarioName(condition.id) || summary.name || condition.label || phaseName(condition.id);
   return name.replace(/\s*[·→]?\s*(?:at )?[\d,]+ (?:at once|concurrent requests?)$/i,'').replace(/\s*·\s*$/,'');
 }
 export const phaseNames={"gateway_access":"Gateway access policy","scale_down_baseline":"Scale-down baseline","scale_down_long":"Active answers during removal","scale_down_followup":"Traffic during and after removal","initial":"First request","readiness":"Readiness","warm":"Warm-up","short":"Short requests","long":"Long requests","generation":"Generation speed","context":"Long-context recall","correctness":"Answer correctness","json":"Structured JSON","sustained":"Sustained load","recovery":"Recovery check","recovery_baseline":"Recovery baseline","recovery_prime":"Recovery preparation","limits":"Output limits","stop_control":"Stop-sequence baseline","client_cancel":"Client cancellation","client_deadline":"Client deadline","backend_cancel":"Server cancellation","backend_cancel_control":"Server cancellation baseline","backend_cancel_followup":"Server cancellation follow-up","cancellation_probe":"Cancellation probes","cancellation_baseline":"Cancellation baseline","pack_control":"One request at a time","pack_loaded":"Repeat requests","request_pack":"Your questions","prefix_shared":"Shared prefix","prefix_independent":"Independent prefixes","prefix_history":"Growing conversation history","consistency":"Repeated-request consistency","judging":"AI evaluation","connection":"Connection","deadline_probe":"Client deadline","gateway_attribution":"Gateway usage attribution"};
@@ -527,8 +531,7 @@ export function phaseName(id,workload={}) {
   if(m=/^tools(?:_(.+))?_(auto|forced|required|none|named)_(complete|stream)$/.exec(id))return `${m[1]?plainName(m[1])+' tool calls':'Tool calls'} · ${{auto:'automatic',forced:'forced',required:'required',none:'no tools',named:'named tool'}[m[2]]} · ${m[3]==='stream'?'streaming':'non-streaming'}`;
   if(m=/^tools_(.+)_(complete|stream)(?:_turn\d+)?$/.exec(id))return `${plainName(m[1])} conversation · ${m[2]==='stream'?'streaming':'non-streaming'}`;
   if(m=/^(correctness|json)_c(\d+)$/.exec(id))return `${phaseNames[m[1]]} · ${Number(m[2])} at once`;
-  if(m=/^prefill_(cold|cache_hit)_(\d+)$/.exec(id))return `${m[1]==='cold'?'Cold':'Cache hit'} · ${number(Number(m[2]))} tokens`;
-  return phaseNames[id] || plainName(id);
+  return prefillScenarioName(id) || phaseNames[id] || plainName(id);
 }
 export function fallbackConditionId(scenario) {
   return String(scenario || 'requests').replace(/^(consistency_c\d+_.+?)_p\d+$/,'$1').replace(/^(session_.+)_turn\d+$/,'$1').replace(/^(tools_.+_(?:complete|stream))_turn\d+$/,'$1');
@@ -727,7 +730,7 @@ export function renderPrefillResults(p){
   const rows=p.lengths.flatMap(entry=>['cold','cache_hit'].map(condition=>{
     const length=entry?.requested_input_tokens;
     const row=entry?.conditions?.[condition]||{};
-    const label=row.label||(condition==='cold'?'Cold':'Cache hit'),key=`prefill-${length}-${condition}`;
+    const label=row.label||(condition==='cold'?'Unique prompt':'Exact repeat'),key=`prefill-${length}-${condition}`;
     const notes=Array.isArray(row.notes)?row.notes.join(' '):'';
     const first=row.first_output_n&&Number.isFinite(row.first_output_median_ms)?
       `${ms(row.first_output_median_ms)}${infoHelp(`${key}-first`,`Time to first answer · ${label} · ${tokens(length)}`,row.first_output_text)}`:'—';
@@ -740,7 +743,7 @@ export function renderPrefillResults(p){
     const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${rate} for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
     return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>llama.cpp timings · per request</td></tr>`;
   }));
-  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Cache condition</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 export function comparisonLoadLabel(point) {
   const shape=point.shape||point.workload,shortDuringLong=point.interference_mode==='short_during_long';
@@ -983,7 +986,7 @@ function conditionInfo(record,report=source.detail?.report) {
   const summary=scenario==='performance_evidence_probe'?probeCondition(record,report):record.condition_summary || summaries.find(row=>(record.target==null||row.target===record.target)&&row.condition?.id===id);
   const loadPoint=record.load_point||loadPointIdentity(id);
   const check=record.check_ids?.[0] || (loadPoint?'load':fallbackCheck(scenario));
-  return {check,...summary?.condition,id,label:(loadPoint&&/\.(baseline|probe)(?:\.|$)/.test(scenario)?phaseName(scenario,workload):loadPoint?loadPointLabel(loadPoint):summary?.condition?.label || phaseName(scenario,workload)),purpose:summary?.condition?.purpose || phasePurposes[check],parameters:summary?.condition?.parameters || {},summary};
+  return {check,...summary?.condition,id,label:(loadPoint&&/\.(baseline|probe)(?:\.|$)/.test(scenario)?phaseName(scenario,workload):loadPoint?loadPointLabel(loadPoint):prefillScenarioName(id) || summary?.condition?.label || phaseName(scenario,workload)),purpose:summary?.condition?.purpose || phasePurposes[check],parameters:summary?.condition?.parameters || {},summary};
 }
 function testLabel(record,report){return conditionInfo(record,report).label;}
 function scenarioLabel(record,report) {
@@ -1498,6 +1501,7 @@ const prefillRateExclusionLabels={
   prefill_evidence_unavailable:'Prefill evidence unavailable',
   prefill_evidence_invalid:'Saved prefill evidence is inconsistent',
   prefill_definition_differs:'Prefill measurement version differs or is unavailable',
+  prefill_build_differs:'llama.cpp builds differ',
   request_work_differs:'Prompt work or request settings differ',
   endpoint_traffic_unavailable:'Endpoint traffic evidence unavailable',
   endpoint_traffic_differs:'Endpoint traffic or routing differs',

@@ -700,7 +700,11 @@ const p={lengths:[{requested_input_tokens:1024,conditions:{cold:available}}]};
 const prefillCheck={id:'prefill',target:'test',status:'inconclusive',metrics:{prefill:p},evidence_ids:[]};
 const rendered=renderCheck(prefillCheck,report([prefillCheck]));
 assert.match(rendered,/<td>&lt;img src=x onerror=alert\(1\)&gt;<\/td>/);
-assert.match(rendered,/<td>Cache hit<\/td><td>Unavailable/);
+assert.match(rendered,/<td>Exact repeat<\/td><td>Unavailable/);
+assert.equal(scenarioLabel({scenario:'prefill_cold_1024'}),'Unique prompt · 1,024 tokens');
+assert.equal(scenarioLabel({scenario:'prefill_cache_hit_2048'}),'Exact repeat · 2,048 tokens');
+assert.equal(scenarioLabel({scenario:'prefill_cache_hit_2048',condition_summary:{
+  condition:{id:'prefill_cache_hit_2048',label:'Cache hit · 2,048 tokens'}}}),'Exact repeat · 2,048 tokens');
 assert.doesNotMatch(rendered,/<img src=x|NaN|undefined/);
 """, dom=True)
 

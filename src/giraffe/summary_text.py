@@ -540,6 +540,25 @@ def comparison_verdict_label(status: str) -> str:
     return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
 
 
+def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> list[SectionLine]:
+    """Render the public Prefill rate comparison rows shared by run and compare."""
+    lines: list[SectionLine] = [(0, titled("Matched prompt processing rates", target or ""))]
+    for row in rates:
+        scope = f"{number(row['input_tokens'])} tokens · {number(row['matched'])} of {number(row['planned'])} matched"
+        values = row["tokens_per_second"]
+        if values is None:
+            change = "Comparison unavailable"
+        else:
+            delta = values["delta"]
+            sign = "+" if delta > 0 else ""
+            change = (f"{_prefill_rate(values['baseline'])} → {_prefill_rate(values['current'])} "
+                      f"({sign}{_prefill_rate(delta)})")
+        lines.append((1, f"{scope}: {change}"))
+        for code, count in row["exclusions"].items():
+            lines.append((2, f"{PREFILL_RATE_EXCLUSION_LABELS[code]} ({number(count)})"))
+    return lines
+
+
 def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
@@ -556,21 +575,7 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
     for target in data["targets"]:
         if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
-            name = target.get("target") if summary.multi else None
-            lines.append((0, titled("Matched prompt processing rates", name or "")))
-            for row in rates:
-                scope = f"{number(row['input_tokens'])} tokens · {number(row['matched'])} of {number(row['planned'])} matched"
-                values = row["tokens_per_second"]
-                if values is None:
-                    change = "Comparison unavailable"
-                else:
-                    delta = values["delta"]
-                    sign = "+" if delta > 0 else ""
-                    change = (f"{_prefill_rate(values['baseline'])} → {_prefill_rate(values['current'])} "
-                              f"({sign}{_prefill_rate(delta)})")
-                lines.append((1, f"{scope}: {change}"))
-                for code, count in row["exclusions"].items():
-                    lines.append((2, f"{PREFILL_RATE_EXCLUSION_LABELS[code]} ({number(count)})"))
+            lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
         diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
         if not (diff or placement or host_memory):
             continue

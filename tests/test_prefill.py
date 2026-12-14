@@ -1,5 +1,6 @@
 """Prompt processing speed uses qualified timing for the prompts it actually sends."""
 
+import hashlib
 import json
 
 import pytest
@@ -111,7 +112,8 @@ def test_prompt_speed_comes_from_processed_tokens_and_duration(monkeypatch, stre
                 evidence = record.model_dump(mode="json")["prefill"]
                 assert set(evidence) == TIMING_FIELDS
                 assert evidence["processed_tokens"] * 1000 / evidence["duration_ms"] == pytest.approx(20000)
-    assert condition_for("prefill_cold_8192")["label"] == "Cold · 8,192 tokens"
+    assert condition_for("prefill_cold_8192")["label"] == "Unique prompt · 8,192 tokens"
+    assert condition_for("prefill_cache_hit_8192")["label"] == "Exact repeat · 8,192 tokens"
     assert condition_for("prefill_cache_hit_8192")["check"] == "prefill"
 
 
@@ -165,7 +167,12 @@ def test_mixed_run_keeps_ordinary_and_dedicated_timings_in_report_and_journal(mo
         assert (evidence["source"], evidence["scope"]) == ("llamacpp.timings", "per_request")
         assert evidence["duration_ms"] == pytest.approx(evidence["processed_tokens"] * .05)
         assert evidence["cached_tokens"] == record.cached_prompt_tokens
-    assert "b9999-0123abc" not in saved_text + journal_text
+    expected_build = hashlib.sha256(b"b13269-467be7e23").hexdigest()
+    for record_id in dedicated_ids:
+        assert saved[record_id]["prefill_build_sha256"] == journal[record_id]["prefill_build_sha256"] == expected_build
+    for record_id in ordinary_ids:
+        assert "prefill_build_sha256" not in saved[record_id] and "prefill_build_sha256" not in journal[record_id]
+    assert "b13269-467be7e23" not in saved_text + journal_text
     assert check(restored, "prefill").metrics == check(mixed, "prefill").metrics
 
 
@@ -193,7 +200,7 @@ def test_conflicting_cache_counts_withhold_the_rate(monkeypatch, stream):
     # An otherwise valid llama.cpp timing says 0 cached, while usage says 20.
     async def replay():
         with SimEndpoint(first_token_delay=.05, completion_metadata={
-            "system_fingerprint": "b123-abc",
+            "system_fingerprint": "b13269-467be7e23",
             "timings": {"prompt_n": 1000, "cache_n": 0, "prompt_ms": 50},
             "usage": {"prompt_tokens": 1000, "completion_tokens": 1,
                       "prompt_tokens_details": {"cached_tokens": 20}},
@@ -214,23 +221,106 @@ def test_conflicting_cache_counts_withhold_the_rate(monkeypatch, stream):
                and r.prefill.cached_tokens == 0 and r.elapsed_ms >= r.prefill.duration_ms for r in samples)
 
 
-@pytest.mark.parametrize(("elapsed_ms", "expected"), [
-    (102_400.0, 10.0),
-    (102_399.9995, 10.0),
-    (7.5, None),
-    (float("nan"), None),
-    (float("inf"), None),
+@pytest.mark.parametrize(("duration_ms", "state"), [(100, "unavailable"), (3, "measured")])
+def test_prefill_duration_cannot_extend_past_first_output(monkeypatch, duration_ms, state):
+    async def replay():
+        with SimEndpoint(first_token_delay=.005, chunk_delay=.150, completion_metadata={
+            "system_fingerprint": "b13269-467be7e23",
+            "timings": {"prompt_n": 900, "cache_n": 0, "prompt_ms": duration_ms},
+            "usage": {"prompt_tokens": 900, "completion_tokens": 1},
+        }) as endpoint:
+            return await run_suite(config(endpoint, checks=["prefill"], stream=True,
+                                          prefill={"input_tokens": [1024], "cold_repeats": 2}))
+
+    report = run_virtual(monkeypatch, replay())
+    cold_records = [r for r in report.requests if r.scenario == "prefill_cold_1024"]
+    assert len(cold_records) == 2
+    for record in cold_records:
+        assert record.first_output_ms == pytest.approx(5.5)
+        assert record.elapsed_ms == pytest.approx(155.5)
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["first_output_median_ms"] == pytest.approx(5.5)
+    assert cold["first_output_verified_n"] == 2
+    assert cold["state"] == state
+    if state == "measured":
+        assert cold["median_tokens_per_second"] == pytest.approx(300000)
+    else:
+        assert cold["median_tokens_per_second"] is None
+        assert cold["excluded"] == {"inconsistent_timing": 2}
+        assert check(report, "prefill").status == "inconclusive"
+
+
+@pytest.mark.parametrize("build", [
+    None, "b0-abc", "b123-ABC", "b123-abc-tail", "b" + "9" * 100 + "-abc", "b123-abcdefabc",
 ])
-def test_prefill_rate_requires_possible_server_duration(elapsed_ms, expected):
+def test_dedicated_rates_require_a_valid_build_even_on_a_declared_engine(monkeypatch, build):
+    report, = runs(monkeypatch, plan(timings={**LLAMACPP, "build": build},
+                                    settings={"input_tokens": [1024]}, target={"metrics_profile": "llamacpp"}))
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert check(report, "prefill").status == "inconclusive"
+    assert cold["excluded"] == {"no_engine_build": 3}
+    assert cold["n"] == 0 and cold["first_output_n"] == 3
+    for record in report.requests:
+        assert "prefill_build_sha256" not in record.model_dump(mode="json")
+
+
+def test_condition_with_mixed_builds_withholds_rates_but_keeps_first_answers(monkeypatch):
+    original = FakeEndpoint._prefill_timings
+
+    def response_timings(self, prompt):
+        response = original(self, prompt)
+        if prompt.startswith("Notes " + "2" * 32):
+            response["system_fingerprint"] = "b12257-17701e48d"
+        return response
+
+    monkeypatch.setattr(FakeEndpoint, "_prefill_timings", response_timings)
+    nonces = iter(["1" * 32, "2" * 32, "3" * 32])
+    monkeypatch.setattr("giraffe.prefill._nonce", lambda: next(nonces))
+    report, = runs(monkeypatch, plan(settings={"input_tokens": [1024]}))
+    cold, repeat = (lengths(report)[1024]["conditions"][condition] for condition in ("cold", "cache_hit"))
+    assert cold["excluded"] == {"mixed_engine_builds": 3}
+    assert cold["n"] == 0 and cold["first_output_n"] == cold["first_output_verified_n"] == 3
+    assert check(report, "prefill").status == "inconclusive"
+    assert repeat["state"] == "measured"
+
+
+@pytest.mark.parametrize(("elapsed_ms", "first_output_ms", "expected"), [
+    (102_400.0, None, 10.0),
+    (102_399.9995, None, 10.0),
+    (102_405.0, 102_399.9995, 10.0),
+    (102_405.0, 102_399.998, None),
+    (102_405.0, -1, None),
+    (102_405.0, 102_406.0, None),
+    (102_405.0, float("nan"), None),
+    (102_405.0, float("inf"), None),
+    (7.5, None, None),
+    (float("nan"), None, None),
+    (float("inf"), None, None),
+])
+def test_prefill_rate_requires_possible_server_duration(elapsed_ms, first_output_ms, expected):
     record = RequestRecord(
         id="r1", target="local", fixture_id="prefill.1024.v1", scenario="prefill_cold_1024",
         check_ids=["prefill"], started_at="", status="completed", http_status=200, sent=True,
         valid=True, elapsed_ms=102_400.0, input_tokens=1024, cached_prompt_tokens=0,
+        prefill_build_sha256=hashlib.sha256(b"b13269-467be7e23").hexdigest(),
         workload={"prefill_definition": DEFINITION_ID, "planned_cache": "unique"},
         prefill={"source": "llamacpp.timings", "scope": "per_request", "duration_ms": 102_400.0,
                  "processed_tokens": 1024, "cached_tokens": 0},
     )
-    assert prefill_rate(record.model_copy(update={"elapsed_ms": elapsed_ms})) == expected
+    assert prefill_rate(record.model_copy(update={"elapsed_ms": elapsed_ms, "first_output_ms": first_output_ms})) == expected
+
+
+def test_saved_prefill_build_without_a_qualified_revision_cannot_restore_a_rate(monkeypatch):
+    report, = runs(monkeypatch, plan(settings={"input_tokens": [1024]}))
+    record = next(r for r in report.requests if r.scenario == "prefill_cold_1024")
+    assert prefill_rate(record) is not None
+
+    saved = record.model_dump(mode="json")
+    for digest in (None, "b13269-467be7e23", hashlib.sha256(b"b123-abcdefabc").hexdigest()):
+        restored = RequestRecord.model_validate(saved | {"prefill_build_sha256": digest})
+        assert restored.prefill == record.prefill
+        assert restored.first_output_ms == record.first_output_ms
+        assert prefill_rate(restored) is None
 
 
 @pytest.mark.parametrize(("collector_stamp", "probe_stamp", "planned_window"), [

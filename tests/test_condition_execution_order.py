@@ -28,11 +28,16 @@ async def test_mixed_plan_follows_executed_conditions_without_reordering_the_run
 
 def test_prefill_load_sessions_and_consistency_plans_follow_workload_execution_order():
     settings = config(checks=['prefix', 'prefill', 'load', 'sessions', 'consistency'],
+        prefill={'input_tokens': [1024]},
         prefix={'prefix_chars':32, 'repeats':2, 'history_turns':2},
         sessions={'sessions':1, 'concurrency':1, 'modes':['fixed']},
         consistency={'levels':[1], 'shapes':['short'], 'prompts_per_shape':2, 'repetitions':2})
-    checks = list(dict.fromkeys(row['check_id'] for row in planned_conditions(settings)))
+    rows = planned_conditions(settings)
+    checks = list(dict.fromkeys(row['check_id'] for row in rows))
     assert checks == ['prefix', 'prefill', 'load', 'sessions', 'consistency']
+    prefill = {row['condition_id']: row['condition']['label'] for row in rows if row['check_id'] == 'prefill'}
+    assert prefill['prefill_cold_1024'] == 'Unique prompt · 1,024 tokens'
+    assert prefill['prefill_cache_hit_1024'] == 'Exact repeat · 1,024 tokens'
 
 
 def test_tool_plan_puts_conversations_then_all_contracts_before_forced_diagnostics():

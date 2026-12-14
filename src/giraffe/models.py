@@ -2522,12 +2522,20 @@ class RequestRecord(PersistedModel):
         except ValidationError:
             return None
 
+    @field_validator("prefill_build_sha256", mode="before")
+    @classmethod
+    def optional_prefill_build(cls, value, info: ValidationInfo):
+        if (info.data.get("check_ids") == ["prefill"] and info.data.get("prefill") is not None
+                and isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)):
+            return value
+        return None
+
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
         if not self.response_warnings:
             result.pop("response_warnings", None)
-        for name in ("prefill", "identity", "gateway_evidence", "retry_after_seconds", "sent",
+        for name in ("prefill", "prefill_build_sha256", "identity", "gateway_evidence", "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "error_code", "exception_class"):
             if getattr(self, name) is None:
@@ -2562,6 +2570,8 @@ class RequestRecord(PersistedModel):
     status: Literal["completed", "failed", "timeout", "cancelled"]
     http_status: int | None = None
     prefill: PrefillEvidence | None = None
+    # Private matching evidence for the dedicated workload. Public views omit it.
+    prefill_build_sha256: str | None = Field(default=None, repr=False)
     retry_after_seconds: float | None = Field(default=None, ge=0)
     sent: StrictBool | None = Field(
         default=None,

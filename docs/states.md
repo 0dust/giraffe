@@ -722,15 +722,20 @@ Discovery remembers runtime scrape outcomes except `run_stopped`, which returns 
 
 The Prompt processing speed check records the state in
 `metrics.prefill.lengths[].conditions.cold.state` and
-`metrics.prefill.lengths[].conditions.cache_hit.state`. The condition's
-`excluded` counts explain gaps in the measured samples.
+`metrics.prefill.lengths[].conditions.cache_hit.state`. **Unique prompt** and
+**Exact repeat** describe planned traffic. **Cold** and **Cache hit** require
+supporting reuse counts. The condition's `excluded` counts explain gaps in
+measured rates.
 
 | Value | Meaning |
 | --- | --- |
 | `no_engine_timing` | The request lacks request-linked engine timing. |
-| `inconsistent_timing` | The timing or counts are invalid, or the counts conflict with the response usage. |
-| `partial_reuse` | Reuse exceeds 10% for a fresh prompt or falls below 50% for an exact repeat. |
+| `no_engine_build` | The response lacks evidence of a supported llama.cpp build. |
+| `mixed_engine_builds` | Otherwise eligible rates for the condition came from different supported builds. |
+| `inconsistent_timing` | Timing or counts are invalid, counts conflict with usage, or prefill time exceeds qualified first-answer or total request time beyond the timing tolerance. |
+| `partial_reuse` | Reuse exceeds 10% for a unique prompt or falls below 50% for an exact repeat. |
 | `failed` | The request failed to complete successfully. |
+| `cancelled` | The request was cancelled after sending. |
 | `context_rejected` | The endpoint rejected the request for context length. |
 | `window_exceeded` | The prepared prompt plus output cap exceeds the known context window. |
 | `not_sent` | The planned request was left unsent. |

@@ -158,8 +158,10 @@ def _identity(scenario: str, workload: Mapping[str, Any] | None = None) -> dict[
         return {"id": f"tools_{fixture}_{mode}", "label": f"{_plain(fixture)} conversation · {'streaming' if mode == 'stream' else 'non-streaming'}",
                 "check": "tools"}
     if prefill := re.fullmatch(r"prefill_(cold|cache_hit)_(\d+)", scenario):
+        from .prefill import PLANNED_LABELS
+
         condition, length = prefill.groups()
-        return {"id": scenario, "label": f"{'Cold' if condition == 'cold' else 'Cache hit'} · {int(length):,} tokens",
+        return {"id": scenario, "label": f"{PLANNED_LABELS[condition]} · {int(length):,} tokens",
                 "check": "prefill", "input_tokens": int(length), "cache_condition": condition}
     if levelled := re.fullmatch(r"(correctness|json)_c(\d+)", scenario):
         check, level = levelled.groups()

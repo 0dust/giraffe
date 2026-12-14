@@ -19,7 +19,7 @@ from fastapi import HTTPException
 
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
-from giraffe.models import PrefillEvidence, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
+from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
@@ -153,15 +153,20 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
     return result
 
 
+def public_request_record(record: RequestRecord) -> dict:
+    """Full request evidence for the browser and the portable report."""
+    return record.model_dump(mode="json", exclude={"prefill_build_sha256"})
+
+
 def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
     result = report.model_dump(mode="json", exclude={"requests"})
     if (baseline := result.get("baseline")) and baseline.get("targets"):
         baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+    prefill = prefill_for_display(report)
     for check in result["checks"]:
-        if check["id"] == "prefill" and "prefill" in check["metrics"]:
-            check["metrics"]["prefill"], check["summary"] = prefill_for_display(
-                check["metrics"]["prefill"], check["summary"])
+        if check["id"] == "prefill" and check["target"] in prefill:
+            check["metrics"]["prefill"], check["summary"] = prefill[check["target"]]
     targets = result["observations"].get("targets")
     if isinstance(targets, dict):
         for observation in targets.values():

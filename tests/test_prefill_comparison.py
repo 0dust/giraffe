@@ -4,6 +4,7 @@ import pytest
 
 from giraffe import reporting
 from giraffe.reporting import compare_baseline, comparison_target_for_display
+from tests.fake_endpoint import FakeEndpoint
 from tests.test_prefill import LLAMACPP, check, lengths, plan, runs
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -13,11 +14,15 @@ def saved(report):
     return type(report).model_validate_json(report.model_dump_json())
 
 
-def measure(monkeypatch, *, mixed=False):
+def set_prefill_nonces(monkeypatch, count=12):
     # Keep cache evidence identical across runs while ensuring every independent
     # run uses fresh nonces. Distinct leading digits keep one slot's reuse stable.
-    nonces = iter(f"{index % 6}{index:031d}" for index in range(12))
+    nonces = iter(f"{index % 6}{index:031d}" for index in range(count))
     monkeypatch.setattr("giraffe.prefill._nonce", lambda: next(nonces))
+
+
+def measure(monkeypatch, *, mixed=False):
+    set_prefill_nonces(monkeypatch)
     options = {"checks": ["access", "serving", "first_output", "prefill"]} if mixed else {}
     old, current = runs(monkeypatch, plan(**options),
                         plan(timings={**LLAMACPP, "ms_per_token": 0.1}, **options))
@@ -79,6 +84,85 @@ def test_mixed_ordinary_results_and_timings_ignore_prefill_availability(monkeypa
     assert rates(missing)[1024]["exclusions"] == {"prefill_definition_differs": 3}
 
 
+@pytest.mark.parametrize("change", [
+    "skipped", "executed", "unproven", "changed_max_tokens", "changed_timeout", "missing_projection",
+])
+def test_added_prefill_length_only_preserves_ordinary_comparisons_when_proven_unsent(monkeypatch, change):
+    set_prefill_nonces(monkeypatch, count=15)
+    options = {"checks": ["access", "serving", "first_output", "prefill"],
+               "target": {"deployment": {"serving": {"context_limit": 8192 if change == "executed" else 3000}}}}
+    old, current = runs(monkeypatch, plan(**options), plan(
+        settings={"input_tokens": [1024, 2048, 4096], **({"max_tokens": 4} if change == "changed_max_tokens" else {})},
+        **options,
+    ))
+    added = lengths(current)[4096]["conditions"]
+    if change == "executed":
+        assert added["cold"]["n"] == 3
+    else:
+        assert added["cold"]["excluded"] == {"window_exceeded": 3}
+    if change == "unproven":
+        added["cache_hit"]["excluded"] = {"not_sent": 1}
+    elif change == "changed_timeout":
+        current.manifest["effective_checks"]["prefill"]["request_timeout_seconds"] = 4.0
+    elif change == "missing_projection":
+        current.manifest["fixture_pack"].pop("shared_workload_fixture_sha256")
+
+    reference = compare_baseline(saved(old), saved(old)).baseline["targets"][0]
+    compared = compare_baseline(saved(current), saved(old))
+    target = compared.baseline["targets"][0]
+    if change == "skipped":
+        assert target["status"] == reference["status"] == "pass"
+        assert len(target["comparisons"]) == len(reference["comparisons"]) > 0
+        assert len(target["request_timings"]) == len(reference["request_timings"]) > 0
+        assert [rates(compared)[length]["matched"] for length in (1024, 2048)] == [3, 3]
+    else:
+        assert target["status"] == "inconclusive"
+        assert all(row["status"] == "inconclusive" for row in target["comparisons"])
+        assert "request_timings" not in target
+
+
+def test_disjoint_fully_window_skipped_lengths_preserve_mixed_comparisons(monkeypatch):
+    set_prefill_nonces(monkeypatch, count=6)
+    options = {"checks": ["access", "serving", "first_output", "prefill"],
+               "target": {"deployment": {"serving": {"context_limit": 3000}}}}
+    old, current = runs(monkeypatch, plan(settings={"input_tokens": [4096]}, **options),
+                        plan(settings={"input_tokens": [8192]}, **options))
+    assert all(next(iter(lengths(report).values()))["conditions"]["cold"]["excluded"] == {"window_exceeded": 3}
+               for report in (old, current))
+    compared = compare_baseline(saved(current), saved(old))
+    target = compared.baseline["targets"][0]
+    assert target["status"] == "pass"
+    assert target["comparisons"]
+    assert target["request_timings"]
+    assert all(row["tokens_per_second"] is None for row in rates(compared).values())
+
+
+def test_prefill_projection_does_not_attest_an_unexplained_full_digest_mismatch(monkeypatch):
+    old, current = measure(monkeypatch, mixed=True)
+    current.manifest["fixture_pack"]["workload_fixture_sha256"] = "a" * 64
+    assert (current.manifest["fixture_pack"]["shared_workload_fixture_sha256"]
+            == old.manifest["fixture_pack"]["shared_workload_fixture_sha256"])
+    target = compare_baseline(saved(current), old).baseline["targets"][0]
+    assert target["status"] == "inconclusive"
+    assert any(detail["code"] == "fixture_pack_differs" for detail in target["reason_details"])
+
+
+@pytest.mark.parametrize("damage", ["hash", "order", "membership"])
+def test_invalid_exact_repeat_withholds_only_later_dependent_comparisons(monkeypatch, damage):
+    old, current = measure(monkeypatch)
+    repeat = next(record for record in current.requests if record.scenario == "prefill_cache_hit_1024")
+    if damage == "hash":
+        repeat.request_hash = current.requests[cold_indices(current)[0]].request_hash
+    elif damage == "order":
+        repeat.workload["order"] = 1
+    else:
+        check(current, "prefill").evidence_ids.remove(repeat.id)
+    compared = rates(compare_baseline(saved(current), old))
+    assert compared[1024]["tokens_per_second"]["delta"] == pytest.approx(-10_000)
+    assert compared[2048]["tokens_per_second"] is None
+    assert compared[2048]["exclusions"] == {"endpoint_traffic_differs": 3}
+
+
 @pytest.mark.parametrize(("change", "reason"), [
     ("source", "prefill_evidence_unavailable"),
     ("work", "request_work_differs"),
@@ -89,6 +173,8 @@ def test_mixed_ordinary_results_and_timings_ignore_prefill_availability(monkeypa
     ("missing_member", "prefill_evidence_invalid"),
     ("summary", "prefill_evidence_invalid"),
     ("stale_median", "prefill_evidence_invalid"),
+    ("wrong_cache_summary", "prefill_evidence_invalid"),
+    ("contradictory_exclusions", "prefill_evidence_invalid"),
     ("headers", "endpoint_traffic_differs"),
     ("missing_headers", "endpoint_traffic_unavailable"),
     ("overlap", "endpoint_traffic_differs"),
@@ -117,6 +203,10 @@ def test_unsound_comparison_withholds_the_delta(monkeypatch, change, reason):
         lengths(current)[1024]["conditions"]["cold"]["request_ids"] = {"invalid": record.id}
     elif change == "stale_median":
         lengths(current)[1024]["conditions"]["cold"]["median_tokens_per_second"] = 123
+    elif change == "wrong_cache_summary":
+        lengths(current)[1024]["conditions"]["cold"].update(processed_tokens_median=1, cached_tokens_median=1053)
+    elif change == "contradictory_exclusions":
+        lengths(current)[1024]["conditions"]["cold"]["excluded"] = {"not_sent": 1}
     elif change == "headers":
         current.manifest["config"]["targets"][0]["headers_env"] = {"X-Routing": "NEW_ROUTE"}
     elif change == "missing_headers":
@@ -127,8 +217,54 @@ def test_unsound_comparison_withholds_the_delta(monkeypatch, change, reason):
     shorter, longer = (rates(comparison)[length] for length in (1024, 2048))
     assert shorter["tokens_per_second"] is None
     assert shorter["exclusions"].get(reason)
-    if change in {"source", "work", "definition", "id", "missing_member", "summary", "stale_median"}:
+    if change in {"source", "work", "definition", "id", "missing_member", "summary", "stale_median",
+                  "wrong_cache_summary", "contradictory_exclusions"}:
         assert longer["tokens_per_second"]["delta"] == pytest.approx(-10_000)
+
+
+def test_valid_measurements_from_distinct_builds_cannot_be_compared(monkeypatch):
+    set_prefill_nonces(monkeypatch)
+    old, current = runs(monkeypatch, plan(), plan(timings={**LLAMACPP, "build": "b12257-17701e48d"}))
+    assert check(old, "prefill").status == check(current, "prefill").status == "pass"
+    for row in rates(compare_baseline(saved(current), saved(old))).values():
+        assert row["tokens_per_second"] is None
+        assert row["exclusions"] == {"prefill_build_differs": 3}
+
+
+def test_identical_per_position_builds_do_not_make_a_mixed_build_cohort_comparable(monkeypatch):
+    original = FakeEndpoint._prefill_timings
+
+    def mixed_builds(self, prompt):
+        result = original(self, prompt)
+        if prompt.startswith(("Notes 0", "Notes 3")):
+            result["system_fingerprint"] = "b12257-17701e48d"
+        return result
+
+    monkeypatch.setattr(FakeEndpoint, "_prefill_timings", mixed_builds)
+    old, current = measure(monkeypatch)
+    for report in (old, current):
+        assert check(report, "prefill").status == "inconclusive"
+        assert lengths(report)[1024]["conditions"]["cold"]["excluded"] == {"mixed_engine_builds": 3}
+    for row in rates(compare_baseline(current, old)).values():
+        assert row["tokens_per_second"] is None
+        assert row["exclusions"] == {"prefill_build_differs": 3}
+
+
+def test_persistence_order_does_not_change_measured_rate_comparison(monkeypatch):
+    old, current = measure(monkeypatch)
+    expected = rates(compare_baseline(current, old))
+    current.requests.reverse()
+    assert rates(compare_baseline(saved(current), old)) == expected
+
+
+def test_duplicate_prior_unique_nonce_prevents_a_later_rate_match(monkeypatch):
+    old, current = measure(monkeypatch)
+    first, second, _ = cold_indices(current)
+    current.requests[second].request_hash = current.requests[first].request_hash
+    compared = rates(compare_baseline(saved(current), old))
+    assert compared[1024]["exclusions"] == {"prefill_evidence_invalid": 3}
+    assert compared[2048]["tokens_per_second"] is None
+    assert compared[2048]["exclusions"] == {"endpoint_traffic_differs": 3}
 
 
 @pytest.mark.parametrize("change", ["missing_versions", "different_versions", "missing_timeouts"])

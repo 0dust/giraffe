@@ -224,9 +224,12 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
         if config.tool_checks and config.tool_checks.conversations:
             versions["tool_conversations"] = WORKLOAD_VERSIONS["tool_conversations"]
     shared_workload_hash = {}
-    if SHARED_BASELINE_EXCLUDED_WORKLOADS.intersection(workload_settings):
+    if "prefill" in workload_settings or SHARED_BASELINE_EXCLUDED_WORKLOADS.intersection(workload_settings):
         shared_settings = {key: value for key, value in workload_settings.items()
                            if key not in SHARED_BASELINE_EXCLUDED_WORKLOADS}
+        if "prefill" in shared_settings:
+            shared_settings["prefill"] = {key: value for key, value in shared_settings["prefill"].items()
+                                          if key != "input_tokens"}
         shared_versions = {key: value for key, value in versions.items()
                            if key not in SHARED_BASELINE_EXCLUDED_WORKLOADS}
         shared_workload_hash["shared_workload_fixture_sha256"] = fixture_hash({

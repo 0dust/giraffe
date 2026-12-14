@@ -670,8 +670,13 @@ diagnostics do not change run acceptance or baseline verdicts.
 ## Prompt processing speed
 
 Select `prefill` to measure the median prompt processing rate at each prompt
-length on a supported endpoint. Edit the endpoint and served model in
-[examples/prefill.yaml](../examples/prefill.yaml).
+length. For Prefill rates, the response `system_fingerprint` must match an
+exact supported llama.cpp build. Giraffe supports the official builds
+[`b13269-467be7e23`](https://github.com/ggml-org/llama.cpp/releases/tag/b13269) and
+[`b12257-17701e48d`](https://github.com/ggml-org/llama.cpp/releases/tag/b12257).
+
+Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
+adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
 
 ```yaml
 checks: [prefill]
@@ -681,27 +686,36 @@ prefill:
   max_tokens: 8
 ```
 
-At each length, Giraffe sizes a prompt with the selected tokenizer, sends five
-prompts with unique opening lines, then sends one exact repeat of the last
-prompt. The example plans 12 requests, one at a time. A prepared prompt plus
-its output cap must fit a known context window. The unique openings limit cache
-reuse, and the response counts show how much the server actually reused.
+At each length, Giraffe sizes prompts with the selected tokenizer, sends five
+with unique opening lines, then sends one exact repeat of the last prompt.
+The example plans 12 requests, one at a time. A prepared prompt plus its output
+cap must fit any known context window. **Unique prompt** and **Exact repeat**
+describe the planned requests. The report uses **Cold** when counts confirm
+at most 10% reuse on a unique prompt and **Cache hit** when counts confirm at
+least 50% reuse on an exact repeat.
 
 Giraffe divides newly processed tokens by server prefill time in seconds.
-It uses the same per-request timing evidence described above. When the
-response supplies usage counts, they must agree with the new and cached token
-counts. Eligible fresh prompts
-reuse at most 10% of prompt tokens, and an exact repeat needs at least 50%
-reuse to qualify. The report shows the eligible sample count and median rate
-for each length. Missing or conflicting evidence leaves the affected rate
-unavailable.
+The reported new and cached token counts must agree with usage counts when
+supplied. Within a small timing tolerance, server prefill time must fit within
+total request time and, when measurable, time to first answer. The report shows
+the eligible sample count and median rate for each length and condition.
+Missing or conflicting evidence leaves the affected rate unavailable.
+
+If the rate is unavailable because the build is missing or unsupported, run
+against a supported llama.cpp build and use an endpoint that preserves its
+response fingerprint and timing. First-answer observations can still be
+available independently of the rate.
 
 A baseline comparison shows descriptive differences for cold rates at matching
-workload positions with comparable token counts, request settings, routing and
-traffic. The comparison can withhold a difference when that evidence is missing
-or incompatible. Prompt processing speed is an optional observation. A
-completed Prefill-only run is inconclusive and exits with status 2 by default,
-even when the baseline comparison reports matched cold-rate differences.
+workload positions on the same supported build with comparable token counts,
+request settings, routing and traffic. Compare saved runs with
+`giraffe compare runs/after --baseline runs/before` to see the rates, matched
+sample counts, and reasons for unavailable comparisons. Capture a fresh
+baseline for Prefill rate comparisons using the v3 measurement definition.
+Prompt processing speed
+is an optional observation. A completed Prefill-only run is inconclusive and
+exits with status 2 by default, even when the baseline comparison reports
+matched cold-rate differences.
 
 ## Workload settings and evidence
 

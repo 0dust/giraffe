@@ -64,7 +64,7 @@ def test_prefill_reasoning_budget_exhaustion_stays_out_of_access_and_serving(mon
     prefill_rows = [record for record in report.requests if record.scenario.startswith("prefill_")]
     assert [record.scenario for record in prefill_rows] == ["prefill_cold_1024"] * 3 + ["prefill_cache_hit_1024"]
     assert all(reasoning_budget(record) and record.http_status == 200
-               and record.check_ids == ["prefill"] for record in prefill_rows)
+               and record.check_ids == ["prefill"] and record.first_output_ms is None for record in prefill_rows)
     assert len(long_prompts) == 4 and long_prompts[-1] == long_prompts[-2]
     assert len({messages[-1]["content"] for messages in long_prompts[:3]}) == 3
     assert len({record.request_hash for record in prefill_rows[:3]}) == 3
@@ -180,6 +180,38 @@ def test_user_stop_after_a_cold_sample_at_each_length_keeps_prefill_inconclusive
     assert prefill.reasons[0].code == "run_stopped_by_user"
     cold = lengths(report)[2048]["conditions"]["cold"]
     assert (cold["n"], cold["planned"], cold["excluded"]) == (1, 3, {"not_sent": 2})
+
+
+def test_repeat_cancelled_after_send_is_reported_as_cancelled(monkeypatch):
+    async def scenario():
+        stop = asyncio.Event()
+        previous = None
+
+        def stop_during_repeat(payload):
+            nonlocal previous
+            prompt = payload["messages"][-1]["content"]
+            if prompt.startswith("Notes ") and prompt == previous:
+                stop.set()
+                return 2
+            previous = prompt
+            return 0
+
+        with SimEndpoint(timings=LLAMACPP, response_delay=stop_during_repeat) as endpoint:
+            return await run_suite(config(
+                endpoint, checks=["prefill"],
+                prefill={"input_tokens": [1024], "cold_repeats": 2},
+            ), stop_event=stop)
+
+    report = run_virtual(monkeypatch, scenario())
+    repeat, = (record for record in report.requests if record.scenario == "prefill_cache_hit_1024")
+    assert repeat.status == "cancelled" and repeat.sent is True
+    result = check(report, "prefill")
+    assert result.status == "inconclusive"
+    condition = lengths(report)[1024]["conditions"]["cache_hit"]
+    assert condition["request_ids"] == [repeat.id]
+    assert condition["excluded"] == {"cancelled": 1}
+    assert condition["reason"] == "cancelled after sending in 1 of 1"
+    assert condition["label"] == "Exact repeat"
 
 
 def test_prefill_timeouts_do_not_fail_serving(monkeypatch):

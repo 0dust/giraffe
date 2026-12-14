@@ -42,9 +42,10 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
-                     GatewayAttribution, GatewayEvidence, GatewayPolicy, Prefill, RequestRecord, RunConfig, RunReport,
+                     GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
+from .prefill import saved_settings as _prefill_settings
 from .stats import median, percentile
 from .run_files import is_link, replace_run_file
 from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version,
@@ -496,6 +497,15 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
     excluded_checks = [SHARED_BASELINE_EXCLUDED_WORKLOADS.intersection(config.get("checks", []))
                        for config in (current_config, old_config)]
     shared_selection_changed = excluded_checks[0] != excluded_checks[1]
+    prefill_settings = [config.get("prefill") if "prefill" in config.get("checks", []) else None
+                        for config in (current_config, old_config)]
+    current_prefill, old_prefill = prefill_settings
+    prefill_omissions = _prefill_window_omissions(report, baseline)
+    projected_prefill_compatible = (
+        prefill_omissions is not None or current_prefill is old_prefill is None
+        or (isinstance(current_prefill, dict) and isinstance(old_prefill, dict)
+            and current_prefill.get("input_tokens") == old_prefill.get("input_tokens"))
+    )
     reached = current_limits | baseline_limits
     for key in ("concurrency", "max_requests", "max_duration_seconds"):
         if key in reached and current_config.get(key) != old_config.get(key):
@@ -610,6 +620,10 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         current, old = current_config[key], old_config[key]
         if key == "limits":
             current, old = comparison_limits(current), comparison_limits(old)
+        if key == "prefill" and prefill_omissions is not None:
+            current, old = ({**settings, "input_tokens": [length for length in settings["input_tokens"]
+                                                         if length not in omitted]}
+                            for settings, omitted in zip((current, old), prefill_omissions))
         if key == "checks" and shared_selection_changed:
             current, old = ([check for check in checks if check not in SHARED_BASELINE_EXCLUDED_WORKLOADS]
                             for checks in (current, old))
@@ -650,12 +664,11 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         if shared_selection_changed and pack_only:
             inactive.add("builtin_sha256")  # Both runs used only the recorded request pack for shared work.
         fingerprint_key = "workload_fixture_sha256"
-        if shared_selection_changed:
-            # A full digest attests shared work only when no excluded check
-            # was selected in that run.
+        if shared_selection_changed and projected_prefill_compatible:
+            # Use the full digest for a run that has no work omitted by the projection.
             current_pack, old_pack = (
-                pack if excluded else {**pack, shared_key: pack.get(fingerprint_key)}
-                for pack, excluded in zip((current_pack, old_pack), excluded_checks))
+                pack if excluded or prefill is not None else {**pack, shared_key: pack.get(fingerprint_key)}
+                for pack, excluded, prefill in zip((current_pack, old_pack), excluded_checks, prefill_settings))
             shared_digests = [pack.get(shared_key) for pack in (current_pack, old_pack)]
             identity_sides = [_is_workload_digest(digest) for digest in shared_digests]
             has_identity = all(identity_sides)
@@ -665,7 +678,10 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             identity_sides = [_is_workload_digest(pack.get(fingerprint_key)) for pack in (current_pack, old_pack)]
             has_identity = all(identity_sides)
             full_match = has_identity and current_pack[fingerprint_key] == old_pack[fingerprint_key]
-            if has_identity and not full_match and all(
+            use_projection = projected_prefill_compatible and (
+                prefill_omissions is not None or any(excluded_checks) or current_prefill is old_prefill is None
+            )
+            if has_identity and not full_match and use_projection and all(
                 _is_workload_digest(pack.get(shared_key))
                 for pack in (current_pack, old_pack)
             ):
@@ -2390,6 +2406,62 @@ def _prefill_traffic_key(record):
     return shape, order, planned_cache
 
 
+def _prefill_nonce_relationships(run, config, targets):
+    """Validate fresh prompts and exact repeats before removing nonce identity."""
+    settings = _prefill_settings(config)
+    if settings is None:
+        return set(), set()
+    cohorts = defaultdict(list)
+    unique_by_hash = defaultdict(list)
+    for record in run.requests:
+        if record.target not in targets or "prefill" not in record.check_ids or record.sent is not True:
+            continue
+        if (key := _prefill_traffic_key(record)) is None:
+            continue
+        cohorts[record.target, record.requested_input_tokens].append((key, record))
+        if key[2] == "unique" and _is_workload_digest(record.request_hash):
+            unique_by_hash[record.target, record.request_hash].append(record)
+    duplicate_uniques = set()
+    for records in unique_by_hash.values():
+        if len(records) > 1:
+            # The earliest use is still fresh. Do not use persistence order to
+            # decide which subsequent requests repeated that nonce.
+            first, second, *rest = sorted(records, key=_request_start)
+            if first.dispatch_ms == second.dispatch_ms:
+                duplicate_uniques.add(id(first))
+            duplicate_uniques.update(id(record) for record in (second, *rest))
+    members = defaultdict(list)
+    for check in run.checks:
+        if check.id == "prefill" and check.target in targets:
+            members[check.target].append(Counter(check.evidence_ids))
+    ids = Counter(record.id for record in run.requests)
+    validated = set()
+    for (target, length), cohort in cohorts.items():
+        if length not in settings.input_tokens or len(members[target]) != 1:
+            continue
+        cold = [(key, record) for key, record in cohort if key[2] == "unique"]
+        repeats = [(key, record) for key, record in cohort if key[2] == "repeat"]
+        if len(repeats) != 1 or sorted(key[1] for key, _ in cold) != list(range(settings.cold_repeats)):
+            continue
+        (repeat_key, repeat), = repeats
+        previous_key, previous = max(cold, key=lambda row: row[0][1])
+        membership = members[target][0]
+        if (repeat_key[:2] != (previous_key[0], settings.cold_repeats) or id(previous) in duplicate_uniques
+                or not _is_workload_digest(repeat.request_hash) or repeat.request_hash != previous.request_hash
+                or any(not row.id or ids[row.id] != 1 or membership[row.id] != 1 or row.sent is not True
+                       for row in (repeat, previous))):
+            continue
+        try:
+            ordered = sorted(cold, key=lambda row: row[0][1])
+            windows = [_request_timing_window(row) for _, row in ordered]
+            starts = [start for start, _ in windows[1:]] + [_request_start(repeat)]
+        except ValueError:
+            continue
+        if all(end <= start + WINDOW_TOLERANCE_MS for (_, end), start in zip(windows, starts)):
+            validated.add(repeat.id)
+    return duplicate_uniques, validated
+
+
 def _request_endpoint_history(run, config, target):
     """Index relevant routing, preparation and request intervals within a recorded origin."""
     targets, identities = _endpoint_targets(config, target)
@@ -2406,6 +2478,7 @@ def _request_endpoint_history(run, config, target):
         return identities[name], peer.get("route"), peer.get("parent"), _inference_headers(bindings)
 
     preflights = [(route(name), count) for name, count in _endpoint_preflights(run, targets, identities)]
+    duplicate_uniques, repeat_ids = _prefill_nonce_relationships(run, config, identities)
     rows = []
     unknown_from = math.inf
     for record in run.requests:
@@ -2430,6 +2503,10 @@ def _request_endpoint_history(run, config, target):
                 raise ValueError("Unknown request payload")
             timeout = (config["request_timeout_seconds"] if record.scenario == states.SETUP_PROBE_PERFORMANCE_EVIDENCE
                        else record.request_timeout_seconds)
+            repeat = (record.workload.get("planned_cache") == "repeat"
+                      or record.scenario.startswith("prefill_cache_hit_"))
+            if id(record) in duplicate_uniques or (repeat and record.id not in repeat_ids):
+                raise ValueError("Unverified prefill nonce relationship")
             work = (route(record.target, record.identity), record.scenario, record.condition_id,
                     record.fixture_id, _prefill_traffic_key(record) or record.request_hash, record.stream, timeout,
                     record.traffic_class, record.traffic_rate_rps, record.workload.get("request_index"),
@@ -2556,23 +2633,91 @@ PREFILL_RATE_EXCLUSION_LABELS = {
     "prefill_evidence_unavailable": "Prefill evidence unavailable",
     "prefill_evidence_invalid": "Saved prefill evidence is inconsistent",
     "prefill_definition_differs": "Prefill measurement version differs or is unavailable",
+    "prefill_build_differs": "llama.cpp builds differ",
     "request_work_differs": "Prompt work or request settings differ",
     "endpoint_traffic_unavailable": "Endpoint traffic evidence unavailable",
     "endpoint_traffic_differs": "Endpoint traffic or routing differs",
 }
 
 
-def _prefill_settings(config):
-    if not isinstance(checks := config.get("checks"), list) or "prefill" not in checks:
-        return None
-    raw = config.get("prefill")
-    if not isinstance(raw, dict) or not {"input_tokens", "cold_repeats", "max_tokens"} <= raw.keys():
-        return None
-    try:
-        return Prefill.model_validate(raw)
-    except ValidationError:
+def _prefill_window_omissions(report, baseline):
+    """Identify lengths unique to each run whose window skip is attested for every target."""
+    configs = [run.manifest.get("config", {}) for run in (report, baseline)]
+    latest, prior = (_prefill_settings(config) for config in configs)
+    if (latest is None or prior is None or latest.input_tokens == prior.input_tokens
+            or latest.max_tokens != prior.max_tokens or latest.cold_repeats != prior.cold_repeats):
         return None
 
+    def effective_prefill(run):
+        effective = run.manifest.get("effective_checks")
+        return effective.get("prefill") if isinstance(effective, dict) else None
+
+    current_effective, old_effective = effective_prefill(report), effective_prefill(baseline)
+    if (not isinstance(current_effective, dict) or current_effective != old_effective
+            or not current_effective.get("request_timeout_seconds")):
+        return None
+
+    current, old = set(latest.input_tokens), set(prior.input_tokens)
+    omitted = current - old, old - current
+    for run, config, settings, extra in zip((report, baseline), configs, (latest, prior), omitted):
+        if extra and not _prefill_window_skipped(run, config, settings, extra):
+            return None
+    return omitted
+
+
+def _prefill_window_skipped(run, config, settings, lengths):
+    from .prefill import CACHE_HIT, COLD, DEFINITION_ID, THRESHOLDS, scenario
+    from .workload_versions import WORKLOAD_VERSIONS
+
+    if not is_supported_schema(run.schema_version) or run.manifest.get("prefill_workload_version") != WORKLOAD_VERSIONS["prefill"]:
+        return False
+    targets = config.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return False
+    if any(not isinstance(target, dict) or not isinstance(target.get("name"), str) for target in targets):
+        return False
+
+    scenario_ids = {scenario(condition, length) for length in lengths for condition in (COLD, CACHE_HIT)}
+    scenario_ids.update(f"prefill_preparation_{length}" for length in lengths)
+    if any(record.scenario in scenario_ids or record.condition_id in scenario_ids
+           or ("prefill" in record.check_ids and any(
+               record.workload.get("prefill_length") == length or record.requested_input_tokens == length
+               or record.fixture_id == f"prefill.{length}.v1"
+               for length in lengths))
+           for record in run.requests):
+        return False
+
+    for target in targets:
+        name = target["name"]
+        checks = [check for check in run.checks if check.id == "prefill" and check.target == name]
+        if len(checks) != 1:
+            return False
+        summary = checks[0].metrics.get("prefill")
+        if (not isinstance(summary, dict) or summary.get("definition") != {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
+                or not isinstance(entries := summary.get("lengths"), list)):
+            return False
+        for length in lengths:
+            selected = [entry for entry in entries
+                        if isinstance(entry, dict) and entry.get("requested_input_tokens") == length]
+            if len(selected) != 1:
+                return False
+            entry = selected[0]
+            if (type(window := entry.get("window")) is not int or window <= 0 or not entry.get("window_source")
+                    or not isinstance(conditions := entry.get("conditions"), dict)):
+                return False
+            for condition, planned in ((COLD, settings.cold_repeats), (CACHE_HIT, 1)):
+                saved = conditions.get(condition)
+                rows = [row for row in run.conditions if row.get("target") == name
+                        and row.get("condition_id") == scenario(condition, length)]
+                if (not isinstance(saved, dict) or saved.get("excluded") != {"window_exceeded": planned}
+                        or saved.get("state") != states.PREFILL_UNAVAILABLE or saved.get("planned") != planned
+                        or saved.get("n") != 0 or saved.get("first_output_n") != 0 or saved.get("request_ids") != []
+                        or any(saved.get(key) is not None for key in ("median_tokens_per_second", "first_output_median_ms"))
+                        or len(rows) != 1 or rows[0].get("planned_kind") != "exact"
+                        or rows[0].get("planned") != planned or rows[0].get("sent") != 0
+                        or rows[0].get("not_sent") != planned or rows[0].get("request_statuses") != {}):
+                    return False
+    return True
 
 def _prefill_saved_positions(run, target, settings):
     from .first_answer import TIMING_MEASUREMENT_VERSION
@@ -2633,13 +2778,13 @@ def _prefill_saved_positions(run, target, settings):
                 break
             cohort[key[1]] = record
         else:
-            positions[length] = (cohort, cold)
+            positions[length] = (dict(sorted(cohort.items())), cold)
     return positions, None
 
 
 def _compare_prefill_rates(report, baseline, target, config, old_config, traffic, *, settings_differ):
     """Describe cold rates only when each planned position has comparable saved evidence."""
-    from .prefill import DEFINITION_ID, PREFILL_SCOPE, PREFILL_SOURCE, prefill_rate
+    from .prefill import COLD, DEFINITION_ID, condition_summary_matches, prefill_rate
 
     latest, prior = _prefill_settings(config), _prefill_settings(old_config)
     if latest is None and prior is None:
@@ -2658,6 +2803,8 @@ def _compare_prefill_rates(report, baseline, target, config, old_config, traffic
         rate, old_rate = prefill_rate(record), prefill_rate(previous)
         if rate is None or old_rate is None:
             return "prefill_evidence_unavailable", None
+        if record.prefill_build_sha256 != previous.prefill_build_sha256:
+            return "prefill_build_differs", None
         if (_prefill_traffic_key(record) != _prefill_traffic_key(previous)
                 or record.requested_max_tokens != latest.max_tokens
                 or previous.requested_max_tokens != prior.max_tokens
@@ -2671,14 +2818,6 @@ def _compare_prefill_rates(report, baseline, target, config, old_config, traffic
         if reason := traffic_error or endpoint_reason(record, previous):
             return reason, None
         return None, (rate, old_rate)
-
-    def agrees(summary, planned, rate):
-        saved_rate = summary.get("median_tokens_per_second")
-        return (type(summary.get("n")) is int and summary["n"] == planned
-                and summary.get("state") == states.PREFILL_MEASURED
-                and (summary.get("source"), summary.get("scope")) == (PREFILL_SOURCE, PREFILL_SCOPE)
-                and type(saved_rate) in (int, float) and 0 < saved_rate <= float_info.max
-                and math.isclose(saved_rate, rate, rel_tol=1e-9))
 
     result = []
     for length in lengths:
@@ -2706,11 +2845,17 @@ def _compare_prefill_rates(report, baseline, target, config, old_config, traffic
                     matched.append(rates)
             if len(matched) == planned:
                 after, before = (median(side) for side in zip(*matched))
-                if agrees(current_summary, planned, after) and agrees(old_summary, planned, before):
+                one_build = len({record.prefill_build_sha256 for record in current_positions.values()}) == 1
+                summaries_agree = all(
+                    summary.get("state") == states.PREFILL_MEASURED and summary.get("n") == planned
+                    and condition_summary_matches(summary, positions.values(), condition=COLD, length=length, planned=planned)
+                    for positions, summary in ((current_positions, current_summary), (old_positions, old_summary))
+                )
+                if one_build and summaries_agree:
                     change = {"baseline": before, "current": after, "delta": after - before}
                 else:
                     matched.clear()
-                    exclusions["prefill_evidence_invalid"] = planned
+                    exclusions["prefill_evidence_invalid" if one_build else "prefill_build_differs"] = planned
         result.append({"input_tokens": length, "matched": len(matched), "planned": planned,
                        "tokens_per_second": change, "exclusions": dict(exclusions)})
     return result
