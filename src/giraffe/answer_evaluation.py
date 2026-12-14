@@ -174,7 +174,7 @@ def evaluate_pack(target_records, specs, limits, concurrency, delays, *,
         if preparation_reason and case["loaded"]["status"] == "pass":
             case["loaded"].update(status="inconclusive", reason=preparation_reason)
     coverage = bool(cases) and all(case["quiet"]["scored"] >= 1 for case in cases)
-    all_scored = all(spec.scorer != "none" for spec in specs)
+    all_scored = all(spec.answer_checked for spec in specs)
     control_status = ("fail" if any(case["quiet"]["status"] == "fail" for case in cases)
                       else "pass" if coverage and all_scored
                           and all(case["quiet"]["status"] == "pass" for case in cases) else "inconclusive")
@@ -231,7 +231,10 @@ def builtin_evidence(records: list[RequestRecord]) -> bool:
     return all(not r.load_point and r.scenario.startswith("correctness_c")
                and r.fixture_id.startswith("correctness.") and r.judgement is None
                and r.workload.get("request_source") in (None, "builtin")
-               and (r.evaluation is None or r.evaluation.scorer == "exact") for r in records)
+               and r.forbidden_matches is None
+               and (r.evaluation is None or (r.evaluation.scorer == "exact"
+                                             and r.evaluation.must_not_contain is None))
+               for r in records)
 
 
 def _valid_timings(row: dict, fields: tuple[str, ...]) -> bool:
@@ -385,7 +388,8 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
     target_records = [r for r in report.requests if r.target == target]
     records = correctness_records(target_records)
     if not builtin_evidence(records):
-        raise ValueError("Saved Answer correctness supports built-in deterministic fixtures only. Judged and loaded questions are unsupported.")
+        raise ValueError("Saved Answer correctness supports built-in deterministic fixtures only. "
+                         "Forbidden-text checks, judged questions and loaded questions are unsupported.")
 
     saved = check.metrics.get(CORRECTNESS_REASSESSMENT_KEY)
     if (not isinstance(saved, dict) or type(saved.get("version")) is not int

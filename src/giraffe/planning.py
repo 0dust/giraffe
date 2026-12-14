@@ -1201,6 +1201,7 @@ def _context_window_article(value):
 
 
 def _count_state(config: RunConfig | ConfigDraft, *,
+                 include_saved_warnings: bool = False,
                  pack_details: dict[str, Any] | None = None,
                  context_windows: dict[str, dict] | None = None,
                  response: Mapping[str, ResponseBatch] | None = None) -> dict[str, Any]:
@@ -1416,9 +1417,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     load_plan = load_time_plan(config.load_test) if "load" in selected else {}
     load_warnings = []
     if load_plan:
-        load_plan["saved_shape_warnings"] = saved_shape_warnings(config)
-        load_warnings.extend({"fields": [], "msg": warning}
-                             for warning in load_plan["saved_shape_warnings"])
+        # Only previews need file warnings. Counting requests must not reopen the fixture file.
+        if include_saved_warnings:
+            load_plan["saved_shape_warnings"] = saved_shape_warnings(config)
+            load_warnings.extend({"fields": [], "msg": warning}
+                                 for warning in load_plan["saved_shape_warnings"])
         for kind, detail in load_plan["workloads"].items():
             count = None if detail["unknown_requests"] else detail["expected_requests"]
             add(f"load_{kind}", count, f"{detail['test_points']} tests, {detail['windows']} sending windows; "
@@ -1804,7 +1807,8 @@ def request_plan(config: RunConfig | ConfigDraft, *,
                  pack_details: dict[str, Any] | None = None, observations=None,
                  context_windows: dict[str, dict] | None = None) -> dict[str, Any]:
     """Full preview plan: request counts plus duration estimates, warnings and settings."""
-    state = _count_state(config, pack_details=pack_details, context_windows=context_windows)
+    state = _count_state(config, pack_details=pack_details, context_windows=context_windows,
+                         include_saved_warnings=True)
     (rows, warnings, load_plan, load_warnings, concurrency_warnings, request_warnings, effective_windows,
      kind, planned, planned_total, planned_counts, known_counts, known, known_total, estimated_total,
      adaptive_estimates, exact_limit, attribution_limit, quotas, evaluator, request_count_label,

@@ -700,9 +700,6 @@ async def execute(run, target, client):
         _plan_condition(run, target, window)
     load_settings = LoadTestSettings(profile=settings.profile,
                                      request_timeout_seconds=run.config.request_timeout_seconds)
-    if run.config.custom_fixtures:
-        from giraffe.fixtures import load_custom_fixtures
-        run.load_custom_specs = load_custom_fixtures(run.config.custom_fixtures)
     sources = run.pack_specs or getattr(run, "load_custom_specs", [])
     # Resolve candidates once from saved inputs, never from later peer results.
     profiles = {user["profile"] for window in windows for user in window["users"]}

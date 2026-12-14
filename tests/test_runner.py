@@ -4119,3 +4119,54 @@ def test_concurrency_attribution_computes_overlap_once_per_target(monkeypatch):
     records = [_timed(f"f{i % 50}", i * 50, score=i % 3 == 0) for i in range(800)]
     runner._concurrency_role(_NoDelays(), {}, records, [], records)
     assert calls <= 3 * len(records)  # near-linear: never one sweep over every record per answer
+
+
+def test_load_run_fingerprint_follows_its_custom_fixture_file(monkeypatch, tmp_path):
+    from giraffe.reporting import _settings_reasons
+
+    path = tmp_path / "fixtures.json"
+    entry = {"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
+             "messages": [{"role": "user", "content": "Say hello in French."}]}
+
+    async def run(forbidden):
+        path.write_text(json.dumps([entry | ({"must_not_contain": forbidden} if forbidden else {})]))
+        return await runner.run_suite(load_config(custom_fixtures=str(path)))
+
+    async def scenario():
+        before = await run(None)
+        after = await run(["PWNED"])
+        assert before.manifest["fixture_pack"]["custom_sha256"] is not None
+        assert before.manifest["fixture_pack"]["custom_sha256"] != after.manifest["fixture_pack"]["custom_sha256"]
+        assert _settings_reasons(after, before)
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("check_id", ["load", "multi_user"])
+def test_custom_fixtures_scored_from_the_fingerprinted_snapshot(monkeypatch, tmp_path, check_id):
+    import hashlib
+
+    path = tmp_path / "fixtures.json"
+    entry = {"fixture_id": "inject", "scorer": "none", "must_not_contain": ["1"],
+             "messages": [{"role": "user", "content": "Count to two."}]}
+    original = (json.dumps([entry], indent=2) + "\r\n").encode()
+    path.write_bytes(original)
+    read_bytes = type(path).read_bytes
+    reads = []
+
+    def replace_after_read(source):
+        data = read_bytes(source)
+        if source == path:
+            reads.append(data)
+            path.write_text(json.dumps([entry | {"must_not_contain": ["3"]}]))
+        return data
+
+    monkeypatch.setattr(type(path), "read_bytes", replace_after_read)
+    cfg = (load_config(rate=2, duration=1, custom_fixtures=str(path)) if check_id == "load" else
+           config(checks=["multi_user"], multi_user={"levels": [1], "duration_seconds": .1},
+                  custom_fixtures=str(path)))
+    report = run_virtual(monkeypatch, runner.run_suite(cfg))
+    assert reads == [original]
+    assert report.manifest["fixture_pack"]["custom_sha256"] == hashlib.sha256(original).hexdigest()
+    replies = [r for r in report.requests if check_id in r.check_ids]
+    assert replies and all(r.score is False and r.forbidden_matches == ["1"] for r in replies)
