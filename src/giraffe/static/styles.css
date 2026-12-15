@@ -282,6 +282,7 @@ main > *:not(.hero-coat) { position: relative; z-index: 1; }
 .notice.warning { color: color-mix(in oklab, var(--blocked) 80%, var(--text)); background: color-mix(in oklab, var(--blocked) 7%, var(--surface)); border-color: color-mix(in oklab, var(--blocked) 25%, transparent); }
 .notice.error, .error-message { color: color-mix(in oklab, var(--fail) 85%, var(--text)); background: color-mix(in oklab, var(--fail) 7%, var(--surface)); border: 1px solid color-mix(in oklab, var(--fail) 28%, transparent); border-radius: var(--r); padding: 12px 14px; font-size: 13px; white-space: pre-line; }
 .notice + .notice { margin-top: 10px; }
+.server-errors, .server-error-detail, .setup-connection-status.error { overflow-wrap: anywhere; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line-2); font: 500 11.5px var(--mono); color: var(--text-2); }
 .toast { position: fixed; z-index: 60; left: 50%; bottom: 24px; transform: translateX(-50%); padding: 10px 16px; background: var(--surface-3); color: var(--text); border: 1px solid var(--line-strong); border-radius: 999px; box-shadow: var(--shadow-lg); font-size: 13px; }
 @media (prefers-reduced-motion: no-preference) {

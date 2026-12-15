@@ -37,10 +37,11 @@ the conclusion and a brief reason, not hidden reasoning or a chain of thought.
 """
 
 
-def _error(judge: JudgeEndpoint, category: str, observed_model: str | None = None) -> JudgeVote:
+def _error(judge: JudgeEndpoint, category: str, observed_model: str | None = None,
+           http_status: int | None = None) -> JudgeVote:
     states.check_judge_vote_error_reason(category)
     return JudgeVote(judge=judge.name, url=judge.url, model=judge.model, status="error",
-                     error_category=category, observed_model=observed_model)
+                     error_category=category, http_status=http_status, observed_model=observed_model)
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict:
@@ -59,9 +60,9 @@ def _vote(judge: JudgeEndpoint, result: RequestRecord) -> JudgeVote:
     if result.status == "cancelled":
         return _error(judge, states.JUDGE_VOTE_ERROR_CANCELLED, observed)
     if not result.valid or result.status != "completed":
-        category = (states.JUDGE_VOTE_ERROR_HTTP_ERROR if result.http_status and result.http_status >= 400
-                    else states.JUDGE_VOTE_ERROR_REQUEST_FAILED)
-        return _error(judge, category, observed)
+        if result.http_status and result.http_status >= 400:
+            return _error(judge, states.JUDGE_VOTE_ERROR_HTTP_ERROR, observed, http_status=result.http_status)
+        return _error(judge, states.JUDGE_VOTE_ERROR_REQUEST_FAILED, observed)
     if result.finish_reason != "stop":
         category = (states.JUDGE_VOTE_ERROR_TRUNCATED_RESPONSE if result.finish_reason == "length"
                     else states.JUDGE_VOTE_ERROR_INVALID_COMPLETION)

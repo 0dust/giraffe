@@ -23,6 +23,7 @@ from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_requ
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
+from giraffe.server_errors import server_error_lines, server_error_text
 from giraffe.stop_cause import stop_kind_of, stopping_fields
 from giraffe.summary_model import headline_detail, prefill_for_display, response_warning_summary, run_headline
 from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnreadableError, is_link,
@@ -183,6 +184,9 @@ def api_report(report: RunReport) -> dict:
         result["observations"].pop("request_counts", None)
     else:
         result["observations"]["request_counts"] = counts
+    # The same derivation and lines as the terminal summary (server_errors.py); absent when there are none.
+    if groups := server_error_lines(report):
+        result["server_errors"] = {target: {**group, "lines": server_error_text(group)} for target, group in groups.items()}
     result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True),
                              # Standalone exports retain timing for requests outside the full-record cap.
