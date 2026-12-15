@@ -147,6 +147,32 @@ def test_saved_prefill_conflicting_counts_withhold_only_affected_rate(monkeypatc
 
 
 @pytest.mark.parametrize("change", [
+    {"first_output_median_ms": 9999.0}, {"first_output_n": 1}, {"first_output_verified_n": 0},
+])
+def test_saved_prefill_withholds_only_contradictory_first_answer(monkeypatch, change):
+    set_prefill_nonces(monkeypatch, 6)
+    (report,) = runs(monkeypatch, plan())
+    conditions = check(report, "prefill").metrics["prefill"]["lengths"][0]["conditions"]
+    conditions["cold"].update(change, first_output_text="Unsupported cache claim.")
+    conditions["cache_hit"]["first_output_text"] = "Unsupported cache claim."
+    restored = RunReport.model_validate_json(report.model_dump_json())
+
+    wire = next(row["metrics"]["prefill"] for row in api_report(restored)["checks"] if row["id"] == "prefill")
+    cold, cache_hit = (wire["lengths"][0]["conditions"][key] for key in ("cold", "cache_hit"))
+    assert cold["state"] == "measured"
+    assert cold["median_tokens_per_second"] == pytest.approx(20_000)
+    assert "first_output_median_ms" not in cold and "first_output_n" not in cold
+    assert not cold.get("first_output_text")
+    assert cache_hit["first_output_median_ms"] == conditions["cache_hit"]["first_output_median_ms"]
+    assert cache_hit["first_output_text"] == "First answer over 1 exact repeats; 1 confirmed by cache counts."
+
+    _, lines = terminal_lines(restored)
+    assert any("Cold · 1,024 tokens: 20,000 tok/s" in line and "first answer" not in line for _, line in lines)
+    assert any("Cold · 2,048 tokens: 20,000 tok/s" in line and "first answer" in line for _, line in lines)
+    assert all("Unsupported cache claim." not in line and "9,999 ms" not in line for _, line in lines)
+
+
+@pytest.mark.parametrize("change", [
     {"n": 0}, {"n": 4}, {"n": 1.5}, {"n": True}, {"planned": None}, {"median_tokens_per_second": 0},
 ])
 def test_invalid_saved_prefill_rate_preserves_first_answer_and_sibling(monkeypatch, change):

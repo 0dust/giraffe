@@ -21,8 +21,8 @@ from .check_verdicts import caveat_text
 from .models import CHECK_NAMES, CheckResult, RequestRecord, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
 from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
-                      PREFILL_SCOPE, PREFILL_SOURCE, THRESHOLDS, condition_summary_matches, saved_settings,
-                      summary_text as prefill_summary_text)
+                      PREFILL_SCOPE, PREFILL_SOURCE, THRESHOLDS, saved_settings,
+                      summary_text as prefill_summary_text, validated_condition_summary)
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 from .server_errors import server_error_lines
 
@@ -39,11 +39,14 @@ def _prefill_measurement(candidate: Any, condition: str, length: int, planned: i
                          records: list[RequestRecord]) -> dict:
     row = candidate if isinstance(candidate, dict) else {}
 
-    def numeric(key: str) -> bool:
-        value = row.get(key)
-        return type(value) in (int, float) and 0 <= value < 2**53
-
+    validated = validated_condition_summary(
+        row, records, condition=condition, length=length, planned=planned,
+        window_exceeded=row.get("excluded") == {"window_exceeded": planned},
+    )
+    expected = validated.expected if validated else {}
     count = row.get("n")
+    rate_fields_match = validated is not None and validated.rate_matches
+    first_fields_match = validated is not None and validated.first_output_matches
     measured = row.get("state") == states.PREFILL_MEASURED
     reason = None
     if measured:
@@ -51,42 +54,37 @@ def _prefill_measurement(candidate: Any, condition: str, length: int, planned: i
             reason = "The saved prefill measurement definition is missing or incompatible. Rerun the check."
         elif row.get("source") != PREFILL_SOURCE or row.get("scope") != PREFILL_SCOPE:
             reason = "The saved prefill measurement source is missing or incompatible. Rerun the check."
-        elif (type(count) is not int or not 1 <= count <= planned or type(row.get("planned")) is not int
-              or row["planned"] != planned or not numeric("median_tokens_per_second")
-              or row["median_tokens_per_second"] == 0):
-            reason = _PREFILL_MISSING
-        elif not condition_summary_matches(row, records, condition=condition, length=length, planned=planned):
+        elif not rate_fields_match:
             reason = _PREFILL_INCONSISTENT
     elif row.get("state") != states.PREFILL_UNAVAILABLE:
         reason = _PREFILL_MISSING
 
-    result = {
-        key: row[key] for key in ("n", "first_output_n", "first_output_median_ms", "median_tokens_per_second",
-                                  "input_tokens_median", "processed_tokens_median", "cached_tokens_median", "prompt_ms_median")
-        if numeric(key)
-    }
-    if type(count) is not int or not 0 <= count <= planned:
-        result.pop("n", None)
-    first_n, verified_n = row.get("first_output_n"), row.get("first_output_verified_n")
-    confirmed = not reason and known_definition and (measured or (
-        type(verified_n) is int and type(first_n) is int and 0 < verified_n <= first_n <= planned
-        and condition_summary_matches(
-            row, records, condition=condition, length=length, planned=planned, include_first_output=True)))
-    label = CONDITION_LABELS[condition] if confirmed else PLANNED_LABELS[condition]
-    if not reason and verified_n == 0 and type(first_n) is int and 0 < first_n <= planned:
+    rate_available = measured and reason is None
+    first_n = expected["first_output_n"] if first_fields_match else 0
+    verified_n = expected["first_output_verified_n"] if first_fields_match else 0
+    label = CONDITION_LABELS[condition] if rate_available or (not measured and verified_n) else PLANNED_LABELS[condition]
+    if first_n and not verified_n and not rate_available:
         label += " · cache unverified"
-    result.update(
+    result = dict(
         planned=planned,
         label=label,
         reason=reason or (row.get("reason") if isinstance(row.get("reason"), str) else None),
-        state=states.PREFILL_MEASURED if measured and not reason else states.PREFILL_UNAVAILABLE,
-        notes=[note for note in row["notes"] if isinstance(note, str)] if isinstance(row.get("notes"), list) else [],
-        first_output_text=row.get("first_output_text") if isinstance(row.get("first_output_text"), str) else "",
+        state=states.PREFILL_MEASURED if rate_available else states.PREFILL_UNAVAILABLE,
+        notes=expected["notes"] if rate_available else [],
+        first_output_text="",
     )
-    if result["state"] == states.PREFILL_MEASURED:
-        result.update(source=PREFILL_SOURCE, scope=PREFILL_SCOPE)
-    else:
-        result.pop("median_tokens_per_second", None)
+    if type(count) is int and count == expected.get("n"):
+        result["n"] = count
+    if first_fields_match:
+        result.update(
+            first_output_n=first_n,
+            first_output_median_ms=expected["first_output_median_ms"],
+            first_output_text=expected["first_output_text"] if first_n else "",
+        )
+    if rate_available:
+        for key in ("source", "scope", "median_tokens_per_second", "input_tokens_median",
+                    "processed_tokens_median", "cached_tokens_median", "prompt_ms_median"):
+            result[key] = expected[key]
     return result
 
 

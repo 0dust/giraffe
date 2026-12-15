@@ -105,9 +105,10 @@ def test_compare_saved_prefill_rates(tmp_path, monkeypatch, capsys, local_tokeni
     baseline_path = write_report(baseline, tmp_path / "before")
     current_path = write_report(current, tmp_path / "after")
     original = current_path.read_bytes(), baseline_path.read_bytes()
-    private_builds = {record.prefill_build_sha256 for report in (baseline, current) for record in report.requests
-                      if record.prefill_build_sha256}
+    private_builds = {record.prefill_build for report in (baseline, current) for record in report.requests
+                      if record.prefill_build is not None}
     assert len(private_builds) == (1 if same_build else 2)
+    private_digests = {value for build in private_builds for value in (build.binding_sha256, build.commit_sha256)}
     capsys.readouterr()
 
     def no_traffic(*args, **kwargs):
@@ -119,8 +120,10 @@ def test_compare_saved_prefill_rates(tmp_path, monkeypatch, capsys, local_tokeni
     text_output = capsys.readouterr().out
     assert main([*args, "--output-format", "json"]) == 2
     json_output = capsys.readouterr().out
-    assert all(value not in output for value in {first_build, second_build, *private_builds}
+    assert all(value not in output for value in {first_build, second_build, *private_digests}
                for output in (text_output, json_output))
+    assert "prefill_build_sha256" not in json_output
+    assert '"prefill_build"' not in json_output
     assert (current_path.read_bytes(), baseline_path.read_bytes()) == original
 
     assert "Matched prompt processing rates" in text_output

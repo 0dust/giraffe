@@ -34,7 +34,7 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.models import PrefillEvidence, RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
@@ -1205,16 +1205,24 @@ class LLMClient:
                     if record._system_fingerprint is not None and record._system_fingerprint != fingerprint:
                         fingerprint_conflict = True
                     record._system_fingerprint = fingerprint
+            elif "system_fingerprint" in data and record.check_ids == ["prefill"]:
+                record._prefill_build_invalid = True
             timings = data.get("timings")
             if observe_prefill and isinstance(timings, dict):
                 # Servers can put these fields in a final event with empty choices.
+                processed = timings.get("prompt_n")
+                cached = timings.get("cache_n")
                 try:
                     prefill_candidate = PrefillEvidence(
                         source="llamacpp.timings", scope="per_request", duration_ms=timings.get("prompt_ms"),
-                        processed_tokens=timings.get("prompt_n"), cached_tokens=timings.get("cache_n"),
+                        processed_tokens=processed, cached_tokens=cached,
                     )
                 except ValidationError:
                     prefill_candidate = None
+                    if record.check_ids == ["prefill"]:
+                        counts = PrefillPromptCounts(processed_tokens=processed, cached_tokens=cached)
+                        if counts.has_counts:
+                            prefill_candidate = counts
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend

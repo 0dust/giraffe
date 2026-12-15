@@ -1481,11 +1481,17 @@ def test_compact_api_report_keeps_explicit_unsent_record():
     assert api_report(saved)["requests"][0]["sent"] is False
 
 
-async def test_individual_request_evidence_excludes_private_prefill_build(tmp_path):
+async def test_public_request_evidence_excludes_private_prefill_build(tmp_path):
+    from giraffe.models import PrefillBuildEvidence
+    from giraffe.report_export import export_payload
+    from giraffe.report_stream import load_request
+
+    build = PrefillBuildEvidence.from_fingerprint("b13304-123456789")
     saved = report(RunConfig.model_validate(config(checks=["prefill"])))
     payload = saved.model_dump(mode="json")
     row = payload["requests"][0]
-    row.update(check_ids=["prefill"], http_status=200, prefill_build_sha256="a" * 64,
+    row.update(check_ids=["prefill"], http_status=200, prefill_build_sha256=build.binding_sha256,
+               prefill_build=build.model_dump(),
                prefill={"source": "llamacpp.timings", "scope": "per_request",
                         "duration_ms": 100.0, "processed_tokens": 1024, "cached_tokens": 0})
     run_dir = tmp_path / "prefill-run"
@@ -1493,15 +1499,23 @@ async def test_individual_request_evidence_excludes_private_prefill_build(tmp_pa
     path = run_dir / "report.json"
     path.write_text(json.dumps(payload))
 
-    from giraffe.report_stream import load_request
-    assert load_request(path, row["id"]).prefill_build_sha256 == "a" * 64
+    restored = load_request(path, row["id"])
+    assert restored.prefill_build == build
+    assert restored.prefill_build_sha256 == build.binding_sha256
+    portable = export_payload(RunReport.model_validate(payload), run_dir, source_sha256="a" * 64)
+    assert portable["requests"][row["id"]]["prefill"] == row["prefill"]
+    portable_json = json.dumps(portable)
     app = create_app(tmp_path)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                  base_url="http://localhost:8787") as client:
         response = await client.get(f"/api/runs/prefill-run/requests/{row['id']}")
     assert response.status_code == 200, response.text
     assert response.json()["prefill"] == row["prefill"]
-    assert "prefill_build_sha256" not in response.json()
+    for text in (response.text, portable_json):
+        assert "prefill_build" not in text
+        assert "b13304-123456789" not in text
+        assert build.commit_sha256 not in text
+        assert build.binding_sha256 not in text
 
 
 async def test_older_saved_report_preserves_unknown_sent_across_api_detail_download_and_mosaic(tmp_path):

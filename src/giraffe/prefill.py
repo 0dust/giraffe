@@ -1,12 +1,12 @@
 """Measure request-attributed prompt processing for unique prompts and exact repeats."""
 from __future__ import annotations
 
-import hashlib
 import math
 import re
 import secrets
 from collections import Counter
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import partial
 from itertools import chain
@@ -16,7 +16,12 @@ from pydantic import ValidationError
 from giraffe import reason_codes as rc, states
 from giraffe.load_observations import WINDOW_TOLERANCE_MS
 from giraffe.models import CheckResult, Prefill, RequestRecord, RequestSpec, _check_config
-from giraffe.request_measurements import prompt_work, qualified_first_output
+from giraffe.request_measurements import (
+    consistent_prompt_counts,
+    prompt_work,
+    qualified_first_output,
+    qualified_token_mark,
+)
 from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection
 from giraffe.stats import median
@@ -25,21 +30,15 @@ COLD, CACHE_HIT = "cold", "cache_hit"
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
 CONDITION_LABELS = {COLD: "Cold", CACHE_HIT: "Cache hit"}
 PLANNED_LABELS = {COLD: "Unique prompt", CACHE_HIT: "Exact repeat"}
-DEFINITION_ID = "prefill-v3"
+DEFINITION_ID = "prefill-v4"
 PREFILL_SOURCE = "llamacpp.timings"
 PREFILL_SCOPE = "per_request"
-# These llama.cpp revisions use the per-request prompt timing and token counts
-# qualified by this measurement definition.
-_QUALIFIED_BUILD_DIGESTS = {
-    fingerprint: hashlib.sha256(fingerprint.encode("ascii")).hexdigest()
-    for fingerprint in ("b12257-17701e48d", "b13269-467be7e23")
-}
 THRESHOLDS = {"cold_max_cached_fraction": .10, "cache_hit_min_cached_fraction": .50}
 INPUT_TOKEN_TOLERANCE = .1
 
 EXCLUSION_TEXT = {
     "no_engine_timing": "no request-attributed engine timing",
-    "no_engine_build": "no supported llama.cpp build reported",
+    "no_engine_build": "no qualifying llama.cpp build reported",
     "mixed_engine_builds": "different llama.cpp builds",
     "cancelled": "cancelled after sending",
     "inconsistent_timing": "invalid or inconsistent engine timing",
@@ -49,11 +48,6 @@ EXCLUSION_TEXT = {
     "window_exceeded": "exceeds the context window",
     "not_sent": "not sent",
 }
-
-
-def qualified_build_digest(fingerprint: str | None) -> str | None:
-    """Return private matching evidence for an exact supported build marker."""
-    return _QUALIFIED_BUILD_DIGESTS.get(fingerprint)
 
 
 def saved_settings(config: dict) -> Prefill | None:
@@ -225,7 +219,8 @@ def _rate_observation(record: RequestRecord) -> tuple[float | None, str | None]:
         return None, "failed"
     if record.prefill is None:
         return None, "no_engine_timing"
-    if record.check_ids != ["prefill"] or record.prefill_build_sha256 not in _QUALIFIED_BUILD_DIGESTS.values():
+    if (record.check_ids != ["prefill"] or record.prefill_build is None
+            or record.prefill_build_sha256 != record.prefill_build.binding_sha256):
         return None, "no_engine_build"
     counts = prompt_work(record, allow_budget_exhausted=True)
     duration, elapsed = record.prefill.duration_ms, record.elapsed_ms
@@ -233,9 +228,9 @@ def _rate_observation(record: RequestRecord) -> tuple[float | None, str | None]:
             or not math.isfinite(elapsed) or elapsed <= 0 or duration > elapsed + WINDOW_TOLERANCE_MS):
         return None, "inconsistent_timing"
     # llama.cpp ends its prompt timer when it produces the first generated token.
-    if record.first_output_ms is not None and (
-        not qualified_first_output(record) or duration > record.first_output_ms + WINDOW_TOLERANCE_MS
-    ):
+    marks = (record.first_token_ms, record.first_reasoning_ms, record.first_output_ms)
+    if any(not qualified_token_mark(mark, elapsed) or duration > mark + WINDOW_TOLERANCE_MS
+           for mark in marks if mark is not None):
         return None, "inconsistent_timing"
     if not cache_matches(record.workload.get("planned_cache"), *counts):
         return None, "partial_reuse"
@@ -256,16 +251,13 @@ def _first_answer_cache(record):
             or request_outcome(record) != "ok" or not qualified_first_output(record)):
         return False, False
     planned = record.workload.get("planned_cache")
-    timing = record.prefill
-    if timing is not None and timing.processed_tokens is not None and timing.cached_tokens is not None:
-        counts = prompt_work(record)
-        matches = counts is not None and cache_matches(planned, *counts)
-        return matches, matches
-    total, cached = record.input_tokens, record.cached_prompt_tokens
-    if cached is None:
+    counts = consistent_prompt_counts(record)
+    if counts is None:
+        return False, False
+    processed, cached = counts
+    if processed is None or cached is None:
         return True, False
-    matches = type(total) is int and type(cached) is int and 0 <= cached <= total and total > 0
-    matches = matches and cache_matches(planned, total - cached, cached)
+    matches = cache_matches(planned, processed, cached)
     return matches, matches
 
 
@@ -327,40 +319,62 @@ def _condition(rows, condition, planned, entry):
     }
 
 
-def condition_summary_matches(
+@dataclass(frozen=True)
+class ValidatedCondition:
+    expected: dict
+    rate_matches: bool
+    first_output_matches: bool
+
+
+def validated_condition_summary(
     summary: dict, rows: Iterable[RequestRecord], *, condition: str, length: int, planned: int,
-    include_first_output: bool = False,
-) -> bool:
-    """Check saved aggregates and covered request IDs against the supplied records."""
+    window_exceeded: bool = False,
+) -> ValidatedCondition | None:
+    """Require coverage and independently validate each measurement against the same records."""
     if not isinstance(summary, dict):
-        return False
-    expected = _condition(rows, condition, planned, {"requested_input_tokens": length})
+        return None
+    entry = {"requested_input_tokens": length}
+    if window_exceeded:
+        entry["exclusion"] = "window_exceeded"
+    expected = _condition(rows, condition, planned, entry)
     ids, saved_ids = expected["request_ids"], summary.get("request_ids")
     if (len(ids) > planned or len(set(ids)) != len(ids) or not isinstance(saved_ids, list)
             or len(saved_ids) != len(ids) or any(not isinstance(record_id, str) for record_id in saved_ids)
             or Counter(saved_ids) != Counter(ids)):
-        return False
+        return None
+
+    def fields_match(fields):
+        for field in fields:
+            if field not in summary or summary[field] != expected[field]:
+                return False
+            value, correct = summary[field], expected[field]
+            if field in {"n", "planned", "first_output_n", "first_output_verified_n"} and type(value) is not int:
+                return False
+            if isinstance(correct, (int, float)) and type(value) not in (int, float):
+                return False
+        return True
+
     excluded = summary.get("excluded")
-    if (not isinstance(excluded, dict) or any(type(count) is not int for count in excluded.values())
-            or excluded != expected["excluded"]):
-        return False
-    fields = (
+    exclusions_match = (isinstance(excluded, dict) and all(type(count) is int for count in excluded.values())
+                        and excluded == expected["excluded"])
+    rate_matches = exclusions_match and fields_match((
         "state", "n", "planned", "source", "scope", "input_tokens_median", "processed_tokens_median",
         "cached_tokens_median", "prompt_ms_median", "median_tokens_per_second",
+    ))
+    first_output_matches = fields_match(("first_output_median_ms", "first_output_n", "first_output_verified_n"))
+    return ValidatedCondition(expected, rate_matches, first_output_matches)
+
+
+def condition_summary_matches(
+    summary: dict, rows: Iterable[RequestRecord], *, condition: str, length: int, planned: int,
+    include_first_output: bool = False, window_exceeded: bool = False,
+) -> bool:
+    """Check saved aggregates and covered request IDs against the supplied records."""
+    validated = validated_condition_summary(
+        summary, rows, condition=condition, length=length, planned=planned, window_exceeded=window_exceeded,
     )
-    if include_first_output:
-        fields += ("first_output_median_ms", "first_output_n", "first_output_verified_n", "label")
-    for field in fields:
-        if field not in summary:
-            return False
-        value, correct = summary[field], expected[field]
-        if field in {"n", "planned", "first_output_n", "first_output_verified_n"} and type(value) is not int:
-            return False
-        if isinstance(correct, (int, float)) and type(value) not in (int, float):
-            return False
-        if value != correct:
-            return False
-    return True
+    return (validated is not None and validated.rate_matches
+            and (not include_first_output or validated.first_output_matches))
 
 
 def summary_text(lengths):

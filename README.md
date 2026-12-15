@@ -278,9 +278,9 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 The catalog includes verdict checks and three server observations: **GPU metrics**,
 **Prompt cache evidence** and **Prompt processing speed**. GPU hardware faults
 and an exceeded configured GPU temperature limit can fail the run. The prompt
-processing diagnostic measures rates on supported llama.cpp builds with usable
-response timing and token counts. Baseline comparisons describe changes in
-matched cold rates on the same build.
+processing diagnostic measures rates from llama.cpp responses with a well-formed
+build fingerprint, usable timing and token counts. Baseline comparisons describe
+changes in matched cold rates on the same build.
 See [Prompt processing speed](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#prompt-processing-speed).
 
 For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)

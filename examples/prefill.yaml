@@ -1,10 +1,9 @@
 config_version: 2
 # Edit the endpoint and served model ID before running the example.
 # giraffe run --config examples/prefill.yaml
-# Rates require official llama.cpp build b13269-467be7e23 or b12257-17701e48d.
-# If the response lacks a supported build fingerprint, use one of these builds
-# and an endpoint that preserves the fingerprint and timing. For --baseline,
-# capture a fresh Prefill run on the same supported build.
+# Use a llama.cpp endpoint that preserves each response's build fingerprint
+# (b<build>-<revision>), prompt timing and token counts. For --baseline, use a
+# Prefill run measured with v4 on the same reported build.
 # This diagnostic plans 12 requests when all lengths fit. A completed
 # Prefill-only run is inconclusive and exits 2 by default.
 targets:

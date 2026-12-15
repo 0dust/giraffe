@@ -21,8 +21,7 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
-from .models import PrefillEvidence, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
-from .prefill import qualified_build_digest
+from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
 from .stop_cause import stopping_fields
@@ -372,9 +371,15 @@ def _qualify_prefill(run: _Run, target: Target, record: RequestRecord) -> None:
     # A response can identify its own engine when a target mixes backends.
     if (_LLAMACPP_BUILD.fullmatch(fingerprint or "")
             or engines == {"llamacpp"} and target.name not in run.ollama_targets):
+        if isinstance(candidate, PrefillPromptCounts):
+            record.prefill_prompt_counts = candidate
+            return
         record.prefill = candidate
-        if record.check_ids == ["prefill"]:
-            record.prefill_build_sha256 = qualified_build_digest(fingerprint)
+        if record.check_ids == ["prefill"] and not record._prefill_build_invalid:
+            build = PrefillBuildEvidence.from_fingerprint(fingerprint)
+            if build is not None:
+                record.prefill_build = build
+                record.prefill_build_sha256 = build.binding_sha256
 
 
 async def request(

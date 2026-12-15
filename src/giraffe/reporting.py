@@ -2666,7 +2666,9 @@ def _prefill_window_omissions(report, baseline):
 
 
 def _prefill_window_skipped(run, config, settings, lengths):
-    from .prefill import CACHE_HIT, COLD, DEFINITION_ID, THRESHOLDS, scenario
+    from .prefill import (
+        CACHE_HIT, COLD, DEFINITION_ID, INPUT_TOKEN_TOLERANCE, THRESHOLDS, condition_summary_matches, scenario,
+    )
     from .workload_versions import WORKLOAD_VERSIONS
 
     if not is_supported_schema(run.schema_version) or run.manifest.get("prefill_workload_version") != WORKLOAD_VERSIONS["prefill"]:
@@ -2698,24 +2700,44 @@ def _prefill_window_skipped(run, config, settings, lengths):
             return False
         for length in lengths:
             selected = [entry for entry in entries
-                        if isinstance(entry, dict) and entry.get("requested_input_tokens") == length]
+                        if isinstance(entry, dict) and type(entry.get("requested_input_tokens")) is int
+                        and entry["requested_input_tokens"] == length]
             if len(selected) != 1:
                 return False
             entry = selected[0]
-            if (type(window := entry.get("window")) is not int or window <= 0 or not entry.get("window_source")
+            if (type(window := entry.get("window")) is not int or window <= 0
+                    or not isinstance(source := entry.get("window_source"), str) or not source
                     or not isinstance(conditions := entry.get("conditions"), dict)):
+                return False
+            local_count = entry.get("local_input_tokens")
+            tolerance = length * INPUT_TOKEN_TOLERANCE
+            if type(local_count) is not int or local_count <= 0 or abs(local_count - length) > tolerance:
+                return False
+            # Only the first calibration count was saved. A later prompt may have been longer.
+            max_input_tokens = local_count if settings.cold_repeats == 1 else length + math.floor(tolerance)
+            if max_input_tokens + settings.max_tokens <= window:
                 return False
             for condition, planned in ((COLD, settings.cold_repeats), (CACHE_HIT, 1)):
                 saved = conditions.get(condition)
                 rows = [row for row in run.conditions if row.get("target") == name
                         and row.get("condition_id") == scenario(condition, length)]
-                if (not isinstance(saved, dict) or saved.get("excluded") != {"window_exceeded": planned}
-                        or saved.get("state") != states.PREFILL_UNAVAILABLE or saved.get("planned") != planned
-                        or saved.get("n") != 0 or saved.get("first_output_n") != 0 or saved.get("request_ids") != []
-                        or any(saved.get(key) is not None for key in ("median_tokens_per_second", "first_output_median_ms"))
-                        or len(rows) != 1 or rows[0].get("planned_kind") != "exact"
-                        or rows[0].get("planned") != planned or rows[0].get("sent") != 0
-                        or rows[0].get("not_sent") != planned or rows[0].get("request_statuses") != {}):
+                if not condition_summary_matches(
+                    saved, [], condition=condition, length=length, planned=planned,
+                    include_first_output=True, window_exceeded=True,
+                ):
+                    return False
+                if len(rows) != 1:
+                    return False
+                row = rows[0]
+                if (row.get("planned_kind") != "exact" or row.get("check_id") != "prefill"
+                        or row.get("planned_condition") is not True or row.get("lifecycle_status") != "finished"
+                        or row.get("status") != states.CONDITION_AGGREGATE_SKIPPED
+                        or row.get("aggregate_status") != states.CONDITION_AGGREGATE_SKIPPED
+                        or row.get("request_statuses") != {}):
+                    return False
+                counts = dict.fromkeys(("sent", "started", "running", "completed", "failed"), 0)
+                counts.update(planned=planned, not_sent=planned, not_started=planned)
+                if any(type(row.get(key)) is not int or row[key] != count for key, count in counts.items()):
                     return False
     return True
 

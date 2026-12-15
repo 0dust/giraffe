@@ -730,9 +730,9 @@ measured rates.
 | Value | Meaning |
 | --- | --- |
 | `no_engine_timing` | The request lacks request-linked engine timing. |
-| `no_engine_build` | The response lacks evidence of a supported llama.cpp build. |
-| `mixed_engine_builds` | Otherwise eligible rates for the condition came from different supported builds. |
-| `inconsistent_timing` | Timing or counts are invalid, counts conflict with usage, or prefill time exceeds qualified first-answer or total request time beyond the timing tolerance. |
+| `no_engine_build` | The response lacks a well-formed, consistent llama.cpp build fingerprint. |
+| `mixed_engine_builds` | Otherwise eligible rates for the condition report different llama.cpp build fingerprints. |
+| `inconsistent_timing` | Timing or counts are invalid, timing and usage counts conflict, or prefill time exceeds a measured first generated token, reasoning, answer or completion time beyond the timing tolerance. |
 | `partial_reuse` | Reuse exceeds 10% for a unique prompt or falls below 50% for an exact repeat. |
 | `failed` | The request failed to complete successfully. |
 | `cancelled` | The request was cancelled after sending. |

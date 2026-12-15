@@ -10,6 +10,7 @@ from giraffe import local_tokenizer, prefill as prompt_workload
 from giraffe import reason_codes as rc, states
 from giraffe.fixtures import reasoning_budget
 from giraffe.planning import request_plan
+from giraffe.reporting import compare_baseline
 from giraffe.runner import run_suite
 from tests.sim_endpoint import SimEndpoint
 from tests.test_gpu_reliability import NAMES as GPU_METRIC_NAMES
@@ -95,6 +96,48 @@ def test_prefill_reasoning_budget_exhaustion_stays_out_of_access_and_serving(mon
             len(expected_rows), len(expected_rows), 0, {},
         )
         assert row["request_ids"] == [record.id for record in expected_rows]
+
+
+@pytest.mark.parametrize("reasoning_only", [False, True])
+def test_prefill_bounds_prompt_duration_by_first_reasoning(monkeypatch, reasoning_only):
+    text = "<think> test " + ("step " * 10 if reasoning_only else "</think> OK")
+    monkeypatch.setattr(SimEndpoint, "_answer", staticmethod(lambda _: text))
+
+    async def scenario():
+        metadata = {
+            "system_fingerprint": "b13269-467be7e23",
+            "timings": {"prompt_n": 900, "cache_n": 0, "prompt_ms": 100},
+            "usage": {"prompt_tokens": 900, "completion_tokens": 8 if reasoning_only else 4},
+        }
+        with SimEndpoint(first_token_delay=.105, chunk_delay=.150, completion_metadata=metadata) as endpoint:
+            selected = config(endpoint, checks=["prefill"], stream=True,
+                              prefill={"input_tokens": [1024], "cold_repeats": 2})
+            baseline = await run_suite(selected)
+            endpoint.first_token_delay = .005
+            metadata["timings"]["prompt_ms"] = 300
+            return baseline, await run_suite(selected)
+
+    baseline, current = run_virtual(monkeypatch, scenario())
+    assert lengths(baseline)[1024]["conditions"]["cold"]["median_tokens_per_second"] == pytest.approx(9000)
+    for record in current.requests:
+        if record.scenario != "prefill_cold_1024":
+            continue
+        assert record.first_reasoning_ms == pytest.approx(155.5)
+        assert record.elapsed_ms > 300
+        if reasoning_only:
+            assert reasoning_budget(record)
+            assert record.first_output_ms is None
+        else:
+            assert record.first_output_ms == pytest.approx(455.5)
+    cold = lengths(current)[1024]["conditions"]["cold"]
+    assert cold["n"] == 0
+    assert cold["first_output_n"] == (0 if reasoning_only else 2)
+    assert cold["excluded"] == {"inconsistent_timing": 2}
+    restored = [type(report).model_validate_json(report.model_dump_json()) for report in (current, baseline)]
+    comparison = compare_baseline(*restored)
+    [row] = comparison.baseline["targets"][0]["prefill_rates"]
+    assert row["matched"] == 0
+    assert row["tokens_per_second"] is None
 
 
 def run_prefill_context_rejection(monkeypatch, reject_request):
@@ -301,3 +344,56 @@ def test_prefill_leaves_the_last_gpu_sample_available_with_no_extra_polls(monkey
         cold = lengths(report)[1024]["conditions"]["cold"]
         assert cold["excluded"] == {"no_engine_timing": 2}
         assert cold["median_tokens_per_second"] is None
+
+
+@pytest.mark.parametrize("duration", [{}, {"prompt_ms": 0}, {"prompt_ms": "invalid"}],
+                         ids=["missing-duration", "zero-duration", "invalid-duration"])
+@pytest.mark.parametrize(("counts", "usage", "answer_n", "verified"), [
+    ({"cache_n": 900}, {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 0}}, 0, 0),
+    ({"cache_n": 900}, {"prompt_tokens_details": {"cached_tokens": 0}}, 0, 0),
+    ({"cache_n": 0}, {"prompt_tokens": 1000}, 2, 2),
+    ({"prompt_n": 1100}, {"prompt_tokens": 1000}, 0, 0),
+    ({"prompt_n": 1000}, {"prompt_tokens_details": {"cached_tokens": 0}}, 2, 2),
+    ({}, {"prompt_tokens": 1000}, 2, 0),
+])
+def test_partial_cache_counts_preserve_first_answer_cache_without_duration(
+    monkeypatch, counts, usage, answer_n, verified, duration,
+):
+    from giraffe.models import RunReport
+    from giraffe.prefill import validated_condition_summary
+    from giraffe.run_wire import public_request_record
+
+    async def replay():
+        with SimEndpoint(first_token_delay=.05, completion_metadata={
+            "system_fingerprint": "b13269-467be7e23",
+            "timings": {**counts, **duration},
+            "usage": {**usage, "completion_tokens": 1},
+        }) as endpoint:
+            return await run_suite(config(endpoint, checks=["first_output", "prefill"], stream=True,
+                                          prefill={"input_tokens": [1024], "cold_repeats": 2}))
+
+    report = run_virtual(monkeypatch, replay())
+    assert check(report, "first_output").status == "pass"
+    restored = RunReport.model_validate_json(report.model_dump_json())
+    for candidate in (report, restored):
+        rows = [row for row in candidate.requests if row.scenario == "prefill_cold_1024"]
+        assert len(rows) == 2 and all(row.first_output_ms == pytest.approx(50.5) for row in rows)
+        assert all(row.prefill is None and "prefill_prompt_counts" not in public_request_record(row) for row in rows)
+        ordinary = [row for row in candidate.requests if row.check_ids != ["prefill"]]
+        assert ordinary and all(row.prefill is None and row.prefill_prompt_counts is None for row in ordinary)
+        for row in rows:
+            saved_counts = row.prefill_prompt_counts
+            if counts:
+                assert saved_counts.processed_tokens == counts.get("prompt_n")
+                assert saved_counts.cached_tokens == counts.get("cache_n")
+            else:
+                assert saved_counts is None
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["n"] == 0 and cold["median_tokens_per_second"] is None
+    assert (cold["first_output_n"], cold["first_output_verified_n"]) == (answer_n, verified)
+    rows = [row for row in restored.requests if row.scenario == "prefill_cold_1024"]
+    validated = validated_condition_summary(cold, rows, condition="cold", length=1024, planned=2)
+    assert validated is not None and validated.rate_matches and validated.first_output_matches
+    saved = validated.expected
+    assert (saved["first_output_n"], saved["first_output_verified_n"]) == (answer_n, verified)
+    assert saved["label"] == cold["label"]

@@ -670,10 +670,13 @@ diagnostics do not change run acceptance or baseline verdicts.
 ## Prompt processing speed
 
 Select `prefill` to measure the median prompt processing rate at each prompt
-length. For Prefill rates, the response `system_fingerprint` must match an
-exact supported llama.cpp build. Giraffe supports the official builds
-[`b13269-467be7e23`](https://github.com/ggml-org/llama.cpp/releases/tag/b13269) and
-[`b12257-17701e48d`](https://github.com/ggml-org/llama.cpp/releases/tag/b12257).
+length. Giraffe evaluates the build fingerprint, timing and counts reported by
+each response. The `system_fingerprint` must consistently report a llama.cpp
+build in the form `b<build>-<revision>`, with a positive decimal build number
+and a lowercase hexadecimal Git revision. Compatible future builds can supply
+rates without a Giraffe update. The fingerprint is self-reported.
+See the [llama.cpp response format](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-task.cpp)
+and [timing fields](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-common.cpp).
 
 Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
 adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
@@ -694,24 +697,23 @@ describe the planned requests. The report uses **Cold** when counts confirm
 at most 10% reuse on a unique prompt and **Cache hit** when counts confirm at
 least 50% reuse on an exact repeat.
 
-Giraffe divides newly processed tokens by server prefill time in seconds.
-The reported new and cached token counts must agree with usage counts when
-supplied. Within a small timing tolerance, server prefill time must fit within
-total request time and, when measurable, time to first answer. The report shows
-the eligible sample count and median rate for each length and condition.
-Missing or conflicting evidence leaves the affected rate unavailable.
+Giraffe divides newly processed tokens by server prefill time in seconds. The
+duration must fit within total request time and the earliest measured generated
+token, reasoning or answer time, allowing a small timing tolerance. The new and
+cached counts must agree with usage counts when supplied. Conflicting counts
+also exclude the first-answer sample from the affected Prefill condition.
 
-If the rate is unavailable because the build is missing or unsupported, run
-against a supported llama.cpp build and use an endpoint that preserves its
-response fingerprint and timing. First-answer observations can still be
-available independently of the rate.
+The report shows the eligible sample count and median rate for each length
+and condition. Requests with missing, invalid or inconsistent rate evidence
+are excluded. A condition's rate is unavailable if no samples qualify or
+otherwise eligible samples report different builds.
 
 A baseline comparison shows descriptive differences for cold rates at matching
-workload positions on the same supported build with comparable token counts,
+workload positions on the same reported build with comparable token counts,
 request settings, routing and traffic. Compare saved runs with
 `giraffe compare runs/after --baseline runs/before` to see the rates, matched
-sample counts, and reasons for unavailable comparisons. Capture a fresh
-baseline for Prefill rate comparisons using the v3 measurement definition.
+sample counts, and reasons for unavailable comparisons. Rerun older Prefill
+baselines with the v4 measurement definition before comparing rates.
 Prompt processing speed is an optional observation. A completed Prefill-only
 run is inconclusive and exits with status 2 by default, even when the baseline
 comparison reports matched cold-rate differences.

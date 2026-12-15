@@ -1,6 +1,5 @@
 """Prompt processing speed uses qualified timing for the prompts it actually sends."""
 
-import hashlib
 import json
 
 import pytest
@@ -11,7 +10,7 @@ from giraffe.cli import load_report, main
 from giraffe.conditions import condition_for
 from giraffe.deployment import now, probe_context_windows
 from giraffe.evidence import EvidenceWriter
-from giraffe.models import RequestRecord, RunConfig
+from giraffe.models import PrefillBuildEvidence, RequestRecord, RunConfig
 from giraffe.planning import request_plan
 from giraffe.prefill import DEFINITION_ID, prefill_rate
 from giraffe.reporting import write_report
@@ -167,12 +166,15 @@ def test_mixed_run_keeps_ordinary_and_dedicated_timings_in_report_and_journal(mo
         assert (evidence["source"], evidence["scope"]) == ("llamacpp.timings", "per_request")
         assert evidence["duration_ms"] == pytest.approx(evidence["processed_tokens"] * .05)
         assert evidence["cached_tokens"] == record.cached_prompt_tokens
-    expected_build = hashlib.sha256(b"b13269-467be7e23").hexdigest()
+    expected_build = PrefillBuildEvidence.from_fingerprint("b13269-467be7e23")
     for record_id in dedicated_ids:
-        assert saved[record_id]["prefill_build_sha256"] == journal[record_id]["prefill_build_sha256"] == expected_build
+        assert (saved[record_id]["prefill_build_sha256"] == journal[record_id]["prefill_build_sha256"]
+                == expected_build.binding_sha256)
+        assert saved[record_id]["prefill_build"] == journal[record_id]["prefill_build"] == expected_build.model_dump()
     for record_id in ordinary_ids:
-        assert "prefill_build_sha256" not in saved[record_id] and "prefill_build_sha256" not in journal[record_id]
-    assert "b13269-467be7e23" not in saved_text + journal_text
+        assert {"prefill_build", "prefill_build_sha256"}.isdisjoint(saved[record_id])
+        assert {"prefill_build", "prefill_build_sha256"}.isdisjoint(journal[record_id])
+    assert "467be7e23" not in saved_text + journal_text
     assert check(restored, "prefill").metrics == check(mixed, "prefill").metrics
 
 
@@ -250,8 +252,46 @@ def test_prefill_duration_cannot_extend_past_first_output(monkeypatch, duration_
         assert check(report, "prefill").status == "inconclusive"
 
 
+@pytest.mark.parametrize(("counts", "usage", "answer_n", "verified"), [
+    ({"cache_n": 900}, {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 0}}, 0, 0),
+    ({"cache_n": 0}, {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 900}}, 0, 0),
+    ({"cache_n": 900}, {"prompt_tokens_details": {"cached_tokens": 0}}, 0, 0),
+    ({"prompt_n": 1100}, {"prompt_tokens": 1000}, 0, 0),
+    ({"cache_n": 1100}, {"prompt_tokens": 1000}, 0, 0),
+    ({}, {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 1100}}, 0, 0),
+    ({"prompt_n": 900, "cache_n": 0}, {"prompt_tokens": 1000}, 0, 0),
+    ({"prompt_n": 900}, {"prompt_tokens": 1000, "prompt_tokens_details": {"cached_tokens": 0}}, 0, 0),
+    ({"cache_n": 0}, {"prompt_tokens": 1000}, 2, 2),
+    ({"prompt_n": 1000}, {"prompt_tokens": 1000}, 2, 2),
+    ({"prompt_n": 1000}, {"prompt_tokens_details": {"cached_tokens": 0}}, 2, 2),
+    ({}, {"prompt_tokens": 1000}, 2, 0),
+    ({}, {"prompt_tokens": 0}, 0, 0),
+    ({"cache_n": 900}, {"prompt_tokens": 1000}, 0, 0),
+])
+def test_partial_cache_counts_preserve_only_coherent_first_answers(monkeypatch, counts, usage, answer_n, verified):
+    async def replay():
+        with SimEndpoint(first_token_delay=.05, completion_metadata={
+            "system_fingerprint": "b13269-467be7e23",
+            "timings": {**counts, "prompt_ms": 40},
+            "usage": {**usage, "completion_tokens": 1},
+        }) as endpoint:
+            return await run_suite(config(endpoint, checks=["first_output", "prefill"], stream=True,
+                                          prefill={"input_tokens": [1024], "cold_repeats": 2}))
+
+    report = run_virtual(monkeypatch, replay())
+    assert check(report, "first_output").status == "pass"
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["n"] == 0
+    assert cold["first_output_n"] == answer_n
+    assert cold["first_output_verified_n"] == verified
+    assert cold["label"] == ("Cold" if verified else "Unique prompt · cache unverified" if answer_n else "Unique prompt")
+    for record in report.requests:
+        if record.scenario == "prefill_cold_1024":
+            assert record.first_output_ms == pytest.approx(50.5)
+
+
 @pytest.mark.parametrize("build", [
-    None, "b0-abc", "b123-ABC", "b123-abc-tail", "b" + "9" * 100 + "-abc", "b123-abcdefabc",
+    None, "b0-abc", "b123-ABC", "b123-abc-tail", "b" + "9" * 100 + "-abc", "b0123-abcdefabc",
 ])
 def test_dedicated_rates_require_a_valid_build_even_on_a_declared_engine(monkeypatch, build):
     report, = runs(monkeypatch, plan(timings={**LLAMACPP, "build": build},
@@ -284,7 +324,8 @@ def test_condition_with_mixed_builds_withholds_rates_but_keeps_first_answers(mon
     assert repeat["state"] == "measured"
 
 
-@pytest.mark.parametrize(("elapsed_ms", "first_output_ms", "expected"), [
+@pytest.mark.parametrize("mark", ["first_token_ms", "first_reasoning_ms", "first_output_ms"])
+@pytest.mark.parametrize(("elapsed_ms", "mark_ms", "expected"), [
     (102_400.0, None, 10.0),
     (102_399.9995, None, 10.0),
     (102_405.0, 102_399.9995, 10.0),
@@ -297,27 +338,28 @@ def test_condition_with_mixed_builds_withholds_rates_but_keeps_first_answers(mon
     (float("nan"), None, None),
     (float("inf"), None, None),
 ])
-def test_prefill_rate_requires_possible_server_duration(elapsed_ms, first_output_ms, expected):
+def test_prefill_rate_requires_possible_server_duration(mark, elapsed_ms, mark_ms, expected):
+    build = PrefillBuildEvidence.from_fingerprint("b13269-467be7e23")
     record = RequestRecord(
         id="r1", target="local", fixture_id="prefill.1024.v1", scenario="prefill_cold_1024",
         check_ids=["prefill"], started_at="", status="completed", http_status=200, sent=True,
         valid=True, elapsed_ms=102_400.0, input_tokens=1024, cached_prompt_tokens=0,
-        prefill_build_sha256=hashlib.sha256(b"b13269-467be7e23").hexdigest(),
+        prefill_build=build, prefill_build_sha256=build.binding_sha256,
         workload={"prefill_definition": DEFINITION_ID, "planned_cache": "unique"},
         prefill={"source": "llamacpp.timings", "scope": "per_request", "duration_ms": 102_400.0,
                  "processed_tokens": 1024, "cached_tokens": 0},
     )
-    assert prefill_rate(record.model_copy(update={"elapsed_ms": elapsed_ms, "first_output_ms": first_output_ms})) == expected
+    assert prefill_rate(record.model_copy(update={"elapsed_ms": elapsed_ms, mark: mark_ms})) == expected
 
 
-def test_saved_prefill_build_without_a_qualified_revision_cannot_restore_a_rate(monkeypatch):
+def test_saved_prefill_build_without_its_bound_evidence_cannot_restore_a_rate(monkeypatch):
     report, = runs(monkeypatch, plan(settings={"input_tokens": [1024]}))
     record = next(r for r in report.requests if r.scenario == "prefill_cold_1024")
     assert prefill_rate(record) is not None
 
     saved = record.model_dump(mode="json")
-    for digest in (None, "b13269-467be7e23", hashlib.sha256(b"b123-abcdefabc").hexdigest()):
-        restored = RequestRecord.model_validate(saved | {"prefill_build_sha256": digest})
+    for missing in ("prefill_build", "prefill_build_sha256"):
+        restored = RequestRecord.model_validate({key: value for key, value in saved.items() if key != missing})
         assert restored.prefill == record.prefill
         assert restored.first_output_ms == record.first_output_ms
         assert prefill_rate(restored) is None

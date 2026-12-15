@@ -86,22 +86,50 @@ def test_mixed_ordinary_results_and_timings_ignore_prefill_availability(monkeypa
 
 @pytest.mark.parametrize("change", [
     "skipped", "executed", "unproven", "changed_max_tokens", "changed_timeout", "missing_projection",
+    "unexpected_completion", "unexpected_measurement", "impossible_window", "uncalibrated_count",
+    "later_prompt_exceeds",
 ])
 def test_added_prefill_length_only_preserves_ordinary_comparisons_when_proven_unsent(monkeypatch, change):
     set_prefill_nonces(monkeypatch, count=15)
+    if change == "later_prompt_exceeds":
+        from giraffe import local_tokenizer
+
+        prepare = local_tokenizer.prepare_messages
+
+        async def prepare_with_longer_variant(*args, **kwargs):
+            result = await prepare(*args, **kwargs)
+            if result["target_tokens"] == 4096:
+                result["input_counts"][-1] = 4097
+            return result
+
+        monkeypatch.setattr(local_tokenizer, "prepare_messages", prepare_with_longer_variant)
+    window = {"executed": 8192, "later_prompt_exceeds": 4104}.get(change, 3000)
     options = {"checks": ["access", "serving", "first_output", "prefill"],
-               "target": {"deployment": {"serving": {"context_limit": 8192 if change == "executed" else 3000}}}}
+               "target": {"deployment": {"serving": {"context_limit": window}}}}
     old, current = runs(monkeypatch, plan(**options), plan(
         settings={"input_tokens": [1024, 2048, 4096], **({"max_tokens": 4} if change == "changed_max_tokens" else {})},
         **options,
     ))
-    added = lengths(current)[4096]["conditions"]
+    length_row = lengths(current)[4096]
+    added = length_row["conditions"]
     if change == "executed":
         assert added["cold"]["n"] == 3
     else:
         assert added["cold"]["excluded"] == {"window_exceeded": 3}
     if change == "unproven":
         added["cache_hit"]["excluded"] = {"not_sent": 1}
+    elif change == "unexpected_completion":
+        condition = next(row for row in current.conditions if row["condition_id"] == "prefill_cold_4096")
+        condition["completed"] = 3
+    elif change == "unexpected_measurement":
+        added["cold"].update(processed_tokens_median=2500, prompt_ms_median=200)
+    elif change == "impossible_window":
+        length_row["window"] = 65_536
+    elif change == "uncalibrated_count":
+        length_row["local_input_tokens"] = 5000
+    elif change == "later_prompt_exceeds":
+        assert length_row["local_input_tokens"] == 4096
+        assert "Up to 4,097 input tokens" in added["cold"]["reason"]
     elif change == "changed_timeout":
         current.manifest["effective_checks"]["prefill"]["request_timeout_seconds"] = 4.0
     elif change == "missing_projection":
@@ -110,7 +138,7 @@ def test_added_prefill_length_only_preserves_ordinary_comparisons_when_proven_un
     reference = compare_baseline(saved(old), saved(old)).baseline["targets"][0]
     compared = compare_baseline(saved(current), saved(old))
     target = compared.baseline["targets"][0]
-    if change == "skipped":
+    if change in {"skipped", "later_prompt_exceeds"}:
         assert target["status"] == reference["status"] == "pass"
         assert len(target["comparisons"]) == len(reference["comparisons"]) > 0
         assert len(target["request_timings"]) == len(reference["request_timings"]) > 0
