@@ -33,6 +33,9 @@ def grade(output, *, expected="B", scorer="choice", forbidden=None, **overrides)
     "B\nA (for instance) is incorrect.", "B\nA or C (both composite) are wrong.",
     'B\nAnswer: "B"', "B\nFinal answer: [B]", "B\nI choose B (six).",
     "<think>A\nC</think>B\nIt is prime.",
+    "B)", " B) Two", "(B) Two", "b) two\nIt is prime.", "B) Two, because it is prime.",
+    "Answer: B) Two", "B) Both A and C are composite.", "B) Two\nAnswer: B",
+    "B) f(x) = 2", "B) Two (B) Two", "B) T-shaped", "B) K", "B) X-ray diffraction",
 ])
 def test_choice_grades_the_selection_only(output):
     record = grade(output)
@@ -42,7 +45,9 @@ def test_choice_grades_the_selection_only(output):
     assert scoring_facts(record)["scorer"] == "choice"
 
 
-@pytest.mark.parametrize("output", ["A", "a, because B is wrong", "A\nB is wrong", "Answer: (A)"])
+@pytest.mark.parametrize("output", ["A", "a, because B is wrong", "A\nB is wrong", "Answer: (A)",
+                                    "A) One", "(A) One\nB is wrong", "A) B is wrong",
+                                    "A) T-shaped"])
 def test_wrong_choice_reports_the_selected_letter_without_explanation(output):
     record = grade(output)
     assert record.score is False
@@ -67,6 +72,8 @@ def test_wrong_choice_reports_the_selected_letter_without_explanation(output):
     'B\nAnswer: "C"', "B\nFinal answer: [C]",
     "B\nB or C (both work).", "B\n(B) or (C) (either).", "B\nI choose C;",
     "B\nA or C", "B\n\n(C)", "B\nC. Another option", "Reasoning\nB",
+    "B) or C", "B) B or C", "B) Two\nAnswer: C", "B)Two", "B) Two\nC is correct.",
+    "B) Two C) Three", "B) Two, (C) Three", "B) Wrong. C) Right", "A) One B) Two C) Three",
 ])
 def test_unreadable_answers_never_pass_or_get_exact_match_diagnostics(output):
     record = grade(output)
