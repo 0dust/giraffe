@@ -322,7 +322,9 @@ async def test_api_connection_rejection_mentions_request_options(tmp_path, monke
     assert response.json()["detail"] == (
         "The server returned HTTP 400. Check the model name, the OpenAI-compatible endpoint "
         "and request_options (reasoning_effort).")
-    assert "invalid reasoning value" not in response.text and "bogus" not in response.text
+    # The server's own words travel only as server_message, beside the detail (issue 337).
+    assert "invalid reasoning value" not in response.json()["detail"] and "bogus" not in response.json()["detail"]
+    assert response.json()["server_message"] == body["error"]["message"]
     assert "rejected request_options" not in response.text
     assert len(requests) == 1
     payload = json.loads(requests[0].content)
@@ -344,7 +346,10 @@ async def test_api_connection_rejection_prefers_param_over_prose(tmp_path, monke
     assert response.json()["detail"] == (
         "The server returned HTTP 400 and rejected request_options.reasoning_effort. "
         "Check that field's value or remove it from the configuration.")
-    assert "chat_template_kwargs" not in response.text and "bogus" not in response.text
+    # The prose is the server's own message, beside the detail and never in it (issue 337).
+    assert "chat_template_kwargs" not in response.json()["detail"] and "bogus" not in response.text
+    assert response.json()["server_message"] == (
+        "Invalid value for reasoning_effort. The supplied chat_template_kwargs was accepted.")
     assert len(requests) == 1
 
 

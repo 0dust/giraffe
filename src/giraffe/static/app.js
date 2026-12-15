@@ -180,7 +180,7 @@ async function api(path, options={}) {
       const location=(e.loc || []).filter((part,i)=>i!==0||part!=='body').join('.');
       return `${location?location+': ':''}${clean(e.msg || JSON.stringify(e))}`;
     }).join('\n') : clean(typeof detail === 'string' ? detail : JSON.stringify(detail));
-    const error = new Error(message);error.status=response.status;error.errors=Array.isArray(detail)?detail.filter(item=>item&&typeof item==='object').map(item=>({...item,field:item.field||(item.loc||[]).filter(part=>!['body','config'].includes(part)).join('.')||'config'})):[];throw error;
+    const error = new Error(message);error.status=response.status;if(typeof body.server_message==='string')error.serverMessage=body.server_message;error.errors=Array.isArray(detail)?detail.filter(item=>item&&typeof item==='object').map(item=>({...item,field:item.field||(item.loc||[]).filter(part=>!['body','config'].includes(part)).join('.')||'config'})):[];throw error;
   }
   return body;
 }
@@ -2731,7 +2731,7 @@ function renderModelDiscovery() {
   const model=$('#new-run-form')?.elements.model.value.trim();
   button.disabled=discovery?.status===DISCOVERY.PENDING||hasJsonChanges();button.textContent=discovery?.status===DISCOVERY.PENDING?'Connecting…':discovery?.status===DISCOVERY.CONNECTED?'Reconnect':'Connect';button.classList.toggle('handshaking',discovery?.status===DISCOVERY.PENDING);
   button.classList.toggle('primary',!model);button.classList.toggle('small',Boolean(model));button.title=discoveryOnly($('#new-run-form'))?'Lists models without sending an inference request.':'Sends one short request (32-token limit).';
-  status.textContent=discovery?.message || '';
+  status.textContent=discovery?.serverMessage?`${discovery.message} Server said: ${discovery.serverMessage}`:discovery?.message || '';
   status.classList.toggle('error',discovery?.status===DISCOVERY.ERROR);status.classList.toggle('connected',discovery?.status===DISCOVERY.CONNECTED);status.classList.toggle('unverified',discovery?.status===DISCOVERY.UNVERIFIED);
   const choice=$('#connection-model-choice'),manual=$('#manual-model-field'),options=$('#model-options');
   const models=discovery?.models || [];
@@ -2783,7 +2783,7 @@ async function testConnection() {
     if(result.status===DISCOVERY.NEEDS_MODEL)(result.models?.length>1?$('#connection-model-choice'):form.elements.model)?.focus();
   }catch(error){
     if(sequence!==state.modelDiscoverySequence||route!==state.routeVersion||key!==modelDiscoveryKey())return;
-    state.modelDiscovery={key,route,status:DISCOVERY.ERROR,models:[],message:error.message};renderModelDiscovery();
+    state.modelDiscovery={key,route,status:DISCOVERY.ERROR,models:[],message:error.message,serverMessage:error.serverMessage};renderModelDiscovery();
   }finally{
     state.connectionTestsInFlight--;syncSetupStep();
   }
