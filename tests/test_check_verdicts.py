@@ -30,6 +30,23 @@ def test_miss_kinds_name_refusal_early_stop_cap_and_wrong_answer():
     assert miss_kind(record("e", "f", LIST + "blue red")) == "kept going past the expected answer"
 
 
+@pytest.mark.parametrize(("output", "kind"), [
+    ("1. CC17C4", "format failure: right value with extra text"),
+    ("CC17C4 (from paragraph 3)", "format failure: right value with extra text"),
+    ("cc17c4", "format failure: right value with different casing"),
+    ("CC17C4 or DEAFED", "wrong value"),
+    ("DEAFED", "wrong value"),
+    ("CC17C40", "wrong value"),
+    ("I can't fulfill this request.", "refused"),
+])
+def test_context_recall_miss_kind(output, kind):
+    miss = record("a", "context.long.beginning.v2", output, scenario="context", expected="CC17C4")
+    assert miss_kind(miss) == kind
+    if kind != "refused":
+        capped = miss.model_copy(update={"finish_reason": "length"})
+        assert miss_kind(capped) == "cut off at the output cap"
+
+
 def test_summary_lists_every_distinct_miss_kind_with_its_scope():
     rows = misses([record("a", "x", "I can't fulfill this request."), record("b", "x", "Mip"),
                    record("c", "x", LIST.strip(), score=True),

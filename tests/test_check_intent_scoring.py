@@ -2,6 +2,7 @@
 
 import copy
 import json
+import re
 
 import httpx
 import pytest
@@ -9,13 +10,16 @@ import pytest
 
 from giraffe import runner
 from giraffe.client import LLMClient
-from giraffe.fixtures import final_answer, score_response
+from giraffe.fixtures import _context_request, final_answer, score_response
 from giraffe.judging import _vote
-from giraffe.models import JudgeEndpoint, RequestRecord, RequestSpec, RunConfig, ToolExpectation
+from giraffe.models import JudgeEndpoint, RequestRecord, RequestSpec, RunConfig, RunReport, ToolExpectation
+from giraffe.planning import count_plan
+from giraffe.reporting import write_report
 from tests.test_tool_contract import call, evaluate_fixture, fixture as tool_fixture
 from tests.test_tool_conversations import fixture as conversation_fixture
 from tests.test_workload_reliability import MemoryEndpoint
 from tests.test_workloads import check, config
+from tests.virtual_clock import run_virtual
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -316,6 +320,87 @@ def test_x2_healthy_near_limit_recall_passes():
     run = context_run()
     run.records = [context_record(p) for p in ("beginning", "middle", "end")]
     assert next(r for r in runner._checks(run, run.config.targets[0]) if r.id == "context").status == "pass"
+
+
+@pytest.mark.parametrize("minimum", [.8, 1.0], ids=["near-limit", "pooled"])
+def test_context_recall_longer_label_keeps_evidence_without_generic_prefix_diagnosis(minimum):
+    run = context_run()
+    run.config.limits.min_correctness = minimum
+    spec = _context_request(run.config, "long", "beginning")
+    actual = f"{spec.expected}0"
+    miss = score_response(spec, record(spec, actual, input_tokens=3400, workload=spec.workload))
+    run.records = [context_record(p, chars=4000, tokens=1000) for p in ("beginning", "middle", "end")]
+    run.records += [miss, *(context_record(p, chars=spec.input_chars) for p in ("middle", "end"))]
+
+    result = next(r for r in runner._checks(run, run.config.targets[0]) if r.id == "context")
+    assert result.status == "fail" and result.metrics["correct"] == 5
+    if minimum < 1.0:
+        assert result.reasons[0].code == "near_limit_recall_missed"
+        assert result.reasons[0].params["positions"] == ["beginning"]
+    else:
+        assert result.reasons[0].code == "correctness_below_limit"
+    assert miss.score is False and score_response(spec, record(spec, spec.expected)).score is True
+    assert "wrong value" in result.summary
+    check_text = f"{result.summary}\n{result.detail or ''}"
+    assert f'Expected: "{spec.expected}"' in check_text and f'"{actual}"' in check_text
+    assert "kept going past the expected answer" not in check_text.lower()
+    assert "kept going past the expected answer" not in miss.score_message.lower()
+    assert miss.answer_diff is not None and not miss.answer_diff.summary
+
+
+@pytest.mark.parametrize(("output", "kind", "diagnosis"), [
+    ("CC17", "stopped", "stopped early"),
+    ("CC17C40", "continued", "kept going past the expected answer"),
+])
+def test_non_context_exact_scores_keep_generic_prefix_diagnoses(output, kind, diagnosis):
+    spec = answer_spec(expected="CC17C4")
+    miss = score_response(spec, record(spec, output))
+    assert miss.score is False
+    assert miss.answer_diff is not None and miss.answer_diff.kind == kind
+    assert diagnosis in miss.score_message.lower()
+
+
+def test_context_recall_misses_survive_report_roundtrip_alongside_serving(monkeypatch, tmp_path):
+    sent = []
+
+    def handler(request):
+        payload = json.loads(request.content)
+        sent.append(payload)
+        prompt = payload["messages"][-1]["content"]
+        label = re.search(r"The box label is ([0-9A-F]{6})\.", prompt)
+        answer = label[1] if label else "42"
+        answer = {"CC17C4": "CC17C40", "874B6E": "1. 874B6E"}.get(answer, answer)
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": round(len(prompt) / 4), "completion_tokens": len(answer.split())}})
+
+    mock_transport(monkeypatch, handler)
+    settings = tool_config(checks=["context", "serving"], context_limit=4096, samples=2,
+                           retention="failures", limits={"min_samples": 2, "min_correctness": .6})
+    preview = count_plan(settings)
+    run = run_virtual(monkeypatch, runner.run_suite(settings))
+    restored = RunReport.model_validate_json(write_report(run, tmp_path).read_text())
+    recall = [item for item in restored.requests if item.scenario == "context"]
+    context, serving = check(restored, "context"), check(restored, "serving")
+
+    assert len(sent) == len(restored.requests) == preview["planned_total"] == 9
+    assert [item.scenario for item in restored.requests] == ["initial", "warm", "warm", *["context"] * 6]
+    assert all(item["max_tokens"] == 128 and item["stream"] is False for item in sent)
+    assert all("context" in item.check_ids for item in recall)
+    assert context.evidence_ids == [item.id for item in recall]
+    assert serving.status == "pass"
+    assert serving.evidence_ids == [item.id for item in restored.requests[:3]]
+    assert context.status == "fail" and context.metrics["correct"] == 4
+    assert context.reasons[0].code == "near_limit_recall_missed"
+    assert context.reasons[0].params["positions"] == ["beginning", "end"]
+    assert "/beginning (wrong value)" in context.summary
+    assert "/end (format failure: right value with extra text)" in context.summary
+    assert check(run, "context").summary == context.summary
+    miss = next(item for item in recall if item.fixture_id == "context.long.beginning.v2")
+    assert miss.evaluation.expected == "CC17C4" and miss.output == "CC17C40" and miss.score is False
+    assert miss.answer_diff is not None and not miss.answer_diff.summary
+    saved_text = f"{context.summary}\n{context.detail or ''}\n{miss.score_message}"
+    assert "kept going past the expected answer" not in saved_text.lower()
+    assert 'Expected: "CC17C4"' in saved_text and '"CC17C40"' in saved_text
 
 
 @pytest.mark.parametrize("check_id", ["prefix", "sessions"])

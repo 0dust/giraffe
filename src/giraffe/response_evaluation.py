@@ -3,8 +3,9 @@
 import math
 
 from . import reason_codes as rc, states
-from .check_verdicts import correctness_sentence, misses, misses_text, serving_pass, timing_pass
+from .check_verdicts import correctness_sentence, miss_kind, misses, misses_text, serving_pass, timing_pass
 from .conditions import scheduled_multi_user_window
+from .fixtures import is_context_recall
 from .models import Limits, Reason, RequestRecord
 from .request_outcome import request_outcome
 from .stats import cannot_meet_correctness, request_stats
@@ -236,8 +237,7 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
         and tokens <= context_limit * (.85 if r.input_tokens is not None else .70))
     metrics["context_rejections"] = {"rejected": len(rejected), "calibrated_rejected_input_tokens": disproving}
     # Require every position at each observed near-limit size; probes cannot supply recall evidence.
-    recall = [r for r in records if r.scenario in {"context", "context_calibration"}
-              and r.fixture_id.startswith("context.") and len(r.fixture_id.split(".")) >= 3]
+    recall = [r for r in records if is_context_recall(r) and len(r.fixture_id.split(".")) >= 3]
     near_sizes = {(r.fixture_id.split(".")[1], r.workload.get("context_group", r.input_chars)) for r in recall
                   if r.input_tokens is not None and r.input_tokens >= context_limit * .8}
     near_positions, near_missed, near_unverified = {}, [], []
@@ -254,7 +254,8 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
             input_label = f"{chars} chars" if isinstance(chars, int) else chars
             label = f"{size}/{input_label}/{position}"
             if row["scored"] > row["correct"]:
-                near_missed.append((label, position))
+                kinds = dict.fromkeys(miss_kind(r) for r in samples if r.score is False)
+                near_missed.append((f"{label} ({', '.join(kinds)})" if kinds else label, position))
             if (not samples or row["scored"] < len(samples) or any(
                     r.input_tokens is None or r.input_tokens < context_limit * .8 for r in samples)):
                 near_unverified.append((label, position))
