@@ -250,7 +250,7 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
 
     near_sizes = {(r.fixture_id.split(".")[1], r.workload.get("context_group", r.input_chars)) for r in recall
                   if near_limit_input(r)}
-    near_positions, near_missed, near_unverified = {}, [], []
+    near_positions, near_missed, other_group_misses, near_unverified = {}, [], [], []
     miss_example = None
     for size, chars in sorted(near_sizes):
         items = [r for r in recall if (r.fixture_id.split(".")[1], r.workload.get("context_group", r.input_chars)) == (size, chars)]
@@ -265,14 +265,17 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
             input_label = f"{chars} chars" if isinstance(chars, int) else chars
             label = f"{size}/{input_label}/{position}"
             if row["scored"] > row["correct"]:
-                failures = [r for r in samples if r.score is False]
-                kinds = dict.fromkeys(miss_kind(r) for r in failures)
-                near_missed.append((f"{label} ({', '.join(kinds)})", position))
-                if miss_example is None:
-                    # Repeats can share a row even when their observed prompt lengths differ.
-                    example = next((r for r in failures if near_limit_input(r) and has_answer_mismatch_detail(r)), None)
-                    if example is not None:
-                        miss_example = {"request_id": example.id, "label": label}
+                # The verdict counts the whole group. Repeats can differ in observed prompt length.
+                near_failures = [r for r in samples if r.score is False and near_limit_input(r)]
+                if near_failures:
+                    kinds = dict.fromkeys(miss_kind(r) for r in near_failures)
+                    near_missed.append((f"{label} ({', '.join(kinds)})", position))
+                    if miss_example is None:
+                        example = next((r for r in near_failures if has_answer_mismatch_detail(r)), None)
+                        if example is not None:
+                            miss_example = {"request_id": example.id, "label": label}
+                else:
+                    other_group_misses.append((label, position))
             if (not samples or row["scored"] < len(samples) or any(not near_limit_input(r) for r in samples)):
                 near_unverified.append((label, position))
         near_positions[f"{size}:{chars}"] = positions
@@ -292,12 +295,20 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
         detail = ""
         why = [rc.reason("correctness_below_limit", correct=metrics["correct"], scored=metrics["scored"],
                          min_correctness=limits.min_correctness)]
-    elif near_missed:
+    elif near_missed or other_group_misses:
         if miss_example is not None:
             metrics["near_limit_miss_example"] = miss_example
-        labels = ", ".join(label for label, _ in near_missed)
-        status, summary, why = ("fail", f"Near-limit recall missed the fact at position(s): {labels}.",
-                                [rc.reason("near_limit_recall_missed", positions=_recall_positions(near_missed))])
+        summaries = []
+        if near_missed:
+            labels = ", ".join(label for label, _ in near_missed)
+            summaries.append(f"Near-limit recall missed the fact at position(s): {labels}.")
+        if other_group_misses:
+            labels = ", ".join(label for label, _ in other_group_misses)
+            summaries.append(f"Recall missed in a near-limit size group at {labels}. "
+                             "The missed prompts were below the 80% input threshold or had no reported token count.")
+        status, summary, why = ("fail", " ".join(summaries),
+                                [rc.reason("near_limit_recall_missed",
+                                           positions=_recall_positions(near_missed + other_group_misses))])
     elif rejected:
         status, summary = "inconclusive", ("server rejected a context prompt without calibrated size evidence below the safety margin "
                                            "(70% estimated, 85% server-reported); the declared context_limit remains unverified.")

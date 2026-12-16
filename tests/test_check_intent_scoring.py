@@ -439,23 +439,25 @@ def test_near_limit_recall_verdict_shows_the_near_limit_miss_excerpt(monkeypatch
     assert "15AE0B" not in text and "000000" not in text
 
 
-@pytest.mark.parametrize(("first_tokens", "first_has_evidence", "near_has_evidence"), [
-    pytest.param(3000, True, True, id="skip-smaller-repeat"),
-    pytest.param(3400, False, True, id="skip-repeat-without-evidence"),
-    pytest.param(3000, True, False, id="no-eligible-example"),
+@pytest.mark.parametrize(("first_tokens", "near_tokens", "first_has_evidence", "near_reply_template"), [
+    pytest.param(3000, 3400, True, "The box label is {}.", id="skip-smaller-repeat"),
+    pytest.param(3400, 3400, False, "The box label is {}.", id="skip-repeat-without-evidence"),
+    pytest.param(3000, 3400, True, None, id="no-eligible-example"),
+    pytest.param(3276, 3277, True, "{}", id="wrong-repeat-just-below-threshold"),
 ])
 def test_near_limit_recall_example_requires_a_near_limit_repeat_with_evidence(
-    first_tokens, first_has_evidence, near_has_evidence,
+    first_tokens, near_tokens, first_has_evidence, near_reply_template,
 ):
     run = context_run()
     run.config.limits.min_correctness = .6
     spec = _context_request(run.config, "long", "beginning")
-    near_reply = f"The box label is {spec.expected}."
+    near_reply = (near_reply_template or "The box label is {}.").format(spec.expected)
     first = score_response(spec, record(spec, "000000", id="first", input_tokens=first_tokens, workload=spec.workload))
-    near = score_response(spec, record(spec, near_reply, id="near", input_tokens=3400, workload=spec.workload))
+    near = score_response(spec, record(spec, near_reply, id="near", input_tokens=near_tokens, workload=spec.workload))
+    assert first.score is False and near.score is (near_reply_template == "{}")
     if not first_has_evidence:
         first = first.model_copy(update={"evaluation": None})
-    if not near_has_evidence:
+    if near_reply_template is None:
         near = near.model_copy(update={"evaluation": None})
     run.records = [first, near,
                    *(context_record(p, chars=spec.input_chars, id=p) for p in ("middle", "end")),
@@ -465,14 +467,22 @@ def test_near_limit_recall_example_requires_a_near_limit_repeat_with_evidence(
     assert result.status == "fail"
     assert result.reasons[0].code == "near_limit_recall_missed"
     assert result.reasons[0].params["positions"] == ["beginning"]
-    assert (result.metrics["correct"], result.metrics["scored"]) == (3, 5)
+    assert (result.metrics["correct"], result.metrics["scored"]) == (3 + int(near.score is True), 5)
     positions = result.metrics["near_limit_positions"][f"long:{spec.input_chars}"]
-    assert positions["beginning"] == {"attempted": 2, "scored": 2, "correct": 0}
+    assert positions["beginning"] == {"attempted": 2, "scored": 2, "correct": int(near.score is True)}
 
     text = f"{result.summary}\n{result.detail or ''}"
     assert "000000" not in text
-    if near_has_evidence:
+    if near.score is True:
+        summary = result.summary.lower()
+        assert "missed" in summary and "size group" in summary and "/beginning" in summary
+        assert "below" in summary and "threshold" in summary
+        assert "near-limit recall missed the fact" not in summary and "wrong value" not in summary
+    if near.score is False and near_reply_template is not None:
         assert f'Expected: "{spec.expected}"' in text and f'"{near_reply}"' in text
+        if first_tokens < near_tokens:
+            assert "right value with extra text" in result.summary
+            assert "wrong value" not in result.summary
     else:
         assert "Expected:" not in text and "Example from" not in text
 

@@ -42,6 +42,15 @@ def scored_context_recall(output):
 @pytest.mark.parametrize(("output", "kind"), [
     ("1. CC17C4", "format failure: right value with extra text"),
     ("CC17C4. extra", "format failure: right value with extra text"),
+    ("CC17C4. extra words", "format failure: right value with extra text"),
+    ("CC17C4 additional comments", "format failure: right value with extra text"),
+    ("CC17C4. Thank you.", "format failure: right value with extra text"),
+    ("CC17C4. 3 boxes were stacked.", "format failure: right value with extra text"),
+    ("CC17C4. That is the box label.", "format failure: right value with extra text"),
+    ("CC17C4. This came from box A3.", "format failure: right value with extra text"),
+    ("CC17C4. The box is gray, not blue.", "format failure: right value with extra text"),
+    ("CC17C4. A3 is where I found the box.", "format failure: right value with extra text"),
+    ("CC17C4\nThe box is gray.", "format failure: right value with extra text"),
     ("CC17C4 (from paragraph 3)", "format failure: right value with extra text"),
     ("The box label is CC17C4.", "format failure: right value with extra text"),
     ("The answer is CC17C4.", "format failure: right value with extra text"),
@@ -51,9 +60,17 @@ def scored_context_recall(output):
     ("CC17C4 or DEAFED", "wrong value"),
     ("CC17C4 or 874B6G", "wrong value"),
     ("CC17C4 or 12345", "wrong value"),
+    ("CC17C4 or 12345 is the actual label", "wrong value"),
     ("CC17C4 or K7P4", "wrong value"),
+    ("CC17C4. My final answer is 123 because I checked.", "wrong value"),
+    ("CC17C4. My final answer is: 123 because I checked.", "wrong value"),
+    ("CC17C4. Actually the label is deadbe.", "wrong value"),
     ("DEAFED", "wrong value"),
     ("CC17C40", "wrong value"),
+    ("874B6E!", "wrong value"),
+    ("** 874B6E **!", "wrong value"),
+    ("874B6E (from paragraph 3)", "wrong value"),
+    ("The box label is 874B6E!", "wrong value"),
 ])
 def test_context_recall_miss_kind(output, kind):
     miss = scored_context_recall(output)
@@ -74,6 +91,9 @@ def test_context_recall_transport_and_refusal_diagnoses(output, finish_reason, k
 @pytest.mark.parametrize("output", [
     "not CC17C4",
     "CC17C4. That answer is false.",
+    "CC17C4. I withdraw that answer.",
+    "CC17C4. No, I take that back.",
+    "CC17C4. My final answer is UNKNOWN.",
     "CC17C4. Correction: abcdef.",
 ])
 def test_context_recall_disavowed_label_gets_no_right_value_credit(output):

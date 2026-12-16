@@ -403,13 +403,48 @@ RECALL_MISS_TEXT: dict[RecallDiagnostic, str] = {
     "wrong_value": "wrong value",
     "wrong_answer": "wrong answer",
 }
-_RECALL_PREFIX = re.compile(
-    r"^(?:[0-9]{1,2}[.)] )?(?:(?:the )?(?:box label|label|answer|code)(?: is |: *))?", re.I,
+_RECALL_ASSERTION = re.compile(
+    r"\b(?:(?:the|my) )?(?:(?:actual|correct|final) )?(?:box label|label|answer|code)"
+    r"(?: (?:is|was)(?: *: *| )|: *)", re.I,
 )
-_RECALL_SOURCE = re.compile(r" \(from (?:paragraph|section|page|line) [0-9]+\)\.?$", re.I)
-_RECALL_EXTRA = re.compile(r"(?:!|\. extra(?: text)?\.?)$", re.I)
-_RECALL_SEPARATOR = re.compile(r"[\r\n.;,:/|]+|\b(?:or|and|versus|vs)\b", re.I)
-_RECALL_CANDIDATE = re.compile(rf"[A-Fa-f]{{{CONTEXT_LABEL_LENGTH},}}|[A-Za-z]*[0-9][A-Za-z0-9]*")
+_RECALL_NUMBERING = re.compile(r"^ *[0-9]{1,2}[.)] +", re.M)
+_RECALL_SOURCE = re.compile(r" \(from (?:paragraph|section|page|line) [0-9]+\)", re.I)
+_RECALL_BOUNDARY = re.compile(r"([\r\n,;:/|()\[\]]|[.!?](?=\s|$)|(?<= )[-–—](?= )|\b(?:or|and|versus|vs)\b)", re.I)
+_RECALL_ALTERNATIVE = {"or", "and", "versus", "vs", ":", "/", "|"}
+_RECALL_DISJUNCTION = re.compile(r"^[\s.,;!]*(?:or|versus|vs)\b", re.I)
+_RECALL_CANDIDATE = re.compile(rf"(?<!\w)(?:[A-Fa-f]{{{CONTEXT_LABEL_LENGTH},}}|[A-Za-z]*[0-9][A-Za-z0-9]*)(?!\w)")
+_RECALL_DOUBT = re.compile(
+    r"(?:^(?:is|was) )?\b(?:not|never|wrong|false|incorrect|invalid|mistake|mistaken|typo|decoy|disregard|ignore|"
+    r"instead|maybe|perhaps|possibly|probably|unsure|uncertain|guess|(?:may|might|could) be|"
+    r"another (?:answer|label|code|value|candidate))\b|n['’]t\b", re.I,
+)
+_RECALL_RETRACTION = re.compile(
+    r"^ *correction\b|\b(?:retract(?:ed)?|withdr(?:aw(?:n|s)?|ew)|take (?:that|it) back)\b", re.I,
+)
+_RECALL_REFERENCE = re.compile(r"\b(?:answer|label|code|value|candidate)\b", re.I)
+
+
+def _recall_presentation(text: str) -> tuple[str, str] | None:
+    body = text.strip()
+    assertion = _RECALL_ASSERTION.match(body)
+    if assertion:
+        body = body[assertion.end():]
+    opening, closing = next((pair for pair in _WRAPPERS if body.startswith(pair[0])), ("", ""))
+    body = body[len(opening):].lstrip()
+    token = _RECALL_CANDIDATE.match(body)
+    if token is None:
+        return None
+    tail = body[token.end():]
+    if closing:
+        tail = tail.lstrip()
+        period = "." if tail.startswith(".") else ""
+        tail = tail.removeprefix(period).lstrip()
+        if not tail.startswith(closing):
+            return None
+        tail = period + tail[len(closing):]
+    if tail and not tail[0].isspace() and not _RECALL_BOUNDARY.match(tail):
+        return None
+    return token.group().lower(), tail
 
 
 def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiagnostic:
@@ -417,19 +452,42 @@ def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiag
     if exact_matches(answer.lower(), label, workload)[0]:
         return "different_casing"
 
-    # Give format credit only for a complete, affirmative presentation of one value.
-    body = _RECALL_PREFIX.sub("", _normalized(answer), count=1)
-    body = _RECALL_SOURCE.sub("", body)
-    if lenient_exact(_RECALL_EXTRA.sub("", body)).lower() == label:
-        return "extra_text"
-
-    # Look for a standalone alternative on either side of a separator, without
-    # mistaking a code-shaped word mentioned in prose for a selected value.
-    for part in _RECALL_SEPARATOR.split(_RECALL_PREFIX.sub("", answer.strip(), count=1)):
-        value = lenient_exact(_RECALL_PREFIX.sub("", _normalized(part), count=1))
-        if value.lower() != label and _RECALL_CANDIDATE.fullmatch(value):
+    body = re.sub(r"[^\S\r\n]+", " ", answer)
+    body = _RECALL_NUMBERING.sub("", _RECALL_SOURCE.sub(" ", body))
+    leading = _recall_presentation(body)
+    if leading and leading[0] != label:
+        return "wrong_value"
+    tail = leading[1] if leading else body
+    parts = _RECALL_BOUNDARY.split(tail)
+    direct_alternative = bool(leading and not parts[0].strip() and len(parts) > 1
+                              and parts[1].lower() in _RECALL_ALTERNATIVE)
+    clauses = parts[::2]
+    for index, part in enumerate(clauses):
+        candidate = _recall_presentation(part)
+        if candidate is None:
+            continue
+        value, commentary = candidate
+        if value != label and (not commentary.strip() or (index == 1 and direct_alternative)):
             return "wrong_value"
-    return "wrong_answer"
+
+    # Prose can explicitly assert a replacement without starting a new clause.
+    # An incidental code-shaped word or number in prose is weaker evidence.
+    unresolved_assertion = False
+    for assertion in _RECALL_ASSERTION.finditer(tail):
+        candidate = _recall_presentation(tail[assertion.end():])
+        if candidate is None:
+            unresolved_assertion = True
+        elif candidate[0] != label:
+            return "wrong_value"
+    if not leading or unresolved_assertion or tail.lstrip().startswith("?") or _RECALL_DISJUNCTION.match(tail):
+        return "wrong_answer"
+    first_clause = next((part.strip() for part in clauses if part.strip()), "")
+    if _RECALL_DOUBT.match(first_clause) or any(
+        _RECALL_RETRACTION.search(part) or (_RECALL_REFERENCE.search(part) and _RECALL_DOUBT.search(part))
+        for part in clauses
+    ):
+        return "wrong_answer"
+    return "extra_text"
 
 
 def _contains(actual: str, expected: str) -> bool:
