@@ -482,20 +482,26 @@ correct → incorrect pair, one incorrect → correct pair, and four unchanged p
 These observed changes leave run acceptance and the regression verdict unchanged.
 
 Matching uses saved messages and scoring criteria for the same target, fixture,
-scenario, and recorded conditions, including the load point, stream mode and
-token limits where recorded. Changed questions and scoring criteria leave
-requests unmatched. Giraffe accounts for cache-busting prefixes and calibrated
-load filler when the saved evidence identifies its own generated inputs. With a
-repeated question, one run must have a uniform outcome and enough requests to
-pair every repeat on the other side. Surplus repeats and ambiguous pairs count
-as unmatched. Tool conversations and live sessions, including live multi-user
-turns, also stay unmatched because they depend on earlier answers. Non-scoring
-probes are excluded. A matched pair with a failed, invalid, or otherwise
-unscored request counts as unscored.
+scenario, and effective recorded conditions, including concurrency, scheduled
+arrival rate, load point, stream mode and token limits where recorded. Changed
+questions, scoring criteria and response constraints such as a structured-output
+schema leave affected requests unmatched. Giraffe accounts for cache-busting
+prefixes and calibrated load filler when the saved evidence identifies its own
+generated inputs. With a repeated question, one run must have a uniform outcome
+and enough requests to pair every repeat on the other side. Surplus repeats and
+ambiguous pairs count as unmatched. Multi-user requests from windows with
+different slot limits stay unmatched when a run reached its limit or dropped
+scheduled offers locally. Tool conversations and live sessions, including live
+multi-user turns, also stay unmatched because they depend on earlier answers.
+Non-scoring probes are excluded. A matched pair with a failed, invalid, or otherwise
+unscored request counts as unscored. AI-judged scores require the configured
+judge panel's votes. A target present only in the baseline contributes its
+questions to the unmatched count.
 
 The browser shows up to 25 changed pairs per page for each target and direction.
 CLI text shows up to 10 per direction. Saved `report.json` includes the full list in
-`baseline.targets[].answer_changes`. For a standalone comparison, use
+`baseline.targets[].answer_changes` and baseline-only coverage in
+`baseline.baseline_only_answer_changes`. For a standalone comparison, use
 `giraffe compare --output-format json` with the same run and baseline arguments
 to get all changed pairs in `answer_changes`. Each pair identifies its fixture,
 scenario and the two request IDs. Raw question text and score messages stay

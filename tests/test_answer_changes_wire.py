@@ -6,7 +6,7 @@ from copy import deepcopy
 from giraffe.answer_changes import CATEGORIES, CHANGED, METHOD, REASONS
 from giraffe.cli_parser import load_report
 from giraffe.report_export import export_payload
-from giraffe.reporting import compare_baseline, write_report
+from giraffe.reporting import compare_baseline, comparison_summary, write_report
 from giraffe.run_wire import api_report
 from tests.test_answer_changes import five_of_six
 from tests.test_reporting import make_report
@@ -46,6 +46,56 @@ def test_answer_changes_survive_retention_and_project_the_same_way_in_portable_h
         "incorrect_to_correct": [{"baseline_id": "baseline-0", "current_id": "current-0", "repeats": 1}],
     }
     assert wire["comparison_summary"]["answer_changes"] == exported["comparison_summary"]["answer_changes"]
+
+
+def test_removed_target_adds_unmatched_coverage_without_affecting_regression(tmp_path):
+    current, baseline = five_of_six("current", 5), five_of_six("baseline", 5)
+    for report in (current, baseline):
+        report.requests = report.requests[:3]
+        report.manifest["config"]["limits"]["min_samples"] = 3
+    control = compare_baseline(current, baseline)
+
+    removed = "removed"
+    targets = baseline.manifest["config"]["targets"]
+    targets.append({**targets[0], "name": removed})
+    baseline.requests.extend(request.model_copy(update={"id": f"removed-{index}", "target": removed})
+                             for index, request in enumerate(baseline.requests[:]))
+    compared = compare_baseline(current, baseline)
+    assert comparison_summary(compared)["answer_changes"]["unmatched"] == {"baseline": 3, "current": 0}
+
+    assert compared.checks == control.checks
+    assert compared.overall == control.overall == "pass"
+    assert {key: value for key, value in compared.baseline.items() if key != "baseline_only_answer_changes"} == control.baseline
+    saved = load_report(write_report(compared, tmp_path))
+    stored, = saved.baseline["baseline_only_answer_changes"]
+    assert stored["target"] == removed
+    assert stored["answer_changes"]["scorable"] == {"baseline": 3, "current": 0}
+    assert stored["answer_changes"]["unmatched"]["reasons"]["only_in_one_run"] == {"baseline": 3, "current": 0}
+    assert stored["answer_changes"]["changes"] == {direction: [] for direction in CHANGED}
+
+    wire = api_report(saved)
+    assert [target["target"] for target in wire["baseline"]["targets"]] == ["local"]
+    assert wire["baseline"]["baseline_only_answer_changes"] == [stored]
+    summary = wire["comparison_summary"]["answer_changes"]
+    assert summary["counts"]["unchanged_correct"] == 3
+    assert summary["unmatched"] == {"baseline": 3, "current": 0}
+    exported = export_payload(saved, tmp_path, source_sha256="a" * 64)["detail"]["report"]
+    assert exported["baseline"]["baseline_only_answer_changes"] == [stored]
+    assert exported["comparison_summary"]["answer_changes"] == summary
+
+    pristine = deepcopy(stored)
+    private = "private baseline-only detail"
+    stored["unexpected"] = private
+    stored["answer_changes"]["unexpected"] = private
+    stored["answer_changes"]["unmatched"]["unexpected"] = private
+    wire = api_report(saved)
+    assert wire["baseline"]["baseline_only_answer_changes"] == [pristine]
+    assert private not in json.dumps(wire)
+
+    stored["answer_changes"]["scorable"]["current"] = 1
+    wire = api_report(saved)
+    assert "baseline_only_answer_changes" not in wire["baseline"]
+    assert wire["comparison_summary"]["answer_changes"]["unmatched"] == {"baseline": 0, "current": 0}
 
 
 def _changes(rows):
@@ -94,6 +144,7 @@ def test_saved_answer_changes_whitelist_fields_and_never_duplicate_current_links
         _row(request.id, private),
         _row(_request_id(2), _request_id(102)),
         {**valid, "repeats": private},
+        {**valid, "baseline": {"request_id": _request_id(103), "outcome": "incorrect", "score": False}},
         valid,
         deepcopy(valid),
     ])

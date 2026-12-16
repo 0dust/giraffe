@@ -6,13 +6,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from giraffe.answer_changes import answer_changes
+from giraffe.answer_changes import answer_change_context, answer_changes
 from giraffe.cli import main
 from giraffe.cli_parser import load_report
 from giraffe.fixtures import score_response
 from giraffe.load_test import build_spec, test_points as load_points
 from giraffe.judging import aggregate_votes
-from giraffe.models import JudgeVote, RequestRecord, RequestSpec, RunConfig
+from giraffe.models import JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE, JudgeVote, JudgingConfig, RequestRecord, RequestSpec, RunConfig
 from giraffe.reporting import compare_baseline, comparison_summary, write_report
 from giraffe.request_pack import pack_identity, pack_specs
 from giraffe.workloads import prefix_requests
@@ -126,9 +126,16 @@ def test_unsettled_judge_cannot_supply_a_score_even_if_a_boolean_was_recorded():
     judged = recorded("baseline", 0, spec, "Private reply").model_copy(update={"score": True, "judgement": passed})
     failed, _ = aggregate_votes([vote.model_copy(update={"verdict": False})])
     settled = pending.model_copy(update={"score": False, "judgement": failed})
-    assert answer_changes([settled], [judged], "local")["counts"]["correct_to_incorrect"] == 1
+    report = make_report("judging", count=0)
+    report.manifest["request_pack"] = {"judging": {
+        "prompt_version": JUDGE_PROMPT_VERSION, "voting_rule": JUDGE_VOTING_RULE,
+        "settings": JudgingConfig(judges=[{"name": vote.judge, "url": vote.url, "model": vote.model}]).model_dump(),
+    }}
+    context = answer_change_context(report)
+    contexts = {"current_context": context, "baseline_context": context}
+    assert answer_changes([settled], [judged], "local", **contexts)["counts"]["correct_to_incorrect"] == 1
     unsettled = pending.model_copy(update={"score": False})
-    result = answer_changes([unsettled], [judged], "local")
+    result = answer_changes([unsettled], [judged], "local", **contexts)
     assert result["counts"]["unscored"] == 1
     assert result["changes"] == {"correct_to_incorrect": [], "incorrect_to_correct": []}
 
@@ -415,3 +422,60 @@ def test_terminal_details_are_capped_without_losing_full_counts():
     assert "3 more" in lines[-1][1]
     assert all("Private " not in line for _, line in lines)
     assert len(changes["changes"]["correct_to_incorrect"]) == 13
+
+
+@pytest.mark.parametrize("votes_kind", [
+    "complete", "missing", "duplicate", "unrelated", "wrong-url", "wrong-model", "forbidden",
+])
+def test_saved_judge_scores_require_the_configured_panel(votes_kind, tmp_path):
+    judges = [{"name": f"judge-{i}", "url": f"http://localhost:{8001 + i}", "model": f"grader-{i}"}
+              for i in range(3)]
+
+    def report(run_id, verdict):
+        report = make_report(run_id, count=0)
+        config = RunConfig.model_validate({
+            **report.manifest["config"], "checks": ["correctness"], "request_source": "request_pack",
+            "request_pack": {"version": 1, "cases": [
+                {"fixture_id": "judged", "scorer": "judge", "expected": "Private reference",
+                 "messages": [{"role": "user", "content": "Private judged question"}], "rubric": "Private rubric",
+                 "must_not_contain": ["Private forbidden response"]},
+            ]},
+            "judging": {"judges": judges},
+        })
+        report.manifest.update(config=config.model_dump(), request_pack=pack_identity(config))
+        spec, = pack_specs(config)
+        forbidden = run_id == "current" and votes_kind == "forbidden"
+        record = recorded(run_id, 0, spec, "Private forbidden response" if forbidden else "Private judged response")
+        votes = [JudgeVote(
+            judge=judge["name"], url=judge["url"], model=judge["model"], status="completed", verdict=verdict,
+        ) for judge in judges]
+        if run_id == "current":
+            if votes_kind == "missing":
+                votes = votes[:1]
+            elif votes_kind == "duplicate":
+                votes = [votes[0]] * 3
+            elif votes_kind == "unrelated":
+                votes = [vote.model_copy(update={"judge": f"other-{i}"}) for i, vote in enumerate(votes)]
+            elif votes_kind == "wrong-url":
+                votes[0] = votes[0].model_copy(update={"url": "http://localhost:8009"})
+            elif votes_kind == "wrong-model":
+                votes[0] = votes[0].model_copy(update={"model": "other-model"})
+            votes.reverse()
+        if not forbidden:
+            record.judgement, _ = aggregate_votes(votes)
+            record.score = verdict
+        else:
+            assert record.score is False and record.judgement is None
+        report.requests = [record]
+        folder = tmp_path / run_id
+        folder.mkdir()
+        write_report(report, folder)
+        return load_report(folder)
+
+    current, baseline = report("current", False), report("baseline", True)
+    target, = compare_baseline(current, baseline).baseline["targets"]
+    changes = target["answer_changes"]
+    definitive = votes_kind in {"complete", "forbidden"}
+    assert changes["counts"]["correct_to_incorrect"] == definitive
+    assert changes["counts"]["unscored"] == (not definitive)
+    assert changes["unmatched"]["baseline"] == changes["unmatched"]["current"] == 0

@@ -1527,16 +1527,20 @@ function renderAnswerChangePage(report,records,target,direction,page,referenceRo
     <div class="page-controls"><button type="button" class="button ghost" data-action="answer-change-page" data-answer-change-step="-1"${page===0?' disabled':''}>Previous</button>
     <button type="button" class="button ghost" data-action="answer-change-page" data-answer-change-step="1"${end===items.length?' disabled':''}>Next</button></div></div>`:''}`;
 }
+function renderAnswerChangeCoverage({counts,unmatched}) {
+  const pairs=Object.values(counts).reduce((sum,count)=>sum+count,0);
+  return `<p class="hint">${number(pairs)} matched pairs · ${number(unmatched.baseline+unmatched.current)} unmatched (baseline ${number(unmatched.baseline)}, current ${number(unmatched.current)}) · ${number(counts.unscored)} unscored</p>`;
+}
 function renderAnswerChanges(report,sectionPrefix) {
-  const baseline=report.baseline,targets=baseline.targets||[];
+  const baseline=report.baseline,targets=baseline.targets||[],baselineOnly=baseline.baseline_only_answer_changes||[];
   const paging=answerChangePaging(report);
   const details=targets.map((target,index)=>({target,index,changes:target.answer_changes})).filter(({changes})=>changes);
-  if(!details.length)return '';
+  if(!details.length&&!baselineOnly.length)return '';
   const records=new Map(report.requests.map(request=>[request.id,request]));
   const referenceRoute=answerChangeReferenceRoute(baseline),id=`${sectionPrefix}-answer-changes`;
-  return `<section id="${id}" class="comparison-section comparison-answer-changes"><h3>Per-question changes ${infoHelp(id,'Per-question changes',details[0].changes.method||'Requests asking the same question are paired across the two runs.')}</h3>${details.map(({target,index,changes})=>{
-    const {counts,unmatched}=changes;
-    const pairs=Object.values(counts).reduce((sum,count)=>sum+count,0);
+  const method=(details[0]?.changes||baselineOnly[0].answer_changes).method;
+  return `<section id="${id}" class="comparison-section comparison-answer-changes"><h3>Per-question changes ${infoHelp(id,'Per-question changes',method||'Requests asking the same question are paired across the two runs.')}</h3>${details.map(({target,index,changes})=>{
+    const {counts}=changes;
     const lists=Object.entries(answerChangeDirections).map(([direction,outcomes])=>{
       const total=changes.changes?.[direction]?.length||0;
       const missing=counts[direction]-total;
@@ -1547,10 +1551,12 @@ function renderAnswerChanges(report,sectionPrefix) {
       const detail=missing>0?`, ${number(missing)} without request evidence`:'';
       return `<details class="comparison-support answer-change-list" data-live-key="${escape(paging.key)}:${listKey}" data-answer-change-list="${listKey}" data-answer-target="${index}" data-answer-direction="${direction}"><summary>${title} (${number(counts[direction])}${detail})</summary><div class="answer-change-page">${renderAnswerChangePage(report,records,target,direction,page,referenceRoute)}</div></details>`;
     }).join('');
-    return `<div class="answer-change-target">${targets.length>1?`<h4 class="comparison-group-heading hint">${escape(target.target||target.name||'Target')}</h4>`:''}
+    return `<div class="answer-change-target">${targets.length+baselineOnly.length>1?`<h4 class="comparison-group-heading hint">${escape(target.target||target.name||'Target')}</h4>`:''}
       <div class="answer-change-counts"><span>Correct → incorrect: <strong>${number(counts.correct_to_incorrect)}</strong></span><span>Incorrect → correct: <strong>${number(counts.incorrect_to_correct)}</strong></span><span>Unchanged: <strong>${number(counts.unchanged_correct+counts.unchanged_incorrect)}</strong></span></div>
-      <p class="hint">${number(pairs)} matched pairs · ${number(unmatched.baseline+unmatched.current)} unmatched (baseline ${number(unmatched.baseline)}, current ${number(unmatched.current)}) · ${number(counts.unscored)} unscored</p>${lists}</div>`;
-  }).join('')}</section>`;
+      ${renderAnswerChangeCoverage(changes)}${lists}</div>`;
+  }).join('')}${baselineOnly.map(({target,answer_changes:changes})=>`<div class="answer-change-target">
+    <h4 class="comparison-group-heading hint">${escape(target)} · Baseline only</h4>${renderAnswerChangeCoverage(changes)}
+    </div>`).join('')}</section>`;
 }
 function changeAnswerChangePage(event) {
   const button=event.target.closest('[data-answer-change-step]'),list=button?.closest('[data-answer-change-list]');
@@ -2003,7 +2009,7 @@ function resultsSections() {
   const report=source.detail?.report;if(!report?.baseline)return [];
   const rows=(report.baseline.targets||[]).flatMap(t=>[...(t.comparisons||[]),...comparisonOutputs(t)]);
   return reportResultSections.filter(([id])=>{
-    if(id==='answer-changes')return report.baseline.targets?.some(target=>target.answer_changes);
+    if(id==='answer-changes')return report.baseline.targets?.some(target=>target.answer_changes)||report.baseline.baseline_only_answer_changes?.length;
     if(id==='load-acceptance')return report.baseline.targets?.some(target=>target.load_test||target.load_exclusions?.length);
     if(comparisonSections.some(([section])=>section===id))return rows.some(row=>comparisonCategory(row)===id);
     return true;

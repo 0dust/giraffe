@@ -5,10 +5,12 @@ import hashlib
 import json
 import re
 from collections import defaultdict
+from collections.abc import Collection
+from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from .conditions import condition_for
-from .models import SHAPES, JudgingConfig, RequestRecord
+from .models import SHAPES, JudgingConfig, RequestRecord, RunReport
 from .request_outcome import request_outcome
 from .scoring_facts import SCORERS
 
@@ -16,8 +18,8 @@ CATEGORIES = ("correct_to_incorrect", "incorrect_to_correct", "unchanged_correct
 CHANGED = ("correct_to_incorrect", "incorrect_to_correct")
 REASONS = ("only_in_one_run", "question_changed", "repeated_unpaired", "extra_repeats", "unidentified")
 METHOD = (
-    "Pairs use saved inputs, scoring criteria, and the recorded workload condition. Judged answers use matching recorded "
-    "evaluation settings. Verified generated "
+    "Pairs use saved inputs, response constraints, scoring criteria, and workload conditions. Judged answers "
+    "use matching recorded evaluation settings and complete panels. Verified generated "
     "cache-busting text and calibrated Load filler may vary between runs. Repeats are paired only when "
     "one run has a uniform outcome and enough repeats to cover the other. Tool conversations and live "
     "sessions stay unmatched. These observed changes leave run acceptance and the regression verdict unchanged."
@@ -30,6 +32,11 @@ _PREFIX_NONCE = re.compile(r"[0-9a-f]{32}\n")
 _LOAD_CONDITIONS = ("point_id", "type", "workload", "pattern", "level", "rate", "bursts", "shape", "role",
                     "phase", "interference_mode", "origin")
 _TEXT_ROLES = {"system", "user", "assistant", "tool"}
+_RESPONSE_CONSTRAINTS = frozenset({
+    "allowed_token_ids", "grammar", "guided_choice", "guided_decoding_backend", "guided_grammar", "guided_json",
+    "guided_regex", "guided_whitespace_pattern", "json_schema", "parallel_tool_calls", "regex", "response_format",
+    "stop", "structural_tag", "structured_outputs", "tool_choice", "tools",
+})
 _MULTI_USER_CONDITIONS = ("window_id", "scenario", "population", "phase", "profile", "user_id", "role", "trigger",
                           "heavy_profile", "cohort", "origin", "activation_seconds", "cancellation_role")
 
@@ -48,13 +55,76 @@ def _judging_policy(pack: Any) -> tuple[str, str, dict[str, Any]] | None:
         ) for judge in judges
     )):
         return None
-    return version, rule, settings
+    judges = sorted(judges, key=lambda judge: judge["name"])
+    if len({judge["name"] for judge in judges}) != len(judges):
+        return None
+    return version, rule, {**settings, "judges": judges}
 
 
-def same_judging_policy(current_pack: Any, baseline_pack: Any) -> bool:
-    """Compare saved evaluator settings separately from the list of questions they grade."""
-    current = _judging_policy(current_pack)
-    return current is not None and current == _judging_policy(baseline_pack)
+@dataclass
+class _ReportContext:
+    judging: tuple[str, str, dict[str, Any]] | None
+    conditions: dict[tuple[str, str], dict[str, Any]]
+    windows: dict[tuple[str, str], dict[str, Any]]
+    response_constraints: str | None
+    pack_constraints: dict[str, str | None]
+    custom_fingerprint: str | None
+
+    def constraints(self, record: RequestRecord) -> str | None:
+        if record.workload.get("request_source") == "request_pack":
+            case_id = record.workload.get("case_id")
+            if isinstance(case_id, str):
+                return self.pack_constraints.get(case_id, self.response_constraints)
+        return self.response_constraints
+
+
+def _mapping(value: Any) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _rows(value: Any):
+    return (row for row in value if isinstance(row, dict)) if isinstance(value, list) else ()
+
+
+def _constraints(options: dict[str, Any]) -> str | None:
+    selected = {key: value for key, value in options.items() if key in _RESPONSE_CONSTRAINTS and value is not None}
+    return _digest(selected) if selected else None
+
+
+def answer_change_context(report: RunReport) -> _ReportContext:
+    """Index saved condition and option evidence once for all targets in a comparison."""
+    conditions, windows = {}, {}
+    for target, evidence in _mapping(report.observations.get("targets")).items():
+        if not isinstance(evidence, dict):
+            continue
+        for row in _rows(evidence.get("conditions")):
+            condition = _mapping(row.get("condition"))
+            if isinstance(identifier := condition.get("id"), str):
+                conditions[target, identifier] = _mapping(condition.get("parameters"))
+        for window in _rows(_mapping(evidence.get("multi_user")).get("windows")):
+            if isinstance(identifier := window.get("id"), str):
+                windows[target, identifier] = window
+    config = _mapping(report.manifest.get("config"))
+    options = _mapping(config.get("request_options"))
+    pack = _mapping(config.get("request_pack"))
+    custom_fingerprint = _mapping(report.manifest.get("fixture_pack")).get("custom_sha256")
+    return _ReportContext(
+        judging=_judging_policy(report.manifest.get("request_pack")),
+        conditions=conditions,
+        windows=windows,
+        response_constraints=_constraints(options),
+        pack_constraints={
+            case["fixture_id"]: _constraints(options | _mapping(case.get("options")))
+            for case in _rows(pack.get("cases")) if isinstance(case.get("fixture_id"), str)
+        },
+        custom_fingerprint=custom_fingerprint if isinstance(custom_fingerprint, str) else None,
+    )
+
+
+def _configured_panel(current: _ReportContext | None, baseline: _ReportContext | None) -> list[tuple[str, str, str]] | None:
+    if current is None or baseline is None or current.judging is None or current.judging != baseline.judging:
+        return None
+    return sorted((judge["name"], judge["url"], judge["model"]) for judge in current.judging[2]["judges"])
 
 
 def _scorable(record: RequestRecord, target: str) -> bool:
@@ -71,7 +141,7 @@ def _scorable(record: RequestRecord, target: str) -> bool:
             and (evidence.scorer != "none" or evidence.must_not_contain is not None))
 
 
-def _score(record: RequestRecord) -> bool | None:
+def _score(record: RequestRecord, configured_panel: list[tuple[str, str, str]] | None) -> bool | None:
     evidence = record.evaluation
     if (record.score is None or evidence is None or request_outcome(record) != "ok"
             or record.sent is False or record.evaluation_error is not None):
@@ -94,7 +164,9 @@ def _score(record: RequestRecord) -> bool | None:
         from .judging import aggregate_votes
 
         judgement = record.judgement
-        if judgement is None:
+        if judgement is None or configured_panel is None:
+            return None
+        if sorted((vote.judge, vote.url, vote.model) for vote in judgement.votes) != configured_panel:
             return None
         panel, _ = aggregate_votes(judgement.votes)
         if (judgement.status != panel.status or panel.status == "inconclusive"
@@ -181,12 +253,20 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _condition(record: RequestRecord) -> str:
+def _condition(record: RequestRecord, context: _ReportContext | None) -> str:
     workload = record.workload
     point = record.load_point or {}
+    parameters, window = {}, {}
+    if context is not None:
+        parameters = context.conditions.get((record.target, record.condition_id or record.scenario), {})
+        window_id = workload.get("window_id")
+        if "multi_user" in record.check_ids and isinstance(window_id, str):
+            window = context.windows.get((record.target, window_id), {})
     return _digest({
         "condition": record.condition_id,
-        "concurrency": workload.get("concurrency"),
+        "concurrency": workload.get("concurrency", parameters.get("concurrency")),
+        "rate_rps": parameters.get("rate_rps"),
+        "per_user_rate": window.get("requests_per_second"),
         "load": {key: point.get(key) for key in _LOAD_CONDITIONS} if point else None,
         "multi_user": {key: workload.get(key) for key in _MULTI_USER_CONDITIONS}
         if "multi_user" in record.check_ids else None,
@@ -203,7 +283,8 @@ def _usable_message(message: dict[str, Any]) -> bool:
     return role == "assistant" and isinstance(calls, list) and bool(calls)
 
 
-def item_identity(record: RequestRecord) -> str | None:
+def item_identity(record: RequestRecord, *, response_constraints: str | None = None,
+                  check_custom_request: bool = False) -> str | None:
     """Identify the complete saved question and scoring contract within a workload condition."""
     evidence, workload = record.evaluation, record.workload
     if (evidence is None or not evidence.messages or record.tool_conversation is not None
@@ -213,6 +294,14 @@ def item_identity(record: RequestRecord) -> str | None:
             or ("multi_user" in record.check_ids
                 and (workload.get("phase") != "measurement" or not workload.get("user_id")))):
         return None
+    custom_request_hash = None
+    if check_custom_request and workload.get("request_source") == "custom_fixtures":
+        # Custom options can override shared options and are not saved separately.
+        # Use the effective request fingerprint, which excludes the target model.
+        custom_request_hash = record.request_hash
+        if custom_request_hash is None or re.fullmatch(r"[0-9a-f]{64}", custom_request_hash) is None:
+            return None
+        response_constraints = None
     history = evidence.messages[:-1]
     history_messages = workload.get("history_messages")
     if record.scenario == "prefix_history" and type(workload.get("turn")) is int:
@@ -227,6 +316,8 @@ def item_identity(record: RequestRecord) -> str | None:
         "evidence": body,
         "source": workload.get("request_source"),
         "case": workload.get("case_id"),
+        "response_constraints": response_constraints,
+        "custom_request_hash": custom_request_hash,
         "stream": record.stream,
         "input_tokens": record.requested_input_tokens,
         "output_tokens": record.requested_output_tokens,
@@ -268,24 +359,39 @@ def _category(old: _Observation, new: _Observation) -> str:
 
 
 def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], target: str, *,
-                   judging_comparable: bool = True) -> dict[str, Any] | None:
+                   current_context: _ReportContext | None = None,
+                   baseline_context: _ReportContext | None = None,
+                   excluded_multi_user_windows: Collection[str] = ()) -> dict[str, Any] | None:
     """Count one target's transitions when either run has evidence of a scoring contract."""
     records = {"baseline": [r for r in baseline if _scorable(r, target)],
                "current": [r for r in current if _scorable(r, target)]}
     if not any(records.values()):
         return None
+    contexts = {"current": current_context, "baseline": baseline_context}
+    panel = _configured_panel(current_context, baseline_context)
+    custom_options_may_differ = (
+        current_context is not None and baseline_context is not None
+        and (current_context.custom_fingerprint != baseline_context.custom_fingerprint
+             or current_context.response_constraints != baseline_context.response_constraints)
+    )
     unmatched = {reason: dict.fromkeys(_SIDES, 0) for reason in REASONS}
     groups: dict[str, dict[tuple[str, str, str, str], list[_Observation]]] = {side: defaultdict(list) for side in _SIDES}
     hashes: dict[str, dict[tuple[str, str, str], set[str]]] = {side: defaultdict(set) for side in _SIDES}
     for side in _SIDES:
+        context = contexts[side]
         for record in records[side]:
-            digest = (None if not judging_comparable and record.evaluation.scorer == "judge"
-                      else item_identity(record))
+            window = record.workload.get("window_id")
+            if (panel is None and record.evaluation.scorer == "judge"
+                    or "multi_user" in record.check_ids and isinstance(window, str) and window in excluded_multi_user_windows):
+                unmatched["unidentified"][side] += 1
+                continue
+            digest = item_identity(record, response_constraints=context.constraints(record) if context else None,
+                                   check_custom_request=custom_options_may_differ)
             if digest is None:
                 unmatched["unidentified"][side] += 1
                 continue
-            item = (record.scenario, record.fixture_id, _condition(record))
-            groups[side][(*item, digest)].append(_Observation(record, _score(record)))
+            item = (record.scenario, record.fixture_id, _condition(record, context))
+            groups[side][(*item, digest)].append(_Observation(record, _score(record, panel)))
             hashes[side][item].add(digest)
     counts = dict.fromkeys(CATEGORIES, 0)
     changes: dict[str, list[dict[str, Any]]] = {category: [] for category in CHANGED}

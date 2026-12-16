@@ -23,7 +23,8 @@ from .performance import UnavailableKpis, default_window_summaries
 from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
                       PREFILL_SCOPE, PREFILL_SOURCE, THRESHOLDS, saved_settings,
                       summary_text as prefill_summary_text, validated_condition_summary)
-from .reporting import comparison_summary, request_count_breakdown, request_count_summary
+from .reporting import (comparison_baseline_only_answer_change_targets, comparison_summary, request_count_breakdown,
+                        request_count_summary)
 from .server_errors import server_error_lines
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
@@ -585,8 +586,10 @@ def _sections(report: RunReport, prefill: dict[str, tuple[dict, str]]) -> list[E
             projected, _ = prefill[check.target]
             sections.append(ExtraSection("prefill", check.target, projected))
     if report.baseline:
-        sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report),
-                                                      "targets": report.baseline.get("targets", [])}))
+        targets = report.baseline.get("targets", [])
+        baseline_only = list(comparison_baseline_only_answer_change_targets(report.baseline))
+        sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report), "targets": targets,
+                                                      "baseline_only_answer_changes": baseline_only}))
     return sections
 
 

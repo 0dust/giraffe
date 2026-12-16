@@ -175,6 +175,39 @@ assert(first.open&&second.open);
 """, dom=True)
 
 
+def test_baseline_only_target_adds_coverage_without_a_comparison_verdict():
+    run_render_checks(FIXTURE + r"""
+const removed=changes([],[],{unchanged_correct:0});
+removed.scorable={baseline:3,current:0};
+removed.unmatched={baseline:3,current:0,reasons:{only_in_one_run:{baseline:3,current:0}}};
+const baseline={run_id:'reference',status:'pass',acceptance:{baseline:'pass',current:'pass'},
+  targets:[{target:'local',status:'pass',comparisons:[],answer_changes:changes([],[],{unchanged_correct:3})}],
+  baseline_only_answer_changes:[{target:'secondary <test>',answer_changes:removed}]};
+const value=report([check('correctness','pass')],{baseline,
+  comparison_summary:{current_acceptance:'pass',comparison_status:'pass',reference:{run_id:'reference'},
+    rows:[],answer_changes:{text:'3 unchanged · 3 unmatched'}}});
+detail(value);
+const html=renderComparison(value),section=$('#results-answer-changes'),groups=section.querySelectorAll('.answer-change-target');
+assert.equal(groups.length,2);
+assert.match(groups[0].textContent,/local/);
+assert.match(groups[0].textContent,/3 matched pairs · 0 unmatched/);
+assert.match(groups[1].textContent,/secondary <test> · Baseline only/);
+assert.match(groups[1].textContent,/0 matched pairs · 3 unmatched \(baseline 3, current 0\)/);
+assert.equal(groups[1].querySelector('[data-request], .status, details, a'),null);
+assert.match(html,/secondary &lt;test&gt;/);
+assert.equal(html.match(/secondary &lt;test&gt;/g).length,1);
+assert.equal($('#results-acceptance').querySelectorAll('strong').map(node=>node.textContent).join(','),'Passed,Passed');
+assert.match($('[data-comparison-summary-section="answer-changes"]').textContent,/3 unchanged · 3 unmatched/);
+assert.match(renderComparison(value,{scope:'performance'}),/id="performance-comparison-answer-changes".*secondary/s);
+
+delete baseline.targets[0].answer_changes;
+detail(value);
+assert.match(renderResultsJump(),/value="answer-changes"/);
+assert.equal($('#results-answer-changes').querySelectorAll('.answer-change-target').length,1);
+assert.match($('#results-answer-changes').textContent,/secondary <test> · Baseline only/);
+""", dom=True)
+
+
 def test_standalone_report_opens_current_evidence_and_keeps_baseline_as_text(tmp_path):
     baseline_id, current_id = "1" * 32, "2" * 32
     current = RequestRecord(id=current_id, target="local", fixture_id="example.fixture", scenario="correctness",
@@ -195,6 +228,16 @@ def test_standalone_report_opens_current_evidence_and_keeps_baseline_as_text(tmp
             ], "incorrect_to_correct": []},
         },
     }]}
+    value.baseline["baseline_only_answer_changes"] = [{
+        "target": "removed",
+        "answer_changes": {
+            "counts": {"correct_to_incorrect": 0, "incorrect_to_correct": 0, "unchanged_correct": 0,
+                       "unchanged_incorrect": 0, "unscored": 0},
+            "scorable": {"baseline": 3, "current": 0},
+            "unmatched": {"baseline": 3, "current": 0},
+            "changes": {"correct_to_incorrect": [], "incorrect_to_correct": []},
+        },
+    }]
     path = tmp_path / "report.html"
     source = tmp_path / "comparison.json"
     source.write_text(value.model_dump_json(), encoding="utf-8")
@@ -207,6 +250,8 @@ const page=await mountExport(%s,{hash:'#runs/run/results/answer-changes'});
 const section=page.$('#results-answer-changes');
 assert(section);
 assert.match(section.textContent,/Baseline request 1{32}/);
+assert.match(section.textContent,/removed · Baseline only/);
+assert.match(section.textContent,/0 matched pairs · 3 unmatched \\(baseline 3, current 0\\)/);
 assert.equal(section.querySelector('a[href]'),null);
 const button=section.querySelector('[data-request="'+'2'.repeat(32)+'"]');
 assert(button);
