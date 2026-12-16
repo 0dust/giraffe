@@ -540,6 +540,43 @@ def comparison_verdict_label(status: str) -> str:
     return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
 
 
+ANSWER_CHANGE_LIST_LIMIT = 10
+ANSWER_CHANGE_LABELS = {"correct_to_incorrect": "correct → incorrect", "incorrect_to_correct": "incorrect → correct"}
+
+
+def answer_change_counts(changes: dict) -> str:
+    """One line of per-question counts, worded the same in the terminal, CI and the run view."""
+    counts, unmatched = changes.get("counts", {}), changes.get("unmatched", {})
+    unchanged = counts.get("unchanged_correct", 0) + counts.get("unchanged_incorrect", 0)
+    return (f"Answer changes: {counts.get('correct_to_incorrect', 0)} correct → incorrect, "
+            f"{counts.get('incorrect_to_correct', 0)} incorrect → correct, {unchanged} unchanged; "
+            f"{unmatched.get('baseline', 0) + unmatched.get('current', 0)} unmatched, {counts.get('unscored', 0)} unscored")
+
+
+def answer_change_lines(targets: list[dict], multi: bool, *, standalone: bool = False) -> list[SectionLine]:
+    """Render per-target counts and up to ten changed pairs per direction."""
+    lines: list[SectionLine] = []
+    for target in targets:
+        changes = target.get("answer_changes")
+        if not changes:
+            continue
+        lines.append((0, titled((target.get("target") or "") if multi else "", answer_change_counts(changes))))
+        for category, label in ANSWER_CHANGE_LABELS.items():
+            items = changes.get("changes", {}).get(category, [])
+            for item in items[:ANSWER_CHANGE_LIST_LIMIT]:
+                check = CHECK_NAMES.get(item["check"], item["check"])
+                scenario = condition_display_name(item["scenario"])
+                scope = " · ".join(dict.fromkeys(filter(None, (check, scenario))))
+                repeats = f", repeated ×{item['repeats']}" if item.get("repeats", 1) > 1 else ""
+                lines.append((1, f"{label}: {item['fixture_id']} ({scope}{repeats}) baseline "
+                                 f"{item['baseline']['request_id']} → current {item['current']['request_id']}"))
+            if (more := len(items) - ANSWER_CHANGE_LIST_LIMIT) > 0:
+                destination = ("the --output-format json result" if standalone
+                               else "report.json (baseline.targets[].answer_changes)")
+                lines.append((1, f"{more} more in {destination}."))
+    return lines
+
+
 def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> list[SectionLine]:
     """Render the public Prefill rate comparison rows shared by run and compare."""
     lines: list[SectionLine] = [(0, titled("Matched prompt processing rates", target or ""))]
@@ -573,6 +610,7 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                          f"({row['change']}); {row['verdict']}"))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
+    lines.extend(answer_change_lines(data["targets"], summary.multi))
     for target in data["targets"]:
         if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))

@@ -1666,6 +1666,17 @@ main > #report-results { padding-top:20px; }
 .comparison-acceptance h3 { font-size: 14px; margin-bottom: 8px; }
 .comparison-acceptance > div { display: flex; gap: 24px; flex-wrap: wrap; }
 .comparison-acceptance .hint { margin-top: 4px; }
+.answer-change-target + .answer-change-target { margin-top: 16px; }
+.answer-change-counts { display: flex; gap: 8px 24px; flex-wrap: wrap; }
+.answer-change-table table { table-layout: fixed; }
+.answer-change-table td { overflow-wrap: anywhere; vertical-align: top; }
+.answer-change-table td .text-button { display: inline; white-space: normal; text-align: left; }
+.answer-change-pagination .page-controls { display: flex; gap: 4px; }
+.answer-change-pagination { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+@media (max-width: 600px) {
+  .answer-change-table :is(th, td) { padding-inline: 4px; }
+  .answer-change-table :is(.status, td small, td .text-button) { white-space: normal; font-size: 11px; }
+}
 .comparison-section > h3 { font-size: 18px; margin: 12px 0 6px; }
 .load-acceptance, .load-acceptance-target { min-width: 0; }
 .load-acceptance-target > h4 { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 6px; }

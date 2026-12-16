@@ -476,6 +476,31 @@ correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
 
+**Answer changes** show what happened to individual questions. If both runs
+get 5 out of 6 correct and miss different questions, the comparison shows one
+correct → incorrect pair, one incorrect → correct pair, and four unchanged pairs.
+These observed changes leave run acceptance and the regression verdict unchanged.
+
+Matching uses saved messages and scoring criteria for the same target, fixture,
+scenario, and recorded conditions, including the load point, stream mode and
+token limits where recorded. Changed questions and scoring criteria leave
+requests unmatched. Giraffe accounts for cache-busting prefixes and calibrated
+load filler when the saved evidence identifies its own generated inputs. With a
+repeated question, one run must have a uniform outcome and enough requests to
+pair every repeat on the other side. Surplus repeats and ambiguous pairs count
+as unmatched. Tool conversations and live sessions, including live multi-user
+turns, also stay unmatched because they depend on earlier answers. Non-scoring
+probes are excluded. A matched pair with a failed, invalid, or otherwise
+unscored request counts as unscored.
+
+The browser shows up to 25 changed pairs per page for each target and direction.
+CLI text shows up to 10 per direction. Saved `report.json` includes the full list in
+`baseline.targets[].answer_changes`. For a standalone comparison, use
+`giraffe compare --output-format json` with the same run and baseline arguments
+to get all changed pairs in `answer_changes`. Each pair identifies its fixture,
+scenario and the two request IDs. Raw question text and score messages stay
+out of the comparison details.
+
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.

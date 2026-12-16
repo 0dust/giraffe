@@ -1,0 +1,332 @@
+"""Derive observed correctness changes from saved request evidence."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from collections import defaultdict
+from typing import Any, NamedTuple
+
+from .conditions import condition_for
+from .models import SHAPES, JudgingConfig, RequestRecord
+from .request_outcome import request_outcome
+from .scoring_facts import SCORERS
+
+CATEGORIES = ("correct_to_incorrect", "incorrect_to_correct", "unchanged_correct", "unchanged_incorrect", "unscored")
+CHANGED = ("correct_to_incorrect", "incorrect_to_correct")
+REASONS = ("only_in_one_run", "question_changed", "repeated_unpaired", "extra_repeats", "unidentified")
+METHOD = (
+    "Pairs use saved inputs, scoring criteria, and the recorded workload condition. Judged answers use matching recorded "
+    "evaluation settings. Verified generated "
+    "cache-busting text and calibrated Load filler may vary between runs. Repeats are paired only when "
+    "one run has a uniform outcome and enough repeats to cover the other. Tool conversations and live "
+    "sessions stay unmatched. These observed changes leave run acceptance and the regression verdict unchanged."
+)
+_SIDES = ("baseline", "current")
+_EXCLUDED_SCENARIOS = {"client_cancel", "client_deadline", "sglang_cancel", "backend_cancel"}
+_GENERIC_CHECKS = {"access", "serving", "first_output", "generation"}
+_LOAD_NONCE = re.compile(r"Notes ([0-9a-f]{32})\n")
+_PREFIX_NONCE = re.compile(r"[0-9a-f]{32}\n")
+_LOAD_CONDITIONS = ("point_id", "type", "workload", "pattern", "level", "rate", "bursts", "shape", "role",
+                    "phase", "interference_mode", "origin")
+_TEXT_ROLES = {"system", "user", "assistant", "tool"}
+_MULTI_USER_CONDITIONS = ("window_id", "scenario", "population", "phase", "profile", "user_id", "role", "trigger",
+                          "heavy_profile", "cohort", "origin", "activation_seconds", "cancellation_role")
+
+
+def _judging_policy(pack: Any) -> tuple[str, str, dict[str, Any]] | None:
+    if not isinstance(pack, dict) or not isinstance(policy := pack.get("judging"), dict):
+        return None
+    version, rule, settings = (policy.get(key) for key in ("prompt_version", "voting_rule", "settings"))
+    if (not isinstance(version, str) or not version or not isinstance(rule, str) or not rule
+            or not isinstance(settings, dict) or not JudgingConfig.model_fields.keys() <= settings.keys()):
+        return None
+    judges = settings["judges"]
+    if (not isinstance(judges, list) or not judges or any(
+        not isinstance(judge, dict) or not all(
+            isinstance(judge.get(key), str) and judge[key].strip() for key in ("name", "url", "model")
+        ) for judge in judges
+    )):
+        return None
+    return version, rule, settings
+
+
+def same_judging_policy(current_pack: Any, baseline_pack: Any) -> bool:
+    """Compare saved evaluator settings separately from the list of questions they grade."""
+    current = _judging_policy(current_pack)
+    return current is not None and current == _judging_policy(baseline_pack)
+
+
+def _scorable(record: RequestRecord, target: str) -> bool:
+    evidence = record.evaluation
+    if (record.target != target or record.identity is not None or record.intentional
+            or record.scenario in _EXCLUDED_SCENARIOS or "prefill" in record.check_ids):
+        return False
+    if (record.scenario.startswith("load_calibration_")
+            or (record.check_ids == ["load"] and not (record.load_point or {}).get("point_id"))):
+        return False
+    if "multi_user" in record.check_ids and record.workload.get("phase") == "warmup":
+        return False
+    return (evidence is not None and evidence.scorer in SCORERS
+            and (evidence.scorer != "none" or evidence.must_not_contain is not None))
+
+
+def _score(record: RequestRecord) -> bool | None:
+    evidence = record.evaluation
+    if (record.score is None or evidence is None or request_outcome(record) != "ok"
+            or record.sent is False or record.evaluation_error is not None):
+        return None
+    if evidence.must_not_contain is not None:
+        if record.forbidden_matches is None:
+            return None
+        if record.forbidden_matches:
+            return False if record.score is False else None
+        if evidence.scorer == "none":
+            return True if record.score is True else None
+    if (evidence.scorer in {"exact", "contains", "choice", "judge", "label"}
+            and not evidence.expected_provided and evidence.expected is None):
+        return None
+    if evidence.scorer == "json" and evidence.schema_ is None:
+        return None
+    if evidence.scorer == "tool" and evidence.tool_expectation is None:
+        return None
+    if evidence.scorer == "judge":
+        from .judging import aggregate_votes
+
+        judgement = record.judgement
+        if judgement is None:
+            return None
+        panel, _ = aggregate_votes(judgement.votes)
+        if (judgement.status != panel.status or panel.status == "inconclusive"
+                or record.score != (panel.status == "pass")):
+            return None
+    return record.score
+
+
+class _Observation(NamedTuple):
+    record: RequestRecord
+    score: bool | None
+
+    @property
+    def outcome(self) -> str:
+        return {True: "correct", False: "incorrect"}.get(self.score, "unscored")
+
+
+def _load_prompt(record: RequestRecord, content: str) -> str:
+    from .concurrent_load import prompt
+
+    workload = record.workload
+    preparation = workload.get("input_preparation")
+    if (workload.get("request_source") is not None or not isinstance(preparation, dict)
+            or preparation.get("count_scope") != "reference_prompt_with_same_width_nonce"
+            or record.requested_input_tokens is None
+            or preparation.get("target_tokens") != record.requested_input_tokens):
+        return content
+    shape = ((record.load_point or {}).get("shape") if "load" in record.check_ids else workload.get("profile"))
+    if shape not in SHAPES:
+        return content
+    variant = "short_answer" if shape.endswith("_short") else "long_output"
+    if record.fixture_id != f"load.{shape}.{variant}":
+        return content
+    nonce = _LOAD_NONCE.match(content)
+    if nonce is None:
+        return content
+    filler_chars = content.find("\n", nonce.end()) - nonce.end()
+    if filler_chars < 0 or content != prompt(filler_chars, variant, nonce=nonce[1]):
+        return content
+    return prompt(0, variant, nonce="0" * 32)
+
+
+def _prefix_prompt(record: RequestRecord, content: str) -> str:
+    from .workloads import label_prompt
+
+    group = record.workload.get("prefix_group")
+    prefix_chars = record.workload.get("shared_prefix_chars")
+    order = record.workload.get("order")
+    nonce = _PREFIX_NONCE.match(content)
+    if (group not in ("shared", "independent") or record.scenario != f"prefix_{group}"
+            or record.fixture_id != f"prefix_{group}.v1" or nonce is None
+            or type(prefix_chars) is not int or not nonce.end() <= prefix_chars <= len(content)
+            or type(order) is not int or order < 0 or record.workload.get("request_source") is not None):
+        return content
+    prefix = content[:prefix_chars]
+    filler = prefix[nonce.end():]
+    if group == "shared":
+        unit = " The rock is gray."
+        if filler != (unit * (len(filler) // len(unit) + 1))[:len(filler)]:
+            return content
+    elif not filler.startswith(f"Control {order:04d}: "[:len(filler)]):
+        return content
+    if content != label_prompt(prefix_chars + 80, prefix) + f"\nTrial {order:04d}.":
+        return content
+    return content[nonce.end():]
+
+
+def _messages(record: RequestRecord, messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if len(messages) != 1 or messages[0].get("role") != "user":
+        return messages
+    original = messages[0].get("content")
+    if not isinstance(original, str):
+        return messages
+    if "load" in record.check_ids or "multi_user" in record.check_ids:
+        normalized = _load_prompt(record, original)
+    elif "prefix" in record.check_ids:
+        normalized = _prefix_prompt(record, original)
+    else:
+        return messages
+    return [{**messages[0], "content": normalized}] if normalized != original else messages
+
+
+def _digest(value: Any) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def _condition(record: RequestRecord) -> str:
+    workload = record.workload
+    point = record.load_point or {}
+    return _digest({
+        "condition": record.condition_id,
+        "concurrency": workload.get("concurrency"),
+        "load": {key: point.get(key) for key in _LOAD_CONDITIONS} if point else None,
+        "multi_user": {key: workload.get(key) for key in _MULTI_USER_CONDITIONS}
+        if "multi_user" in record.check_ids else None,
+    })
+
+
+def _usable_message(message: dict[str, Any]) -> bool:
+    role, content = message.get("role"), message.get("content")
+    if not isinstance(role, str) or role not in _TEXT_ROLES:
+        return False
+    if isinstance(content, str) and content.strip():
+        return True
+    calls = message.get("tool_calls")
+    return role == "assistant" and isinstance(calls, list) and bool(calls)
+
+
+def item_identity(record: RequestRecord) -> str | None:
+    """Identify the complete saved question and scoring contract within a workload condition."""
+    evidence, workload = record.evaluation, record.workload
+    if (evidence is None or not evidence.messages or record.tool_conversation is not None
+            or not all(_usable_message(message) for message in evidence.messages)
+            or workload.get("selection") == "conversation" or record.scenario.startswith("session_live_")
+            or (workload.get("mode") == "live" and workload.get("session_id"))
+            or ("multi_user" in record.check_ids
+                and (workload.get("phase") != "measurement" or not workload.get("user_id")))):
+        return None
+    history = evidence.messages[:-1]
+    history_messages = workload.get("history_messages")
+    if record.scenario == "prefix_history" and type(workload.get("turn")) is int:
+        history_messages = 2 * workload["turn"]
+    if history_messages is not None and history_messages != len(history):
+        return None
+    if record.history_hash is not None and _digest(history) != record.history_hash:
+        return None
+    body = evidence.model_dump(mode="json", by_alias=True, exclude={"messages"})
+    body["messages"] = _messages(record, evidence.messages)
+    return _digest({
+        "evidence": body,
+        "source": workload.get("request_source"),
+        "case": workload.get("case_id"),
+        "stream": record.stream,
+        "input_tokens": record.requested_input_tokens,
+        "output_tokens": record.requested_output_tokens,
+        "max_tokens": record.requested_max_tokens,
+    })
+
+
+def _check(record: RequestRecord) -> str:
+    if len(record.check_ids) > 1:
+        owner = condition_for(record.scenario, record.workload)["check"]
+        if owner in record.check_ids and owner not in _GENERIC_CHECKS:
+            return owner
+    return next((check for check in record.check_ids if check not in _GENERIC_CHECKS),
+                record.check_ids[0] if record.check_ids else record.scenario)
+
+
+def _side(item: _Observation) -> dict[str, Any]:
+    return {"request_id": item.record.id, "outcome": item.outcome, "score": item.score}
+
+
+def _pair(old: list[_Observation], new: list[_Observation]):
+    """Pair a repeated question only when one side is uniform and covers the other side."""
+    old = sorted(old, key=lambda item: item.record.id)
+    new = sorted(new, key=lambda item: item.record.id)
+    for label, uniform, other in (("baseline", old, new), ("current", new, old)):
+        if len(uniform) >= len(other) and len({item.outcome for item in uniform}) == 1:
+            pairs = zip(uniform, other) if label == "baseline" else zip(other, uniform)
+            return pairs, label, len(uniform) - len(other)
+    return None
+
+
+def _category(old: _Observation, new: _Observation) -> str:
+    before, after = old.outcome, new.outcome
+    if "unscored" in (before, after):
+        return "unscored"
+    if before == after:
+        return f"unchanged_{before}"
+    return f"{before}_to_{after}"
+
+
+def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], target: str, *,
+                   judging_comparable: bool = True) -> dict[str, Any] | None:
+    """Count one target's transitions when either run has evidence of a scoring contract."""
+    records = {"baseline": [r for r in baseline if _scorable(r, target)],
+               "current": [r for r in current if _scorable(r, target)]}
+    if not any(records.values()):
+        return None
+    unmatched = {reason: dict.fromkeys(_SIDES, 0) for reason in REASONS}
+    groups: dict[str, dict[tuple[str, str, str, str], list[_Observation]]] = {side: defaultdict(list) for side in _SIDES}
+    hashes: dict[str, dict[tuple[str, str, str], set[str]]] = {side: defaultdict(set) for side in _SIDES}
+    for side in _SIDES:
+        for record in records[side]:
+            digest = (None if not judging_comparable and record.evaluation.scorer == "judge"
+                      else item_identity(record))
+            if digest is None:
+                unmatched["unidentified"][side] += 1
+                continue
+            item = (record.scenario, record.fixture_id, _condition(record))
+            groups[side][(*item, digest)].append(_Observation(record, _score(record)))
+            hashes[side][item].add(digest)
+    counts = dict.fromkeys(CATEGORIES, 0)
+    changes: dict[str, list[dict[str, Any]]] = {category: [] for category in CHANGED}
+    for key in sorted(set(groups["baseline"]) | set(groups["current"])):
+        old, new = groups["baseline"].get(key, []), groups["current"].get(key, [])
+        if not old or not new:
+            side = "baseline" if old else "current"
+            item = key[:3]
+            reason = ("question_changed" if len(hashes["baseline"].get(item, ())) == 1 == len(hashes["current"].get(item, ()))
+                      else "only_in_one_run")
+            unmatched[reason][side] += len(old or new)
+            continue
+        paired = _pair(old, new)
+        if paired is None:
+            unmatched["repeated_unpaired"]["baseline"] += len(old)
+            unmatched["repeated_unpaired"]["current"] += len(new)
+            continue
+        pairs, surplus_side, surplus = paired
+        unmatched["extra_repeats"][surplus_side] += surplus
+        repeats = max(len(old), len(new))
+        for before, after in pairs:
+            category = _category(before, after)
+            counts[category] += 1
+            if category in changes:
+                record = after.record
+                changes[category].append({"check": _check(record), "scenario": record.scenario,
+                                          "fixture_id": record.fixture_id, "repeats": repeats,
+                                          "baseline": _side(before), "current": _side(after)})
+    for items in changes.values():
+        items.sort(key=lambda item: (item["check"], item["scenario"], item["fixture_id"], item["current"]["request_id"]))
+    return {"counts": counts,
+            "scorable": {side: len(records[side]) for side in _SIDES},
+            "unmatched": {**{side: sum(reason[side] for reason in unmatched.values()) for side in _SIDES},
+                          "reasons": unmatched},
+            "changes": changes, "method": METHOD}
+
+
+def total_answer_changes(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Sum per-target counts for the comparison summary."""
+    entries = [entry for entry in entries if entry]
+    if not entries:
+        return None
+    return {"counts": {category: sum(entry["counts"].get(category, 0) for entry in entries) for category in CATEGORIES},
+            "unmatched": {side: sum(entry["unmatched"].get(side, 0) for entry in entries) for side in _SIDES}}

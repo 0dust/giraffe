@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 from typing import Callable
@@ -18,9 +19,12 @@ from typing import Callable
 from fastapi import HTTPException
 
 from giraffe import states, storage
+from giraffe.answer_changes import CHANGED, METHOD, REASONS
+from giraffe.baselines import RUN_IDENTIFIER
 from giraffe.conditions import condition_aggregate
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
-from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
+from giraffe.reporting import (answer_change_totals_for_display, comparison_summary, comparison_target_for_display,
+                               safe_answer_change_counts, scenario_measurements)
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.server_errors import server_error_lines, server_error_text
@@ -159,11 +163,64 @@ def public_request_record(record: RequestRecord) -> dict:
     return record.model_dump(mode="json", exclude={"prefill_prompt_counts", "prefill_build", "prefill_build_sha256"})
 
 
+def _public_answer_changes(value, current_ids: set[str], seen: set[str]) -> dict | None:
+    totals = answer_change_totals_for_display(value)
+    if totals is None:
+        return None
+    sides = ("baseline", "current")
+    max_repeats = max(totals["scorable"].values())
+    reasons = value["unmatched"].get("reasons")
+    totals["unmatched"]["reasons"] = ({
+        reason: counts for reason in REASONS
+        if (counts := safe_answer_change_counts(reasons.get(reason), sides)) is not None
+    } if isinstance(reasons, dict) else {})
+    changes = {direction: [] for direction in CHANGED}
+    entries = value.get("changes")
+    if isinstance(entries, dict):
+        for direction, projected in changes.items():
+            candidates = entries.get(direction)
+            if not isinstance(candidates, list):
+                continue
+            for candidate in candidates:
+                if len(projected) >= totals["counts"][direction]:
+                    break
+                if not isinstance(candidate, dict):
+                    continue
+                before, after, repeats = (candidate.get(key) for key in ("baseline", "current", "repeats"))
+                if not isinstance(before, dict) or not isinstance(after, dict):
+                    continue
+                baseline_id, current_id = before.get("request_id"), after.get("request_id")
+                if (not isinstance(baseline_id, str) or not RUN_IDENTIFIER.fullmatch(baseline_id)
+                        or not isinstance(current_id, str) or not RUN_IDENTIFIER.fullmatch(current_id)
+                        or current_id not in current_ids or current_id in seen
+                        or type(repeats) is not int or not 0 < repeats <= max_repeats):
+                    continue
+                seen.add(current_id)
+                projected.append({"baseline_id": baseline_id, "current_id": current_id, "repeats": repeats})
+    result = {**totals, "changes": changes}
+    if value.get("method") == METHOD:
+        result["method"] = METHOD
+    return result
+
+
 def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
-    result = report.model_dump(mode="json", exclude={"requests"})
+    result = report.model_dump(mode="json", exclude={
+        "requests": True, "baseline": {"targets": {"__all__": {"answer_changes"}}},
+    })
     if (baseline := result.get("baseline")) and baseline.get("targets"):
-        baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+        saved_targets = report.baseline["targets"]
+        current_ids = defaultdict(set)
+        seen = set()
+        if any("answer_changes" in target for target in saved_targets):
+            for request in report.requests:
+                current_ids[request.target].add(request.id)
+        for index, target in enumerate(baseline["targets"]):
+            target = comparison_target_for_display(target)
+            if changes := _public_answer_changes(saved_targets[index].get("answer_changes"),
+                                                current_ids.get(target.get("target"), set()), seen):
+                target["answer_changes"] = changes
+            baseline["targets"][index] = target
     prefill = prefill_for_display(report)
     for check in result["checks"]:
         if check["id"] == "prefill" and check["target"] in prefill:

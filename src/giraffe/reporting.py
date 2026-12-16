@@ -2928,6 +2928,7 @@ def _cancellation_grading(check: CheckResult | None) -> int | None:
 
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
+    from .answer_changes import answer_changes, same_judging_policy
     from .gateway_policy import VERSION as POLICY_VERSION
 
     result = report.model_copy(deep=True)
@@ -2940,6 +2941,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     threshold = float(limits.get("regression_percent", 20))
     rate_threshold = float(limits.get("regression_rate_points", 5))
     old_config = baseline.manifest.get("config", {})
+    judging_comparable = same_judging_policy(report.manifest.get("request_pack"), baseline.manifest.get("request_pack"))
     access_only = all(
         isinstance(checks := cfg.get("checks"), list) and "gateway_access" in checks
         and not any(_uses_shared_request_options(cfg, check) for check in checks)
@@ -2969,12 +2971,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                   "Gateway attribution compares qualified identity and token outcomes without a confidence interval. "
                   "Gateway policy acceptance compares qualified observations under matching declarations without timing inference.",
     }
-    timed_records, old_timed_records = defaultdict(list), defaultdict(list)
-    if any(record.prefill is not None for record in report.requests):
-        for record in report.requests:
-            timed_records[record.target].append(record)
-        for record in baseline.requests:
-            old_timed_records[record.target].append(record)
+    current_by_target, baseline_by_target = defaultdict(list), defaultdict(list)
+    for record in report.requests:
+        current_by_target[record.target].append(record)
+    for record in baseline.requests:
+        baseline_by_target[record.target].append(record)
 
     for target in targets or [{"name": "unknown"}]:
         name = target["name"]
@@ -3546,7 +3547,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             return reason, "endpoint_traffic_differs" if reason is None else None
 
         request_timings, timing_exclusions = _request_timings(
-            timed_records[name], old_timed_records[name], traffic,
+            current_by_target[name], baseline_by_target[name], traffic,
             settings_differ=bool(identity_reasons) or any(
                 detail["code"] not in {"evaluation_failed", "judge_incomplete"}
                 for detail in reason_details.values()
@@ -3575,6 +3576,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             _load_point_comparability(load_tests)])
         if load_tests is not None:
             entry["load_test"] = load_tests
+        changes = answer_changes(current_by_target[name], baseline_by_target[name], name,
+                                 judging_comparable=judging_comparable)
+        if changes is not None:
+            entry["answer_changes"] = changes
         comparison["targets"].append(entry)
         result.checks.append(CheckResult(
             id="baseline", target=name, title="Baseline comparison", required=True,
@@ -4216,6 +4221,29 @@ def _comparison_blockers(targets: list[dict]) -> str:
     return " ".join(dict.fromkeys(blockers))
 
 
+def safe_answer_change_counts(value: Any, keys: tuple[str, ...]) -> dict[str, int] | None:
+    if not isinstance(value, dict):
+        return None
+    counts = {key: value.get(key) for key in keys}
+    if all(type(count) is int and 0 <= count < 2**53 for count in counts.values()):
+        return counts
+    return None
+
+
+def answer_change_totals_for_display(value: Any) -> dict[str, Any] | None:
+    from .answer_changes import CATEGORIES
+
+    if not isinstance(value, dict):
+        return None
+    sides = ("baseline", "current")
+    counts = safe_answer_change_counts(value.get("counts"), CATEGORIES)
+    unmatched = safe_answer_change_counts(value.get("unmatched"), sides)
+    scorable = safe_answer_change_counts(value.get("scorable"), sides)
+    if counts is None or unmatched is None or scorable is None:
+        return None
+    return {"counts": counts, "unmatched": unmatched, "scorable": scorable}
+
+
 def comparison_summary(report: RunReport) -> dict[str, Any]:
     """Project recorded comparison evidence for the app and portable report, without rescoring it."""
     baseline = report.baseline
@@ -4325,6 +4353,13 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             break
     shown = len(selected) + sum(row.get("other_scopes", 0) for row in selected)
     result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
+    from .answer_changes import total_answer_changes
+    from .summary_text import answer_change_counts
+
+    if totals := total_answer_changes([
+        answer_change_totals_for_display(target.get("answer_changes")) for target in baseline.get("targets", [])
+    ]):
+        result["answer_changes"] = {**totals, "text": answer_change_counts(totals)}
     return result
 
 
