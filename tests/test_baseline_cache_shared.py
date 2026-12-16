@@ -27,6 +27,8 @@ def test_cached_initial_response_keeps_shared_check_evidence(monkeypatch, tmp_pa
         async def execute(self, spec, **kwargs):
             sent.append(spec.model_dump())
             record = await super().execute(spec, **kwargs)
+            # This client finishes the stream with its last simulated answer.
+            record.elapsed_ms = record.stream_end_ms = record.last_output_ms
             record.cached_prompt_tokens = int(self.initial_hit and spec.scenario == "initial")
             record.cache_source = "usage.prompt_tokens_details.cached_tokens"
             return record

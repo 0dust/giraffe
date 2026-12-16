@@ -57,11 +57,8 @@ def _members_match(ids, rows):
     return len(ids) == len(rows) == len(row_ids) and set(ids) == row_ids
 
 
-def _arrival_consistent(row, duration_ms):
-    # Arrival clocks include dispatch delay and start at the scheduled offset.
-    offset = row.scheduled_offset_ms
-    if offset is not None and _number(offset) is None:
-        return False
+def arrival_clocks_consistent(row):
+    """Reconcile the arrival and transport clocks when dispatch lag was recorded."""
     lag = row.dispatch_lag_ms
     if lag is not None and _number(lag) is None:
         return False
@@ -69,13 +66,22 @@ def _arrival_consistent(row, duration_ms):
                                (row.arrival_first_output_ms, row.first_output_ms)):
         if arrival is None:
             continue
-        if _number(arrival) is None or (offset or 0) + arrival > duration_ms + WINDOW_TOLERANCE_MS:
+        if _number(arrival) is None:
             return False
         if lag is not None and transport is not None and not math.isclose(
                 arrival, lag + transport, rel_tol=0, abs_tol=WINDOW_TOLERANCE_MS):
             return False
     return (row.arrival_first_output_ms is None or row.arrival_elapsed_ms is None
             or row.arrival_first_output_ms <= row.arrival_elapsed_ms + WINDOW_TOLERANCE_MS)
+
+
+def _arrival_consistent(row, duration_ms):
+    # Arrival clocks include dispatch delay and start at the scheduled offset.
+    offset = row.scheduled_offset_ms
+    if (offset is not None and _number(offset) is None) or not arrival_clocks_consistent(row):
+        return False
+    return all(arrival is None or (offset or 0) + arrival <= duration_ms + WINDOW_TOLERANCE_MS
+               for arrival in (row.arrival_elapsed_ms, row.arrival_first_output_ms))
 
 
 def _timestamps_consistent(start, end, sending, observation, rows, *, arrival):

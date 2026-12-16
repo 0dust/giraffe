@@ -434,8 +434,13 @@ regression in either can fail the baseline check. Split rows do not add
 coverage or change the comparable and not-comparable metric counts. Responses
 without usable cache evidence count as unknown and are left out of both rows.
 Giraffe uses reported usage (`usage.prompt_tokens_details.cached_tokens`) or
-qualified llama.cpp per-request prompt counts when usage is incomplete.
-Conflicting counts are unknown.
+qualified [llama.cpp per-request timings](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+when usage is incomplete. A valid `cache_n` and usage prompt total can establish
+the split even when `prompt_n` is missing. Conflicting counts are unknown.
+Each timing sample needs a unique request ID and a first output within the
+recorded request duration. Scheduled timing also has to agree with recorded
+dispatch and transport clocks. Split comparisons for standalone sessions match
+saved request hashes within each group, including for fixed transcripts.
 When more than 10% of a run's first-answer samples are unknown, the split rows
 carry a warning and a pass becomes inconclusive. Giraffe checks the cache-hit
 share among valid completions and separately among measured first answers,
