@@ -11,7 +11,6 @@ from __future__ import annotations
 import contextlib
 import json
 import os
-from collections import defaultdict
 from copy import deepcopy
 from pathlib import Path
 from typing import Callable
@@ -21,8 +20,9 @@ from fastapi import HTTPException
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
-from giraffe.reporting import (comparison_baseline_only_answer_change_targets, comparison_summary,
-                               comparison_target_for_display, project_answer_changes, scenario_measurements)
+from giraffe.reporting import (answer_change_request_index, comparison_baseline_only_answer_change_targets,
+                               comparison_summary, comparison_target_for_display, project_answer_changes,
+                               scenario_measurements)
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.server_errors import server_error_lines, server_error_text
@@ -169,20 +169,19 @@ def api_report(report: RunReport) -> dict:
     })
     if baseline := result.get("baseline"):
         saved_targets = report.baseline.get("targets", [])
-        current_ids = defaultdict(set)
+        current_records = (answer_change_request_index(report)
+                           if any("answer_changes" in target for target in saved_targets) else {})
         seen = set()
-        if any("answer_changes" in target for target in saved_targets):
-            for request in report.requests:
-                current_ids[request.target].add(request.id)
         for index, target in enumerate(baseline.get("targets", [])):
             target = comparison_target_for_display(target)
             if changes := project_answer_changes(saved_targets[index].get("answer_changes"),
-                                                 current_ids=current_ids[target.get("target")], seen=seen):
+                                                 current_records=current_records.get(target.get("target"), {}),
+                                                 compact=True, seen=seen):
                 target["answer_changes"] = changes
             baseline["targets"][index] = target
         baseline_only = []
         for target in comparison_baseline_only_answer_change_targets(report.baseline):
-            if changes := project_answer_changes(target["answer_changes"], current_ids=set()):
+            if changes := project_answer_changes(target["answer_changes"], current_records={}, compact=True):
                 baseline_only.append({"target": target["target"], "answer_changes": changes})
         if baseline_only:
             baseline["baseline_only_answer_changes"] = baseline_only

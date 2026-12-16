@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from giraffe.models import RequestRecord
+from giraffe.models import EvaluationEvidence, RequestRecord
 from giraffe.report_export import render_report_html
 from tests.summary_fixtures import check, report
 from tests.test_report_export import node
@@ -208,23 +208,30 @@ assert.match($('#results-answer-changes').textContent,/secondary <test> · Basel
 """, dom=True)
 
 
-def test_standalone_report_opens_current_evidence_and_keeps_baseline_as_text(tmp_path):
+def test_standalone_report_opens_consistent_current_evidence_and_keeps_baseline_as_text(tmp_path):
     baseline_id, current_id = "1" * 32, "2" * 32
+    correct_id = "3" * 32
+    evaluation = EvaluationEvidence(messages=[{"role": "user", "content": "Say OK"}], scorer="exact", expected="OK")
     current = RequestRecord(id=current_id, target="local", fixture_id="example.fixture", scenario="correctness",
                             check_ids=["correctness"], status="completed", valid=True, score=False,
-                            started_at="2026-11-29T10:00:01+00:00")
-    value = report([check("correctness", "pass")], requests=[current])
+                            started_at="2026-11-29T10:00:01+00:00", evaluation=evaluation, http_status=200,
+                            finish_reason="stop", output="No", output_chars=2)
+    correct = current.model_copy(update={"id": correct_id, "fixture_id": "second.fixture", "score": True, "output": "OK"})
+    value = report([check("correctness", "pass")], requests=[current, correct])
     value.baseline = {"run_id": "reference", "status": "pass", "targets": [{
         "target": "local", "comparisons": [], "answer_changes": {
-            "counts": {"correct_to_incorrect": 1, "incorrect_to_correct": 0, "unchanged_correct": 0,
+            "counts": {"correct_to_incorrect": 2, "incorrect_to_correct": 0, "unchanged_correct": 0,
                        "unchanged_incorrect": 0, "unscored": 0},
-            "scorable": {"baseline": 1, "current": 1},
+            "scorable": {"baseline": 2, "current": 2},
             "unmatched": {"baseline": 0, "current": 0, "reasons": {}},
             "method": "Matched by question.",
             "changes": {"correct_to_incorrect": [
                 {"fixture_id": "example.fixture", "check": "correctness", "scenario": "correctness", "repeats": 1,
                  "baseline": {"request_id": baseline_id, "score": True, "outcome": "correct"},
                  "current": {"request_id": current_id, "score": False, "outcome": "incorrect"}},
+                {"fixture_id": "second.fixture", "check": "correctness", "scenario": "correctness", "repeats": 1,
+                 "baseline": {"request_id": "4" * 32, "score": True, "outcome": "correct"},
+                 "current": {"request_id": correct_id, "score": False, "outcome": "incorrect"}},
             ], "incorrect_to_correct": []},
         },
     }]}
@@ -253,6 +260,9 @@ assert.match(section.textContent,/Baseline request 1{32}/);
 assert.match(section.textContent,/removed · Baseline only/);
 assert.match(section.textContent,/0 matched pairs · 3 unmatched \\(baseline 3, current 0\\)/);
 assert.equal(section.querySelector('a[href]'),null);
+assert.equal(section.querySelector('[data-request="'+'3'.repeat(32)+'"]'),null);
+assert.match(section.textContent,/2, 1 without request evidence/);
+assert.match(page.$('[data-comparison-summary-section="answer-changes"]').textContent,/2 correct → incorrect/);
 const button=section.querySelector('[data-request="'+'2'.repeat(32)+'"]');
 assert(button);
 button.closest('details').open=true;

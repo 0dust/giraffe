@@ -15,6 +15,9 @@ from tests.test_request_pack import case, config
     ("missing_fixture", True),
     ("invalid_scenario", True),
     ("null_count", False),
+    ("impossible_count", False),
+    ("wrong_current_score", True),
+    ("missing_current_request", True),
     ("null_list", True),
 ])
 def test_saved_comparison_with_optional_answer_changes_damage(tmp_path, capsys, damage, valid_totals):
@@ -27,6 +30,12 @@ def test_saved_comparison_with_optional_answer_changes_damage(tmp_path, capsys, 
         changes["changes"]["correct_to_incorrect"][0]["scenario"] = "load_primary_x_re"
     elif damage == "null_count":
         changes["counts"]["unchanged_correct"] = None
+    elif damage == "impossible_count":
+        changes["counts"]["unchanged_correct"] = 40
+    elif damage == "wrong_current_score":
+        compared.requests[1].score = True
+    elif damage == "missing_current_request":
+        del compared.requests[1]
     else:
         changes["changes"]["correct_to_incorrect"] = None
     report = write_report(compared, tmp_path / "current")
@@ -39,6 +48,8 @@ def test_saved_comparison_with_optional_answer_changes_damage(tmp_path, capsys, 
 
     for rendered in (stdout, markdown.read_text()):
         assert "Baseline comparison" in rendered
+        assert "Correct answers (Answer correctness" in rendered
+        assert ("Answer changes:" in rendered) is valid_totals
         assert ("4 unchanged" in rendered) is valid_totals
         assert ("baseline baseline-0 → current current-0" in " ".join(rendered.split())) is valid_totals
         assert "current-1" not in rendered

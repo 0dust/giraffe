@@ -7,6 +7,7 @@ import re
 from collections import defaultdict
 from collections.abc import Collection
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any, NamedTuple
 
 from .conditions import condition_for
@@ -32,11 +33,14 @@ _PREFIX_NONCE = re.compile(r"[0-9a-f]{32}\n")
 _LOAD_CONDITIONS = ("point_id", "type", "workload", "pattern", "level", "rate", "bursts", "shape", "role",
                     "phase", "interference_mode", "origin")
 _TEXT_ROLES = {"system", "user", "assistant", "tool"}
-_RESPONSE_CONSTRAINTS = frozenset({
-    "allowed_token_ids", "grammar", "guided_choice", "guided_decoding_backend", "guided_grammar", "guided_json",
-    "guided_regex", "guided_whitespace_pattern", "json_schema", "parallel_tool_calls", "regex", "response_format",
-    "stop", "structural_tag", "structured_outputs", "tool_choice", "tools",
-})
+_TOOL_OPTIONS = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
+# Match explicit input truncation, allowed output and stop conditions.
+# Sampling settings and response telemetry can vary for the same task.
+_RESPONSE_CONSTRAINTS = _TOOL_OPTIONS | {
+    "allowed_token_ids", "bad_words", "grammar", "guided_choice", "guided_decoding_backend", "guided_grammar",
+    "guided_json", "guided_regex", "guided_whitespace_pattern", "json_schema", "regex", "response_format",
+    "stop", "stop_token_ids", "structural_tag", "structured_outputs", "truncate_prompt_tokens", "truncation_side",
+}
 _MULTI_USER_CONDITIONS = ("window_id", "scenario", "population", "phase", "profile", "user_id", "role", "trigger",
                           "heavy_profile", "cohort", "origin", "activation_seconds", "cancellation_role")
 
@@ -66,11 +70,29 @@ class _ReportContext:
     judging: tuple[str, str, dict[str, Any]] | None
     conditions: dict[tuple[str, str], dict[str, Any]]
     windows: dict[tuple[str, str], dict[str, Any]]
+    request_options: dict[str, Any]
     response_constraints: str | None
     pack_constraints: dict[str, str | None]
+    tool_fixture_options: dict[str, dict[str, Any]]
     custom_fingerprint: str | None
 
+    @cached_property
+    def panel(self) -> list[tuple[str, str, str]] | None:
+        if self.judging is None:
+            return None
+        return [(judge["name"], judge["url"], judge["model"]) for judge in self.judging[2]["judges"]]
+
     def constraints(self, record: RequestRecord) -> str | None:
+        tool_fixture = record.workload.get("tool_fixture_id")
+        if record.tool_request_options is not None or isinstance(tool_fixture, str):
+            fixture_options = self.tool_fixture_options.get(tool_fixture, {}) if isinstance(tool_fixture, str) else {}
+            options = self.request_options | fixture_options
+            if record.tool_request_options is not None:
+                # The client saves the three effective tool options, including
+                # their absence when a fixture's choice rule removed one.
+                options = {key: value for key, value in options.items() if key not in _TOOL_OPTIONS}
+                options.update((key, value) for key, value in record.tool_request_options.items() if key in _TOOL_OPTIONS)
+            return _constraints(options)
         if record.workload.get("request_source") == "request_pack":
             case_id = record.workload.get("case_id")
             if isinstance(case_id, str):
@@ -88,6 +110,8 @@ def _rows(value: Any):
 
 def _constraints(options: dict[str, Any]) -> str | None:
     selected = {key: value for key, value in options.items() if key in _RESPONSE_CONSTRAINTS and value is not None}
+    if "truncate_prompt_tokens" not in selected:
+        selected.pop("truncation_side", None)
     return _digest(selected) if selected else None
 
 
@@ -107,15 +131,21 @@ def answer_change_context(report: RunReport) -> _ReportContext:
     config = _mapping(report.manifest.get("config"))
     options = _mapping(config.get("request_options"))
     pack = _mapping(config.get("request_pack"))
+    tool_checks = _mapping(config.get("tool_checks"))
     custom_fingerprint = _mapping(report.manifest.get("fixture_pack")).get("custom_sha256")
     return _ReportContext(
         judging=_judging_policy(report.manifest.get("request_pack")),
         conditions=conditions,
         windows=windows,
+        request_options=options,
         response_constraints=_constraints(options),
         pack_constraints={
             case["fixture_id"]: _constraints(options | _mapping(case.get("options")))
             for case in _rows(pack.get("cases")) if isinstance(case.get("fixture_id"), str)
+        },
+        tool_fixture_options={
+            fixture["fixture_id"]: _mapping(fixture.get("options"))
+            for fixture in _rows(tool_checks.get("fixtures")) if isinstance(fixture.get("fixture_id"), str)
         },
         custom_fingerprint=custom_fingerprint if isinstance(custom_fingerprint, str) else None,
     )
@@ -124,7 +154,7 @@ def answer_change_context(report: RunReport) -> _ReportContext:
 def _configured_panel(current: _ReportContext | None, baseline: _ReportContext | None) -> list[tuple[str, str, str]] | None:
     if current is None or baseline is None or current.judging is None or current.judging != baseline.judging:
         return None
-    return sorted((judge["name"], judge["url"], judge["model"]) for judge in current.judging[2]["judges"])
+    return current.panel
 
 
 def _scorable(record: RequestRecord, target: str) -> bool:
@@ -173,6 +203,11 @@ def _score(record: RequestRecord, configured_panel: list[tuple[str, str, str]] |
                 or record.score != (panel.status == "pass")):
             return None
     return record.score
+
+
+def answer_change_score(record: RequestRecord, context: _ReportContext) -> bool | None:
+    """Read the usable score for a retained request referenced by an answer-change pair."""
+    return _score(record, context.panel) if _scorable(record, record.target) else None
 
 
 class _Observation(NamedTuple):
@@ -262,10 +297,11 @@ def _condition(record: RequestRecord, context: _ReportContext | None) -> str:
         window_id = workload.get("window_id")
         if "multi_user" in record.check_ids and isinstance(window_id, str):
             window = context.windows.get((record.target, window_id), {})
+    rate = record.traffic_rate_rps if record.traffic_rate_rps is not None else parameters.get("rate_rps")
     return _digest({
         "condition": record.condition_id,
         "concurrency": workload.get("concurrency", parameters.get("concurrency")),
-        "rate_rps": parameters.get("rate_rps"),
+        "rate_rps": rate,
         "per_user_rate": window.get("requests_per_second"),
         "load": {key: point.get(key) for key in _LOAD_CONDITIONS} if point else None,
         "multi_user": {key: workload.get(key) for key in _MULTI_USER_CONDITIONS}
@@ -385,7 +421,8 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
                     or "multi_user" in record.check_ids and isinstance(window, str) and window in excluded_multi_user_windows):
                 unmatched["unidentified"][side] += 1
                 continue
-            digest = item_identity(record, response_constraints=context.constraints(record) if context else None,
+            constraints = context.constraints(record) if context else _constraints(record.tool_request_options or {})
+            digest = item_identity(record, response_constraints=constraints,
                                    check_custom_request=custom_options_may_differ)
             if digest is None:
                 unmatched["unidentified"][side] += 1

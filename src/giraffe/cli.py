@@ -930,7 +930,7 @@ def _main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "compare":
             from giraffe.baselines import resolve_reference
-            from giraffe.reporting import (compare_baseline, comparison_answer_change_targets,
+            from giraffe.reporting import (answer_change_request_index, compare_baseline, comparison_answer_change_targets,
                                           comparison_baseline_only_answer_change_targets, comparison_summary,
                                           comparison_target_for_display, project_answer_changes)
             from giraffe.summary_text import answer_change_lines, host_memory_comparison_lines, prefill_comparison_lines
@@ -952,12 +952,14 @@ def _main(argv: list[str] | None = None) -> int:
             host_memory = {target.get("target"): target.get("host_memory") for target in targets}
             prefill_rates = {target["target"]: rates for target in targets if "prefill_rates" in target
                              and (rates := comparison_target_for_display(target).get("prefill_rates"))}
+            request_index = answer_change_request_index(compared) if "answer_changes" in summary else {}
             if json_output:
                 details = {"prefill_rates": prefill_rates} if prefill_rates else {}
                 answer_changes = [
                     {"target": target.get("target"), "answer_changes": changes}
                     for target in comparison_answer_change_targets(compared.baseline)
-                    if (changes := project_answer_changes(target["answer_changes"]))
+                    if (changes := project_answer_changes(target["answer_changes"],
+                                                         current_records=request_index.get(target.get("target"), {})))
                 ]
                 if answer_changes:
                     details["answer_changes"] = answer_changes
@@ -966,7 +968,8 @@ def _main(argv: list[str] | None = None) -> int:
                 from giraffe.terminal_summary import Terminal
 
                 baseline_only = list(comparison_baseline_only_answer_change_targets(compared.baseline))
-                answer_lines = answer_change_lines(targets, len(targets) > 1 or bool(baseline_only), standalone=True)
+                answer_lines = answer_change_lines(targets, len(targets) > 1 or bool(baseline_only),
+                                                   standalone=True, request_index=request_index)
                 answer_lines.extend(answer_change_lines(baseline_only, False, standalone=True, baseline_only=True))
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")

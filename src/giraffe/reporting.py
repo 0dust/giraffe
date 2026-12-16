@@ -1510,6 +1510,67 @@ def _scheduled_user_slot_changes(report, baseline, target):
     return changes
 
 
+def _closed_loop_slot_changes(current: RunReport, baseline: RunReport) -> dict[str, set[str]]:
+    """Identify changed caps that bound a measured closed-loop window on one side."""
+    from .concurrent_load import inflight
+
+    current_config = current.manifest.get("config", {})
+    baseline_config = baseline.manifest.get("config", {})
+    current_limit, baseline_limit = current_config.get("concurrency"), baseline_config.get("concurrency")
+    if (current_limit == baseline_limit
+            or any(limit is not None and (type(limit) is not int or limit < 1)
+                   for limit in (current_limit, baseline_limit))):
+        return {}
+    if baseline_limit is None or (current_limit is not None and current_limit < baseline_limit):
+        lower, higher, cap = current, baseline, current_limit
+    else:
+        lower, higher, cap = baseline, current, baseline_limit
+    shared_scopes = lower.observations.get("concurrency_limit_scopes")
+    shared = (current_config.get("overlap_models") is True and baseline_config.get("overlap_models") is True
+              and isinstance(shared_scopes, list) and "shared" in shared_scopes)
+
+    def peaks(run):
+        local, pooled_records = {}, []
+        for record in run.requests:
+            workload = record.workload
+            window = workload.get("window_id")
+            if ("multi_user" in record.check_ids
+                    and workload.get("scenario") in ("repeated_requests", "repeated_conversations", "noisy_neighbors", "cancellation")
+                    and workload.get("phase") == "measurement" and isinstance(window, str)
+                    and not record.not_dispatched and record.sent is not False):
+                key = record.target, window
+                local[key] = max(local.get(key, 0), record.overlap)
+                if (shared and record.sent is True and record.dispatch_ms is not None and record.completed_ms is not None
+                        and 0 <= record.dispatch_ms < record.completed_ms < math.inf):
+                    pooled_records.append(record)
+
+        pooled = {}
+        if pooled_records:
+            for check in run.checks:
+                if check.id != "multi_user" or not check.required:
+                    continue
+                for window in check.metrics.get("multi_user", {}).get("windows", []):
+                    window_id = window.get("id") if isinstance(window, dict) else None
+                    if not isinstance(window_id, str):
+                        continue
+                    key = check.target, window_id
+                    start, end = window.get("start_ms"), window.get("end_ms")
+                    if (key in local
+                            and type(start) in (int, float) and type(end) in (int, float) and 0 <= start < end < math.inf):
+                        pooled[key] = inflight(pooled_records, start, end)[1]
+        return local, pooled
+
+    lower_local, lower_pooled = peaks(lower)
+    higher_local, higher_pooled = peaks(higher)
+    changes = defaultdict(set)
+    for key in lower_local.keys() & higher_local.keys():
+        target, window = key
+        if (lower_local[key] == cap < higher_local[key]
+                or lower_pooled.get(key, 0) == cap < higher_pooled.get(key, 0)):
+            changes[target].add(window)
+    return dict(changes)
+
+
 def _user_scenario_evidence(window: dict, user_id: str) -> dict:
     if window.get("scenario") == "recovery" and window.get("role") == "lighter":
         evidence = window.get("recovery") or {"status": "inconclusive", "qualified": False}
@@ -2977,6 +3038,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         current_by_target[record.target].append(record)
     for record in baseline.requests:
         baseline_by_target[record.target].append(record)
+    closed_loop_slot_changes = _closed_loop_slot_changes(report, baseline)
 
     for target in targets or [{"name": "unknown"}]:
         name = target["name"]
@@ -3579,7 +3641,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             entry["load_test"] = load_tests
         changes = answer_changes(current_by_target[name], baseline_by_target[name], name,
                                  current_context=current_context, baseline_context=baseline_context,
-                                 excluded_multi_user_windows=slot_changes.keys())
+                                 excluded_multi_user_windows=slot_changes.keys() | closed_loop_slot_changes.get(name, set()))
         if changes is not None:
             entry["answer_changes"] = changes
         comparison["targets"].append(entry)
@@ -4253,11 +4315,28 @@ def answer_change_totals_for_display(value: Any) -> dict[str, Any] | None:
     scorable = safe_answer_change_counts(value.get("scorable"), sides)
     if counts is None or unmatched is None or scorable is None:
         return None
+    paired = sum(counts.values())
+    if any(paired + unmatched[side] != scorable[side] for side in sides):
+        return None
     return {"counts": counts, "unmatched": unmatched, "scorable": scorable}
 
 
+def answer_change_request_index(report: RunReport) -> dict[str, dict[str, RequestRecord]]:
+    """Index uniquely linkable current requests by their recorded target and ID."""
+    from .answer_changes import answer_change_context, answer_change_score
+
+    context = answer_change_context(report)
+    occurrences = Counter(record.id for record in report.requests)
+    result = defaultdict(dict)
+    for record in report.requests:
+        if occurrences[record.id] == 1 and answer_change_score(record, context) is not None:
+            result[record.target][record.id] = record
+    return dict(result)
+
+
 def project_answer_changes(
-    value: Any, *, current_ids: set[str] | None = None, seen: set[str] | None = None,
+    value: Any, *, current_records: dict[str, RequestRecord] | None = None, compact: bool = False,
+    seen: set[str] | None = None,
 ) -> dict | None:
     """Validate saved answer changes. The browser keeps compact links to its request list."""
     from .answer_changes import CHANGED, METHOD, REASONS
@@ -4269,15 +4348,18 @@ def project_answer_changes(
 
     sides = ("baseline", "current")
     max_repeats = max(totals["scorable"].values())
-    reasons = value["unmatched"].get("reasons")
-    totals["unmatched"]["reasons"] = ({
+    saved_reasons = value["unmatched"].get("reasons")
+    reasons = ({
         reason: counts for reason in REASONS
-        if (counts := safe_answer_change_counts(reasons.get(reason), sides)) is not None
-    } if isinstance(reasons, dict) else {})
+        if (counts := safe_answer_change_counts(saved_reasons.get(reason), sides)) is not None
+    } if isinstance(saved_reasons, dict) else {})
+    totals["unmatched"]["reasons"] = reasons if all(
+        sum(counts[side] for counts in reasons.values()) == totals["unmatched"][side] for side in sides
+    ) else {}
     changes = {direction: [] for direction in CHANGED}
     entries = value.get("changes")
-    compact = current_ids is not None
     seen = set() if seen is None else seen
+    baseline_seen = set()
     if isinstance(entries, dict):
         for direction, projected in changes.items():
             candidates = entries.get(direction)
@@ -4295,15 +4377,21 @@ def project_answer_changes(
                 baseline_id, current_id = before.get("request_id"), after.get("request_id")
                 if (not isinstance(baseline_id, str) or not baseline_id
                         or not isinstance(current_id, str) or not current_id
-                        or current_id in seen or type(repeats) is not int or not 0 < repeats <= max_repeats):
+                        or current_id in seen or baseline_id in baseline_seen
+                        or type(repeats) is not int or not 0 < repeats <= max_repeats):
                     continue
-                if any(entry.get("outcome", outcome if compact else None) != outcome
-                       or entry.get("score", outcome == "correct" if compact else None) is not (outcome == "correct")
+                if any(entry.get("outcome") != outcome or entry.get("score") is not (outcome == "correct")
                        for entry, outcome in zip((before, after), outcomes, strict=True)):
                     continue
-                if current_ids is not None:
-                    if (current_id not in current_ids or not RUN_IDENTIFIER.fullmatch(baseline_id)
-                            or not RUN_IDENTIFIER.fullmatch(current_id)):
+                if current_records is not None:
+                    record = current_records.get(current_id)
+                    if (record is None or record.score is not (outcomes[1] == "correct")
+                            or candidate.get("fixture_id") != record.fixture_id
+                            or candidate.get("scenario") != record.scenario
+                            or candidate.get("check") not in (record.check_ids or [record.scenario])):
+                        continue
+                if compact:
+                    if not RUN_IDENTIFIER.fullmatch(baseline_id) or not RUN_IDENTIFIER.fullmatch(current_id):
                         continue
                     row = {"baseline_id": baseline_id, "current_id": current_id, "repeats": repeats}
                 else:
@@ -4311,6 +4399,7 @@ def project_answer_changes(
                     if row is None:
                         continue
                 seen.add(current_id)
+                baseline_seen.add(baseline_id)
                 projected.append(row)
     result = {**totals, "changes": changes}
     if value.get("method") == METHOD:

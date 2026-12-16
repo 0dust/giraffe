@@ -9,12 +9,26 @@ from giraffe.models import RunConfig
 from giraffe.reporting import compare_baseline, write_report
 from giraffe.runner import run_suite
 from tests.fake_endpoint import FakeEndpoint
+from tests.test_workloads import text_tool_fixture
 
 
 @pytest.mark.asyncio
-@pytest.mark.realtime(reason="checks effective response-format constraints over loopback HTTP")
-@pytest.mark.parametrize("source", ["request_pack", "custom_fixtures"])
-async def test_changed_response_format_does_not_pair_saved_answers(tmp_path, source):
+@pytest.mark.realtime(reason="checks effective response constraints over loopback HTTP")
+@pytest.mark.parametrize("source, constraints, comparable", [
+    pytest.param("request_pack", None, False, id="pack-response-format"),
+    pytest.param("custom_fixtures", None, False, id="custom-response-format"),
+    pytest.param("request_pack", ({}, {"bad_words": ["Paris"]}), False, id="bad-words"),
+    pytest.param("request_pack", ({}, {"stop_token_ids": [99]}), False, id="stop-token-ids"),
+    pytest.param("request_pack", ({}, {"truncate_prompt_tokens": 4}), False, id="truncate-prompt-tokens"),
+    pytest.param("request_pack", (
+        {"truncate_prompt_tokens": 4, "truncation_side": "left"},
+        {"truncate_prompt_tokens": 4, "truncation_side": "right"},
+    ), False, id="active-truncation-side"),
+    pytest.param("request_pack", (
+        {"truncation_side": "left"}, {"truncation_side": "right"},
+    ), True, id="inactive-truncation-side"),
+])
+async def test_saved_answer_matching_uses_effective_constraints(tmp_path, source, constraints, comparable):
     city_question = "Which city is the capital of France?"
     control_question = "Return OK."
 
@@ -34,8 +48,13 @@ async def test_changed_response_format_does_not_pair_saved_answers(tmp_path, sou
             "required": ["city"], "additionalProperties": False,
         }}}
 
+    if constraints is None:
+        baseline_options = {"response_format": response_format("Berlin")}
+        current_options = {"response_format": response_format("Oslo")}
+    else:
+        baseline_options, current_options = constraints
     with CityEndpoint() as endpoint:
-        async def run(name, alternative, reply):
+        async def run(name, options, reply):
             endpoint.city = reply
             start = len(endpoint.requests)
             cases = [{
@@ -43,7 +62,7 @@ async def test_changed_response_format_does_not_pair_saved_answers(tmp_path, sou
                 "scorer": "json", "expected": {"city": "Paris"},
                 "schema": {"type": "object", "properties": {"city": {"type": "string"}},
                            "required": ["city"], "additionalProperties": False},
-                "options": {"response_format": response_format(alternative)},
+                "options": options,
             }, {
                 "fixture_id": "control", "messages": [{"role": "user", "content": control_question}],
                 "scorer": "exact", "expected": "OK",
@@ -62,8 +81,8 @@ async def test_changed_response_format_does_not_pair_saved_answers(tmp_path, sou
                        if payload["messages"][-1]["content"] in {city_question, control_question}]
             return report, traffic
 
-        baseline, before = await run("baseline", "Berlin", "Paris")
-        current, after = await run("current", "Oslo", "Oslo")
+        baseline, before = await run("baseline", baseline_options, "Paris")
+        current, after = await run("current", current_options, "Oslo")
 
     packed = source == "request_pack"
     requests_per_question = 2 if packed else 1
@@ -72,8 +91,10 @@ async def test_changed_response_format_does_not_pair_saved_answers(tmp_path, sou
     city_before, city_after = ([payload for payload in traffic if payload["messages"][-1]["content"] == city_question]
                                for traffic in (before, after))
     assert len(city_before) == len(city_after) == requests_per_question
-    assert all(payload["response_format"] == response_format("Berlin") for payload in city_before)
-    assert city_after == [{**payload, "response_format": response_format("Oslo")} for payload in city_before]
+    for payload in city_before:
+        assert {key: payload[key] for key in baseline_options} == baseline_options
+        assert (current_options.keys() - baseline_options.keys()).isdisjoint(payload)
+    assert city_after == [payload | current_options for payload in city_before]
     controls_before, controls_after = ([payload for payload in traffic
                                        if payload["messages"][-1]["content"] == control_question]
                                       for traffic in (before, after))
@@ -99,11 +120,13 @@ async def test_changed_response_format_does_not_pair_saved_answers(tmp_path, sou
     comparison = compare_baseline(current, baseline)
     target, = comparison.baseline["targets"]
     changes = target["answer_changes"]
-    assert changes["counts"] == {"correct_to_incorrect": 0, "incorrect_to_correct": 0,
+    expected_pairs = requests_per_question if comparable else 0
+    expected_unmatched = requests_per_question - expected_pairs
+    assert changes["counts"] == {"correct_to_incorrect": expected_pairs, "incorrect_to_correct": 0,
                                  "unchanged_correct": 2 if packed else 4, "unchanged_incorrect": 0, "unscored": 0}
-    assert changes["unmatched"]["baseline"] == changes["unmatched"]["current"] == requests_per_question
+    assert changes["unmatched"]["baseline"] == changes["unmatched"]["current"] == expected_unmatched
     assert changes["unmatched"]["reasons"]["question_changed"] == {
-        "baseline": requests_per_question, "current": requests_per_question,
+        "baseline": expected_unmatched, "current": expected_unmatched,
     }
 
 
@@ -145,3 +168,51 @@ async def test_custom_fixture_override_remains_pairable_when_global_constraint_c
     pair, = target["answer_changes"]["changes"]["correct_to_incorrect"]
     assert pair["fixture_id"] == "overridden"
     assert (pair["baseline"]["request_id"], pair["current"]["request_id"]) == (old.id, new.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="checks tool fixture overrides on actual streamed and non-streamed requests")
+@pytest.mark.parametrize("fixture_changes", [True, False], ids=["fixture-parallel-calls", "global-choice-override"])
+async def test_tool_matching_uses_effective_options(tmp_path, fixture_changes):
+    with FakeEndpoint(mode="tool_content") as endpoint:
+        async def run(name, current):
+            start = len(endpoint.requests)
+            override = ({"options": {"parallel_tool_calls": current}} if fixture_changes
+                        else {"choice": {"mode": "auto"}})
+            global_options = {} if fixture_changes else {"tool_choice": "required" if current else "none"}
+            config = RunConfig(targets=[{"name": "local", "url": endpoint.url, "model": "fake-model"}],
+                checks=["tools"], tool_checks={"fixtures": [text_tool_fixture() | override]},
+                retention="none", request_options=global_options)
+            write_report(await run_suite(config), tmp_path / name)
+            payloads = {p["stream"]: p for p in endpoint.requests[start:] if p.get("tools")}
+            return load_report(tmp_path / name), payloads
+
+        baseline, before = await run("baseline", False)
+        endpoint.mode = "tool_content_missing"
+        current, after = await run("current", True)
+
+    assert before.keys() == after.keys() == {False, True}
+    if fixture_changes:
+        assert all(payload["parallel_tool_calls"] is False for payload in before.values())
+        assert after == {stream: payload | {"parallel_tool_calls": True} for stream, payload in before.items()}
+    else:
+        assert before == after
+        assert all(payload["tool_choice"] == "auto" for payload in before.values())
+        assert baseline.manifest["config"]["request_options"] != current.manifest["config"]["request_options"]
+
+    saved_before, saved_after = ({r.stream: r for r in report.requests if "tools" in r.check_ids}
+                                  for report in (baseline, current))
+    assert saved_before.keys() == saved_after.keys() == {False, True}
+    for stream, old in saved_before.items():
+        new = saved_after[stream]
+        assert old.score is True and new.score is False
+        assert old.request_hash and new.request_hash
+        assert (old.request_hash != new.request_hash) is fixture_changes
+        for record, sent in ((old, before[stream]), (new, after[stream])):
+            assert record.tool_request_options == {key: sent[key] for key in
+                ("tools", "tool_choice", "parallel_tool_calls") if key in sent}
+
+    target, = compare_baseline(current, baseline).baseline["targets"]
+    changes = target["answer_changes"]
+    assert changes["counts"]["correct_to_incorrect"] == (0 if fixture_changes else 2)
+    assert changes["unmatched"]["baseline"] == changes["unmatched"]["current"] == (2 if fixture_changes else 0)

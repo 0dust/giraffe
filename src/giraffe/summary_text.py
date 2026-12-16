@@ -20,6 +20,7 @@ from .models import CHECK_NAMES
 from .reporting import PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display, project_answer_changes
 
 if TYPE_CHECKING:  # annotations only
+    from .models import RequestRecord
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
 
 SectionLine = tuple[int, str]
@@ -558,16 +559,18 @@ def answer_change_counts(changes: dict) -> str:
 
 def answer_change_lines(
     targets: list[dict], multi: bool, *, standalone: bool = False, baseline_only: bool = False,
+    request_index: dict[str, dict[str, RequestRecord]] | None = None,
 ) -> list[SectionLine]:
     """Render per-target counts and up to ten changed pairs per direction."""
     from .terminal_summary import visible_text
 
     lines: list[SectionLine] = []
     for target in targets:
-        changes = project_answer_changes(target.get("answer_changes"))
+        name = target.get("target")
+        current_records = request_index.get(name, {}) if request_index is not None else None
+        changes = project_answer_changes(target.get("answer_changes"), current_records=current_records)
         if changes is None:
             continue
-        name = target.get("target")
         label = visible_text(name) if (multi or baseline_only) and isinstance(name, str) else ""
         lines.append((0, titled(label, "Baseline only" if baseline_only else "", answer_change_counts(changes))))
         for category, label in ANSWER_CHANGE_LABELS.items():
@@ -628,7 +631,8 @@ def _baseline_section(
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
     baseline_only = data.get("baseline_only_answer_changes", [])
-    answer_lines = answer_change_lines(data["targets"], summary.multi or bool(baseline_only))
+    answer_lines = answer_change_lines(data["targets"], summary.multi or bool(baseline_only),
+                                       request_index=data["answer_change_requests"])
     answer_lines.extend(answer_change_lines(baseline_only, False, baseline_only=True))
     if answer_change_escape:
         answer_lines = [(depth, answer_change_escape(text)) for depth, text in answer_lines]

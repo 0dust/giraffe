@@ -483,16 +483,22 @@ These observed changes leave run acceptance and the regression verdict unchanged
 
 Matching uses saved messages and scoring criteria for the same target, fixture,
 scenario, and effective recorded conditions, including concurrency, scheduled
-arrival rate, load point, stream mode and token limits where recorded. Changed
-questions, scoring criteria and response constraints such as a structured-output
-schema leave affected requests unmatched. Giraffe accounts for cache-busting
-prefixes and calibrated load filler when the saved evidence identifies its own
-generated inputs. With a repeated question, one run must have a uniform outcome
+arrival rate, scale-down follow-up rate, load point, stream mode and token limits
+where recorded. Changed questions, scoring criteria and effective response
+constraints leave affected requests unmatched. These constraints include
+structured-output schemas, fixture tool options, token restrictions and prompt
+truncation. Giraffe accounts for cache-busting prefixes and calibrated load
+filler when the saved evidence identifies its own generated inputs. With a
+repeated question, one run must have a uniform outcome
 and enough requests to pair every repeat on the other side. Surplus repeats and
-ambiguous pairs count as unmatched. Multi-user requests from windows with
-different slot limits stay unmatched when a run reached its limit or dropped
-scheduled offers locally. Tool conversations and live sessions, including live
-multi-user turns, also stay unmatched because they depend on earlier answers.
+ambiguous pairs count as unmatched. Scheduled multi-user requests stay unmatched
+when the slot limits differ and a run reached its limit or dropped offers
+locally. Closed-loop windows stay unmatched when observed client concurrency
+reaches the lower limit in one run and exceeds it in the other. With overlapping
+targets and recorded contention at the shared limit, Giraffe uses the in-flight
+requests across those targets during the target's measurement window. Tool
+conversations and live sessions, including live multi-user turns, also stay
+unmatched because they depend on earlier answers.
 Non-scoring probes are excluded. A matched pair with a failed, invalid, or otherwise
 unscored request counts as unscored. AI-judged scores require the configured
 judge panel's votes. A target present only in the baseline contributes its
@@ -504,8 +510,9 @@ CLI text shows up to 10 per direction. Saved `report.json` includes the full lis
 `baseline.baseline_only_answer_changes`. For a standalone comparison, use
 `giraffe compare --output-format json` with the same run and baseline arguments
 to get all changed pairs in `answer_changes`. Each pair identifies its fixture,
-scenario and the two request IDs. Raw question text and score messages stay
-out of the comparison details.
+scenario and the two request IDs. Reports omit inconsistent saved totals and
+withhold individual links when the recorded request does not support the change.
+Raw question text and score messages stay out of the comparison details.
 
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing
