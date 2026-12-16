@@ -193,6 +193,11 @@ def _recall_positions(rows: list[tuple[str, str]]) -> list[str]:
     return [position for position in rc.CONTEXT_POSITIONS if position in observed]
 
 
+def has_answer_mismatch_detail(record: RequestRecord) -> bool:
+    return (record.score is False and record.evaluation is not None
+            and (bool(record.forbidden_matches) or record.evaluation.expected_provided))
+
+
 def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibration: dict | None,
                      context_limit: int, max_output_tokens: int, unfinished: bool,
                      stats: dict) -> tuple[str, str, dict, str | None, list[Reason]]:
@@ -216,12 +221,13 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
 
     status, detail = "pass", None
     why: list[Reason] = []
+    near_limit_input_tokens = context_limit * .8
     accuracy = metrics["correct"] / metrics["scored"] if metrics["scored"] else None
     metrics["accuracy"] = accuracy
     metrics["fixtures"] = sorted({r.fixture_id for r in records})
     observed_max = max((r.input_tokens for r in records if r.input_tokens is not None), default=None)
     metrics.update({"declared_context_limit": context_limit, "observed_max_input_tokens": observed_max,
-                    "near_limit_coverage": observed_max is not None and observed_max >= context_limit * .8,
+                    "near_limit_coverage": observed_max is not None and observed_max >= near_limit_input_tokens,
                     "calibration": calibration})
     coverage = {}
     for record in records:
@@ -238,9 +244,14 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
     metrics["context_rejections"] = {"rejected": len(rejected), "calibrated_rejected_input_tokens": disproving}
     # Require every position at each observed near-limit size; probes cannot supply recall evidence.
     recall = [r for r in records if is_context_recall(r) and len(r.fixture_id.split(".")) >= 3]
+
+    def near_limit_input(record: RequestRecord) -> bool:
+        return record.input_tokens is not None and record.input_tokens >= near_limit_input_tokens
+
     near_sizes = {(r.fixture_id.split(".")[1], r.workload.get("context_group", r.input_chars)) for r in recall
-                  if r.input_tokens is not None and r.input_tokens >= context_limit * .8}
+                  if near_limit_input(r)}
     near_positions, near_missed, near_unverified = {}, [], []
+    miss_example = None
     for size, chars in sorted(near_sizes):
         items = [r for r in recall if (r.fixture_id.split(".")[1], r.workload.get("context_group", r.input_chars)) == (size, chars)]
         required = {position for r in items for position in
@@ -254,10 +265,15 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
             input_label = f"{chars} chars" if isinstance(chars, int) else chars
             label = f"{size}/{input_label}/{position}"
             if row["scored"] > row["correct"]:
-                kinds = dict.fromkeys(miss_kind(r) for r in samples if r.score is False)
-                near_missed.append((f"{label} ({', '.join(kinds)})" if kinds else label, position))
-            if (not samples or row["scored"] < len(samples) or any(
-                    r.input_tokens is None or r.input_tokens < context_limit * .8 for r in samples)):
+                failures = [r for r in samples if r.score is False]
+                kinds = dict.fromkeys(miss_kind(r) for r in failures)
+                near_missed.append((f"{label} ({', '.join(kinds)})", position))
+                if miss_example is None:
+                    # Repeats can share a row even when their observed prompt lengths differ.
+                    example = next((r for r in failures if near_limit_input(r) and has_answer_mismatch_detail(r)), None)
+                    if example is not None:
+                        miss_example = {"request_id": example.id, "label": label}
+            if (not samples or row["scored"] < len(samples) or any(not near_limit_input(r) for r in samples)):
                 near_unverified.append((label, position))
         near_positions[f"{size}:{chars}"] = positions
     metrics["near_limit_positions"] = near_positions
@@ -277,6 +293,8 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
         why = [rc.reason("correctness_below_limit", correct=metrics["correct"], scored=metrics["scored"],
                          min_correctness=limits.min_correctness)]
     elif near_missed:
+        if miss_example is not None:
+            metrics["near_limit_miss_example"] = miss_example
         labels = ", ".join(label for label, _ in near_missed)
         status, summary, why = ("fail", f"Near-limit recall missed the fact at position(s): {labels}.",
                                 [rc.reason("near_limit_recall_missed", positions=_recall_positions(near_missed))])
@@ -292,15 +310,15 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
             metrics["reason_code"] = "cancelled"
             why = [rc.reason("cancelled", cancelled=metrics["cancelled"])]
     elif (not metrics["near_limit_coverage"]
-          and context_limit - max_output_tokens < math.ceil(context_limit * .8)):
+          and context_limit - max_output_tokens < math.ceil(near_limit_input_tokens)):
         metrics["reason_code"] = "context_output_reservation"
         status, summary = "inconclusive", (
             f"The configured output allowance ({max_output_tokens} tokens) leaves "
             f"{max(0, context_limit - max_output_tokens)} input tokens, "
-            f"below the {math.ceil(context_limit * .8)} tokens required for 80% context coverage.")
+            f"below the {math.ceil(near_limit_input_tokens)} tokens required for 80% context coverage.")
         why = [rc.reason("context_output_reservation", max_output_tokens=max_output_tokens,
                          available_input_tokens=max(0, context_limit - max_output_tokens),
-                         required_input_tokens=math.ceil(context_limit * .8))]
+                         required_input_tokens=math.ceil(near_limit_input_tokens))]
     elif metrics["reduced_position_coverage"]:
         status, summary, why = ("inconclusive", "reduced fact-position coverage (context_limit too small)",
                                 [rc.reason("reduced_position_coverage")])

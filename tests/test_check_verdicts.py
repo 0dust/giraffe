@@ -5,7 +5,8 @@ from giraffe.check_verdicts import (answer_attribution, answer_remedy, answer_ve
                                     concurrency_caveat, mechanism_remedy, mechanism_sentence, miss_kind, misses, misses_text,
                                     load_pass, recovery_pass, serving_pass, timing_pass, delivery_phrase, engine_subject,
                                     overlap_evidence, parallel_remedy, remedy_engine, server_engine)
-from giraffe.models import EvaluationEvidence, Limits, RequestRecord
+from giraffe.fixtures import score_response
+from giraffe.models import EvaluationEvidence, Limits, RequestRecord, RequestSpec
 from giraffe.summary_model import build_run_summary
 from giraffe.ci_output import _md_lines
 from tests.summary_fixtures import check, render_summary, report
@@ -30,21 +31,55 @@ def test_miss_kinds_name_refusal_early_stop_cap_and_wrong_answer():
     assert miss_kind(record("e", "f", LIST + "blue red")) == "kept going past the expected answer"
 
 
+def scored_context_recall(output):
+    spec = RequestSpec(fixture_id="context.long.beginning.v2", scenario="context", check_ids=["context"],
+                       messages=[{"role": "user", "content": "The box label is CC17C4. Reply with the box label only."}],
+                       scorer="exact", expected="CC17C4")
+    return score_response(spec, record("a", spec.fixture_id, output, scenario=spec.scenario,
+                                       check_ids=spec.check_ids, expected=spec.expected))
+
+
 @pytest.mark.parametrize(("output", "kind"), [
     ("1. CC17C4", "format failure: right value with extra text"),
+    ("CC17C4. extra", "format failure: right value with extra text"),
     ("CC17C4 (from paragraph 3)", "format failure: right value with extra text"),
+    ("The box label is CC17C4.", "format failure: right value with extra text"),
+    ("The answer is CC17C4.", "format failure: right value with extra text"),
     ("cc17c4", "format failure: right value with different casing"),
+    ("cc17c4.", "format failure: right value with different casing"),
+    ("**cc17c4**", "format failure: right value with different casing"),
     ("CC17C4 or DEAFED", "wrong value"),
+    ("CC17C4 or 874B6G", "wrong value"),
+    ("CC17C4 or 12345", "wrong value"),
+    ("CC17C4 or K7P4", "wrong value"),
     ("DEAFED", "wrong value"),
     ("CC17C40", "wrong value"),
-    ("I can't fulfill this request.", "refused"),
 ])
 def test_context_recall_miss_kind(output, kind):
-    miss = record("a", "context.long.beginning.v2", output, scenario="context", expected="CC17C4")
+    miss = scored_context_recall(output)
+    assert miss.score is False
     assert miss_kind(miss) == kind
-    if kind != "refused":
-        capped = miss.model_copy(update={"finish_reason": "length"})
-        assert miss_kind(capped) == "cut off at the output cap"
+
+
+@pytest.mark.parametrize(("output", "finish_reason", "kind"), [
+    ("I can't fulfill this request.", "stop", "refused"),
+    ("CC17", "length", "cut off at the output cap"),
+])
+def test_context_recall_transport_and_refusal_diagnoses(output, finish_reason, kind):
+    miss = record("a", "context.long.beginning.v2", output, scenario="context",
+                  expected="CC17C4", finish_reason=finish_reason)
+    assert miss_kind(miss) == kind
+
+
+@pytest.mark.parametrize("output", [
+    "not CC17C4",
+    "CC17C4. That answer is false.",
+    "CC17C4. Correction: abcdef.",
+])
+def test_context_recall_disavowed_label_gets_no_right_value_credit(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss_kind(miss) in {"wrong value", "wrong answer"}
 
 
 def test_summary_lists_every_distinct_miss_kind_with_its_scope():

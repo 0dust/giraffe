@@ -17,6 +17,7 @@ from giraffe.planning import count_plan
 from giraffe.reporting import write_report
 from tests.test_tool_contract import call, evaluate_fixture, fixture as tool_fixture
 from tests.test_tool_conversations import fixture as conversation_fixture
+from tests.test_ux_results import run_render_checks
 from tests.test_workload_reliability import MemoryEndpoint
 from tests.test_workloads import check, config
 from tests.virtual_clock import run_virtual
@@ -345,7 +346,18 @@ def test_context_recall_longer_label_keeps_evidence_without_generic_prefix_diagn
     assert f'Expected: "{spec.expected}"' in check_text and f'"{actual}"' in check_text
     assert "kept going past the expected answer" not in check_text.lower()
     assert "kept going past the expected answer" not in miss.score_message.lower()
-    assert miss.answer_diff is not None and not miss.answer_diff.summary
+    assert miss.answer_diff is not None
+    assert "kept going past the expected answer" not in miss.answer_diff.summary.lower()
+
+
+@pytest.mark.parametrize("template", ["{}.", "**{}**"])
+def test_context_recall_accepted_wrappers_preserve_casing_requirement(template):
+    spec = _context_request(context_run().config, "long", "beginning")
+    exact = score_response(spec, record(spec, template.format(spec.expected)))
+    incorrect = score_response(spec, record(spec, template.format(spec.expected.lower())))
+    assert exact.score is True
+    assert incorrect.score is False
+    assert "right value with different casing" in incorrect.score_message.lower()
 
 
 @pytest.mark.parametrize(("output", "kind", "diagnosis"), [
@@ -360,7 +372,7 @@ def test_non_context_exact_scores_keep_generic_prefix_diagnoses(output, kind, di
     assert diagnosis in miss.score_message.lower()
 
 
-def test_context_recall_misses_survive_report_roundtrip_alongside_serving(monkeypatch, tmp_path):
+def run_context_replies(monkeypatch, replies, **changes):
     sent = []
 
     def handler(request):
@@ -369,15 +381,23 @@ def test_context_recall_misses_survive_report_roundtrip_alongside_serving(monkey
         prompt = payload["messages"][-1]["content"]
         label = re.search(r"The box label is ([0-9A-F]{6})\.", prompt)
         answer = label[1] if label else "42"
-        answer = {"CC17C4": "CC17C40", "874B6E": "1. 874B6E"}.get(answer, answer)
+        answer = replies.get(answer, answer)
         return httpx.Response(200, json={"choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": round(len(prompt) / 4), "completion_tokens": len(answer.split())}})
 
     mock_transport(monkeypatch, handler)
-    settings = tool_config(checks=["context", "serving"], context_limit=4096, samples=2,
-                           retention="failures", limits={"min_samples": 2, "min_correctness": .6})
+    settings = tool_config(**({
+        "checks": ["context"], "context_limit": 4096, "samples": 2, "retention": "failures",
+        "limits": {"min_samples": 2, "min_correctness": .6},
+    } | changes))
     preview = count_plan(settings)
     run = run_virtual(monkeypatch, runner.run_suite(settings))
+    return run, sent, preview
+
+
+def test_context_recall_misses_survive_report_roundtrip_alongside_serving(monkeypatch, tmp_path):
+    run, sent, preview = run_context_replies(monkeypatch, {"CC17C4": "CC17C40", "874B6E": "1. 874B6E"},
+                                              checks=["context", "serving"])
     restored = RunReport.model_validate_json(write_report(run, tmp_path).read_text())
     recall = [item for item in restored.requests if item.scenario == "context"]
     context, serving = check(restored, "context"), check(restored, "serving")
@@ -397,10 +417,94 @@ def test_context_recall_misses_survive_report_roundtrip_alongside_serving(monkey
     assert check(run, "context").summary == context.summary
     miss = next(item for item in recall if item.fixture_id == "context.long.beginning.v2")
     assert miss.evaluation.expected == "CC17C4" and miss.output == "CC17C40" and miss.score is False
-    assert miss.answer_diff is not None and not miss.answer_diff.summary
+    assert miss.answer_diff is not None
+    assert "kept going past the expected answer" not in miss.answer_diff.summary.lower()
     saved_text = f"{context.summary}\n{context.detail or ''}\n{miss.score_message}"
     assert "kept going past the expected answer" not in saved_text.lower()
     assert 'Expected: "CC17C4"' in saved_text and '"CC17C40"' in saved_text
+
+
+def test_near_limit_recall_verdict_shows_the_near_limit_miss_excerpt(monkeypatch, tmp_path):
+    run, _, _ = run_context_replies(monkeypatch, {"15AE0B": "000000", "CC17C4": "The box label is CC17C4."})
+    restored = RunReport.model_validate_json(write_report(run, tmp_path).read_text())
+    context = check(restored, "context")
+
+    assert context.status == "fail" and context.metrics["correct"] == 4
+    assert context.reasons[0].code == "near_limit_recall_missed"
+    assert context.reasons[0].params["positions"] == ["beginning"]
+    assert "/beginning (format failure: right value with extra text)" in context.summary
+    text = f"{context.summary}\n{context.detail or ''}"
+    assert 'Expected: "CC17C4"' in text
+    assert '"The box label is CC17C4."' in text
+    assert "15AE0B" not in text and "000000" not in text
+
+
+@pytest.mark.parametrize(("first_tokens", "first_has_evidence", "near_has_evidence"), [
+    pytest.param(3000, True, True, id="skip-smaller-repeat"),
+    pytest.param(3400, False, True, id="skip-repeat-without-evidence"),
+    pytest.param(3000, True, False, id="no-eligible-example"),
+])
+def test_near_limit_recall_example_requires_a_near_limit_repeat_with_evidence(
+    first_tokens, first_has_evidence, near_has_evidence,
+):
+    run = context_run()
+    run.config.limits.min_correctness = .6
+    spec = _context_request(run.config, "long", "beginning")
+    near_reply = f"The box label is {spec.expected}."
+    first = score_response(spec, record(spec, "000000", id="first", input_tokens=first_tokens, workload=spec.workload))
+    near = score_response(spec, record(spec, near_reply, id="near", input_tokens=3400, workload=spec.workload))
+    if not first_has_evidence:
+        first = first.model_copy(update={"evaluation": None})
+    if not near_has_evidence:
+        near = near.model_copy(update={"evaluation": None})
+    run.records = [first, near,
+                   *(context_record(p, chars=spec.input_chars, id=p) for p in ("middle", "end")),
+                   context_record("beginning", size="short", chars=4000, tokens=1000, id="short")]
+
+    result = next(r for r in runner._checks(run, run.config.targets[0]) if r.id == "context")
+    assert result.status == "fail"
+    assert result.reasons[0].code == "near_limit_recall_missed"
+    assert result.reasons[0].params["positions"] == ["beginning"]
+    assert (result.metrics["correct"], result.metrics["scored"]) == (3, 5)
+    positions = result.metrics["near_limit_positions"][f"long:{spec.input_chars}"]
+    assert positions["beginning"] == {"attempted": 2, "scored": 2, "correct": 0}
+
+    text = f"{result.summary}\n{result.detail or ''}"
+    assert "000000" not in text
+    if near_has_evidence:
+        assert f'Expected: "{spec.expected}"' in text and f'"{near_reply}"' in text
+    else:
+        assert "Expected:" not in text and "Example from" not in text
+
+
+@pytest.mark.realtime(reason="renders saved request evidence in a Node subprocess")
+def test_passing_context_retains_safe_request_diagnosis_without_response_body(monkeypatch, tmp_path):
+    raw_reply = "1. 15AE0B"
+    run, _, _ = run_context_replies(monkeypatch, {"15AE0B": raw_reply}, retention="none",
+                                    limits={"min_samples": 2, "min_correctness": .8})
+    restored = RunReport.model_validate_json(write_report(run, tmp_path).read_text())
+    context = check(restored, "context")
+    miss = next(item for item in restored.requests if item.fixture_id == "context.short.beginning.v2")
+
+    assert context.status == "pass" and context.metrics["correct"] == 5
+    assert miss.id in context.evidence_ids and miss.score is False
+    assert miss.output == ""
+    assert "right value with extra text" in miss.score_message.lower()
+    assert "15AE0B" not in miss.score_message and raw_reply not in miss.score_message
+    run_render_checks(r"""
+(async()=>{
+  const saved=%s, id=%s;
+  state.detail={report:saved};
+  nodes['#request-dialog']={innerHTML:'',showModal(){this.open=true;}};
+  await openRequest(id);
+  const dialog=nodes['#request-dialog'];
+  assert(dialog.open);
+  assert.match(dialog.innerHTML,/Incorrect answer/);
+  assert.match(dialog.innerHTML,/right value with extra text/i);
+  assert.match(dialog.innerHTML,/Body not retained \(retention: none\)/);
+  assert.doesNotMatch(dialog.innerHTML,/1\. 15AE0B/);
+})();
+""" % (restored.model_dump_json(), json.dumps(miss.id)))
 
 
 @pytest.mark.parametrize("check_id", ["prefix", "sessions"])
