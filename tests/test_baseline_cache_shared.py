@@ -6,8 +6,12 @@ from giraffe import runner
 from giraffe.cli_parser import load_report
 from giraffe.planning import count_plan
 from giraffe.reporting import compare_baseline, write_report
+from tests.test_prefill_comparison import measure, rates, saved
 from tests.test_response_plan import CHECKS, configured, run
 from tests.test_runner import FakeClient
+
+
+CACHE_METRICS = {"first_output_cached_ms", "first_output_uncached_ms"}
 
 
 @pytest.mark.parametrize("initial_hit", [False, True], ids=["all-zero", "initial-hit"])
@@ -60,8 +64,7 @@ def test_cached_initial_response_keeps_shared_check_evidence(monkeypatch, tmp_pa
         assert checks["generation"].metrics["reason_code"] == "insufficient_timing_samples"
 
     target = compared.baseline["targets"][0]
-    metrics = {"first_output_cached_ms", "first_output_uncached_ms"}
-    split = [row for row in target["comparisons"] if row["metric"] in metrics]
+    split = [row for row in target["comparisons"] if row["metric"] in CACHE_METRICS]
     if not initial_hit:
         assert not split
         return
@@ -70,7 +73,7 @@ def test_cached_initial_response_keeps_shared_check_evidence(monkeypatch, tmp_pa
     assert {(row["check"], row["scenario"], row["metric"]) for row in split} == {
         (check, "initial", metric)
         for check in ("access", "serving", "first_output")
-        for metric in metrics
+        for metric in CACHE_METRICS
     }
     for row in split:
         cached = row["metric"] == "first_output_cached_ms"
@@ -80,3 +83,63 @@ def test_cached_initial_response_keeps_shared_check_evidence(monkeypatch, tmp_pa
         assert row["cache_unknown_samples"] == {"current": 0, "baseline": 0}
         assert row["status"] == "inconclusive"
         assert row["reason"].startswith("Needs at least 5 measured samples in each run.")
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("ordinary_hit", [False, True], ids=["dedicated-hits-only", "ordinary-hit"])
+def test_saved_ordinary_cache_groups_are_independent_of_dedicated_prefill(monkeypatch, tmp_path, ordinary_hit):
+    old, current = measure(monkeypatch, mixed=True)
+    for report in (old, current):
+        ordinary = [r for r in report.requests if "serving" in r.check_ids and "prefill" not in r.check_ids]
+        hit = next(r for r in ordinary if r.scenario == "warm")
+        for record in ordinary:
+            reused = int(ordinary_hit and record is hit)
+            record.cached_prompt_tokens = reused
+            if record.prefill is not None:
+                record.prefill = record.prefill.model_copy(update={
+                    "cached_tokens": reused, "processed_tokens": record.input_tokens - reused,
+                })
+
+    old, current = [load_report(write_report(report, tmp_path / label))
+                    for label, report in (("old", old), ("current", current))]
+    dedicated = next(check for check in current.checks if check.id == "prefill")
+    assert (dedicated.status, dedicated.required) == ("pass", False)
+    assert len(dedicated.evidence_ids) == 8
+    assert sum(record.scenario.startswith("prefill_cache_hit_") and record.prefill.cached_tokens > 0
+               for record in current.requests) == 2
+
+    comparison = compare_baseline(current, old)
+    target = comparison.baseline["targets"][0]
+    ordinary_rows = target["comparisons"]
+    assert ordinary_rows and target["request_timings"]
+    assert all(row["check"] != "prefill" for row in ordinary_rows)
+    split = [row for row in ordinary_rows if row["metric"] in CACHE_METRICS]
+    assert len(split) == (6 if ordinary_hit else 0)
+    assert {(row["check"], row["scenario"], row["metric"]) for row in split} == (
+        {(check, "warm", metric) for check in ("access", "serving", "first_output") for metric in CACHE_METRICS}
+        if ordinary_hit else set()
+    )
+    ordinary_warm = [record for record in current.requests if record.scenario == "warm"]
+    for row in split:
+        reused = row["metric"] == "first_output_cached_ms"
+        cohort = [record.id for record in ordinary_warm if bool(record.cached_prompt_tokens) == reused]
+        assert row["evidence_ids"] == cohort
+        assert set(cohort).isdisjoint(dedicated.evidence_ids)
+        assert row["current_samples"] == row["baseline_samples"] == len(cohort)
+    assert target["status"] == comparison.baseline["status"] == comparison.overall == "inconclusive"
+    assert set(rates(comparison)) == {1024, 2048}
+    for row in rates(comparison).values():
+        assert (row["matched"], row["planned"], row["exclusions"]) == (3, 3, {})
+        assert row["tokens_per_second"]["delta"] == pytest.approx(-10_000)
+
+    current.manifest.pop("prefill_workload_version")
+    unavailable = compare_baseline(saved(current), old)
+    unavailable_target = unavailable.baseline["targets"][0]
+    assert unavailable_target["comparisons"] == ordinary_rows
+    assert unavailable_target["request_timings"] == target["request_timings"]
+    assert unavailable_target["status"] == target["status"]
+    assert unavailable.baseline["status"] == comparison.baseline["status"]
+    assert unavailable.overall == comparison.overall
+    for row in rates(unavailable).values():
+        assert (row["matched"], row["planned"], row["tokens_per_second"]) == (0, 3, None)
+        assert row["exclusions"] == {"prefill_definition_differs": 3}
