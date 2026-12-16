@@ -215,7 +215,7 @@ def test_catalog_covers_all_checks_and_keeps_settings_association_order():
                for name, check in CHECK_CATALOG.items())
     assert all(set(check.settings_fields) <= RunConfig.model_fields.keys() for check in CHECK_CATALOG.values())
     expected = {
-        "prefix": {"prefix"}, "sessions": {"sessions"}, "multi_user": {"multi_user"},
+        "prefix": {"prefix"}, "prefill": {"prefill"}, "sessions": {"sessions"}, "multi_user": {"multi_user"},
         "gateway_access": {"gateway_access"}, "gateway_policy": {"gateway_policy"},
         "gateway_attribution": {"gateway_attribution"}, "consistency": {"consistency"},
         "tool_calling": {"tools"}, "forced_tool_diagnostic": {"tools"}, "tool_checks": {"tools"},
@@ -265,6 +265,7 @@ def test_catalog_rejects_duplicate_ids():
 
 # A work probe replaces expensive traffic after dispatch. The other rows run
 # their short fake requests through the regular runner and assert the scenarios.
+@pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize(("check", "work", "family", "work_probe", "eval_probe"), [
     ("access", ("initial",), "responses", None, "runner.evaluate_access"),
     ("serving", ("initial", "warm"), "responses", None, "runner.evaluate_serving"),
@@ -277,6 +278,7 @@ def test_catalog_rejects_duplicate_ids():
     ("recovery", ("recovery",), "stress", None, "stress_evaluation.evaluate_recovery"),
     ("gpu", ("gpu",), "stress", "runner._finish_gpu_observation", "telemetry.assess_gpu"),
     ("prefix", ("prefix",), "stress", "workloads.prefixes", "interaction_evaluation.evaluate_workload"),
+    ("prefill", ("prefill",), "stress", "prefill.execute", "prefill.result"),
     ("sessions", ("sessions",), "interactions", "workloads.sessions", "interaction_evaluation.evaluate_workload"),
     ("multi_user", ("multi_user",), "interactions", "multi_user.execute", "multi_user.result"),
     ("consistency", ("consistency",), "interactions", "workloads.consistency", "interaction_evaluation.evaluate_workload"),

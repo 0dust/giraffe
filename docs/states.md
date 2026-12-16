@@ -713,6 +713,33 @@ Where you see it: `report.json` `observations.targets.*.serving_telemetry.snapsh
 
 Discovery remembers runtime scrape outcomes except `run_stopped`, which returns before discovery is recorded. Host scrapes do not update runtime discovery. `available`, `stale_samples`, and `absent_families` are usable collection outcomes and do not count toward `serving_telemetry.failures`; this does not make stale or missing measurements fresh evidence. Same-origin discovery is retried only after `available` or `stale_samples`; other remembered outcomes are reused without another attempt.
 
+## Prompt processing speed
+
+| Value | Meaning |
+| --- | --- |
+| `measured` | At least one eligible request supplied a rate for the prompt length and condition. |
+| `unavailable` | The run lacks eligible timing and token counts for that length and condition. |
+
+The Prompt processing speed check records the state in
+`metrics.prefill.lengths[].conditions.cold.state` and
+`metrics.prefill.lengths[].conditions.cache_hit.state`. **Unique prompt** and
+**Exact repeat** describe planned traffic. **Cold** and **Cache hit** require
+supporting reuse counts. The condition's `excluded` counts explain gaps in
+measured rates.
+
+| Value | Meaning |
+| --- | --- |
+| `no_engine_timing` | The request lacks request-linked engine timing. |
+| `no_engine_build` | The response lacks a well-formed, consistent llama.cpp build fingerprint. |
+| `mixed_engine_builds` | Otherwise eligible rates for the condition report different llama.cpp build fingerprints. |
+| `inconsistent_timing` | Timing or counts are invalid, timing and usage counts conflict, or prefill time exceeds a measured first generated token, reasoning, answer or completion time beyond the timing tolerance. |
+| `partial_reuse` | Reuse exceeds 10% for a unique prompt or falls below 50% for an exact repeat. |
+| `failed` | The request failed to complete successfully. |
+| `cancelled` | The request was cancelled after sending. |
+| `context_rejected` | The endpoint rejected the request for context length. |
+| `window_exceeded` | The prepared prompt plus output cap exceeds the known context window. |
+| `not_sent` | The planned request was left unsent. |
+
 ## Gateway attribution state
 
 | Value | Meaning | Check status |

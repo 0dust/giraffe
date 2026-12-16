@@ -6,7 +6,7 @@ import time
 import pytest
 
 from giraffe.cli import main
-from tests.fake_endpoint import FakeEndpoint
+from tests.fake_endpoint import FakeEndpoint, _Scenario
 from tests.test_web import browser, finished, start
 
 pytestmark = [
@@ -131,3 +131,68 @@ async def test_ui_launch_uses_serving_metrics_and_exposes_saved_readings(tmp_pat
         source = server.url.removesuffix("/v1") + "/metrics"
         gate = _check_saved_run(tmp_path / identifier, server, source, timestamp, used)
         assert detail["report"]["observations"]["targets"]["local"]["starting_gpu_memory"] == gate
+
+
+@pytest.mark.parametrize(("check", "used", "skip_preflight"), [
+    ("prefill", 1536, False),
+    ("prefill", 1024, False),
+    ("prefill", 1024, True),
+    ("load", 1024, False),
+])
+def test_cli_context_probe_follows_the_starting_gpu_gate(tmp_path, monkeypatch, check, used, skip_preflight):
+    context_reads = []
+    get = _Scenario.get
+
+    def capture_models(scenario, path):
+        if path == "/v1/models":
+            context_reads.append(list(scenario.endpoint.preflight_markers))
+            yield from scenario._json(200, {"data": [{"id": "fake-model", "max_model_len": 512}]})
+        else:
+            yield from get(scenario, path)
+
+    monkeypatch.setattr(_Scenario, "get", capture_models)
+    with FakeEndpoint() as server:
+        server.metrics_text = _metrics(used, time.time_ns() // 1_000_000)
+        config = tmp_path / "config.json"
+        config.write_text(json.dumps({
+            "targets": [{
+                "name": "local", "url": server.url, "model": "fake-model",
+                "starting_gpu_memory": {"max_mib": 1024, "devices": ["0", "1"]},
+            }],
+            "checks": [check],
+            **({"prefill": {"input_tokens": [1024], "cold_repeats": 1}} if check == "prefill" else {
+                "load_test": {
+                    "workloads": {"combinations": {"selected": ["short_short"]}},
+                    "patterns": {"concurrent": {"levels": [1]}, "constant": {"enabled": False}},
+                    "schedule": {"duration_seconds": 1},
+                },
+            }),
+        }))
+        directory = tmp_path / "run"
+        args = ["run", "--config", str(config), "--output", str(directory)]
+        if skip_preflight:
+            args.append("--skip-preflight")
+        code = main(args)
+        report = json.loads((directory / "report.json").read_text())
+
+        if used > 1024:
+            assert code == 3 and report["overall"] == "blocked"
+            assert server.requests == report["requests"] == context_reads == []
+            return
+
+        deployment = report["observations"]["targets"]["local"]["deployment"]
+        if skip_preflight:
+            assert context_reads == []
+            assert "1" not in server.preflight_markers
+            assert any("prefill" in row["check_ids"] for row in report["requests"])
+            assert "serving.context_limit" not in deployment["fields"]
+        else:
+            assert context_reads == [["1"]]
+            assert server.preflight_markers.count("1") == 1
+            context = deployment["fields"]["serving.context_limit"]["reported"]
+            assert context["value"] == 512 and context["provenance"] == "preflight /v1/models max_model_len"
+            if check == "prefill":
+                prefill, = (result for result in report["checks"] if result["id"] == "prefill")
+                length, = prefill["metrics"]["prefill"]["lengths"]
+                assert length["conditions"]["cold"]["excluded"] == {"window_exceeded": 1}
+                assert all("prefill" not in row["check_ids"] for row in report["requests"])

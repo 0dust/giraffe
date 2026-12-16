@@ -678,6 +678,48 @@ assert.doesNotMatch(html,/Regression detected/);
 """)
 
 
+@pytest.mark.realtime(reason="renders saved prefill evidence in a Node subprocess")
+def test_prefill_views_escape_labels_and_keep_diagnostics_outside_acceptance():
+    run_render_checks(r"""
+const target={target:'local',comparisons:[{check:'first_output',metric:'first_output_ms',baseline:100,current:80,status:'pass'}],
+  request_timings:[{request_id:'one',fixture_id:'known',scenario:'warm',prefill_ms:{baseline:2,current:3,delta:1}}],
+  prefill_rates:[
+    {input_tokens:1024,matched:3,planned:3,tokens_per_second:{baseline:20000,current:10000,delta:-10000},exclusions:{}},
+    {input_tokens:2048,matched:2,planned:3,tokens_per_second:null,exclusions:{request_work_differs:1}},
+  ]};
+detail(report([check('first_output','pass')],{baseline:{targets:[target]}}));
+const rate=$('#baseline-content .prefill-rate-comparison').textContent;
+assert.match(rate,/1,024 tokens.*3 of 3 matched.*20,000 tok\/s → 10,000 tok\/s \(-10,000 tok\/s\)/s);
+assert.match(rate,/2,048 tokens.*2 of 3 matched.*Comparison unavailable.*Prompt work or request settings differ \(1\)/s);
+assert.doesNotMatch(rate,/Regression detected|Inconclusive|No material regression/);
+assert.match($('#baseline-content .request-timing-comparison').textContent,/2 ms → 3 ms \(\+1 ms\)/);
+assert.match($('#results-comparison').textContent,/1 measurements/);
+const label='<img src=x onerror=alert(1)>';
+const available={label,state:'measured',n:1,planned:1,median_tokens_per_second:20000};
+const p={lengths:[{requested_input_tokens:1024,conditions:{cold:available}}]};
+const prefillCheck={id:'prefill',target:'test',status:'inconclusive',metrics:{prefill:p},evidence_ids:[]};
+const rendered=renderCheck(prefillCheck,report([prefillCheck]));
+assert.match(rendered,/<td>&lt;img src=x onerror=alert\(1\)&gt;<\/td>/);
+assert.match(rendered,/<td>Exact repeat<\/td><td>Unavailable/);
+assert.equal(scenarioLabel({scenario:'prefill_cold_1024'}),'Unique prompt · 1,024 tokens');
+assert.equal(scenarioLabel({scenario:'prefill_cache_hit_2048'}),'Exact repeat · 2,048 tokens');
+assert.equal(scenarioLabel({scenario:'prefill_cache_hit_2048',condition_summary:{
+  condition:{id:'prefill_cache_hit_2048',label:'Cache hit · 2,048 tokens'}}}),'Exact repeat · 2,048 tokens');
+assert.doesNotMatch(rendered,/<img src=x|NaN|undefined/);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="renders blocked prefill evidence in a Node subprocess")
+def test_blocked_prefill_shows_its_reason_without_unrecorded_metrics():
+    run_render_checks(r"""
+const blockedPrefill={id:'prefill',target:'local',status:'blocked',required:false,
+  summary:'The starting GPU memory prerequisite blocked this check.',metrics:{},evidence_ids:[]};
+const markup=renderCheck(blockedPrefill,report([blockedPrefill]));
+assert.match(markup,/The starting GPU memory prerequisite blocked this check/);
+assert.doesNotMatch(markup,/undefined|0 \/ 0|Lengths measured|Prompt processing by length|Requests completed/);
+""")
+
+
 def test_comparison_warning_filter_is_independent_of_regression_status():
     run_render_checks(r"""
 const row=(metric,status,warnings=[])=>({check:'load',scenario:'same',metric,status,warnings,baseline:10,current:20});

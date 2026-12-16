@@ -17,7 +17,7 @@ from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
-from .reporting import _CACHE_SPLIT_METRICS
+from .reporting import _CACHE_SPLIT_METRICS, PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
 
 if TYPE_CHECKING:  # annotations only
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
@@ -395,6 +395,46 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _prefill_rate(value: float) -> str:
+    rendered = f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
+    return f"{rendered} tok/s"
+
+
+def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
+    title = titled("Prompt processing speed", target)
+    if notice := data.get("notice"):
+        return title, [(0, notice)]
+    lines: list[SectionLine] = []
+    for entry in data["lengths"]:
+        length = entry["requested_input_tokens"]
+        for condition, row in entry["conditions"].items():
+            scope = f"{row['label']} · {length:,} tokens"
+            first = f" · first answer {number(row['first_output_median_ms'], 1)} ms" if (
+                row.get("first_output_n") and row.get("first_output_median_ms") is not None) else ""
+            samples = (f"{row['n']} of {row['planned']} samples" if "n" in row and "planned" in row
+                       else "sample counts unavailable")
+            if row["state"] == states.PREFILL_UNAVAILABLE:
+                lines.append((0, f"{scope}: Unavailable · {row['reason'] or 'no qualified sample'}"
+                                 f" · {samples}{first}"))
+            else:
+                rate = f"{_prefill_rate(row['median_tokens_per_second'])} median"
+                counts = (f"input {number(row.get('input_tokens_median'))} tokens "
+                          f"(new {number(row.get('processed_tokens_median'))}"
+                          f" / cached {number(row.get('cached_tokens_median'))})")
+                measurement = f"{rate} · " if condition == "cold" else ""
+                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · llama.cpp timings · per request"))
+                if condition == "cache_hit":
+                    prompt_ms = row.get("prompt_ms_median")
+                    time = f" · prompt time {number(prompt_ms, 1)} ms" if prompt_ms is not None else ""
+                    lines.append((1, f"Engine rate on the repeat: {rate}{time}."))
+            if first and row["first_output_text"]:
+                lines.append((1, row["first_output_text"]))
+            lines.extend((1, note) for note in row["notes"])
+    lines.append((0, "Rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
+                     "Latest-request readings need a verified request match."))
+    return title, lines
+
+
 def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
     out: list[SectionLine] = []
 
@@ -500,6 +540,25 @@ def comparison_verdict_label(status: str) -> str:
     return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
 
 
+def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> list[SectionLine]:
+    """Render the public Prefill rate comparison rows shared by run and compare."""
+    lines: list[SectionLine] = [(0, titled("Matched prompt processing rates", target or ""))]
+    for row in rates:
+        scope = f"{number(row['input_tokens'])} tokens · {number(row['matched'])} of {number(row['planned'])} matched"
+        values = row["tokens_per_second"]
+        if values is None:
+            change = "Comparison unavailable"
+        else:
+            delta = values["delta"]
+            sign = "+" if delta > 0 else ""
+            change = (f"{_prefill_rate(values['baseline'])} → {_prefill_rate(values['current'])} "
+                      f"({sign}{_prefill_rate(delta)})")
+        lines.append((1, f"{scope}: {change}"))
+        for code, count in row["exclusions"].items():
+            lines.append((2, f"{PREFILL_RATE_EXCLUSION_LABELS[code]} ({number(count)})"))
+    return lines
+
+
 def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
@@ -516,6 +575,8 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
     for target in data["targets"]:
+        if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
+            lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
         diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
         if not (diff or placement or host_memory):
             continue
@@ -548,4 +609,4 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}

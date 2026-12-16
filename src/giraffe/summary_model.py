@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -17,13 +18,122 @@ from . import reason_codes as rc, states
 from .conditions import condition_labels
 from .deployment import placement_visible, redact_url
 from .check_verdicts import caveat_text
-from .models import CHECK_NAMES, CheckResult, ResponseWarning, RunReport, known_request_counts
+from .models import CHECK_NAMES, CheckResult, RequestRecord, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
+from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
+                      PREFILL_SCOPE, PREFILL_SOURCE, THRESHOLDS, saved_settings,
+                      summary_text as prefill_summary_text, validated_condition_summary)
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
+from .server_errors import server_error_lines
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
     states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE, states.CHECK_SKIPPED, states.CHECK_PASS))}
 OPTIONAL_SCENARIOS = frozenset({states.PREPARATION_RUNTIME_METRICS_DISCOVERY, states.SETUP_PROBE_PERFORMANCE_EVIDENCE})
+
+
+_PREFILL_MISSING = "Saved prompt processing evidence is missing or incomplete. Rerun the check."
+_PREFILL_INCONSISTENT = "Saved prompt processing evidence is inconsistent. Rerun the check."
+
+
+def _prefill_measurement(candidate: Any, condition: str, length: int, planned: int, known_definition: bool,
+                         records: list[RequestRecord]) -> dict:
+    row = candidate if isinstance(candidate, dict) else {}
+
+    validated = validated_condition_summary(
+        row, records, condition=condition, length=length, planned=planned,
+        window_exceeded=row.get("excluded") == {"window_exceeded": planned},
+    )
+    expected = validated.expected if validated else {}
+    count = row.get("n")
+    rate_fields_match = validated is not None and validated.rate_matches
+    first_fields_match = validated is not None and validated.first_output_matches
+    measured = row.get("state") == states.PREFILL_MEASURED
+    reason = None
+    if measured:
+        if not known_definition:
+            reason = "The saved prefill measurement definition is missing or incompatible. Rerun the check."
+        elif row.get("source") != PREFILL_SOURCE or row.get("scope") != PREFILL_SCOPE:
+            reason = "The saved prefill measurement source is missing or incompatible. Rerun the check."
+        elif not rate_fields_match:
+            reason = _PREFILL_INCONSISTENT
+    elif row.get("state") != states.PREFILL_UNAVAILABLE:
+        reason = _PREFILL_MISSING
+
+    rate_available = measured and reason is None
+    first_n = expected["first_output_n"] if first_fields_match else 0
+    verified_n = expected["first_output_verified_n"] if first_fields_match else 0
+    label = CONDITION_LABELS[condition] if rate_available or (not measured and verified_n) else PLANNED_LABELS[condition]
+    if first_n and not verified_n and not rate_available:
+        label += " · cache unverified"
+    result = dict(
+        planned=planned,
+        label=label,
+        reason=reason or (row.get("reason") if isinstance(row.get("reason"), str) else None),
+        state=states.PREFILL_MEASURED if rate_available else states.PREFILL_UNAVAILABLE,
+        notes=expected["notes"] if rate_available else [],
+        first_output_text="",
+    )
+    if type(count) is int and count == expected.get("n"):
+        result["n"] = count
+    if first_fields_match:
+        result.update(
+            first_output_n=first_n,
+            first_output_median_ms=expected["first_output_median_ms"],
+            first_output_text=expected["first_output_text"] if first_n else "",
+        )
+    if rate_available:
+        for key in ("source", "scope", "median_tokens_per_second", "input_tokens_median",
+                    "processed_tokens_median", "cached_tokens_median", "prompt_ms_median"):
+            result[key] = expected[key]
+    return result
+
+
+def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
+    """Project each saved Prefill check once, covering every configured length."""
+    checks = [check for check in report.checks if check.id == "prefill"
+              and ("prefill" in check.metrics or check.status not in {states.CHECK_SKIPPED, states.CHECK_BLOCKED})]
+    if not checks:
+        return {}
+    settings = saved_settings(_config(report))
+
+    records_by_condition: dict[tuple[str, int, str], list[RequestRecord]] = defaultdict(list)
+    if settings is not None:
+        for record in report.requests:
+            length = record.workload.get("prefill_length")
+            condition = record.workload.get("planned_cache")
+            if ("prefill" in record.check_ids and type(length) is int and isinstance(condition, str)):
+                records_by_condition[record.target, length, condition].append(record)
+
+    projections = {}
+    for check in checks:
+        preserved_summary = check.summary if check.status in {states.CHECK_SKIPPED, states.CHECK_BLOCKED} else None
+        if settings is None:
+            projections[check.target] = {"lengths": [], "notice": _PREFILL_MISSING}, preserved_summary or _PREFILL_MISSING
+            continue
+        prefill = check.metrics.get("prefill")
+        prefill = prefill if isinstance(prefill, dict) else {}
+        known_definition = prefill.get("definition") == {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
+        entries: dict[int, list] = defaultdict(list)
+        if isinstance(raw_entries := prefill.get("lengths"), list):
+            for entry in raw_entries:
+                if isinstance(entry, dict) and type(length := entry.get("requested_input_tokens")) is int:
+                    entries[length].append(entry)
+        lengths = []
+        for length in settings.input_tokens:
+            candidates = entries[length]
+            conditions = candidates[0].get("conditions") if len(candidates) == 1 else None
+            conditions = conditions if isinstance(conditions, dict) else {}
+            measurements = {
+                condition: _prefill_measurement(conditions.get(condition), condition, length, planned,
+                    known_definition, records_by_condition[check.target, length, PLANNED_CACHE[condition]])
+                for condition, planned in ((COLD, settings.cold_repeats), (CACHE_HIT, 1))
+            }
+            lengths.append({"requested_input_tokens": length, "conditions": measurements})
+        summary = prefill_summary_text(lengths)
+        if isinstance(note := prefill.get("note"), str) and note:
+            summary += f" · {note}"
+        projections[check.target] = {"lengths": lengths}, preserved_summary or summary
+    return projections
 
 
 def detail_lines(text: str | None) -> list[tuple[bool, str]]:
@@ -70,7 +180,7 @@ class PerformanceBlock:
 
 @dataclass(frozen=True)
 class ExtraSection:
-    kind: str  # response_warnings, gateway_policy, gateway_attribution, gateway_access, multi_user or baseline
+    kind: str
     target: str
     data: Any
 
@@ -96,6 +206,8 @@ class RunSummary:
     load_workloads: dict[str, list[dict]] = field(default_factory=dict)  # target -> Load test workload summaries
     telemetry: dict[str, list[str]] = field(default_factory=dict)  # target -> snapshot statuses
     placement: dict[str, dict] = field(default_factory=dict)  # target -> model_placement record, when shown
+    # target -> server_errors.server_error_lines group; terminal only, never CI output (not check text).
+    server_errors: dict[str, dict] = field(default_factory=dict)
     unselected: list[tuple[str, str]] = field(default_factory=list)  # (id, name)
     selected_ids: list[str] = field(default_factory=list)
     # Where the report was actually saved or opened from, as the caller knows it; never derived from a name.
@@ -407,11 +519,15 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
     return [(check, notes.get((check.target, check.id), "")) for check in checks]
 
 
-def _check_lines(report: RunReport, targets: list[str]) -> list[CheckLine]:
-    rows = [CheckLine(check.target, check.id, check_name(check), check.status, " ".join(check.summary.split()), position,
-                      " ".join(note.split()), caveat_text(check.caveat),
-                      "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail)))
-            for position, (check, note) in enumerate(checks_with_baseline_notes(report))]
+def _check_lines(report: RunReport, targets: list[str], prefill: dict[str, tuple[dict, str]]) -> list[CheckLine]:
+    rows = []
+    for position, (check, note) in enumerate(checks_with_baseline_notes(report)):
+        summary = check.summary
+        if check.id == "prefill" and check.target in prefill:
+            _, summary = prefill[check.target]
+        rows.append(CheckLine(check.target, check.id, check_name(check), check.status, " ".join(summary.split()),
+                              position, " ".join(note.split()), caveat_text(check.caveat),
+                              "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail))))
     return [row for target in targets for row in sorted(
         (row for row in rows if row.target == target), key=lambda row: ATTENTION_ORDER.get(row.status, 3))]
 
@@ -452,7 +568,7 @@ def response_warning_summary(report: RunReport) -> dict[str, int | list[Response
     return {"count": count, "observed": sorted(observed)} if count else None
 
 
-def _sections(report: RunReport) -> list[ExtraSection]:
+def _sections(report: RunReport, prefill: dict[str, tuple[dict, str]]) -> list[ExtraSection]:
     sections = []
     if warnings := response_warning_summary(report):
         sections.append(ExtraSection("response_warnings", "", warnings))
@@ -465,6 +581,9 @@ def _sections(report: RunReport) -> list[ExtraSection]:
             sections.append(ExtraSection("gateway_access", check.target, policy))
         if check.id == "multi_user" and (users := check.metrics.get("multi_user")):
             sections.append(ExtraSection("multi_user", check.target, users))
+        if check.id == "prefill" and check.target in prefill:
+            projected, _ = prefill[check.target]
+            sections.append(ExtraSection("prefill", check.target, projected))
     if report.baseline:
         sections.append(ExtraSection("baseline", "", {"summary": comparison_summary(report),
                                                       "targets": report.baseline.get("targets", [])}))
@@ -485,14 +604,15 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
     selected = _config(report).get("checks")
     if not isinstance(selected, list):
         selected = list(dict.fromkeys(check.id for check in report.checks if check.id not in unselected))
+    prefill = prefill_for_display(report)
     return RunSummary(
         status=report.overall, headline=run_headline(report), headline_detail=under_headline(report)[0], headline_more=under_headline(report)[1], targets=targets, model=target.get("model") or None,
         endpoint=redact_url(target["url"]) if target.get("url") else None, duration_seconds=_duration_seconds(report),
         request_line=request_count_summary(report), request_breakdown=request_count_breakdown(report), abort_reason=report.abort_reason,
-        note=" ".join(_summary_text(report).split()), checks=_check_lines(report, targets),
+        note=" ".join(_summary_text(report).split()), checks=_check_lines(report, targets, prefill),
         optional=[OptionalItem(target_name, name, reason) for target_name in targets
                   for name, reason in _optional_measurements(report, target_name)],
-        performance=_performance(report), sections=_sections(report), load_workloads=_load_workloads(report), telemetry=_telemetry(report, targets),
-        placement=_placement(report, targets),
+        performance=_performance(report), sections=_sections(report, prefill), load_workloads=_load_workloads(report), telemetry=_telemetry(report, targets),
+        placement=_placement(report, targets), server_errors=server_error_lines(report),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
         directory=directory)
