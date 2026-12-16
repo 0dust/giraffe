@@ -313,7 +313,9 @@ async function refreshRuns({includeStorage=true,current=()=>true}={}) {
   const data=runs.value;state.runs=data.runs || [];if(state.listOwed&&start>state.listOwed)state.listOwed=null;
   // A storage scan may see a folder that History omits, or one created after this list read began.
   listedDirectoryIds=new Set([...diskRowsAtStart,...state.runs].map(row=>row.id));
-  state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();return data;
+  state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();
+  runView.syncAnswerChangeReferences();
+  return data;
 }
 async function runEvents(id, after=0, generation=state.pollGeneration) {
   cancelLiveFetch();

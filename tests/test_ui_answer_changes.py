@@ -123,6 +123,58 @@ assert.match(rows(replacement)[0].textContent,/new-0/);
 """, dom=True)
 
 
+def test_deep_link_gets_baseline_evidence_when_history_arrives():
+    run_render_checks(FIXTURE + r"""
+(async()=>{
+const worse=Array.from({length:26},(_,i)=>pair(i)),better=[pair('better')];
+const value=report([check('correctness','pass')],{requests:[...worse,...better].map(item=>record(item)),
+  baseline:{run_id:'reference',status:'pass',targets:[{target:'local',answer_changes:changes(worse,better)}]}});
+const reference={id:'saved-reference',run_id:'reference',state:'completed'};
+const calls=[];
+let resolveHistory,history=new Promise(resolve=>{resolveHistory=resolve;});
+api=async path=>{
+  calls.push(path);
+  if(path==='/api/runs/saved-run')return {id:'saved-run',state:'completed',report:value};
+  if(path==='/api/runs')return history;
+  throw Error('Unexpected request '+path);
+};
+updateNav=()=>{};enterRoute=()=>{};
+const count=document.createElement('span');count.id='run-count';document.body.insertBefore(count,null);
+location.hash='#runs/saved-run/results/answer-changes';
+await route();
+const pending=refreshRuns({includeStorage:false});
+const section=$('#results-answer-changes'),[first,second]=section.querySelectorAll('details');
+first.open=second.open=true;
+await listeners.click({target:first.querySelector('[data-answer-change-step="1"]'),preventDefault(){}});
+const nextPage=first.querySelector('tbody tr'),current=nextPage.querySelector('button[data-request]');
+assert.match(nextPage.textContent,/old-25/);
+assert.equal(nextPage.querySelector('a'),null);
+current.focus({preventScroll:true});
+resolveHistory({runs:[reference]});await pending;
+assert.deepEqual(calls,['/api/runs/saved-run','/api/runs']);
+assert.equal(location.hash,'#runs/saved-run/results/answer-changes');
+assert.equal(first.querySelector('tbody tr'),nextPage);
+assert.equal(document.activeElement,current);
+assert(first.open&&second.open);
+assert.equal(nextPage.querySelector('a')?.getAttribute('href'),'#runs/saved-reference/requests/old-25');
+assert.equal(second.querySelector('a')?.getAttribute('href'),'#runs/saved-reference/requests/old-better');
+
+history=Promise.resolve({runs:[reference,{...reference,id:'reference'}]});
+await refreshRuns({includeStorage:false});
+assert.equal(section.querySelector('a'),null,'duplicate report identity is ambiguous');
+history=Promise.resolve({runs:[reference]});
+await refreshRuns({includeStorage:false});
+const anchor=nextPage.querySelector('a');
+anchor.focus({preventScroll:true});
+history=Promise.resolve({runs:[]});
+await refreshRuns({includeStorage:false});
+assert.equal(section.querySelector('a'),null,'a removed baseline has no evidence links');
+assert.equal(document.activeElement,current);
+assert(first.open&&second.open);
+})()
+""", dom=True)
+
+
 def test_standalone_report_opens_current_evidence_and_keeps_baseline_as_text(tmp_path):
     baseline_id, current_id = "1" * 32, "2" * 32
     current = RequestRecord(id=current_id, target="local", fixture_id="example.fixture", scenario="correctness",

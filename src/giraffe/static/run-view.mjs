@@ -1486,20 +1486,40 @@ function answerChangePaging(report) {
 function answerChangeReferenceRoute(baseline) {
   if(!baseline.run_id)return null;
   const matches=source.runs.filter(run=>run.run_id===baseline.run_id&&run.id&&run.state!==RUN.ERROR);
-  return (matches.find(run=>run.id===baseline.run_id)||(matches.length===1?matches[0]:null))?.id;
+  return matches.length===1?matches[0].id:null;
 }
-function answerChangeSide(outcome,id,side,link) {
-  return `<td><span class="status ${outcome==='Correct'?'pass':'fail'}">${outcome}</span><small>${link||`<span class="mono">${side} request ${escape(id)}</span>`}</small></td>`;
+function answerChangeReferenceHref(route,id) {
+  return route?`${linkRun(route)}/requests/${encodeURIComponent(id)}`:null;
+}
+function renderAnswerChangeReference(id,href) {
+  const label=`Baseline request ${escape(id)}`;
+  return href?`<a href="${escape(href)}">${label}</a>`:`<span class="mono">${label}</span>`;
+}
+function syncAnswerChangeReferences() {
+  const baseline=source.detail?.report?.baseline;
+  if(!baseline?.run_id||!source.reportRouteActive||reportRoute()?.id!==source.detail.id)return;
+  const route=answerChangeReferenceRoute(baseline);
+  for(const reference of $$('[data-answer-baseline-request]')){
+    const id=reference.dataset.answerBaselineRequest,href=answerChangeReferenceHref(route,id);
+    if((reference.querySelector('a')?.getAttribute('href')??null)===href)continue;
+    const focused=reference.contains(env.document.activeElement);
+    env.patch(reference,renderAnswerChangeReference(id,href));
+    if(focused)(reference.querySelector('a')||reference.closest('tr')?.querySelector('[data-request]')||reference.closest('details')?.querySelector('summary'))?.focus({preventScroll:true});
+  }
+}
+function answerChangeSide(outcome,evidence) {
+  return `<td><span class="status ${outcome==='Correct'?'pass':'fail'}">${outcome}</span>${evidence}</td>`;
 }
 function renderAnswerChangePage(report,records,target,direction,page,referenceRoute) {
   const items=target.answer_changes.changes[direction];
   const [before,after]=answerChangeDirections[direction],start=page*answerChangePageSize;
   const rows=items.slice(start,start+answerChangePageSize).map(({baseline_id,current_id,repeats})=>{
     const request=records.get(current_id),current=request?.target===target.target?request:null;
-    const currentLink=current?`<button type="button" class="text-button" data-request="${escape(current_id)}">Current request ${escape(current_id)}</button>`:'';
-    const referenceLink=referenceRoute?`<a href="${escape(linkRun(referenceRoute)+'/requests/'+encodeURIComponent(baseline_id))}">Baseline request ${escape(baseline_id)}</a>`:'';
+    const currentLabel=`Current request ${escape(current_id)}`;
+    const currentEvidence=current?`<button type="button" class="text-button" data-request="${escape(current_id)}">${currentLabel}</button>`:`<span class="mono">${currentLabel}</span>`;
+    const referenceEvidence=renderAnswerChangeReference(baseline_id,answerChangeReferenceHref(referenceRoute,baseline_id));
     const labels=current?[...new Set([...(current.check_ids||[]).map(id=>catalogTitle(id)),scenarioLabel(current,report)])]:[];
-    return `<tr><td><span class="mono">${escape(current?.fixture_id||'Question ID unavailable')}</span>${labels.length?`<small>${escape(labels.join(' · '))}</small>`:''}${repeats>1?`<small>repeated ×${number(repeats)}</small>`:''}</td>${answerChangeSide(before,baseline_id,'Baseline',referenceLink)}${answerChangeSide(after,current_id,'Current',currentLink)}</tr>`;
+    return `<tr><td><span class="mono">${escape(current?.fixture_id||'Question ID unavailable')}</span>${labels.length?`<small>${escape(labels.join(' · '))}</small>`:''}${repeats>1?`<small>repeated ×${number(repeats)}</small>`:''}</td>${answerChangeSide(before,`<small data-answer-baseline-request="${escape(baseline_id)}">${referenceEvidence}</small>`)}${answerChangeSide(after,`<small>${currentEvidence}</small>`)}</tr>`;
   }).join('');
   const end=Math.min(start+answerChangePageSize,items.length);
   return `<div class="evidence-table answer-change-table"><table><thead><tr><th scope="col">Question</th><th scope="col">Baseline</th><th scope="col">Current</th></tr></thead><tbody>${rows}</tbody></table></div>${items.length>answerChangePageSize?`<div class="answer-change-pagination">
@@ -2682,5 +2702,5 @@ function handleDialogCancel(event) {
   if(event.target.id==='request-dialog'){event.preventDefault();closeRequestEvidence();return true;}
   return false;
 }
-return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,headlineDetail,runIssues,unfinishedByStop,stopLabel,sameValueAs,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderServerErrors,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,resetPerformance,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
+return {displayStatus,badge,probeCondition,probePassed,renderProbeReason,requestStatus,requestOutcome,renderCancellationResults,renderJudgement,renderToolEvaluation,conditionStatus,conditionLimits,conditionInfo,testLabel,scenarioLabel,requestIdentity,requestTiming,requestLabel,requestIdentityContent,renderRequestContext,renderPhases,renderScaleDownResults,renderLoadTestResults,renderGatewayAccessResults,renderMultiUserScenarioResults,renderMultiUserResults,renderPackResults,reportConfig,mainFinding,headlineDetail,runIssues,unfinishedByStop,stopLabel,sameValueAs,unselectedCheck,userStopped,bestKnownCounts,countedRequests,resultGuidance,keyMetric,timingFailureReason,inlineAnswerRequests,responseSavingNote,requestAnswerDifference,renderLoadAcceptance,renderLogprobResults,renderRequestCounts,requestWithEvidence,requestQuestion,renderInlineAnswer,renderCheck,renderServerErrors,renderBaselineSummary,comparisonGroup,baselineIdentity,renderComparison,syncAnswerChangeReferences,renderDeployment,renderConfig,renderMosaic,renderAllRequests,renderBeeswarm,conditionSelection,currentConditionView,refreshConditionSelection,updateConditionFocus,conditionGeometry,conditionResults,renderTests,conditionDialogCounts,conditionRequestContext,renderConditionDialog,refreshConditionDialog,openConditionDialog,conditionDialogClosed,closeConditionDialog,jumpConditionPage,handleConditionClick,handleConditionChange,handleConditionKeydown,syncAllRequestsFilter,filterAllRequests,focusMosaicStart,keepButton,renderGuidance,reportSections,reportResultSections,reportRoute,reportRouteKey,reportToken,reportStillShown,sameReportVisit,resetPerformance,syncReportView,announceRunComplete,replaceReportAnchor,chooseReportTab,resultsSections,renderResultsJump,scrollReportSection,updateReportSections,selectedPerformance,syncPerformanceSelection,renderPreparation,renderReportToolbar,observePerformanceCharts,performanceDistributions,performanceSection,performancePlotView,renderPerformanceLineChart,renderPerformanceCompletions,hidePerformanceTooltip,showPerformanceTooltip,inspectPerformanceChart,handlePerformanceKeydown,handlePerformancePointer,handlePerformanceClick,handlePerformanceChange,renderPerformance,loadPerformance,focusComparisonEvidence,revealReportSection,finishPendingReportReveal,showFailingRequests,renderReport,renderChecks,loadFindingEvidence,syncComparisonFilters,liveStopReasons,timeoutSettingLabel,timeoutBreakdown,timeoutWarnings,timeoutDeadline,timeoutFixtureGroups,renderTimeoutWarnings,showTimedOutRequests,requestEvaluation,renderEvaluationEvidence,conditionEvidenceIdentityText,renderConditionEvidenceIdentity,renderRequestEvidenceContext,closeRequestEvidence,optionalProbeRejection,openRequest,$,$$,handleReportNavigationClick,handleMosaicAction,handleReportSelectionClick,handleReportAction,handleReportChange,handleReportKeydown,handleReportToggle,hoverCondition,showSpotTip,hideSpotTip,refreshSpotTip,positionFieldHelp,handleSpotKeydown,handleFocusOut,handlePointerOut,handlePointerOver,handleFocusIn,handlePointerMove,handleToggle,handleResize,handleScroll,handleDialogClose,handleDialogCancel};
 }
