@@ -930,7 +930,7 @@ def _main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "compare":
             from giraffe.baselines import resolve_reference
-            from giraffe.reporting import compare_baseline, comparison_summary
+            from giraffe.reporting import compare_baseline, comparison_summary, comparison_target_for_display
 
             path, reference = resolve_reference(args.baseline, args.baseline_name, args.runs_dir)
             current = load_report(args.report)
@@ -945,14 +945,21 @@ def _main(argv: list[str] | None = None) -> int:
             summary = comparison_summary(compared)
             status = summary["comparison_status"]
             exit_code = states.EXIT_CODES[status]
-            host_memory = {target.get("target"): target.get("host_memory") for target in compared.baseline.get("targets", [])}
+            targets = compared.baseline.get("targets", [])
+            host_memory = {target.get("target"): target.get("host_memory") for target in targets}
+            prefill_rates = {target["target"]: rates for target in targets if "prefill_rates" in target
+                             and (rates := comparison_target_for_display(target).get("prefill_rates"))}
             if json_output:
-                emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory)
+                details = {"prefill_rates": prefill_rates} if prefill_rates else {}
+                emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory, **details)
             else:
-                from giraffe.summary_text import host_memory_comparison_lines
+                from giraffe.summary_text import host_memory_comparison_lines, prefill_comparison_lines
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                for name, rates in prefill_rates.items():
+                    for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
+                        print(f"{'  ' * indent}{line}")
                 for name, comparison in host_memory.items():
                     lines = host_memory_comparison_lines(comparison)
                     if lines and len(host_memory) > 1:
@@ -1141,7 +1148,8 @@ def _main(argv: list[str] | None = None) -> int:
                 return _blocked_before_start(config, args, directory, emit if json_output else None,
                                              "preflight_failed", message, target=target,
                                              server_message=server_message)
-        if args.command == "run" and not args.skip_preflight and not gpu_block and "load" in config.checks:
+        if (args.command == "run" and not args.skip_preflight and not gpu_block
+                and {"load", "prefill"}.intersection(config.checks)):
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
             config._preflight_context_windows = windows

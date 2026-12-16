@@ -34,7 +34,7 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.models import PrefillEvidence, RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
@@ -1000,9 +1000,17 @@ class LLMClient:
             record.response_body_bytes += size
             if self.on_response is not None and spec.identity is None:
                 self.on_response()
+        request_options = {k: v for k, v in payload.items() if k not in {"model", "messages"}}
         record.request_hash = hashlib.sha256(json.dumps({
-            "messages": spec.messages, "options": {k: v for k, v in payload.items() if k not in {"model", "messages"}},
+            "messages": spec.messages, "options": request_options,
         }, sort_keys=True).encode()).hexdigest()
+        if spec.check_ids == ["prefill"]:
+            from .prefill import shape_messages
+
+            if (normalized_messages := shape_messages(spec)) is not None:
+                record.workload["prefill_shape_hash"] = hashlib.sha256(json.dumps({
+                    "messages": normalized_messages, "options": request_options,
+                }, sort_keys=True).encode()).hexdigest()
         record.history_hash = hashlib.sha256(json.dumps(spec.messages[:-1], sort_keys=True).encode()).hexdigest()
         start = preparation_start
         tool_parts: dict[int, dict] = {}
@@ -1197,16 +1205,24 @@ class LLMClient:
                     if record._system_fingerprint is not None and record._system_fingerprint != fingerprint:
                         fingerprint_conflict = True
                     record._system_fingerprint = fingerprint
+            elif "system_fingerprint" in data and record.check_ids == ["prefill"]:
+                record._prefill_build_invalid = True
             timings = data.get("timings")
             if observe_prefill and isinstance(timings, dict):
                 # Servers can put these fields in a final event with empty choices.
+                processed = timings.get("prompt_n")
+                cached = timings.get("cache_n")
                 try:
                     prefill_candidate = PrefillEvidence(
                         source="llamacpp.timings", scope="per_request", duration_ms=timings.get("prompt_ms"),
-                        processed_tokens=timings.get("prompt_n"), cached_tokens=timings.get("cache_n"),
+                        processed_tokens=processed, cached_tokens=cached,
                     )
                 except ValidationError:
                     prefill_candidate = None
+                    if record.check_ids == ["prefill"]:
+                        counts = PrefillPromptCounts(processed_tokens=processed, cached_tokens=cached)
+                        if counts.has_counts:
+                            prefill_candidate = counts
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend
@@ -1588,7 +1604,7 @@ class LLMClient:
                             record.logprob_evidence = LogprobEvidence(status="rejected" if rejected else "incomplete",
                                 reason="Logprob request field rejected." if rejected else "HTTP request failed; logprob support unverified.",
                                 requested_top_logprobs=spec.workload["top_logprobs"])
-                        if response.status_code in {400, 413, 422} and spec.scenario.startswith(("context", "prefix_")):
+                        if response.status_code in {400, 413, 422} and spec.scenario.startswith(("context", "prefix_", "prefill_")):
                             # Classify documented engine rejections from vLLM/SGLang, TGI and llama.cpp.
                             body = error_body.decode("utf-8", errors="replace").lower()
                             if any(term in body for term in (

@@ -548,6 +548,8 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
     from giraffe.gateway_access import execute as gateway_access
     from giraffe.gateway_policy import execute as gateway_policy
     from giraffe.gateway_attribution import execute as gateway_attribution
+    from giraffe.prefill import execute as prefill
+
     deferred = {field for field, skip in (
         ("gateway_access", defer_access),
         ("gateway_policy", defer_policy),
@@ -555,6 +557,7 @@ async def execute(run, target, client, fixtures, *, defer_attribution=False, def
     ) if skip}
     callbacks = (
         ("prefix", prefixes),
+        ("prefill", prefill),
         ("load_test", load_test),
         ("multi_user", multi_user),
         ("sessions", sessions),
@@ -663,6 +666,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
     from .interaction_evaluation import evaluate_workload
     from .multi_user import result as user_result
     from .overlap import scheduling_delay_windows
+    from .prefill import result as prefill_result
     from .timing import configured_metrics, run_quality
 
     specialized = {
@@ -670,6 +674,7 @@ def results(run, target, stats, violations, missing_timing, *, saturated=False):
         "gateway_policy": policy_result,
         "gateway_attribution": attribution_result,
         "multi_user": user_result,
+        "prefill": prefill_result,
     }
     result = []
     selected = set(run.config.checks) - set(CORE_CHECKS)

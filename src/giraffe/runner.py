@@ -173,6 +173,8 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
     versions = {}
     if "prefix" in config.checks and config.prefix:
         versions["prefix"] = WORKLOAD_VERSIONS["prefix"]
+    if "prefill" in config.checks and config.prefill:
+        versions["prefill"] = WORKLOAD_VERSIONS["prefill"]
     if "consistency" in config.checks and config.consistency and config.consistency.logprobs is None:
         versions["consistency"] = WORKLOAD_VERSIONS["consistency"]
     workload_identity = {"workload_versions": versions, "settings": workload_settings}
@@ -222,9 +224,12 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
         if config.tool_checks and config.tool_checks.conversations:
             versions["tool_conversations"] = WORKLOAD_VERSIONS["tool_conversations"]
     shared_workload_hash = {}
-    if SHARED_BASELINE_EXCLUDED_WORKLOADS.intersection(workload_settings):
+    if "prefill" in workload_settings or SHARED_BASELINE_EXCLUDED_WORKLOADS.intersection(workload_settings):
         shared_settings = {key: value for key, value in workload_settings.items()
                            if key not in SHARED_BASELINE_EXCLUDED_WORKLOADS}
+        if "prefill" in shared_settings:
+            shared_settings["prefill"] = {key: value for key, value in shared_settings["prefill"].items()
+                                          if key != "input_tokens"}
         shared_versions = {key: value for key, value in versions.items()
                            if key not in SHARED_BASELINE_EXCLUDED_WORKLOADS}
         shared_workload_hash["shared_workload_fixture_sha256"] = fixture_hash({
@@ -1877,7 +1882,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
         check.remediation = {"action": "review_check", "check": check.id, "code": reason or check.status}
     if check.status == "blocked" and summary.startswith("Internal error in Giraffe ("):
         return summary
-    if check.id == "gateway_access":
+    if check.id in {"gateway_access", "prefill"}:
+        # Prompt processing speed states per-length facts; no remedy is inferred from them.
         return summary
     answer_failed = False
     reason = metrics.get("reason_code")
@@ -2560,6 +2566,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                    if "gateway_access" in workload_identity["workload_versions"] else {}),
                 **({"gateway_policy_workload_version": workload_identity["workload_versions"]["gateway_policy"]}
                    if "gateway_policy" in workload_identity["workload_versions"] else {}),
+                **({"prefill_workload_version": workload_identity["workload_versions"]["prefill"]}
+                   if "prefill" in workload_identity["workload_versions"] else {}),
                 **({"request_pack": pack_identity(config)} if run.pack_specs else {}),
                 "workload_selection": {key: "selected" if key in public_config.checks else "not selected"
                                        for key in PUBLIC_CHECK_NAMES if key not in CORE_CHECKS},

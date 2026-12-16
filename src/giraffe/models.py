@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from decimal import Decimal, ROUND_FLOOR
@@ -46,6 +47,7 @@ CHECK_NAMES = {
     "recovery": "Recovery after load",
     "gpu": "GPU metrics",
     "prefix": "Prompt cache evidence",
+    "prefill": "Prompt processing speed",
     "sessions": "Concurrent conversations",
     "multi_user": "Multi-user",
     "gateway_access": "Gateway access policy",
@@ -142,6 +144,22 @@ class Prefix(Model):
     prefix_chars: int = Field(default=8192, ge=32, le=65536)
     repeats: int = Field(default=6, ge=2, le=100)
     history_turns: int = Field(default=3, ge=2, le=32)
+
+
+class Prefill(Model):
+    input_tokens: list[Annotated[StrictInt, Field(ge=1024, le=262144)]] = Field(
+        default_factory=lambda: [2048, 8192], min_length=1, max_length=8,
+        description="Prompt lengths to measure, in tokens counted by the selected tokenizer; strictly increasing.")
+    cold_repeats: StrictInt = Field(default=5, ge=1, le=20,
+        description="Requests with a fresh opening line per length; one exact repeat of the last follows.")
+    max_tokens: StrictInt = Field(default=8, ge=1, le=256, description="Output cap per request.")
+
+    @field_validator("input_tokens")
+    @classmethod
+    def increasing(cls, values):
+        if any(later <= earlier for earlier, later in zip(values, values[1:])):
+            raise ValueError("List each prompt length once, in increasing order.")
+        return values
 
 
 SIZES = ("short", "medium", "long")
@@ -1087,6 +1105,7 @@ CHECK_OPTION_FIELDS = {
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
+    "prefill": {"request_timeout_seconds"},
     "sessions": {"context_limit", "request_timeout_seconds"},
     "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
     "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
@@ -1101,6 +1120,7 @@ CHECK_LIMIT_FIELDS = {
     "context": {"min_correctness"}, "correctness": {"min_correctness"},
     "json": {"min_correctness"}, "cancellation": set(),
     "recovery": (_TRAFFIC_LIMITS - {"min_samples"}) | {"recovery_max_ratio"}, "gpu": {"gpu_max_temperature_c"},
+    "prefill": set(),
 }
 
 # Extended workloads have dedicated top-level configuration blocks.
@@ -1844,7 +1864,7 @@ class RunConfig(Model):
     sustained_seconds: float = Field(default=5, ge=0)
     stop_after_errors: int = Field(default=20, ge=1)
     unresponsive_after_failures: int | None = Field(default=5, ge=0,
-        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress timeouts do not count.")
+        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress and prompt processing speed timeouts do not count.")
     unresponsive_for_seconds: float = Field(default=45, gt=0,
         description="Minimum seconds without response body data before the target stops (default 45s; 5 failures). Body bytes, including error bodies and partial streams, reset the policy; headers alone do not.")
     checks: list[str] = Field(default_factory=lambda: list(DEFAULT_CHECKS))
@@ -1859,6 +1879,7 @@ class RunConfig(Model):
     cache_pressure_threshold: float = Field(default=.9, gt=0, le=1)
     scale_down: ScaleDownConfig | None = None
     prefix: Prefix | None = None
+    prefill: Prefill | None = None
     load_test: LoadTestSettings = Field(default_factory=LoadTestSettings)
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
     _preflight_gpu_memory: dict = PrivateAttr(default_factory=dict)
@@ -1980,7 +2001,7 @@ class RunConfig(Model):
         if "checks" not in self.model_fields_set:
             self.checks = [*self.checks, *(["json"] if self.structured_json else []),
                            *(["gpu"] if self.metrics else [])]
-            for field, check in (("prefix", "prefix"),
+            for field, check in (("prefix", "prefix"), ("prefill", "prefill"),
                                  ("sessions", "sessions"), ("multi_user", "multi_user"),
                                  ("consistency", "consistency"), ("tool_calling", "tools"),
                                  ("tool_checks", "tools")):
@@ -1998,6 +2019,8 @@ class RunConfig(Model):
         # settings for later edits without silently selecting their checks.
         if "prefix" in self.checks and self.prefix is None:
             self.prefix = Prefix()
+        if "prefill" in self.checks and self.prefill is None:
+            self.prefill = Prefill()
         if "multi_user" in self.checks and self.multi_user is None:
             self.multi_user = MultiUser()
         if "sessions" in self.checks and self.sessions is None:
@@ -2459,20 +2482,33 @@ ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
 ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
 
 
+def _exact_prefill_count(value: object) -> int | None:
+    # JSON and JavaScript must agree on each exact count.
+    return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+
+_PrefillTokenCount = Annotated[int | None, BeforeValidator(_exact_prefill_count)]
+
+
+class PrefillPromptCounts(PersistedModel):
+    """Private engine counts when a dedicated request has no usable prompt duration."""
+
+    processed_tokens: _PrefillTokenCount = None
+    cached_tokens: _PrefillTokenCount = None
+
+    @property
+    def has_counts(self) -> bool:
+        return self.processed_tokens is not None or self.cached_tokens is not None
+
+
 class PrefillEvidence(PersistedModel):
     """Engine-reported prompt processing for one completed request."""
 
     source: Literal["llamacpp.timings"]
     scope: Literal["per_request"]
     duration_ms: float = Field(gt=0)
-    processed_tokens: int | None = None
-    cached_tokens: int | None = None
-
-    @field_validator("processed_tokens", "cached_tokens", mode="before")
-    @classmethod
-    def exact_count(cls, value):
-        # JSON and JavaScript must agree on each exact count.
-        return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+    processed_tokens: _PrefillTokenCount = None
+    cached_tokens: _PrefillTokenCount = None
 
     @field_validator("duration_ms", mode="before")
     @classmethod
@@ -2491,11 +2527,38 @@ class PrefillEvidence(PersistedModel):
         return self.model_dump()
 
 
+class PrefillBuildEvidence(Model):
+    """Private representation of a canonical build marker observed on a response."""
+
+    model_config = ConfigDict(frozen=True)
+    version: StrictInt = Field(ge=1, le=1)
+    number: StrictInt = Field(ge=1, le=9_999_999_999)
+    commit_sha256: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$", max_length=64)
+
+    @classmethod
+    def from_fingerprint(cls, fingerprint: object) -> PrefillBuildEvidence | None:
+        if not isinstance(fingerprint, str):
+            return None
+        match = re.fullmatch(r"b([1-9][0-9]{0,9})-([0-9a-f]{7,40})", fingerprint)
+        if match is None:
+            return None
+        number, commit = match.groups()
+        if not commit.strip("0"):
+            return None
+        return cls(version=1, number=int(number),
+                   commit_sha256=hashlib.sha256(commit.encode("ascii")).hexdigest())
+
+    @property
+    def binding_sha256(self) -> str:
+        binding = f"prefill-build:{self.version}:{self.number}:{self.commit_sha256}"
+        return hashlib.sha256(binding.encode("ascii")).hexdigest()
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
 
-    @field_validator("prefill", mode="wrap")
+    @field_validator("prefill", "prefill_prompt_counts", mode="wrap")
     @classmethod
     def optional_prefill(cls, value, handler, info: ValidationInfo):
         # Optional diagnostics cannot invalidate other evidence in a saved record.
@@ -2504,10 +2567,34 @@ class RequestRecord(PersistedModel):
             identity=info.data.get("identity"), scenario=info.data.get("scenario"),
         ):
             return None
+        counts_only = info.field_name == "prefill_prompt_counts"
+        if counts_only and (info.data.get("check_ids") != ["prefill"] or info.data.get("prefill") is not None):
+            return None
+        try:
+            evidence = handler(value)
+        except ValidationError:
+            return None
+        if counts_only and not evidence.has_counts:
+            return None
+        return evidence
+
+    @field_validator("prefill_build", "prefill_build_sha256", mode="wrap")
+    @classmethod
+    def optional_prefill_build(cls, value, handler):
         try:
             return handler(value)
         except ValidationError:
             return None
+
+    @model_validator(mode="after")
+    def bind_prefill_build(self):
+        if self.prefill_build is None and self.prefill_build_sha256 is None:
+            return self
+        if (self.check_ids != ["prefill"] or self.prefill is None or self.prefill_build is None
+                or self.prefill_build_sha256 != self.prefill_build.binding_sha256):
+            self.prefill_build = None
+            self.prefill_build_sha256 = None
+        return self
 
     @field_validator("server_message", mode="wrap")
     @classmethod
@@ -2523,7 +2610,9 @@ class RequestRecord(PersistedModel):
         result = handler(self)
         if not self.response_warnings:
             result.pop("response_warnings", None)
-        for name in ("prefill", "identity", "gateway_evidence", "retry_after_seconds", "sent",
+        for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
+                     "identity", "gateway_evidence",
+                     "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "error_code", "exception_class", "server_message"):
             if getattr(self, name) is None:
@@ -2538,7 +2627,8 @@ class RequestRecord(PersistedModel):
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
-    _prefill_candidate: PrefillEvidence | None = PrivateAttr(default=None)
+    _prefill_build_invalid: bool = PrivateAttr(default=False)
+    _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -2558,6 +2648,10 @@ class RequestRecord(PersistedModel):
     status: Literal["completed", "failed", "timeout", "cancelled"]
     http_status: int | None = None
     prefill: PrefillEvidence | None = None
+    # Private evidence for the dedicated workload. Public views omit it.
+    prefill_prompt_counts: PrefillPromptCounts | None = Field(default=None, repr=False)
+    prefill_build: PrefillBuildEvidence | None = Field(default=None, repr=False)
+    prefill_build_sha256: str | None = Field(default=None, repr=False, strict=True)
     retry_after_seconds: float | None = Field(default=None, ge=0)
     sent: StrictBool | None = Field(
         default=None,

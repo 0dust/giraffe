@@ -89,6 +89,76 @@ def test_baseline_save_never_replaces_implicitly(tmp_path):
     assert json.loads(destination.read_text())["run_id"] == "second"
 
 
+@pytest.mark.parametrize("same_build", [True, False], ids=["matched", "unavailable"])
+def test_compare_saved_prefill_rates(tmp_path, monkeypatch, capsys, local_tokenizer, same_build):
+    import httpx
+
+    from giraffe.reporting import write_report
+    from tests.test_prefill_comparison import LLAMACPP, measure, plan, runs, set_prefill_nonces
+
+    first_build, second_build = "b13269-467be7e23", "b12257-17701e48d"
+    if same_build:
+        baseline, current = measure(monkeypatch)
+    else:
+        set_prefill_nonces(monkeypatch)
+        baseline, current = runs(monkeypatch, plan(), plan(timings={**LLAMACPP, "build": second_build}))
+    baseline_path = write_report(baseline, tmp_path / "before")
+    current_path = write_report(current, tmp_path / "after")
+    original = current_path.read_bytes(), baseline_path.read_bytes()
+    private_builds = {record.prefill_build for report in (baseline, current) for record in report.requests
+                      if record.prefill_build is not None}
+    assert len(private_builds) == (1 if same_build else 2)
+    private_digests = {value for build in private_builds for value in (build.binding_sha256, build.commit_sha256)}
+    capsys.readouterr()
+
+    def no_traffic(*args, **kwargs):
+        pytest.fail("Saved comparison sent traffic")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", no_traffic)
+    args = ["compare", str(current_path), "--baseline", str(baseline_path)]
+    assert main(args) == 2
+    text_output = capsys.readouterr().out
+    assert main([*args, "--output-format", "json"]) == 2
+    json_output = capsys.readouterr().out
+    assert all(value not in output for value in {first_build, second_build, *private_digests}
+               for output in (text_output, json_output))
+    assert "prefill_build_sha256" not in json_output
+    assert '"prefill_build"' not in json_output
+    assert (current_path.read_bytes(), baseline_path.read_bytes()) == original
+
+    assert "Matched prompt processing rates" in text_output
+    result = json.loads(json_output)
+    assert result["outcome"] == result["comparison"]["comparison_status"] == "inconclusive"
+    rows, = result["prefill_rates"].values()
+    assert [row["input_tokens"] for row in rows] == [1024, 2048]
+    assert all(row["planned"] == 3 for row in rows)
+    if same_build:
+        assert "3 of 3 matched" in text_output
+        assert "20,000 tok/s → 10,000 tok/s (-10,000 tok/s)" in text_output
+        for row in rows:
+            assert (row["matched"], row["exclusions"]) == (3, {})
+            assert row["tokens_per_second"] == pytest.approx({"baseline": 20000, "current": 10000, "delta": -10000})
+    else:
+        assert "0 of 3 matched: Comparison unavailable" in text_output
+        assert "llama.cpp builds differ (3)" in text_output
+        for row in rows:
+            assert (row["matched"], row["exclusions"]) == (0, {"prefill_build_differs": 3})
+            assert row["tokens_per_second"] is None
+
+
+def test_compare_omits_prefill_rates_for_ordinary_reports(tmp_path, capsys):
+    baseline, current = (tmp_path / f"{name}.json" for name in ("before", "after"))
+    for path in (baseline, current):
+        report = RunReport(run_id=path.stem, started_at="now", finished_at="now", overall="pass", manifest={})
+        path.write_text(report.model_dump_json())
+
+    args = ["compare", str(current), "--baseline", str(baseline)]
+    assert main([*args, "--output-format", "json"]) == 2
+    assert "prefill_rates" not in json.loads(capsys.readouterr().out)
+    assert main(args) == 2
+    assert "Matched prompt processing rates" not in capsys.readouterr().out
+
+
 def test_existing_report_directory_rejected_before_network(tmp_path, capsys):
     (tmp_path / "report.json").write_text("existing")
     assert main(["run", "--url", "http://localhost", "--model", "tiny",
@@ -229,7 +299,7 @@ def test_describe_has_full_authoritative_schema_without_traffic(platform, monkey
     assert next(check for check in result["checks"] if check["id"] == "gateway_access")["optional"]
     assert "GatewayAccess" in result["config_schema"]["$defs"]
     assert any(check["id"] == "gateway_attribution" for check in result["checks"])
-    assert len(result["checks"]) == 20
+    assert len(result["checks"]) == 21
     assert any(check["id"] == "scale_down" for check in result["checks"])
     assert "runtime availability" in result["validation_note"]
 
