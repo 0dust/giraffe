@@ -49,11 +49,14 @@ def scored_context_recall(output):
     ("CC17C4. That is the box label.", "format failure: right value with extra text"),
     ("CC17C4. This came from box A3.", "format failure: right value with extra text"),
     ("CC17C4. The box is gray, not blue.", "format failure: right value with extra text"),
+    ("CC17C4. The box is gray. It is not blue.", "format failure: right value with extra text"),
+    ("CC17C4. The box was stored for a decade.", "format failure: right value with extra text"),
     ("CC17C4. A3 is where I found the box.", "format failure: right value with extra text"),
     ("CC17C4\nThe box is gray.", "format failure: right value with extra text"),
     ("CC17C4 (from paragraph 3)", "format failure: right value with extra text"),
     ("The box label is CC17C4.", "format failure: right value with extra text"),
     ("The answer is CC17C4.", "format failure: right value with extra text"),
+    ("The label is\nCC17C4", "format failure: right value with extra text"),
     ("cc17c4", "format failure: right value with different casing"),
     ("cc17c4.", "format failure: right value with different casing"),
     ("**cc17c4**", "format failure: right value with different casing"),
@@ -65,6 +68,17 @@ def scored_context_recall(output):
     ("CC17C4. My final answer is 123 because I checked.", "wrong value"),
     ("CC17C4. My final answer is: 123 because I checked.", "wrong value"),
     ("CC17C4. Actually the label is deadbe.", "wrong value"),
+    ("CC17C4. 874B6E is my final answer.", "wrong value"),
+    ("CC17C4. Actually, 874B6E is the correct label.", "wrong value"),
+    ("CC17C4. No, it's 874B6E.", "wrong value"),
+    ("The label is\n874B6E", "wrong value"),
+    ("CC17C4\nK7P4", "wrong value"),
+    ("CC17C4. That is incorrect.", "wrong answer"),
+    ("CC17C4. I was wrong.", "wrong answer"),
+    ("CC17C4. This came from box A3. I was wrong.", "wrong answer"),
+    ("CC17C4. That was a mistake.", "wrong answer"),
+    ("CC17C4. It is not correct.", "wrong answer"),
+    ("CC17C4. I am not sure.", "wrong answer"),
     ("DEAFED", "wrong value"),
     ("CC17C40", "wrong value"),
     ("874B6E!", "wrong value"),
@@ -76,6 +90,12 @@ def test_context_recall_miss_kind(output, kind):
     miss = scored_context_recall(output)
     assert miss.score is False
     assert miss_kind(miss) == kind
+
+
+def test_context_recall_accepts_plain_exact_label():
+    scored = scored_context_recall("CC17C4")
+    assert scored.score is True
+    assert scored.recall_diagnostic is None
 
 
 @pytest.mark.parametrize(("output", "finish_reason", "kind"), [

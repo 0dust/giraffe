@@ -38,6 +38,7 @@ CONTEXT_LABEL_LENGTH = 6
 SUITE_VERSION = "0.3.0"
 _RESERVED_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n"}
 _CONTEXT_POSITION_SEPARATION = 32
+_CONTEXT_CASES = tuple((size, position) for size in ("short", "long") for position in ("beginning", "middle", "end"))
 REASONING_WITHOUT_ANSWER = "reasoning without final answer"
 TRUNCATED_ANSWER = "truncated before a complete answer"
 # Built-in exact fixtures tolerate one trailing period and one layer of emphasis/code/quote
@@ -92,6 +93,14 @@ def is_context_recall(record: RequestRecord) -> bool:
     return record.fixture_id.startswith("context.") and record.scenario in {"context", "context_calibration"}
 
 
+def _context_label(size: str, position: str) -> str:
+    # Keep the expected labels stable across prompt wording revisions.
+    return hashlib.sha256(f"context-v1-{size}-{position}".encode()).hexdigest()[:CONTEXT_LABEL_LENGTH].upper()
+
+
+_CONTEXT_LABELS = frozenset(_context_label(size, position).lower() for size, position in _CONTEXT_CASES)
+
+
 def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec:
     """Reserve output/template space and bound ASCII input conservatively.
 
@@ -100,8 +109,7 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
     """
     output_budget = config.max_output_tokens
     character_budget = config.context_limit - output_budget - 32
-    # Keep the expected labels stable across prompt wording revisions.
-    label = hashlib.sha256(f"context-v1-{size}-{position}".encode()).hexdigest()[:CONTEXT_LABEL_LENGTH].upper()
+    label = _context_label(size, position)
     prefix, suffix = "Notes:\n", "\nReply with the box label only."
     fact = f"The box label is {label}."
     minimum = len(prefix + fact + suffix)
@@ -183,11 +191,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
                         request_timeout_seconds=config.request_timeout_seconds, **kwargs)
 
     short = short_fixtures(config)
-    context = [
-        _context_request(config, size, position)
-        for size in ("short", "long")
-        for position in ("beginning", "middle", "end")
-    ]
+    context = [_context_request(config, size, position) for size, position in _CONTEXT_CASES]
     context = [spec for spec in context if spec.context_position in spec.workload["position_coverage"]["positions"]]
     long = [
         next((spec for spec in context if spec.fixture_id == "context.long.middle.v2"), context[-1]).model_copy(update={
@@ -404,28 +408,35 @@ RECALL_MISS_TEXT: dict[RecallDiagnostic, str] = {
     "wrong_answer": "wrong answer",
 }
 _RECALL_ASSERTION = re.compile(
-    r"\b(?:(?:the|my) )?(?:(?:actual|correct|final) )?(?:box label|label|answer|code)"
-    r"(?: (?:is|was)(?: *: *| )|: *)", re.I,
+    r"\b(?:(?:the|my)\s+)?(?:(?:actual|correct|final)\s+)?(?:box\s+label|label|answer|code)"
+    r"(?:\s+(?:is|was)\b(?:\s*:\s*|\s+)|\s*:\s*)", re.I,
 )
-_RECALL_NUMBERING = re.compile(r"^ *[0-9]{1,2}[.)] +", re.M)
-_RECALL_SOURCE = re.compile(r" \(from (?:paragraph|section|page|line) [0-9]+\)", re.I)
-_RECALL_BOUNDARY = re.compile(r"([\r\n,;:/|()\[\]]|[.!?](?=\s|$)|(?<= )[-–—](?= )|\b(?:or|and|versus|vs)\b)", re.I)
-_RECALL_ALTERNATIVE = {"or", "and", "versus", "vs", ":", "/", "|"}
-_RECALL_DISJUNCTION = re.compile(r"^[\s.,;!]*(?:or|versus|vs)\b", re.I)
+_RECALL_NUMBERING = re.compile(r"^[0-9]{1,2}[.)]\s+")
+_RECALL_BOUNDARY = re.compile(r"[\s,;:/|()\[\]]|[.!?](?=\s|$)")
+_RECALL_ALTERNATIVE = re.compile(r"^[\s.,;!]*(?:(?:or|and|versus|vs)\b|[:/|])\s*", re.I)
+_RECALL_STANDALONE_BOUNDARY = re.compile(r"[\r\n]|[.,!?;](?=\s|$)")
 _RECALL_CANDIDATE = re.compile(rf"(?<!\w)(?:[A-Fa-f]{{{CONTEXT_LABEL_LENGTH},}}|[A-Za-z]*[0-9][A-Za-z0-9]*)(?!\w)")
-_RECALL_DOUBT = re.compile(
-    r"(?:^(?:is|was) )?\b(?:not|never|wrong|false|incorrect|invalid|mistake|mistaken|typo|decoy|disregard|ignore|"
+_RECALL_HEX = re.compile(rf"[A-Fa-f0-9]{{{CONTEXT_LABEL_LENGTH},}}")
+_RECALL_DOUBT = (
+    r"(?:not|never|wrong|false|incorrect|invalid|(?:a\s+)?(?:mistake|typo|decoy)|mistaken|disregard|ignore|"
     r"instead|maybe|perhaps|possibly|probably|unsure|uncertain|guess|(?:may|might|could) be|"
-    r"another (?:answer|label|code|value|candidate))\b|n['’]t\b", re.I,
+    r"another (?:answer|label|code|value|candidate))\b"
 )
 _RECALL_RETRACTION = re.compile(
-    r"^ *correction\b|\b(?:retract(?:ed)?|withdr(?:aw(?:n|s)?|ew)|take (?:that|it) back)\b", re.I,
+    r"\b(?:correction\s*:|(?:retract(?:ed)?|withdr(?:aw(?:n|s)?|ew)|take\s+(?:that|it)\s+back)\b)", re.I,
 )
-_RECALL_REFERENCE = re.compile(r"\b(?:answer|label|code|value|candidate)\b", re.I)
+_RECALL_UNCERTAINTY = re.compile(
+    rf"^[\s.,;!()\[\]–—-]*(?:(?:is|was)\s+)?{_RECALL_DOUBT}"
+    r"|\b(?:i|it|that|this|(?:the|my|that|this)\s+(?:answer|label|code|value|candidate))"
+    r"(?:(?:\s+(?:is|was|am|were|(?:may|might|could)\s+be)\s+|['’](?:m|s)\s+)"
+    r"(?:wrong|false|incorrect|invalid|mistaken|unsure|uncertain|a\s+mistake|not\s+(?:right|correct|valid|sure))"
+    r"|\s+(?:is|was|are|were)n['’]t\s+(?:right|correct|valid|sure))\b",
+    re.I,
+)
 
 
 def _recall_presentation(text: str) -> tuple[str, str] | None:
-    body = text.strip()
+    body = _RECALL_NUMBERING.sub("", text.strip())
     assertion = _RECALL_ASSERTION.match(body)
     if assertion:
         body = body[assertion.end():]
@@ -452,40 +463,40 @@ def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiag
     if exact_matches(answer.lower(), label, workload)[0]:
         return "different_casing"
 
-    body = re.sub(r"[^\S\r\n]+", " ", answer)
-    body = _RECALL_NUMBERING.sub("", _RECALL_SOURCE.sub(" ", body))
-    leading = _recall_presentation(body)
-    if leading and leading[0] != label:
-        return "wrong_value"
-    tail = leading[1] if leading else body
-    parts = _RECALL_BOUNDARY.split(tail)
-    direct_alternative = bool(leading and not parts[0].strip() and len(parts) > 1
-                              and parts[1].lower() in _RECALL_ALTERNATIVE)
-    clauses = parts[::2]
-    for index, part in enumerate(clauses):
-        candidate = _recall_presentation(part)
-        if candidate is None:
-            continue
-        value, commentary = candidate
-        if value != label and (not commentary.strip() or (index == 1 and direct_alternative)):
+    # Recognize fixture labels even when they are entirely numeric. Other tokens
+    # need an answer position unless they also look like whole hexadecimal labels.
+    for token in _RECALL_CANDIDATE.findall(answer):
+        value = token.lower()
+        if value != label and (
+            value in _CONTEXT_LABELS
+            or (_RECALL_HEX.fullmatch(token) and not token.isdecimal() and (token.isupper() or not token.isalpha()))
+        ):
             return "wrong_value"
 
-    # Prose can explicitly assert a replacement without starting a new clause.
-    # An incidental code-shaped word or number in prose is weaker evidence.
-    unresolved_assertion = False
-    for assertion in _RECALL_ASSERTION.finditer(tail):
-        candidate = _recall_presentation(tail[assertion.end():])
+    leading = _recall_presentation(answer)
+    if leading and leading[0] != label:
+        return "wrong_value"
+
+    tail = leading[1] if leading else answer
+    alternative = _RECALL_ALTERNATIVE.match(tail) if leading else None
+    positions = [match.end() for match in _RECALL_ASSERTION.finditer(tail)]
+    if alternative:
+        positions.append(alternative.end())
+    unresolved = False
+    for position in positions:
+        candidate = _recall_presentation(tail[position:])
         if candidate is None:
-            unresolved_assertion = True
+            unresolved = True
         elif candidate[0] != label:
             return "wrong_value"
-    if not leading or unresolved_assertion or tail.lstrip().startswith("?") or _RECALL_DISJUNCTION.match(tail):
-        return "wrong_answer"
-    first_clause = next((part.strip() for part in clauses if part.strip()), "")
-    if _RECALL_DOUBT.match(first_clause) or any(
-        _RECALL_RETRACTION.search(part) or (_RECALL_REFERENCE.search(part) and _RECALL_DOUBT.search(part))
-        for part in clauses
-    ):
+    for boundary in _RECALL_STANDALONE_BOUNDARY.finditer(tail):
+        candidate = _recall_presentation(tail[boundary.end():])
+        if candidate and candidate[0] != label:
+            remainder = candidate[1].lstrip(" \t")
+            if not remainder or _RECALL_STANDALONE_BOUNDARY.match(remainder):
+                return "wrong_value"
+    if (not leading or unresolved or tail.lstrip().startswith("?")
+            or _RECALL_RETRACTION.search(tail) or _RECALL_UNCERTAINTY.search(tail)):
         return "wrong_answer"
     return "extra_text"
 

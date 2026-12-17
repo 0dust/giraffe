@@ -3,6 +3,7 @@
 import copy
 import json
 import re
+from itertools import permutations
 
 import httpx
 import pytest
@@ -10,7 +11,7 @@ import pytest
 
 from giraffe import runner
 from giraffe.client import LLMClient
-from giraffe.fixtures import _context_request, final_answer, score_response
+from giraffe.fixtures import _context_request, builtin_fixtures, final_answer, score_response
 from giraffe.judging import _vote
 from giraffe.models import JudgeEndpoint, RequestRecord, RequestSpec, RunConfig, RunReport, ToolExpectation
 from giraffe.planning import count_plan
@@ -358,6 +359,17 @@ def test_context_recall_accepted_wrappers_preserve_casing_requirement(template):
     assert exact.score is True
     assert incorrect.score is False
     assert "right value with different casing" in incorrect.score_message.lower()
+
+
+def test_context_recall_replacement_labels_across_generated_fixtures():
+    specs = builtin_fixtures(context_run().config)["context"]
+    diagnostics = {}
+    for spec, replacement in permutations(specs, 2):
+        output = f"{spec.expected}. {replacement.expected} is my final answer."
+        scored = score_response(spec, record(spec, output))
+        diagnostics[output] = (scored.score, scored.recall_diagnostic)
+    assert len(diagnostics) == 30
+    assert diagnostics == dict.fromkeys(diagnostics, (False, "wrong_value"))
 
 
 @pytest.mark.parametrize(("output", "kind", "diagnosis"), [
