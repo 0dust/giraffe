@@ -36,6 +36,7 @@ def grade(output, *, expected="B", scorer="choice", forbidden=None, **overrides)
     "B)", " B) Two", "(B) Two", "b) two\nIt is prime.", "B) Two, because it is prime.",
     "Answer: B) Two", "B) Both A and C are composite.", "B) Two\nAnswer: B",
     "B) f(x) = 2", "B) Two (B) Two", "B) T-shaped", "B) K", "B) X-ray diffraction",
+    "(B) Paris\n(B) Paris", "B) Paris\nA capital city.", "B) 5 m / s", "(B) / B",
 ])
 def test_choice_grades_the_selection_only(output):
     record = grade(output)
@@ -74,6 +75,8 @@ def test_wrong_choice_reports_the_selected_letter_without_explanation(output):
     "B\nA or C", "B\n\n(C)", "B\nC. Another option", "Reasoning\nB",
     "B) or C", "B) B or C", "B) Two\nAnswer: C", "B)Two", "B) Two\nC is correct.",
     "B) Two C) Three", "B) Two, (C) Three", "B) Wrong. C) Right", "A) One B) Two C) Three",
+    "(B) Paris\n(A) London", "B) Paris\n\n- (A) London", "B)\n(A)", "(B) / A", "B) /A", "B) , A",
+    "B) | A",
 ])
 def test_unreadable_answers_never_pass_or_get_exact_match_diagnostics(output):
     record = grade(output)

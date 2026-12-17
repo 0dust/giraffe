@@ -344,8 +344,9 @@ answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B`,
 `B, because it is prime.` and `B) Two`, which repeats the option text, all
 select B. An explanation can follow on the next line. With B expected,
 `A, because B is wrong` fails as a wrong choice. A missing selection,
-`B or C`, a second option such as `B) Two C) Three` or a conflicting
-selection such as `B` followed by `Answer: C` fails with an explanation.
+`B or C`, a second option such as `B) Two C) Three` or `(B) Two` followed
+by `(C) Three`, or a conflicting selection such as `B` followed by
+`Answer: C` fails with an explanation.
 Repeating the same letter on its own line is allowed. Detected refusals fail
 even at the output limit. Other replies cut off by that limit are unscored.
 
