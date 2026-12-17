@@ -1,6 +1,7 @@
 """Baseline answer matching across effective request constraints."""
 
 import json
+import re
 
 import pytest
 
@@ -8,7 +9,7 @@ from giraffe.cli_parser import load_report
 from giraffe.models import RunConfig
 from giraffe.reporting import compare_baseline, write_report
 from giraffe.runner import run_suite
-from tests.fake_endpoint import FakeEndpoint
+from tests.fake_endpoint import FakeEndpoint, _Scenario
 from tests.test_workloads import text_tool_fixture
 
 
@@ -131,8 +132,130 @@ async def test_saved_answer_matching_uses_effective_constraints(tmp_path, source
 
 
 @pytest.mark.asyncio
+@pytest.mark.realtime(reason="checks stop-string inclusion over loopback HTTP")
+@pytest.mark.parametrize("source, stop, before, after, comparable", [
+    pytest.param("request_pack", {"stop": "[END]"}, {"include_stop_str_in_output": False},
+                 {"include_stop_str_in_output": True}, False, id="active-stop-string"),
+    pytest.param("request_pack", {"stop_token_ids": [99]}, {"include_stop_str_in_output": False},
+                 {"include_stop_str_in_output": True}, False, id="active-stop-token-id"),
+    pytest.param("request_pack", {}, {"include_stop_str_in_output": False},
+                 {"include_stop_str_in_output": True}, True, id="inactive-stop"),
+    pytest.param("request_pack", {"stop": "[END]"}, {}, {"include_stop_str_in_output": False},
+                 True, id="default-omitted"),
+    pytest.param("custom_fixtures", {"stop": "[END]"}, {"include_stop_str_in_output": False},
+                 {"include_stop_str_in_output": True}, False, id="custom-fixture-stop"),
+])
+async def test_saved_answer_matching_respects_stop_string_inclusion(
+    tmp_path, monkeypatch, source, stop, before, after, comparable,
+):
+    city_prompt = "Which city is the capital of France?"
+    sibling_prompt = "Return OK."
+
+    class StopEndpoint(FakeEndpoint):
+        def _answer(self, prompt):
+            if prompt == city_prompt:
+                return "Paris[END]" if stop else "Paris"
+            if prompt == sibling_prompt:
+                return "OK"
+            return super()._answer(prompt)
+
+    complete = _Scenario._completion
+
+    def completion(scenario, payload):
+        if payload["messages"][-1]["content"] == city_prompt:
+            marker = "[END]" if payload.get("stop_token_ids") == [99] else payload.get("stop")
+            # FakeEndpoint strips the designated marker from the simulated reply.
+            payload = payload | {"stop": None if payload.get("include_stop_str_in_output") else marker}
+        return complete(scenario, payload)
+
+    monkeypatch.setattr(_Scenario, "_completion", completion)
+    packed = source == "request_pack"
+    requests_per_question = 2 if packed else 1
+    with StopEndpoint() as endpoint:
+        async def run(name, inclusion):
+            options = stop | inclusion
+            start = len(endpoint.requests)
+            cases = [{
+                "fixture_id": fixture_id, "messages": [{"role": "user", "content": prompt}],
+                "scorer": "exact", "expected": expected, "options": case_options,
+            } for fixture_id, prompt, expected, case_options in (
+                ("city", city_prompt, "Paris", options if packed else stop),
+                ("sibling", sibling_prompt, "OK", {}),
+            )]
+            if packed:
+                fixture_settings = {"request_source": source, "request_pack": {"version": 1, "cases": cases}}
+            else:
+                path = tmp_path / "questions.json"
+                path.write_text(json.dumps(cases), encoding="utf-8")
+                fixture_settings = {source: str(path), "request_options": inclusion}
+            settings = RunConfig(
+                targets=[{"name": "local", "url": endpoint.url, "model": "fake-model"}],
+                checks=["correctness"], concurrency=1, samples=5, stream=False, retention="none",
+                **fixture_settings,
+            )
+            write_report(await run_suite(settings), tmp_path / name)
+            traffic = endpoint.requests[start:]
+            city = [payload for payload in traffic if payload["messages"][-1]["content"] == city_prompt]
+            sibling = [payload for payload in traffic if payload["messages"][-1]["content"] == sibling_prompt]
+            assert len(city) == len(sibling) == requests_per_question
+            for payload in city:
+                assert {key: payload[key] for key in options} == options
+                if "include_stop_str_in_output" not in inclusion:
+                    assert "include_stop_str_in_output" not in payload
+            return load_report(tmp_path / name), city, sibling
+
+        baseline, old_city, old_sibling = await run("baseline", before)
+        current, new_city, new_sibling = await run("current", after)
+
+    assert new_city == [payload | after for payload in old_city]
+    assert new_sibling == [payload | ({} if packed else after) for payload in old_sibling]
+    phases = {"pack_control", "pack_loaded"} if packed else {"correctness_c1"}
+    for report, city_score in ((baseline, True), (current, comparable)):
+        for fixture_id, score in (("city", city_score), ("sibling", True)):
+            recorded_id = f"pack:{fixture_id}" if packed else fixture_id
+            rows = {row.scenario: row.score for row in report.requests if row.fixture_id == recorded_id}
+            assert rows == dict.fromkeys(phases, score)
+
+    target, = compare_baseline(current, baseline).baseline["targets"]
+    changes = target["answer_changes"]
+    assert changes["counts"] == {
+        "correct_to_incorrect": 0, "incorrect_to_correct": 0,
+        "unchanged_correct": (2 if packed else 4) + (requests_per_question if comparable else 0),
+        "unchanged_incorrect": 0, "unscored": 0,
+    }
+    unmatched = 0 if comparable else requests_per_question
+    assert changes["unmatched"]["reasons"]["question_changed"] == {"baseline": unmatched, "current": unmatched}
+
+    if packed and not comparable:
+        for report in (baseline, current):
+            for row in report.requests:
+                if row.fixture_id == "pack:city":
+                    row.response_constraints_sha256 = "0" * 64
+        restored_target, = compare_baseline(current, baseline).baseline["targets"]
+        assert restored_target["answer_changes"] == changes
+
+    if not packed:
+        fingerprints = []
+        for name in ("baseline", "current"):
+            persisted = json.loads((tmp_path / name / "report.json").read_text(encoding="utf-8"))
+            hashes = {}
+            for row in persisted["requests"]:
+                if row["fixture_id"] in {"city", "sibling"}:
+                    digest = row["response_constraints_sha256"]
+                    assert re.fullmatch(r"[0-9a-f]{64}", digest)
+                    serialized = json.dumps(row)
+                    assert "[END]" not in serialized
+                    assert "include_stop_str_in_output" not in serialized
+                    hashes[row["fixture_id"]] = digest
+            fingerprints.append(hashes)
+        before_hashes, after_hashes = fingerprints
+        assert before_hashes["city"] != after_hashes["city"]
+        assert before_hashes["sibling"] == after_hashes["sibling"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.realtime(reason="verifies a fixture override using the effective loopback payload")
-async def test_custom_fixture_override_remains_pairable_when_global_constraint_changes(tmp_path):
+async def test_custom_fixture_override_remains_pairable_when_global_constraint_changes(tmp_path, monkeypatch):
     prompt = "Copy exactly: A"
     choices = ["A", "INCORRECT"]
     fixture_file = tmp_path / "custom.json"
@@ -168,6 +291,13 @@ async def test_custom_fixture_override_remains_pairable_when_global_constraint_c
     pair, = target["answer_changes"]["changes"]["correct_to_incorrect"]
     assert pair["fixture_id"] == "overridden"
     assert (pair["baseline"]["request_id"], pair["current"]["request_id"]) == (old.id, new.id)
+
+    assert old.response_constraints_sha256 and old.response_constraints_sha256 == new.response_constraints_sha256
+    for record in (old, new):
+        with monkeypatch.context() as saved:
+            saved.setattr(record, "response_constraints_sha256", None)
+            mixed_target, = compare_baseline(current, baseline).baseline["targets"]
+            assert mixed_target["answer_changes"] == target["answer_changes"]
 
 
 @pytest.mark.asyncio

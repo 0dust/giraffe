@@ -1,5 +1,7 @@
 """Saved answer pairs preserve the effective traffic condition of each request."""
 
+import asyncio
+from collections import Counter
 from contextlib import ExitStack
 
 import pytest
@@ -290,13 +292,15 @@ def test_noisy_neighbor_slot_change_preserves_the_unaffected_control(tmp_path, m
     assert (changes["unmatched"]["baseline"], changes["unmatched"]["current"]) == tuple(map(len, probes))
 
 
-@pytest.mark.parametrize("baseline_rate", [50, 100], ids=["changed-rate", "equal-rate"])
-def test_scale_down_followups_pair_only_at_equal_arrival_rates(tmp_path, monkeypatch, baseline_rate):
-    current_rate = 100
+@pytest.mark.parametrize("condition", [
+    "equal", "rate", "concurrency", "equal-effective-cap", "lifecycle-window", "long-cohort",
+])
+def test_scale_down_followups_pair_within_matching_conditions(tmp_path, monkeypatch, condition):
     monkeypatch.setattr("tests.test_scale_down_e2e.time", seam_time())
 
-    class WrongFollowups(SimReplicaRouter):
+    class FollowupRouter(SimReplicaRouter):
         baseline_sent = False
+        wrong_followups = False
 
         async def _completion(self, payload, to_client):
             if payload["messages"][-1]["content"] != "SHORT":
@@ -305,51 +309,143 @@ def test_scale_down_followups_pair_only_at_equal_arrival_rates(tmp_path, monkeyp
                 self.baseline_sent = True
                 return await super()._completion(payload, to_client)
 
-            class WrongAnswer:
-                async def write(self, data):
-                    await to_client.write(data.replace(b'"content": "OK"', b'"content": "WRONG"'))
+            wrong = self.wrong_followups
 
-            return await super()._completion(payload, WrongAnswer())
+            class Followup:
+                async def write(self, data):
+                    if b'"content": "OK"' in data:
+                        if condition == "concurrency":
+                            await asyncio.sleep(.015)
+                        if wrong:
+                            data = data.replace(b'"content": "OK"', b'"content": "WRONG"')
+                    await to_client.write(data)
+
+            return await super()._completion(payload, Followup())
 
     async def run():
         reports = []
-        for label, router_cls, rate in (
-            ("baseline", SimReplicaRouter, baseline_rate), ("current", WrongFollowups, current_rate),
-        ):
+        for label in ("baseline", "current"):
+            baseline = label == "baseline"
             directory = tmp_path / label
             directory.mkdir()
-            with router_cls(release_delay=.03) as router:
+            rate = 50 if baseline and condition == "rate" else 100
+            concurrency = 2 if baseline and condition == "concurrency" else 3
+            global_limit = {}
+            cohort = 1
+            if condition == "long-cohort" and not baseline:
+                concurrency, cohort = 4, 2
+            if condition == "equal-effective-cap":
+                global_limit = {"concurrency": 2}
+                concurrency = 3 if baseline else 4
+            if condition == "lifecycle-window":
+                release_delay, post_seconds = (.23, .01) if baseline else (.03, .1)
+            else:
+                release_delay, post_seconds = .03, .03
+
+            with FollowupRouter(release_delay=release_delay) as router:
+                router.wrong_followups = not baseline
                 settings = scale_down_config(
                     router, directory, retention="none",
-                    scale_down={"requests_per_second": rate, "post_seconds": .03},
+                    scale_down={
+                        "requests_per_second": rate, "concurrency": concurrency, "post_seconds": post_seconds,
+                        "long_cohort_size": cohort, "min_overlap_samples": cohort,
+                    },
+                    **global_limit,
                 )
                 report, check, marker = await exercise_scale_down(router, settings)
-                assert marker and marker["accepted"], (
-                    label, check.summary,
-                    report.observations.get("targets", {}).get("service", {}).get("scale_down", {}).get("limitations"),
-                    [(r.scenario, r.score, r.error) for r in report.requests],
-                )
+                assert marker and marker["accepted"], (label, check.summary)
             reports.append(load_report(write_report(report, directory)))
         return reports
 
     baseline, current = run_virtual(monkeypatch, run())
-    counts = []
-    for report, rate, score in ((baseline, baseline_rate, True), (current, current_rate, False)):
-        followups = [record for record in report.requests if record.scenario == "scale_down_followup"]
-        assert followups and all(record.score is score for record in followups)
-        assert {record.traffic_rate_rps for record in followups} == {rate}
-        counts.append(len(followups))
-    if baseline_rate == current_rate:
-        assert counts[0] == counts[1]
-        expected_flips = counts[0]
-    else:
-        assert counts[0] < counts[1]
-        expected_flips = 0
+    followups = {}
+    windows = {}
+    peaks = {}
+    for label, report in (("baseline", baseline), ("current", current)):
+        records = [record for record in report.requests if record.scenario == "scale_down_followup"]
+        assert records and all(record.score is (label == "baseline") for record in records)
+        expected_rate = 50 if label == "baseline" and condition == "rate" else 100
+        assert {record.traffic_rate_rps for record in records} == {expected_rate}
+        followups[label] = {record.id for record in records}
+        check = next(check for check in report.checks if check.id == "scale_down")
+        capacity = check.metrics["results"]["capacity"]["metrics"]["windows"]
+        windows[label] = {phase: set(capacity[phase]["request_ids"]) for phase in ("drain", "post_removal")}
+        observation = report.observations["targets"]["service"]["scale_down"]
+        assert followups[label] == set(observation["followup_request_ids"])
+        if condition == "long-cohort":
+            assert len(observation["long_request_ids"]) == (1 if label == "baseline" else 2)
+        drain_start = capacity["drain"]["metrics"]["start_ms"]
+        drain_end = capacity["drain"]["metrics"]["end_ms"]
+        post_start = capacity["post_removal"]["metrics"]["start_ms"]
+        windows[label]["pre_drain"] = {record.id for record in records if record.dispatch_ms < drain_start}
+        windows[label]["transition_gap"] = {record.id for record in records if drain_end <= record.dispatch_ms < post_start}
+        assert set.union(*windows[label].values()) == followups[label]
+        assert sum(map(len, windows[label].values())) == len(followups[label])
+        if condition == "concurrency":
+            lifetimes = [(record.timing_start_ms, record.timing_start_ms + record.elapsed_ms) for record in records]
+            peaks[label] = max(sum(start <= at < end for start, end in lifetimes) for at, _ in lifetimes)
+
+    if condition == "concurrency":
+        assert peaks == {"baseline": 1, "current": 2}
+        assert len(followups["baseline"]) < len(followups["current"])
+    if condition == "lifecycle-window":
+        assert len(windows["baseline"]["drain"]) > len(windows["current"]["drain"])
+        assert (len(windows["baseline"]["post_removal"]), len(windows["current"]["post_removal"])) == (1, 10)
 
     target, = compare_baseline(current, baseline).baseline["targets"]
     changes = target["answer_changes"]
-    assert changes["counts"]["correct_to_incorrect"] == expected_flips
+    flips = changes["changes"]["correct_to_incorrect"]
+    expected_phase_pairs = {}
+    equal_conditions = condition in {"equal", "equal-effective-cap"}
+    if equal_conditions or condition == "lifecycle-window":
+        for phase, baseline_ids in windows["baseline"].items():
+            current_ids = windows["current"][phase]
+            if equal_conditions:
+                assert len(baseline_ids) == len(current_ids) > 0
+            expected_phase_pairs[phase, phase] = min(len(baseline_ids), len(current_ids))
+    if condition == "long-cohort":
+        for phase in ("transition_gap", "post_removal"):
+            assert len(windows["baseline"][phase]) == len(windows["current"][phase]) > 0
+            expected_phase_pairs[phase, phase] = len(windows["current"][phase])
+    expected_flips = sum(expected_phase_pairs.values())
+    assert len(flips) == changes["counts"]["correct_to_incorrect"] == expected_flips
+
+    phases_by_id = {
+        label: {request_id: phase for phase, ids in phases.items() for request_id in ids}
+        for label, phases in windows.items()
+    }
+    assert Counter(
+        (phases_by_id["baseline"][pair["baseline"]["request_id"]], phases_by_id["current"][pair["current"]["request_id"]])
+        for pair in flips
+    ) == expected_phase_pairs
+    for label in ("baseline", "current"):
+        assert len({pair[label]["request_id"] for pair in flips}) == len(flips)
     assert changes["counts"]["unchanged_correct"] == 2
     assert (changes["unmatched"]["baseline"], changes["unmatched"]["current"]) == tuple(
-        count - expected_flips for count in counts
+        len(ids) - expected_flips + (condition == "long-cohort" and label == "current")
+        for label, ids in followups.items()
     )
+
+    if condition == "equal":
+        check = next(check for check in current.checks if check.id == "scale_down")
+        saved_windows = check.metrics["results"]["capacity"]["metrics"]["windows"]
+        omitted = saved_windows["post_removal"]["request_ids"].pop()
+        target, = compare_baseline(current, baseline).baseline["targets"]
+        changes = target["answer_changes"]
+        flips = changes["changes"]["correct_to_incorrect"]
+        assert changes["counts"]["correct_to_incorrect"] == expected_flips - 1
+        assert {pair["current"]["request_id"] for pair in flips} == followups["current"] - {omitted}
+        assert changes["counts"]["unchanged_correct"] == 2
+        assert changes["unmatched"]["baseline"] == changes["unmatched"]["current"] == 1
+        assert changes["unmatched"]["reasons"]["unidentified"]["current"] == 1
+
+    if condition == "rate":
+        for report in (baseline, current):
+            for record in report.requests:
+                if record.scenario == "scale_down_followup":
+                    record.traffic_rate_rps = None
+        target, = compare_baseline(current, baseline).baseline["targets"]
+        changes = target["answer_changes"]
+        assert changes["counts"]["correct_to_incorrect"] == 0
+        assert changes["counts"]["unchanged_correct"] == 2
+        assert (changes["unmatched"]["baseline"], changes["unmatched"]["current"]) == tuple(map(len, followups.values()))

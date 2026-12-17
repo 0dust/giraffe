@@ -158,7 +158,9 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
 
 def public_request_record(record: RequestRecord) -> dict:
     """Full request evidence for the browser and the portable report."""
-    return record.model_dump(mode="json", exclude={"prefill_prompt_counts", "prefill_build", "prefill_build_sha256"})
+    return record.model_dump(mode="json", exclude={
+        "prefill_prompt_counts", "prefill_build", "prefill_build_sha256", "response_constraints_sha256",
+    })
 
 
 def api_report(report: RunReport) -> dict:

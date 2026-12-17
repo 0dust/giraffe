@@ -483,22 +483,38 @@ These observed changes leave run acceptance and the regression verdict unchanged
 
 Matching uses saved messages and scoring criteria for the same target, fixture,
 scenario, and effective recorded conditions, including concurrency, scheduled
-arrival rate, scale-down follow-up rate, load point, stream mode and token limits
-where recorded. Changed questions, scoring criteria and effective response
-constraints leave affected requests unmatched. These constraints include
-structured-output schemas, fixture tool options, token restrictions and prompt
-truncation. Giraffe accounts for cache-busting prefixes and calibrated load
-filler when the saved evidence identifies its own generated inputs. With a
-repeated question, one run must have a uniform outcome
-and enough requests to pair every repeat on the other side. Surplus repeats and
-ambiguous pairs count as unmatched. Scheduled multi-user requests stay unmatched
-when the slot limits differ and a run reached its limit or dropped offers
-locally. Closed-loop windows stay unmatched when observed client concurrency
-reaches the lower limit in one run and exceeds it in the other. With overlapping
-targets and recorded contention at the shared limit, Giraffe uses the in-flight
-requests across those targets during the target's measurement window. Tool
-conversations and live sessions, including live multi-user turns, also stay
-unmatched because they depend on earlier answers.
+arrival rate, load point, stream mode and token limits where recorded. Changes
+to the question, scoring criteria or effective response constraints leave
+affected requests unmatched. Response constraints include structured-output
+schemas, fixture tool options, token restrictions, prompt truncation and whether
+the stop marker is included when a stop condition is active. Giraffe accounts
+for cache-busting prefixes and calibrated Load filler when the saved evidence
+identifies its own generated inputs. A saved fingerprint of each custom fixture's effective response constraints lets an unchanged
+fixture override remain comparable when shared options change. Older reports
+without that fingerprint may leave more custom fixture requests unmatched.
+
+- **Scheduled Load.** A point with different admission limits can still match
+  when both runs stayed at or below the lower limit and neither dropped offers
+  locally. Requests stay unmatched if their point membership or admission limit
+  cannot be established, or if the required delivery evidence is missing.
+- **Scale-down.** Follow-up requests match within the same recorded lifecycle
+  phase and require the same follow-up rate and effective concurrency limit.
+  Before and during draining, the configured number of long requests must also
+  match. Follow-ups without evidence of their phase stay unmatched.
+- **Fixed sessions and Multi-user.** Matching includes the configured pause
+  preceding each request. A change to the pause between requests can leave
+  first requests matched. Scheduled Multi-user requests stay unmatched when
+  slot limits differ and a run reached its limit or dropped offers locally.
+  Closed-loop windows stay unmatched when observed client concurrency reaches
+  the lower limit in one run and exceeds it in the other. With overlapping
+  targets and recorded contention at the shared limit, Giraffe uses the
+  in-flight requests across those targets during the target's measurement
+  window.
+
+With a repeated question, one run must have a uniform outcome and enough
+requests to pair every repeat on the other side. Surplus repeats and ambiguous
+pairs count as unmatched. Tool conversations and live sessions, including live
+Multi-user turns, stay unmatched because they depend on earlier answers.
 Non-scoring probes are excluded. A matched pair with a failed, invalid, or otherwise
 unscored request counts as unscored. AI-judged scores require the configured
 judge panel's votes. A target present only in the baseline contributes its

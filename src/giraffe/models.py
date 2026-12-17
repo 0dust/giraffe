@@ -2614,7 +2614,8 @@ class RequestRecord(PersistedModel):
                      "identity", "gateway_evidence",
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "forbidden_matches", "choice_diagnostic", "error_code", "exception_class", "server_message"):
+                     "forbidden_matches", "choice_diagnostic", "error_code", "exception_class", "server_message",
+                     "response_constraints_sha256"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2768,6 +2769,7 @@ class RequestRecord(PersistedModel):
     answer_hash: str | None = None
     request_hash: str | None = None
     history_hash: str | None = None
+    response_constraints_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     cached_prompt_tokens: int | None = None
     cache_source: str | None = None
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import re
 from collections import defaultdict
 from collections.abc import Collection
@@ -13,7 +14,7 @@ from typing import Any, NamedTuple
 from .conditions import condition_for
 from .models import SHAPES, JudgingConfig, RequestRecord, RunReport
 from .request_outcome import request_outcome
-from .scoring_facts import SCORERS
+from .scoring_facts import SCORERS, TOOL_REQUEST_OPTIONS, response_constraint_digest, stop_in_output
 
 CATEGORIES = ("correct_to_incorrect", "incorrect_to_correct", "unchanged_correct", "unchanged_incorrect", "unscored")
 CHANGED = ("correct_to_incorrect", "incorrect_to_correct")
@@ -32,15 +33,8 @@ _LOAD_NONCE = re.compile(r"Notes ([0-9a-f]{32})\n")
 _PREFIX_NONCE = re.compile(r"[0-9a-f]{32}\n")
 _LOAD_CONDITIONS = ("point_id", "type", "workload", "pattern", "level", "rate", "bursts", "shape", "role",
                     "phase", "interference_mode", "origin")
+_LOAD_ARRIVALS = ("constant", "poisson", "bursts")
 _TEXT_ROLES = {"system", "user", "assistant", "tool"}
-_TOOL_OPTIONS = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
-# Match explicit input truncation, allowed output and stop conditions.
-# Sampling settings and response telemetry can vary for the same task.
-_RESPONSE_CONSTRAINTS = _TOOL_OPTIONS | {
-    "allowed_token_ids", "bad_words", "grammar", "guided_choice", "guided_decoding_backend", "guided_grammar",
-    "guided_json", "guided_regex", "guided_whitespace_pattern", "json_schema", "regex", "response_format",
-    "stop", "stop_token_ids", "structural_tag", "structured_outputs", "truncate_prompt_tokens", "truncation_side",
-}
 _MULTI_USER_CONDITIONS = ("window_id", "scenario", "population", "phase", "profile", "user_id", "role", "trigger",
                           "heavy_profile", "cohort", "origin", "activation_seconds", "cancellation_role")
 
@@ -65,14 +59,58 @@ def _judging_policy(pack: Any) -> tuple[str, str, dict[str, Any]] | None:
     return version, rule, {**settings, "judges": judges}
 
 
+class _LoadAdmission(NamedTuple):
+    limit: int
+    request_ids: frozenset[str]
+    peak: Any
+    local_drops: Any
+
+
+class _ScaleDownWindow(NamedTuple):
+    start_ms: float
+    end_ms: float
+    request_ids: frozenset[str]
+
+
+@dataclass
+class _ScaleDownConditions:
+    slots: int
+    long_cohort_size: int
+    followup_ids: frozenset[str]
+    drain: _ScaleDownWindow | None
+    post: _ScaleDownWindow | None
+
+    def phase(self, record: RequestRecord) -> str | None:
+        if record.id not in self.followup_ids or (dispatch := _nonnegative_number(record.dispatch_ms)) is None:
+            return None
+        drain, post = self.drain, self.post
+        in_drain = drain is not None and record.id in drain.request_ids
+        in_post = post is not None and record.id in post.request_ids
+        if in_drain and in_post or drain and post and drain.end_ms > post.start_ms:
+            return None
+        if in_drain:
+            return "drain" if drain.start_ms <= dispatch < drain.end_ms else None
+        if in_post:
+            return "post_removal" if post.start_ms <= dispatch < post.end_ms else None
+        # Membership in the dispatched cohort and confirmed window boundaries
+        # can also establish work before draining and between measured windows.
+        if drain and dispatch < drain.start_ms:
+            return "before_drain"
+        if drain and post and drain.end_ms <= dispatch < post.start_ms:
+            return "between_windows"
+        return None
+
+
 @dataclass
 class _ReportContext:
     judging: tuple[str, str, dict[str, Any]] | None
     conditions: dict[tuple[str, str], dict[str, Any]]
     windows: dict[tuple[str, str], dict[str, Any]]
+    load_admission: dict[tuple[str, str], _LoadAdmission | None]
+    scale_down: dict[str, _ScaleDownConditions | None]
     request_options: dict[str, Any]
-    response_constraints: str | None
-    pack_constraints: dict[str, str | None]
+    response_constraints: str
+    pack_constraints: dict[str, str]
     tool_fixture_options: dict[str, dict[str, Any]]
     custom_fingerprint: str | None
 
@@ -82,7 +120,7 @@ class _ReportContext:
             return None
         return [(judge["name"], judge["url"], judge["model"]) for judge in self.judging[2]["judges"]]
 
-    def constraints(self, record: RequestRecord) -> str | None:
+    def constraints(self, record: RequestRecord) -> str:
         tool_fixture = record.workload.get("tool_fixture_id")
         if record.tool_request_options is not None or isinstance(tool_fixture, str):
             fixture_options = self.tool_fixture_options.get(tool_fixture, {}) if isinstance(tool_fixture, str) else {}
@@ -90,9 +128,10 @@ class _ReportContext:
             if record.tool_request_options is not None:
                 # The client saves the three effective tool options, including
                 # their absence when a fixture's choice rule removed one.
-                options = {key: value for key, value in options.items() if key not in _TOOL_OPTIONS}
-                options.update((key, value) for key, value in record.tool_request_options.items() if key in _TOOL_OPTIONS)
-            return _constraints(options)
+                options = {key: value for key, value in options.items() if key not in TOOL_REQUEST_OPTIONS}
+                options.update((key, value) for key, value in record.tool_request_options.items()
+                               if key in TOOL_REQUEST_OPTIONS)
+            return response_constraint_digest(options)
         if record.workload.get("request_source") == "request_pack":
             case_id = record.workload.get("case_id")
             if isinstance(case_id, str):
@@ -108,17 +147,62 @@ def _rows(value: Any):
     return (row for row in value if isinstance(row, dict)) if isinstance(value, list) else ()
 
 
-def _constraints(options: dict[str, Any]) -> str | None:
-    selected = {key: value for key, value in options.items() if key in _RESPONSE_CONSTRAINTS and value is not None}
-    if "truncate_prompt_tokens" not in selected:
-        selected.pop("truncation_side", None)
-    return _digest(selected) if selected else None
+def _request_ids(value: Any) -> frozenset[str] | None:
+    if not isinstance(value, list) or not all(isinstance(identifier, str) and identifier for identifier in value):
+        return None
+    ids = frozenset(value)
+    return ids if len(ids) == len(value) else None
+
+
+def _nonnegative_number(value: Any) -> float | None:
+    return float(value) if type(value) in (int, float) and 0 <= value <= sys.float_info.max else None
+
+
+def _load_admission(point: dict[str, Any]) -> _LoadAdmission | None:
+    limit = point.get("admission_limit")
+    ids = _request_ids(point.get("request_ids"))
+    if point.get("pattern") not in _LOAD_ARRIVALS or type(limit) is not int or limit < 1 or ids is None:
+        return None
+    return _LoadAdmission(limit, ids, point.get("client_peak_inflight"), point.get("local_drops"))
+
+
+def _scale_down_conditions(
+    config: dict[str, Any], target: str, evidence: dict, metrics: dict,
+) -> _ScaleDownConditions | None:
+    settings = _mapping(config.get("scale_down"))
+    if settings.get("target") != target or "concurrency" not in config:
+        return None
+    concurrency, cohort = settings.get("concurrency"), settings.get("long_cohort_size")
+    ceiling = config.get("concurrency")
+    if (type(concurrency) is not int or type(cohort) is not int or cohort < 1
+            or ceiling is not None and type(ceiling) is not int):
+        return None
+    # The runner's planned pool includes at least scale-down concurrency,
+    # subject to the configured global ceiling.
+    slots = min(concurrency, ceiling) - cohort if ceiling is not None else concurrency - cohort
+    ids = _request_ids(evidence.get("followup_request_ids"))
+    if slots < 1 or ids is None:
+        return None
+    capacity = _mapping(_mapping(metrics.get("results")).get("capacity"))
+    windows = _mapping(_mapping(capacity.get("metrics")).get("windows"))
+
+    def window(phase):
+        saved = _mapping(windows.get(phase))
+        members = _request_ids(saved.get("request_ids"))
+        bounds = _mapping(saved.get("metrics"))
+        start, end = _nonnegative_number(bounds.get("start_ms")), _nonnegative_number(bounds.get("end_ms"))
+        if members is None or not members <= ids or start is None or end is None or start >= end:
+            return None
+        return _ScaleDownWindow(start, end, members)
+
+    return _ScaleDownConditions(slots, cohort, ids, window("drain"), window("post_removal"))
 
 
 def answer_change_context(report: RunReport) -> _ReportContext:
     """Index saved condition and option evidence once for all targets in a comparison."""
     conditions, windows = {}, {}
-    for target, evidence in _mapping(report.observations.get("targets")).items():
+    targets = _mapping(report.observations.get("targets"))
+    for target, evidence in targets.items():
         if not isinstance(evidence, dict):
             continue
         for row in _rows(evidence.get("conditions")):
@@ -129,6 +213,17 @@ def answer_change_context(report: RunReport) -> _ReportContext:
             if isinstance(identifier := window.get("id"), str):
                 windows[target, identifier] = window
     config = _mapping(report.manifest.get("config"))
+    load_admission, scale_down = {}, {}
+    for check in report.checks:
+        if check.id == "load":
+            for point in _rows(check.metrics.get("points")):
+                if isinstance(identifier := point.get("id"), str):
+                    key = check.target, identifier
+                    load_admission[key] = None if key in load_admission else _load_admission(point)
+        elif check.id == "scale_down":
+            evidence = _mapping(_mapping(targets.get(check.target)).get("scale_down"))
+            scale_down[check.target] = (None if check.target in scale_down
+                                        else _scale_down_conditions(config, check.target, evidence, check.metrics))
     options = _mapping(config.get("request_options"))
     pack = _mapping(config.get("request_pack"))
     tool_checks = _mapping(config.get("tool_checks"))
@@ -137,10 +232,12 @@ def answer_change_context(report: RunReport) -> _ReportContext:
         judging=_judging_policy(report.manifest.get("request_pack")),
         conditions=conditions,
         windows=windows,
+        load_admission=load_admission,
+        scale_down=scale_down,
         request_options=options,
-        response_constraints=_constraints(options),
+        response_constraints=response_constraint_digest(options),
         pack_constraints={
-            case["fixture_id"]: _constraints(options | _mapping(case.get("options")))
+            case["fixture_id"]: response_constraint_digest(options | _mapping(case.get("options")))
             for case in _rows(pack.get("cases")) if isinstance(case.get("fixture_id"), str)
         },
         tool_fixture_options={
@@ -288,7 +385,33 @@ def _digest(value: Any) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-def _condition(record: RequestRecord, context: _ReportContext | None) -> str:
+def _comparable_load_admission(
+    record: RequestRecord, point: dict[str, Any], current: _ReportContext, other: _ReportContext | None,
+) -> bool:
+    point_id = point.get("point_id")
+    if not isinstance(point_id, str):
+        return False
+    key = record.target, point_id
+    admission = current.load_admission.get(key)
+    if admission is None or record.id not in admission.request_ids:
+        return False
+    if other is None or key not in other.load_admission:
+        return True
+    previous = other.load_admission[key]
+    if previous is None:
+        return False
+    if admission.limit == previous.limit:
+        return True
+    lower = min(admission.limit, previous.limit)
+    # Hitting the lower limit alone does not show that it changed delivery.
+    return all(type(point.peak) is int and 0 < point.peak <= lower
+               and type(point.local_drops) is int and point.local_drops == 0
+               for point in (admission, previous))
+
+
+def _condition(
+    record: RequestRecord, context: _ReportContext | None, other: _ReportContext | None,
+) -> str | None:
     workload = record.workload
     point = record.load_point or {}
     parameters, window = {}, {}
@@ -297,12 +420,44 @@ def _condition(record: RequestRecord, context: _ReportContext | None) -> str:
         window_id = workload.get("window_id")
         if "multi_user" in record.check_ids and isinstance(window_id, str):
             window = context.windows.get((record.target, window_id), {})
+    if (point.get("pattern") in _LOAD_ARRIVALS and context is not None
+            and not _comparable_load_admission(record, point, context, other)):
+        return None
+    scale_down = None
     rate = record.traffic_rate_rps if record.traffic_rate_rps is not None else parameters.get("rate_rps")
+    if "scale_down" in record.check_ids and record.scenario == "scale_down_followup":
+        rate = _nonnegative_number(record.traffic_rate_rps)
+        conditions = context.scale_down.get(record.target) if context is not None else None
+        if not rate or conditions is None or (phase := conditions.phase(record)) is None:
+            return None
+        long_cohort = conditions.long_cohort_size if phase in {"before_drain", "drain"} else None
+        scale_down = (phase, conditions.slots, long_cohort)
+
+    think_time, turn_delay = None, None
+    user_scenario = workload.get("scenario") or window.get("scenario")
+    if "multi_user" in record.check_ids and (
+        "think_time_seconds" in workload
+        or user_scenario not in ("arrivals", "recovery")
+    ):
+        sequence = workload.get("request_sequence")
+        think_time = (0.0 if type(sequence) is int and sequence == 1
+                      else _nonnegative_number(workload.get("think_time_seconds")))
+        if think_time is None and (context is not None or sequence is not None):
+            return None
+    if workload.get("session_id"):
+        turn = workload.get("turn_id")
+        turn_delay = (0.0 if type(turn) is int and turn == 0
+                      else _nonnegative_number(workload.get("configured_delay_seconds")))
+        if turn_delay is None and (context is not None or turn is not None):
+            return None
     return _digest({
         "condition": record.condition_id,
         "concurrency": workload.get("concurrency", parameters.get("concurrency")),
         "rate_rps": rate,
         "per_user_rate": window.get("requests_per_second"),
+        "think_time_seconds": think_time,
+        "configured_delay_seconds": turn_delay,
+        "scale_down": scale_down,
         "load": {key: point.get(key) for key in _LOAD_CONDITIONS} if point else None,
         "multi_user": {key: workload.get(key) for key in _MULTI_USER_CONDITIONS}
         if "multi_user" in record.check_ids else None,
@@ -332,8 +487,8 @@ def item_identity(record: RequestRecord, *, response_constraints: str | None = N
         return None
     custom_request_hash = None
     if check_custom_request and workload.get("request_source") == "custom_fixtures":
-        # Custom options can override shared options and are not saved separately.
-        # Use the effective request fingerprint, which excludes the target model.
+        # If effective constraint evidence is missing, exact payload identity
+        # can still establish that the compared requests used the same options.
         custom_request_hash = record.request_hash
         if custom_request_hash is None or re.fullmatch(r"[0-9a-f]{64}", custom_request_hash) is None:
             return None
@@ -408,26 +563,47 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
     custom_options_may_differ = (
         current_context is not None and baseline_context is not None
         and (current_context.custom_fingerprint != baseline_context.custom_fingerprint
-             or current_context.response_constraints != baseline_context.response_constraints)
+             or current_context.response_constraints != baseline_context.response_constraints
+             # A custom fixture can activate a shared stop option with its own stop condition.
+             or stop_in_output(current_context.request_options) != stop_in_output(baseline_context.request_options)
+             or current_context.request_options.get("truncation_side")
+             != baseline_context.request_options.get("truncation_side"))
     )
+    custom_constraint_evidence = defaultdict(set)
+    for side_records in records.values():
+        for record in side_records:
+            if record.workload.get("request_source") == "custom_fixtures":
+                custom_constraint_evidence[record.scenario, record.fixture_id].add(record.response_constraints_sha256 is not None)
     unmatched = {reason: dict.fromkeys(_SIDES, 0) for reason in REASONS}
     groups: dict[str, dict[tuple[str, str, str, str], list[_Observation]]] = {side: defaultdict(list) for side in _SIDES}
     hashes: dict[str, dict[tuple[str, str, str], set[str]]] = {side: defaultdict(set) for side in _SIDES}
     for side in _SIDES:
         context = contexts[side]
+        other = contexts["baseline" if side == "current" else "current"]
         for record in records[side]:
             window = record.workload.get("window_id")
             if (panel is None and record.evaluation.scorer == "judge"
                     or "multi_user" in record.check_ids and isinstance(window, str) and window in excluded_multi_user_windows):
                 unmatched["unidentified"][side] += 1
                 continue
-            constraints = context.constraints(record) if context else _constraints(record.tool_request_options or {})
+            condition = _condition(record, context, other)
+            if condition is None:
+                unmatched["unidentified"][side] += 1
+                continue
+            constraints = (context.constraints(record) if context
+                           else response_constraint_digest(record.tool_request_options or {}))
+            check_custom_request = False
+            if record.workload.get("request_source") == "custom_fixtures":
+                evidence = custom_constraint_evidence[record.scenario, record.fixture_id]
+                check_custom_request = len(evidence) > 1 or (False in evidence and custom_options_may_differ)
+                if record.response_constraints_sha256 is not None:
+                    constraints = record.response_constraints_sha256
             digest = item_identity(record, response_constraints=constraints,
-                                   check_custom_request=custom_options_may_differ)
+                                   check_custom_request=check_custom_request)
             if digest is None:
                 unmatched["unidentified"][side] += 1
                 continue
-            item = (record.scenario, record.fixture_id, _condition(record, context))
+            item = (record.scenario, record.fixture_id, condition)
             groups[side][(*item, digest)].append(_Observation(record, _score(record, panel)))
             hashes[side][item].add(digest)
     counts = dict.fromkeys(CATEGORIES, 0)
