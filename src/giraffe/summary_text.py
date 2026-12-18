@@ -17,9 +17,10 @@ from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
-from .reporting import PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
+from .reporting import PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display, project_answer_changes
 
 if TYPE_CHECKING:  # annotations only
+    from .models import RequestRecord
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
 
 SectionLine = tuple[int, str]
@@ -346,12 +347,15 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
     return " · ".join(parts)
 
 
-def extra_section(summary: RunSummary, section: ExtraSection, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
+def extra_section(
+    summary: RunSummary, section: ExtraSection, *, detail: bool = True,
+    answer_change_escape: Callable[[str], str] | None = None,
+) -> tuple[str, list[SectionLine]]:
     """Title and depth-tagged lines of an additional report section.
 
     ``detail=False`` leaves out multi-user per-conversation, per-turn and per-request listings (Markdown)."""
     if section.kind == "baseline":
-        return _baseline_section(summary, section.data)
+        return _baseline_section(summary, section.data, answer_change_escape)
     if section.kind == "multi_user":
         return _multi_user(section.data, section.target if summary.multi else "", detail=detail)
     return _SECTIONS[section.kind](section.data, section.target if summary.multi else "")
@@ -540,6 +544,57 @@ def comparison_verdict_label(status: str) -> str:
     return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
 
 
+ANSWER_CHANGE_LIST_LIMIT = 10
+ANSWER_CHANGE_LABELS = {"correct_to_incorrect": "correct → incorrect", "incorrect_to_correct": "incorrect → correct"}
+
+
+def answer_change_counts(changes: dict) -> str:
+    """One line of per-question counts, worded the same in the terminal, CI and the run view."""
+    counts, unmatched = changes.get("counts", {}), changes.get("unmatched", {})
+    unchanged = counts.get("unchanged_correct", 0) + counts.get("unchanged_incorrect", 0)
+    return (f"Answer changes: {counts.get('correct_to_incorrect', 0)} correct → incorrect, "
+            f"{counts.get('incorrect_to_correct', 0)} incorrect → correct, {unchanged} unchanged; "
+            f"{unmatched.get('baseline', 0) + unmatched.get('current', 0)} unmatched, {counts.get('unscored', 0)} unscored")
+
+
+def answer_change_lines(
+    targets: list[dict], multi: bool, *, standalone: bool = False, baseline_only: bool = False,
+    request_index: dict[str, dict[str, RequestRecord]] | None = None,
+) -> list[SectionLine]:
+    """Render per-target counts and up to ten changed pairs per direction."""
+    from .terminal_summary import visible_text
+
+    lines: list[SectionLine] = []
+    for target in targets:
+        name = target.get("target")
+        current_records = request_index.get(name, {}) if request_index is not None else None
+        changes = project_answer_changes(target.get("answer_changes"), current_records=current_records)
+        if changes is None:
+            continue
+        label = visible_text(name) if (multi or baseline_only) and isinstance(name, str) else ""
+        lines.append((0, titled(label, "Baseline only" if baseline_only else "", answer_change_counts(changes))))
+        for category, label in ANSWER_CHANGE_LABELS.items():
+            count = 0
+            for item in changes["changes"][category]:
+                try:
+                    scenario = condition_display_name(item["scenario"])
+                except ValueError:
+                    continue
+                count += 1
+                if count > ANSWER_CHANGE_LIST_LIMIT:
+                    continue
+                check = CHECK_NAMES.get(item["check"], item["check"])
+                scope = " · ".join(dict.fromkeys(filter(None, (check, scenario))))
+                repeats = f", repeated ×{item['repeats']}" if item["repeats"] > 1 else ""
+                lines.append((1, visible_text(f"{label}: {item['fixture_id']} ({scope}{repeats}) baseline "
+                                              f"{item['baseline']['request_id']} → current {item['current']['request_id']}")))
+            if (more := count - ANSWER_CHANGE_LIST_LIMIT) > 0:
+                destination = ("the --output-format json result" if standalone
+                               else "report.json (baseline.targets[].answer_changes)")
+                lines.append((1, f"{more} more in {destination}."))
+    return lines
+
+
 def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> list[SectionLine]:
     """Render the public Prefill rate comparison rows shared by run and compare."""
     lines: list[SectionLine] = [(0, titled("Matched prompt processing rates", target or ""))]
@@ -559,7 +614,9 @@ def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> li
     return lines
 
 
-def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
+def _baseline_section(
+    summary: RunSummary, data: dict, answer_change_escape: Callable[[str], str] | None,
+) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
     verdict = comparison_verdict_label(comparison["comparison_status"])
@@ -573,6 +630,13 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                          f"({row['change']}); {row['verdict']}"))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
+    baseline_only = data.get("baseline_only_answer_changes", [])
+    answer_lines = answer_change_lines(data["targets"], summary.multi or bool(baseline_only),
+                                       request_index=data["answer_change_requests"])
+    answer_lines.extend(answer_change_lines(baseline_only, False, baseline_only=True))
+    if answer_change_escape:
+        answer_lines = [(depth, answer_change_escape(text)) for depth, text in answer_lines]
+    lines.extend(answer_lines)
     for target in data["targets"]:
         if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))

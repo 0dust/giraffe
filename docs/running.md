@@ -476,6 +476,60 @@ correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
 
+**Answer changes** show what happened to individual questions. If both runs
+get 5 out of 6 correct and miss different questions, the comparison shows one
+correct → incorrect pair, one incorrect → correct pair, and four unchanged pairs.
+These observed changes leave run acceptance and the regression verdict unchanged.
+
+Matching uses saved messages and scoring criteria for the same target, fixture,
+scenario, and effective recorded conditions, including concurrency, scheduled
+arrival rate, load point, stream mode and token limits where recorded. Changes
+to the question, scoring criteria or effective response constraints leave
+affected requests unmatched. Response constraints include structured-output
+schemas, fixture tool options, token restrictions, prompt truncation and whether
+the stop marker is included when a stop condition is active. Giraffe accounts
+for cache-busting prefixes and calibrated Load filler when the saved evidence
+identifies its own generated inputs. A saved fingerprint of each custom fixture's effective response constraints lets an unchanged
+fixture override remain comparable when shared options change. Older reports
+without that fingerprint may leave more custom fixture requests unmatched.
+
+- **Scheduled Load.** A point with different admission limits can still match
+  when both runs stayed at or below the lower limit and neither dropped offers
+  locally. Requests stay unmatched if their point membership or admission limit
+  cannot be established, or if the required delivery evidence is missing.
+- **Scale-down.** Follow-up requests match within the same recorded lifecycle
+  phase and require the same follow-up rate and effective concurrency limit.
+  Before and during draining, the configured number of long requests must also
+  match. Follow-ups without evidence of their phase stay unmatched.
+- **Fixed sessions and Multi-user.** Matching includes the configured pause
+  preceding each request. A change to the pause between requests can leave
+  first requests matched. Scheduled Multi-user requests stay unmatched when
+  slot limits differ and a run reached its limit or dropped offers locally.
+  Closed-loop windows stay unmatched when observed client concurrency reaches
+  the lower limit in one run and exceeds it in the other. With overlapping
+  targets and recorded contention at the shared limit, Giraffe uses the
+  in-flight requests across those targets during the target's measurement
+  window.
+
+With a repeated question, one run must have a uniform outcome and enough
+requests to pair every repeat on the other side. Surplus repeats and ambiguous
+pairs count as unmatched. Tool conversations and live sessions, including live
+Multi-user turns, stay unmatched because they depend on earlier answers.
+Non-scoring probes are excluded. A matched pair with a failed, invalid, or otherwise
+unscored request counts as unscored. AI-judged scores require the configured
+judge panel's votes. A target present only in the baseline contributes its
+questions to the unmatched count.
+
+The browser shows up to 25 changed pairs per page for each target and direction.
+CLI text shows up to 10 per direction. Saved `report.json` includes the full list in
+`baseline.targets[].answer_changes` and baseline-only coverage in
+`baseline.baseline_only_answer_changes`. For a standalone comparison, use
+`giraffe compare --output-format json` with the same run and baseline arguments
+to get all changed pairs in `answer_changes`. Each pair identifies its fixture,
+scenario and the two request IDs. Reports omit inconsistent saved totals and
+withhold individual links when the recorded request does not support the change.
+Raw question text and score messages stay out of the comparison details.
+
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.

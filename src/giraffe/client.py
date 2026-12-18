@@ -1004,6 +1004,10 @@ class LLMClient:
         record.request_hash = hashlib.sha256(json.dumps({
             "messages": spec.messages, "options": request_options,
         }, sort_keys=True).encode()).hexdigest()
+        if spec.workload.get("request_source") == "custom_fixtures":
+            from .scoring_facts import response_constraint_digest
+
+            record.response_constraints_sha256 = response_constraint_digest(request_options)
         if spec.check_ids == ["prefill"]:
             from .prefill import shape_messages
 

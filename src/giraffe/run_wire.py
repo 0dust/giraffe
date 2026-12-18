@@ -20,7 +20,9 @@ from fastapi import HTTPException
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
-from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
+from giraffe.reporting import (answer_change_request_index, comparison_baseline_only_answer_change_targets,
+                               comparison_summary, comparison_target_for_display, project_answer_changes,
+                               scenario_measurements)
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.server_errors import server_error_lines, server_error_text
@@ -156,14 +158,35 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
 
 def public_request_record(record: RequestRecord) -> dict:
     """Full request evidence for the browser and the portable report."""
-    return record.model_dump(mode="json", exclude={"prefill_prompt_counts", "prefill_build", "prefill_build_sha256"})
+    return record.model_dump(mode="json", exclude={
+        "prefill_prompt_counts", "prefill_build", "prefill_build_sha256", "response_constraints_sha256",
+    })
 
 
 def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
-    result = report.model_dump(mode="json", exclude={"requests"})
-    if (baseline := result.get("baseline")) and baseline.get("targets"):
-        baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+    result = report.model_dump(mode="json", exclude={
+        "requests": True,
+        "baseline": {"targets": {"__all__": {"answer_changes"}}, "baseline_only_answer_changes": True},
+    })
+    if baseline := result.get("baseline"):
+        saved_targets = report.baseline.get("targets", [])
+        current_records = (answer_change_request_index(report)
+                           if any("answer_changes" in target for target in saved_targets) else {})
+        seen = set()
+        for index, target in enumerate(baseline.get("targets", [])):
+            target = comparison_target_for_display(target)
+            if changes := project_answer_changes(saved_targets[index].get("answer_changes"),
+                                                 current_records=current_records.get(target.get("target"), {}),
+                                                 compact=True, seen=seen):
+                target["answer_changes"] = changes
+            baseline["targets"][index] = target
+        baseline_only = []
+        for target in comparison_baseline_only_answer_change_targets(report.baseline):
+            if changes := project_answer_changes(target["answer_changes"], current_records={}, compact=True):
+                baseline_only.append({"target": target["target"], "answer_changes": changes})
+        if baseline_only:
+            baseline["baseline_only_answer_changes"] = baseline_only
     prefill = prefill_for_display(report)
     for check in result["checks"]:
         if check["id"] == "prefill" and check["target"] in prefill:

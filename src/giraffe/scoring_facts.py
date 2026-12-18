@@ -1,8 +1,35 @@
 """Bounded, private scoring evidence for saved-report availability explanations."""
+import hashlib
+import json
 from collections import Counter
+from typing import Any
 
 
 SCORERS = frozenset({"none", "exact", "contains", "choice", "json", "tool", "judge", "label"})
+TOOL_REQUEST_OPTIONS = frozenset({"tools", "tool_choice", "parallel_tool_calls"})
+# Match explicit input truncation, allowed output and stop conditions.
+# Sampling settings and response telemetry can vary for the same task.
+_RESPONSE_CONSTRAINTS = TOOL_REQUEST_OPTIONS | {
+    "allowed_token_ids", "bad_words", "grammar", "guided_choice", "guided_decoding_backend", "guided_grammar",
+    "guided_json", "guided_regex", "guided_whitespace_pattern", "json_schema", "regex", "response_format",
+    "stop", "stop_token_ids", "structural_tag", "structured_outputs", "truncate_prompt_tokens", "truncation_side",
+}
+
+
+def stop_in_output(options: dict[str, Any]) -> Any:
+    value = options.get("include_stop_str_in_output")
+    return False if value is None else value
+
+
+def response_constraint_digest(options: dict[str, Any]) -> str:
+    """Fingerprint options that can change the accepted or returned answer."""
+    selected = {key: value for key, value in options.items() if key in _RESPONSE_CONSTRAINTS and value is not None}
+    if selected.get("stop") or selected.get("stop_token_ids"):
+        selected["include_stop_str_in_output"] = stop_in_output(options)
+    if "truncate_prompt_tokens" not in selected:
+        selected.pop("truncation_side", None)
+    return hashlib.sha256(json.dumps(selected, sort_keys=True).encode()).hexdigest()
+
 
 def _score_message_code(message):
     from .fixtures import REASONING_WITHOUT_ANSWER, REFUSAL_SCORE_MESSAGE, TRUNCATED_ANSWER
