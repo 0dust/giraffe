@@ -161,9 +161,17 @@ TOOL_CONVERSATION_REASONS = frozenset({
     "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
     "expected_calls", "reasoning_without_answer", "final_answer_mismatch", *states.REQUEST_STATUSES,
 })
-# states.STOP_KINDS, and none where no stop cause is latched.
-STOP_KIND_VALUES = frozenset({"user", "cancelled", "duration", "request_budget", "error_threshold", "rate_limit",
-                              "endpoints_unresponsive", "memory", "none"})
+# On a Load reason, endpoints_unresponsive includes a target-local endpoint abort.
+# "none" means no stop cause was latched.
+STOP_KIND_VALUES = frozenset({*states.STOP_KINDS, "none"})
+# load_test.delivery_cause and the interference qualification branches in load_test.assess_point.
+LOAD_DELIVERY_CAUSES = frozenset({
+    "serialised", "server_limited", "no_stream", "client_limit", "client_stalled",
+    "window_short", "client_unknown", "few_streams", "no_baseline", "no_queue_growth",
+})
+INTERFERENCE_CAUSES = frozenset({
+    "input_not_exercised", "long_answers_not_exercised", "interference_not_exercised", "work_mismatch",
+})
 
 VERDICT_REASONS: dict[str, ReasonSpec] = {
     # Cross-cutting overlays after the ladder (runner._checks, runner._run_suite).
@@ -245,8 +253,9 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "timing_limit_exceeded": ReasonSpec(frozenset({FAIL, INCONCLUSIVE}), optional={
         "violations": "int", "qualified": "bool", "phase": "str"},
         values={"phase": WINDOW_PHASES | {"baseline", "sustained"}}),
-    "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"violations": "int", "phase": "str"},
-                                 values={"phase": WINDOW_PHASES}),
+    "client_delayed": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "violations": "int", "phase": "str", "slowdown": "float", "max_slowdown": "float"},
+        values={"phase": WINDOW_PHASES}),
     "missing_acceptance_limit": ReasonSpec(frozenset({INCONCLUSIVE})),
     "too_few_samples": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
         "completed": "int", "required": "int", "mode": "str", "phase": "str", "stopped": "bool"},
@@ -399,6 +408,30 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
         "user_ids": "list[str]", "slowdown": "float", "limit": "float"},
         values={"user_ids": "multi_user.SIMULATED_USER_IDS"}),
     "multi_user_evidence_incomplete": ReasonSpec(frozenset({INCONCLUSIVE})),
+    # Load (load_test._result_text): the causes of non-passing conditions.
+    "load_not_delivered": ReasonSpec(frozenset({INCONCLUSIVE}), required={"delivery_cause": "str", "level": "int"},
+                                     optional={"peak": "int"}, values={"delivery_cause": LOAD_DELIVERY_CAUSES}),
+    "context_exceeded": ReasonSpec(frozenset({BLOCKED}), required={"context": "int"}),
+    "calibration_failed": ReasonSpec(frozenset({FAIL})),
+    "incomplete_delivery": ReasonSpec(frozenset({INCONCLUSIVE}), required={
+        "not_sent": "int", "local_drops": "int", "late_arrivals": "int", "not_offered": "int"}),
+    "input_not_calibrated": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"preparation_code": "str"}, values={
+        "preparation_code": frozenset({states.TOKENIZER_CALIBRATION_REASON_TOKENIZER_UNAVAILABLE,
+                                       states.TOKENIZER_CALIBRATION_REASON_INPUT_SIZING_UNAVAILABLE})}),
+    # Count of saved question cases with no scored evidence in the result group.
+    "missing_case_coverage": ReasonSpec(frozenset({INCONCLUSIVE}), required={"count": "int"}),
+    "cached_input": ReasonSpec(frozenset({INCONCLUSIVE})),
+    "insufficient_coverage": ReasonSpec(frozenset({INCONCLUSIVE}), required={"coverage_cause": "str"}, optional={
+        "budget": "int", "floor": "int", "covered": "int", "valid": "int"},
+        values={"coverage_cause": frozenset({"saved_budget", "answer_length"})}),
+    "input_not_verified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"input_cause": "str"}, optional={
+        "size": "str", "actual_median": "float", "target": "int"}, values={
+        "input_cause": frozenset({"tokens_not_reported", "out_of_class", "unverified_share"}),
+        "size": frozenset({"short", "medium", "long"})}),
+    "interference_comparison": ReasonSpec(frozenset({INCONCLUSIVE}), required={"causes": "list[str]"},
+                                           values={"causes": INTERFERENCE_CAUSES}),
+    "interference_slowdown_exceeded": ReasonSpec(frozenset({FAIL}), optional={
+        "slowdown": "float", "max_slowdown": "float"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.
@@ -432,16 +465,47 @@ ANSWER_WINDOWS = {
     "backend_cancel_control": "after_cancellation", "backend_cancel_followup": "after_cancellation",
     "recovery_baseline": "baseline", "sustained": "sustained", "recovery": "recovery",
 }
+# Load condition codes after load_test._point_code resolves the window cause.
+LOAD_POINT_REASONS = {
+    "budget_limited": "budget_limited",
+    "time_limited": "time_limited",
+    "run_stopped": "run_stopped",
+    "client_delay": "client_delayed",
+    "incomplete_delivery": "incomplete_delivery",
+    "cancelled": "cancelled",
+    "input_not_calibrated": "input_not_calibrated",
+    "insufficient_responses": "too_few_samples",
+    "missing_judgments": "missing_judgments",
+    "load_not_delivered": "load_not_delivered",
+    "not_dispatched": "not_dispatched",
+    "internal_error": "internal_error",
+    "missing_case_coverage": "missing_case_coverage",
+    "missing_timing": "missing_timing",
+    "cached_input": "cached_input",
+    "insufficient_coverage": "insufficient_coverage",
+    "input_not_verified": "input_not_verified",
+    "measure_only": "missing_acceptance_limit",
+    "comparison": "interference_comparison",
+    "incomparable_short_work": ("interference_comparison", {"causes": ["work_mismatch"]}),
+    "interference_slowdown": "interference_slowdown_exceeded",
+    "context_exceeded": "context_exceeded",
+    "calibration_failed": "calibration_failed",
+    "error_rate": "error_rate_exceeded",
+    "output_cap": "output_cap_exceeded",
+    "correctness": "correctness_below_limit",
+    "timing": "timing_limit_exceeded",
+}
 VERDICT_REASON_MAPS: dict[str, Mapping[str, str | tuple[str, Mapping[str, Any]]]] = {
     "CANCELLATION_FACT_REASONS": CANCELLATION_FACT_REASONS,
     "RECOVERY_FACT_REASONS": RECOVERY_FACT_REASONS,
     "ANSWER_PROBLEM_REASONS": ANSWER_PROBLEM_REASONS,
+    "LOAD_POINT_REASONS": LOAD_POINT_REASONS,
 }
 
 # Rollout switch: G1 requires reasons only on these check ids (every non-pass branch labelled).
 LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                              "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
-                                             "sessions", "consistency", "tools", "multi_user"})
+                                             "sessions", "consistency", "tools", "multi_user", "load"})
 
 _logger = logging.getLogger(__name__)
 
