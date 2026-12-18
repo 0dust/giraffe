@@ -2160,7 +2160,7 @@ function readExampleMessages(){const values=exampleEditorValues();return Array.f
 function exampleScorerHint(scorer) {
   return ({
     exact:'Exact match: Capitalization and punctuation must match. Extra whitespace is ignored.',
-    choice:'Enter one letter (A–Z) in either case. For B, the first nonblank line can be “B”, “B.”, “(B)”, “Answer: B” or “B, because …”. An explanation may follow. Competing choices fail.',
+    choice:'Enter one letter (A–Z) in either case. For B, the first nonblank line can be “B”, “B.”, “(B)”, “Answer: B”, “B, because …” or “B) Two”. An explanation may follow. Competing choices fail.',
     contains:'Contains text: The expected text must appear with matching capitalization and word or numeric boundaries. This does not check the whole answer.',
     json:'JSON check: The answer must match the schema and, when provided, the expected JSON value.',
     judge:'AI evaluator: Configure an evaluator model and endpoint. It checks whether the answer matches the expected meaning.',

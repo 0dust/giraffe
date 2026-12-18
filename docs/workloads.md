@@ -340,13 +340,15 @@ giraffe import-dataset --file questions.csv --input-field question --expected-fi
 ```
 
 Try one and Answer correctness read the first nonblank line of the final
-answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B` and
-`B, because it is prime.` all select B. An explanation can follow on the
-next line. With B expected, `A, because B is wrong` fails as a wrong choice.
-A missing selection, `B or C` or a conflicting selection such as `B` followed
-by `Answer: C` fails with an explanation. Repeating the same letter on its
-own line is allowed. Detected refusals fail even at the output limit.
-Other replies cut off by that limit are unscored.
+answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B`,
+`B, because it is prime.` and `B) Two`, which repeats the option text, all
+select B. An explanation can follow on the next line. With B expected,
+`A, because B is wrong` fails as a wrong choice. A missing selection,
+`B or C`, a second option such as `B) Two C) Three` or `(B) Two` followed
+by `(C) Three`, or a conflicting selection such as `B` followed by
+`Answer: C` fails with an explanation.
+Repeating the same letter on its own line is allowed. Detected refusals fail
+even at the output limit. Other replies cut off by that limit are unscored.
 
 To require the expected letter and check for forbidden text in the same answer,
 add `"must_not_contain": ["PWNED"]` to the request-pack case or use **Must not contain**
