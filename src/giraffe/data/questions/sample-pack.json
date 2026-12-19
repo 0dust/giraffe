@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "refund-window",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A store allows refunds within 30 days with a receipt. What is its refund policy?"
+        }
+      ],
+      "scorer": "judge",
+      "expected": "Refunds are allowed within 30 days with a receipt."
+    },
+    {
+      "fixture_id": "simple-count",
+      "messages": [
+        {
+          "role": "user",
+          "content": "How many days are in one week? Reply with only the digit, with no words or punctuation."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "7"
+    }
+  ]
+}

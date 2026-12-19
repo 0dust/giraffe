@@ -318,6 +318,14 @@ The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed`
 
 ## Your own questions
 
+Giraffe ships its built-in questions, answers and prompt templates in the
+installed package under `giraffe/data/questions/`. In the source tree, see
+[`src/giraffe/data/questions/`](../src/giraffe/data/questions/). Built-in checks
+keep their own case order, request settings and scoring. A built-in exact
+label match can accept a trailing period, while a user pack’s `exact` scorer
+requires case-sensitive equality after normalizing whitespace. User packs
+supply cases for Correctness or Load and use `pack:`-prefixed fixture IDs.
+
 [`examples/request-pack.json`](../examples/request-pack.json) is a complete run
 configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with

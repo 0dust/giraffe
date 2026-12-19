@@ -36,15 +36,7 @@ async def prepare_context_fixtures(run: _Run, target: Target, config: RunConfig,
             # determines that allowance using the complete rendered chat prompt.
             allowance = chars if size == "long" else chars * 3
             local = config.model_copy(update={"context_limit": max(128, allowance + output_budget + 32)})
-            request = _context_request(local, size, position)
-            if variant:
-                # A one-token window can fall in a gap of the filler's token counts;
-                # a longer closing instruction shifts every count by a fixed amount.
-                request.messages = [{**message, "content": message["content"].replace(
-                    "\nReply with the box label only.", "\nReply with the box label only, no other text.")}
-                    for message in request.messages]
-                request.input_chars = sum(len(message["content"]) for message in request.messages)
-            return request
+            return _context_request(local, size, position, alternate_suffix=variant)
 
         for variant in (False, True):
             result = await prepare_messages(run, target, "context_preparation",

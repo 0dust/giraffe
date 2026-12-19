@@ -1,0 +1,35 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "performance-evidence",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Reply with 1."
+        }
+      ],
+      "scorer": "none"
+    },
+    {
+      "fixture_id": "connection",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Reply with OK."
+        }
+      ],
+      "scorer": "none"
+    },
+    {
+      "fixture_id": "gateway-policy-v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Reply with exactly the word OK."
+        }
+      ],
+      "scorer": "none"
+    }
+  ]
+}
