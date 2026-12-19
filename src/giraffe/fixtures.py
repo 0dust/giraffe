@@ -413,7 +413,7 @@ def _recall_value(word: str, label: str) -> bool:
         return True
     if not word.isascii() or not word.isalnum():
         return False
-    return (word.isdecimal() or bool(_RECALL_HEX.fullmatch(word)) or (len(word) >= 4 and not word.isalpha()))
+    return not word.isalpha() or bool(_RECALL_HEX.fullmatch(word))
 
 
 def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiagnostic:
@@ -464,9 +464,10 @@ def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiag
                 selected = leading or answer_position
                 if value != label:
                     mixed_code = not token[0].isalpha() and not token[0].isdecimal()
+                    short_code = mixed_code and len(token[0]) < 4
                     # Bare values can also appear together without a separator.
                     value_pair = previous_selected and index == len(words) - 1
-                    if mixed_code or value_pair or selected:
+                    if answer_position or (not short_code and (mixed_code or value_pair or leading)):
                         return "wrong_value"
                 elif selected:
                     presented_expected = True
