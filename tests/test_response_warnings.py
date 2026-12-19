@@ -2,7 +2,7 @@
 
 import pytest
 
-from giraffe.fixtures import GENERATION_PASSAGE, score_response
+from giraffe.fixtures import score_response
 from giraffe.models import RequestRecord, RequestSpec
 from tests.test_fixtures import record
 
@@ -44,7 +44,10 @@ def test_padding_after_the_eighth_line_preserves_its_last_newline(padding, expec
 
 
 @pytest.mark.parametrize("answer", [
-    GENERATION_PASSAGE,
+    ("The train arrived just before sunrise. A few passengers stepped onto the empty platform while the "
+     "station attendant unlocked the ticket office. Across the tracks, workers were carrying crates from a "
+     "delivery van. The conductor waited beside the last carriage until the signal turned green, then rang "
+     "the bell and closed the doors."),
     "a" * 63,
     "a" * 63 + " ",
     "Ottawa.\n" * 7 + " " * 80,

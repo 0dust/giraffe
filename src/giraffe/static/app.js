@@ -1641,9 +1641,10 @@ function editUserConversation(action,index) {
   captureFormDraft();
   const tasks=state.config.multi_user?.conversations?.workloads;
   if(!tasks)return;
+  const defaults=state.bootstrap.editor_defaults.multi_user;
   if(action==='user-add-task'){
     let suffix=1;while(tasks.some(item=>item.name===`custom-${suffix}`))suffix++;
-    tasks.push({name:`custom-${suffix}`,weight:1,max_tokens:null,turns:['Explain a topic in detail.','Build on your previous answer.']});
+    tasks.push({name:`custom-${suffix}`,weight:1,max_tokens:null,turns:[defaults.first_turn,defaults.follow_up]});
   }else{
     // The draft contains only checked rows, in form order.
     const checked=row=>form.elements[`multi_user_conversation_task_${row}_enabled`]?.checked;
@@ -1651,7 +1652,7 @@ function editUserConversation(action,index) {
     for(let row=0;row<index;row++)if(checked(row))position++;
     const task=checked(index)?tasks[position]:null;
     if(!task){toast('Select this task before editing it.');return;}
-    if(action==='user-add-turn'&&task.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)task.turns.push('Build on your previous answer.');
+    if(action==='user-add-turn'&&task.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)task.turns.push(defaults.follow_up);
     if(action==='user-remove-turn'&&task.turns.length>2)task.turns.pop();
     if(action==='user-remove-task')tasks.splice(position,1);
   }
@@ -1706,17 +1707,17 @@ function editSessionWorkload(action,index) {
   const form=$('#new-run-form'),name=form.elements[`session_name_${index}`]?.value;
   if(index!==undefined&&action!=='remove-session-workload'&&!form.elements[`session_enabled_${index}`]?.checked){toast('Select this task before changing its turn count.');return;}
   captureFormDraft();
-  const settings=state.config.sessions;
+  const settings=state.config.sessions,defaults=state.bootstrap.editor_defaults.sessions;
   let taskName=name;
   if(action==='add-session-workload'){
     let suffix=1;while(settings.workloads.some(item=>item.name===`custom-${suffix}`))suffix++;
     taskName=`custom-${suffix}`;
-    settings.workloads.push({name:taskName,weight:1,max_tokens:null,turns:['Explain a topic relevant to your users in detail.','Build on your previous answer with a detailed example.']});
+    settings.workloads.push({name:taskName,weight:1,max_tokens:null,turns:[defaults.first_turn,defaults.second_turn]});
   }else if(action==='remove-session-workload'){
     settings.workloads=settings.workloads.filter(item=>item.name!==name);
   }else{
     const item=settings.workloads.find(row=>row.name===name);if(!item)return;
-    if(action==='add-session-turn'&&item.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)item.turns.push('Build on your previous answer and explain the next step in detail.');
+    if(action==='add-session-turn'&&item.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)item.turns.push(defaults.follow_up);
     if(action==='remove-session-turn'&&item.turns.length>state.bootstrap.limits['sessions.workloads[].turns'].minItems)item.turns.pop();
   }
   configChanged();resetJsonDraft();renderNew();
@@ -2217,7 +2218,7 @@ async function saveExample(event) {
 async function removeExample(index){try{const cases=clone(datasetCases());cases.splice(index,1);if(await applyDataset(cases.length?{version:1,cases}:null))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
 async function applyAnswerCheck(){try{const scorer=$('#dataset-bulk-scorer').value;const selected=new Set(state.datasetSelection);const cases=datasetCases().map(item=>selected.has(item.fixture_id)?changeDatasetScorer(item,scorer):clone(item));if(await applyDataset({version:1,cases}))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
 function datasetImportSample(format) {
-  const rows=[{question:'What is 2 + 2? Reply with only the number.',answer:'4'},{question:'What is the capital of France? Reply with only the city name.',answer:'Paris'}];
+  const rows=state.bootstrap.datasets.sample_questions;
   if(format==='json')return {name:'giraffe-sample-questions.json',type:'application/json',text:JSON.stringify(rows,null,2)+'\n'};
   if(format==='csv')return {name:'giraffe-sample-questions.csv',type:'text/csv',text:'question,answer\n'+rows.map(row=>[row.question,row.answer].map(value=>'"'+value.replaceAll('"','""')+'"').join(',')).join('\n')+'\n'};
   return null;
@@ -2286,7 +2287,7 @@ async function useImportedDataset(event) {
 }
 function sampleDataset(){
   if(state.setupWorkspace?.view!=='question-import')openQuestionImport('sample-dataset');
-  const text=JSON.stringify({version:1,cases:[{fixture_id:'refund-window',messages:[{role:'user',content:'A store allows refunds within 30 days with a receipt. What is its refund policy?'}],scorer:'judge',expected:'Refunds are allowed within 30 days with a receipt.'},{fixture_id:'simple-count',messages:[{role:'user',content:'How many days are in one week? Reply with only the digit, with no words or punctuation.'}],scorer:'exact',expected:'7'}]});
+  const text=JSON.stringify(state.bootstrap.datasets.sample_pack);
   return importRequestPack({name:'sample-dataset.json',size:text.length,text:async()=>text});
 }
 function openTryExample(index,targetName=null) {

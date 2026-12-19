@@ -11,11 +11,11 @@ from giraffe import clock
 from . import states
 from .identities import gateway_identities_only, identity_headers, litellm_key_fingerprint
 from .models import CheckResult, RequestSpec
+from .probe_questions import probe_messages
 from .request_outcome import dispatched_count, preparation_failure_reason, request_outcome
 
 
 VERSION = 23
-PROMPT = "Reply with exactly the word OK."
 
 
 def deferred_for_shared_targets(config):
@@ -86,7 +86,7 @@ async def _execute(run, target, client):
             ready_ms = (clock.monotonic()-run.start)*1000
             spec = RequestSpec(fixture_id="gateway-policy-v1", scenario="gateway_policy",
                 check_ids=["gateway_policy"], identity=user.identity,
-                messages=[{"role": "user", "content": PROMPT}], stream=False,
+                messages=probe_messages("gateway-policy-v1"), stream=False,
                 max_tokens=settings.max_output_tokens,
                 options={"temperature": 0, "cache": {"no-cache": True, "no-store": True}},
                 workload={"user_id": user.identity, "request_sequence": sequence+1,

@@ -28,7 +28,7 @@ from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, C
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
 from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
-from giraffe.workloads import fixed_session_turns, label_prompt, prefix_admitted
+from giraffe.workloads import fixed_session_turns, prefix_admitted, prefix_history_input_chars, prefix_trial_input_chars
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
 
@@ -750,7 +750,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                          for case in config.request_pack.cases] if has_observations and active_pack(config) else []
                 concurrency = config.effective_check("correctness")["concurrency"] if name == "pack_loaded" else 1
             if name == "consistency":
-                from giraffe.workloads import COPY_PASSAGES, consistency_output_cap, label_context, spec
+                from giraffe.workloads import consistency_output_cap, consistency_text, spec
                 settings = config.consistency
                 for shape in settings.shapes:
                     for level in dict.fromkeys([1, *settings.levels]):
@@ -774,18 +774,13 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                             for index in range(settings.prompts_per_shape):
                                 specs = []
                                 if has_observations:
-                                    answer = COPY_PASSAGES[index % len(COPY_PASSAGES)]
-                                    if index >= len(COPY_PASSAGES):
-                                        answer += f" The parcel tag reads R{index:04d}."
-                                    context = (label_context(max(64, (options.context_limit - 256) * 2))
-                                               + "\nThe background above is context only.\n" if shape == "long" else "")
-                                    prompt = context + f"Copy the following text exactly, with no extra text:\n{answer}"
+                                    prompt, _ = consistency_text(shape, index, options.context_limit)
                                     specs = [spec(prompt, "consistency", "consistency", max_tokens=consistency_output_cap(options))]
                                 finite(target.name, row, check, sample_count(settings.repetitions, level), concurrency, specs)
                 continue
             if name == "sessions":
+                from giraffe.session_sampling import session_plan, session_value
                 from giraffe.workloads import session_prompt, spec
-                from giraffe.session_sampling import session_plan
                 settings = config.sessions
                 sampled = session_plan(settings) if settings.profile == "performance" or settings.sampling else []
                 turns = (max(len(plan["turns"]) for plan in sampled) if sampled
@@ -814,7 +809,7 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
                 specs = []
                 if has_observations and settings.profile != "performance" and settings.modes == ["fixed"] and not truncated:
                     for index in range(settings.sessions):
-                        history, value = [], f"Session_{index:04d}_fixed"
+                        history, value = [], session_value(index, "fixed")
                         for turn, prompt in enumerate(settings.turns):
                             prompt = session_prompt(prompt, turn, value)
                             messages = [*history, {"role": "user", "content": prompt}]
@@ -850,15 +845,13 @@ def _time_plan(config: RunConfig | ConfigDraft, rows: list[dict[str, Any]], obse
             if name == "prefix" and has_observations:
                 from giraffe.workloads import spec
                 settings = config.prefix
-                prefix_chars = len(label_prompt(settings.prefix_chars + 33 + 80)) + len("\nTrial 0000.")
+                prefix_chars = prefix_trial_input_chars(settings.prefix_chars)
                 specs = [spec("x" * prefix_chars, "prefix", "prefix", max_tokens=options.max_output_tokens)]
-                history_chars = 0
-                for _ in range(settings.history_turns):
-                    history_chars += len(label_prompt(96))
+                for turn in range(settings.history_turns):
+                    history_chars = prefix_history_input_chars(turn)
                     if not prefix_admitted(history_chars, options.max_output_tokens, options.context_limit):
                         break
                     specs.append(spec("x" * history_chars, "prefix", "prefix", max_tokens=options.max_output_tokens))
-                    history_chars += 4
             if name == "tools" and has_observations and not (config.tool_checks and config.tool_checks.conversations):
                 from giraffe.models import RequestSpec
                 specs = [RequestSpec(fixture_id=fixture.fixture_id, scenario="tools", check_ids=["tools"],
@@ -1399,7 +1392,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         context_limit = prefix_options["context_limit"]
         output_cap = prefix_options["max_output_tokens"]
         # Include the 32-character nonce, newline, filler/instruction and trial suffix.
-        prefix_chars = len(label_prompt(settings.prefix_chars + 33 + 80)) + len("\nTrial 0000.")
+        prefix_chars = prefix_trial_input_chars(settings.prefix_chars)
         if not prefix_admitted(prefix_chars, output_cap, context_limit):
             add("prefix", 0, "Estimated prefix input plus output/template reserves exceeds context_limit; no prefix requests are admitted.")
             warnings.append(
@@ -1408,8 +1401,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                 "to a smaller prefix-specific allowance, reduce max_output_tokens or prefix.prefix_chars, or set "
                 "test_options.prefix.context_limit to a larger window only if the model supports it.")
         else:
-            prompt_chars = len(label_prompt(96))
-            history = sum(prefix_admitted(prompt_chars * (turn + 1) + 4 * turn, output_cap, context_limit)
+            history = sum(prefix_admitted(prefix_history_input_chars(turn), output_cap, context_limit)
                           for turn in range(settings.history_turns))
             add("prefix", 2 * settings.repeats + history,
                 f"{2 * settings.repeats} shared/independent prefix controls and {history} fixed-history requests admitted by the token estimate.")

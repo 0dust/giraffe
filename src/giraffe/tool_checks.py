@@ -1,24 +1,19 @@
 from __future__ import annotations
 
+from functools import cache
+
 from giraffe.models import RequestRecord, RunConfig, ToolFixture
+
+from . import question_data
+
+
+@cache
+def _default_tool_fixture() -> ToolFixture:
+    return ToolFixture.model_validate(question_data.data("tool.json"))
 
 
 def default_tool_fixture() -> ToolFixture:
-    return ToolFixture(
-        fixture_id="weather",
-        messages=[{"role": "user", "content": "Use get_weather to check the weather in Delhi."}],
-        tools=[{
-            "type": "function",
-            "function": {
-                "name": "get_weather", "description": "Return the weather for a city.",
-                "parameters": {
-                    "type": "object", "properties": {"city": {"type": "string"}},
-                    "required": ["city"], "additionalProperties": False,
-                },
-            },
-        }],
-        expected_calls=[{"name": "get_weather", "arguments": {"city": "Delhi"}}],
-    )
+    return _default_tool_fixture().model_copy(deep=True)
 
 
 def resolved_tool_fixtures(config: RunConfig) -> list[ToolFixture]:

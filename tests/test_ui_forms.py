@@ -1290,6 +1290,8 @@ state.active=null;api=async(path,options)=>({config:JSON.parse(options.body)});a
 
 
 def test_scorer_conversion_sample_and_request_evidence():
+    from giraffe.capabilities import capabilities
+
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute UI behavior")
@@ -1311,9 +1313,10 @@ assert.throws(()=>convertExpectedAnswer('{broken','json','text'),/Fix the JSON r
 const nodes={};
 for(const id of ['example-expected-label','example-rubric-label','example-schema-label','example-expected-hint','dataset-error'])nodes['#'+id]={hidden:false,textContent:''};
 nodes['#dataset-example-form']={elements:{example_scorer:{value:'json'},example_expected:{value:'"Paris"'}}};
-const context={assert,nodes,structuredClone,FormData,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
+const context={assert,nodes,structuredClone,FormData,bootstrap:BOOTSTRAP,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
 await (await loadApp(context)).run(`
 (async()=>{
+state.bootstrap=bootstrap;
 const form=nodes['#dataset-example-form'];
 state.datasetEditor={expectedFormat:'json',scorer:'json'};
 for(const scorer of ['exact','contains','judge']){
@@ -1327,6 +1330,8 @@ form.elements.example_scorer.value='exact';syncExampleScorer();assert.equal(form
 form.elements.example_scorer.value='json';syncExampleScorer();form.elements.example_expected.value='null';
 form.elements.example_scorer.value='exact';syncExampleScorer();assert.equal(form.elements.example_scorer.value,'json');assert.equal(form.elements.example_expected.value,'null');assert.match(nodes['#dataset-error'].textContent,/JSON string reference/);
 let sample;importRequestPack=async(file)=>{sample=JSON.parse(await file.text());assert.equal(file.name,'sample-dataset.json');};applyDataset=()=>{throw Error('sample must wait for explicit application');};await sampleDataset();
+const judged=sample.cases.find(item=>item.scorer==='judge');
+assert.equal(judged.fixture_id,'refund-window');assert.equal(judged.expected,'Refunds are allowed within 30 days with a receipt.');
 const exact=sample.cases.find(item=>item.scorer==='exact');assert.equal(exact.expected,'7');assert.match(exact.messages[0].content,/only the digit/);
 const record={evaluation:{messages:[{role:'user',content:'<question>'}],scorer:'judge',expected:'<Paris>',expected_provided:true,rubric:'No <invention>'}};
 let html=renderEvaluationEvidence(record,{});assert.match(html,/&lt;question&gt;/);assert.match(html,/&lt;Paris&gt;/);assert.match(html,/No &lt;invention&gt;/);assert.match(html,/AI evaluator/);assert(!html.includes('<question>'));
@@ -1356,7 +1361,7 @@ assert.match(renderEvaluationEvidence({fixture_id:'missing'},old),/not saved/);
 })()
 `);
 '''.replace("FORM_PATH", json.dumps((static / "form-config.mjs").as_uri())).replace(
-        "APP_PATH", json.dumps(str(static / "app.js")))
+        "APP_PATH", json.dumps(str(static / "app.js"))).replace("BOOTSTRAP", json.dumps(capabilities()))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr

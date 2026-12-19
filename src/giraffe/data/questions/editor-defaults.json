@@ -1,0 +1,11 @@
+{
+  "multi_user": {
+    "first_turn": "Explain a topic in detail.",
+    "follow_up": "Build on your previous answer."
+  },
+  "sessions": {
+    "first_turn": "Explain a topic relevant to your users in detail.",
+    "second_turn": "Build on your previous answer with a detailed example.",
+    "follow_up": "Build on your previous answer and explain the next step in detail."
+  }
+}

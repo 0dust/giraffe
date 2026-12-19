@@ -8,6 +8,7 @@ from giraffe import reason_codes as rc, states
 from giraffe.client import _ProtocolError, _text, _token_count
 from giraffe.identities import LITELLM_NATIVE_KEY_HEADERS, gateway_identities_only, identity_headers, litellm_key_fingerprint
 from giraffe.models import CheckResult, RequestSpec
+from .probe_questions import probe_messages
 from giraffe.request_outcome import preparation_failure_reason, request_outcome
 
 
@@ -268,7 +269,7 @@ async def execute(run, target, client):
                 break
             spec = RequestSpec(fixture_id="gateway-access-" + case.name,
                 scenario="gateway_access", check_ids=["gateway_access"], identity=case.identity,
-                messages=[{"role": "user", "content": "Reply with OK."}], stream=False,
+                messages=probe_messages("connection"), stream=False,
                 options={"disable_fallbacks": True},
                 max_tokens=settings.max_output_tokens,
                 request_timeout_seconds=settings.request_timeout_seconds,

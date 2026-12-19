@@ -14,9 +14,10 @@ import os
 import re
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from string import ascii_letters, digits
+from types import MappingProxyType
 from typing import Any
 
 from jsonschema import SchemaError, ValidationError
@@ -27,8 +28,11 @@ from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence, RequestRecord,
-                           RequestSpec, ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation,
+                           RequestPackCase, RequestSpec, ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation,
                            finite_tool_json, validated_json_schema)
+from giraffe.question_data import case as question_case
+from giraffe.question_data import data as question_data
+from giraffe.question_data import pack as question_pack
 from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, bounded_json_tree,
                                 bounded_tool_schema)
 
@@ -53,41 +57,68 @@ def deterministic_options(config: RunConfig, options: dict | None = None) -> dic
     return options
 
 
-GENERATION_PASSAGE = (
-    "The small boat crossed the lake early in the morning. The water was calm, "
-    "and the trees along the shore were reflected on its surface. A family watched "
-    "from the wooden pier as the boat approached. They carried a basket of bread, "
-    "apples, and fresh water for their picnic. After tying the boat to the pier, "
-    "the captain helped everyone aboard and checked that each person had a life jacket."
-)
-
-
-def _request(
-    fixture_id: str,
+def _builtin_case(
+    config: RunConfig,
+    source: RequestPackCase,
     scenario: str,
     check_ids: list[str],
-    prompt: str,
     *,
-    scorer: str = "exact",
-    expected: Any = None,
-    max_tokens: int,
-    version: int = 1,
-    **kwargs: Any,
+    max_tokens: int | None = None,
+    expected_metadata: dict[str, Any] | None = None,
+    **settings: Any,
 ) -> RequestSpec:
+    unsupported = source.model_fields_set - {"fixture_id", "messages", "scorer", "expected", "schema_", "options"}
+    if unsupported:
+        raise ValueError(f"Unsupported built-in case fields for {source.fixture_id}: {sorted(unsupported)}")
+    if source.scorer == "none" and "expected" in source.model_fields_set:
+        raise ValueError(f"Unscored built-in case must omit expected: {source.fixture_id}")
+    messages = [message.model_dump() for message in source.messages]
+    options = source.options
+    if source.scorer in {"exact", "contains", "json"}:
+        options = deterministic_options(config, options)
     return RequestSpec(
-        fixture_id=f"{fixture_id}.v{version}",
+        fixture_id=source.fixture_id,
         scenario=scenario,
         check_ids=check_ids,
-        messages=[{"role": "user", "content": prompt}],
-        scorer=scorer,
-        expected=expected,
-        max_tokens=max_tokens,
-        input_chars=len(prompt),
-        **kwargs,
+        messages=messages,
+        scorer=source.scorer,
+        expected=source.expected if expected_metadata is None else expected_metadata,
+        # Only an explicit null needs the presence flag in the built-in contract.
+        expected_provided=source.expected is None and "expected" in source.model_fields_set,
+        schema=source.schema_,
+        max_tokens=config.max_output_tokens if max_tokens is None else max_tokens,
+        stream=config.stream,
+        options=options,
+        input_chars=sum(len(message.content) for message in source.messages),
+        request_timeout_seconds=config.request_timeout_seconds,
+        **settings,
     )
 
 
-def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec:
+_CONTEXT_SIZES = ("short", "long")
+
+
+@functools.cache
+def _context_questions() -> tuple[str, str, str, str, str, Mapping[str, str]]:
+    value = question_data("context.json")
+    fields = {"prefix", "fact", "filler", "suffix", "alternate_suffix", "expected"}
+    if not isinstance(value, dict) or set(value) != fields:
+        raise ValueError("context.json must contain the context fragments and expected labels")
+    prefix, fact, filler, suffix, alternate = (value[key] for key in ("prefix", "fact", "filler", "suffix", "alternate_suffix"))
+    if not all(isinstance(fragment, str) and fragment for fragment in (prefix, fact, filler, suffix, alternate)):
+        raise ValueError("context.json fragments must be non-empty strings")
+    fragments = prefix + fact.replace("{expected}", "", 1) + filler + suffix + alternate
+    if fact.count("{expected}") != 1 or "{" in fragments or "}" in fragments:
+        raise ValueError("context.json fact must contain exactly the {expected} placeholder")
+    labels = value["expected"]
+    ids = {f"context.{size}.{position}.v2" for size in _CONTEXT_SIZES for position in rc.CONTEXT_POSITIONS}
+    if (not isinstance(labels, dict) or set(labels) != ids
+            or any(not isinstance(label, str) or not re.fullmatch(r"[0-9A-F]{6}", label) for label in labels.values())):
+        raise ValueError("context.json must supply a six-character label for each size and position")
+    return prefix, fact, filler, suffix, alternate, MappingProxyType(labels)
+
+
+def _context_request(config: RunConfig, size: str, position: str, *, alternate_suffix: bool = False) -> RequestSpec:
     """Reserve output/template space and bound ASCII input conservatively.
 
     A character budget deliberately avoids claiming an exact token budget. Even
@@ -95,17 +126,17 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
     """
     output_budget = config.max_output_tokens
     character_budget = config.context_limit - output_budget - 32
-    # Keep the expected labels stable across prompt wording revisions.
-    label = hashlib.sha256(f"context-v1-{size}-{position}".encode()).hexdigest()[:6].upper()
-    prefix, suffix = "Notes:\n", "\nReply with the box label only."
-    fact = f"The box label is {label}."
+    fixture_id = f"context.{size}.{position}.v2"
+    prefix, fact_template, filler_text, suffix, alternate, labels = _context_questions()
+    label = labels[fixture_id]
+    fact = fact_template.replace("{expected}", label)
     minimum = len(prefix + fact + suffix)
     minimum_filler = min(2, max(0, character_budget - minimum) // _CONTEXT_POSITION_SEPARATION) * _CONTEXT_POSITION_SEPARATION
     desired = character_budget if size == "long" else max(minimum + minimum_filler, character_budget // 3)
     filler_chars = max(0, desired - minimum)
     positions = (["beginning", "middle", "end"] if filler_chars >= 2 * _CONTEXT_POSITION_SEPARATION
                  else ["beginning", "end"] if filler_chars >= _CONTEXT_POSITION_SEPARATION else ["beginning"])
-    filler = (" The box is gray." * (filler_chars // 17 + 1))[:filler_chars]
+    filler = (filler_text * (filler_chars // len(filler_text) + 1))[:filler_chars]
     insertion = {"beginning": 0, "middle": len(filler) // 2, "end": len(filler)}[position]
     # Whitespace around the injected fact prevents joining it to a filler word.
     body = filler[:insertion] + fact + filler[insertion:]
@@ -114,14 +145,19 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
     after = insertion + len(fact)
     if after < len(body) and not body[after].isspace():
         body = body[:after] + " " + body[after + 1 :]
-    return _request(
-        f"context.{size}.{position}",
-        "context",
-        ["context", "serving"],
-        prefix + body + suffix,
+    # Tokenizer calibration can retry a gap with the alternate closing after sizing.
+    prompt = prefix + body + (alternate if alternate_suffix else suffix)
+    return RequestSpec(
+        fixture_id=fixture_id,
+        scenario="context",
+        check_ids=["context", "serving"],
+        messages=[{"role": "user", "content": prompt}],
+        scorer="exact",
         expected=label,
-        max_tokens=output_budget, request_timeout_seconds=config.request_timeout_seconds,
-        stream=config.stream, version=2,
+        max_tokens=output_budget,
+        request_timeout_seconds=config.request_timeout_seconds,
+        stream=config.stream,
+        input_chars=len(prompt),
         context_position=position,
         workload={"position_coverage": {"positions": positions, "reduced": len(positions) < 3,
                                         "minimum_separation_chars": _CONTEXT_POSITION_SEPARATION}},
@@ -129,36 +165,75 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
 
 
 def short_fixtures(config: RunConfig) -> list[RequestSpec]:
-    settings = dict(max_tokens=config.max_output_tokens,
-                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream,
-                    options=deterministic_options(config))
-    return [
-        _request(
-            "short.code", "short", ["serving", "first_output", "generation"],
-            "The box label is K7P4. Reply with the box label only.", expected="K7P4",
-            version=2, **settings,
-        ),
-        _request(
-            "short.copy", "short", ["serving", "first_output", "generation"],
-            "Copy exactly, with no extra text:\n"
-            "The blue box holds seven red cards. The label on each card is K7P4.",
-            expected="The blue box holds seven red cards. The label on each card is K7P4.",
-            version=2, **settings,
-        ),
-    ]
+    return [_builtin_case(config, source, "short", ["serving", "first_output", "generation"])
+            for source in question_pack("short.json").cases]
 
 
 def generation_fixtures(config: RunConfig) -> list[RequestSpec]:
-    settings = dict(max_tokens=config.max_output_tokens,
-                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream)
-    return [
-        _request(
-            "generation.copy", "generation", ["generation", "serving"],
-            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
-            scorer="none", expected={"purpose": "observe sustained answer generation"},
-            **settings,
-        ),
+    source = question_case("copy.json", "sustained.copy.v3")
+    sustained = _builtin_case(config, source, "generation", ["generation", "serving"])
+    return [sustained.model_copy(update={
+        "fixture_id": "generation.copy.v1",
+        "scorer": "none",
+        "expected": {"purpose": "observe sustained answer generation"},
+        "expected_provided": False,
+        "options": source.options,
+    })]
+
+
+def _stop_control(config: RunConfig, stop: RequestSpec) -> RequestSpec:
+    if len(stop.messages) != 1:
+        raise ValueError("Built-in stop case must contain one copy instruction")
+    _, separator, text = stop.messages[0]["content"].partition(": ")
+    stops = stop.options.get("stop")
+    if not separator or not isinstance(stops, list) or len(stops) != 1 or not isinstance(stops[0], str) or not stops[0]:
+        raise ValueError("Built-in stop case must contain copy text and one stop sequence")
+    answer, marker, _ = text.partition(stops[0])
+    if not marker or answer.strip() != stop.expected:
+        raise ValueError("Built-in stop case copy text must contain the expected answer before the stop sequence")
+    control = stop.model_copy(deep=True)
+    return control.model_copy(update={
+        "fixture_id": "limits.stop_control.v1",
+        "scenario": "stop_control",
+        "scorer": "none",
+        "expected": {"text": text},
+        "expected_provided": False,
+        "options": deterministic_options(config, control.options | {"stop": None}),
+    })
+
+
+def _limit_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
+    number_source = question_case("limits.json", "limits.output_cap.v1")
+    stop_source = question_case("limits.json", "limits.stop.v1")
+    if number_source.scorer != "none" or stop_source.scorer != "exact":
+        raise ValueError("Built-in limit cases require an unscored output cap and an exact stop case")
+    cap = min(8, config.max_output_tokens)
+    disconnect_after_ms = 100
+    stop = _builtin_case(config, stop_source, "limits", ["cancellation"])
+    limits = [
+        _builtin_case(config, number_source, "limits", ["cancellation"],
+                      expected_metadata={"maximum_output_tokens": cap}, max_tokens=cap),
+        stop,
+        _builtin_case(config, number_source.model_copy(deep=True, update={"fixture_id": "limits.client_cancel.v1"}),
+                      "client_cancel", ["cancellation"], cancel_after_ms=disconnect_after_ms,
+                      expected_metadata={"client_disconnect_after_ms": disconnect_after_ms}),
     ]
+    fixtures = {"limits": limits}
+    if "cancellation" in config.checks:
+        limits.append(_stop_control(config, stop))
+        if any_server_probes(config):
+            chunks = config.effective_check("cancellation")["cancel_after_chunks"]
+            backend = question_case("limits.json", "limits.backend_cancel.v1")
+            followup = question_case("limits.json", "limits.backend_cancel.followup.v1")
+            if backend.scorer != "none" or followup.scorer != "none":
+                raise ValueError("Built-in backend cancellation cases must be unscored")
+            backend.options = deterministic_options(config, backend.options)
+            followup.options = deterministic_options(config, followup.options)
+            fixtures["backend_cancellation"] = [
+                _builtin_case(config, backend, "backend_cancel", ["cancellation"], cancel_after_chunks=chunks),
+                _builtin_case(config, followup, "backend_cancel_followup", ["cancellation"]),
+            ]
+    return fixtures
 
 
 def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
@@ -171,119 +246,33 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
     by the runner. Exact scorers intentionally reject explanatory extra text.
     Identifiers are box labels so prompts do not imply access credentials.
     """
-    def request(*args, max_tokens=None, **kwargs):
-        # The caller has already resolved suite/check settings. Only fixtures
-        # testing a specific cap supply their own budget.
-        return _request(*args, max_tokens=config.max_output_tokens if max_tokens is None else max_tokens,
-                        request_timeout_seconds=config.request_timeout_seconds, **kwargs)
-
-    short = short_fixtures(config)
-    context = [
-        _context_request(config, size, position)
-        for size in ("short", "long")
-        for position in ("beginning", "middle", "end")
-    ]
+    context = [_context_request(config, size, position)
+               for size in _CONTEXT_SIZES for position in rc.CONTEXT_POSITIONS]
     context = [spec for spec in context if spec.context_position in spec.workload["position_coverage"]["positions"]]
+    for spec in context:
+        spec.options = deterministic_options(config)
     long = [
         next((spec for spec in context if spec.fixture_id == "context.long.middle.v2"), context[-1]).model_copy(update={
             "fixture_id": "long.prefill.v2",
             "scenario": "long",
             "check_ids": ["serving"],
-        })
+        }, deep=True)
     ]
-    correctness = [
-        request(
-            "correctness.extraction", "correctness", ["correctness", "serving"],
-            "Name: Mira. Box label: T8R2. Color: blue. Return the box label only.",
-            expected="T8R2", version=2,
-        ),
-        request(
-            "correctness.arithmetic", "correctness", ["correctness", "serving"],
-            "A box has 17 cards. Add 8 cards. How many cards? Return only the number.",
-            expected="25",
-        ),
-        request(
-            "correctness.classification", "correctness", ["correctness", "serving"],
-            "Rule: dax means A; mip means B. Label mip. Reply with A or B only.", expected="B",
-        ),
-    ]
-    json_fixtures: list[RequestSpec] = []
-    if config.structured_json:
-        expected = {"label": "J6Q2", "count": 3, "ready": True}
-        schema = {
-            "type": "object",
-            "properties": {
-                "label": {"type": "string", "enum": ["J6Q2"]},
-                "count": {"type": "integer", "enum": [3]},
-                "ready": {"type": "boolean"},
-            },
-            "required": ["label", "count", "ready"],
-            "additionalProperties": False,
-        }
-        json_fixtures.append(request(
-            "json.record", "json", ["json", "serving"],
-            "Convert this box record to JSON.\nlabel: J6Q2\ncount: 3\nready: true\n"
-            "Output only the JSON object, with no explanation or markdown.",
-            scorer="json", expected=expected, schema=schema, version=2,
-        ))
-    cap = min(8, config.max_output_tokens)
-    limits = [
-        request(
-            "limits.output_cap", "limits", ["cancellation"],
-            "Write the numbers from 1 to 100 separated by spaces. No other text.",
-            scorer="none", expected={"maximum_output_tokens": cap}, max_tokens=cap,
-        ),
-        request(
-            "limits.stop", "limits", ["cancellation"],
-            "Copy exactly, with no extra text: blue [END] green",
-            expected="blue", options={"stop": ["[END]"]},
-        ),
-        request(
-            "limits.client_cancel", "client_cancel", ["cancellation"],
-            "Write the numbers from 1 to 100 separated by spaces. No other text.",
-            scorer="none", expected={"client_disconnect_after_ms": 100},
-            max_tokens=config.max_output_tokens, cancel_after_ms=100,
-        ),
-    ]
-    sustained = [
-        request(
-            "sustained.copy", "sustained", ["recovery", "serving"],
-            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
-            expected=GENERATION_PASSAGE, max_tokens=config.max_output_tokens, version=3,
-        ),
-    ]
-    generation = generation_fixtures(config)
+    correctness = [_builtin_case(config, source, "correctness", ["correctness", "serving"])
+                   for source in question_pack("correctness.json").cases]
+    json_fixtures = ([_builtin_case(config, source, "json", ["json", "serving"])
+                      for source in question_pack("structured-json.json").cases] if config.structured_json else [])
+    limit_groups = _limit_fixtures(config)
+    sustained = [_builtin_case(config, source, "sustained", ["recovery", "serving"])
+                 for source in question_pack("copy.json").cases]
     fixtures = {
-        "short": short, "long": long, "context": context, "correctness": correctness,
-        "json": json_fixtures, "limits": limits, "sustained": sustained, "generation": generation,
+        "short": short_fixtures(config), "long": long, "context": context, "correctness": correctness,
+        "json": json_fixtures, "limits": limit_groups.pop("limits"), "sustained": sustained,
+        "generation": generation_fixtures(config), **limit_groups,
     }
-    if "cancellation" in config.checks:
-        fixtures["limits"].append(request(
-            "limits.stop_control", "stop_control", ["cancellation"],
-            "Copy exactly, with no extra text: blue [END] green",
-            scorer="none", expected={"text": "blue [END] green"},
-            options=deterministic_options(config, {"stop": None}),
-        ))
-    if "cancellation" in config.checks and any_server_probes(config):
-        chunks = config.effective_check("cancellation")["cancel_after_chunks"]
-        fixtures["backend_cancellation"] = [
-            request(
-                "limits.backend_cancel", "backend_cancel", ["cancellation"],
-                "Write the numbers from 1 to 100, one per line.", scorer="none",
-                options=deterministic_options(config), cancel_after_chunks=chunks,
-            ),
-            request(
-                "limits.backend_cancel.followup", "backend_cancel_followup", ["cancellation"],
-                "Reply with just OK.", scorer="none", options=deterministic_options(config),
-            ),
-        ]
-    for key, group in fixtures.items():
-        if key in {"short", "generation"}:
-            continue
-        for spec in group:
-            if spec.scorer in {"exact", "contains", "json"}:
-                spec.options = deterministic_options(config, spec.options)
-            spec.stream = config.stream
+    for name, group in fixtures.items():
+        if len(group) != len({spec.fixture_id for spec in group}):
+            raise ValueError(f"Duplicate fixture IDs in the built-in {name} group")
     return fixtures
 
 
@@ -294,29 +283,13 @@ def traffic_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
     Repeated fixtures intentionally exercise a reproducible canary workload;
     production cache locality and workload coverage must be assessed separately.
     """
-    prefix = "Notes:\nThe box label is L8N2.\n"
-    suffix = "\nReply with the box label only."
-    filler_size = max(0, 4096 - len(prefix + suffix))
-    filler = ("The box is gray. " * (filler_size // 17 + 1))[:filler_size]
-    word_bank = "blue red green yellow orange silver violet brown white black".split()
-    answer = " ".join(word_bank[index % len(word_bank)]
-                      for index in range(32))
-    groups = {
-        "short": builtin_fixtures(config)["short"],
-        "long_input": [_request("traffic.long_input", "sustained", ["recovery"],
-                                prefix + filler + suffix, expected="L8N2",
-                                max_tokens=config.max_output_tokens,
-                                request_timeout_seconds=config.request_timeout_seconds)],
-        "long_output": [_request("traffic.long_output", "sustained", ["recovery"],
-                                 "Copy exactly, with no extra text:\n" + answer,
-                                 expected=answer, max_tokens=config.max_output_tokens,
-                                 request_timeout_seconds=config.request_timeout_seconds)],
+    return {
+        "short": short_fixtures(config),
+        "long_input": [_builtin_case(config, question_case("traffic.json", "traffic.long_input.v1"),
+                                     "sustained", ["recovery"])],
+        "long_output": [_builtin_case(config, question_case("traffic.json", "traffic.long_output.v1"),
+                                      "sustained", ["recovery"])],
     }
-    for specs in groups.values():
-        for spec in specs:
-            spec.options = deterministic_options(config, spec.options)
-            spec.stream = config.stream
-    return groups
 
 
 def _normalized(text: str) -> str:

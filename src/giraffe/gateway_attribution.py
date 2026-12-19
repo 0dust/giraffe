@@ -16,6 +16,7 @@ from .gateway_json import parse_gateway_json
 from .identities import (credential_headers, gateway_identities_only, identity_headers,
                          identity_scope, litellm_key_fingerprint)
 from .models import CheckResult, RequestSpec
+from .probe_questions import probe_messages
 
 
 CHECK = "gateway_attribution"
@@ -382,7 +383,7 @@ async def _execute(run, target, client, *, deferred=False):
                 if not run.allowed(target.name, gateway_probe=True):
                     break
                 spec = RequestSpec(fixture_id="gateway_attribution.v1", scenario=CHECK, check_ids=[CHECK],
-                    identity=alias, messages=[{"role": "user", "content": "Reply with OK."}],
+                    identity=alias, messages=probe_messages("connection"),
                     max_tokens=min(16, run.config.max_output_tokens),
                     options={"stream_options": {"include_usage": True}} if run.config.stream else {},
                     workload={"gateway_run": marker})

@@ -17,6 +17,7 @@ from giraffe.models import (
 )
 from giraffe.caps import (MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
                           MAX_TOOL_CONFIG_BYTES, MAX_LIVE_REQUESTS, MAX_SESSION_TURN_CHARS)
+from giraffe.question_data import data, pack
 from giraffe.request_pack import INPUT_RETENTION_NOTICE, pack_settings
 
 CHECK_DESCRIPTIONS = {
@@ -158,6 +159,16 @@ def configuration_limits(schema: dict) -> dict:
     return limits
 
 
+def _sample_question_rows() -> list[dict[str, str]]:
+    rows = []
+    for case in pack("sample-questions.json").cases:
+        if (case.scorer != "exact" or len(case.messages) != 1 or case.messages[0].role != "user"
+                or case.model_fields_set != {"fixture_id", "messages", "scorer", "expected"}):
+            raise ValueError("downloadable question samples must be single user messages with exact answers")
+        rows.append({"question": case.messages[0].content, "answer": case.expected})
+    return rows
+
+
 def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = False) -> dict:
     """Describe real model fields; semantic constraints are checked by validate."""
     configured = config or RunConfig(targets=[{
@@ -168,6 +179,7 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
     defaults.pop("targets")  # Targets are required inputs, never discovered credentials.
     questions = builtin_fixtures(configured.model_copy(update={"context_limit": 128}))["correctness"]
     example = questions[0]
+    editor = data("editor-defaults.json")
     schema = RunConfig.model_json_schema()
     limits = configuration_limits(schema)
     return {
@@ -224,7 +236,13 @@ def capabilities(config: RunConfig | None = None, *, restart_allowed: bool = Fal
         "judging": {"schema": JudgingConfig.model_json_schema(),
                     "defaults": JudgingConfig().model_dump(mode="json"),
                     "prompt_version": JUDGE_PROMPT_VERSION, "voting_rule": JUDGE_VOTING_RULE},
+        "editor_defaults": {
+            "multi_user": {key: editor["multi_user"][key] for key in ("first_turn", "follow_up")},
+            "sessions": {key: editor["sessions"][key] for key in ("first_turn", "second_turn", "follow_up")},
+        },
         "datasets": {
+            "sample_questions": _sample_question_rows(),
+            "sample_pack": pack("sample-pack.json").model_dump(mode="json", exclude_unset=True),
             "preview_api": "POST /api/datasets/preview",
             "preview_fields": ["text", "format", "input_field", "expected_field", "scorer"],
             "import_cli": f"giraffe import-dataset --file FILE [--input-field FIELD --expected-field FIELD --scorer {'|'.join(DATASET_SCORERS)}]",

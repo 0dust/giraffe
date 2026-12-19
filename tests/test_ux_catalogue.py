@@ -209,8 +209,12 @@ assert.equal(taskNodes['custom-1'].open,true);assert.equal(focused,'custom-1');a
 assert.equal(JSON.stringify(state.config.sessions.workloads.slice(0,-1)),original);
 editSessionWorkload('add-session-workload');assert.equal(taskNodes['custom-2'].open,true);
 const index=state.config.sessions.workloads.findIndex(item=>item.name==='custom-1');
+const starter=['Explain a topic relevant to your users in detail.','Build on your previous answer with a detailed example.'];
+assert.equal(JSON.stringify(state.config.sessions.workloads[index].turns),JSON.stringify(starter));
 editSessionWorkload('add-session-turn',index);
-assert.equal(state.config.sessions.workloads[index].turns.length,3);
+const expected=[...starter,'Build on your previous answer and explain the next step in detail.'];
+assert.equal(JSON.stringify(state.config.sessions.workloads[index].turns),JSON.stringify(expected));
+assert.equal(JSON.stringify(state.config.sessions.workloads.at(-1).turns),JSON.stringify(starter));
 assert.equal(advanced.open,true);assert.equal(taskNodes['custom-1'].open,true);
 editSessionWorkload('remove-session-turn',index);
 assert.equal(state.config.sessions.workloads[index].turns.length,2);
