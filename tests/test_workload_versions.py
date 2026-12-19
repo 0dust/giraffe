@@ -640,3 +640,165 @@ def test_multi_user_guard_covers_offer_offsets(monkeypatch):
 
     monkeypatch.setattr(multi_user, "_offer_plan", changed)
     assert fixture_hash(_multi_user()) != before
+
+
+def _fixture_content(specs):
+    fields = {
+        "fixture_id", "scenario", "check_ids", "messages", "scorer", "expected", "expected_provided",
+        "schema_", "max_tokens", "stream", "options", "cancel_after_ms", "cancel_after_chunks",
+        "context_position", "input_chars", "request_timeout_seconds", "requested_input_tokens", "workload",
+    }
+    return [spec.model_dump(mode="json", include=fields) for spec in specs]
+
+
+def _builtin_fixture_cases():
+    from giraffe.fixtures import traffic_fixtures
+
+    default = _config(checks=["serving"])
+    cancellation = RunConfig(
+        targets=[{"name": "service", "url": "http://localhost:8000/v1", "model": "test",
+                  "metrics_profile": "sglang"}],
+        checks=["context", "correctness", "json", "cancellation"], structured_json=True,
+        context_limit=153, max_output_tokens=6, request_timeout_seconds=7,
+        request_options={"temperature": .25},
+        test_options={"cancellation": {"trace_file": "/server/traces.jsonl", "cancel_after_chunks": 7}},
+    )
+    tight = _config(checks=["context"], context_limit=128, max_output_tokens=40, stream=False)
+    yield from ((f"default/{group}", specs) for group, specs in builtin_fixtures(default).items())
+    yield from ((f"overrides/{group}", specs) for group, specs in builtin_fixtures(cancellation).items())
+    yield "tight/context", builtin_fixtures(tight)["context"]
+    yield "tight/long", builtin_fixtures(tight)["long"]
+    yield from ((f"traffic/{group}", specs) for group, specs in traffic_fixtures(cancellation).items())
+
+
+# Captured from ea7c995e before moving the questions to package resources.
+# Sorted object keys ignore JSON formatting. Request and message arrays retain their order.
+BUILTIN_CONTENT = {
+    "default/short": "c43867fe7bcd051f20cf3a7525f3bb8c8dadc093e43c3ef58e0ea6dcbf734d18",
+    "default/long": "2ec24de092ae4a82f76c5b58cd330aa5425fbe1aa08365799cd06e61ce33eb89",
+    "default/context": "5ca0fcf3289235d0d402b0f0647987a6971da69c288e4a83f02bb66fb961d8f4",
+    "default/correctness": "0adef080e5a44fc25c11bbaf4e794e5839e5f7cf3368b740a9b642e2684a5dbe",
+    "default/json": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+    "default/limits": "1ff3bab336a26a69a4dc9cc75be278c5a323c0c61a6b8c9415b7f80a4d157173",
+    "default/sustained": "6a5f70cff0bf3f1cffa0d40a9c960fc929ca685bc2f29b280718571aa6beb921",
+    "default/generation": "bee362e2dc8af65f6beeb7423424b116bfd1737a3e57df64daf593d6fca021e1",
+    "overrides/short": "a2b5a94d24446e4c5596d9f72a8b5f3985d9ce898667c1a306b0bcb244d3d560",
+    "overrides/long": "d8dc01e6f91fcafc0d8e246ec2c0ebb28ae906ba152afa15a90388f2ac6c5295",
+    "overrides/context": "93659c0035f26fd027f3613ada3120d53cc4163916a97f2e748ea55781e08908",
+    "overrides/correctness": "aac298504622e9c1efd533d05f0495f6cd9109a2bb815700382efb18f148677b",
+    "overrides/json": "0a80fb03b9a1bbf8290ed18d36eace05409827acc1526a558ff3211c165338ce",
+    "overrides/limits": "8fb5bac2520b1095bc12d2565f667059d074afc09d8c91a3430b1ded2cd4eaa8",
+    "overrides/sustained": "9616d665271cfae52bf8259900368da44afcd4284f19c7a847eee3f4b7fbc35d",
+    "overrides/generation": "bae1bf504870c881aafde46c5dd70d9aaaf8d7726ea765e8c97d651d76f60ed7",
+    "overrides/backend_cancellation": "35a3c2b161de31e5c198b76a9dd389c3b79b05dbf19f721081f03036d68f4c18",
+    "tight/context": "a9c2c86d97ffe9d305f8e04dc0bb384374b8329ca5b80466b80efedfc07fa5b4",
+    "tight/long": "11a7024de2297dc389611177cd897a1eeecac44381d01acfd43e52f100e0c11e",
+    "traffic/short": "a2b5a94d24446e4c5596d9f72a8b5f3985d9ce898667c1a306b0bcb244d3d560",
+    "traffic/long_input": "ce9f3d515a3a501ba3224af32a140b357b2fbaad3910d62647c088417e2bf511",
+    "traffic/long_output": "437c04127f77b89a9f9cea1096c172328959f9a3982b6b604e90dd36b0d7938f",
+}
+
+
+def test_builtin_fixture_content_is_preserved():
+    actual = {label: fixture_hash(_fixture_content(specs)) for label, specs in _builtin_fixture_cases()}
+    assert actual == BUILTIN_CONTENT
+
+
+@pytest.mark.parametrize("edit", ["formatting", "prompt", "expected", "order"])
+def test_builtin_content_guard_distinguishes_json_formatting_from_case_edits(monkeypatch, edit):
+    from giraffe import question_data
+
+    name = "correctness.json"
+    original_text = question_data.text
+    pack = json.loads(original_text(name))
+    first = pack["cases"][0]
+    if edit == "prompt":
+        message = first["messages"][0]
+        message["content"] = "X" + message["content"][1:]
+    elif edit == "expected":
+        first["expected"] = "X" + first["expected"][1:]
+    elif edit == "order":
+        pack["cases"].reverse()
+    edited = json.dumps(pack, indent=4, sort_keys=True)
+    assert edited != original_text(name)
+
+    monkeypatch.setattr(question_data, "text", lambda resource: edited if resource == name else original_text(resource))
+    question_data._pack.cache_clear()
+    try:
+        specs = builtin_fixtures(_config(checks=["correctness"]))["correctness"]
+    finally:
+        question_data._pack.cache_clear()
+    matches_baseline = fixture_hash(_fixture_content(specs)) == BUILTIN_CONTENT["default/correctness"]
+    assert matches_baseline is (edit == "formatting")
+
+
+@pytest.mark.realtime(reason="Context sizing uses the bundled tokenizer worker and its real timeout")
+@pytest.mark.parametrize("request_options", [{}, {"temperature": .25}])
+async def test_prepared_context_preserves_fallback_messages_and_sampling(request_options):
+    from giraffe.context_workload import prepare_context_fixtures
+    from tests.test_local_tokenizer import _context_run
+
+    config, run = _context_run(2048, 409)
+    config.request_options = request_options
+    specs = await prepare_context_fixtures(run, config.targets[0], config, builtin_fixtures(config)["context"])
+    assert any("prompt_variant" in spec.workload for spec in specs)
+    assert fixture_hash(_fixture_content(specs)) == "7fde0b92d87858e88a37d7ccd502ddb8eecddcc1074663349bb18be15ec3f7a4"
+
+
+def test_mixed_builtin_requests_and_report_identity_are_preserved(monkeypatch, local_tokenizer):
+    from giraffe.correctness_history import fixture_keys
+    from giraffe.planning import count_plan
+    from tests.test_runner import FakeClient
+    from tests.virtual_clock import run_virtual
+
+    class RecordingClient(FakeClient):
+        calls = []
+        closed = []
+        scenarios = []
+
+        async def execute(self, spec, **kwargs):
+            self.calls.append(spec.model_copy(deep=True))
+            record = await super().execute(spec, **kwargs)
+            if spec.fixture_id == "correctness.arithmetic.v1":
+                record.output = "24"
+            return record
+
+    monkeypatch.setattr(runner, "LLMClient", RecordingClient)
+    config = _config(checks=["access", "serving", "first_output", "generation", "correctness", "json"],
+                     structured_json=True, samples=2, request_options={"temperature": .25},
+                     test_options={"access": {"request_timeout_seconds": 2},
+                                   "serving": {"max_output_tokens": 80, "request_timeout_seconds": 7},
+                                   "generation": {"samples": 3}})
+    preview = count_plan(config)
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    record_positions = {record.id: index for index, record in enumerate(report.requests)}
+    assert [(row["id"], row["requests_per_target"]) for row in preview["rows"]] == [
+        ("initial", 1), ("warm", 2), ("access", 0), ("serving", 0), ("first_output", 0),
+        ("generation", 3), ("correctness", 3), ("json", 2),
+    ]
+    assert fixture_hash(_fixture_content(RecordingClient.calls)) == (
+        "d0a6d136489209f5f87705faef379cbd8a0de3a67b28b6d345b3babdd8096cff"
+    )
+    records = [(record.fixture_id, record.scenario, record.check_ids, record.status, record.score)
+               for record in report.requests]
+    assert fixture_hash(records) == "39384d28754ff53f719de5b64b78eb042e2c0ec90f09ffa2c654bafceeb2381a"
+    assert [
+        (check.id, check.status, [reason.code for reason in check.reasons],
+         [record_positions[evidence_id] for evidence_id in check.evidence_ids])
+        for check in report.checks if check.id in config.checks
+    ] == [
+        ("access", "pass", [], list(range(11))),
+        ("serving", "pass", [], list(range(11))),
+        ("first_output", "pass", [], [1, 2, 3, 4, 5]),
+        ("generation", "inconclusive", ["too_few_samples"], [3, 4, 5]),
+        ("correctness", "fail", ["correctness_below_limit"], [6, 7, 8]),
+        ("json", "pass", [], [9, 10]),
+    ]
+    assert report.manifest["fixture_pack"] == {
+        "version": "0.3.0",
+        "custom": None,
+        "custom_sha256": None,
+        "builtin_sha256": "82912230151f056cbbaa085d38dcbe7ce4a08eec3a21827adf0c616693495082",
+        "workload_fixture_sha256": "2d50082e29c15a042c46906d824ece85213369e6846e7d2e9eb0e00db19452b1",
+    }
+    assert fixture_hash(fixture_keys(config)) == "af28bf1fb807261f4c087807bd6fb03dd3661bd7ef96b7fd6de64c96530ec335"

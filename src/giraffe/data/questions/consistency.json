@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "consistency.copy.0.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy the following text exactly, with no extra text:\nAt sunrise, Mira opened the garden gate and placed a blue notebook beside the fountain. A small brown bird landed on the fence while her neighbor carried fresh bread across the square. By noon, the clouds had cleared, and three children were drawing a map beneath the old oak tree. Before leaving, she watered the roses, closed the wooden shutters, and left a note for the evening caretaker."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "At sunrise, Mira opened the garden gate and placed a blue notebook beside the fountain. A small brown bird landed on the fence while her neighbor carried fresh bread across the square. By noon, the clouds had cleared, and three children were drawing a map beneath the old oak tree. Before leaving, she watered the roses, closed the wooden shutters, and left a note for the evening caretaker."
+    },
+    {
+      "fixture_id": "consistency.copy.1.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy the following text exactly, with no extra text:\nThe museum keeper found a brass key inside an empty ceramic bowl. Outside, a bicycle rested against the stone wall beside a basket of oranges. Later that afternoon, a visitor returned a borrowed book with a pressed fern between its pages."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "The museum keeper found a brass key inside an empty ceramic bowl. Outside, a bicycle rested against the stone wall beside a basket of oranges. Later that afternoon, a visitor returned a borrowed book with a pressed fern between its pages."
+    },
+    {
+      "fixture_id": "consistency.copy.2.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy the following text exactly, with no extra text:\nOn Tuesday, the harbor bell rang just before the first ferry arrived. An engineer checked the red signal lamp while a baker delivered six warm rolls to the ticket office. As the rain stopped, a traveler unfolded a green umbrella and walked toward the eastern pier."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "On Tuesday, the harbor bell rang just before the first ferry arrived. An engineer checked the red signal lamp while a baker delivered six warm rolls to the ticket office. As the rain stopped, a traveler unfolded a green umbrella and walked toward the eastern pier."
+    }
+  ]
+}

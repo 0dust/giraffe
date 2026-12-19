@@ -266,7 +266,8 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
             label = f"{size}/{input_label}/{position}"
             if row["scored"] > row["correct"]:
                 # The verdict counts the whole group. Repeats can differ in observed prompt length.
-                near_failures = [r for r in samples if r.score is False and near_limit_input(r)]
+                failures = [r for r in samples if r.score is False]
+                near_failures = [r for r in failures if near_limit_input(r)]
                 if near_failures:
                     kinds = dict.fromkeys(miss_kind(r) for r in near_failures)
                     near_missed.append((f"{label} ({', '.join(kinds)})", position))
@@ -274,7 +275,7 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
                         example = next((r for r in near_failures if has_answer_mismatch_detail(r)), None)
                         if example is not None:
                             miss_example = {"request_id": example.id, "label": label}
-                else:
+                if len(near_failures) < len(failures):
                     other_group_misses.append((label, position))
             if (not samples or row["scored"] < len(samples) or any(not near_limit_input(r) for r in samples)):
                 near_unverified.append((label, position))
@@ -297,15 +298,17 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
                          min_correctness=limits.min_correctness)]
     elif near_missed or other_group_misses:
         if miss_example is not None:
+            if len(near_missed) == 1:
+                miss_example.pop("label")
             metrics["near_limit_miss_example"] = miss_example
         summaries = []
         if near_missed:
             labels = ", ".join(label for label, _ in near_missed)
-            summaries.append(f"Near-limit recall missed the fact at position(s): {labels}.")
+            summaries.append(f"Near-limit exact answer failed at position(s): {labels}.")
         if other_group_misses:
             labels = ", ".join(label for label, _ in other_group_misses)
-            summaries.append(f"Recall missed in a near-limit size group at {labels}. "
-                             "The missed prompts were below the 80% input threshold or had no reported token count.")
+            summaries.append(f"The model missed the exact answer in a near-limit size group at {labels} on prompts "
+                             "below the 80% input threshold or without a reported token count.")
         status, summary, why = ("fail", " ".join(summaries),
                                 [rc.reason("near_limit_recall_missed",
                                            positions=_recall_positions(near_missed + other_group_misses))])

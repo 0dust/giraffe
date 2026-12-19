@@ -1978,9 +1978,10 @@ def _verdict_summary(check, config, records, budget, engine=None):
             from .fixtures import excerpt_lines, forbidden_message, record_answer_difference
             # A forbidden-text failure never compared the expected answer, so it has no diff to show.
             difference = (" " + forbidden_message(mismatch) if mismatch.forbidden_matches else
-                          record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected)[0])
-            if near_limit_miss and difference:
-                difference = f" Example from {example['label']}." + difference
+                          record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected,
+                                                   include_exact_summary=not near_limit_miss)[0])
+            if difference and config.retention != "none" and (label := example.get("label")):
+                difference = f" Example from {label}." + difference
             if check.detail is not None:
                 check.detail = (check.detail + "\n" + excerpt_lines(difference)).strip()
             else:

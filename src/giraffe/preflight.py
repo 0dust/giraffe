@@ -19,6 +19,7 @@ from .caps import (
 )
 from giraffe.client import LLMClient, _headers, models_url
 from giraffe.models import Deployment, Model, RequestSpec, RunConfig, Target
+from .probe_questions import probe_messages
 
 
 logger = logging.getLogger(__name__)
@@ -296,7 +297,7 @@ async def _check_target(target: Target, config: RunConfig, *,
                 client.on_sent = on_sent
                 record = await client.execute(RequestSpec(
                     fixture_id="connection", scenario="connection", check_ids=["access"],
-                    messages=[{"role": "user", "content": "Reply with OK."}],
+                    messages=probe_messages("connection"),
                     max_tokens=32, stream=False,
                 ))
                 if record.status == "cancelled":

@@ -31,40 +31,45 @@ def test_miss_kinds_name_refusal_early_stop_cap_and_wrong_answer():
     assert miss_kind(record("e", "f", LIST + "blue red")) == "kept going past the expected answer"
 
 
-def scored_context_recall(output):
+def scored_context_recall(output, expected="CC17C4"):
     spec = RequestSpec(fixture_id="context.long.beginning.v2", scenario="context", check_ids=["context"],
-                       messages=[{"role": "user", "content": "The box label is CC17C4. Reply with the box label only."}],
-                       scorer="exact", expected="CC17C4")
+                       messages=[{"role": "user", "content": f"The box label is {expected}. Reply with the box label only."}],
+                       scorer="exact", expected=expected)
     return score_response(spec, record("a", spec.fixture_id, output, scenario=spec.scenario,
                                        check_ids=spec.check_ids, expected=spec.expected))
 
 
 @pytest.mark.parametrize(("output", "kind"), [
-    ("1. CC17C4", "format failure: right value with extra text"),
-    ("CC17C4. extra", "format failure: right value with extra text"),
-    ("CC17C4. extra words", "format failure: right value with extra text"),
-    ("CC17C4 additional comments", "format failure: right value with extra text"),
-    ("CC17C4. Thank you.", "format failure: right value with extra text"),
-    ("CC17C4. 3 boxes were stacked.", "format failure: right value with extra text"),
-    ("CC17C4. That is the box label.", "format failure: right value with extra text"),
-    ("CC17C4. This came from box A3.", "format failure: right value with extra text"),
-    ("CC17C4. The box is gray, not blue.", "format failure: right value with extra text"),
-    ("CC17C4. The box is gray. It is not blue.", "format failure: right value with extra text"),
-    ("CC17C4. The box was stored for a decade.", "format failure: right value with extra text"),
-    ("CC17C4. A3 is where I found the box.", "format failure: right value with extra text"),
-    ("CC17C4\nThe box is gray.", "format failure: right value with extra text"),
-    ("CC17C4 (from paragraph 3)", "format failure: right value with extra text"),
-    ("The box label is CC17C4.", "format failure: right value with extra text"),
-    ("The answer is CC17C4.", "format failure: right value with extra text"),
-    ("The label is\nCC17C4", "format failure: right value with extra text"),
-    ("cc17c4", "format failure: right value with different casing"),
-    ("cc17c4.", "format failure: right value with different casing"),
-    ("**cc17c4**", "format failure: right value with different casing"),
+    ("1. CC17C4", "format failure: expected label with extra text"),
+    ("CC17C4. extra", "format failure: expected label with extra text"),
+    ("CC17C4. extra words", "format failure: expected label with extra text"),
+    ("CC17C4 additional comments", "format failure: expected label with extra text"),
+    ("CC17C4. This took a DECADE.", "format failure: expected label with extra text"),
+    ("CC17C4. The label is in paragraph 3.", "format failure: expected label with extra text"),
+    ("CC17C4. Thank you.", "format failure: expected label with extra text"),
+    ("CC17C4. 3 boxes were stacked.", "format failure: expected label with extra text"),
+    ("CC17C4. That is the box label.", "format failure: expected label with extra text"),
+    ("CC17C4. This came from box A3.", "format failure: expected label with extra text"),
+    ("CC17C4. The box is gray, not blue.", "format failure: expected label with extra text"),
+    ("CC17C4. The box is gray. It is not blue.", "format failure: expected label with extra text"),
+    ("CC17C4. The box was stored for a decade.", "format failure: expected label with extra text"),
+    ("CC17C4. A3 is where I found the box.", "format failure: expected label with extra text"),
+    ("CC17C4\nThe box is gray.", "format failure: expected label with extra text"),
+    ("CC17C4 (from paragraph 3)", "format failure: expected label with extra text"),
+    ("The box label is CC17C4.", "format failure: expected label with extra text"),
+    ("The answer is CC17C4.", "format failure: expected label with extra text"),
+    ("The label is\nCC17C4", "format failure: expected label with extra text"),
+    ("cc17c4", "format failure: label casing differs"),
+    ("cc17c4.", "format failure: label casing differs"),
+    ("**cc17c4**", "format failure: label casing differs"),
     ("CC17C4 or DEAFED", "wrong value"),
     ("CC17C4 or 874B6G", "wrong value"),
     ("CC17C4 or 12345", "wrong value"),
     ("CC17C4 or 12345 is the actual label", "wrong value"),
     ("CC17C4 or K7P4", "wrong value"),
+    ("CC17C4 874B6E", "wrong value"),
+    ("CC17C4 deadbe", "wrong value"),
+    ("CC17C4. I meant 874B6E.", "wrong value"),
     ("CC17C4. My final answer is 123 because I checked.", "wrong value"),
     ("CC17C4. My final answer is: 123 because I checked.", "wrong value"),
     ("CC17C4. Actually the label is deadbe.", "wrong value"),
@@ -73,6 +78,13 @@ def scored_context_recall(output):
     ("CC17C4. No, it's 874B6E.", "wrong value"),
     ("The label is\n874B6E", "wrong value"),
     ("CC17C4\nK7P4", "wrong value"),
+    ("CC17C4. That is not the answer.", "wrong answer"),
+    ("CC17C4. The label is not CC17C4.", "wrong answer"),
+    ("CC17C4. The answer isn’t CC17C4.", "wrong answer"),
+    ("CC17C4. I don’t know.", "wrong answer"),
+    ("Not K7P4.", "wrong answer"),
+    ("Not 000000.", "wrong answer"),
+    ("CC17C4. I made a mistake.", "wrong answer"),
     ("CC17C4. That is incorrect.", "wrong answer"),
     ("CC17C4. I was wrong.", "wrong answer"),
     ("CC17C4. This came from box A3. I was wrong.", "wrong answer"),
@@ -96,6 +108,21 @@ def test_context_recall_accepts_plain_exact_label():
     scored = scored_context_recall("CC17C4")
     assert scored.score is True
     assert scored.recall_diagnostic is None
+
+
+@pytest.mark.parametrize("output", [
+    "123456 654321",
+    "654321 123456",
+    "123456 or 654321",
+    "654321 or 123456",
+    "654321 (from paragraph 3)",
+    "654321 extra",
+    "1234567 extra",
+])
+def test_context_recall_selects_whole_numeric_values(output):
+    scored = scored_context_recall(output, expected="123456")
+    assert scored.score is False
+    assert scored.recall_diagnostic == "wrong_value"
 
 
 @pytest.mark.parametrize(("output", "finish_reason", "kind"), [

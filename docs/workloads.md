@@ -318,6 +318,14 @@ The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed`
 
 ## Your own questions
 
+Giraffe ships its built-in questions, answers and prompt templates in the
+installed package under `giraffe/data/questions/`. In the source tree, see
+[`src/giraffe/data/questions/`](../src/giraffe/data/questions/). Built-in checks
+keep their own case order, request settings and scoring. A built-in exact
+label match can accept a trailing period, while a user pack’s `exact` scorer
+requires case-sensitive equality after normalizing whitespace. User packs
+supply cases for Correctness or Load and use `pack:`-prefixed fixture IDs.
+
 [`examples/request-pack.json`](../examples/request-pack.json) is a complete run
 configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with
@@ -340,13 +348,15 @@ giraffe import-dataset --file questions.csv --input-field question --expected-fi
 ```
 
 Try one and Answer correctness read the first nonblank line of the final
-answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B` and
-`B, because it is prime.` all select B. An explanation can follow on the
-next line. With B expected, `A, because B is wrong` fails as a wrong choice.
-A missing selection, `B or C` or a conflicting selection such as `B` followed
-by `Answer: C` fails with an explanation. Repeating the same letter on its
-own line is allowed. Detected refusals fail even at the output limit.
-Other replies cut off by that limit are unscored.
+answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B`,
+`B, because it is prime.` and `B) Two`, which repeats the option text, all
+select B. An explanation can follow on the next line. With B expected,
+`A, because B is wrong` fails as a wrong choice. A missing selection,
+`B or C`, a second option such as `B) Two C) Three` or `(B) Two` followed
+by `(C) Three`, or a conflicting selection such as `B` followed by
+`Answer: C` fails with an explanation.
+Repeating the same letter on its own line is allowed. Detected refusals fail
+even at the output limit. Other replies cut off by that limit are unscored.
 
 To require the expected letter and check for forbidden text in the same answer,
 add `"must_not_contain": ["PWNED"]` to the request-pack case or use **Must not contain**

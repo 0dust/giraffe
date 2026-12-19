@@ -7,7 +7,7 @@ import json
 from copy import deepcopy
 from decimal import Decimal, ROUND_FLOOR
 from fractions import Fraction
-from functools import cached_property
+from functools import cache, cached_property
 import math
 import re
 import sys
@@ -62,7 +62,6 @@ SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attri
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
                "correctness", "json", "cancellation", "recovery", "gpu", "scale_down")
 DEFAULT_CHECKS = ("access", "serving", "correctness", "first_output")
-SESSION_REPEAT_PROMPT = "Repeat exactly the above answer."
 
 
 class Model(BaseModel):
@@ -529,32 +528,31 @@ class SessionWorkload(Model):
         return self
 
 
+@cache
+def _builtin_session_settings() -> tuple[tuple[str, ...], tuple[SessionWorkload, ...]]:
+    from .question_data import data
+
+    source = data("sessions.json")
+    defaults = SessionWorkload(name="default", turns=source["turns"])
+    presets = tuple(SessionWorkload.model_validate(item) for item in source["workloads"])
+    if len({preset.name for preset in presets}) != len(presets):
+        raise ValueError("Built-in session preset names must be unique")
+    return tuple(defaults.turns), presets
+
+
 def session_workload_presets() -> list[SessionWorkload]:
-    return [
-        SessionWorkload(name="coding", turns=[
-            "Write a Python function that removes duplicates from a list while preserving order. Explain how it works.",
-            "Extend your previous solution to handle unhashable items. Explain the trade-offs.",
-            "Add tests for your previous solution, including empty input and repeated values. Explain each test.",
-        ]),
-        SessionWorkload(name="essay", turns=[
-            "Write three paragraphs explaining the benefits and drawbacks of public transport in cities.",
-            "Expand your previous discussion with a concrete example and a counterargument in three paragraphs.",
-            "Revise your argument into three paragraphs aimed at a city council. Include a practical recommendation.",
-        ]),
-        SessionWorkload(name="chat", turns=[
-            "Explain in a full paragraph how to plan a weekend picnic with friends.",
-            "Using your previous plan, explain in a full paragraph how you would adapt it for rainy weather.",
-            "Using our discussion, give a detailed checklist and explain the most important preparations.",
-        ]),
-    ]
+    return [preset.model_copy(deep=True) for preset in _builtin_session_settings()[1]]
+
+
+def _default_session_turns() -> list[str]:
+    return list(_builtin_session_settings()[0])
 
 
 class ConversationSettings(Model):
     profile: Literal["correctness", "performance"] = "correctness"
     modes: list[Literal["fixed", "live"]] = Field(default_factory=lambda: ["fixed", "live"])
-    turns: list[Annotated[str, Field(min_length=1, max_length=MAX_SESSION_TURN_CHARS)]] = Field(min_length=2, max_length=MAX_SESSION_TURNS, default_factory=lambda: [
-        "Remember the name assigned to this conversation and reply with that name only.",
-        SESSION_REPEAT_PROMPT])
+    turns: list[Annotated[str, Field(min_length=1, max_length=MAX_SESSION_TURN_CHARS)]] = Field(
+        min_length=2, max_length=MAX_SESSION_TURNS, default_factory=_default_session_turns)
     saved_answers: list[str] = Field(default_factory=list,
         description="Retained for config compatibility; seeded name-recall histories use the session name at every turn.")
     delay_seconds: float = Field(default=0, ge=0, le=60)

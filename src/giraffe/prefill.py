@@ -14,6 +14,7 @@ from itertools import chain
 from pydantic import ValidationError
 
 from giraffe import reason_codes as rc, states
+from giraffe.concurrent_load import nonce_pattern
 from giraffe.load_observations import WINDOW_TOLERANCE_MS
 from giraffe.models import CheckResult, Prefill, RequestRecord, RequestSpec, _check_config
 from giraffe.request_measurements import (
@@ -35,6 +36,7 @@ PREFILL_SOURCE = "llamacpp.timings"
 PREFILL_SCOPE = "per_request"
 THRESHOLDS = {"cold_max_cached_fraction": .10, "cache_hit_min_cached_fraction": .50}
 INPUT_TOKEN_TOLERANCE = .1
+_NONCE_OPENING = re.compile(nonce_pattern(r"[0-9]{32}"))
 
 EXCLUSION_TEXT = {
     "no_engine_timing": "no request-attributed engine timing",
@@ -96,7 +98,7 @@ def shape_messages(spec: RequestSpec) -> list[dict] | None:
     content = message.get("content")
     if message.get("role") != "user" or not isinstance(content, str):
         return None
-    nonce = re.match(r"Notes ([0-9]{32})\n", content)
+    nonce = _NONCE_OPENING.match(content)
     if nonce is None:
         return None
     start, end = nonce.span(1)

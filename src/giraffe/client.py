@@ -35,6 +35,7 @@ from .caps import (
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
+from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
@@ -691,7 +692,7 @@ class LLMClient:
         # A single token can be a hidden reasoning delimiter. Give the bounded
         # probe room to observe visible output, without waiting for a full answer.
         return RequestSpec(fixture_id="performance-evidence", scenario=states.SETUP_PROBE_PERFORMANCE_EVIDENCE,
-            check_ids=[], messages=[{"role": "user", "content": "Reply with 1."}], max_tokens=16,
+            check_ids=[], messages=probe_messages("performance-evidence"), max_tokens=16,
             request_timeout_seconds=self.config.request_timeout_seconds, options=options,
             workload={"performance_evidence_probe": True, "role": "setup", "phase": "preparation",
                       "evidence_fields": sorted(self._evidence_fields)})

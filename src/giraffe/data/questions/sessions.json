@@ -1,0 +1,37 @@
+{
+  "workloads": [
+    {
+      "name": "coding",
+      "turns": [
+        "Write a Python function that removes duplicates from a list while preserving order. Explain how it works.",
+        "Extend your previous solution to handle unhashable items. Explain the trade-offs.",
+        "Add tests for your previous solution, including empty input and repeated values. Explain each test."
+      ]
+    },
+    {
+      "name": "essay",
+      "turns": [
+        "Write three paragraphs explaining the benefits and drawbacks of public transport in cities.",
+        "Expand your previous discussion with a concrete example and a counterargument in three paragraphs.",
+        "Revise your argument into three paragraphs aimed at a city council. Include a practical recommendation."
+      ]
+    },
+    {
+      "name": "chat",
+      "turns": [
+        "Explain in a full paragraph how to plan a weekend picnic with friends.",
+        "Using your previous plan, explain in a full paragraph how you would adapt it for rainy weather.",
+        "Using our discussion, give a detailed checklist and explain the most important preparations."
+      ]
+    }
+  ],
+  "turns": [
+    "Remember the name assigned to this conversation and reply with that name only.",
+    "Repeat exactly the above answer."
+  ],
+  "seeded_value": "Session_{index:04d}_{mode}",
+  "first_instruction": "\nUse this exact bakery name for this session: {value}. Reply with that name only.",
+  "later_instruction": "\nReply with the original session bakery name only.",
+  "padding": " neutral",
+  "padded_turn": "Background context (synthetic):\n{filler}\n\n{prompt}"
+}
