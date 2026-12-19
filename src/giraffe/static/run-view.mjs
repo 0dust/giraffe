@@ -1246,7 +1246,12 @@ function timingFailureReason(record,check,report,violations) {
 }
 function inlineAnswerRequests(check,report) {
   if(check.status==='pass'||unselectedCheck(check,report))return [];
-  const violations=checkViolationIds(check,report),rows=findingRequests(check,report).filter(r=>r.score===false||r.evaluation||r.evaluation_error||['correctness','json','context','tools'].includes(check.id));
+  const records=findingRequests(check,report);
+  if(check.reasons?.some(reason=>reason.code==='near_limit_recall_missed')){
+    const exampleId=check.metrics?.near_limit_miss_example?.request_id;
+    return records.filter(record=>record.id===exampleId);
+  }
+  const violations=checkViolationIds(check,report),rows=records.filter(r=>r.score===false||r.evaluation||r.evaluation_error||['correctness','json','context','tools'].includes(check.id));
   // A failed check lists its failing requests; passing ones appear only when nothing failed per request.
   const failing=rows.filter(r=>isFailingRequest(r,violations));
   return (failing.length?failing:rows).slice(0,3);
@@ -1279,8 +1284,8 @@ function requestAnswerDifference(record) {
   if(record.forbidden_matches?.length)return `<span class="answer-difference"><span><strong>Forbidden text found:</strong> ${escape(forbiddenTexts(record.forbidden_matches))}</span></span>`;
   const exact=storedAnswerDiff(record);
   if(exact&&(hasBody||exact.diff.kind==='empty'))return `<span class="answer-difference"><span><strong>Expected:</strong> <span class="answer-diff-text">${markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff,{preview:true})}</span></span><span><strong>Received:</strong> <span class="answer-diff-text">${markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{preview:true,spans:exact.spans})}</span>${note?`<small class="hint">${escape(note)}</small>`:''}</span>${exact.diff.summary?`<small class="answer-diff-summary">${escape(exact.diff.summary)}</small>`:''}</span>`;
-  const choiceSummary=evaluation.scorer==='choice'&&record.score_message;
-  return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span>${choiceSummary?`<small class="answer-diff-summary">${escape(choiceSummary)}</small>`:''}</span>`;
+  const scoreSummary=(evaluation.scorer==='choice'||record.recall_diagnostic)&&record.score_message;
+  return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span>${scoreSummary?`<small class="answer-diff-summary">${escape(scoreSummary)}</small>`:''}</span>`;
 }
 function renderLoadAcceptance(targets,sectionPrefix='results') {
   const tested=targets.map((target,index)=>({target,index})).filter(({target})=>target.load_test||target.load_exclusions?.length);
