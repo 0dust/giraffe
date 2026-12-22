@@ -91,11 +91,6 @@ def _md(value: object, *, table_cell: bool = False) -> str:
     return text.replace("|", r"\|") if table_cell else text
 
 
-def _md_answer_change_escape(text: str) -> str:
-    """Keep saved answer identifiers from introducing links in Markdown."""
-    return re.sub(r"(\\|\[|\]|:(?=//))", r"\\\1", text)
-
-
 def _md_detail(detail: str) -> list[str]:
     """A check's detail layer as Markdown: one paragraph per fact, list items as a list under their lead."""
     lines: list[str] = []
@@ -219,7 +214,7 @@ def _md_lines(summary: RunSummary) -> list[str]:
         lines.append("")
     where = _report_location(summary)
     for extra in summary.sections:
-        title, section_lines = extra_section(summary, extra, detail=False, answer_change_escape=_md_answer_change_escape)
+        title, section_lines = extra_section(summary, extra, detail=False)
         lines.extend([f"### {_md(title)}", ""])
         lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text in _capped(section_lines, where))
         if extra.kind == "multi_user":

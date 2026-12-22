@@ -45,6 +45,7 @@ const runViewEnv={get document(){return document;},get window(){return window;},
 // Server reads for the run report: the same endpoints and JSON shapes the report always used.
 const runViewData={
   loadPerformance:(target,window)=>{const params=Object.entries({target,window}).filter(([,value])=>value!=null).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&');return api(`${runPath(state.detail.id)}/performance${params?'?'+params:''}`);},
+  loadBaselineRequest:(id,reference)=>api(`${runPath(state.detail.id)}/requests/${encodeURIComponent(id)}/baseline?reference=${encodeURIComponent(JSON.stringify(reference))}`),
   loadRequest:id=>api(`${runPath(state.detail.id)}/requests/${encodeURIComponent(id)}`),
   loadConditionRequests:({conditionId,target,status,page,pageSize})=>api(`${runPath(state.detail.id)}/conditions/${encodeURIComponent(conditionId)}/requests?${Object.entries({target,status,page,page_size:pageSize}).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&')}`),
   loadFindingEvidence:ids=>ids.map(id=>runViewData.loadRequest(id))};
@@ -314,7 +315,6 @@ async function refreshRuns({includeStorage=true,current=()=>true}={}) {
   // A storage scan may see a folder that History omits, or one created after this list read began.
   listedDirectoryIds=new Set([...diskRowsAtStart,...state.runs].map(row=>row.id));
   state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();
-  runView.syncAnswerChangeReferences();
   return data;
 }
 async function runEvents(id, after=0, generation=state.pollGeneration) {
@@ -427,7 +427,9 @@ async function route() {
       state.detail=null;
       $('#main').innerHTML='<div class="loading">Loading run…</div>';
       const detail=reconcileRunDetail(await fetchRunDetail(id,{handoff:true}));if(version!==state.routeVersion)return;
-      state.detail=detail;runViewState.failingRequestsOnly=false;runViewState.mosaicPage=0;runViewState.mosaicFollow=true;runViewState.mosaicAutoFocus=null;runViewState.selectedCheck=null;runViewState.checkNavigatorOpen=false;runViewState.tab='checks';runViewState.comparisonFilter=null;runViewState.comparisonCheck='all';runViewState.reportView.id=null;renderDetail();enterRoute();if(destination?.section)revealReportSection(destination.section);
+      state.detail=detail;runViewState.failingRequestsOnly=false;runViewState.mosaicPage=0;runViewState.mosaicFollow=true;runViewState.mosaicAutoFocus=null;runViewState.selectedCheck=null;runViewState.checkNavigatorOpen=false;runViewState.tab='checks';runViewState.comparisonFilter=null;runViewState.comparisonCheck='all';runViewState.reportView.id=null;
+      renderDetail();enterRoute();
+      if(destination.section)revealReportSection(destination.section);
       if(runViewState.reportView.tab==='performance'&&typeof fetch==='function')loadPerformance({force:true});
       if(destination?.requestId)await openRequest(destination.requestId);
       if(version!==state.routeVersion)return;
@@ -1643,9 +1645,10 @@ function editUserConversation(action,index) {
   captureFormDraft();
   const tasks=state.config.multi_user?.conversations?.workloads;
   if(!tasks)return;
+  const defaults=state.bootstrap.editor_defaults.multi_user;
   if(action==='user-add-task'){
     let suffix=1;while(tasks.some(item=>item.name===`custom-${suffix}`))suffix++;
-    tasks.push({name:`custom-${suffix}`,weight:1,max_tokens:null,turns:['Explain a topic in detail.','Build on your previous answer.']});
+    tasks.push({name:`custom-${suffix}`,weight:1,max_tokens:null,turns:[defaults.first_turn,defaults.follow_up]});
   }else{
     // The draft contains only checked rows, in form order.
     const checked=row=>form.elements[`multi_user_conversation_task_${row}_enabled`]?.checked;
@@ -1653,7 +1656,7 @@ function editUserConversation(action,index) {
     for(let row=0;row<index;row++)if(checked(row))position++;
     const task=checked(index)?tasks[position]:null;
     if(!task){toast('Select this task before editing it.');return;}
-    if(action==='user-add-turn'&&task.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)task.turns.push('Build on your previous answer.');
+    if(action==='user-add-turn'&&task.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)task.turns.push(defaults.follow_up);
     if(action==='user-remove-turn'&&task.turns.length>2)task.turns.pop();
     if(action==='user-remove-task')tasks.splice(position,1);
   }
@@ -1708,17 +1711,17 @@ function editSessionWorkload(action,index) {
   const form=$('#new-run-form'),name=form.elements[`session_name_${index}`]?.value;
   if(index!==undefined&&action!=='remove-session-workload'&&!form.elements[`session_enabled_${index}`]?.checked){toast('Select this task before changing its turn count.');return;}
   captureFormDraft();
-  const settings=state.config.sessions;
+  const settings=state.config.sessions,defaults=state.bootstrap.editor_defaults.sessions;
   let taskName=name;
   if(action==='add-session-workload'){
     let suffix=1;while(settings.workloads.some(item=>item.name===`custom-${suffix}`))suffix++;
     taskName=`custom-${suffix}`;
-    settings.workloads.push({name:taskName,weight:1,max_tokens:null,turns:['Explain a topic relevant to your users in detail.','Build on your previous answer with a detailed example.']});
+    settings.workloads.push({name:taskName,weight:1,max_tokens:null,turns:[defaults.first_turn,defaults.second_turn]});
   }else if(action==='remove-session-workload'){
     settings.workloads=settings.workloads.filter(item=>item.name!==name);
   }else{
     const item=settings.workloads.find(row=>row.name===name);if(!item)return;
-    if(action==='add-session-turn'&&item.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)item.turns.push('Build on your previous answer and explain the next step in detail.');
+    if(action==='add-session-turn'&&item.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)item.turns.push(defaults.follow_up);
     if(action==='remove-session-turn'&&item.turns.length>state.bootstrap.limits['sessions.workloads[].turns'].minItems)item.turns.pop();
   }
   configChanged();resetJsonDraft();renderNew();
@@ -2162,7 +2165,7 @@ function readExampleMessages(){const values=exampleEditorValues();return Array.f
 function exampleScorerHint(scorer) {
   return ({
     exact:'Exact match: Capitalization and punctuation must match. Extra whitespace is ignored.',
-    choice:'Enter one letter (A–Z) in either case. For B, the first nonblank line can be “B”, “B.”, “(B)”, “Answer: B” or “B, because …”. An explanation may follow. Competing choices fail.',
+    choice:'Enter one letter (A–Z) in either case. For B, the first nonblank line can be “B”, “B.”, “(B)”, “Answer: B”, “B, because …” or “B) Two”. An explanation may follow. Competing choices fail.',
     contains:'Contains text: The expected text must appear with matching capitalization and word or numeric boundaries. This does not check the whole answer.',
     json:'JSON check: The answer must match the schema and, when provided, the expected JSON value.',
     judge:'AI evaluator: Configure an evaluator model and endpoint. It checks whether the answer matches the expected meaning.',
@@ -2219,7 +2222,7 @@ async function saveExample(event) {
 async function removeExample(index){try{const cases=clone(datasetCases());cases.splice(index,1);if(await applyDataset(cases.length?{version:1,cases}:null))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
 async function applyAnswerCheck(){try{const scorer=$('#dataset-bulk-scorer').value;const selected=new Set(state.datasetSelection);const cases=datasetCases().map(item=>selected.has(item.fixture_id)?changeDatasetScorer(item,scorer):clone(item));if(await applyDataset({version:1,cases}))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
 function datasetImportSample(format) {
-  const rows=[{question:'What is 2 + 2? Reply with only the number.',answer:'4'},{question:'What is the capital of France? Reply with only the city name.',answer:'Paris'}];
+  const rows=state.bootstrap.datasets.sample_questions;
   if(format==='json')return {name:'giraffe-sample-questions.json',type:'application/json',text:JSON.stringify(rows,null,2)+'\n'};
   if(format==='csv')return {name:'giraffe-sample-questions.csv',type:'text/csv',text:'question,answer\n'+rows.map(row=>[row.question,row.answer].map(value=>'"'+value.replaceAll('"','""')+'"').join(',')).join('\n')+'\n'};
   return null;
@@ -2288,7 +2291,7 @@ async function useImportedDataset(event) {
 }
 function sampleDataset(){
   if(state.setupWorkspace?.view!=='question-import')openQuestionImport('sample-dataset');
-  const text=JSON.stringify({version:1,cases:[{fixture_id:'refund-window',messages:[{role:'user',content:'A store allows refunds within 30 days with a receipt. What is its refund policy?'}],scorer:'judge',expected:'Refunds are allowed within 30 days with a receipt.'},{fixture_id:'simple-count',messages:[{role:'user',content:'How many days are in one week? Reply with only the digit, with no words or punctuation.'}],scorer:'exact',expected:'7'}]});
+  const text=JSON.stringify(state.bootstrap.datasets.sample_pack);
   return importRequestPack({name:'sample-dataset.json',size:text.length,text:async()=>text});
 }
 function openTryExample(index,targetName=null) {

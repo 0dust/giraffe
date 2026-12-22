@@ -13,8 +13,12 @@ from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import refill, sample_count
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
 from giraffe.models import _check_config
+from giraffe.question_data import data, pack
+from giraffe.question_identity import bind_generated_question
+from giraffe.question_templates import fragment, template
 from giraffe.response_evaluation import context_rejection as _context_rejection
 from giraffe.response_evaluation import serving_failure as _serving_failure
+from giraffe.session_sampling import session_prompt, session_value
 from giraffe.tool_checks import default_tool_fixture, resolved_tool_fixtures, resolved_tool_modes
 
 # One settings block can drive multiple selectable workloads.
@@ -58,27 +62,27 @@ def consistency_options(config, options=None):
     return deterministic_options(config, options)
 
 
-COPY_PASSAGES = (
-    "At sunrise, Mira opened the garden gate and placed a blue notebook beside the fountain. "
-    "A small brown bird landed on the fence while her neighbor carried fresh bread across the square. "
-    "By noon, the clouds had cleared, and three children were drawing a map beneath the old oak tree. "
-    "Before leaving, she watered the roses, closed the wooden shutters, and left a note for the evening caretaker.",
-    "The museum keeper found a brass key inside an empty ceramic bowl. "
-    "Outside, a bicycle rested against the stone wall beside a basket of oranges. "
-    "Later that afternoon, a visitor returned a borrowed book with a pressed fern between its pages.",
-    "On Tuesday, the harbor bell rang just before the first ferry arrived. "
-    "An engineer checked the red signal lamp while a baker delivered six warm rolls to the ticket office. "
-    "As the rain stopped, a traveler unfolded a green umbrella and walked toward the eastern pier.",
-)
+def _consistency_passages() -> tuple[tuple[str, str], ...]:
+    passages = []
+    for case in pack("consistency.json").cases:
+        if (case.model_fields_set != {"fixture_id", "messages", "scorer", "expected"}
+                or case.scorer != "exact" or not isinstance(case.expected, str) or not case.expected
+                or len(case.messages) != 1 or case.messages[0].role != "user"
+                or not case.messages[0].content.endswith(case.expected)):
+            raise ValueError(f"Invalid built-in consistency case {case.fixture_id}")
+        passages.append((case.messages[0].content.removesuffix(case.expected), case.expected))
+    return tuple(passages)
 
 
-def session_prompt(prompt, turn, value):
-    return prompt + (f"\nUse this exact bakery name for this session: {value}. Reply with that name only."
-                     if turn == 0 else "\nReply with the original session bakery name only.")
+_COPY_CASES = _consistency_passages()
+_COPY_OPENINGS, COPY_PASSAGES = zip(*_COPY_CASES)
+_CONSISTENCY = data("consistency-fragments.json")
+_LONG_SEPARATOR = fragment(_CONSISTENCY["long_separator"])
+_PARCEL_TAG = template(_CONSISTENCY["parcel_tag"], index="04d")
 
 
 def fixed_session_turns(settings, index, context_limit):
-    value = f"Session_{index:04d}_fixed"
+    value = session_value(index, "fixed")
     history_chars = 0
     for turn, prompt in enumerate(settings.turns):
         chars = len(session_prompt(prompt, turn, value))
@@ -88,20 +92,43 @@ def fixed_session_turns(settings, index, context_limit):
     return len(settings.turns)
 
 
-LABEL_INSTRUCTION = "\nThe box label is K7P4. Reply with the box label only."
-
+_PREFIX = data("prefix.json")
+_PREFIX_ANSWER = fragment(_PREFIX["expected"])
+LABEL_INSTRUCTION = template(_PREFIX["instruction"], label="").format(label=_PREFIX_ANSWER)
+_LABEL_FILLER = fragment(data("context.json")["filler"])
+_PREFIX_FILLER = fragment(_PREFIX["prefix_filler"])
+_PREFIX_NONCE = template(_PREFIX["nonce_line"], nonce="")
+_CONTROL_OPENING = template(_PREFIX["control_opening"], index="04d")
+_CONTROL_SENTENCE = template(_PREFIX["control_sentence"], subject="", color="")
+if not all(isinstance(_PREFIX[key], list) and _PREFIX[key] for key in ("subjects", "colors")):
+    raise ValueError("Built-in Prefix controls must supply non-empty subject and color lists")
+_CONTROL_SUBJECTS = tuple(map(fragment, _PREFIX["subjects"]))
+_CONTROL_COLORS = tuple(map(fragment, _PREFIX["colors"]))
+_TRIAL_SUFFIX = template(_PREFIX["trial_suffix"], index="04d")
 
 # Preserve the context budget independently of Prefix's mutable instruction.
-CONTEXT_TEMPLATE_RESERVE = len("\nThe box label is K7P4. Reply with the box label only.")
+CONTEXT_TEMPLATE_RESERVE = 54
 
 
 def label_context(chars, prefix="", *, instruction_chars=CONTEXT_TEMPLATE_RESERVE):
-    return (" The box is gray." * (chars // 17 + 1))[: max(0, chars - len(prefix) - instruction_chars)]
+    return (_LABEL_FILLER * (chars // len(_LABEL_FILLER) + 1))[: max(0, chars - len(prefix) - instruction_chars)]
 
 
 def label_prompt(chars, prefix=""):
     return prefix + label_context(chars, prefix, instruction_chars=len(LABEL_INSTRUCTION)) + LABEL_INSTRUCTION
 
+
+
+def prefix_trial_prompt(prefix_chars, prefix="", *, index=0):
+    return label_prompt(prefix_chars + 80, prefix) + _TRIAL_SUFFIX.format(index=index)
+
+
+def prefix_trial_input_chars(prefix_chars):
+    return len(prefix_trial_prompt(prefix_chars + len(_PREFIX_NONCE.format(nonce="0" * 32))))
+
+
+def prefix_history_input_chars(turn):
+    return len(label_prompt(96)) * (turn + 1) + len(_PREFIX_ANSWER) * turn
 
 
 def prefix_admitted(input_chars, max_tokens, context_limit):
@@ -112,25 +139,24 @@ def prefix_admitted(input_chars, max_tokens, context_limit):
 def prefix_requests(config, *, nonce=lambda: uuid.uuid4().hex):
     """Build the ordered controls and complete fixed history sent by Prefix."""
     settings = config.prefix
-    shared_nonce = nonce() + "\n"
-    prefix = shared_nonce + (" The rock is gray." * (settings.prefix_chars // len(" The rock is gray.") + 1))[: settings.prefix_chars]
+    shared_nonce = _PREFIX_NONCE.format(nonce=nonce())
+    prefix = shared_nonce + (_PREFIX_FILLER * (settings.prefix_chars // len(_PREFIX_FILLER) + 1))[: settings.prefix_chars]
     for kind in ("shared", "independent"):
         for index in range(settings.repeats):
             # Unique initial nonces keep warm-cache controls independent across runs and targets.
             rng = random.Random(index)
-            matched = f"Control {index:04d}: " + "".join(
-                f" The {rng.choice(('tree', 'bird', 'boat', 'rock'))} is "
-                f"{rng.choice(('blue', 'gray', 'pink', 'gold'))}."
+            matched = _CONTROL_OPENING.format(index=index) + "".join(
+                _CONTROL_SENTENCE.format(subject=rng.choice(_CONTROL_SUBJECTS), color=rng.choice(_CONTROL_COLORS))
                 for _ in range(len(prefix) // 18 + 1)
             )
-            matched = (nonce() + "\n" + matched)[:len(prefix)]
-            prompt = label_prompt(len(prefix) + 80, prefix if kind == "shared" else matched)
-            prompt += f"\nTrial {index:04d}."
+            independent_nonce = _PREFIX_NONCE.format(nonce=nonce())
+            matched = (independent_nonce + matched)[:len(prefix)]
+            prompt = prefix_trial_prompt(len(prefix), prefix if kind == "shared" else matched, index=index)
             request = spec(
                 prompt,
                 f"prefix_{kind}",
                 "prefix",
-                expected="K7P4", max_tokens=config.max_output_tokens,
+                expected=_PREFIX_ANSWER, max_tokens=config.max_output_tokens,
                 request_timeout_seconds=config.request_timeout_seconds,
                 prefix_group=kind,
                 shared_prefix_chars=len(prefix),
@@ -138,19 +164,24 @@ def prefix_requests(config, *, nonce=lambda: uuid.uuid4().hex):
                 cache_state="first unique use is not proof of empty server cache",
             )
             request.options = deterministic_options(config, request.options)
+            bind_generated_question(
+                request, start=len(shared_nonce if kind == "shared" else independent_nonce),
+                generator="prefix.v1", variant=kind, trial=index, prefix_chars=settings.prefix_chars,
+                nonce_template=_PREFIX_NONCE,
+            )
             yield request
     history = []
     for turn in range(settings.history_turns):
         prompt = label_prompt(96)
         messages = [*history, {"role": "user", "content": prompt}]
-        request = spec(prompt, "prefix_history", "prefix", expected="K7P4",
+        request = spec(prompt, "prefix_history", "prefix", expected=_PREFIX_ANSWER,
                        max_tokens=config.max_output_tokens,
                        request_timeout_seconds=config.request_timeout_seconds, turn=turn, mode="fixed")
         request.messages = messages
         request.input_chars = sum(len(m["content"]) for m in messages)
         request.options = deterministic_options(config, request.options)
         yield request
-        history = [*messages, {"role": "assistant", "content": "K7P4"}]
+        history = [*messages, {"role": "assistant", "content": _PREFIX_ANSWER}]
 
 
 async def prefixes(run, target, client):
@@ -197,17 +228,17 @@ async def prefixes(run, target, client):
 def session_turn_request(config, settings, mode, index, turn, prompt, history, *,
                          sampled=None, preparation=None, session_id=None,
                          task_type="exact_repeat", workload=None, scheduled_ms=0,
-                         check="sessions"):
+                         check="sessions", value=None):
     """Build the final outgoing turn, including prepared input and prior history."""
-    value = f"Session_{index:04d}_{mode}"
+    value = session_value(index, mode) if value is None else value
     sampled = sampled if sampled is not None else {
         "think_time_seconds": settings.delay_seconds if turn else 0,
         "input_tokens": None, "output_tokens": settings.max_tokens,
     }
-    if not workload:
-        prompt = session_prompt(prompt, turn, value)
     if preparation is not None:
         prompt = preparation["messages"][0]["content"]
+    elif not workload:
+        prompt = session_prompt(prompt, turn, value)
     messages = [*history, {"role": "user", "content": prompt}]
     request = spec(
         prompt, f"session_{mode}_turn{turn}", check,
@@ -243,9 +274,9 @@ def session_history(request, mode, value, output):
 def fixed_session_requests(config, settings, mode, index):
     """Yield fixed session turns with the executor's synthetic assistant history."""
     history = []
-    value = f"Session_{index:04d}_{mode}"
+    value = session_value(index, mode)
     for turn, prompt in enumerate(settings.turns):
-        request = session_turn_request(config, settings, mode, index, turn, prompt, history)
+        request = session_turn_request(config, settings, mode, index, turn, prompt, history, value=value)
         yield request
         history = session_history(request, mode, value, value)
 
@@ -264,7 +295,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
     if plan:
         item["sampled_turns"] = plan["turns"]
     items.append(item)
-    value = f"Session_{index:04d}_{mode}"
+    value = session_value(index, mode)
     item["seeded_value"] = value
     previous_completed_ms = None
 
@@ -315,7 +346,7 @@ async def execute_conversation(run, target, client, config, settings, mode, inde
             config, settings, mode, index, turn, prompt, history,
             sampled=sampled, preparation=preparation, session_id=session_id,
             task_type=item["task_type"], workload=workload,
-            scheduled_ms=(due - run.start) * 1000, check=check,
+            scheduled_ms=(due - run.start) * 1000, check=check, value=value,
         )
         if request.input_chars + budget + 32 > config.context_limit:
             stop("history_over_context", "history admission ceiling reached; required history not cropped")
@@ -438,19 +469,23 @@ def consistency_output_cap(config):
     return min(192, config.max_output_tokens)
 
 
+def consistency_text(shape, prompt_index, context_limit):
+    passage_index = prompt_index % len(COPY_PASSAGES)
+    answer = COPY_PASSAGES[passage_index]
+    if prompt_index >= len(COPY_PASSAGES):
+        answer += _PARCEL_TAG.format(index=prompt_index)
+    context = ""
+    if shape == "long":
+        context = label_context(max(64, (context_limit - 256) * 2)) + _LONG_SEPARATOR
+    return context + _COPY_OPENINGS[passage_index] + answer, answer
+
+
 def consistency_requests(config):
     """Build each Answer consistency base request before per-level repetition."""
     settings = config.consistency
     for shape in settings.shapes:
         for prompt_index in range(settings.prompts_per_shape):
-            answer = COPY_PASSAGES[prompt_index % len(COPY_PASSAGES)]
-            if prompt_index >= len(COPY_PASSAGES):
-                answer += f" The parcel tag reads R{prompt_index:04d}."
-            context = ""
-            if shape == "long":
-                context = label_context(max(64, (config.context_limit - 256) * 2))
-                context += "\nThe background above is context only.\n"
-            prompt = context + f"Copy the following text exactly, with no extra text:\n{answer}"
+            prompt, answer = consistency_text(shape, prompt_index, config.context_limit)
             base = spec(prompt, "consistency", "consistency", expected=answer,
                         max_tokens=consistency_output_cap(config),
                         request_timeout_seconds=config.request_timeout_seconds,

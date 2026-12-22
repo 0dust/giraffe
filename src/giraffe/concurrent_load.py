@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import math
+import re
 import uuid
 from giraffe.stats import distribution
 
 from giraffe.models import RequestSpec
 from giraffe.local_tokenizer import prepare_messages
+from giraffe.question_data import data
+from giraffe.question_identity import bind_generated_question
+from giraffe.question_templates import fragment, template
 
 def context_window(target, observation=None):
     deployment = (observation or {}).get("deployment") or {}
@@ -25,19 +29,35 @@ def context_window(target, observation=None):
     return None, None
 
 
-_LOAD_QUESTION = "Question: what is the box label? Start your reply with the label"
+_LOAD = data("load.json")
+_LOAD_EXPECTED = fragment(_LOAD["expected"])
+_NONCE = template(_LOAD["nonce_line"], nonce="")
+_NONCE_BEFORE, _NONCE_AFTER = _NONCE.format(nonce="\0").split("\0")
+_LOAD_FILLER = fragment(_LOAD["filler"])
+_LOAD_FACT = template(_LOAD["fact"], label="").format(label=_LOAD_EXPECTED)
+_LOAD_INSTRUCTION = fragment(_LOAD["instruction"])
+_LOAD_SHORT = _LOAD_INSTRUCTION + fragment(_LOAD["short_suffix"])
+_LOAD_LONG = _LOAD_INSTRUCTION + fragment(_LOAD["long_suffix"])
 
 
 def nonce_prefix(nonce):
     """Cache-busting first line shared by Load and Multi-user prompts."""
-    return f"Notes {nonce}\n"
+    return _NONCE.format(nonce=nonce)
+
+
+def nonce_pattern(pattern):
+    """Wrap a nonce pattern with the same literal delimiters as the renderer."""
+    return re.escape(_NONCE_BEFORE) + f"({pattern})" + re.escape(_NONCE_AFTER)
+
+
+def _task_text(variant):
+    instruction = _LOAD_SHORT if variant == "short_answer" else _LOAD_LONG
+    return _LOAD_FACT + instruction
 
 
 def prompt(filler_chars, variant, *, nonce=None):
-    instruction = (f"{_LOAD_QUESTION}." if variant == "short_answer" else
-                   f"{_LOAD_QUESTION}, then write every whole number from 1 to 100000 in order, separated by commas.")
-    filler = ("The team reviewed the neutral delivery notes. " * (filler_chars // 44 + 1))[:filler_chars]
-    return f"{nonce_prefix(nonce or uuid.uuid4().hex)}{filler}\nThe box label is K7P4.\n{instruction}"
+    filler = (_LOAD_FILLER * (filler_chars // len(_LOAD_FILLER) + 1))[:filler_chars]
+    return nonce_prefix(nonce or uuid.uuid4().hex) + filler + _task_text(variant)
 
 
 def prompt_overhead(variant):
@@ -56,12 +76,20 @@ def window_cause(reason):
 def make_spec(settings, shape, scenario, point, filler_chars, *, calibration=False, request_timeout_seconds=None, nonce=None):
     input_size, output_size = shape.split("_")
     variant = "short_answer" if output_size == "short" else "long_output"
+    input_tokens = getattr(settings.profile, input_size).input_tokens
     text = prompt(filler_chars, variant, nonce=nonce)
     cap = 1 if calibration else getattr(settings.profile, output_size).output_tokens
-    return RequestSpec(fixture_id=f"load.{shape}.{variant}", scenario=scenario, check_ids=["load"],
-        messages=[{"role": "user", "content": text}], scorer="none" if calibration else "label", expected=None if calibration else "K7P4",
-        input_chars=len(text), max_tokens=cap, requested_input_tokens=getattr(settings.profile, input_size).input_tokens,
+    request = RequestSpec(fixture_id=f"load.{shape}.{variant}", scenario=scenario, check_ids=["load"],
+        messages=[{"role": "user", "content": text}], scorer="none" if calibration else "label", expected=None if calibration else _LOAD_EXPECTED,
+        input_chars=len(text), max_tokens=cap, requested_input_tokens=input_tokens,
         requested_output_tokens=cap, request_timeout_seconds=request_timeout_seconds, load_point=point)
+    if not calibration:
+        bind_generated_question(
+            request, start=-len(_task_text(variant)), generator="load.v1",
+            shape=shape, variant=variant, requested_input_tokens=input_tokens,
+            nonce_template=_NONCE, filler_template=_LOAD_FILLER,
+        )
+    return request
 
 
 async def calibrate(run, target, client, settings, size, variant):

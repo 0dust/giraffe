@@ -17,10 +17,9 @@ from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
-from .reporting import PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display, project_answer_changes
+from .reporting import PREFILL_RATE_EXCLUSION_LABELS
 
 if TYPE_CHECKING:  # annotations only
-    from .models import RequestRecord
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
 
 SectionLine = tuple[int, str]
@@ -347,15 +346,12 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
     return " · ".join(parts)
 
 
-def extra_section(
-    summary: RunSummary, section: ExtraSection, *, detail: bool = True,
-    answer_change_escape: Callable[[str], str] | None = None,
-) -> tuple[str, list[SectionLine]]:
+def extra_section(summary: RunSummary, section: ExtraSection, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
     """Title and depth-tagged lines of an additional report section.
 
     ``detail=False`` leaves out multi-user per-conversation, per-turn and per-request listings (Markdown)."""
     if section.kind == "baseline":
-        return _baseline_section(summary, section.data, answer_change_escape)
+        return _baseline_section(summary, section.data)
     if section.kind == "multi_user":
         return _multi_user(section.data, section.target if summary.multi else "", detail=detail)
     return _SECTIONS[section.kind](section.data, section.target if summary.multi else "")
@@ -550,48 +546,47 @@ ANSWER_CHANGE_LABELS = {"correct_to_incorrect": "correct → incorrect", "incorr
 
 def answer_change_counts(changes: dict) -> str:
     """One line of per-question counts, worded the same in the terminal, CI and the run view."""
-    counts, unmatched = changes.get("counts", {}), changes.get("unmatched", {})
-    unchanged = counts.get("unchanged_correct", 0) + counts.get("unchanged_incorrect", 0)
-    return (f"Answer changes: {counts.get('correct_to_incorrect', 0)} correct → incorrect, "
-            f"{counts.get('incorrect_to_correct', 0)} incorrect → correct, {unchanged} unchanged; "
-            f"{unmatched.get('baseline', 0) + unmatched.get('current', 0)} unmatched, {counts.get('unscored', 0)} unscored")
+    counts = changes["counts"]
+    headline = ("No comparable grades" if changes["no_comparable_grades"] else
+                f"Answer changes · {counts['correct_to_incorrect']} correct → incorrect, "
+                f"{counts['incorrect_to_correct']} incorrect → correct, {changes['unchanged_grades']} unchanged")
+    return f"{headline} · {changes['coverage_text']}"
 
 
-def answer_change_lines(
-    targets: list[dict], multi: bool, *, standalone: bool = False, baseline_only: bool = False,
-    request_index: dict[str, dict[str, RequestRecord]] | None = None,
-) -> list[SectionLine]:
-    """Render per-target counts and up to ten changed pairs per direction."""
+def answer_change_lines(targets: list[dict], multi: bool) -> list[SectionLine]:
+    """Render explicit comparison details with up to ten examples per target and direction."""
     from .terminal_summary import visible_text
 
     lines: list[SectionLine] = []
     for target in targets:
-        name = target.get("target")
-        current_records = request_index.get(name, {}) if request_index is not None else None
-        changes = project_answer_changes(target.get("answer_changes"), current_records=current_records)
-        if changes is None:
-            continue
-        label = visible_text(name) if (multi or baseline_only) and isinstance(name, str) else ""
+        baseline_only = target["baseline_only"]
+        name = target["target"]
+        changes = target["answer_changes"]
+        label = visible_text(name) if multi or baseline_only else ""
         lines.append((0, titled(label, "Baseline only" if baseline_only else "", answer_change_counts(changes))))
+        lines.extend((1, text) for text in (changes["candidate_text"], changes["coverage_rerun"],
+                                            changes["context_note"]) if text)
+        lines.extend((1, item["text"]) for item in changes["unmatched_reasons"])
         for category, label in ANSWER_CHANGE_LABELS.items():
-            count = 0
-            for item in changes["changes"][category]:
-                try:
-                    scenario = condition_display_name(item["scenario"])
-                except ValueError:
-                    continue
-                count += 1
-                if count > ANSWER_CHANGE_LIST_LIMIT:
-                    continue
+            items = changes["changes"][category]
+            for item in items[:ANSWER_CHANGE_LIST_LIMIT]:
+                phase = item.get("phase_label")
+                if not phase:
+                    try:
+                        phase = condition_display_name(item["scenario"])
+                    except ValueError:
+                        phase = item["scenario"]
                 check = CHECK_NAMES.get(item["check"], item["check"])
-                scope = " · ".join(dict.fromkeys(filter(None, (check, scenario))))
-                repeats = f", repeated ×{item['repeats']}" if item["repeats"] > 1 else ""
-                lines.append((1, visible_text(f"{label}: {item['fixture_id']} ({scope}{repeats}) baseline "
-                                              f"{item['baseline']['request_id']} → current {item['current']['request_id']}")))
-            if (more := count - ANSWER_CHANGE_LIST_LIMIT) > 0:
-                destination = ("the --output-format json result" if standalone
-                               else "report.json (baseline.targets[].answer_changes)")
-                lines.append((1, f"{more} more in {destination}."))
+                scope = " · ".join(dict.fromkeys(filter(None, (check, phase))))
+                repeats = f" · repeated ×{item['repeats']}" if item["repeats"] > 1 else ""
+                representative = " · representative requests" if item.get("representative") else ""
+                baseline_id = item["baseline"]["request_id"]
+                baseline = f"baseline {baseline_id}" if baseline_id is not None else "baseline request unavailable"
+                lines.append((1, visible_text(f"{label} · {item['fixture_id']} ({scope}{repeats}{representative}) "
+                                              f"{baseline} → "
+                                              f"current {item['current']['request_id']}")))
+            if (more := len(items) - ANSWER_CHANGE_LIST_LIMIT) > 0:
+                lines.append((1, f"{more} more in the --output-format json result."))
     return lines
 
 
@@ -614,9 +609,7 @@ def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> li
     return lines
 
 
-def _baseline_section(
-    summary: RunSummary, data: dict, answer_change_escape: Callable[[str], str] | None,
-) -> tuple[str, list[SectionLine]]:
+def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
     verdict = comparison_verdict_label(comparison["comparison_status"])
@@ -630,15 +623,14 @@ def _baseline_section(
                          f"({row['change']}); {row['verdict']}"))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
-    baseline_only = data.get("baseline_only_answer_changes", [])
-    answer_lines = answer_change_lines(data["targets"], summary.multi or bool(baseline_only),
-                                       request_index=data["answer_change_requests"])
-    answer_lines.extend(answer_change_lines(baseline_only, False, baseline_only=True))
-    if answer_change_escape:
-        answer_lines = [(depth, answer_change_escape(text)) for depth, text in answer_lines]
-    lines.extend(answer_lines)
+    if changes := comparison.get("answer_changes"):
+        lines.append((0, changes["text"]))
+        lines.extend((1, changes[key]) for key in ("candidate_text", "coverage_rerun") if changes[key])
+        path = summary.html_path or summary.json_path
+        where = str(path.resolve()) if path else "the saved report"
+        lines.append((1, f"Answer change details: {where}"))
     for target in data["targets"]:
-        if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
+        if rates := target.get("prefill_rates"):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
         diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
         if not (diff or placement or host_memory):

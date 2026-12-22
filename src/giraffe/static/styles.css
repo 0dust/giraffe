@@ -1667,7 +1667,6 @@ main > #report-results { padding-top:20px; }
 .comparison-acceptance > div { display: flex; gap: 24px; flex-wrap: wrap; }
 .comparison-acceptance .hint { margin-top: 4px; }
 .answer-change-target + .answer-change-target { margin-top: 16px; }
-.answer-change-counts { display: flex; gap: 8px 24px; flex-wrap: wrap; }
 .answer-change-table table { table-layout: fixed; }
 .answer-change-table td { overflow-wrap: anywhere; vertical-align: top; }
 .answer-change-table td .text-button { display: inline; white-space: normal; text-align: left; }

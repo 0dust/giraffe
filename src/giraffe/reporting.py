@@ -21,7 +21,7 @@ import re
 import shutil
 from sys import float_info
 import tempfile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import SplitResult
 
 from pydantic import ValidationError
@@ -57,6 +57,9 @@ from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 from .transport import inference_header_bindings
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from .answer_changes import _Observation
 
 
 # Identities are deliberately absent: changing a runtime/image is a reason to run the suite.
@@ -1510,67 +1513,6 @@ def _scheduled_user_slot_changes(report, baseline, target):
     return changes
 
 
-def _closed_loop_slot_changes(current: RunReport, baseline: RunReport) -> dict[str, set[str]]:
-    """Identify changed caps that bound a measured closed-loop window on one side."""
-    from .concurrent_load import inflight
-
-    current_config = current.manifest.get("config", {})
-    baseline_config = baseline.manifest.get("config", {})
-    current_limit, baseline_limit = current_config.get("concurrency"), baseline_config.get("concurrency")
-    if (current_limit == baseline_limit
-            or any(limit is not None and (type(limit) is not int or limit < 1)
-                   for limit in (current_limit, baseline_limit))):
-        return {}
-    if baseline_limit is None or (current_limit is not None and current_limit < baseline_limit):
-        lower, higher, cap = current, baseline, current_limit
-    else:
-        lower, higher, cap = baseline, current, baseline_limit
-    shared_scopes = lower.observations.get("concurrency_limit_scopes")
-    shared = (current_config.get("overlap_models") is True and baseline_config.get("overlap_models") is True
-              and isinstance(shared_scopes, list) and "shared" in shared_scopes)
-
-    def peaks(run):
-        local, pooled_records = {}, []
-        for record in run.requests:
-            workload = record.workload
-            window = workload.get("window_id")
-            if ("multi_user" in record.check_ids
-                    and workload.get("scenario") in ("repeated_requests", "repeated_conversations", "noisy_neighbors", "cancellation")
-                    and workload.get("phase") == "measurement" and isinstance(window, str)
-                    and not record.not_dispatched and record.sent is not False):
-                key = record.target, window
-                local[key] = max(local.get(key, 0), record.overlap)
-                if (shared and record.sent is True and record.dispatch_ms is not None and record.completed_ms is not None
-                        and 0 <= record.dispatch_ms < record.completed_ms < math.inf):
-                    pooled_records.append(record)
-
-        pooled = {}
-        if pooled_records:
-            for check in run.checks:
-                if check.id != "multi_user" or not check.required:
-                    continue
-                for window in check.metrics.get("multi_user", {}).get("windows", []):
-                    window_id = window.get("id") if isinstance(window, dict) else None
-                    if not isinstance(window_id, str):
-                        continue
-                    key = check.target, window_id
-                    start, end = window.get("start_ms"), window.get("end_ms")
-                    if (key in local
-                            and type(start) in (int, float) and type(end) in (int, float) and 0 <= start < end < math.inf):
-                        pooled[key] = inflight(pooled_records, start, end)[1]
-        return local, pooled
-
-    lower_local, lower_pooled = peaks(lower)
-    higher_local, higher_pooled = peaks(higher)
-    changes = defaultdict(set)
-    for key in lower_local.keys() & higher_local.keys():
-        target, window = key
-        if (lower_local[key] == cap < higher_local[key]
-                or lower_pooled.get(key, 0) == cap < higher_pooled.get(key, 0)):
-            changes[target].add(window)
-    return dict(changes)
-
-
 def _user_scenario_evidence(window: dict, user_id: str) -> dict:
     if window.get("scenario") == "recovery" and window.get("role") == "lighter":
         evidence = window.get("recovery") or {"status": "inconclusive", "qualified": False}
@@ -2988,7 +2930,10 @@ def _cancellation_grading(check: CheckResult | None) -> int | None:
     return None
 
 
-def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
+def compare_baseline(
+    report: RunReport, baseline: RunReport, *,
+    link_display: dict[str, _Observation] | None = None,
+) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
     from .answer_changes import answer_change_context, answer_changes
     from .gateway_policy import VERSION as POLICY_VERSION
@@ -3038,7 +2983,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         current_by_target[record.target].append(record)
     for record in baseline.requests:
         baseline_by_target[record.target].append(record)
-    closed_loop_slot_changes = _closed_loop_slot_changes(report, baseline)
 
     for target in targets or [{"name": "unknown"}]:
         name = target["name"]
@@ -3641,7 +3585,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             entry["load_test"] = load_tests
         changes = answer_changes(current_by_target[name], baseline_by_target[name], name,
                                  current_context=current_context, baseline_context=baseline_context,
-                                 excluded_multi_user_windows=slot_changes.keys() | closed_loop_slot_changes.get(name, set()))
+                                 link_display=link_display)
         if changes is not None:
             entry["answer_changes"] = changes
         comparison["targets"].append(entry)
@@ -3658,9 +3602,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         rc.check_reasons(result.checks[-1])
     baseline_only_answer_changes = []
     current_target_names = set(current_by_target) | {target["target"] for target in comparison["targets"]}
-    for name, records in baseline_by_target.items():
+    for name in dict.fromkeys((*old_targets, *baseline_by_target, *sorted(baseline_context.incomplete_targets))):
         if name not in current_target_names:
-            changes = answer_changes([], records, name, current_context=current_context,
+            changes = answer_changes([], baseline_by_target[name], name, current_context=current_context,
                                      baseline_context=baseline_context)
             if changes is not None:
                 baseline_only_answer_changes.append({"target": name, "answer_changes": changes})
@@ -3705,6 +3649,52 @@ def retained_check(check: CheckResult, policy: str) -> CheckResult:
     })
 
 
+def _without_live_user_replies(record: RequestRecord) -> RequestRecord:
+    evidence = record.evaluation
+    if evidence is None:
+        return record
+    workload = record.workload
+    if workload.get("request_source") == "custom_fixtures":
+        from .conditions import condition_for
+
+        # The producer sets the scenario independently of the fixture's condition and workload metadata.
+        check = condition_for(record.scenario)["check"]
+        if custom_fixture_checks_active((check,), conversations=True):
+            return record
+
+    session_id = workload.get("session_id")
+    session_window = isinstance(session_id, str) and re.search(
+        r":multi_user_\d+_(?:measurement|warmup):user-\d+:\d+:(live|fixed)$", session_id,
+    )
+    mode = session_window[1] if session_window else workload.get("mode")
+    if mode == "fixed":
+        return record
+
+    # Executing Multi-user windows take precedence over shared check IDs and
+    # request-source metadata. Imported records can be missing some of these fields.
+    multi_user_window = bool(session_window) or any(
+        isinstance(value, str) and value.startswith("multi_user_")
+        for value in (record.scenario, record.condition_id, workload.get("window_id"))
+    )
+    profile = workload.get("profile")
+    sequence = workload.get("conversation_sequence")
+    live_session = bool(session_id) and (mode == "live" or type(sequence) is int and sequence > 0)
+    if not multi_user_window and record.check_ids and "multi_user" not in record.check_ids:
+        return record
+    if not (live_session
+            or multi_user_window and re.fullmatch(r"session_live_turn\d+", record.fixture_id)
+            or workload.get("scenario") == "repeated_conversations"
+            or isinstance(profile, str) and profile.startswith("conversation:")):
+        return record
+    if not any(message.get("role") == "assistant" for message in evidence.messages):
+        return record
+
+    # Prior replies are response bodies even when copied into later inputs.
+    return record.model_copy(update={"evaluation": evidence.model_copy(update={
+        "messages": [{"role": "assistant", "content": ""} if message.get("role") == "assistant" else message
+                     for message in evidence.messages]})})
+
+
 def _retained(report: RunReport) -> RunReport:
     from .invocation import safe_invocation
     from copy import deepcopy
@@ -3715,8 +3705,7 @@ def _retained(report: RunReport) -> RunReport:
         **({"invocation": safe_invocation(report.manifest["invocation"])}
            if "invocation" in report.manifest else {}),
         "config": safe_config(report.manifest.get("config", {}))}})
-    if result.baseline:
-        result.baseline = sanitize(result.baseline, bounded=False)
+    result = _with_sanitized_comparison(result)
     policy = result.manifest.get("config", {}).get("retention", "failures")
     if policy == "none":
         result.checks = [retained_check(check, policy) for check in report.checks]
@@ -3731,14 +3720,8 @@ def _retained(report: RunReport) -> RunReport:
             or ("multi_user" in record.check_ids and truncated_conversation_turn(record))
             or record.evaluation_error is not None or record.id in failed_evidence
         ))
-        if (policy != "all" and "multi_user" in record.check_ids
-                and record.workload.get("session_id") and record.workload.get("mode") == "live"
-                and record.evaluation and any(message.get("role") == "assistant"
-                    for message in record.evaluation.messages)):
-            # Prior replies are response bodies even when copied into later inputs.
-            record = record.model_copy(update={"evaluation": record.evaluation.model_copy(update={
-                "messages": [{**message, "content": ""} if message.get("role") == "assistant" else message
-                             for message in record.evaluation.messages]})})
+        if policy != "all":
+            record = _without_live_user_replies(record)
         result.requests.append(record if keep else _without_response(record))
     from .performance import refresh_performance
     return refresh_performance(result)
@@ -3777,9 +3760,14 @@ def _has_response(record: RequestRecord) -> bool:
                            for call in record.tool_conversation.get("calls", [])))))
 
 
-def _request_json(record: RequestRecord) -> str:
+def _request_json(record: RequestRecord, *, hoist_input: bool = True) -> str:
     value = record.model_dump(mode="json")
-    if record.evaluation and record.evaluation.messages:
+    if (override := record._saved_score_override) is not None:
+        if override:
+            value["score"], = override
+        else:
+            value.pop("score", None)
+    if hoist_input and record.evaluation and record.evaluation.messages:
         value["input_ref"] = _input_ref(record.evaluation.messages)
         del value["evaluation"]["messages"]
     return json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
@@ -3820,7 +3808,7 @@ def _portable_json_chunks(report: RunReport):
     yield metadata[:-1] + ',"requests":['
     for index, record in enumerate(report.requests):
         yield "," if index else ""
-        yield record.model_dump_json()
+        yield _request_json(record, hoist_input=False)
     yield "]}"
 
 
@@ -4304,12 +4292,31 @@ def safe_answer_change_counts(value: Any, keys: tuple[str, ...]) -> dict[str, in
     return None
 
 
+_ANSWER_CHANGE_SIDES = ("baseline", "current")
+_ANSWER_CHANGE_PHASES = {
+    "baseline": "Baseline phase", "probe": "Probe phase", "measurement": "Measurement",
+    "before_drain": "Before drain", "drain": "Drain", "between_windows": "Between windows",
+    "post_removal": "After removal",
+}
+_ANSWER_CHANGE_REASONS = {
+    "only_in_one_run": "No reliable match",
+    "question_changed": "Question or answer key changed",
+    "repeated_unpaired": "Repeats could not be aligned",
+    "extra_repeats": "Extra observations of a matched question",
+    "unidentified": "Task or role evidence incomplete",
+    "grading_changed": "Grading rules differ or are missing. Rerun with the same grading rules.",
+    "task_compatibility_unknown": "Task constraints differ or are missing",
+    "missing_identity": "Saved question or grading identity missing",
+}
+ANSWER_CHANGE_CONTEXT_NOTE = "Serving and sampling may differ between runs."
+
+
 def answer_change_totals_for_display(value: Any) -> dict[str, Any] | None:
     from .answer_changes import CATEGORIES
 
     if not isinstance(value, dict):
         return None
-    sides = ("baseline", "current")
+    sides = _ANSWER_CHANGE_SIDES
     counts = safe_answer_change_counts(value.get("counts"), CATEGORIES)
     unmatched = safe_answer_change_counts(value.get("unmatched"), sides)
     scorable = safe_answer_change_counts(value.get("scorable"), sides)
@@ -4318,138 +4325,281 @@ def answer_change_totals_for_display(value: Any) -> dict[str, Any] | None:
     paired = sum(counts.values())
     if any(paired + unmatched[side] != scorable[side] for side in sides):
         return None
-    return {"counts": counts, "unmatched": unmatched, "scorable": scorable}
+    recorded_coverage = value.get("coverage")
+    coverage = {side: ("known" if isinstance(recorded_coverage, dict) and recorded_coverage.get(side) == "known"
+                       else "unavailable") for side in sides}
+    return {"counts": counts, "unmatched": unmatched, "scorable": scorable, "coverage": coverage}
 
 
-def answer_change_request_index(report: RunReport) -> dict[str, dict[str, RequestRecord]]:
-    """Index uniquely linkable current requests by their recorded target and ID."""
-    from .answer_changes import answer_change_context, answer_change_score
-
-    context = answer_change_context(report)
-    occurrences = Counter(record.id for record in report.requests)
-    result = defaultdict(dict)
-    for record in report.requests:
-        if occurrences[record.id] == 1 and answer_change_score(record, context) is not None:
-            result[record.target][record.id] = record
-    return dict(result)
+def _answer_change_count_label(count: int, label: str) -> str:
+    return f"{count:,} {label}{'s' if count != 1 else ''}"
 
 
-def project_answer_changes(
-    value: Any, *, current_records: dict[str, RequestRecord] | None = None, compact: bool = False,
-    seen: set[str] | None = None,
-) -> dict | None:
-    """Validate saved answer changes. The browser keeps compact links to its request list."""
-    from .answer_changes import CHANGED, METHOD, REASONS
-    from .baselines import RUN_IDENTIFIER
+def answer_change_coverage_for_display(value: dict, missing_identity: set[str]) -> dict:
+    counts, unmatched, coverage = (value[key] for key in ("counts", "unmatched", "coverage"))
+    pairs = sum(counts.values())
+    no_comparable_grades = pairs == counts["unscored"]
+    sides = ", ".join(f"{side} {unmatched[side]:,}" for side in _ANSWER_CHANGE_SIDES)
+    candidates = " · ".join(
+        f"{side.capitalize()} {_answer_change_count_label(value['scorable'][side], 'answer attempt')}"
+        if coverage[side] == "known" else f"{side.capitalize()} coverage unavailable"
+        for side in _ANSWER_CHANGE_SIDES
+    )
+    coverage_unavailable = "unavailable" in coverage.values()
+    unmatched_label = "recorded unmatched" if coverage_unavailable else "unmatched"
+    guidance = []
+    if missing_identity:
+        runs = " and ".join(f"the {side} target" for side in _ANSWER_CHANGE_SIDES if side in missing_identity)
+        guidance.append(f"Rerun {runs} with this Giraffe version to record question and grading identity.")
+    if coverage_unavailable:
+        runs = " and ".join(f"the {side} target" for side in _ANSWER_CHANGE_SIDES if coverage[side] == "unavailable")
+        guidance.append(f"Rerun {runs} with this Giraffe version to record answer-attempt coverage.")
+    return {"no_comparable_grades": no_comparable_grades,
+            "unchanged_grades": counts["unchanged_correct"] + counts["unchanged_incorrect"],
+            "coverage_text": f"{_answer_change_count_label(pairs, 'matched pair')} · "
+                             f"{sum(unmatched[k] for k in _ANSWER_CHANGE_SIDES):,} "
+                             f"{unmatched_label} ({sides}) · {counts['unscored']:,} unscored",
+            "candidate_text": candidates,
+            "coverage_rerun": " ".join(guidance)}
 
-    totals = answer_change_totals_for_display(value)
-    if totals is None:
+
+def _answer_change_phase_for_display(display: dict, check: str) -> dict:
+    result = {}
+    labels = []
+    phase = display.get("phase")
+    if isinstance(phase, str) and (label := _ANSWER_CHANGE_PHASES.get(phase)):
+        result["phase"] = phase
+        labels.append(label)
+    rate, level = display.get("rate"), display.get("level")
+    if type(rate) in (int, float) and 0 < rate < 2**53:
+        result["rate"] = rate
+        labels.append(f"{rate:g} requests/s")
+    if type(level) is int and 0 < level < 2**53:
+        result["level"] = level
+        if check == "multi_user":
+            labels.append(_answer_change_count_label(level, "user"))
+        elif check == "load":
+            labels.append(f"Concurrency {level:,}")
+    for key in ("user", "attempt", "conversation", "turn"):
+        number = display.get(key)
+        if type(number) is int and 0 < number < 2**53:
+            result[key] = number
+            labels.append(f"{key.capitalize()} {number:,}")
+    if labels:
+        result["phase_label"] = " · ".join(labels)
+    return result
+
+
+def _safe_answer_request_id(value: Any) -> bool:
+    # Requests are routed as a URL segment, independently of the run directory name.
+    return (isinstance(value, str) and bool(value.strip()) and value.isprintable()
+            and value not in {".", ".."} and "/" not in value and "\\" not in value
+            and REDACTED not in value and sanitize(value, bounded=False) == value)
+
+
+def comparison_target_name(report: RunReport, index: int, label: Any) -> str | None:
+    """Verify the display label at its saved target position and return the private name."""
+    config = report.manifest.get("config", {})
+    if not isinstance(config, dict):
         return None
+    targets = config.get("targets", []) or [{"name": "unknown"}]
+    if not isinstance(targets, list) or index >= len(targets) or not isinstance(targets[index], dict):
+        return None
+    name = targets[index].get("name")
+    if isinstance(name, str) and label in (name, sanitize(name, bounded=False)):
+        return name
+    return None
 
-    sides = ("baseline", "current")
-    max_repeats = max(totals["scorable"].values())
+
+def _saved_answer_change_rows(value: Any, direction: str) -> Iterator[dict]:
+    changes = value.get("changes") if isinstance(value, dict) else None
+    rows = changes.get(direction) if isinstance(changes, dict) else None
+    if isinstance(rows, list):
+        yield from (row for row in rows if isinstance(row, dict))
+
+
+def _answer_change_rows_by_target(targets: list) -> tuple[dict, set]:
+    from .answer_changes import CHANGED
+
+    by_target = {}
+    owners = {}
+    blocked = set()
+    for index, target in enumerate(targets):
+        if not isinstance(target, dict):
+            continue
+        for direction in CHANGED:
+            rows = list(_saved_answer_change_rows(target.get("answer_changes"), direction))
+            if not rows:
+                continue
+            by_target[index, direction] = rows
+            for row in rows:
+                for key in ("baseline_id", "current_id"):
+                    if isinstance(rid := row.get(key), str):
+                        if owners.setdefault((key, rid), index) != index:
+                            blocked.add((key, rid))
+    return by_target, blocked
+
+
+def _answer_change_link_rows(rows: list, blocked: set, max_repeats: int, compact: bool) -> Iterator[tuple[dict, str | None]]:
+    unavailable = []
+    for row in rows:
+        before, after, repeats = (row.get(key) for key in ("baseline_id", "current_id", "repeats"))
+        if (not _safe_answer_request_id(after) or not isinstance(before, str) or not before.strip()
+                or ("baseline_id", before) in blocked or ("current_id", after) in blocked
+                or type(repeats) is not int or not 0 < repeats <= max_repeats):
+            continue
+        # Only IDs shaped like Giraffe's generated request IDs are public on the compact wire.
+        # The online details dialog resolves an archived ID from the current ID.
+        if _safe_answer_request_id(before) and (not compact or re.fullmatch(r"[a-f0-9]{32}", before)):
+            yield row, before
+        else:
+            unavailable.append(row)
+    # Prefer a complete reference when a damaged row repeats a valid current link.
+    yield from ((row, None) for row in unavailable)
+
+
+def _answer_change_reasons(value: dict, unmatched: dict) -> dict:
+    from .answer_changes import REASONS
+
+    sides = _ANSWER_CHANGE_SIDES
     saved_reasons = value["unmatched"].get("reasons")
     reasons = ({
         reason: counts for reason in REASONS
         if (counts := safe_answer_change_counts(saved_reasons.get(reason), sides)) is not None
     } if isinstance(saved_reasons, dict) else {})
-    totals["unmatched"]["reasons"] = reasons if all(
-        sum(counts[side] for counts in reasons.values()) == totals["unmatched"][side] for side in sides
-    ) else {}
-    changes = {direction: [] for direction in CHANGED}
-    entries = value.get("changes")
-    seen = set() if seen is None else seen
-    baseline_seen = set()
-    if isinstance(entries, dict):
-        for direction, projected in changes.items():
-            candidates = entries.get(direction)
-            if not isinstance(candidates, list):
-                continue
-            outcomes = direction.split("_to_")
-            for candidate in candidates:
-                if len(projected) >= totals["counts"][direction]:
-                    break
-                if not isinstance(candidate, dict):
-                    continue
-                before, after, repeats = (candidate.get(key) for key in ("baseline", "current", "repeats"))
-                if not isinstance(before, dict) or not isinstance(after, dict):
-                    continue
-                baseline_id, current_id = before.get("request_id"), after.get("request_id")
-                if (not isinstance(baseline_id, str) or not baseline_id
-                        or not isinstance(current_id, str) or not current_id
-                        or current_id in seen or baseline_id in baseline_seen
-                        or type(repeats) is not int or not 0 < repeats <= max_repeats):
-                    continue
-                if any(entry.get("outcome") != outcome or entry.get("score") is not (outcome == "correct")
-                       for entry, outcome in zip((before, after), outcomes, strict=True)):
-                    continue
-                if current_records is not None:
-                    record = current_records.get(current_id)
-                    if (record is None or record.score is not (outcomes[1] == "correct")
-                            or candidate.get("fixture_id") != record.fixture_id
-                            or candidate.get("scenario") != record.scenario
-                            or candidate.get("check") not in (record.check_ids or [record.scenario])):
-                        continue
-                if compact:
-                    if not RUN_IDENTIFIER.fullmatch(baseline_id) or not RUN_IDENTIFIER.fullmatch(current_id):
-                        continue
-                    row = {"baseline_id": baseline_id, "current_id": current_id, "repeats": repeats}
-                else:
-                    row = _answer_change_detail(candidate, before, after)
-                    if row is None:
-                        continue
-                seen.add(current_id)
-                baseline_seen.add(baseline_id)
-                projected.append(row)
-    result = {**totals, "changes": changes}
-    if value.get("method") == METHOD:
-        result["method"] = METHOD
+    if any(sum(counts[side] for counts in reasons.values()) != unmatched[side] for side in sides):
+        return {}
+    return reasons
+
+
+def _project_answer_changes(value: dict, totals: dict, changes: dict) -> dict:
+    from .answer_changes import METHOD
+
+    reasons = _answer_change_reasons(value, totals["unmatched"])
+    totals["unmatched"]["reasons"] = reasons
+    missing_identity = {side for side, count in reasons.get("missing_identity", {}).items() if count}
+    return {
+        **totals, **answer_change_coverage_for_display(totals, missing_identity), "changes": changes,
+        "unmatched_reasons": [
+            {"reason": reason, "text": f"{_ANSWER_CHANGE_REASONS[reason]} "
+             f"· baseline {counts['baseline']:,}, current {counts['current']:,}"}
+            for reason, counts in reasons.items() if any(counts.values())
+        ],
+        "context_note": ANSWER_CHANGE_CONTEXT_NOTE,
+        **({"method": METHOD} if value.get("method") == METHOD else {}),
+    }
+
+
+def _answer_change_link(row: dict, item: _Observation, baseline_ref: str | None, compact: bool) -> dict:
+    record, check = item.record, item.check
+    fixture = sanitize(record.fixture_id, bounded=False)
+    result = {"repeats": row["repeats"], **_answer_change_phase_for_display(item.display, check)}
+    if row.get("representative") is True:
+        result["representative"] = True
+    if compact:
+        result.update(baseline_id=baseline_ref, current_id=record.id)
+        if record.check_ids != [check]:
+            result["check"] = check
+        if fixture != record.fixture_id:
+            result["fixture_id"] = fixture
+    else:
+        result.update(check=check, scenario=record.scenario, fixture_id=fixture)
+        for side, rid, correct in (("baseline", baseline_ref, not item.score), ("current", record.id, item.score)):
+            result[side] = {"request_id": rid, "outcome": "correct" if correct else "incorrect", "score": correct}
     return result
 
 
-def _answer_change_detail(candidate: dict, before: dict, after: dict) -> dict | None:
-    labels = {field: candidate.get(field) for field in ("check", "scenario", "fixture_id")}
-    if not all(isinstance(label, str) and label for label in labels.values()):
-        return None
-    sides = {side: {key: evidence[key] for key in ("request_id", "outcome", "score")}
-             for side, evidence in (("baseline", before), ("current", after))}
-    return {**labels, "repeats": candidate["repeats"], **sides}
+def project_comparison_answer_change_targets(
+    report: RunReport, *, compact: bool = False, link_display: dict[str, _Observation] | None = None,
+) -> Iterator[dict]:
+    """Project the matching result. Revalidate current evidence only when read back."""
+    from .answer_changes import CHANGED, answer_change_context, answer_change_scores
 
-
-def comparison_baseline_only_answer_change_targets(baseline: dict) -> Iterator[dict]:
-    """Validate coverage for targets with scorable evidence only in the reference."""
-    entries = baseline.get("baseline_only_answer_changes")
-    if not isinstance(entries, list):
-        return
+    baseline = report.baseline or {}
     targets = baseline.get("targets")
-    names = {entry["target"] for entry in (targets if isinstance(targets, list) else [])
-             if isinstance(entry, dict) and isinstance(entry.get("target"), str)}
-    for entry in entries:
-        if not isinstance(entry, dict):
-            continue
-        name = entry.get("target")
-        if not isinstance(name, str) or not name or name in names:
-            continue
-        totals = answer_change_totals_for_display(entry.get("answer_changes"))
-        if totals is None:
-            continue
-        unmatched, scorable = totals["unmatched"], totals["scorable"]
-        if (any(totals["counts"].values()) or unmatched["current"] or scorable["current"]
-                or not 0 < unmatched["baseline"] == scorable["baseline"]):
-            continue
-        names.add(name)
-        yield entry
-
-
-def comparison_answer_change_targets(baseline: dict | None) -> Iterator[dict]:
-    """Iterate answer diagnostics in display order, including targets only in the reference."""
-    if not baseline:
-        return
-    entries = baseline.get("targets")
+    targets = targets if isinstance(targets, list) else []
+    rows, blocked = _answer_change_rows_by_target(targets)
+    valid = [(index, target, totals) for index, target in enumerate(targets)
+             if (totals := _answer_change_target_totals(target)) is not None]
+    links = {
+        (index, direction): list(_answer_change_link_rows(rows.get((index, direction), []), blocked,
+                                                          max(totals["scorable"].values()), compact))
+        for index, _, totals in valid
+        for direction in CHANGED if totals["counts"][direction]
+    }
+    if link_display is None:
+        ids = {row["current_id"] for candidates in links.values() for row, _ in candidates}
+        link_display = answer_change_scores(report, answer_change_context(report), ids) if ids else {}
+    for index, target, totals in valid:
+        label = target["target"]
+        name = comparison_target_name(report, index, label)
+        changes = {direction: [] for direction in CHANGED}
+        if name is not None:
+            seen_before, seen_after = set(), set()
+            for direction, projected in changes.items():
+                before_correct = direction == "correct_to_incorrect"
+                for row, baseline_ref in links.get((index, direction), []):
+                    if len(projected) >= totals["counts"][direction]:
+                        break
+                    before, after = row["baseline_id"], row["current_id"]
+                    if before in seen_before or after in seen_after:
+                        continue
+                    item = link_display.get(after)
+                    if item is None or item.score is not (not before_correct) or row.get("check") != item.check:
+                        continue
+                    record = item.record
+                    if (record.target != name or row.get("scenario") != record.scenario
+                            or row.get("fixture_id") not in (record.fixture_id, sanitize(record.fixture_id, bounded=False))):
+                        continue
+                    projected.append(_answer_change_link(row, item, baseline_ref, compact))
+                    seen_before.add(before)
+                    seen_after.add(after)
+        yield {"target": sanitize(label, bounded=False), "baseline_only": False,
+               **({"target_index": index} if compact else {}),
+               "answer_changes": _project_answer_changes(target["answer_changes"], totals, changes)}
+    entries = baseline.get("baseline_only_answer_changes")
     if isinstance(entries, list):
-        yield from (entry for entry in entries
-                    if isinstance(entry, dict) and isinstance(entry.get("answer_changes"), dict))
-    yield from comparison_baseline_only_answer_change_targets(baseline)
+        for target in entries:
+            if (totals := _answer_change_target_totals(target, baseline_only=True)) is not None:
+                yield {"target": sanitize(target["target"], bounded=False), "baseline_only": True,
+                       "answer_changes": _project_answer_changes(target["answer_changes"], totals,
+                                                                {direction: [] for direction in CHANGED})}
+
+
+def _answer_change_target_totals(entry: Any, *, baseline_only: bool = False) -> dict | None:
+    if not isinstance(entry, dict) or not isinstance(name := entry.get("target"), str) or not name:
+        return None
+    totals = answer_change_totals_for_display(entry.get("answer_changes"))
+    if totals is None or not baseline_only:
+        return totals
+    unmatched, scorable, coverage = (totals[key] for key in ("unmatched", "scorable", "coverage"))
+    if (any(totals["counts"].values()) or unmatched["current"] or scorable["current"]
+            or (not unmatched["baseline"] and coverage["baseline"] == "known")):
+        return None
+    return totals
+
+
+def _comparison_answer_change_totals(baseline: dict) -> tuple[dict, set[str]] | None:
+    from .answer_changes import total_answer_changes
+
+    totals = []
+    missing_identity = set()
+    for field in ("targets", "baseline_only_answer_changes"):
+        entries = baseline.get(field, [])
+        if not isinstance(entries, list):
+            return None
+        for entry in entries:
+            baseline_only = field == "baseline_only_answer_changes"
+            if not baseline_only and isinstance(entry, dict) and "answer_changes" not in entry:
+                continue
+            if (value := _answer_change_target_totals(entry, baseline_only=baseline_only)) is None:
+                return None
+            totals.append(value)
+            reasons = _answer_change_reasons(entry["answer_changes"], value["unmatched"])
+            missing_identity.update(side for side, count in reasons.get("missing_identity", {}).items() if count)
+    if combined := total_answer_changes(totals):
+        return combined, missing_identity
+    return None
 
 
 def comparison_summary(report: RunReport) -> dict[str, Any]:
@@ -4561,14 +4711,12 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             break
     shown = len(selected) + sum(row.get("other_scopes", 0) for row in selected)
     result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
-    from .answer_changes import total_answer_changes
     from .summary_text import answer_change_counts
 
-    if totals := total_answer_changes([
-        answer_change_totals_for_display(target["answer_changes"])
-        for target in comparison_answer_change_targets(baseline)
-    ]):
-        result["answer_changes"] = {**totals, "text": answer_change_counts(totals)}
+    if answer_totals := _comparison_answer_change_totals(baseline):
+        totals, missing_identity = answer_totals
+        changes = {**totals, **answer_change_coverage_for_display(totals, missing_identity)}
+        result["answer_changes"] = {**changes, "text": answer_change_counts(changes)}
     return result
 
 
@@ -4626,27 +4774,38 @@ def check_timing_violation_ids(check: CheckResult) -> set[str]:
 
 
 def refresh_saved_observations(report: RunReport) -> RunReport:
-    """Refresh measurement counts from the records actually retained in the report."""
+    """Refresh saved counts and preserve evidence of a previous shortfall."""
     raw_counts = report.observations.get("request_counts")
     counts = known_request_counts(raw_counts)
-    if counts is None:
-        unavailable = unavailable_request_counts(raw_counts)
-        if unavailable is not None:
-            unavailable["saved_observations"] = sum(
-                record.scenario not in states.SETUP_PROBE_SCENARIOS for record in report.requests)
-            report.observations["request_counts"] = unavailable
+    updated = counts if counts is not None else unavailable_request_counts(raw_counts)
+    if updated is None:
         return report
-    targets = counts["targets"]
-    for target_counts in targets.values():
-        target_counts["saved_observations"] = 0
-    saved = 0
-    for record in report.requests:
-        if record.scenario not in states.SETUP_PROBE_SCENARIOS:
-            saved += 1
-            if record.target in targets:
-                targets[record.target]["saved_observations"] += 1
-    counts["saved_observations"] = saved
-    report.observations["request_counts"] = counts
+
+    targets = counts["targets"] if counts is not None else {}
+    saved_by_target = Counter(record.target for record in report.requests
+                              if record.scenario not in states.SETUP_PROBE_SCENARIOS)
+    saved = sum(saved_by_target.values())
+    missing_targets = set()
+    attributed = 0
+    for target, target_counts in targets.items():
+        difference = target_counts["saved_observations"] - saved_by_target[target]
+        if difference:
+            missing_targets.add(target)
+            attributed += max(0, difference)
+        target_counts["saved_observations"] = saved_by_target[target]
+    unattributed = updated["saved_observations"] - saved > attributed
+    if missing_targets or unattributed:
+        previous = report.observations.get("saved_observation_shortfall")
+        if isinstance(previous, dict):
+            old_targets = previous.get("targets")
+            if isinstance(old_targets, list):
+                missing_targets.update(name for name in old_targets if isinstance(name, str))
+            unattributed |= previous.get("unattributed") is True
+        report.observations["saved_observation_shortfall"] = {
+            "targets": sorted(missing_targets), "unattributed": unattributed,
+        }
+    updated["saved_observations"] = saved
+    report.observations["request_counts"] = updated
     return report
 
 
@@ -4772,12 +4931,19 @@ def report_write_warning(error: ReportWriteError) -> str:
     return f"Report cleanup could not finish: {_write_failure_reason(error)}; report.json is complete"
 
 
+def _with_sanitized_comparison(report: RunReport) -> RunReport:
+    if report.baseline:
+        return report.model_copy(update={"baseline": sanitize(report.baseline, bounded=False)})
+    return report
+
+
 def write_comparison_report(report: RunReport, directory: Path, *, max_run_storage: int) -> None:
     """Replace a saved report atomically without reapplying response retention.
 
     Baseline snapshots may share the original inode. Atomic replacement preserves
     those snapshots, and a comparison never discards existing request evidence.
     """
+    report = _with_sanitized_comparison(report)
     if max_run_storage and _json_size(report) > max_run_storage:
         raise OSError(errno.ENOSPC, "Comparison exceeds the per-run storage limit")
     directory = Path(directory)
@@ -4820,9 +4986,10 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
     # Retention owns a separate count object; explicitly publish its saved count
     # to the caller so CLI summaries match the report written below.
     if "request_counts" in retained.observations:
-        from copy import deepcopy
-
         report.observations["request_counts"] = deepcopy(retained.observations["request_counts"])
+    if "saved_observation_shortfall" in retained.observations:
+        report.observations["saved_observation_shortfall"] = deepcopy(
+            retained.observations["saved_observation_shortfall"])
     json_path = directory / "report.json"
     from .latency import latency_summary
 

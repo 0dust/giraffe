@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+from collections import Counter
 from copy import deepcopy
 from pathlib import Path
 from typing import Callable
@@ -19,10 +20,11 @@ from fastapi import HTTPException
 
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
+from giraffe.deployment import sanitize
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
-from giraffe.reporting import (answer_change_request_index, comparison_baseline_only_answer_change_targets,
-                               comparison_summary, comparison_target_for_display, project_answer_changes,
-                               scenario_measurements)
+from giraffe.reporting import (_safe_answer_request_id, comparison_summary, comparison_target_for_display,
+                               comparison_target_name,
+                               project_comparison_answer_change_targets, scenario_measurements)
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.server_errors import server_error_lines, server_error_text
@@ -159,32 +161,54 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
 def public_request_record(record: RequestRecord) -> dict:
     """Full request evidence for the browser and the portable report."""
     return record.model_dump(mode="json", exclude={
-        "prefill_prompt_counts", "prefill_build", "prefill_build_sha256", "response_constraints_sha256",
+        "prefill_prompt_counts": True, "prefill_build": True, "prefill_build_sha256": True,
+        "response_constraints_sha256": True,
+        "question_input": True, "question_version": True, "answer_checked": True, "answer_occurrence": True,
+        "workload": {"followup_slots"},
     })
+
+
+def _qualify_request_timing_links(report: RunReport, targets: list[dict]) -> None:
+    if not any(target.get("request_timings") for target in targets):
+        return
+    owners = {}
+    for record in report.requests:
+        owners[record.id] = record.target if record.id not in owners else None
+    references = Counter(row["request_id"] for target in targets for row in target.get("request_timings", ()))
+    for index, target in enumerate(targets):
+        if not (rows := target.pop("request_timings", None)):
+            continue
+        name = comparison_target_name(report, index, target.get("target"))
+        target["target"] = sanitize(target.get("target"), bounded=False)
+        qualified = [
+            sanitize(row, bounded=False) for row in rows
+            if name is not None and owners.get(rid := row["request_id"]) == name
+            and references[rid] == 1 and _safe_answer_request_id(rid)
+        ]
+        if qualified:
+            target["request_timings"] = qualified
 
 
 def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
     result = report.model_dump(mode="json", exclude={
         "requests": True,
+        "manifest": {"grading_versions"},
+        "observations": {"saved_observation_shortfall"},
         "baseline": {"targets": {"__all__": {"answer_changes"}}, "baseline_only_answer_changes": True},
     })
     if baseline := result.get("baseline"):
-        saved_targets = report.baseline.get("targets", [])
-        current_records = (answer_change_request_index(report)
-                           if any("answer_changes" in target for target in saved_targets) else {})
-        seen = set()
-        for index, target in enumerate(baseline.get("targets", [])):
-            target = comparison_target_for_display(target)
-            if changes := project_answer_changes(saved_targets[index].get("answer_changes"),
-                                                 current_records=current_records.get(target.get("target"), {}),
-                                                 compact=True, seen=seen):
-                target["answer_changes"] = changes
-            baseline["targets"][index] = target
+        targets = baseline.get("targets", [])
+        for index, target in enumerate(targets):
+            targets[index] = comparison_target_for_display(target)
+        _qualify_request_timing_links(report, targets)
         baseline_only = []
-        for target in comparison_baseline_only_answer_change_targets(report.baseline):
-            if changes := project_answer_changes(target["answer_changes"], current_records={}, compact=True):
-                baseline_only.append({"target": target["target"], "answer_changes": changes})
+        for projected in project_comparison_answer_change_targets(report, compact=True):
+            target = {"target": projected["target"], "answer_changes": projected["answer_changes"]}
+            if projected["baseline_only"]:
+                baseline_only.append(target)
+            else:
+                targets[projected["target_index"]].update(target)
         if baseline_only:
             baseline["baseline_only_answer_changes"] = baseline_only
     prefill = prefill_for_display(report)
@@ -211,7 +235,8 @@ def api_report(report: RunReport) -> dict:
     if groups := server_error_lines(report):
         result["server_errors"] = {target: {**group, "lines": server_error_text(group)} for target, group in groups.items()}
     result.update(request_counts=counts, requests_compact=True,
-                  requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True),
+                  requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True,
+                                         exclude={"workload": {"followup_slots"}}),
                              # Standalone exports retain timing for requests outside the full-record cap.
                              **({"prefill": row.prefill.measurements()} if row.prefill and PrefillEvidence.request_is_eligible(
                                  status=row.status, http_status=row.http_status,

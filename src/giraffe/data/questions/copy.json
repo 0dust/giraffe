@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "sustained.copy.v3",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy exactly, with no extra text:\nThe small boat crossed the lake early in the morning. The water was calm, and the trees along the shore were reflected on its surface. A family watched from the wooden pier as the boat approached. They carried a basket of bread, apples, and fresh water for their picnic. After tying the boat to the pier, the captain helped everyone aboard and checked that each person had a life jacket."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "The small boat crossed the lake early in the morning. The water was calm, and the trees along the shore were reflected on its surface. A family watched from the wooden pier as the boat approached. They carried a basket of bread, apples, and fresh water for their picnic. After tying the boat to the pier, the captain helped everyone aboard and checked that each person had a life jacket."
+    }
+  ]
+}

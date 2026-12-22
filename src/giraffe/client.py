@@ -35,6 +35,8 @@ from .caps import (
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
+from .probe_questions import probe_messages
+from .scoring_facts import response_constraint_digest
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
@@ -691,7 +693,7 @@ class LLMClient:
         # A single token can be a hidden reasoning delimiter. Give the bounded
         # probe room to observe visible output, without waiting for a full answer.
         return RequestSpec(fixture_id="performance-evidence", scenario=states.SETUP_PROBE_PERFORMANCE_EVIDENCE,
-            check_ids=[], messages=[{"role": "user", "content": "Reply with 1."}], max_tokens=16,
+            check_ids=[], messages=probe_messages("performance-evidence"), max_tokens=16,
             request_timeout_seconds=self.config.request_timeout_seconds, options=options,
             workload={"performance_evidence_probe": True, "role": "setup", "phase": "preparation",
                       "evidence_fields": sorted(self._evidence_fields)})
@@ -1004,10 +1006,6 @@ class LLMClient:
         record.request_hash = hashlib.sha256(json.dumps({
             "messages": spec.messages, "options": request_options,
         }, sort_keys=True).encode()).hexdigest()
-        if spec.workload.get("request_source") == "custom_fixtures":
-            from .scoring_facts import response_constraint_digest
-
-            record.response_constraints_sha256 = response_constraint_digest(request_options)
         if spec.check_ids == ["prefill"]:
             from .prefill import shape_messages
 
@@ -1900,6 +1898,10 @@ class LLMClient:
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")
+            if spec.answer_checked:
+                record.response_constraints_sha256 = response_constraint_digest(request_options)
+                # Truncation can remove meaningful content after padding has changed.
+                record._question_requires_exact_messages = "truncate_prompt_tokens" in request_options
             if spec.identity is not None:
                 from .identities import discard_identity_response
                 discard_identity_response(record)
