@@ -1185,6 +1185,22 @@ metric names, JSON fields and units:
 - `unknown`: attempts automatic contract detection; ambiguous or unrecognized
   metric names leave serving counters unmapped.
 
+**Prompt tokens by source** appears next to the cached-token chart under
+**Workload & tokens**. For example, two runs can each reuse 30,080 tokens.
+One run might get all of them from the local cache. Another might get 15,040
+locally and 15,040 through an external KV transfer.
+
+Giraffe reads the optional vLLM V1 counter `vllm:prompt_tokens_by_source_total`
+for `local_compute`, `local_cache_hit` and `external_kv_transfer`. It subtracts
+consecutive readings for each engine and model before adding the deltas.
+A reset, a changed label set, or a missing, stale or duplicate series excludes
+that interval. The report shows how much of the run was covered. A measured
+zero means no change. If no interval is usable, the breakdown is unavailable.
+
+The counts cover the whole server and may include other traffic. Selecting a
+different request group does not change them. An external transfer alone
+cannot distinguish RAM from disk. These observations do not affect verdicts.
+
 For vLLM speculative decoding, **Server observations** in the live UI and exported
 HTML report draft count, proposed/accepted token counts, average proposed tokens
 per draft, and token acceptance rate (accepted / proposed). The same evidence is
