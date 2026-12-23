@@ -810,6 +810,62 @@ only a majority of the planned repeats missing reuse fails ("no prefix reuse
 observed"). At least `min_samples` reuses are required to pass. Timing improvement
 alone cannot pass.
 
+### Inspecting LMCache restores
+
+Two requests can both report 960 cached tokens. One may have used the engine's
+own prefix cache. The other may have loaded 960 tokens from LMCache. To see the
+difference, select a point on the cached-token chart under **Workload & tokens**.
+
+If you already capture LMCache MP EventBus events, pass the JSON Lines file to
+the CLI. Enable `--enable-prompt-tokens-details` on vLLM so that the API
+reports the cached count.
+
+```sh
+giraffe run --config giraffe.yaml --lmcache-events ./events.jsonl --output runs/cache
+```
+
+Giraffe reads the local file once after the run. It does not enable tracing or
+clear caches. A saved report never triggers a read of the original event file.
+
+| Example for a 1,000-token input | API cached | Engine hint | L1 / L2 full chunks (tokens) | Retrieved |
+| --- | ---: | ---: | ---: | ---: |
+| Warm engine cache | 960 | 960 | 0 / 0 | — |
+| Warm L1 with a 192-token tail | 960 | 0 | 768 / 0 | 960 |
+| Full chunks in L2 | 768 | 0 | 0 / 768 | 768 |
+| Block-aligned engine hint | 992 | 832 | 0 / 0 | — |
+
+A dash means no matching retrieval event. The transfer total already includes
+the full chunks. Do not add 768 to 960. L1 and L2 describe the configured cache
+tiers. A filesystem adapter can hit the OS page cache, so L2 alone cannot prove
+a physical disk read.
+
+In the last example vLLM passed a block-aligned count to the connector.
+Giraffe shows the hint of 832 separately and leaves the remaining 160 tokens
+unattributed. Partial requests stay out of the fully matched totals. Conflicting
+counts or ambiguous IDs leave the source unavailable. None of these observations
+affects test verdicts.
+
+#### Event format
+
+Supply one JSON object per line with a Unix timestamp in seconds (`ts`),
+`type`, `session` and `meta`. For example, the warm L1 case above could produce:
+
+```jsonl
+{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":0,"l1_hit_tokens":768,"l2_hit_tokens":0,"hit_tokens":768,"unfull_chunk_boundary":960}}
+{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":960}}
+```
+
+The capture must come from the server under test. Its clock must agree with
+the client's. Giraffe matches a unique response ID inside the request window,
+allowing the [eight hex digits vLLM can append](https://github.com/vllm-project/vllm/blob/c410543d9/vllm/v1/engine/input_processor.py).
+A submitted retrieval without a completion is incomplete. Partial hints require
+both `apc_covered_tokens` and `request_hit_tokens` to agree with the engine hint
+and no full-chunk hits or retrieval.
+
+The report retains counts and status codes only. An unreadable or malformed
+capture, a line over 16 KiB or a file over 16 MiB makes this observation
+unavailable.
+
 ### Sampled conversation traffic
 
 Choose **Fixed** or **Dynamic** under **Pause between turns** to use one delay or
