@@ -96,13 +96,25 @@ def test_experiment_cli_preserves_orders_deltas_and_invalid_attempts(tmp_path, c
     assert (tmp_path / "a1.json").read_bytes() == original
 
 
-@pytest.mark.parametrize("pair", [("other", "a", "b"), ("AB", "a")])
+@pytest.mark.parametrize("pair", [
+    ("other", "a", "b"), ("AB", "a"), ("AB",),
+    # Every argparse release passes a dashed value containing a space through as a pair value.
+    ("AB", "a", "-b report"), ("AB", "-a report", "b"),
+])
 def test_experiment_cli_rejects_malformed_pair_arguments(pair, capsys):
     assert main(["experiment", "--target", "local", "--point", "point", "--pair",
                  *pair, "--json"]) == states.EXIT_CODE_USAGE
     result = json.loads(capsys.readouterr().out)
     assert result["kind"] == "experiment" and result["outcome"] == "error"
     assert "--pair" in result["errors"][0]["message"]
+
+
+@pytest.mark.parametrize("option", [["--point", "point"], ["--pair", "BA", "c", "d"]], ids=["point", "next-pair"])
+def test_experiment_cli_never_reads_the_next_option_as_a_report(option, capsys):
+    assert main(["experiment", "--json", "--target", "local", "--point", "point", "--pair", "AB", "a", *option]) == (
+        states.EXIT_CODE_USAGE)
+    result = json.loads(capsys.readouterr().out)
+    assert result["outcome"] == "error" and "--pair" in result["errors"][0]["message"]
 
 
 def test_experiment_cli_separates_target_and_selected_point_baseline(tmp_path, capsys):
