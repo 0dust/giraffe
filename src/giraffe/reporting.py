@@ -3401,7 +3401,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                           and Counter(r.request_hash for r in current_records)
                                           != Counter(r.request_hash for r in old_records))
                 input_work_changed = _input_work_changed(*record_cohorts, threshold)
-                cache_split = bool(current_split.reported[True] or old_split.reported[True])
+                # Without requests outside the cached group, the cached row only repeats the pooled row.
+                cache_split = any(cohort.reported[True] for cohort in (current_split, old_split)) and any(
+                    cohort.completions > cohort.reported[True] or cohort.ambiguous_ids["first_output_uncached_ms"]
+                    for cohort in (current_split, old_split))
                 cache_share_warning = _cache_share_warning(current_split, old_split)
                 for metric, values in current_metrics.items():
                     split = metric in _CACHE_SPLIT_METRICS
@@ -3619,6 +3622,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                                       bool(old_groups.get(("load", exclusion["scenario"])))))
         assessed = [row for row in rows if "worsening" in row and row["status"] in {"pass", "fail"}]
         failures = [row for row in assessed if row["status"] == "fail"]
+        # A split row breaks down its pooled median, so a slowdown both report counts once.
+        pooled_failures = {(row["check"], row["scenario"]) for row in failures if row["metric"] == "first_output_ms"}
+        failures = [row for row in failures if row["metric"] not in _CACHE_SPLIT_METRICS
+                    or (row["check"], row["scenario"]) not in pooled_failures]
         # A sparse secondary metric cannot invalidate an otherwise measured check.
         # Coverage must nevertheless concern that check's actual verdict evidence.
         verdict_metrics = {

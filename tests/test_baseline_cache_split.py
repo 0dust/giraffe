@@ -275,16 +275,67 @@ def test_no_reported_cache_hit_adds_no_rows_and_keeps_the_verdict(evidence):
     assert "cache" not in compared.baseline["method"].lower()
 
 
-@pytest.mark.parametrize("all_cached", [True, False], ids=["all-hits", "only-hit-untimed"])
-def test_reported_hits_keep_empty_cache_cohorts_visible(all_cached):
-    current = cache_report(cached=19 if all_cached else 1)
-    old = cache_report("baseline", cached=19 if all_cached else 0)
-    if not all_cached:
+def test_mostly_cached_runs_add_no_split_rows_or_extra_regressions():
+    # Every request is mostly cached, so a cached row would only repeat the pooled one.
+    current, old = cache_report(cached=19, cached_ms=40), cache_report("baseline", cached=19)
+    compared = compare_baseline(current, old)
+    assert rows(compared)["first_output_ms"]["status"] == "fail"
+    assert not SPLIT & rows(compared).keys()
+    for record in current.requests + old.requests:
+        record.cached_prompt_tokens = None
+    reference = baseline_check(compare_baseline(current, old))
+    check = baseline_check(compared)
+    assert check.status == "fail" and check.metrics["regressions"] > 0
+    assert (check.metrics, check.summary) == (reference.metrics, reference.summary)
+
+
+def test_slowdown_in_pooled_and_split_rows_counts_once():
+    current, old = cache_report(cached_ms=40, uncached_ms=200), cache_report("baseline")
+    compared = compare_baseline(current, old)
+    serving = rows(compared)
+    assert {serving[metric]["status"] for metric in ("first_output_ms", *SPLIT)} == {"fail"}
+    for record in current.requests + old.requests:
+        record.cached_prompt_tokens = None
+    reference = baseline_check(compare_baseline(current, old))
+    check = baseline_check(compared)
+    assert check.metrics["regressions"] == reference.metrics["regressions"] > 0
+    assert (check.summary, check.reasons, check.evidence_ids) == (
+        reference.summary, reference.reasons, reference.evidence_ids)
+
+
+def test_pooled_failure_does_not_absorb_a_split_failure_in_another_scenario():
+    def report(run_id, *, slow):
+        value = cache_report(run_id, count=38)
+        for index, record in enumerate(value.requests):
+            cached = index % 19 < 14
+            record.scenario = "generation" if index < 19 else "warm"
+            record.cached_prompt_tokens = 80 if cached else 0
+            record.first_output_ms = 20 if cached else 100
+            # Everything slows in one scenario; only the uncached requests slow in the other.
+            if slow and (index < 19 or not cached):
+                record.first_output_ms *= 2
+        return value
+
+    compared = compare_baseline(report("current", slow=True), report("baseline", slow=False))
+    failed = [(row["check"], row["scenario"], row["metric"])
+              for row in compared.baseline["targets"][0]["comparisons"] if row["status"] == "fail"]
+    checks = {check for check, _, _ in failed}
+    assert {(scenario, metric) for _, scenario, metric in failed} == {
+        *(("generation", metric) for metric in ("first_output_ms", *SPLIT)), ("warm", "first_output_uncached_ms")}
+    # Each check counts one slowdown per scenario.
+    assert baseline_check(compared).metrics["regressions"] == 2 * len(checks)
+
+
+@pytest.mark.parametrize("unknown_misses", [True, False], ids=["unknown-misses", "only-hit-untimed"])
+def test_reported_hits_keep_empty_cache_cohorts_visible(unknown_misses):
+    current = cache_report(cached=14 if unknown_misses else 1, unknown=5 if unknown_misses else 0)
+    old = cache_report("baseline", cached=14 if unknown_misses else 0, unknown=5 if unknown_misses else 0)
+    if not unknown_misses:
         current.requests[0].first_output_ms = None
     compared = compare_baseline(current, old)
     serving = rows(compared)
     assert SPLIT <= serving.keys()
-    empty = serving["first_output_uncached_ms" if all_cached else "first_output_cached_ms"]
+    empty = serving["first_output_uncached_ms" if unknown_misses else "first_output_cached_ms"]
     assert empty["baseline_samples"] == empty["current_samples"] == 0
     assert empty["baseline"] is empty["current"] is None
     assert empty["status"] == "inconclusive"
@@ -304,13 +355,13 @@ def test_invalid_completion_alone_cannot_activate_cache_rows():
     assert not SPLIT.intersection(rows(compared))
 
 
-@pytest.mark.parametrize("current_hits", [14, 19])
-def test_empty_cache_cohorts_skip_timing_quality_on_empty_sides(current_hits):
+@pytest.mark.parametrize("unknown", [0, 5])
+def test_empty_cache_cohorts_skip_timing_quality_on_empty_sides(unknown):
     old = cache_report("baseline", cached=19)
     old.observations["generator_max_lag_ms"] = 1234
-    serving = rows(compare_baseline(cache_report(cached=current_hits), old))
+    serving = rows(compare_baseline(cache_report(unknown=unknown), old))
     uncached = serving["first_output_uncached_ms"]
-    assert set(uncached["timing_quality"]) == ({"Current"} if current_hits < 19 else set())
+    assert set(uncached["timing_quality"]) == ({"Current"} if not unknown else set())
     assert "client_delayed" not in [w["code"] for w in uncached["warnings"]]
     assert serving["first_output_cached_ms"]["timing_quality"]["Baseline"]["status"] == "client_delayed"
 
