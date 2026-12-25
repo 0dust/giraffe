@@ -2644,7 +2644,8 @@ def _cause_reasons(run, target, code, detail, members, point_reason_params):
     elif code == "correctness":
         yield rc.mapped_reason(rc.LOAD_POINT_REASONS, code, attribution=detail)
     elif code == "run_stopped":
-        yield rc.mapped_reason(rc.LOAD_POINT_REASONS, code, stop_kind=stop_kind)
+        # Name a recorded stop as the other checks do; run_stopped covers a cause with no reason of its own.
+        yield run.halt_reason(target.name) or rc.mapped_reason(rc.LOAD_POINT_REASONS, code, stop_kind=stop_kind)
     elif code == "context_exceeded":
         context = run.observations[target.name]["load_test"]["context_windows"][target.name]
         yield rc.mapped_reason(rc.LOAD_POINT_REASONS, code, context=context)

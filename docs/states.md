@@ -98,9 +98,11 @@ maximum is computed independently. Other inconclusive reasons include
 slowdown over the configured limit uses `interference_slowdown_exceeded`. If
 client scheduling delay overlaps that slowdown, the condition is inconclusive
 with `client_delayed`. Per-condition and per-shape evidence remains in
-`metrics.points`. For Load, a `run_stopped` reason with `stop_kind` set to
-`endpoints_unresponsive` can describe an abort of that target while other targets
-continue.
+`metrics.points`. A condition cut short by a run stop names that stop with the same
+code as the other checks, such as `error_threshold_reached` or
+`memory_limit_reached`. `endpoint_unresponsive` can describe an abort of that target
+while other targets continue. `run_stopped` remains for stops without a code of
+their own, with the cause in `stop_kind`.
 
 ## Baseline comparability
 

@@ -333,7 +333,7 @@ def test_error_threshold_fails_one_condition_and_stops_the_next(monkeypatch):
         ("fail", "error_rate"), ("inconclusive", "run_stopped")]
     assert_reasons(check, "error_rate_exceeded",
                    sentence="2 of 2 load conditions did not pass (1 fail, 1 unfinished); leading cause (1 of 2): endpoint error allowance exceeded.")
-    assert_reason_codes(check, ["error_rate_exceeded", ("run_stopped", {"stop_kind": states.STOP_KIND_ERROR_THRESHOLD})])
+    assert_reason_codes(check, ["error_rate_exceeded", ("error_threshold_reached", {"max_errors": 1})])
 
 
 def test_unresponsive_endpoint_fails_one_condition_and_stops_the_next(monkeypatch):
@@ -354,7 +354,7 @@ def test_unresponsive_endpoint_fails_one_condition_and_stops_the_next(monkeypatc
     assert run.stop_cause.kind == states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
     assert_reasons(check, "error_rate_exceeded",
                    sentence="2 of 2 load conditions did not pass (1 fail, 1 unfinished); leading cause (1 of 2): endpoint error allowance exceeded.")
-    assert_reason_codes(check, ["error_rate_exceeded", ("run_stopped", {"stop_kind": states.STOP_KIND_ENDPOINTS_UNRESPONSIVE})])
+    assert_reason_codes(check, ["error_rate_exceeded", ("endpoint_unresponsive", {"consecutive_failures": 2})])
 
 
 def test_cancelled_executor_without_a_run_stop_is_run_stopped_none(monkeypatch):
@@ -389,9 +389,9 @@ def test_cancelled_executor_without_a_run_stop_is_run_stopped_none(monkeypatch):
     assert_reason_codes(check, [("run_stopped", {"stop_kind": "none"})])
 
 
-def test_run_stopped_names_this_targets_endpoint_abort_when_no_run_stop_is_latched(monkeypatch):
+def test_a_cut_condition_names_this_targets_endpoint_abort_when_no_run_stop_is_latched(monkeypatch):
     """Hand-set: this target's endpoint aborted (run.endpoint_health) while the run-wide cause stayed unlatched, as
-    when another target still answers. The run_stopped group states this target's stop, not the run-wide none."""
+    when another target still answers. The cut conditions state this target's stop, not the run-wide none."""
     class Paused(Client):
         def __init__(self):
             super().__init__()
@@ -412,15 +412,17 @@ def test_run_stopped_names_this_targets_endpoint_abort_when_no_run_stop_is_latch
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
         run.endpoint_health[c.targets[0].name]["abort_reason"] = "Endpoint unresponsive"
+        run.endpoint_abort_reasons[c.targets[0].name] = rc.reason(
+            "endpoint_unresponsive", silence_seconds=30.0, consecutive_failures=3)
         found.append((run, load.result(run, c.targets[0])))
 
     found = []
     run_load_virtual(monkeypatch, body())
     run, check = found[0]
     assert run.stop_cause is None and check.status == "inconclusive"
-    assert_reasons(check, "run_stopped", sentence="2 of 2 load conditions unfinished: run stopped before sufficient evidence was collected.",
-                   stop_kind="endpoints_unresponsive")
-    assert_reason_codes(check, [("run_stopped", {"stop_kind": "endpoints_unresponsive"})])
+    assert_reasons(check, "endpoint_unresponsive", sentence="2 of 2 load conditions unfinished: run stopped before sufficient evidence was collected.",
+                   silence_seconds=30.0, consecutive_failures=3)
+    assert_reason_codes(check, ["endpoint_unresponsive"])
 
 
 def test_request_budget_leaves_every_condition_budget_limited(monkeypatch):

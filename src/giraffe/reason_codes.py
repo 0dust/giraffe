@@ -161,7 +161,6 @@ TOOL_CONVERSATION_REASONS = frozenset({
     "protocol_or_api_failure", "not_dispatched", "validation_limit", "invalid_call", "unexpected_call",
     "expected_calls", "reasoning_without_answer", "final_answer_mismatch", *states.REQUEST_STATUSES,
 })
-# On a Load reason, endpoints_unresponsive includes a target-local endpoint abort.
 # "none" means no stop cause was latched.
 STOP_KIND_VALUES = frozenset({*states.STOP_KINDS, "none"})
 # load_test.delivery_cause and the interference qualification branches in load_test.assess_point.

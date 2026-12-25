@@ -704,7 +704,9 @@ def test_load_keeps_a_targets_watchdog_stop_separate_from_its_peer(monkeypatch, 
         assert [record.status for record in report.requests if record.target == "local"] == ["failed"] * 2
         assert [record.status for record in report.requests if record.target == "peer"] == ["completed"] * (1 if stop_peer else 30)
 
-        endpoint_stop = rc.reason("run_stopped", stop_kind=states.STOP_KIND_ENDPOINTS_UNRESPONSIVE)
+        endpoint_stop = local.reasons[-1]
+        assert endpoint_stop.code == "endpoint_unresponsive"
+        assert endpoint_stop.params["consecutive_failures"] == 2 and endpoint_stop.params["silence_seconds"] >= .1
         if stop_peer:
             assert_reasons(local, "run_stopped_by_user", sentence="Stopped by you after 3 of 60 planned requests.",
                            sent=3, planned=60)
