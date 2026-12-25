@@ -1,4 +1,4 @@
-"""First-answer time is compared separately for cached and uncached prompts (#291)."""
+"""First-answer time is compared separately for mostly cached and mostly uncached prompts (#291)."""
 import json
 
 import pytest
@@ -51,6 +51,65 @@ def test_uncached_regression_hidden_by_pooled_median_fails_the_baseline():
     assert "First-answer time is also compared separately" in compared.baseline["method"]
     assert baseline_check(compared).status == compared.baseline["status"] == "fail"
     assert compared.overall == "fail"
+
+
+@pytest.mark.parametrize("engine_counts", [False, True], ids=["usage", "llamacpp"])
+@pytest.mark.parametrize("reused", [2, 43, 49])
+def test_small_cache_hits_cannot_hide_a_mostly_uncached_regression(tmp_path, reused, engine_counts):
+    # Chat templates and shared prefixes reuse part of nearly every prompt, so no request reports zero.
+    current, old = cache_report(uncached_ms=200), cache_report("baseline")
+    for report in (current, old):
+        for index, record in enumerate(report.requests):
+            record.cached_prompt_tokens = 98 if index < 14 else reused
+        if engine_counts:
+            use_prefill_counts(report)
+    current, old = [load_report(write_report(report, tmp_path / report.run_id)) for report in (current, old)]
+    compared = compare_baseline(current, old)
+    serving = rows(compared)
+    assert serving["first_output_ms"]["status"] == "pass"
+    uncached, cached = serving["first_output_uncached_ms"], serving["first_output_cached_ms"]
+    assert (uncached["baseline"], uncached["current"], uncached["status"]) == (100, 200, "fail")
+    assert (cached["baseline"], cached["current"], cached["status"]) == (20, 20, "pass")
+    assert uncached["evidence_ids"] == [r.id for r in current.requests[14:]]
+    assert cached["evidence_ids"] == [r.id for r in current.requests[:14]]
+    assert baseline_check(compared).status == compared.overall == "fail"
+
+
+@pytest.mark.parametrize("total,reused,metric", [
+    (100, 50, "first_output_cached_ms"),
+    (100, 49, "first_output_uncached_ms"),
+    (101, 51, "first_output_cached_ms"),
+    (101, 50, "first_output_uncached_ms"),
+])
+def test_half_the_prompt_reused_is_the_split_boundary(total, reused, metric):
+    report = cache_report()
+    for record in report.requests[14:]:
+        record.input_tokens, record.cached_prompt_tokens = total, reused
+    samples = {}
+    _metric_values(report.requests, check="serving", timing_records=samples)
+    boundary = {record.id for record in report.requests[14:]}
+    assert boundary <= {record.id for record in samples[metric]}
+    assert boundary.isdisjoint(record.id for record in samples[(SPLIT - {metric}).pop()])
+
+
+def test_only_small_cache_hits_add_no_split_rows():
+    current, old = cache_report(), cache_report("baseline")
+    for record in current.requests + old.requests:
+        record.cached_prompt_tokens = 22
+    assert not SPLIT & rows(compare_baseline(current, old)).keys()
+
+
+def test_mostly_uncached_rows_require_matching_partial_reuse():
+    # The slower answers processed the whole prompt; the baseline skipped 43% of it.
+    current, old = cache_report(uncached_ms=200), cache_report("baseline")
+    for record in old.requests[14:]:
+        record.cached_prompt_tokens = 43
+    compared = compare_baseline(current, old)
+    uncached = rows(compared)["first_output_uncached_ms"]
+    assert (uncached["baseline_samples"], uncached["current_samples"]) == (5, 5)
+    assert uncached["status"] == "inconclusive" and uncached["change_withheld"]
+    assert [w["code"] for w in uncached["warnings"]] == ["input_work_changed"]
+    assert baseline_check(compared).status == "pass"
 
 
 def test_split_row_evidence_ids_are_exactly_its_cohort():
@@ -112,13 +171,13 @@ def test_saved_engine_cache_counts_with_usage_total_match_complete_prefill(tmp_p
     saved = []
     for report in (current, old):
         for record in report.requests:
-            reused = 5 if record.cached_prompt_tokens else 0
+            reused = 40 if record.cached_prompt_tokens else 0
             record.input_tokens, record.cached_prompt_tokens = 49, None
             set_prefill(record, None, reused)
         saved.append(load_report(write_report(report, tmp_path / report.run_id)))
     for report in saved:
         assert [(r.input_tokens, r.cached_prompt_tokens, r.prefill.processed_tokens, r.prefill.cached_tokens)
-                for r in report.requests] == [(49, None, None, 5)] * 14 + [(49, None, None, 0)] * 5
+                for r in report.requests] == [(49, None, None, 40)] * 14 + [(49, None, None, 0)] * 5
     complete = [report.model_copy(deep=True) for report in saved]
     for report in complete:
         for record in report.requests:
@@ -403,11 +462,11 @@ def test_one_sided_cache_cohort_does_not_report_different_histories(scenario):
     elif scenario == "multi_user":
         current = live_user_report()
     else:
-        current = scheduled_users(20)
+        current = scheduled_users(60)
     old = current.model_copy(deep=True)
     old.run_id = "baseline"
     for record in current.requests:
-        record.cached_prompt_tokens = 20
+        record.cached_prompt_tokens = 60
     for record in old.requests:
         record.cached_prompt_tokens = 0
     compared = compare_baseline(current, old)
@@ -472,7 +531,7 @@ def test_multi_user_live_history_checks_follow_measured_cache_cohorts(session_id
     current, old = (live_user_report(session_ids=session_ids) for _ in range(2))
     for run in (current, old):
         for record in run.requests:
-            record.cached_prompt_tokens = 20 if record.workload["conversation_sequence"] == 1 else 0
+            record.cached_prompt_tokens = 60 if record.workload["conversation_sequence"] == 1 else 0
             if missing_hash and record.workload["conversation_sequence"] == 2 and record.workload["turn_id"] == 1:
                 record.request_hash = " "
     for record in current.requests:
@@ -497,7 +556,7 @@ def test_multi_user_live_history_checks_follow_measured_cache_cohorts(session_id
 def test_cached_cohort_with_different_uncached_input_is_not_like_for_like():
     current = cache_report()
     for record in current.requests[:14]:
-        record.cached_prompt_tokens = 20
+        record.cached_prompt_tokens = 60
     serving = rows(compare_baseline(current, cache_report("baseline")))
     cached = serving["first_output_cached_ms"]
     assert cached["status"] == "inconclusive"
@@ -580,7 +639,7 @@ def test_metric_values_split_uses_arrival_clock_and_partitions_first_answers():
     assert list(values).index("first_output_uncached_ms") == list(values).index("first_output_ms") + 1
 
 
-def scheduled_users(cached_tokens):
+def scheduled_users(cached_tokens, *, hits=2):
     from tests.test_multi_user_reporting import user_report
 
     report = user_report()
@@ -593,7 +652,7 @@ def scheduled_users(cached_tokens):
     for request in report.requests:
         request.workload.update(scenario="arrivals", role="arrivals", population=window["population"])
         index = int(request.id.rsplit("-", 1)[1])
-        request.cached_prompt_tokens = cached_tokens if index < 2 else 0
+        request.cached_prompt_tokens = cached_tokens if index < hits else 0
     source["settings"] = settings
     summary = summarize(source, report.requests)
     report.checks[0].metrics["multi_user"] = summary
@@ -603,7 +662,7 @@ def scheduled_users(cached_tokens):
 
 def test_scheduled_users_compare_uncached_first_answers_when_cached_input_changes():
     # Same cache-hit share; the hits reuse less of the prompt now, so pooled uncached input differs.
-    compared = compare_baseline(scheduled_users(20), scheduled_users(100))
+    compared = compare_baseline(scheduled_users(60, hits=3), scheduled_users(100, hits=3))
     by_user = {}
     for row in compared.baseline["targets"][0]["comparisons"]:
         if row["check"] == "multi_user" and row["metric"] in {"first_output_ms", "first_output_uncached_ms"}:
@@ -628,7 +687,7 @@ def test_headline_keeps_pooled_rows_unless_a_split_row_fails():
     failing = comparison_summary(compare_baseline(cache_report(uncached_ms=200), cache_report("baseline")))
     first = failing["rows"][0]
     assert first["metric"] == "first_output_uncached_ms"
-    assert first["label"] == "First useful output · uncached prompt · median"
+    assert first["label"] == "First useful output · mostly uncached prompt · median"
     assert first["verdict"] == "Regression detected"
 
 
@@ -642,8 +701,8 @@ def test_summary_labels_and_unknown_cache_counts():
         only.baseline["targets"] = [target]
         projected.append(comparison_summary(only)["rows"][0])
     by_metric = {row["metric"]: row for row in projected}
-    assert by_metric["first_output_cached_ms"]["label"] == "First useful output · cached prompt · median"
-    assert by_metric["first_output_uncached_ms"]["label"] == "First useful output · uncached prompt · median"
+    assert by_metric["first_output_cached_ms"]["label"] == "First useful output · mostly cached prompt · median"
+    assert by_metric["first_output_uncached_ms"]["label"] == "First useful output · mostly uncached prompt · median"
     assert by_metric["first_output_uncached_ms"]["samples"] == "Baseline n=5 · Current n=2 · 3 unknown cache"
     assert all(row["evidence_section"] == "timing" for row in projected)
 
@@ -660,7 +719,7 @@ def test_performance_view_lists_split_timing_rows():
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_browser_comparison_labels_and_unknown_cache_counts():
     run_render_checks(r"""
-for(const [metric,label] of [['first_output_uncached_ms','First useful output · uncached prompt'],['first_output_cached_ms','First useful output · cached prompt']]){
+for(const [metric,label] of [['first_output_uncached_ms','First useful output · mostly uncached prompt'],['first_output_cached_ms','First useful output · mostly cached prompt']]){
  const row={metric,aggregation:'median',status:'inconclusive',baseline:100,current:110,baseline_samples:40,current_samples:37,
    cache_unknown_samples:{baseline:0,current:3},
    warnings:[{code:'cache_evidence_missing',message:'3 current and 0 baseline first-answer samples lacked usable prompt-cache evidence.'}]};
@@ -670,7 +729,7 @@ for(const [metric,label] of [['first_output_uncached_ms','First useful output ·
  assert(html.includes('<small>n=40</small>'));
  assert(html.includes('Some responses lack prompt-cache evidence.'));
  const share=comparisonTable([{...row,warnings:[{code:'cache_share_changed',message:'The share changed.'}]}]);
- assert(share.includes('Cache-hit share changed between runs.'));
+ assert(share.includes('Share of mostly cached requests changed between runs.'));
 }
 """)
 
@@ -704,7 +763,7 @@ def test_unmatched_split_withholds_change_in_json_and_summary():
     assert (uncached["baseline"], uncached["current"]) == (100, 200)
     assert (uncached["baseline_samples"], uncached["current_samples"]) == (19, 5)
     assert uncached["evidence_ids"] == [request.id for request in compared.requests[14:]]
-    assert "cache-hit share" in uncached["reason"]
+    assert "share of mostly cached requests" in uncached["reason"]
 
     # Put the unqualified secondary row in the summary's limited display.
     target = compared.baseline["targets"][0]
@@ -721,7 +780,7 @@ const html=comparisonTable([{json.dumps(uncached)}]);
 assert(html.includes('<dt>Change</dt><dd>Not comparable</dd>'));
 assert(!html.includes('+100%'));
 assert(!html.includes('95% interval'));
-assert(html.includes('Cache-hit share changed between runs.'));
+assert(html.includes('Share of mostly cached requests changed between runs.'));
 """)
 
 
@@ -779,9 +838,9 @@ def test_terminal_baseline_lines_show_split_samples_and_unknown_cache():
     compared = compare_baseline(cache_report(uncached_ms=200, count=40, cached=24, unknown=3),
                                 cache_report("baseline", count=40, cached=24, unknown=3))
     text = " ".join(render_summary(compared)[0].split())
-    assert "First useful output · uncached prompt · median" in text
+    assert "First useful output · mostly uncached prompt · median" in text
     assert "; Baseline n=13 · 3 unknown cache · Current n=13 · 3 unknown cache" in text
-    assert text.count("; Baseline n=") == text.count("· uncached prompt") + text.count("· cached prompt")
+    assert text.count("; Baseline n=") == text.count("· mostly uncached prompt") + text.count("· mostly cached prompt")
 
 
 def test_conversation_cached_row_keeps_its_uncached_input_check():
@@ -793,7 +852,7 @@ def test_conversation_cached_row_keeps_its_uncached_input_check():
             request.cached_prompt_tokens = cached_tokens if request.workload["turn_id"] == 1 else 0
         return report
 
-    target = compare_baseline(conversation(20), conversation(100)).baseline["targets"][0]
+    target = compare_baseline(conversation(60), conversation(100)).baseline["targets"][0]
     cached = [row for row in target["comparisons"] if row["metric"] == "first_output_cached_ms"]
     assert cached
     for row in cached:

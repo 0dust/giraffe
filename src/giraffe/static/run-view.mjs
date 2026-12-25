@@ -262,7 +262,7 @@ export function comparisonChange(row) {
   return `${percent>0?'+':''}${number(percent,1)}%`;
 }
 export function comparisonMetricLabel(row) {
-  return ({attribution_outcome:'Attribution outcome',correctness_rate:'Correct answers',valid_completion_rate:'Completed valid responses',error_rate:'Request errors',latency_ms:'Full response time',latency_p95_ms:'Full response time · p95',first_output_ms:'First useful output',first_output_p95_ms:'First useful output · p95',first_output_uncached_ms:'First useful output · uncached prompt',first_output_cached_ms:'First useful output · cached prompt',max_stream_gap_ms:'Longest pause per response',max_stream_gap_p95_ms:'Longest pause per response · p95',output_tokens_per_second:'Output rate, including initial wait',generation_tokens_per_second:'Generation pace',output_tokens:'Answer length · tokens',output_chars:'Answer length · characters'})[row.metric]||human(row.metric);
+  return ({attribution_outcome:'Attribution outcome',correctness_rate:'Correct answers',valid_completion_rate:'Completed valid responses',error_rate:'Request errors',latency_ms:'Full response time',latency_p95_ms:'Full response time · p95',first_output_ms:'First useful output',first_output_p95_ms:'First useful output · p95',first_output_uncached_ms:'First useful output · mostly uncached prompt',first_output_cached_ms:'First useful output · mostly cached prompt',max_stream_gap_ms:'Longest pause per response',max_stream_gap_p95_ms:'Longest pause per response · p95',output_tokens_per_second:'Output rate, including initial wait',generation_tokens_per_second:'Generation pace',output_tokens:'Answer length · tokens',output_chars:'Answer length · characters'})[row.metric]||human(row.metric);
 }
 export function comparisonWarnings(row) {
   return row.warnings?.length?row.warnings.map(w=>w.message):row.status==='inconclusive'?[row.reason||'Insufficient evidence to interpret this change.']:[];
@@ -282,7 +282,7 @@ export function comparisonWarningSummary(row) {
     else if(warning.code==='missing_timing')notes.push('Some response timings are missing.');
     else if(warning.code==='timing_version')notes.push('Timing measurement methods differ.');
     else if(warning.code==='cache_evidence_missing')notes.push('Some responses lack prompt-cache evidence.');
-    else if(warning.code==='cache_share_changed')notes.push('Cache-hit share changed between runs.');
+    else if(warning.code==='cache_share_changed')notes.push('Share of mostly cached requests changed between runs.');
     else notes.push(warning.message);
   }
   return [...new Set(notes.length?notes:comparisonWarnings(row))];

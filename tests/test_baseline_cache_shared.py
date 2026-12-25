@@ -29,7 +29,8 @@ def test_cached_initial_response_keeps_shared_check_evidence(monkeypatch, tmp_pa
             record = await super().execute(spec, **kwargs)
             # This client finishes the stream with its last simulated answer.
             record.elapsed_ms = record.stream_end_ms = record.last_output_ms
-            record.cached_prompt_tokens = int(self.initial_hit and spec.scenario == "initial")
+            record.cached_prompt_tokens = (
+                record.input_tokens if self.initial_hit and spec.scenario == "initial" else 0)
             record.cache_source = "usage.prompt_tokens_details.cached_tokens"
             return record
 
@@ -56,7 +57,8 @@ def test_cached_initial_response_keeps_shared_check_evidence(monkeypatch, tmp_pa
     for report, hit in ((baseline, False), (current, initial_hit)):
         records = report.requests
         checks = {check.id: check for check in report.checks}
-        assert [record.cached_prompt_tokens for record in records] == [int(hit), 0, 0, 0, 0, 0]
+        assert [record.cached_prompt_tokens for record in records] == [
+            records[0].input_tokens if hit else 0, 0, 0, 0, 0, 0]
         assert [checks[check].evidence_ids for check in CHECKS] == [
             [record.id for record in records[start:]] for start in (0, 0, 1, 3)
         ]
@@ -95,7 +97,7 @@ def test_saved_ordinary_cache_groups_are_independent_of_dedicated_prefill(monkey
         ordinary = [r for r in report.requests if "serving" in r.check_ids and "prefill" not in r.check_ids]
         hit = next(r for r in ordinary if r.scenario == "warm")
         for record in ordinary:
-            reused = int(ordinary_hit and record is hit)
+            reused = record.input_tokens if ordinary_hit and record is hit else 0
             record.cached_prompt_tokens = reused
             if record.prefill is not None:
                 record.prefill = record.prefill.model_copy(update={

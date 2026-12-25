@@ -757,7 +757,7 @@ def _valid_completion(record: RequestRecord, check: str | None) -> bool:
 _P95_MINIMUM_SAMPLES = 20
 _TAIL_TIMING_METRICS = {f"{name.removesuffix('_ms')}_p95_ms": name
                         for name in ("latency_ms", "first_output_ms", "max_stream_gap_ms")}
-# First-answer time split by reported prompt-cache reuse; each is a cohort of first_output_ms.
+# First-answer time split at half the prompt reused from cache; each is a cohort of first_output_ms.
 _CACHE_SPLIT_METRICS = {"first_output_uncached_ms": "first_output_ms",
                         "first_output_cached_ms": "first_output_ms"}
 
@@ -778,6 +778,12 @@ def _split_prompt_work(record: RequestRecord) -> tuple[int, int] | None:
             if processed is None and timing.cached_tokens is not None and None not in counts:
                 return counts
     return (processed, cached) if processed is not None else None
+
+
+def _mostly_cached(work: tuple[int, int]) -> bool:
+    """Whether at least half of the prompt was reused; templates alone often reuse a few tokens."""
+    processed, cached = work
+    return cached > 0 and cached >= processed
 
 
 def _uses_arrival_clock(record: RequestRecord) -> bool:
@@ -840,7 +846,7 @@ def _cache_split_cohort(records, check, request_id_counts=None):
             continue
         work = _split_prompt_work(record)
         first = _split_first_output(record)
-        reuse = "cached" if work is not None and work[1] > 0 else "uncached"
+        reuse = "cached" if work is not None and _mostly_cached(work) else "uncached"
         metric = f"first_output_{reuse}_ms"
         if not record.id.strip() or request_id_counts[record.id] != 1:
             if work is not None and first is not None:
@@ -848,7 +854,7 @@ def _cache_split_cohort(records, check, request_id_counts=None):
             continue
         cohort.completions += 1
         if work is not None:
-            cohort.reported[work[1] > 0] += 1
+            cohort.reported[_mostly_cached(work)] += 1
         if first is None:
             continue
         cohort.measured += 1
@@ -871,9 +877,9 @@ def _cache_share_warning(current, old):
     for population, counts in (("measured first answers", measured), ("valid completions", reported)):
         shares = [Fraction(mix[True], sum(mix.values())) for mix in counts if sum(mix.values())]
         if len(shares) == 2 and abs(shares[0] - shares[1]) > Fraction(1, 10):
-            warning = (f"The cache-hit share among {population} with known cache evidence changed from "
+            warning = (f"The share of mostly cached requests among {population} with known cache evidence changed from "
                        f"{float(shares[1]):.0%} to {float(shares[0]):.0%}. "
-                       "Cached and uncached requests represent different populations across runs.")
+                       "Mostly cached and mostly uncached requests represent different populations across runs.")
             return warning
     return None
 
@@ -3459,7 +3465,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     if split:
                         # The point-level shape mix still qualifies each cohort, as it does tail rows.
                         metric_mix_changed |= mix_changed
-                        if metric == "first_output_cached_ms" and not empty_split:
+                        if not empty_split:  # Partial reuse leaves different prompt work in either group.
                             metric_input_changed |= _uncached_input_work_changed(current_samples, old_samples, threshold)
                     if scheduled_user and timing_metric in TIMING_METRICS and not empty_split:
                         metric_input_changed = (_measured_token_work_changed(current_samples, old_samples, threshold,
@@ -3794,8 +3800,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     comparison["comparability"] = states.worst_baseline_comparability([
         entry["comparability"] for entry in comparison["targets"]])
     if any(row["metric"] in _CACHE_SPLIT_METRICS for entry in comparison["targets"] for row in entry["comparisons"]):
-        comparison["method"] += (" First-answer time is also compared separately for requests with zero and with any "
-                                 "reported cached prompt tokens; requests without usable cache evidence are counted as unknown.")
+        comparison["method"] += (" First-answer time is also compared separately for requests that reused at least half of their prompt "
+                                 "tokens from cache and requests that reused less; requests without usable cache evidence are counted as unknown.")
     result.baseline = comparison
     interrupted = {(item["target"], item["id"]) for item in
                    result.observations.get("resources", {}).get("memory_interrupted_checks", [])}
@@ -4448,8 +4454,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
               "error_rate": "Request errors", "latency_ms": "Full response time",
               "latency_p95_ms": "Full response time · p95", "first_output_ms": "First useful output",
               "first_output_p95_ms": "First useful output · p95",
-              "first_output_uncached_ms": "First useful output · uncached prompt",
-              "first_output_cached_ms": "First useful output · cached prompt", "max_stream_gap_ms": "Longest pause per response",
+              "first_output_uncached_ms": "First useful output · mostly uncached prompt",
+              "first_output_cached_ms": "First useful output · mostly cached prompt", "max_stream_gap_ms": "Longest pause per response",
               "max_stream_gap_p95_ms": "Longest pause per response · p95",
               "output_tokens_per_second": "Output rate, including initial wait",
               "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",

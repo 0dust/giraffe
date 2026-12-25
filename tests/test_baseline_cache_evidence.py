@@ -85,7 +85,7 @@ def test_saved_arrival_cache_split_uses_arrival_duration(tmp_path):
 
 @pytest.mark.parametrize("clock_fault", ["negative-ready", "late-dispatch"])
 def test_scheduled_user_cache_split_rejects_invalid_clock_order(tmp_path, clock_fault):
-    current, old = scheduled_users(20), scheduled_users(20)
+    current, old = scheduled_users(60), scheduled_users(60)
     old.run_id = "baseline"
     for record in current.requests[2:4]:
         if clock_fault == "negative-ready":
