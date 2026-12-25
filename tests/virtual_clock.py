@@ -63,8 +63,9 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     The clock is frozen while the loop waits on real work it cannot see the end of
     (design A3): executor jobs (tracked by their ``concurrent.futures.Future``, so a
     cancelled job whose thread still runs keeps it frozen), ``asyncio.wrap_future``
-    handoffs from other threads (V4), and live subprocesses (V5). Frozen longer than
-    ``STALL_SECONDS`` of real time is a loud failure, never a virtual timeout.
+    handoffs from other threads (V4), live subprocesses (V5), and default executor
+    shutdown. Frozen longer than ``STALL_SECONDS`` of real time is a loud failure,
+    never a virtual timeout.
     Not tracked: callbacks posted with ``call_soon_threadsafe`` with no future, and
     real fds/sockets (use SimEndpoint; F22/F26).
     """
@@ -151,6 +152,16 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         delivered = asyncio.futures.wrap_future(job, loop=self)
         self.track_handoff(job, getattr(func, "__qualname__", repr(func)), delivered)
         return delivered
+
+    async def shutdown_default_executor(self, *args, **kwargs):
+        # asyncio joins the pool on a separate thread, outside run_in_executor.
+        # Keep Runner's shutdown deadline from firing while that join is pending.
+        token = object()
+        self.track_foreign(token, "default executor shutdown")
+        try:
+            await super().shutdown_default_executor(*args, **kwargs)
+        finally:
+            self.release_foreign(token)
 
     async def _make_subprocess_transport(self, *args, **kwargs):
         transport = await super()._make_subprocess_transport(*args, **kwargs)

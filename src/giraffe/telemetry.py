@@ -60,7 +60,14 @@ SPEC_DECODE = {
     "vllm:spec_decode_num_accepted_tokens_total": ("spec_decode_accepted_tokens", "counter", "tokens"),
     "vllm:spec_decode_num_accepted_tokens_per_pos_total": ("spec_decode_accepted_tokens_per_pos", "counter", "tokens"),
 }
-V1 = V1 | SPEC_DECODE
+PROMPT_SOURCE_COUNTER = "vllm:prompt_tokens_by_source_total"
+PROMPT_SOURCE_FAMILY = "prompt_tokens_by_source"
+PROMPT_SOURCES = {
+    "local_compute": "Computed locally",
+    "local_cache_hit": "Local cache hits",
+    "external_kv_transfer": "External KV transfers",
+}
+V1 = V1 | SPEC_DECODE | {PROMPT_SOURCE_COUNTER: (PROMPT_SOURCE_FAMILY, "counter", "tokens")}
 # SGLang v0.5.22 (baa9befa3815), srt/observability/metrics_collector.py:
 # scheduler gauges, NOT cumulative counters. Acceptance length includes the bonus token.
 SGLANG_SPEC_DECODE = {
@@ -742,29 +749,34 @@ def parse(body, target, config, *, host=False):
     clock_counts = []
     reserved = set()
     lines = body.splitlines()
-    passes = (False, True) if mapping.keys() & OPTIONAL_SPEC_DECODE.keys() else (False,)
-    for optional in passes:
+    # Spend the bounded series budget on existing families first, regardless
+    # of the order in which the exporter lists prompt sources.
+    optional_names = OPTIONAL_SPEC_DECODE.keys() | {PROMPT_SOURCE_COUNTER}
+    passes = [mapping.keys() - optional_names, mapping.keys() & OPTIONAL_SPEC_DECODE.keys()]
+    if PROMPT_SOURCE_COUNTER in mapping and PROMPT_SOURCE_COUNTER in body:
+        passes.append({PROMPT_SOURCE_COUNTER})
+    for index, names in enumerate(passes):
+        if not names:
+            continue
         for line in lines:
             if line.lstrip().startswith("#") or not line.strip():
                 continue
             match = LINE.fullmatch(line)
             if not match:
                 name_match = re.match(r"\s*([^\s{]+)", line)
-                if name_match and name_match[1] in mapping and (
-                        name_match[1] in OPTIONAL_SPEC_DECODE or name_match[1] in GPU):
+                if name_match and name_match[1] in names and (
+                        name_match[1] in optional_names or name_match[1] in GPU):
                     invalid_families.add(mapping[name_match[1]][0])
                 continue
-            if not optional:
+            if index == 0:
                 recognized += 1
             name, raw_labels, raw_value, raw_time = match.groups()
-            if (name in OPTIONAL_SPEC_DECODE) != optional:
-                continue
-            if name not in mapping:
+            if name not in names:
                 continue
             family, kind, unit = mapping[name]
             sample_value = float(raw_value)
             if not math.isfinite(sample_value):
-                if name in OPTIONAL_SPEC_DECODE or name in GPU:
+                if name in optional_names or name in GPU:
                     invalid_families.add(family)
                 continue
             bucket = clock_counts if name == CLOCK_EVENTS_METRIC else samples
@@ -773,7 +785,7 @@ def parse(body, target, config, *, host=False):
             elif (host and family in HOST_SINGLE_SERIES) or len(bucket) - len(reserved) >= config.metrics_max_series:
                 truncated_families.add(family)
                 continue
-            if name in OPTIONAL_SPEC_DECODE or name in GPU:
+            if name in optional_names or name in GPU:
                 parsed_labels = strict_labels(raw_labels)
                 if parsed_labels is None:
                     invalid_families.add(family)
@@ -789,6 +801,13 @@ def parse(body, target, config, *, host=False):
                 if len(value) > MAX_METRICS_LABEL_CHARS:
                     truncated_families.add(family)
                 labels[key] = value[:MAX_METRICS_LABEL_CHARS]
+            safe_labels = sanitize(labels)
+            if name == PROMPT_SOURCE_COUNTER and (
+                labels.get("source") not in PROMPT_SOURCES or safe_labels != labels
+                or not sample_value.is_integer() or not 0 <= sample_value < 2**53
+            ):
+                invalid_families.add(family)
+                continue
             timestamp = float(raw_time) if raw_time else None
             age = time.time() - timestamp / 1000 if timestamp is not None else None
             max_age = config.gpu_metrics_max_age_seconds() if family in GPU_FAMILIES else config.metrics_max_age_seconds
@@ -801,7 +820,7 @@ def parse(body, target, config, *, host=False):
                     "unit": unit,
                     "value": sample_value,
                     **({"invalid_value": True} if name in GPU and not _dcgm_value(sample_value) else {}),
-                    "labels": sanitize(labels),
+                    "labels": safe_labels,
                     "sample_timestamp_ms": timestamp,
                     "age_seconds": age,
                     "stale": stale,
@@ -1037,6 +1056,7 @@ async def sample_during(run, target, *, stop_event: asyncio.Event):
 
 def summarize(data, threshold):
     _, spec_deltas = _derive_spec_decode(data["snapshots"])
+    _, prompt_deltas = _derive_prompt_sources(data["snapshots"])
     latest_request_families = {family for family, _, _ in MTPLX.values()}
     groups = defaultdict(list)
     phases = defaultdict(set)
@@ -1073,9 +1093,10 @@ def summarize(data, threshold):
                 if resets
                 else "shared endpoint counter window; attribution unknown",
             )
-        if first["name"] in SPEC_DECODE:
+        if first["name"] in SPEC_DECODE or first["name"] == PROMPT_SOURCE_COUNTER:
             identity = (first["family"], tuple(sorted(first["labels"].items())))
-            row.update(delta=spec_deltas.get(identity),
+            deltas = prompt_deltas if first["name"] == PROMPT_SOURCE_COUNTER else spec_deltas
+            row.update(delta=deltas.get(identity),
                        interpretation="Matched fresh adjacent server-wide intervals only; excluded intervals are unknown; attribution unknown.")
         rows.append(row)
     identities = {
@@ -1223,6 +1244,54 @@ def _counter_intervals(snapshots, families, *, matching=True):
             continue
         intervals.append((elapsed, deltas))
     return intervals, excluded
+
+
+def _derive_prompt_sources(snapshots):
+    """Count the three disjoint token sources over the same server intervals."""
+    if not any(s.get("profile") == "vllm-v1" for s in snapshots):
+        return {}, {}
+    family = PROMPT_SOURCE_FAMILY
+    totals = dict.fromkeys(PROMPT_SOURCES, 0)
+    raw = defaultdict(int)
+    windows = []
+    for left, right in zip(snapshots, snapshots[1:]):
+        if (left.get("endpoint") != right.get("endpoint")
+                or any(s.get("profile") != "vllm-v1" for s in (left, right))):
+            continue
+        intervals, _ = _counter_intervals([left, right], [family])
+        if not intervals:
+            continue
+        # Remove only the source dimension. Every engine/model/replica must
+        # report all sources. A missing external counter is not a measured zero.
+        counters = intervals[0][1][family]
+        groups = defaultdict(set)
+        for labels in counters:
+            scope = dict(labels)
+            source = scope.pop("source", None)
+            groups[tuple(scope.items())].add(source)
+        if any(sources != PROMPT_SOURCES.keys() for sources in groups.values()):
+            continue
+        windows.append((left["elapsed_seconds"], right["elapsed_seconds"]))
+        for labels, delta in counters.items():
+            totals[dict(labels)["source"]] += int(delta)
+            raw[(family, labels)] += int(delta)
+
+    eligible = max(0, len(snapshots) - 1)
+    metrics = {}
+    for source, count in totals.items():
+        metrics[f"server_prompt_{source}_tokens"] = _derived(
+            count if windows else None, "tokens", f'{PROMPT_SOURCE_COUNTER}{{source="{source}"}}',
+            samples=len(windows), eligible=eligible,
+            observed_intervals=len(windows), excluded_intervals=eligible - len(windows),
+            first_elapsed_seconds=windows[0][0] if windows else None,
+            last_elapsed_seconds=windows[-1][1] if windows else None,
+            duration_seconds=sum(end - start for start, end in windows),
+            restore_tier=None, attribution="Server-wide, including any concurrent traffic.",
+            reason=None if windows else "No complete, fresh prompt-source interval with stable counters.",
+            cause=None if windows else "data_missing",
+            action=None if windows else "Check all three source labels across two consecutive vLLM scrapes.",
+        )
+    return metrics, raw
 
 
 def _spec_positions(left, right, totals):
@@ -1500,6 +1569,8 @@ def derive_server_metrics(data, *, host_configured=False):
     """
     snapshots = data.get("snapshots", [])
     metrics, _ = _derive_spec_decode(snapshots)
+    prompt_sources, _ = _derive_prompt_sources(snapshots)
+    metrics.update(prompt_sources)
     metrics.update(_derive_sglang_spec_decode(snapshots))
     metrics.update(_derive_mtplx(snapshots))
     for family in ("server_ttft", "server_queue", "server_inference"):
