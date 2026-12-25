@@ -749,7 +749,7 @@ def _window_summary(report, target, window, records, series, observation):
         "req/s", "Burst offers are counted separately in the Multi-user results" if with_bursts else
         "Recorded arrival scheduler transitions; distinct from intended concurrency", state="measured" if rates else "not_applicable")
     _bind_existing(report, by_id, window, population, observation, points, put, window_issue=window_issue)
-    _server_rows(report, target, window, observation, put, metrics)
+    source_rows = _server_rows(report, target, window, observation, put, metrics)
     _baseline_rows(report, target, window, population, point_rates, put)
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
@@ -765,6 +765,8 @@ def _window_summary(report, target, window, records, series, observation):
                   + tuple(key for key in metrics if key.startswith("mtplx_latest_")),
         "baseline": ("baseline_throughput", "baseline_timing", "baseline_generation", "baseline_quality", "baseline_capacity"),
     }
+    if source_rows:
+        sections["prompt_sources"] = source_rows
     from .availability import WindowFacts, explain_window
     facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
                         cohort=records, dispatched=dispatched)
@@ -956,7 +958,7 @@ def _bind_existing(report, by_id, window, records, observation, points, put, *, 
     put("cancel_followup", followup, "Post-cancellation follow-up delay", "ms", "Existing matched cancellation follow-up evidence", samples=1 if followup else 0, state="measured" if followup else "not_applicable")
 
 
-def _spec_decode_coverage(details):
+def _counter_coverage(details):
     observed = details.get("observed_intervals", 0)
     excluded = details.get("excluded_intervals", 0)
     note = f"{observed} / {observed + excluded} telemetry intervals"
@@ -972,7 +974,7 @@ def _spec_decode_coverage(details):
 
 
 def _server_rows(report, target, window, observation, put, metrics):
-    from .telemetry import derive_server_metrics
+    from .telemetry import PROMPT_SOURCES, derive_server_metrics
 
     telemetry = observation.get("serving_telemetry", {})
     target_config = next((t for t in report.manifest.get("config", {}).get("targets", []) if t.get("name") == target), {})
@@ -987,6 +989,8 @@ def _server_rows(report, target, window, observation, put, metrics):
         fresh = derive_server_metrics(telemetry)
         derived = {**derived, **{key: fresh[key] for key, _, _ in SPEC_DECODE_ROWS
                                 if key not in derived and key in fresh}}
+    prompt_rows = {f"server_prompt_{source}_tokens": label for source, label in PROMPT_SOURCES.items()
+                   if f"server_prompt_{source}_tokens" in derived}
     mapping = (
         ("server_ttft", "server_ttft_mean_ms", "TTFT (server-reported)", "ms"),
         ("gpu_utilization", "utilization", "GPU utilization", "%"),
@@ -1003,7 +1007,8 @@ def _server_rows(report, target, window, observation, put, metrics):
         ("server_tokens", "server_generated_tokens_per_second", "Server token throughput", "tok/s"),
         ("host_cpu", "host_cpu_percent", "Server CPU utilization", "%"),
         ("host_ram", "host_ram_used_bytes", "Server host RAM", "bytes"),
-    ) + tuple((key, key, label, unit) for key, label, unit in SPEC_DECODE_ROWS)
+    ) + tuple((key, key, label, unit) for key, label, unit in SPEC_DECODE_ROWS) + tuple(
+        (key, key, label, "tokens") for key, label in prompt_rows.items())
     # Scrapes have a separate collection window. Never relabel them as linked
     # request/stage samples. Preserve raw bounds/coverage in each row.
     for key, derived_key, label, unit in mapping:
@@ -1020,7 +1025,7 @@ def _server_rows(report, target, window, observation, put, metrics):
         metrics[key]["eligible_count"] = row.get("eligible_count", 0)
         metrics[key]["counts"] = {"sample": row.get("sample_count", 0), "eligible": row.get("eligible_count", 0),
                                   "missing": max(0, row.get("eligible_count", 0)-row.get("sample_count", 0))}
-        if key.startswith("spec_decode_"):
+        if key.startswith("spec_decode_") or key in prompt_rows:
             metrics[key]["partial"] = bool(row.get("details", {}).get("partial_coverage"))
             details = row.get("details", {})
             if key.startswith("spec_decode_sglang_"):
@@ -1031,7 +1036,7 @@ def _server_rows(report, target, window, observation, put, metrics):
                     "Server-wide; attribution to the selected request window is not established.") if v)
             else:
                 metrics[key]["sample_unit"] = "telemetry intervals"
-                metrics[key]["display_note"] = _spec_decode_coverage(details)
+                metrics[key]["display_note"] = _counter_coverage(details)
         if key in {"server_ttft", "server_queue", "server_inference"}:
             family = {"server_ttft": "server_ttft", "server_queue": "server_queue", "server_inference": "server_inference"}[key]
             metrics[key]["statistic"] = "counter-delta mean; not a request median"
@@ -1058,10 +1063,11 @@ def _server_rows(report, target, window, observation, put, metrics):
             eligible=coverage.get("observed_intervals", 0) + coverage.get("excluded_intervals", 0),
             scope="server-wide", collection_window="telemetry sample interval",
             partial=bool(coverage.get("partial_coverage")), sample_unit="telemetry intervals",
-            display_note=_spec_decode_coverage(coverage),
+            display_note=_counter_coverage(coverage),
             details={**coverage, "selected_window_attribution": "not established"})
     put("websocket_rtt", None, "WebSocket round-trip time", "ms", "Inference transport: HTTP/SSE", state="not_applicable",
         reason="HTTP/SSE requests have no WebSocket round trip.", action="An actual WebSocket transport and request/response timing would be required.")
+    return tuple(prompt_rows)
 
 
 def _excess_dispatches(snapshot):

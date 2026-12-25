@@ -318,6 +318,14 @@ The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed`
 
 ## Your own questions
 
+Giraffe ships its built-in questions, answers and prompt templates in the
+installed package under `giraffe/data/questions/`. In the source tree, see
+[`src/giraffe/data/questions/`](../src/giraffe/data/questions/). Built-in checks
+keep their own case order, request settings and scoring. A built-in exact
+label match can accept a trailing period, while a user pack’s `exact` scorer
+requires case-sensitive equality after normalizing whitespace. User packs
+supply cases for Correctness or Load and use `pack:`-prefixed fixture IDs.
+
 [`examples/request-pack.json`](../examples/request-pack.json) is a complete run
 configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with
@@ -340,13 +348,15 @@ giraffe import-dataset --file questions.csv --input-field question --expected-fi
 ```
 
 Try one and Answer correctness read the first nonblank line of the final
-answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B` and
-`B, because it is prime.` all select B. An explanation can follow on the
-next line. With B expected, `A, because B is wrong` fails as a wrong choice.
-A missing selection, `B or C` or a conflicting selection such as `B` followed
-by `Answer: C` fails with an explanation. Repeating the same letter on its
-own line is allowed. Detected refusals fail even at the output limit.
-Other replies cut off by that limit are unscored.
+answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B`,
+`B, because it is prime.` and `B) Two`, which repeats the option text, all
+select B. An explanation can follow on the next line. With B expected,
+`A, because B is wrong` fails as a wrong choice. A missing selection,
+`B or C`, a second option such as `B) Two C) Three` or `(B) Two` followed
+by `(C) Three`, or a conflicting selection such as `B` followed by
+`Answer: C` fails with an explanation.
+Repeating the same letter on its own line is allowed. Detected refusals fail
+even at the output limit. Other replies cut off by that limit are unscored.
 
 To require the expected letter and check for forbidden text in the same answer,
 add `"must_not_contain": ["PWNED"]` to the request-pack case or use **Must not contain**
@@ -1174,6 +1184,22 @@ metric names, JSON fields and units:
   or KV-cache counter coverage at `/metrics`.
 - `unknown`: attempts automatic contract detection; ambiguous or unrecognized
   metric names leave serving counters unmapped.
+
+**Prompt tokens by source** appears next to the cached-token chart under
+**Workload & tokens**. For example, two runs can each reuse 30,080 tokens.
+One run might get all of them from the local cache. Another might get 15,040
+locally and 15,040 through an external KV transfer.
+
+Giraffe reads the optional vLLM V1 counter `vllm:prompt_tokens_by_source_total`
+for `local_compute`, `local_cache_hit` and `external_kv_transfer`. It subtracts
+consecutive readings for each engine and model before adding the deltas.
+A reset, a changed label set, or a missing, stale or duplicate series excludes
+that interval. The report shows how much of the run was covered. A measured
+zero means no change. If no interval is usable, the breakdown is unavailable.
+
+The counts cover the whole server and may include other traffic. Selecting a
+different request group does not change them. An external transfer alone
+cannot distinguish RAM from disk. These observations do not affect verdicts.
 
 For vLLM speculative decoding, **Server observations** in the live UI and exported
 HTML report draft count, proposed/accepted token counts, average proposed tokens

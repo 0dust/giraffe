@@ -80,6 +80,33 @@ def test_cancelled_executor_job_keeps_the_clock_frozen_until_its_thread_ends(mon
     assert run_virtual(monkeypatch, scenario()) == (True, 1)
 
 
+def test_executor_shutdown_freezes_the_clock_until_workers_exit(monkeypatch):
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        pool = concurrent.futures.ThreadPoolExecutor(1)
+        loop.set_default_executor(pool)
+        # Submit directly so only the join, not run_in_executor, can freeze time.
+        release = threading.Event()
+        worker = pool.submit(release.wait, 5)
+        select = loop._selector.select
+
+        def poll(timeout=None):
+            # The loop decides whether to advance to the deadline before polling.
+            release.set()
+            return select(timeout)
+
+        monkeypatch.setattr(loop._selector, "select", poll)
+        # Model Runner's shutdown deadline on Python 3.11 as well as 3.12+.
+        async with asyncio.timeout(1):
+            await loop.shutdown_default_executor()
+        assert worker.done() and worker.result()
+        assert clock.monotonic() == 0
+        await asyncio.sleep(1)
+        assert clock.monotonic() == 1
+
+    run_virtual(monkeypatch, scenario())
+
+
 def spin_until(condition, seconds=5):
     end = time.perf_counter() + seconds
     while not condition() and time.perf_counter() < end:
