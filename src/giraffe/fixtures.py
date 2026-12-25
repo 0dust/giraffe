@@ -39,7 +39,6 @@ from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, 
 
 FIXTURE_VERSION = "0.3.0"
 CONTEXT_SIZING_VERSION = "full-window-v1"
-CONTEXT_LABEL_LENGTH = 6
 SUITE_VERSION = "0.3.0"
 _RESERVED_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n"}
 _CONTEXT_POSITION_SEPARATION = 32
@@ -119,7 +118,7 @@ def _context_questions() -> tuple[str, str, str, str, str, Mapping[str, str]]:
     labels = value["expected"]
     ids = {f"context.{size}.{position}.v2" for size in _CONTEXT_SIZES for position in rc.CONTEXT_POSITIONS}
     if (not isinstance(labels, dict) or set(labels) != ids
-            or any(not isinstance(label, str) or not re.fullmatch(rf"[0-9A-F]{{{CONTEXT_LABEL_LENGTH}}}", label) for label in labels.values())):
+            or any(not isinstance(label, str) or not re.fullmatch(r"[0-9A-F]{6}", label) for label in labels.values())):
         raise ValueError("context.json must supply a six-character label for each size and position")
     return prefix, fact, filler, suffix, alternate, MappingProxyType(labels)
 
@@ -377,114 +376,26 @@ RECALL_MISS_TEXT: dict[RecallDiagnostic, str] = {
     "wrong_value": "wrong value",
     "wrong_answer": "wrong answer",
 }
-_RECALL_NUMBERING = re.compile(r"^\s*[0-9]{1,2}[.)]\s+")
-_RECALL_CLAUSE_END = re.compile(r"[.!?,;](?!\w)|\r\n?|\n|\Z")
-_RECALL_WORD = re.compile(r"\w+(?:['’]\w+)?")
-_RECALL_HEX = re.compile(rf"[A-Fa-f]{{{CONTEXT_LABEL_LENGTH},}}")
-_RECALL_PADDING = r"""[\s*`'"“”()\[\]]*"""
-_RECALL_ROLE = r"(?:(?:the|my)\s+)?(?:(?:actual|correct|final|corrected)\s+)?(?:box\s+label|label|answer|code|value)"
-_RECALL_PREFIX = re.compile(
-    rf"{_RECALL_PADDING}(?:actually\s+)?(?:{_RECALL_ROLE}\b(?:\s+(?:is|was)\b)?|"
-    rf"(?:it|this|that)(?:\s+(?:is|was)|['’]s)\b|actually\b|i\s+meant\b|correction\s*:)"
-    r"""[\s:=*`'"“”()\[\]]*""",
-    re.I,
-)
-_RECALL_SUFFIX = re.compile(rf"{_RECALL_PADDING}(?:(?:is|was)\s+{_RECALL_ROLE}|instead)\b", re.I)
-_RECALL_CHOICE = re.compile(rf"{_RECALL_PADDING}(\b(?:or|and|versus|vs)\b|[/|]){_RECALL_PADDING}", re.I)
-_RECALL_UNCERTAINTY = re.compile(
-    rf"{_RECALL_PADDING}(?:"
-    r"(?:no\s*\Z|(?:maybe|perhaps|possibly|probably|unsure|uncertain|disregard|ignore|correction|instead)\b)"
-    r"|(?:i\s+)?(?:retract|withdraw|made\s+a\s+mistake|take\s+(?:it|that)\s+back)\b"
-    r"|i\s+(?:guess|think|(?:do\s+not|don['’]t|cannot|can['’]t)\s+(?:know|remember|recall|tell|decide))\b"
-    rf"|(?:(?:i|{_RECALL_ROLE}|(?:it|this|that)(?:\s+{_RECALL_ROLE})?)(?:\s+|['’]))?"
-    r"(?:(?:is|was|am|m|s)\s+)?(?:(?:completely|entirely|definitely)\s+)?"
-    rf"(?:not\s+(?:(?:the\s+)?(?:right|correct|valid)|{_RECALL_ROLE}|sure|certain)"
-    r"|(?:the\s+)?wrong|incorrect|false|mistaken|unsure|uncertain|a\s+(?:mistake|typo)|(?:may|might|could)\s+be)\b"
-    r"|(?:(?:it|that|this)\s+)?(?:is|was)n['’]t\s+(?:the\s+|right\b|correct\b|sure\b)"
-    r")",
-    re.I,
-)
-_RECALL_UNKNOWN = frozenset({"unknown", "unclear", "undetermined", "unavailable"})
-_RECALL_NEGATION = frozenset({"not", "isn't", "wasn't", "aren't", "weren't"})
-
-
-def _recall_value(word: str, label: str) -> bool:
-    if word.lower() == label:
-        return True
-    if not word.isascii() or not word.isalnum():
-        return False
-    return not word.isalpha() or bool(_RECALL_HEX.fullmatch(word))
+_RECALL_TOKEN = re.compile(r"[0-9a-z]+")
+# Label-shaped: at least as long as a built-in label and with a digit, so "decade" and "4096" are prose.
+_RECALL_LABEL = re.compile(r"(?=[a-f]*[0-9])[0-9a-f]{6,}")
+_RECALL_LONE_CODE = re.compile(r"[\W_]*(?=[a-z]*[0-9])[0-9a-z]+[\W_]*")
 
 
 def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiagnostic:
-    label = expected.lower()
-    if exact_matches(answer.lower(), label, workload)[0]:
+    """Describe which labels a missed reply contains, without interpreting the text around them."""
+    answer, label = answer.lower(), expected.lower()
+    if exact_matches(answer, label, workload)[0]:
         return "different_casing"
-
-    answer = answer.strip()
-    numbering = _RECALL_NUMBERING.match(answer)
-    first_start = start = numbering.end() if numbering else 0
-    presented_expected = uncertain = pending_slot = False
-    for boundary in _RECALL_CLAUSE_END.finditer(answer, start):
-        end = boundary.start()
-        words = list(_RECALL_WORD.finditer(answer, start, end))
-        if not words:
-            start = boundary.end()
-            continue
-
-        # Track explicit answer slots by position. Ordinary numbers in prose
-        # need an answer slot, whereas mixed code tokens are stronger evidence.
-        slots = {words[0].start()} if pending_slot else set()
-        alternatives: dict[int, str] = {}
-        pending_slot = False
-        choice = _RECALL_CHOICE.match(answer, start, end) if presented_expected else None
-        if choice:
-            alternatives[choice.end()] = choice[1].lower()
-
-        previous = ""
-        previous_selected = False
-        for index, token in enumerate(words):
-            value = token[0].lower()
-            prefix = _RECALL_PREFIX.match(answer, token.start(), end)
-            if prefix:
-                slots.add(prefix.end())
-                if prefix.end() == end and boundary[0] in {"\r", "\r\n", "\n"}:
-                    pending_slot = True
-
-            explicit = token.start() in slots
-            choice = alternatives.pop(token.start(), None)
-            leading = start == first_start and index == 0
-            standalone = len(words) == 1
-            selected = False
-            if previous in _RECALL_NEGATION:
-                uncertain |= value == label
-            elif _recall_value(token[0], label):
-                suffix = _RECALL_SUFFIX.match(answer, token.end(), end)
-                answer_position = bool(standalone or explicit or choice or suffix)
-                selected = leading or answer_position
-                if value != label:
-                    mixed_code = not token[0].isalpha() and not token[0].isdecimal()
-                    short_code = mixed_code and len(token[0]) < 4
-                    # Bare values can also appear together without a separator.
-                    value_pair = previous_selected and index == len(words) - 1
-                    if answer_position or (not short_code and (mixed_code or value_pair or leading)):
-                        return "wrong_value"
-                elif selected:
-                    presented_expected = True
-                    alternative = _RECALL_CHOICE.match(answer, token.end(), end)
-                    if alternative:
-                        alternatives[alternative.end()] = alternative[1].lower()
-                    uncertain |= bool(boundary[0] == "?" or _RECALL_UNCERTAINTY.match(answer, token.end(), end))
-            else:
-                uncertain |= bool(choice and choice != "and" or explicit and value in _RECALL_UNKNOWN)
-            previous = value.replace("’", "'")
-            previous_selected = selected and value == label
-
-        uncertain |= bool(any(choice != "and" for choice in alternatives.values())
-                          or _RECALL_UNCERTAINTY.match(answer, start, end))
-        start = boundary.end()
-
-    return "extra_text" if presented_expected and not uncertain else "wrong_answer"
+    tokens = _RECALL_TOKEN.findall(answer)
+    # A short suffix, as in "cc17c4-1", makes a different label.
+    extended = re.search(rf"(?<![0-9a-z]){re.escape(label)}[-_][0-9a-z]{{1,2}}(?![0-9a-z])", answer)
+    if extended or any(token != label and _RECALL_LABEL.fullmatch(token) for token in tokens):
+        return "wrong_value"
+    if label in tokens:
+        return "extra_text"
+    # A reply that is only a code is a value, whatever its length.
+    return "wrong_value" if _RECALL_LONE_CODE.fullmatch(answer) else "wrong_answer"
 
 
 def _contains(actual: str, expected: str) -> bool:

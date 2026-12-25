@@ -62,40 +62,15 @@ def scored_context_recall(output, expected="CC17C4"):
     ("cc17c4", "format failure: label casing differs"),
     ("cc17c4.", "format failure: label casing differs"),
     ("**cc17c4**", "format failure: label casing differs"),
-    ("CC17C4 or DEAFED", "wrong value"),
-    ("CC17C4 or 874B6G", "wrong value"),
-    ("CC17C4 or 12345", "wrong value"),
-    ("CC17C4 or 12345 is the actual label", "wrong value"),
-    ("CC17C4 or K7P4", "wrong value"),
-    ("CC17C4 or A3", "wrong value"),
     ("CC17C4 874B6E", "wrong value"),
-    ("CC17C4 deadbe", "wrong value"),
     ("CC17C4. I meant 874B6E.", "wrong value"),
-    ("CC17C4. My final answer is 123 because I checked.", "wrong value"),
-    ("CC17C4. My final answer is CC1.", "wrong value"),
-    ("CC17C4. A3 is my final answer.", "wrong value"),
-    ("CC17C4\nA3", "wrong value"),
-    ("CC17C4. My final answer is: 123 because I checked.", "wrong value"),
-    ("CC17C4. Actually the label is deadbe.", "wrong value"),
     ("CC17C4. 874B6E is my final answer.", "wrong value"),
     ("CC17C4. Actually, 874B6E is the correct label.", "wrong value"),
     ("CC17C4. No, it's 874B6E.", "wrong value"),
     ("The label is\n874B6E", "wrong value"),
-    ("CC17C4\nK7P4", "wrong value"),
-    ("CC17C4. That is not the answer.", "wrong answer"),
-    ("CC17C4. The label is not CC17C4.", "wrong answer"),
-    ("CC17C4. The answer isn’t CC17C4.", "wrong answer"),
-    ("CC17C4. I don’t know.", "wrong answer"),
     ("Not K7P4.", "wrong answer"),
-    ("Not 000000.", "wrong answer"),
-    ("CC17C4. I made a mistake.", "wrong answer"),
-    ("CC17C4. That is incorrect.", "wrong answer"),
-    ("CC17C4. I was wrong.", "wrong answer"),
-    ("CC17C4. This came from box A3. I was wrong.", "wrong answer"),
-    ("CC17C4. That was a mistake.", "wrong answer"),
-    ("CC17C4. It is not correct.", "wrong answer"),
-    ("CC17C4. I am not sure.", "wrong answer"),
-    ("DEAFED", "wrong value"),
+    ("Not 000000.", "wrong value"),
+    ("DEAFED", "wrong answer"),
     ("CC17C40", "wrong value"),
     ("874B6E!", "wrong value"),
     ("** 874B6E **!", "wrong value"),
@@ -140,17 +115,77 @@ def test_context_recall_transport_and_refusal_diagnoses(output, finish_reason, k
 
 
 @pytest.mark.parametrize("output", [
-    "not CC17C4",
-    "CC17C4. That answer is false.",
-    "CC17C4. I withdraw that answer.",
-    "CC17C4. No, I take that back.",
-    "CC17C4. My final answer is UNKNOWN.",
-    "CC17C4. Correction: abcdef.",
+    "The label on the box is CC17C4.",
+    "The label of the box is CC17C4.",
+    "The box is labeled CC17C4.",
+    "The box label mentioned is CC17C4.",
+    "The box label in the text is CC17C4.",
+    "Label - CC17C4",
+    "Box label → CC17C4",
+    "Label-CC17C4",
+    "$\\boxed{CC17C4}$",
+    '{"box_label": "CC17C4"}',
+    "According to the passage: CC17C4",
+    "I found CC17C4.",
+    "It says CC17C4.",
+    "Box CC17C4",
+    "<answer>CC17C4</answer>",
+    "_CC17C4_ is the label",
+    "标签是CC17C4",
+    "La etiqueta es CC17C4.",
+    "The label on the box is cc17c4.",
+    "CC17C4\n\nThe label appears in the 100th paragraph.",
+    "CC17C4. I read all 4096tokens of text.",
+    "CC17C4 (found in section 12B4)",
+    "CC17C4\n\n1. It was stated once.\n2. No other label appears.",
+    "CC17C4. The answer is 6 characters long.",
+    "CC17C4. The label is 6 characters.",
+    "CC17C4. I read 16384 tokens.",
+    "CC17C4-100% certain",
 ])
-def test_context_recall_disavowed_label_gets_no_right_value_credit(output):
+def test_context_recall_finds_the_expected_label_in_any_wording(output):
     miss = scored_context_recall(output)
     assert miss.score is False
-    assert miss_kind(miss) in {"wrong value", "wrong answer"}
+    assert miss.recall_diagnostic == "extra_text"
+
+
+@pytest.mark.parametrize("output", [
+    "The label on the box is 874B6E.",
+    "The box is labeled 874B6E.",
+    "\\boxed{874B6E}",
+    "Not CC17C4 but 874B6E",
+    "874B6E, CC17C4",
+    "CC17C4 -> 874B6E",
+    "The label is CC17C40.",
+    "CC17C4-1",
+    "CC17C4_2",
+    "CC17C4-A",
+    "CC17C4-B2",
+    "CC17C",
+    # A long number in prose has the shape of a label, so it counts as one.
+    "CC17C4. I read 131072 tokens.",
+    "42",
+])
+def test_context_recall_other_labels_are_wrong_values_in_any_wording(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss.recall_diagnostic == "wrong_value"
+
+
+@pytest.mark.parametrize("output", ["CC17C4. I was wrong.", "CC17C4. That is not the answer.", "CC17C4 or A3",
+                                    "CC17C4. Correction: abcdef."])
+def test_context_recall_diagnosis_does_not_interpret_the_surrounding_text(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss.recall_diagnostic == "extra_text"
+
+
+@pytest.mark.parametrize("output", ["I don't see a label.", "Unknown", "There were 3 boxes and no label.",
+                                    "抱歉,我在这100段中找不到标签", "Не знаю, 100 абзацев"])
+def test_context_recall_without_a_label_is_only_a_wrong_answer(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss.recall_diagnostic == "wrong_answer"
 
 
 def test_summary_lists_every_distinct_miss_kind_with_its_scope():

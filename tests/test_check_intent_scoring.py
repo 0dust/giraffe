@@ -380,16 +380,17 @@ def test_context_recall_diagnosis_is_independent_of_other_packaged_answers(monke
     spec = _context_request(settings, "long", "beginning")
     outputs = {
         f"{spec.expected}. {reply} is my final answer.": "wrong_value"
-        for reply in ("000000", "543318", "deadbe", "K7P4")
+        for reply in ("000000", "543318")
     }
     outputs |= {
         f"{spec.expected} or {spec.expected} or 000000": "wrong_value",
         f"{spec.expected}. **Final answer**: 000000.": "wrong_value",
-        f"{spec.expected}. My final answer is\ndeadbe": "wrong_value",
+        f"{spec.expected}. My final answer is\n000000": "wrong_value",
         f"{spec.expected}. No explanation needed.": "extra_text",
         f"{spec.expected}. This took a DECADE.": "extra_text",
-        f"{spec.expected}. The label is in paragraph 543318.": "extra_text",
-        f"{spec.expected}. That is not the answer.": "wrong_answer",
+        f"{spec.expected}. The label is in paragraph 543.": "extra_text",
+        f"{spec.expected}. The label is in paragraph 543318.": "wrong_value",
+        "I don't see a label.": "wrong_answer",
     }
 
     def diagnoses():
@@ -446,7 +447,7 @@ def test_context_recall_scores_refusals_and_caps_before_classifying(reply, finis
 @pytest.mark.parametrize(("ending", "diagnosis"), [
     ("Thank you.", "extra_text"),
     ("000000 is my final answer.", "wrong_value"),
-    ("I made a mistake.", "wrong_answer"),
+    ("The other box says 000000.", "wrong_value"),
 ])
 def test_context_recall_diagnoses_large_multiline_replies(ending, diagnosis):
     spec = _context_request(context_run().config, "long", "beginning")
