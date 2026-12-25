@@ -5,7 +5,7 @@ import json
 import pytest
 
 from giraffe.models import RequestRecord, RunReport
-from giraffe.performance import build_performance, completion_buckets, concurrency_series
+from giraffe.performance import PERFORMANCE_SCHEMA, build_performance, completion_buckets, concurrency_series
 from tests.performance_fixture import synthetic_report_1000
 
 
@@ -13,6 +13,23 @@ def record(identifier="a", start=0, end=1000, **values):
     return RequestRecord(id=identifier, target="t", fixture_id="test", scenario="generation", check_ids=["generation"],
         started_at="2026-01-01T00:00:00Z", status="completed", valid=True,
         dispatch_ms=start, completed_ms=end, elapsed_ms=end-start, **values)
+
+
+def point(level=1, pattern="concurrent"):
+    suffix = f"c{level}" if pattern == "concurrent" else "only" if pattern == "bursts" else f"r{level}"
+    return f"load_primary_combinations_short_short_{pattern}_{suffix}"
+
+
+# Cohort of every ``load_record``; delivery level and pattern are windows, not workloads.
+LOAD_COHORT = "load_primary_combinations_short_short:shape=short_short:check=load"
+
+
+def load_record(identifier="a", start=0, end=1000, *, level=1, pattern="concurrent", **values):
+    """A load request as the executor records it: it names the point that admitted it."""
+    name = point(level, pattern)
+    return record(identifier, start=start, end=end, **values).model_copy(update=dict(
+        scenario=name, condition_id=name, check_ids=["load"],
+        load_point={"point_id": name, "shape": "short_short", "pattern": pattern, "level": level}))
 
 
 def report(records, *, config=None, **extra):
@@ -28,7 +45,7 @@ def summary(value, target=0, window=None):
 
 def test_new_and_legacy_reports_expose_versioned_contract():
     value = report([record()])
-    assert value.performance["performance_schema"] == 1
+    assert value.performance["performance_schema"] == PERFORMANCE_SCHEMA
     old = value.model_dump()
     old.pop("performance")
     hydrated = RunReport.model_validate(old)
@@ -131,7 +148,7 @@ def test_outcomes_use_existing_reasoning_and_cancellation_accounting():
     c.status="cancelled"
     c.valid=False
     d = record("d", first_reasoning_ms=30, reasoning="thinking",finish_reason="length",completion_tokens=10,reasoning_tokens=10,output_tokens=0,
-        error="reasoning exhausted the output budget before an answer")
+        error="reasoning exhausted the output budget before an answer", error_code="reasoning_budget_exhausted")
     d.valid=False
     e = record("e",first_output_ms=40)
     e.status="failed"
@@ -176,7 +193,7 @@ def test_error_rate_sample_metadata_counts_only_evaluated_outcomes():
     values[5].valid = False
     values[5].finish_reason = "length"
     values[5].reasoning = "private reasoning"
-    values[5].error = "reasoning exhausted the output budget before an answer"
+    values[5].error, values[5].error_code = "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"
 
     metric = summary(report(values))["metrics"]["error_rate"]
     assert metric["value"] == .5
@@ -195,13 +212,13 @@ def test_no_intended_history_invented_from_ceiling_and_zero_window():
 
 
 def test_scope_separates_target_warmup_control_probe_and_stages():
-    records = [record("warm", start=-1000,end=-500),record("a"),record("probe",start=1000,end=2000),record("other")]
+    records = [record("warm", start=-1000,end=-500),load_record("a",end=800),record("probe",start=1000,end=2000),record("other")]
     records[0].scenario="warm"
     records[2].scenario="probe"
     records[3].target="other"
-    value=report(records,observations={"targets":{"t":{"schedule_transitions":[dict(stage_id="send",label="C1",kind="concurrency",start_ms=0,end_ms=500,intended_concurrency=1),dict(stage_id="drain",kind="drain",start_ms=500,end_ms=1000,intended_concurrency=0)]}}})
+    value=report(records,observations={"targets":{"t":{"schedule_transitions":[dict(stage_id=point(1),label="C1",kind="concurrency",start_ms=0,end_ms=500,intended_concurrency=1),dict(stage_id=point(1)+".drain",kind="drain",start_ms=500,end_ms=1000,intended_concurrency=0)]}}})
     target=value.performance["targets"][0]
-    assert target["default_cohort"] == "generation"
+    assert target["default_cohort"] == LOAD_COHORT
     assert len(value.performance["targets"]) == 1
     assert [t["target"] for t in value.performance["available_targets"]] == ["t", "other"]
     assert build_performance(value, target="other")["targets"][0]["request_series"][0]["request_id"] == "other"
@@ -210,6 +227,11 @@ def test_scope_separates_target_warmup_control_probe_and_stages():
     assert result["metrics"]["attempted"]["value"] == 1
     assert [s["intended_concurrency"] for s in result["intended_concurrency"]] == [1,0]
     assert any(w["includes_drain"] and w["kind"]=="stage" for w in target["windows"])
+    # The stage ends with its recorded drain, not its last completion (800 ms),
+    # so every stage rate divides by the full 1 s of sending + drain.
+    stage = next(w for w in target["windows"] if w["kind"] == "stage")
+    assert (stage["sending_end_ms"], stage["end_ms"], stage["duration_s"]) == (500, 1000, 1.0)
+    assert summary(value, window=stage["id"])["metrics"]["dispatch_rate"]["value"] == 2.0
 
 
 def test_synthetic_thousand_preserves_full_dataset_and_reconciles():
@@ -223,7 +245,7 @@ def test_synthetic_thousand_preserves_full_dataset_and_reconciles():
     result=summary(value)
     assert result["metrics"]["attempted"]["value"]==1000
     assert sum(b["count"] for b in result["completion_buckets"]["buckets"])==1000
-    stages=[window for window in target["windows"] if window["kind"]=="stage" and not window["includes_drain"]]
+    stages=[window for window in target["windows"] if window["kind"]=="stage"]
     assert [window["request_count"] for window in stages]==[80,140,200,300,180,100]
     assert sum(window["request_count"] for window in stages)==1000
     assert sum(b["count"] for window in target["windows"] if window["kind"]=="stage"
@@ -252,7 +274,7 @@ def test_all_sections_have_contract_rows_and_no_answer_text_leaks(tmp_path):
     assert "private thought" not in json.dumps(saved.performance)
     assert all(row["value"] is None or row["state"] in {"measured", "estimated"} for row in summary(saved)["metrics"].values())
     entry, = default_window_summaries(saved)
-    assert ("Request throughput", "1 req/s") in entry.rows
+    assert ("Completed request throughput", "1 req/s") in entry.rows
     assert entry.unavailable and all(group.state and group.metrics and group.reason for group in entry.unavailable)
     # The standalone report renders the same KPI as a card, with its unit in
     # separate markup, rather than the Phase A placeholder's CLI-style line.
@@ -279,32 +301,95 @@ def test_old_json_download_derives_performance_without_retaining_text(tmp_path):
     assert expanded["performance"]["targets"][0]["summaries"]["full:generation"]["metrics"]["client_ttft"]["value"] is None
 
 
-def test_partial_stage_counts_boundary_completion_once_and_carry_in_occupancy():
-    value = report([record("a",start=0,end=500), record("b",start=250,end=1000)], observations={"targets":{"t":{"schedule_transitions":[
-        {"stage_id":"send","kind":"concurrency","start_ms":0,"end_ms":500,"intended_concurrency":2},
-        {"stage_id":"drain","kind":"drain","start_ms":500,"end_ms":1000,"intended_concurrency":0}]}}})
+def test_stage_counts_its_dispatches_through_its_own_drain_once():
+    value = report([load_record("a",start=0,end=500,level=2), load_record("b",start=250,end=1000,level=2)], observations={"targets":{"t":{"schedule_transitions":[
+        {"stage_id":point(2),"kind":"concurrency","start_ms":0,"end_ms":500,"intended_concurrency":2},
+        {"stage_id":point(2)+".drain","kind":"drain","start_ms":500,"end_ms":1000,"intended_concurrency":0}]}}})
     target=value.performance["targets"][0]
-    sending=summary(value,window="stage:0:generation")
-    drain=summary(value,window="stage:1:generation")
-    assert sending["metrics"]["request_throughput"]["value"] == 0
-    assert drain["metrics"]["request_throughput"]["value"] == 4
-    assert drain["metrics"]["average_concurrency"]["value"] == 1
-    assert sum(b["count"] for w in target["windows"] if w["kind"]=="stage"
-               for b in summary(value, window=w["id"])["completion_buckets"]["buckets"]) == 2
+    stage,=[w for w in target["windows"] if w["kind"]=="stage"]
+    assert (stage["id"], stage["end_ms"], stage["sending_end_ms"], stage["schedule_indices"]) == (f"stage:0:{LOAD_COHORT}", 1000, 500, [0, 1])
+    metrics=summary(value,window=stage["id"])["metrics"]
+    assert metrics["request_throughput"]["value"] == 2
+    assert metrics["dispatch_rate"]["value"] == 4
+    # Measured while sending (0–500 ms), as the Load table's in-flight.
+    assert metrics["average_concurrency"]["value"] == 1.5
+    assert sum(b["count"] for b in summary(value, window=stage["id"])["completion_buckets"]["buckets"]) == 2
 
 
-def test_direct_tpot_and_read_gaps_do_not_imply_token_itl_for_multitoken_events():
+def answer_events(*arrivals):
+    """One answer event per (receipt ms, read id, token count)."""
+    return [{"kind": "answer", "at_ms": at, "read_id": read, "token_count": tokens} for at, read, tokens in arrivals]
+
+
+def test_multitoken_arrivals_keep_direct_tpot_and_itl_with_grouping_detail():
     r=record(timing_schema=1, input_tokens=10,output_tokens=4,completion_tokens=4,
         first_output_ms=100,last_output_ms=400,answer_reads=2,answer_chars=16,first_read_answer_chars=4,
-        answer_read_timestamps_ms=[100,400],output_events=[
-            {"kind":"answer","at_ms":100,"read_id":1,"token_count":1},
-            {"kind":"answer","at_ms":400,"read_id":2,"token_count":3}])
+        answer_read_timestamps_ms=[100,400],output_events=answer_events((100,1,1),(400,2,3)))
     data=summary(report([r]))
     assert data["metrics"]["tpot_direct"]["value"] == 100
     assert data["metrics"]["tpot"]["state"] == "measured"
-    assert data["metrics"]["itl"]["value"] is None
+    itl=data["metrics"]["itl"]
+    assert itl["value"] == 300 and itl["unit"] == "ms" and itl["exclusion_reasons"] == {}
+    assert itl["sample_unit"] == data["distributions"]["itl"]["sample_unit"] == "arrival gaps"
+    assert itl["grouping"] == {"arrivals": 2, "multi_token_arrivals": 1, "tokens_per_arrival_mean": 2}
+    assert itl["detail"] == ("Tokens arrived together: about 2.0 tokens per arrival (1/2 arrivals held more than one token). "
+                             "ITL is the gap between arrivals.")
+    assert data["distributions"]["itl"]["detail"] is None
     assert data["distributions"]["answer_read_gap"]["value"]["median"] == 300
-    assert data["metrics"]["itl"]["exclusion_reasons"]
+
+
+@pytest.mark.parametrize("schema", [PERFORMANCE_SCHEMA - 1, PERFORMANCE_SCHEMA])
+def test_stored_performance_is_reused_only_at_the_current_schema(schema):
+    r=record(timing_schema=1, output_tokens=4, completion_tokens=4,
+        output_events=answer_events((100,1,1),(400,2,3)))
+    raw=report([r]).model_dump(mode="json")
+    target=raw["performance"]["targets"][0]
+    window=target["default_window"]
+    raw["performance"]["performance_schema"]=schema
+    target["summaries"][window]["metrics"]["itl"]["value"]=987
+    loaded=RunReport.model_validate(raw)
+    default=build_performance(loaded)["targets"][0]["summaries"][window]["metrics"]["itl"]["value"]
+    explicit=build_performance(loaded, target="t", window=window)["targets"][0]["summaries"][window]["metrics"]["itl"]["value"]
+    assert explicit == 300
+    assert loaded._stored_derived is (schema == PERFORMANCE_SCHEMA)
+    assert default == (987 if schema == PERFORMANCE_SCHEMA else explicit)
+    assert loaded.performance["performance_schema"] == PERFORMANCE_SCHEMA
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_schema_2_summary_from_before_one_stage_model_is_recomputed(monkeypatch):
+    # Schema 2 summaries counted each activation step as a stage; this PR's stage
+    # model changes stored summaries, so a schema-2 copy is stale and recomputed.
+    from tests.test_stage_invariants import _row_7
+
+    raw = _row_7(monkeypatch).model_dump(mode="json")
+    target = raw["performance"]["targets"][0]
+    window = target["default_window"]
+    assert target["summaries"][window]["window"]["stage_count"] == 1
+    raw["performance"]["performance_schema"] = 2
+    target["summaries"][window]["window"]["stage_count"] = 2
+    loaded = RunReport.model_validate(raw)
+    assert loaded._stored_derived is False
+    assert build_performance(loaded)["targets"][0]["summaries"][window]["window"]["stage_count"] == 1
+
+
+def test_single_token_arrivals_have_no_grouping_detail_and_exclusions_name_reasons():
+    one=record("one", timing_schema=1, output_tokens=3, completion_tokens=3,
+        output_events=answer_events((100,1,1),(200,2,1),(400,3,1)))
+    buffered=record("buffered", timing_schema=1, output_tokens=2, completion_tokens=2,
+        output_events=answer_events((100,1,1),(100,1,1)))
+    itl=summary(report([one, buffered]))["metrics"]["itl"]
+    assert itl["value"] == 150 and itl["detail"] is None
+    assert itl["grouping"] == {"arrivals": 3, "multi_token_arrivals": 0, "tokens_per_arrival_mean": 1}
+    assert itl["exclusion_reasons"] == {"Every answer token arrived in one network read.": 1}
+
+
+def test_cli_kpi_line_reports_tokens_per_arrival_for_grouped_itl():
+    from giraffe.performance import default_window_summaries
+    r=record(timing_schema=1, output_tokens=6, completion_tokens=6,
+        output_events=answer_events((100,1,1),(300,2,3),(500,3,2)))
+    rows=dict(default_window_summaries(report([r]))[0].rows)
+    assert rows["Inter-token latency (ITL)"] == "200 ms (about 2.0 tokens/arrival)"
 
 
 def test_sessions_and_qualified_load_evidence_are_bound_instead_of_placeholder_rows():
@@ -596,3 +681,108 @@ def test_outcome_rows_account_for_deliberate_stops_and_preparation_failures(stop
     assert {"intentional_stop", "not_dispatched"} <= {item["id"] for item in section}
     assert sum(metrics[key]["value"] for key in OUTCOME_COUNT_ROWS) == metrics["attempted"]["value"]
     assert metrics["error_rate"]["value"] == 0
+
+
+def staged(records, transitions):
+    return report(records, observations={"targets": {"t": {"schedule_transitions": transitions}}})
+
+
+def test_back_to_back_stages_each_end_at_their_own_drain():
+    # Issue 195: a stage is its own dispatches measured through its own drain;
+    # the next stage never counts them and there is no separate Drain window.
+    value = staged([load_record("a", start=0, end=2500), load_record("b", start=500, end=1500),
+                    load_record("c", start=3000, end=5500, level=2), load_record("d", start=3500, end=3900, level=2)], [
+        dict(stage_id=point(1), kind="concurrency", label="C1", start_ms=0, end_ms=1000, intended_concurrency=1),
+        dict(stage_id=point(1)+".drain", kind="drain", start_ms=1000, end_ms=3000, intended_concurrency=0),
+        dict(stage_id=point(2), kind="concurrency", label="C2", start_ms=3000, end_ms=4000, intended_concurrency=2),
+        dict(stage_id=point(2)+".drain", kind="drain", start_ms=4000, end_ms=6000, intended_concurrency=0)])
+    stages = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
+    assert [(w["id"], w["label"], w["end_ms"]) for w in stages] == [(f"stage:0:{LOAD_COHORT}", "C1", 3000), (f"stage:2:{LOAD_COHORT}", "C2", 6000)]
+    assert [w["sending_end_ms"] for w in stages] == [1000, 4000]
+    assert "Drain" not in "".join(w["selection_label"] + w["description"] for w in stages)
+    assert stages[1]["description"] == "C2 · 1.00 s sending + 2.00 s drain · 2 requests"
+    for window, ids in zip(stages, ({"a", "b"}, {"c", "d"}), strict=True):
+        result = summary(value, window=window["id"])
+        assert {value.requests[index].id for index in result["request_row_indices"]} == ids
+        assert result["metrics"]["request_throughput"]["value"] == pytest.approx(2/3)
+
+
+@pytest.mark.parametrize("late_finish", [9990, 10010])
+def test_stage_rates_do_not_depend_on_which_side_of_the_cutoff_a_request_finishes(late_finish):
+    # Issue 195: 15 long requests, 4 or 5 of them finished before sending stopped.
+    # Identical work must read the same throughput, and latency covers all 15 requests.
+    # A 16th request sent in the stage and cancelled at the drain deadline never
+    # completes: it is the stage's work (attempted) but adds no throughput.
+    finishes = [2000, 3000, 4000, 5000, late_finish, *(11000 + index*500 for index in range(10))]
+    cancelled = load_record("r15", start=9600, end=20000, level=2).model_copy(update={"status": "cancelled", "valid": False, "completed_ms": None})
+    value = staged([*(load_record(f"r{index:02}", start=index*600, end=finish, level=2, output_tokens=512, input_tokens=64,
+                                  completion_tokens=512) for index, finish in enumerate(finishes)), cancelled], [
+        dict(stage_id=point(2), kind="concurrency", label="C2", start_ms=0, end_ms=10000, intended_concurrency=2),
+        dict(stage_id=point(2)+".drain", kind="drain", start_ms=10000, end_ms=20000, intended_concurrency=0)])
+    metrics = summary(value, window=f"stage:0:{LOAD_COHORT}")["metrics"]
+    assert metrics["attempted"]["value"] == 16
+    assert metrics["output_throughput"]["value"] == pytest.approx(15*512/20)
+    assert metrics["request_throughput"]["value"] == pytest.approx(15/20)
+    assert metrics["dispatch_rate"]["value"] == pytest.approx(16/10)
+    assert metrics["response_latency"]["sample_count"] == 15
+
+
+def test_stage_keeps_requests_it_admitted_that_reached_transport_at_or_after_its_cutoff():
+    # Issue 195 review: transport dispatch follows local preparation, so a request
+    # the scheduler admitted while sending can be dispatched at or after the
+    # sending end. It is still the stage's work; one never sent stays counted as
+    # attempted but not dispatched, as in the Load table group.
+    unsent = load_record("e", start=0, end=0).model_copy(update={
+        "dispatch_ms": None, "completed_ms": None, "status": "failed", "valid": False, "not_dispatched": True})
+    value = staged([load_record("a", start=0, end=400, output_tokens=32),
+                    load_record("b", start=400, end=900, output_tokens=32),
+                    load_record("c", start=1000, end=1500, output_tokens=32),
+                    load_record("d", start=1200, end=2000, output_tokens=32), unsent], [
+        dict(stage_id=point(1), kind="concurrency", label="C1", start_ms=0, end_ms=1000, intended_concurrency=1),
+        dict(stage_id=point(1)+".drain", kind="drain", start_ms=1000, end_ms=3000, intended_concurrency=0)])
+    stage, = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
+    result = summary(value, window=stage["id"])
+    metrics = result["metrics"]
+    assert {value.requests[index].id for index in result["request_row_indices"]} == {"a", "b", "c", "d", "e"}
+    assert (metrics["attempted"]["value"], metrics["completed"]["value"], metrics["not_dispatched"]["value"]) == (5, 4, 1)
+    assert metrics["answer_tokens"]["value"] == 128
+    assert metrics["output_throughput"]["value"] == pytest.approx(128/3)
+    assert metrics["dispatch_rate"]["value"] == pytest.approx(4/1)
+    assert (stage["request_count"], stage["dispatch_count"], stage["completion_count"]) == (
+        metrics["attempted"]["value"], metrics["dispatch_rate"]["sample_count"], metrics["request_throughput"]["sample_count"])
+
+
+def test_stage_whose_requests_all_reached_transport_during_drain_stays_selectable():
+    # A burst offered before the cutoff can reach transport only during drain.
+    value = staged([load_record("a", start=1100, end=1600, pattern="bursts", output_tokens=8),
+                    load_record("b", start=1200, end=1800, pattern="bursts", output_tokens=8)], [
+        dict(stage_id=point(pattern="bursts"), kind="arrival_rate", pattern="bursts", start_ms=0, end_ms=1000),
+        dict(stage_id=point(pattern="bursts")+".drain", kind="drain", start_ms=1000, end_ms=2000)])
+    stage, = [w for w in value.performance["targets"][0]["windows"] if w["kind"] == "stage"]
+    assert (stage["request_count"], stage["dispatch_count"], stage["completion_count"]) == (2, 2, 2)
+    metrics = summary(value, window=stage["id"])["metrics"]
+    assert (metrics["attempted"]["value"], metrics["completed"]["value"]) == (2, 2)
+    assert metrics["request_throughput"]["value"] == pytest.approx(2/2)
+
+
+def test_overlapping_stage_throughput_per_in_flight_uses_its_own_occupancy():
+    # Issue 195 review: C16 follows C32, whose requests are still in flight. The
+    # numerator is C16's own throughput, so the ratio divides by C16's own
+    # occupancy; the workload-wide concurrency remains context.
+    value = synthetic_report_1000()
+    windows = build_performance(value)["targets"][0]["windows"]
+    stage = [w for w in windows if w["kind"] == "stage" and w["stage_id"] == "synthetic_stage_2"][0]
+    result = build_performance(value, window=stage["id"])["targets"][0]["summaries"][stage["id"]]
+    metrics = result["metrics"]
+    own = [r for r in value.requests if r.scenario == "synthetic_stage_2"]
+    workload = concurrency_series(value.requests, stage["start_ms"], stage["end_ms"])["average"]
+    stage_average = concurrency_series(own, stage["start_ms"], stage["end_ms"])["average"]
+    assert workload > stage_average
+    # Shown Average concurrency covers sending only, as the Load table's in-flight;
+    # the chart keeps the whole stage window.
+    sending = concurrency_series(value.requests, stage["start_ms"], stage["sending_end_ms"])["average"]
+    assert metrics["average_concurrency"]["value"] == pytest.approx(sending)
+    assert result["actual_concurrency"]["average"] == pytest.approx(workload)
+    for prefix in ("output", "total"):
+        assert metrics[prefix+"_per_in_flight"]["value"] == pytest.approx(metrics[prefix+"_throughput"]["value"] / stage_average)
+    assert metrics["output_per_in_flight"]["value"] == pytest.approx(30.37, abs=0.01)

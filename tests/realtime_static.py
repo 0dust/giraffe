@@ -29,7 +29,7 @@ import ast
 from pathlib import Path
 
 SLEEP_THRESHOLD = 0.005
-VIRTUAL_NAMES = {"run_virtual", "VirtualLoop"}
+VIRTUAL_NAMES = {"run_virtual", "run_load_virtual", "VirtualLoop"}  # run_load_virtual: tests.test_concurrent_load wrapper
 
 
 def _literal(node) -> float | None:

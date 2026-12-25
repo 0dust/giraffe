@@ -1,6 +1,6 @@
 """Sustained dispatch and terminal records at cancellation boundaries."""
 import asyncio
-import time
+import json
 import uuid
 
 import httpx
@@ -8,7 +8,9 @@ import pytest
 
 from giraffe import runner
 from giraffe.models import RequestRecord, RequestSpec
+from tests.reasons import assert_reasons
 from tests.test_runner import client as client, config, judged_pack_config
+from tests.virtual_clock import run_virtual
 
 
 def spec(index=0):
@@ -30,7 +32,7 @@ class VariableClient:
         self.order.append(request.fixture_id)
         self.active += 1
         self.peak = max(self.peak, self.active)
-        self.events.append((time.monotonic(), self.active))
+        self.events.append((asyncio.get_running_loop().time(), self.active))
         status = "completed"
         try:
             if self.failure and index == 1:
@@ -42,24 +44,28 @@ class VariableClient:
             status = "cancelled"
         finally:
             self.active -= 1
-            self.events.append((time.monotonic(), self.active))
+            self.events.append((asyncio.get_running_loop().time(), self.active))
         return RequestRecord(id=uuid.uuid4().hex, target="service", fixture_id=request.fixture_id,
                              scenario=request.scenario, check_ids=request.check_ids,
                              started_at=runner._now(), status=status, valid=status == "completed")
 
 
-async def test_group_refills_each_slot_and_preserves_spec_order():
-    state = runner._Run(config(checks=["correctness"], concurrency=3), None, None)
-    transport = VariableClient()
-    records = await state.group(state.config.targets[0], transport, [spec(i) for i in range(4)],
-                                "warm", count=40, concurrency=3, checks=["serving"])
-    assert len(records) == 40 and transport.peak == 3 and transport.active == 0
-    assert transport.order == [f"case-{i % 4}" for i in range(40)]
-    # Exclude the final drain. Slow requests must not hold up the other two slots.
-    events = transport.events[:77]
-    duration = events[-1][0] - events[0][0]
-    full = sum(b[0] - a[0] for a, b in zip(events, events[1:]) if a[1] == 3)
-    assert full / duration > .85
+def test_group_refills_each_slot_and_preserves_spec_order(monkeypatch):
+    async def scenario():
+        state = runner._Run(config(checks=["correctness"], concurrency=3), None, None)
+        transport = VariableClient()
+        records = await state.group(state.config.targets[0], transport, [spec(i) for i in range(4)],
+                                    "warm", count=40, concurrency=3, checks=["serving"])
+        assert len(records) == 40 and transport.peak == 3 and transport.active == 0
+        assert transport.order == [f"case-{i % 4}" for i in range(40)]
+        # Exclude the final drain. Slow requests must not hold up the other two slots.
+        events = transport.events[:77]
+        duration = events[-1][0] - events[0][0]
+        full = sum(b[0] - a[0] for a, b in zip(events, events[1:]) if a[1] == 3)
+        # Virtual time refills a slot at the instant it frees, so all three stay full.
+        assert full / duration >= 1 - 1e-9
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("suppress_cancel", [False, True])
@@ -108,8 +114,18 @@ async def test_unexpected_target_errors_are_logged_and_blocked(monkeypatch, capl
     assert "secret" not in result.summary
 
 
+def _header_setup_error(**target):
+    from giraffe.client import _headers
+    from giraffe.models import Target
+    try:
+        _headers(Target(name="t", url="http://t", model="m", **target))
+    except ValueError as error:
+        return error
+    raise AssertionError("expected a setup error")
+
+
 @pytest.mark.parametrize("error", [httpx.ConnectError("endpoint unavailable"),
-    ValueError("API key environment variable MISSING is not set")])
+    _header_setup_error(api_key_env="GIRAFFE_TEST_UNSET_KEY_ENV")])
 async def test_expected_setup_errors_remain_setup_failures(monkeypatch, caplog, error):
     class Broken:
         def __init__(self, *args, **kwargs):
@@ -119,6 +135,60 @@ async def test_expected_setup_errors_remain_setup_failures(monkeypatch, caplog, 
     result = next(check for check in report.checks if check.id == "serving")
     assert result.summary.startswith("Client setup failed (")
     assert not any(record.exc_info for record in caplog.records)
+
+
+def _blocked_by(monkeypatch, error):
+    class Broken:
+        def __init__(self, *args, **kwargs):
+            raise error
+    monkeypatch.setattr(runner, "LLMClient", Broken)
+    return run_virtual(monkeypatch, runner.run_suite(config(checks=["serving", "prefix"])))
+
+
+def _tokenizer_unavailable():
+    from giraffe.local_tokenizer import TokenizerUnavailable
+    return TokenizerUnavailable("tokenizer missing")
+
+
+E6_CASES = [
+    (KeyError("boom"), "internal_error", {}),
+    (_header_setup_error(api_key_env="GIRAFFE_TEST_UNSET_KEY_ENV"), "client_setup_failed",
+     {"setup_cause": "credential_env_missing"}),
+    (httpx.ConnectError("endpoint unavailable"), "client_setup_failed", {"setup_cause": "http_client_error"}),
+    (OSError("no such file"), "client_setup_failed", {"setup_cause": "local_os_error"}),
+    (_tokenizer_unavailable(), "client_setup_failed", {"setup_cause": "tokenizer_unavailable"}),
+]
+
+
+@pytest.mark.parametrize(("error", "code", "params"), E6_CASES)
+def test_setup_failure_and_internal_error_differ_only_by_reason(monkeypatch, error, code, params):
+    """E6: both block every selected check with zero requests; only the reason tells them apart."""
+    report = _blocked_by(monkeypatch, error)
+    assert report.overall == "blocked" and report.requests == []
+    assert {check.id: check.status for check in report.checks if check.id in {"serving", "prefix"}} == {
+        "serving": "blocked", "prefix": "blocked"}
+    # The ladder head labels serving; the override labels the rest (prefix).
+    for check in (check for check in report.checks if check.id in {"serving", "prefix"}):
+        assert_reasons(check, code, sentence="Internal error in Giraffe (KeyError)" if code == "internal_error"
+                       else "Client setup failed (", **params)
+        assert check.reasons[0].params == params
+
+
+def test_setup_failure_and_internal_error_are_otherwise_identical(monkeypatch):
+    """E6 (plan section 10): same statuses, overall, exit code and request counts; only reasons[0] differs.
+
+    run_suite does not return an exit code; the CLI derives it from ``overall`` via states.EXIT_CODES.
+    """
+    from giraffe import states
+    outcomes, codes = set(), []
+    for error, code, _ in E6_CASES:
+        report = _blocked_by(monkeypatch, error)
+        outcomes.add((tuple((check.id, check.status) for check in report.checks), report.overall,
+                      states.EXIT_CODES[report.overall], len(report.requests),
+                      json.dumps(report.observations.get("request_counts"), sort_keys=True)))
+        codes.append(tuple(check.reasons[0].code for check in report.checks if check.id in {"serving", "prefix"}))
+    assert len(outcomes) == 1
+    assert codes == [(code, code) for _, code, _ in E6_CASES] and len(set(codes)) == 2
 
 
 async def test_stop_event_closes_inflight_requests_within_one_second(monkeypatch):

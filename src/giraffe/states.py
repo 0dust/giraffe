@@ -9,7 +9,100 @@ from .availability import CAUSES
 logger = logging.getLogger(__name__)
 # Tests turn this on so undeclared lifecycle states and comparison reasons fail instead of logging.
 STRICT_TRANSITIONS = False
+# Guards that run inside workload tasks record violations in strict mode so tests fail at teardown.
+STRICT_VIOLATIONS: list[str] = []
 
+
+# Tokenizer provenance, preparation observations, plan estimates, and judging evidence.
+TOKENIZER_SOURCE_TARGET_MODEL: Final = "target_model"
+TOKENIZER_SOURCE_REMEMBERED_MAPPING: Final = "remembered_mapping"
+TOKENIZER_SOURCE_SERVER_MODEL_ROOT: Final = "server_model_root"
+TOKENIZER_SOURCE_HUB_RESOLUTION: Final = "hub_resolution"
+TOKENIZER_SOURCE_BUILTIN_FALLBACK: Final = "builtin_fallback"
+TOKENIZER_SOURCE_CONFIGURED: Final = "configured"
+TOKENIZER_SOURCE_BUILTIN: Final = "builtin"
+TOKENIZER_SOURCES: Final = (
+    TOKENIZER_SOURCE_TARGET_MODEL,
+    TOKENIZER_SOURCE_REMEMBERED_MAPPING,
+    TOKENIZER_SOURCE_SERVER_MODEL_ROOT,
+    TOKENIZER_SOURCE_HUB_RESOLUTION,
+    TOKENIZER_SOURCE_BUILTIN_FALLBACK,
+    TOKENIZER_SOURCE_CONFIGURED,
+    TOKENIZER_SOURCE_BUILTIN,
+)
+
+TOKENIZER_CALIBRATION_CALIBRATED: Final = "calibrated"
+TOKENIZER_CALIBRATION_UNAVAILABLE: Final = "unavailable"
+TOKENIZER_CALIBRATION_STATUSES: Final = (
+    TOKENIZER_CALIBRATION_CALIBRATED,
+    TOKENIZER_CALIBRATION_UNAVAILABLE,
+)
+
+TOKENIZER_CALIBRATION_REASON_TOKENIZER_UNAVAILABLE: Final = "tokenizer_unavailable"
+TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH: Final = "minimum_prompt_length"
+TOKENIZER_CALIBRATION_REASON_INPUT_SIZING_UNAVAILABLE: Final = "input_sizing_unavailable"
+TOKENIZER_CALIBRATION_REASON_CONTEXT_WINDOW_EXCEEDED: Final = "context_window_exceeded"
+TOKENIZER_CALIBRATION_REASONS: Final = (
+    TOKENIZER_CALIBRATION_REASON_TOKENIZER_UNAVAILABLE,
+    TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH,
+    TOKENIZER_CALIBRATION_REASON_INPUT_SIZING_UNAVAILABLE,
+    TOKENIZER_CALIBRATION_REASON_CONTEXT_WINDOW_EXCEEDED,
+)
+
+RESIDENCY_UNKNOWN: Final = "unknown"
+RESIDENCY_RESIDENT: Final = "resident"
+RESIDENCY_NOT_RESIDENT: Final = "not_resident"
+RESIDENCY_STATES: Final = (
+    RESIDENCY_UNKNOWN,
+    RESIDENCY_RESIDENT,
+    RESIDENCY_NOT_RESIDENT,
+)
+
+RESIDENCY_BEFORE_PREPARATION: Final = "before_preparation"
+RESIDENCY_AFTER_PREPARATION: Final = "after_preparation"
+RESIDENCY_PHASES: Final = (
+    RESIDENCY_BEFORE_PREPARATION,
+    RESIDENCY_AFTER_PREPARATION,
+)
+
+PLAN_CONFIDENCE_LOW: Final = "low"
+PLAN_CONFIDENCE_MEDIUM: Final = "medium"
+PLAN_CONFIDENCE_HIGH: Final = "high"
+PLAN_CONFIDENCE: Final = (
+    PLAN_CONFIDENCE_LOW,
+    PLAN_CONFIDENCE_MEDIUM,
+    PLAN_CONFIDENCE_HIGH,
+)
+
+JUDGING_STOP_CANCELLED: Final = "cancelled"
+JUDGING_STOP_PHASE_DEADLINE: Final = "phase_deadline"
+JUDGING_STOP_REASONS: Final = (
+    JUDGING_STOP_CANCELLED,
+    JUDGING_STOP_PHASE_DEADLINE,
+)
+
+JUDGE_VOTE_ERROR_CANCELLED: Final = JUDGING_STOP_CANCELLED
+JUDGE_VOTE_ERROR_PHASE_DEADLINE: Final = JUDGING_STOP_PHASE_DEADLINE
+JUDGE_VOTE_ERROR_NOT_EVALUATED: Final = "not_evaluated"
+JUDGE_VOTE_ERROR_TIMEOUT: Final = "timeout"
+JUDGE_VOTE_ERROR_HTTP_ERROR: Final = "http_error"
+JUDGE_VOTE_ERROR_REQUEST_FAILED: Final = "request_failed"
+JUDGE_VOTE_ERROR_TRUNCATED_RESPONSE: Final = "truncated_response"
+JUDGE_VOTE_ERROR_INVALID_COMPLETION: Final = "invalid_completion"
+JUDGE_VOTE_ERROR_INVALID_VERDICT: Final = "invalid_verdict"
+JUDGE_VOTE_ERROR_CLIENT_INITIALIZATION: Final = "client_initialization"
+JUDGE_VOTE_ERROR_REASONS: Final = (
+    JUDGE_VOTE_ERROR_CANCELLED,
+    JUDGE_VOTE_ERROR_PHASE_DEADLINE,
+    JUDGE_VOTE_ERROR_NOT_EVALUATED,
+    JUDGE_VOTE_ERROR_TIMEOUT,
+    JUDGE_VOTE_ERROR_HTTP_ERROR,
+    JUDGE_VOTE_ERROR_REQUEST_FAILED,
+    JUDGE_VOTE_ERROR_TRUNCATED_RESPONSE,
+    JUDGE_VOTE_ERROR_INVALID_COMPLETION,
+    JUDGE_VOTE_ERROR_INVALID_VERDICT,
+    JUDGE_VOTE_ERROR_CLIENT_INITIALIZATION,
+)
 
 # Check / run verdict: report.json overall/checks[].status and CLI JSON outcome (models.Status).
 CHECK_PASS: Final = "pass"
@@ -33,6 +126,8 @@ EXIT_CODE_USAGE: Final = 4
 # Performance metric availability: report.json performance summaries.
 METRIC_STATES: Final = ("measured", "estimated", "not_measured", "not_collected", "not_applicable",
                         "insufficient_evidence", "not_supported", "not_observed", "no_baseline")
+# Only these states carry a value; every other state has value None (check_metric_state).
+METRIC_VALUE_STATES: Final = frozenset({"measured", "estimated"})
 UNAVAILABLE_CAUSES: Final = CAUSES
 
 # Baseline workload comparability is independent of regression/acceptance status.
@@ -140,6 +235,142 @@ REQUEST_OUTCOME_EXCLUDED: Final = frozenset({
     "intentional_stop", "cancelled", "budget_exhausted", "not_dispatched",
 })
 
+# Gateway policy: check metrics.gateway_policy.qualification and its check status.
+GATEWAY_POLICY_UNVERIFIED: Final = "unverified"
+GATEWAY_POLICY_UNAVAILABLE: Final = "unavailable"
+GATEWAY_POLICY_OBSERVED_FAILURE: Final = "observed_failure"
+GATEWAY_POLICY_OBSERVED: Final = "observed"
+GATEWAY_POLICY_UNEXERCISED: Final = "unexercised"
+GATEWAY_POLICY_QUALIFICATIONS: Final = (
+    GATEWAY_POLICY_UNVERIFIED,
+    GATEWAY_POLICY_UNAVAILABLE,
+    GATEWAY_POLICY_OBSERVED_FAILURE,
+    GATEWAY_POLICY_OBSERVED,
+    GATEWAY_POLICY_UNEXERCISED,
+)
+GATEWAY_POLICY_STATUSES: Final = {
+    GATEWAY_POLICY_UNVERIFIED: frozenset({"inconclusive"}),
+    GATEWAY_POLICY_UNAVAILABLE: frozenset({"inconclusive"}),
+    GATEWAY_POLICY_OBSERVED_FAILURE: frozenset({"fail"}),
+    GATEWAY_POLICY_OBSERVED: frozenset({"pass"}),
+    GATEWAY_POLICY_UNEXERCISED: frozenset({"inconclusive"}),
+}
+
+# Gateway access: declared policy, observed decisions, and fixed reason codes.
+GATEWAY_ACCESS_ALLOW: Final = "allow"
+GATEWAY_ACCESS_DENY: Final = "deny"
+GATEWAY_ACCESS_UNVERIFIED: Final = "unverified"
+GATEWAY_ACCESS_EXPECTED: Final = (
+    GATEWAY_ACCESS_ALLOW,
+    GATEWAY_ACCESS_DENY,
+)
+GATEWAY_ACCESS_OBSERVATIONS: Final = (
+    GATEWAY_ACCESS_ALLOW,
+    GATEWAY_ACCESS_DENY,
+    GATEWAY_ACCESS_UNVERIFIED,
+)
+GATEWAY_ACCESS_REASON_NOT_RUN: Final = "not_run"
+GATEWAY_ACCESS_REASON_REQUEST_CANCELLED: Final = "request_cancelled"
+GATEWAY_ACCESS_REASON_IDENTITY_CHANGED: Final = "identity_changed"
+GATEWAY_ACCESS_REASON_IDENTITY_UNAVAILABLE: Final = "identity_unavailable"
+GATEWAY_ACCESS_REASON_FALLBACK_REPORTED: Final = "fallback_reported"
+GATEWAY_ACCESS_REASON_MODEL_GROUP_MISMATCH: Final = "model_group_mismatch"
+GATEWAY_ACCESS_REASON_VALID_COMPLETION: Final = "valid_completion"
+GATEWAY_ACCESS_REASON_ASSISTANT_REFUSAL: Final = "assistant_refusal"
+GATEWAY_ACCESS_REASON_METERED_REASONING_COMPLETION: Final = "metered_reasoning_completion"
+GATEWAY_ACCESS_REASON_GATEWAY_AUTHENTICATION: Final = "gateway_authentication"
+GATEWAY_ACCESS_REASON_GATEWAY_MODEL_ACCESS: Final = "gateway_model_access"
+GATEWAY_ACCESS_REASON_INCOMPLETE_OR_UNSUPPORTED_RESPONSE: Final = "incomplete_or_unsupported_response"
+GATEWAY_ACCESS_REASON_REQUEST_NOT_DISPATCHED: Final = "request_not_dispatched"
+GATEWAY_ACCESS_REASON_AUTH_HEADER_UNVERIFIED: Final = "auth_header_unverified"
+GATEWAY_ACCESS_REASON_IDENTITY_CONFLICT: Final = "identity_conflict"
+GATEWAY_ACCESS_REASON_UNSUPPORTED_PROFILE: Final = "unsupported_profile"
+GATEWAY_ACCESS_REASON_RUN_DEADLINE: Final = "run_deadline"
+GATEWAY_ACCESS_REASON_RUN_STOPPED: Final = "run_stopped"
+GATEWAY_ACCESS_REASON_REQUEST_BUDGET_EXHAUSTED: Final = "request_budget_exhausted"
+GATEWAY_ACCESS_REASONS: Final = (
+    GATEWAY_ACCESS_REASON_NOT_RUN,
+    GATEWAY_ACCESS_REASON_REQUEST_CANCELLED,
+    GATEWAY_ACCESS_REASON_IDENTITY_CHANGED,
+    GATEWAY_ACCESS_REASON_IDENTITY_UNAVAILABLE,
+    GATEWAY_ACCESS_REASON_FALLBACK_REPORTED,
+    GATEWAY_ACCESS_REASON_MODEL_GROUP_MISMATCH,
+    GATEWAY_ACCESS_REASON_VALID_COMPLETION,
+    GATEWAY_ACCESS_REASON_ASSISTANT_REFUSAL,
+    GATEWAY_ACCESS_REASON_METERED_REASONING_COMPLETION,
+    GATEWAY_ACCESS_REASON_GATEWAY_AUTHENTICATION,
+    GATEWAY_ACCESS_REASON_GATEWAY_MODEL_ACCESS,
+    GATEWAY_ACCESS_REASON_INCOMPLETE_OR_UNSUPPORTED_RESPONSE,
+    GATEWAY_ACCESS_REASON_REQUEST_NOT_DISPATCHED,
+    GATEWAY_ACCESS_REASON_AUTH_HEADER_UNVERIFIED,
+    GATEWAY_ACCESS_REASON_IDENTITY_CONFLICT,
+    GATEWAY_ACCESS_REASON_UNSUPPORTED_PROFILE,
+    GATEWAY_ACCESS_REASON_RUN_DEADLINE,
+    GATEWAY_ACCESS_REASON_RUN_STOPPED,
+    GATEWAY_ACCESS_REASON_REQUEST_BUDGET_EXHAUSTED,
+)
+GATEWAY_ACCESS_DENIAL_UNKNOWN: Final = "unknown"
+GATEWAY_ACCESS_DENIAL_AUTHENTICATION: Final = "authentication"
+GATEWAY_ACCESS_DENIAL_MODEL_ACCESS: Final = "model_access"
+GATEWAY_ACCESS_DENIAL_KINDS: Final = (
+    GATEWAY_ACCESS_DENIAL_UNKNOWN,
+    GATEWAY_ACCESS_DENIAL_AUTHENTICATION,
+    GATEWAY_ACCESS_DENIAL_MODEL_ACCESS,
+)
+# Observed decision -> expected decision -> check status.
+GATEWAY_ACCESS_CASE_STATUSES: Final = {
+    GATEWAY_ACCESS_UNVERIFIED: {GATEWAY_ACCESS_ALLOW: "inconclusive", GATEWAY_ACCESS_DENY: "inconclusive"},
+    GATEWAY_ACCESS_ALLOW: {GATEWAY_ACCESS_ALLOW: "pass", GATEWAY_ACCESS_DENY: "fail"},
+    GATEWAY_ACCESS_DENY: {GATEWAY_ACCESS_ALLOW: "fail", GATEWAY_ACCESS_DENY: "pass"},
+}
+
+# Offer ledgers are independent of request outcomes; see docs/states.md for counting.
+OFFER_NOT_OFFERED: Final = "not_offered"
+OFFER_DISPATCHING: Final = "dispatching"
+OFFER_STARTED: Final = "started"
+OFFER_CANCELLED: Final = "cancelled"
+OFFER_DROPPED_LOCAL: Final = "dropped_local"
+OFFER_DROPPED_LATE: Final = "dropped_late"
+OFFER_DISPATCHED: Final = "dispatched"
+OFFER_UNISSUED: Final = "unissued"
+OFFER_OUTCOMES: Final = (
+    OFFER_NOT_OFFERED,
+    OFFER_DISPATCHING,
+    OFFER_STARTED,
+    OFFER_CANCELLED,
+    OFFER_DROPPED_LOCAL,
+    OFFER_DROPPED_LATE,
+    OFFER_DISPATCHED,
+    OFFER_UNISSUED,
+)
+TRAFFIC_OFFER_OUTCOMES: Final = (
+    OFFER_NOT_OFFERED,
+    OFFER_DISPATCHING,
+    OFFER_STARTED,
+    OFFER_CANCELLED,
+    OFFER_DROPPED_LOCAL,
+    OFFER_DROPPED_LATE,
+)
+MULTI_USER_OFFER_OUTCOMES: Final = (
+    OFFER_DISPATCHED,
+    OFFER_DROPPED_LOCAL,
+    OFFER_DROPPED_LATE,
+    OFFER_UNISSUED,
+    OFFER_NOT_OFFERED,
+)
+# Terminal here means eligible for final accounting, not immutable during dispatch.
+OFFER_TRANSIENT_OUTCOMES: Final = frozenset({OFFER_DISPATCHING})
+OFFER_TERMINAL_OUTCOMES: Final = frozenset(OFFER_OUTCOMES) - OFFER_TRANSIENT_OUTCOMES
+OFFER_TRANSITIONS: Final = {
+    OFFER_NOT_OFFERED: frozenset({OFFER_NOT_OFFERED, OFFER_DISPATCHING, OFFER_DROPPED_LOCAL, OFFER_DROPPED_LATE}),
+    OFFER_DISPATCHING: frozenset({OFFER_STARTED, OFFER_DROPPED_LATE, OFFER_NOT_OFFERED}),
+    OFFER_STARTED: frozenset({OFFER_CANCELLED, OFFER_DROPPED_LATE, OFFER_NOT_OFFERED}),
+    OFFER_CANCELLED: frozenset({OFFER_NOT_OFFERED}),
+    OFFER_DROPPED_LOCAL: frozenset(),
+    OFFER_DROPPED_LATE: frozenset(),
+}
+
+
 # Per-check phase: internal runner state, not a public contract; not in describe().
 CHECK_PHASE_INFERENCE: Final = "inference"
 CHECK_PHASE_JUDGING: Final = "judging"
@@ -218,6 +449,15 @@ ERROR_KINDS_RESOLVED_BY_REPORT: Final = frozenset({
 ERROR_WRITER_STOPPED: Final = "The writer stopped before a complete report was saved."
 RUN_ERROR_KEYS: Final = ("error", "error_id", "error_kind")
 RUN_RECOVERY_KEYS: Final = ("recovery_attempts", "recovery_retry_at")
+
+# Evidence recovery is independent of the run lifecycle, one state per run directory.
+RECOVERY_NONE: Final = "none"
+RECOVERY_PENDING: Final = "pending"
+RECOVERY_RETRYING: Final = "retrying"
+RECOVERY_GIVEN_UP: Final = "given_up"
+RECOVERY_STATES: Final = (RECOVERY_NONE, RECOVERY_PENDING, RECOVERY_RETRYING, RECOVERY_GIVEN_UP)
+RECOVERY_ACTIVE_STATES: Final = frozenset({RECOVERY_PENDING, RECOVERY_RETRYING})
+RECOVERY_MAX_ATTEMPTS: Final = 5
 
 # Run stop reasons: RunState.reason and report.json abort_reason (fixed text only).
 STOP_CANCELLED_BY_USER: Final = "cancelled by user"
@@ -372,6 +612,14 @@ GATEWAY_ATTRIBUTION_CHECK_STATUS: Final = {
     GATEWAY_ATTRIBUTION_UNSUPPORTED: "inconclusive", GATEWAY_ATTRIBUTION_UNVERIFIED: "inconclusive",
 }
 
+# Prompt processing speed: check metrics.prefill lengths[].conditions.*.state.
+PREFILL_MEASURED: Final = "measured"
+PREFILL_UNAVAILABLE: Final = "unavailable"
+PREFILL_STATES: Final = (PREFILL_MEASURED, PREFILL_UNAVAILABLE)
+# Why a request is excluded from a condition's measured cohort.
+PREFILL_EXCLUSIONS: Final = ("no_engine_timing", "inconsistent_timing", "partial_reuse",
+                             "failed", "context_rejected", "window_exceeded", "not_sent")
+
 # Condition aggregate: report conditions and condition_summary.aggregate_status.
 CONDITION_AGGREGATE_WAITING: Final = "waiting"
 CONDITION_AGGREGATE_RUNNING: Final = "running"
@@ -401,6 +649,92 @@ CONDITION_STOP_EARLY: Final = "check stopped early"
 CONDITION_STOP_REASONS: Final = (CONDITION_STOP_RUN, CONDITION_STOP_TIME_LIMIT,
                                CONDITION_STOP_REQUEST_BUDGET, CONDITION_STOP_EARLY)
 CONDITION_STOP_REASON_MARKERS: Final = ("run stopped", "time limit", "request budget", "cancelled", "aborted")
+
+
+def _undeclared(message: str) -> None:
+    # These guards run inside workload tasks that contain exceptions on purpose,
+    # so tests record the violation and fail at teardown instead of raising.
+    logger.warning(message)
+    if STRICT_TRANSITIONS:
+        STRICT_VIOLATIONS.append(message)
+
+
+def check_tokenizer_source(source: str) -> None:
+    """Flag an undeclared tokenizer source."""
+    if source not in TOKENIZER_SOURCES:
+        _undeclared(f"Undeclared tokenizer source: {source!r}")
+
+
+def check_residency_state(state: str) -> None:
+    """Flag an undeclared residency state."""
+    if state not in RESIDENCY_STATES:
+        _undeclared(f"Undeclared residency state: {state!r}")
+
+
+def check_plan_confidence(confidence: str) -> None:
+    """Flag an undeclared plan confidence."""
+    if confidence not in PLAN_CONFIDENCE:
+        _undeclared(f"Undeclared plan confidence: {confidence!r}")
+
+
+def check_judging_stop_reason(reason: str | None) -> None:
+    """Flag an undeclared judging stop reason when judging stopped early."""
+    if reason is not None and reason not in JUDGING_STOP_REASONS:
+        _undeclared(f"Undeclared judging stop reason: {reason!r}")
+
+
+def check_judge_vote_error_reason(reason: str) -> None:
+    """Flag an undeclared judge vote error reason."""
+    if reason not in JUDGE_VOTE_ERROR_REASONS:
+        _undeclared(f"Undeclared judge vote error reason: {reason!r}")
+
+
+def check_tokenizer_calibration(status: str, reason: str | None) -> None:
+    """Check the saved calibration vocabulary, including success without a reason."""
+    if status not in TOKENIZER_CALIBRATION_STATUSES or (reason is not None and reason not in TOKENIZER_CALIBRATION_REASONS):
+        _undeclared(f"Undeclared tokenizer calibration: {status!r} / {reason!r}")
+
+
+def check_gateway_policy_outcome(qualification: str, status: str) -> None:
+    """Flag an undeclared qualification or qualification/status pair."""
+    if status in GATEWAY_POLICY_STATUSES.get(qualification, ()):
+        return
+    message = f"Undeclared gateway policy outcome: {qualification!r} / {status!r}"
+    _undeclared(message)
+
+
+def check_gateway_access_observation(observed: str, reason: str) -> None:
+    """Flag undeclared access observations or reason codes, including unrun cases."""
+    if observed in GATEWAY_ACCESS_OBSERVATIONS and reason in GATEWAY_ACCESS_REASONS:
+        return
+    message = f"Undeclared gateway access observation: {observed!r} / {reason!r}"
+    _undeclared(message)
+
+
+def gateway_access_case_status(expected: str, observed: str) -> str:
+    """Apply the declared observation/expectation rule without changing unknown-value fallback."""
+    status = GATEWAY_ACCESS_CASE_STATUSES.get(observed, {}).get(expected)
+    if status is not None:
+        return status
+    message = f"Undeclared gateway access case: expected {expected!r}, observed {observed!r}"
+    _undeclared(message)
+    return "inconclusive" if observed == GATEWAY_ACCESS_UNVERIFIED else "pass" if observed == expected else "fail"
+
+
+def check_offer_transition(old: str, new: str) -> None:
+    """Flag traffic ledger writes outside the declared transition table."""
+    if new in OFFER_TRANSITIONS.get(old, ()):
+        return
+    message = f"Undeclared offer transition: {old!r} -> {new!r}"
+    _undeclared(message)
+
+
+def check_multi_user_offer_outcome(outcome: str) -> None:
+    """Flag a final multi-user offer value outside its own accounting vocabulary."""
+    if outcome in MULTI_USER_OFFER_OUTCOMES:
+        return
+    message = f"Undeclared multi-user offer outcome: {outcome!r}"
+    _undeclared(message)
 
 
 def run_transition_allowed(current: str | None, new: str) -> bool:
@@ -449,6 +783,16 @@ def check_check_phase_transition(current: str, new: str) -> None:
     logger.warning(message)
 
 
+def check_metric_state(state: str, value: object) -> None:
+    """Reject an undeclared metric state or a value that disagrees with it in tests; warn in production."""
+    if state in METRIC_STATES and (value is not None) == (state in METRIC_VALUE_STATES):
+        return
+    message = f"Invalid metric state: {state!r} (value present: {value is not None})"
+    if STRICT_TRANSITIONS:
+        raise AssertionError(message)
+    logger.warning(message)
+
+
 def check_reason_code(code: str | None, *, text: str = "") -> None:
     """Reject missing/undeclared reason coverage in tests; warn in production."""
     if code in BASELINE_REASON_CODES:
@@ -475,18 +819,66 @@ def baseline_comparability(codes: Collection[str]) -> str:
         BASELINE_REASON_CODES.get(code, BASELINE_UNKNOWN) for code in codes])
 
 
-def run_recoverable(state: str | None, journal_present: bool, report_available: bool) -> bool:
-    """An interrupted journal needs recovery until a valid report owns its evidence."""
-    return state == RUN_INTERRUPTED and journal_present and not report_available
+def recovery_state(state: str | None, *, error_kind: str | None, journal_intact: bool, report_complete: bool,
+                   released: bool, attempts: int, adoptable: bool) -> str:
+    """The one evidence-recovery decision, for the server's recovery sweep and every reader.
+
+    ``state`` is the run's derived metadata state (``storage.derive_run_metadata``
+    applied), so a dead writer still labelled running already reads ``interrupted``
+    and an in-progress state means a live writer owns the run. ``journal_intact``:
+    an intact journal, or one that cannot be read now (each failed read of it is a
+    failed attempt). ``report_complete``: report.json owns the evidence or cannot be
+    read now. ``released``: the current journal version was released with
+    ``set_kept(False)``. ``attempts``: normalized failed attempts. ``adoptable``: the
+    server reconciles this folder (``storage.is_giraffe_run``).
+
+    - none: no intact unreleased journal needs a report, or a live writer owns it.
+    - pending / retrying: the sweep will rebuild the report (retrying after a failure).
+    - given_up: an intact, unreleased journal the sweep will not rebuild: the maximum
+      attempts failed, the folder is not one the server adopts, or the run is in a
+      state recovery never starts from (for example a completed run whose report.json
+      is corrupt). Manual recovery still works.
+    """
+    if (not journal_intact or report_complete or released or state is None
+            or state in RUN_IN_PROGRESS_STATES):
+        return RECOVERY_NONE
+    if adoptable and attempts < RECOVERY_MAX_ATTEMPTS and (
+            state == RUN_INTERRUPTED or (state == RUN_ERROR and error_kind == ERROR_KIND_REPORT_UNSAVED)):
+        return RECOVERY_RETRYING if attempts else RECOVERY_PENDING
+    return RECOVERY_GIVEN_UP
 
 
 def describe() -> dict:
     return {
+        "tokenizer_sources": list(TOKENIZER_SOURCES),
+        "tokenizer_calibration_statuses": list(TOKENIZER_CALIBRATION_STATUSES),
+        "tokenizer_calibration_reasons": list(TOKENIZER_CALIBRATION_REASONS),
+        "residency_states": list(RESIDENCY_STATES),
+        "residency_phases": list(RESIDENCY_PHASES),
+        "plan_confidence": list(PLAN_CONFIDENCE),
+        "judging_stop_reasons": list(JUDGING_STOP_REASONS),
+        "judge_vote_error_reasons": list(JUDGE_VOTE_ERROR_REASONS),
+        "gateway_policy_qualifications": sorted(GATEWAY_POLICY_QUALIFICATIONS),
+        "gateway_access_expected": sorted(GATEWAY_ACCESS_EXPECTED),
+        "gateway_access_observations": sorted(GATEWAY_ACCESS_OBSERVATIONS),
+        "gateway_access_reasons": sorted(GATEWAY_ACCESS_REASONS),
+        "gateway_access_denial_kinds": sorted(GATEWAY_ACCESS_DENIAL_KINDS),
+        "offer_outcomes": sorted(OFFER_OUTCOMES),
+        "traffic_offer_outcomes": sorted(TRAFFIC_OFFER_OUTCOMES),
+        "multi_user_offer_outcomes": sorted(MULTI_USER_OFFER_OUTCOMES),
+        "offer_terminal_outcomes": sorted(OFFER_TERMINAL_OUTCOMES),
+        "offer_transient_outcomes": sorted(OFFER_TRANSIENT_OUTCOMES),
+        "gateway_policy_statuses": {key: sorted(value) for key, value in GATEWAY_POLICY_STATUSES.items()},
+        "gateway_access_case_statuses": {key: dict(value) for key, value in GATEWAY_ACCESS_CASE_STATUSES.items()},
+        "offer_transitions": {key: sorted(value) for key, value in OFFER_TRANSITIONS.items()},
         "check_statuses": list(CHECK_STATUSES), "problem_statuses": sorted(PROBLEM_STATUSES),
         "exit_codes": {**EXIT_CODES, "cancelled": EXIT_CODE_CANCELLED,
                        "usage_error": EXIT_CODE_USAGE, "default": EXIT_CODE_DEFAULT},
-        "metric_states": list(METRIC_STATES), "unavailable_causes": list(UNAVAILABLE_CAUSES),
+        "metric_states": list(METRIC_STATES),
+        "metric_value_states": [s for s in METRIC_STATES if s in METRIC_VALUE_STATES],
+        "unavailable_causes": list(UNAVAILABLE_CAUSES),
         "request_statuses": list(REQUEST_STATUSES), "run_states": list(RUN_STATES),
+        "recovery_states": list(RECOVERY_STATES), "recovery_max_attempts": RECOVERY_MAX_ATTEMPTS,
         "request_budget_exemptions": list(REQUEST_BUDGET_EXEMPTIONS),
         "setup_probe_scenarios": list(SETUP_PROBE_SCENARIOS),
         "request_outcomes": list(REQUEST_OUTCOMES),
@@ -513,6 +905,7 @@ def describe() -> dict:
         "restart_statuses": list(RESTART_STATUSES),
         "telemetry_snapshot_statuses": list(TELEMETRY_SNAPSHOT_STATUSES),
         "gateway_attribution_states": list(GATEWAY_ATTRIBUTION_STATES),
+        "prefill_states": list(PREFILL_STATES), "prefill_exclusions": list(PREFILL_EXCLUSIONS),
         "condition_aggregate_statuses": list(CONDITION_AGGREGATE_STATUSES),
         "connection_usable_statuses": sorted(CONNECTION_USABLE_STATUSES),
         "telemetry_discovery_statuses": list(TELEMETRY_DISCOVERY_STATUSES),

@@ -54,7 +54,7 @@ const next=%s,choices=%s,out={};
 for(const [name,checks] of Object.entries(choices))out[name]={portable:module.nextRunCommand(next,{checks,portable:true}),from:module.nextRunCommand(next,{checks})};
 console.log(JSON.stringify(out));
 """ % (json.dumps(str(ROOT / "src/giraffe/static/report-view.mjs")), json.dumps(next_value), json.dumps(choices))
-    result = subprocess.run([node, "--input-type=module", "-"], input=script, capture_output=True, text=True, timeout=60)
+    result = subprocess.run([node, "--input-type=module", "-"], input=script, capture_output=True, encoding="utf-8", timeout=60)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
@@ -106,8 +106,9 @@ def run_cli(*arguments: str) -> int:
 def test_from_reruns_a_saved_run_with_overrides(tmp_path):
     with FakeEndpoint() as endpoint:
         first = tmp_path / "first"
+        # Untimed checks only: a runner stall must not turn the saved run inconclusive.
         assert run_cli("--url", endpoint.url, "--model", "fake-model", "--max-output-tokens", "96",
-                       "--output", str(first), "--no-html") == 0
+                       "--checks", "access,serving,correctness", "--output", str(first), "--no-html") == 0
         assert not (first / "report.html").exists()
         second = tmp_path / "second"
         assert run_cli("--from", str(first), "--checks", "access,serving,json", "--output", str(second)) in {0, 1, 2}
@@ -150,7 +151,8 @@ def test_from_errors_and_partial_runs(tmp_path, capsys):
 def from_values(tmp_path):
     """A saved run folder for --from: defaults, plus limits a no-limit flag can clear."""
     directory = tmp_path / "saved"
-    report = saved({"targets": [TARGET], "checks": ["access"], "concurrency": 8, "max_requests": 50,
+    target = TARGET | {"starting_gpu_memory": {"max_mib": 1024, "devices": ["0"]}}
+    report = saved({"targets": [target], "checks": ["access"], "concurrency": 8, "max_requests": 50,
                     "max_duration_seconds": 60})
     directory.mkdir()
     (directory / "report.json").write_text(report.model_dump_json())
@@ -169,7 +171,7 @@ def override_value(action, tmp_path):
         name, text = files[action.dest]
         (tmp_path / name).write_text(text)
         return [str(tmp_path / name)]
-    special = {"checks": "access,json", "custom_fixtures": str(tmp_path / "fixtures.json"),
+    special = {"gpu_devices": "0,1", "checks": "access,json", "custom_fixtures": str(tmp_path / "fixtures.json"),
                "metrics_url": "http://metrics.invalid/metrics", "host_metrics_url": "http://node.invalid:9100/metrics",
                "metrics_api_key_env": "METRICS_TOKEN", "ca_bundle": str(tmp_path / "ca.pem"),
                "proxy": "http://proxy.invalid:3128", "max_error_rate": "0.25", "min_correctness": "0.5",

@@ -7,6 +7,7 @@ import pytest
 
 from giraffe import runner
 from giraffe.multi_user import _planned_observation, execute, result
+from tests.reasons import assert_reasons
 from tests.test_multi_user import settings
 from tests.test_multi_user_metrics import record
 
@@ -40,7 +41,7 @@ def test_preparation_failure_is_reported_once_per_user_without_dispatch(
                 raise ValueError("secret-sk-123")
             return RequestRecord(id=str(len(calls)), target=self.target.name, fixture_id=spec.fixture_id,
                 scenario=spec.scenario, check_ids=spec.check_ids, started_at=runner._now(),
-                status="failed", error="request failed (ValueError)")
+                status="failed", error="request failed (ValueError)", error_code="request_failed", exception_class="ValueError")
 
     async def scenario():
         cfg = settings(levels=[2], duration_seconds=.3, profile=PROFILE,
@@ -60,6 +61,7 @@ def test_preparation_failure_is_reported_once_per_user_without_dispatch(
             assert item.status == "failed" and not item.valid
             assert item.outcome == "not_dispatched"
             assert item.error == "request could not be prepared (ValueError)"
+            assert (item.error_code, item.exception_class) == ("not_prepared", "ValueError")
             assert item.dispatch_ms is item.timing_start_ms is item.request_body_sent_ms is None
             assert item.input_tokens is item.output_tokens is None
             assert item.check_ids == ["multi_user"]
@@ -118,6 +120,8 @@ def test_preparation_failure_stops_only_the_affected_user(monkeypatch):
         assert state.budget_used == state.attempted == calls.count("user-02")
         check = result(state, cfg.targets[0])
         assert check.status == "inconclusive"
+        assert_reasons(check, "multi_user_evidence_incomplete",
+                       sentence="Per-user acceptance is inconclusive because required evidence is incomplete.")
         assert check.metrics["multi_user"]["worst_user"]["user_id"] == "user-01"
 
     run_virtual(monkeypatch, scenario())
@@ -1184,6 +1188,18 @@ def test_failed_cancellation_followup_requires_peer_overlap(peer_overlap, error_
     assert evidence["followup"]["status"] == "fail"
     if peer_overlap:
         assert check.summary == "Same-user cancellation follow-up failed for user-01."
+        assert_reasons(check, "followup_failed", sentence="Same-user cancellation follow-up failed for user-01.",
+                       user_id="user-01")
+        assert check.reasons[0].params == {"user_id": "user-01"}
+    elif error_limit:
+        assert_reasons(check, "multi_user_evidence_incomplete",
+                       sentence="Per-user acceptance is inconclusive because required evidence is incomplete.")
+    else:
+        # One reason per fail sentence, in sentence order: the user sentence leads, the follow-up follows.
+        assert_reasons(check, "user_criteria_failed", sentence="1 user measurements failed; user-01 at 2 users:",
+                       failed_user_windows=1, user_id="user-01", population=2)
+        assert "Same-user cancellation follow-up failed for user-01." in check.summary
+        assert [(item.code, item.params) for item in check.reasons][1:] == [("followup_failed", {"user_id": "user-01"})]
 
 
 def test_http_global_stop_cancels_all_users_and_retains_partial_once():
@@ -1326,11 +1342,15 @@ def test_http_noisy_neighbors_replay_short_work_and_observe_injected_slowdown(tr
         assert probes[0].workload["request_sequence"] > probes[0].workload["matched_work_sequence"]
         completed_probes = [r for r in state.records if r.workload.get("role") == "probe" and r.valid]
         assert all(r.timing_start_ms <= r.request_body_sent_ms <= r.completed_ms for r in completed_probes)
-        evidence = result(state, cfg.targets[0]).metrics["multi_user"]["windows"][1]["interference"]
+        check = result(state, cfg.targets[0])
+        evidence = check.metrics["multi_user"]["windows"][1]["interference"]
         user, = evidence["users"]
         assert user["matched_samples"] >= 3, evidence
         assert user["slowdown"] > 1.1, evidence
         assert evidence["status"] == "fail", user["reasons"]
+        assert_reasons(check, "noisy_neighbor_interference_failed",
+                       sentence="Observed noisy-neighbor interference failed. user-01:",
+                       user_ids=["user-01"], slowdown=user["slowdown"], limit=1.1)
         assert user["heavy_request_ids"]
         assert state.slots.qsize() == 2
 

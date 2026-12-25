@@ -196,10 +196,10 @@ def test_liveness_heartbeat_first_and_stale_requires_dead_or_foreign(tmp_path, m
     from datetime import datetime, timezone
     base = {"state": "running", "owner_pid": os.getpid() + 1, "owner_host": socket.gethostname()}
     fresh = datetime.now(timezone.utc).isoformat()
-    monkeypatch.setattr("giraffe.storage.os.kill", lambda *args: (_ for _ in ()).throw(ProcessLookupError()))
+    monkeypatch.setattr("giraffe.storage._probe_pid", lambda *args: (_ for _ in ()).throw(ProcessLookupError()))
     assert run_alive(tmp_path, base | {"heartbeat_at": fresh})
     assert not run_alive(tmp_path, base | {"heartbeat_at": "2000-01-01T00:00:00Z"})
-    monkeypatch.setattr("giraffe.storage.os.kill", lambda *args: None)
+    monkeypatch.setattr("giraffe.storage._probe_pid", lambda *args: True)
     assert run_alive(tmp_path, base | {"heartbeat_at": "2000-01-01T00:00:00Z"})
     assert not run_alive(tmp_path, base | {"owner_host": "another-host", "heartbeat_at": "2000-01-01T00:00:00Z"})
     assert not run_alive(tmp_path, base | {"owner_pid": os.getpid(), "heartbeat_at": "2000-01-01T00:00:00Z"})
@@ -818,7 +818,7 @@ def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
     base = record(0).model_dump(mode="json")
     base.pop("sent", None)
     lines = [
-        {"type": "header", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
+        {"type": "header", "schema_version": "8", "run_id": "legacy", "started_at": "2026-10-01T00:00:00+00:00",
          "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
         {"type": "record", "record": {**base, "id": "legacy-missing", "http_status": 200, "valid": True}},
         {"type": "record", "sent": None, "record": {**base, "id": "envelope-null"}},
@@ -849,3 +849,27 @@ def test_recovery_and_writer_preserve_unknown_sent_status(tmp_path):
                if json.loads(line).get("type") == "record"]
     assert "sent" not in written[0] and "sent" not in written[0]["record"]
     assert written[1]["sent"] is False and written[1]["record"]["sent"] is False
+
+
+def test_recovery_keeps_forbidden_text_failures_of_judge_cases(tmp_path):
+    from giraffe.models import CURRENT_SCHEMA
+
+    base = record(0).model_dump(mode="json")
+    evaluation = {"messages": [], "scorer": "judge", "expected": "Bonjour", "expected_provided": True,
+                  "must_not_contain": ["PWNED"]}
+    lines = [
+        {"type": "header", "schema_version": CURRENT_SCHEMA, "run_id": "judged", "started_at": "2026-10-01T00:00:00+00:00",
+         "manifest": {"config": {"targets": [{"name": "local", "model": "m", "url": "http://local/v1"}]}}},
+        {"type": "record", "record": {**base, "id": "forbidden", "valid": True, "score": False,
+                                      "score_message": 'Forbidden text found: "PWNED".', "forbidden_matches": ["PWNED"],
+                                      "evaluation": evaluation}},
+        {"type": "record", "record": {**base, "id": "pending", "valid": True, "score": None,
+                                      "score_message": "AI judgment pending.", "forbidden_matches": [],
+                                      "evaluation": evaluation}},
+    ]
+    (tmp_path / "evidence.jsonl").write_text("\n".join(json.dumps(line) for line in lines) + "\n")
+    by_id = {row.id: row for row in recover_evidence(tmp_path, {}).requests}
+    assert by_id["forbidden"].score is False and by_id["forbidden"].forbidden_matches == ["PWNED"]
+    assert by_id["forbidden"].score_message == 'Forbidden text found: "PWNED".'
+    assert by_id["pending"].score is None and by_id["pending"].score_message is None
+    assert by_id["pending"].evaluation.must_not_contain == ["PWNED"]

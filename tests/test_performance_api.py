@@ -147,16 +147,17 @@ async def test_live_performance_is_on_demand_debounced_and_discloses_bounded_cov
 
 def test_embedded_performance_is_preserved_on_load(tmp_path):
     from giraffe.cli import load_report
+    from giraffe.performance import PERFORMANCE_SCHEMA
     from giraffe.report_stream import expanded_report_chunks
 
     report = synthetic_report_1000()
     path = write_report(report, tmp_path)
     raw = json.loads(path.read_text())
-    raw['performance'] = {'performance_schema':0, 'obsolete':True}
+    raw['performance'] = {'performance_schema':PERFORMANCE_SCHEMA, 'obsolete':True}
     path.write_text(json.dumps(raw))
     loaded = load_report(path)
     exported = json.loads(''.join(expanded_report_chunks(path)))
-    # AM5: saved summaries are authoritative even when newer code is installed.
+    # AM5: saved summaries of the current performance schema are authoritative.
     assert loaded.performance == raw['performance']
     assert exported['performance'] == loaded.performance
     assert exported['performance']['obsolete'] is True
@@ -178,3 +179,65 @@ def test_compact_request_rows_preserve_false_and_zero_measurements():
     assert row['output_chars'] == 0
     assert row['evaluation_error'] == 'Evaluator unavailable'
     assert 'output_events' not in row
+
+
+@pytest.mark.asyncio
+async def test_current_saved_performance_names_are_refreshed_only_in_display(tmp_path):
+    from tests.test_performance import record, report
+
+    config = {'targets': [{'name': 't', 'url': 'http://localhost/v1', 'model': 'test'}]}
+    path = write_report(report([record(str(index)) for index in range(6)], config=config), tmp_path / 'saved')
+    raw = json.loads(path.read_text())
+    saved = raw['performance']['targets'][0]
+    window_id = saved['default_window']
+    saved['cohorts'][0]['label'] = 'Generation speed'
+    saved['windows'][0]['workload_label'] = 'Generation speed'
+    saved['summaries'][window_id]['window']['workload_label'] = 'Generation speed'
+    saved['summaries'][window_id]['metrics']['request_throughput']['value'] = 3.25
+    original = json.dumps(raw)
+    path.write_text(original)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url='http://localhost') as client:
+        response = await client.get('/api/runs/saved')
+        assert response.status_code == 200
+        target = response.json()['report']['performance']['targets'][0]
+        assert target['cohorts'][0]['label'] == 'Generation'
+        summary = target['summaries'][window_id]
+        assert summary['window']['workload_label'] == 'Generation'
+        assert summary['metrics']['request_throughput']['value'] == 3.25
+    assert path.read_text() == original
+
+
+@pytest.mark.asyncio
+async def test_stale_saved_report_window_catalog_is_rebuilt_from_its_requests(tmp_path):
+    from giraffe.cli import load_report
+    from giraffe.performance import PERFORMANCE_SCHEMA
+    from giraffe.report_export import performance_selections
+    from tests.test_performance import LOAD_COHORT, load_record, point, staged
+
+    report = staged([load_record('a', start=0, end=500, level=2), load_record('b', start=250, end=1000, level=2)], [
+        dict(stage_id=point(2), kind='concurrency', label='C2', start_ms=0, end_ms=500, intended_concurrency=2),
+        dict(stage_id=point(2) + '.drain', kind='drain', start_ms=500, end_ms=1000, intended_concurrency=0)])
+    stage_id, full_id = f'stage:0:{LOAD_COHORT}', f'full:{LOAD_COHORT}'
+    path = write_report(report, tmp_path / 'saved')
+    raw = json.loads(path.read_text())
+    # Performance schema 2 listed Drain as its own window.
+    raw['performance']['performance_schema'] = 2
+    windows = raw['performance']['targets'][0]['windows']
+    stage = next(window for window in windows if window['kind'] == 'stage')
+    windows[:] = [window for window in windows if window['kind'] == 'full'] + [
+        dict(stage, end_ms=500, label='C2'), dict(stage, id=f'stage:1:{LOAD_COHORT}', label='Drain', start_ms=500, end_ms=1000)]
+    path.write_text(json.dumps(raw))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=create_app(tmp_path)), base_url='http://localhost') as client:
+        response = await client.get('/api/runs/saved')
+        assert response.status_code == 200
+        performance = response.json()['report']['performance']
+        assert performance['performance_schema'] == PERFORMANCE_SCHEMA
+        target = performance['targets'][0]
+        assert [(window['id'], window['end_ms']) for window in target['windows'] if window['kind'] == 'stage'] == [(stage_id, 1000)]
+        selected = await client.get('/api/runs/saved/performance', params={'window': stage_id})
+        assert selected.status_code == 200
+        assert selected.json()['targets'][0]['summaries'][stage_id]['metrics']['attempted']['value'] == 2
+    selections = performance_selections(load_report(path))
+    default = selections['values'][selections['keys']['|']]['targets'][0]
+    assert [window['id'] for window in default['windows']] == [full_id, stage_id]
+    assert f't|{stage_id}' in selections['keys'] and not selections['errors']

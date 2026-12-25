@@ -95,29 +95,26 @@ def test_cli_baseline_export_is_expanded_current_schema_with_previous_mode(tmp_p
     assert main(["baseline", "save", str(source), str(destination)]) == 0
     capsys.readouterr()
     value = json.loads(destination.read_text())
-    assert value["schema_version"] == "6"
+    assert value["schema_version"] == "8"
     assert "inputs" not in value and "report_format" not in value
     assert all("input_ref" not in row and "messages" in row["evaluation"] for row in value["requests"])
     assert destination.stat().st_mode & 0o777 == 0o644
     assert destination.stat().st_ino != (source / "report.json").stat().st_ino
-    assert json.loads((source / "report.json").read_text())["schema_version"] == "6"
+    assert json.loads((source / "report.json").read_text())["schema_version"] == "8"
 
 
-@pytest.mark.parametrize("fault", ["link_publish", "copy_write", "invalid_source", "validation_error"])
+@pytest.mark.parametrize("fault", ["publish", "snapshot_write", "invalid_source", "validation_error"])
 def test_real_web_baseline_failure_removes_new_directory(tmp_path, monkeypatch, fault):
     import giraffe.reporting as reporting
 
     source = tmp_path / "saved"
     write_report(synthetic_report(2, 10, "all"), source)
     replace = Path.replace
-    if fault == "copy_write":
-        def no_link(*args, **kwargs):
-            raise OSError(errno.EXDEV, "different filesystem")
-        def no_space(incoming, outgoing, **kwargs):
-            outgoing.write(b"partial copy")
+    if fault == "snapshot_write":
+        def no_space(report):
+            yield '{"partial":'
             raise OSError(errno.ENOSPC, "disk full")
-        monkeypatch.setattr(reporting.os, "link", no_link)
-        monkeypatch.setattr(reporting.shutil, "copyfileobj", no_space)
+        monkeypatch.setattr(reporting, "_report_json_chunks", no_space)
     else:
         def publish(path, destination):
             if ".baselines" in Path(destination).parts:
@@ -132,7 +129,9 @@ def test_real_web_baseline_failure_removes_new_directory(tmp_path, monkeypatch, 
                 RunReport.model_validate({})
             raise ValueError("changed or invalid source")
         monkeypatch.setattr(reporting, "_retained", invalid)
-    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+    from contextlib import closing
+
+    with closing(TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787")) as client:
         result = client.post("/api/baselines", json={"run_id": "saved", "name": "chosen"})
         assert result.status_code == (422 if fault in {"invalid_source", "validation_error"} else 507)
     assert list((tmp_path / ".baselines").iterdir()) == []

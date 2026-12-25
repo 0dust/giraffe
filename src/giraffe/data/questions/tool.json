@@ -1,0 +1,38 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "get_weather",
+        "description": "Return the weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "city"
+          ],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "expected_calls": [
+    {
+      "name": "get_weather",
+      "arguments": {
+        "city": "Delhi"
+      }
+    }
+  ],
+  "fixture_id": "weather",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Use get_weather to check the weather in Delhi."
+    }
+  ]
+}

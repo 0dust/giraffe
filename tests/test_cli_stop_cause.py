@@ -2,7 +2,6 @@
 
 import asyncio
 import json
-import os
 import signal
 
 import pytest
@@ -101,7 +100,7 @@ def test_forced_interrupt_uses_cached_cause_and_attempts_metadata_once(tmp_path,
     def save_interruption(directory, metadata, predicate):
         attempts.append(metadata)
         # A third physical signal must be deferred while metadata is finalized.
-        os.kill(os.getpid(), signal.SIGINT)
+        signal.raise_signal(signal.SIGINT)
         if cleanup_failure:
             raise cleanup_failure
         return write_metadata(directory, metadata, predicate)
@@ -204,7 +203,7 @@ def test_real_runner_cli_signal_outcome_matches_report_and_journal(
         async def execute(self, spec, **kwargs):
             if not type(self).fired:
                 type(self).fired = True
-                os.kill(os.getpid(), stop_signal)
+                signal.raise_signal(stop_signal)
                 await asyncio.sleep(.02)
             return await super().execute(spec, **kwargs)
 
@@ -240,7 +239,7 @@ def test_ci_output_oserror_after_cancel_remains_a_json_error(tmp_path, monkeypat
 
     def export(*args, **kwargs):
         if not partial:
-            os.kill(os.getpid(), signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
         return write_report(*args, **kwargs)
 
     async def cancelled(config, **kwargs):

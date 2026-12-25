@@ -715,6 +715,22 @@ async def _until(api, identifier, ready):
     pytest.fail(f"{identifier} never reached the expected state: {row['state']}")
 
 
+async def _settled_feed(api, identifier):
+    """The first /events poll whose last terminal delta carries the run's disk truth (detail).
+
+    A poll reconciles the feed only from a stable read, so the poll right after the list row
+    changes can still answer the feed from before that transition."""
+    keys = ("state", "abort_reason", "stop_kind", "error", "error_id")
+    for _ in range(500):
+        truth = (await api.get(f"/api/runs/{identifier}")).json()
+        poll = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+        finished = [event for event in poll["events"] if event["event"] == "run_finished"]
+        if finished and all(finished[-1].get(key) == truth.get(key) for key in keys):
+            return poll
+        await asyncio.sleep(.01)
+    pytest.fail(f"{identifier}: the event feed never caught up with its files")
+
+
 def _finishes(poll):
     return [event["event"] for event in poll["events"]].count("run_finished")
 
@@ -802,7 +818,7 @@ async def test_every_surface_derives_state_and_counts_from_disk_truth(tmp_path, 
             async with app.router.lifespan_context(app):  # startup recovery
                 if path == "error_then_cli":
                     await _until(api, identifier, lambda row: row["state"] == "error")
-                    adopted = (await api.get(f"/api/runs/{identifier}/events?after=0")).json()
+                    adopted = await _settled_feed(api, identifier)
                     assert adopted["state"] == "error" and "disk full" in adopted["error"]
                     finishes_before = _finishes(adopted)
                     monkeypatch.setattr(web, "recover_evidence", recover)
@@ -812,7 +828,7 @@ async def test_every_surface_derives_state_and_counts_from_disk_truth(tmp_path, 
                     assert cli.main(["report", str(directory)]) == 0
                 else:
                     await _until(api, identifier, lambda row: row["state"] == state and not row["recoverable"])
-                    finishes_before = _finishes((await api.get(f"/api/runs/{identifier}/events?after=0")).json())
+                    finishes_before = _finishes(await _settled_feed(api, identifier))
                 if retained:
                     seen = await _surfaces(api, tmp_path, identifier)
     if not retained:

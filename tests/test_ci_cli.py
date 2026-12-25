@@ -63,14 +63,13 @@ def test_concurrency_and_stream_aliases(capsys):
     current = configuration(parser().parse_args(args + ['--max-concurrency', '8', '--no-stream']))
     assert current.concurrency == 8 and not current.stream
     assert not capsys.readouterr().err
-    legacy = configuration(parser().parse_args(args + ['--nonstream', '--metrics', '--tool-calling', '--structured-output']))
-    assert not legacy.stream and {'gpu', 'tools', 'json'} <= set(legacy.checks)
-    notes = capsys.readouterr().err
-    for flag in ('--nonstream', '--metrics', '--tool-calling', '--structured-output'):
-        assert flag in notes
+    for flag, replacement in (('--nonstream', 'use --no-stream'), ('--metrics', 'add gpu to --checks'),
+                              ('--tool-calling', 'add tools to --checks'), ('--structured-output', 'add json to --checks')):
+        assert main(args + [flag]) == 4
+        assert capsys.readouterr().err == f'giraffe: {flag} was removed; {replacement}.\n'
 
 
-@pytest.mark.parametrize('engine', ['ollama', 'vllm', 'sglang', 'llamacpp', 'tgi', 'lmdeploy', 'tensorrt-llm'])
+@pytest.mark.parametrize('engine', ['ollama', 'vllm', 'sglang', 'llamacpp', 'tgi', 'lmdeploy', 'tensorrt-llm', 'mlx-lm'])
 def test_init_valid_without_warnings_and_no_overwrite(engine, tmp_path, capsys):
     output = tmp_path / 'giraffe.yaml'
     assert main(['init', '--engine', engine, '--output', str(output)]) == 0
@@ -84,7 +83,7 @@ def test_init_valid_without_warnings_and_no_overwrite(engine, tmp_path, capsys):
     assert config['config_version'] == 2 and config['targets'][0]['metrics_profile'] != 'unknown'
     assert main(['validate', '--config', str(output), '--output-format', 'json']) == 0
     result = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert result['warnings'] == [] and result['migration_notes'] == []
+    assert result['warnings'] == [] and 'migration_notes' not in result
     assert main(['init', '--output', str(output)]) == 4
     assert output.read_text() == original
     assert main(['init', '--output', str(output), '--force']) == 0
@@ -138,13 +137,12 @@ def test_init_model_flag_without_url_skips_discovery(tmp_path, monkeypatch, caps
     assert not (tmp_path / 'blank.yaml').exists()
 
 
-def test_runs_list_and_hidden_legacy_alias(tmp_path, capsys):
+@pytest.mark.parametrize('command,replacement', [('storage', 'runs list'), ('cleanup', 'runs cleanup'), ('keep', 'runs keep')])
+def test_runs_list_and_removed_storage_commands(tmp_path, capsys, command, replacement):
     assert main(['runs', 'list', '--runs-dir', str(tmp_path)]) == 0
-    current = capsys.readouterr()
-    assert main(['storage', '--runs-dir', str(tmp_path)]) == 0
-    old = capsys.readouterr()
-    assert current.out == old.out
-    assert not current.err and 'giraffe runs list' in old.err
+    assert not capsys.readouterr().err
+    assert main([command, '--runs-dir', str(tmp_path)]) == 4
+    assert capsys.readouterr().err == f'giraffe: giraffe {command} was removed; use giraffe {replacement}.\n'
 
 
 def test_report_ci_outputs_without_html(tmp_path):
@@ -284,15 +282,12 @@ def test_signal_stop_preserves_partial_evidence_and_cancellation_exit(
     loop = asyncio.new_event_loop()
     loop_type = type(loop)
     loop.close()
-    install, remove = loop_type.add_signal_handler, loop_type.remove_signal_handler
 
     def install_handler(loop, sig, callback, *args):
-        install(loop, sig, callback, *args)
         handlers[sig] = (callback, args)
 
     def remove_handler(loop, sig):
         removed.append(sig)
-        return remove(loop, sig)
 
     class StoppedClient(FakeClient):
         async def execute(self, spec, **kwargs):
@@ -528,8 +523,8 @@ def test_report_saves_recovered_cli_journal_without_rewriting_evidence(interrupt
     output = capsys.readouterr()
     assert 'Recovered 1 recorded requests' in output.err
     assert 'INCONCLUSIVE' in output.out
-    assert 'Requests: 2 sent · 1 counted toward the limit · 1 exempt · 1 saved observation' in output.out
-    assert 'Exempt:' not in output.out  # the breakdown is a --verbose detail of the live run
+    assert 'Requests: 2 sent (recovered; may be incomplete)\n' in output.out
+    assert 'counted toward' not in output.out  # the breakdown is a --verbose detail
     recovered = RunReport.model_validate_json((directory / 'report.json').read_text())
     assert recovered.overall == 'inconclusive' and len(recovered.requests) == 1
     assert recovered.requests[0].output == 'sensitive answer'

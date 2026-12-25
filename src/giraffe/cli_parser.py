@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import os
+import re
 import sys
 from copy import deepcopy
 from pathlib import Path
@@ -17,8 +19,8 @@ from pathlib import Path
 import yaml
 from pydantic import ValidationError
 
-from giraffe import __version__, states
-from giraffe.models import CHECK_NAMES, RunConfig, RunReport
+from giraffe import __version__, reason_codes as rc, states
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -37,12 +39,6 @@ class ModelSelectionError(ValueError):
     """A URL-only run needs an explicit model choice before it can start."""
 
 
-class LegacyNonstream(argparse.Action):
-    def __call__(self, parser, namespace, values, option_string=None):
-        namespace.stream = False
-        namespace._legacy_nonstream = True
-
-
 class FullHelp(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         parser.show_advanced = True
@@ -50,7 +46,21 @@ class FullHelp(argparse.Action):
         parser.exit()
 
 
+class RemovedFlag(argparse.Action):
+    """Record a removed run flag so parsing can name its replacement after resolving every option."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        namespace._removed_flag = (self.option_strings[0], values)
+
+
 class ArgumentParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        parsed, extras = super().parse_known_args(args, namespace)
+        if hasattr(parsed, "_removed_flag"):
+            flag, value = parsed._removed_flag
+            raise UsageError(f"{flag} was removed; {removed_flag_replacement(parsed, flag, value)}.")
+        return parsed, extras
+
     def format_help(self) -> str:
         hidden = [(action, action.help) for action in self._actions
                   if getattr(action, "advanced", False) and not getattr(self, "show_advanced", False)]
@@ -64,6 +74,16 @@ class ArgumentParser(argparse.ArgumentParser):
 
     def error(self, message: str) -> None:
         raise UsageError(message)
+
+
+def local_state_file(value: str) -> Path:
+    # Check the raw argument before Path normalizes URL and UNC separators.
+    path = Path(value)
+    if not value.strip() or value.replace("\\", "/").startswith("//") or (
+        not path.drive and re.match(r"[a-zA-Z][a-zA-Z0-9+.-]*:", value.lstrip())
+    ):
+        raise argparse.ArgumentTypeError("provide a local file path without a URL scheme or network share")
+    return path
 
 
 def nonnegative(value: str) -> int:
@@ -102,6 +122,13 @@ def auto_cleanup_flags(command: argparse.ArgumentParser) -> None:
                          help="After each run, delete oldest eligible runs to reach SIZE (default: off)")
 
 
+def _baseline_argument(command, *, required=False):
+    reference = command.add_mutually_exclusive_group(required=required)
+    reference.add_argument("--baseline", metavar="NAME_OR_PATH",
+                           help="Named baseline, reference run folder, or report JSON file")
+    reference.add_argument("--baseline-name", metavar="NAME", help="Always select by name, even if a path matches")
+
+
 def parser() -> argparse.ArgumentParser:
     app = ArgumentParser(
         prog="giraffe", description="Run a bounded, built-in health suite against your LLM endpoint."
@@ -109,6 +136,24 @@ def parser() -> argparse.ArgumentParser:
     app.add_argument("--version", action="version", version=__version__)
     commands = app.add_subparsers(dest="command", required=True)
     commands.add_parser("describe", help="Print checks, defaults and the full configuration schema as JSON")
+    idle = commands.add_parser("idle-unload", help="Observe idle unloading without contacting the service",
+                               description="Read live local snapshots of an already loaded model. "
+                                           "Both times count from the last completed request.")
+    idle.add_argument("--state-file", type=local_state_file, required=True, metavar="PATH",
+                      help="Local JSON snapshot refreshed by the model controller")
+    idle.add_argument("--model", required=True, help="Exact model identifier in the snapshot")
+    idle.add_argument("--idle-timeout", type=int, required=True, metavar="SECONDS",
+                      help="Expected idle timeout in whole seconds (at least 1)")
+    idle.add_argument("--observe-for", type=int, required=True, metavar="SECONDS",
+                      help="End of the idle window, later than the timeout and at most 86400 seconds")
+    idle.add_argument("--min-release-bytes", type=int, metavar="BYTES",
+                      help="Also require a drop of at least this many process GPU bytes")
+    score = commands.add_parser("score-reply", help="Measure token score drift for a fixed reply on vLLM",
+                                description="Replay a fixed continuation on a baseline and optional candidate vLLM target.")
+    score.add_argument("--config", required=True, type=Path,
+                       help="YAML/JSON with prompt, continuation, repeats, baseline and optional candidate (- reads stdin)")
+    score.add_argument("--preview", action="store_true",
+                       help="Show the request plan without resolving credentials or sending traffic")
     marker = commands.add_parser("mark-scale-down", help="Mark an external replica removal in an active run")
     marker.add_argument("run_dir", type=Path)
     marker.add_argument("--event-id", required=True)
@@ -125,15 +170,19 @@ def parser() -> argparse.ArgumentParser:
     validate.add_argument("--output-format", choices=["text", "json"], default="text")
     validate.add_argument("--show-config", action="store_true", help="Print the normalized configuration in text mode")
     validate.add_argument("--runs-dir", type=Path, help="Use recent run observations from this directory")
+    validate.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                          help="Check a local request-pack JSON together with the configuration, as run --request-pack would")
     preview = commands.add_parser("preview", help="Preview a draft configuration without traffic")
     preview.add_argument("--config", required=True, type=Path, help="YAML/JSON configuration; - reads stdin")
     preview.add_argument("--output-format", choices=["text", "json"], default="json")
     preview.add_argument("--runs-dir", type=Path, help="Use recent run observations from this directory")
+    preview.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                         help="Check a local request-pack JSON together with the configuration, as run --request-pack would")
     importer = commands.add_parser("import-dataset", help="Preview CSV or JSON dataset import as JSON without traffic")
     importer.add_argument("--file", required=True, type=Path)
     importer.add_argument("--input-field")
     importer.add_argument("--expected-field")
-    importer.add_argument("--scorer", choices=["judge", "exact"], default="judge")
+    importer.add_argument("--scorer", choices=DATASET_SCORERS, default="judge")
     trial = commands.add_parser("try-example", help="Run one dataset example against one target")
     trial.add_argument("--config", required=True, type=Path)
     trial.add_argument("--case", required=True, dest="fixture_id")
@@ -157,12 +206,13 @@ def parser() -> argparse.ArgumentParser:
     init.add_argument("--model", help="Served model ID to write; with --url, checked against the served model list")
     init.add_argument("--output", type=Path, default=Path("giraffe.yaml"))
     init.add_argument("--force", action="store_true", help="Replace an existing configuration")
-    storage = commands.add_parser("storage", help=argparse.SUPPRESS)
+    # Parents of the `runs` subcommands; they are not commands themselves.
+    storage = argparse.ArgumentParser(add_help=False)
     storage.add_argument("--runs-dir", type=Path, default=Path("runs"))
     storage.add_argument("--output-format", choices=["text", "json"], default="text")
     storage_flags(storage)
     auto_cleanup_flags(storage)
-    cleanup = commands.add_parser("cleanup", help=argparse.SUPPRESS)
+    cleanup = argparse.ArgumentParser(add_help=False)
     cleanup.add_argument("--runs-dir", type=Path, default=Path("runs"))
     cleanup.add_argument("--older-than", type=nonnegative, dest="older_than_days", metavar="DAYS")
     cleanup.add_argument("--keep-latest", type=nonnegative, metavar="N",
@@ -170,7 +220,7 @@ def parser() -> argparse.ArgumentParser:
     cleanup.add_argument("--max-total", type=cleanup_size, dest="max_total_bytes", metavar="SIZE",
                          help="Positive target size on disk; use --older-than 0 to remove all unprotected runs")
     cleanup.add_argument("--yes", action="store_true", help="Delete the previewed candidates")
-    keep = commands.add_parser("keep", help=argparse.SUPPRESS)
+    keep = argparse.ArgumentParser(add_help=False)
     keep.add_argument("run_dir", type=Path, metavar="RUN_DIR")
     keep.add_argument("--off", action="store_true", help="Remove the cleanup protection marker")
     runs = commands.add_parser("runs", help="List, clean up or protect saved runs")
@@ -178,11 +228,8 @@ def parser() -> argparse.ArgumentParser:
     for name, parent, description in (("list", storage, "Show saved-run sizes and limits"),
                                        ("cleanup", cleanup, "Preview or delete old runs"),
                                        ("keep", keep, "Protect a run from cleanup")):
-        nested = run_actions.add_parser(name, parents=[parent], add_help=False, help=description)
+        nested = run_actions.add_parser(name, parents=[parent], help=description)
         nested.set_defaults(command={"list": "storage"}.get(name, name))
-    hidden_commands = {"storage", "cleanup", "keep"}
-    commands._choices_actions[:] = [action for action in commands._choices_actions
-                                   if action.dest not in hidden_commands]
     for name in ("run", "cold-start"):
         run = commands.add_parser(name, help="Run the suite" if name == "run" else
                                   "Explicitly restart one configured target and test readiness",
@@ -214,7 +261,6 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--url", help="OpenAI-compatible origin, API base, or chat-completions URL")
         run.add_argument("--model", help="Model name served by the endpoint")
         run.add_argument("--api-key-env", help="Name of an environment variable containing the key")
-        run.add_argument("--concurrency", type=int, help="Set both the simultaneous-request limit and default check concurrency (legacy)")
         run.add_argument("--simultaneous-limit", "--max-concurrency", type=int, help="Simultaneous limit across the suite (default: Not set)")
         run.add_argument("--default-concurrency", type=int, help="Default parallelism for checks (default: 4)")
         run.add_argument("--no-simultaneous-limit", action="store_true", help="Leave simultaneous target requests without a suite ceiling")
@@ -235,17 +281,19 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--unresponsive-for", type=float, dest="unresponsive_for_seconds",
                          help="Minimum seconds without response body data before stopping a target (default: 45; headers and readiness polls do not reset it)")
         run.add_argument("--checks", metavar="CHECKS", help="Comma-separated names: " + ", ".join(CHECK_NAMES))
-        run.add_argument("--structured-output", action="store_true", default=None, dest="structured_json",
-                         help="Include structured JSON output checks")
         run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
+        run.add_argument("--max-starting-gpu-memory-mib", type=int, metavar="MIB",
+                         help="Block before inference if any selected GPU exceeds this MiB limit or cannot be verified (first target)")
+        run.add_argument("--gpu-devices", metavar="DEVICES",
+                         help="Comma-separated GPU indices or GPU- UUIDs for --max-starting-gpu-memory-mib (first target)")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
-        run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx"], help="Metrics format used by the statistics endpoint")
-        run.add_argument("--tool-calling", action="store_true", default=None, help="Include tool-calling capability checks")
-        run.add_argument("--metrics", action="store_true", default=None, help="Include GPU metrics observations")
-        run.add_argument("--nonstream", action=LegacyNonstream, nargs=0, default=None, dest="stream", help=argparse.SUPPRESS)
+        run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
+        for flag in REMOVED_FLAGS:
+            run.add_argument(flag, action=RemovedFlag, nargs="?" if flag == "--concurrency" else 0,
+                             dest="_removed_flag", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         run.add_argument("--no-stream", action="store_false", default=None, dest="stream", help="Disable streaming responses")
         run.add_argument("--overlap-models", action="store_true", default=None, help="Run targets concurrently within the shared request limit")
         run.add_argument("--fixtures", dest="custom_fixtures", help="Optional custom fixture JSON")
@@ -258,7 +306,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
                        "min-output-tokens-per-second", "max-error-rate", "min-correctness",
                        "regression-percent", "regression-rate-points"):
             run.add_argument("--" + option, type=float, help="Threshold for " + option.replace("-", " "))
-        run.add_argument("--baseline", type=Path, help="Compare to this explicitly saved report")
+        _baseline_argument(run)
         run.add_argument("--output", type=Path, help="New report directory (never overwrites a run)")
         run.add_argument("--save-config", type=Path, help="Write the normalized version-2 run configuration as JSON")
         run.add_argument("--output-format", choices=["text", "json"], default="text", help="Result format on stdout; progress is written to stderr")
@@ -273,21 +321,18 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--verbose", action="store_true", help="Show internal stages and memory observations")
         storage_flags(run)
         auto_cleanup_flags(run)
-        run.add_argument("--runs-dir", type=Path, help="Explicit root for automatic cleanup; output must be a direct child")
+        run.add_argument("--runs-dir", type=Path, help="Root for runs and named baselines (default: runs); automatic cleanup requires output directly inside it")
         run.add_argument("--no-html", action="store_true",
                          help="Do not save report.html next to report.json (saved by default)")
         if name == "cold-start":
             run.add_argument("--restart", required=True, help="Name of target with restart_command")
-        legacy = {"--concurrency", "--metrics", "--structured-output", "--tool-calling", "--nonstream"}
         common = {"help", "help_all", "config", "url", "model", "api_key_env", "simultaneous_limit",
                   "default_concurrency", "max_requests", "max_duration_seconds", "request_timeout_seconds",
-                  "max_output_tokens", "checks", "stream", "baseline", "output", "output_format", "verbose",
+                  "max_output_tokens", "checks", "stream", "baseline", "baseline_name", "output", "output_format", "verbose",
                   "quiet", "fail_on", "junit", "summary_md", "no_html", "from_run", "skip_preflight", "restart"}
         advanced = run.add_argument_group("advanced (shown with --help-all)")
         for action in list(run._actions):
-            if legacy.intersection(action.option_strings):
-                action.help = argparse.SUPPRESS
-            elif action.dest not in common:
+            if action.dest not in common:
                 action.advanced = True
                 for group in run._action_groups:
                     if action in group._group_actions:
@@ -302,27 +347,58 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
+    report.add_argument("--verbose", action="store_true", help="Also print the evidence behind each check's verdict")
     report.add_argument("--output", type=Path, metavar="PATH", help="HTML destination (default: report.html in a run directory, or <file name>.report.html beside any other report file; never the input or a non-Giraffe file)")
     export = commands.add_parser("export", help="Print a sanitized reproduction snapshot as JSON")
     export.add_argument("report", type=Path)
     inspect = commands.add_parser("inspect", help="Print recorded deployment, per-user outcomes, telemetry and comparison JSON")
     inspect.add_argument("report", type=Path)
+    compare = commands.add_parser("compare", help="Compare two saved reports without sending requests")
+    compare.add_argument("report", type=Path, help="Current run folder or report JSON file")
+    _baseline_argument(compare, required=True)
+    compare.add_argument("--runs-dir", type=Path, default=Path("runs"), help="Runs directory for named baselines")
+    compare.add_argument("--output-format", choices=["text", "json"], default="text")
+    recheck = commands.add_parser("recheck", help="Reassess First answer or Answer correctness using a saved run")
+    recheck.add_argument("report", type=Path, help="Run folder or report JSON file")
+    revised_limit = recheck.add_mutually_exclusive_group(required=True)
+    revised_limit.add_argument("--first-output-ms", type=float, metavar="MS",
+                               help="Revised First answer limit in milliseconds")
+    revised_limit.add_argument("--min-correctness", type=float, metavar="FRACTION",
+                               help="Revised minimum for built-in Answer correctness (0 to 1)")
+    recheck.add_argument("--target", metavar="NAME", help="Required when the report has multiple targets")
+    experiment = commands.add_parser(
+        "experiment", help="Compare matched load points across saved report pairs",
+        description="Compare observed differences at one load point across saved report pairs. "
+                    "Positive performance differences favor B. Reports may show other changes alongside the setting tested.",
+    )
+    experiment.add_argument("--target", required=True, metavar="NAME", help="Target shared by both runs")
+    experiment.add_argument("--point", required=True, metavar="ID", help="Load point ID shared by both runs")
+    experiment.add_argument("--pair", required=True, action="append", nargs=3,
+                            metavar=("ORDER", "A_REPORT", "B_REPORT"),
+                            help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
+    for command in (idle, score, recheck, experiment):
+        command.add_argument("--output-format", choices=["text", "json"], default="text",
+                             help="Result format on stdout")
+        command.add_argument("--json", action="store_const", const="json", dest="output_format",
+                             help="Alias for --output-format json")
     baseline = commands.add_parser("baseline", help="Explicitly save a run for future comparisons")
     actions = baseline.add_subparsers(dest="action", required=True)
     save = actions.add_parser("save", help="Save a chosen report; never changes it during runs")
     save.add_argument("report", type=Path)
-    save.add_argument("destination", type=Path)
+    output = save.add_mutually_exclusive_group(required=True)
+    output.add_argument("destination", nargs="?", type=Path, help="Write a portable report JSON file")
+    output.add_argument("--name", help="Save to the named baseline store shared with the UI")
+    save.add_argument("--runs-dir", type=Path, default=Path("runs"), help="Runs directory for named baselines")
     save.add_argument("--replace", action="store_true", help="Explicitly replace an existing baseline")
     save.add_argument("--output-format", choices=["text", "json"], default="text")
-    commands.metavar = "{" + ",".join(name for name in commands.choices if name not in hidden_commands) + "}"
     return app
 
 
-def load_report(path: Path) -> RunReport:
+def load_report(path: Path, *, follow_symlinks: bool = True) -> RunReport:
     source = path / "report.json" if path.is_dir() else path
     try:
         # A report file the user names may be a link; it is still never a FIFO or directory.
-        with os.fdopen(open_run_file(source, follow_symlinks=True), encoding="utf-8") as stream:
+        with os.fdopen(open_run_file(source, follow_symlinks=follow_symlinks), encoding="utf-8") as stream:
             return RunReport.model_validate_json(stream.read())
     except NotRegularFileError:
         raise ValueError(f"Not a regular report file: {source}") from None
@@ -376,10 +452,40 @@ def saved_run_configuration(path: Path, *, opened: dict[str, Path] | None = None
     return deepcopy(config)
 
 
-def load_configuration(path: Path) -> dict:
+def _unique_reply_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise yaml.YAMLError()
+        fields[key] = value
+    return fields
+
+
+class _ReplyLoader(yaml.SafeLoader):
+    def compose_mapping_node(self, anchor):
+        node = super().compose_mapping_node(anchor)
+        # Check explicit fields before YAML expands merges so inherited defaults can be overridden.
+        _unique_reply_fields((key.value, value) for key, value in node.value)
+        return node
+
+
+def _parse_reply_config(raw: str | bytes):
+    # YAML folds literal U+0085 and splits JSON surrogate pairs, changing fixed text.
+    try:
+        try:
+            return json.loads(raw, object_pairs_hook=_unique_reply_fields)
+        except json.JSONDecodeError:
+            return yaml.load(raw, Loader=_ReplyLoader)
+    except (ValueError, LookupError, AttributeError, TypeError, OverflowError, RecursionError):
+        # Tagged YAML constructors can raise built-in exceptions containing private text.
+        raise yaml.YAMLError() from None
+
+
+def load_configuration(path: Path, *, preserve_json_text: bool = False) -> dict:
     if path != Path("-") and not path.exists():
         raise ValueError(f"config file not found: {path}")
-    values = yaml.safe_load(sys.stdin.read() if path == Path("-") else path.read_text())
+    raw = sys.stdin.read() if path == Path("-") else path.read_bytes()
+    values = _parse_reply_config(raw) if preserve_json_text else yaml.safe_load(raw)
     if not isinstance(values, dict):
         raise ValueError("Configuration must be a YAML/JSON object")
     return values
@@ -391,21 +497,42 @@ def _say(message: str) -> None:
     say(message)
 
 
-def configuration_notes(config, notes):
-    config._migration_notes = list(dict.fromkeys([*notes, *config._migration_notes]))
-    for note in config._migration_notes:
-        _say(f"Migration: {note}")
-    return config
+# Removed run flags and commands, with what replaces them.
+REMOVED_FLAGS = {"--nonstream": "use --no-stream", "--structured-output": "add json to --checks",
+                 "--tool-calling": "add tools to --checks", "--metrics": "add gpu to --checks",
+                 "--concurrency": "use --simultaneous-limit N --default-concurrency N"}
+REMOVED_COMMANDS = {"storage": "runs list", "cleanup": "runs cleanup", "keep": "runs keep"}
 
 
-def migrated_configuration(values, model=RunConfig):
-    return configuration_notes(model.model_validate(values), [])
+def removed_flag_replacement(parsed: argparse.Namespace, flag: str, value: str | None) -> str:
+    """What replaces a removed flag; --concurrency keeps only the halves the parsed flags leave unset."""
+    if flag != "--concurrency":
+        return REMOVED_FLAGS[flag]
+    try:
+        value = str(int(value))
+    except (TypeError, ValueError):
+        value = "N"
+    parts = []
+    if parsed.simultaneous_limit is None and not parsed.no_simultaneous_limit:
+        parts.append(f"--simultaneous-limit {value}")
+    if parsed.default_concurrency is None:
+        parts.append(f"--default-concurrency {value}")
+    if not parts:
+        return "remove it, since your other concurrency flags already set both values"
+    return "use " + " ".join(parts)
+
+
+def reject_removed_command(arguments: list[str]) -> None:
+    """Name the replacement of a removed command; subcommand names are never abbreviated."""
+    if arguments and arguments[0] in REMOVED_COMMANDS:
+        raise UsageError(f"giraffe {arguments[0]} was removed; use giraffe {REMOVED_COMMANDS[arguments[0]]}.")
 
 
 # Flags that only describe a new target; a saved or file configuration already has its targets.
 TARGET_FLAGS = ("url", "model", "api_key_env")
 # Flags that change the first configured target.
-FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url")
+FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url",
+                      "max_starting_gpu_memory_mib", "gpu_devices")
 # RunConfig fields set by a flag of another name, and the flags that leave a field unset.
 FIELD_DESTINATIONS = {"concurrency": "simultaneous_limit"}
 UNSET_FLAGS = {"no_max_requests": "max_requests", "no_max_duration": "max_duration_seconds",
@@ -414,8 +541,8 @@ UNSET_FLAGS = {"no_max_requests": "max_requests", "no_max_duration": "max_durati
 OVERRIDE_DESTINATIONS = frozenset({
     *(name for name in RunConfig.model_fields if name not in {"checks", "limits"}),
     *RunConfig.model_fields["limits"].annotation.model_fields,
-    "checks", "concurrency", "default_concurrency", "simultaneous_limit", "no_max_requests", "no_max_duration",
-    "no_simultaneous_limit", "request_pack_file", "structured_json", "metrics", "tool_calling", *FIRST_TARGET_FLAGS})
+    "checks", "default_concurrency", "simultaneous_limit", "no_max_requests", "no_max_duration",
+    "no_simultaneous_limit", "request_pack_file", *FIRST_TARGET_FLAGS})
 
 
 def from_overrides(command: argparse.ArgumentParser) -> list[str]:
@@ -424,6 +551,20 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
             if action.dest in OVERRIDE_DESTINATIONS and action.option_strings and action.help != argparse.SUPPRESS]
 
 
+
+def embed_request_pack_file(values: dict, path: str) -> None:
+    """Embed a local request-pack file into config values, as `run --request-pack` does."""
+    if values.get("request_pack") is not None:
+        raise ValueError("Do not combine an inline request_pack with --request-pack")
+    if values.get("custom_fixtures"):
+        raise ValueError("request_pack cannot be combined with custom_fixtures")
+    if "://" in path:
+        raise ValueError("--request-pack requires a local JSON file path")
+    from giraffe.request_pack import load_request_pack
+
+    values["request_pack"] = load_request_pack(path).model_dump(mode="json")
+    values["request_source"] = "request_pack"
+
 def configuration(args: argparse.Namespace, *, saved: dict | None = None,
                   opened: dict[str, Path] | None = None) -> RunConfig:
     """The RunConfig for parsed run arguments.
@@ -431,14 +572,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
     `saved` is the configuration of the `--from` run when the caller already read it. `opened` receives every
     file this read (by what it is), exactly as opened, for the run's output check.
     """
-    for dest, flag, replacement in (("structured_json", "--structured-output", "--checks json"),
-                                     ("tool_calling", "--tool-calling", "--checks tools"),
-                                     ("metrics", "--metrics", "--checks gpu")):
-        if getattr(args, dest, None):
-            print(f"Deprecated: {flag}; use {replacement}.", file=sys.stderr)
-    if getattr(args, "_legacy_nonstream", False):
-        print("Deprecated: --nonstream; use --no-stream.", file=sys.stderr)
-    values, notes = {}, []
+    values = {}
     opened = {} if opened is None else opened
     if args.config:
         if args.config != Path("-"):
@@ -474,9 +608,6 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
         value = getattr(args, name, None)
         if value is not None and name not in {"checks", "limits"}:
             values[name] = value
-    if args.concurrency is not None:
-        values["default_concurrency"] = args.concurrency
-        notes.append(f"--concurrency {args.concurrency} sets both the simultaneous-request limit and default_concurrency; use --simultaneous-limit to set only the ceiling.")
     if args.default_concurrency is not None:
         values["default_concurrency"] = args.default_concurrency
     for field, dest in FIELD_DESTINATIONS.items():
@@ -487,14 +618,6 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
             values[field] = None
     if args.checks is not None:
         values["checks"] = [part.strip() for part in args.checks.split(",") if part.strip()]
-    elif isinstance(values.get("checks"), list):
-        # Explicit CLI opt-ins can extend a saved selection. An explicit --checks
-        # list remains authoritative, including when it deselects optional tests.
-        # Malformed selections are left for model validation to report.
-        values["checks"] = list(values["checks"])
-        for flag, check in (("structured_json", "json"), ("metrics", "gpu"), ("tool_calling", "tools")):
-            if getattr(args, flag, None) and check not in values["checks"]:
-                values["checks"].append(check)
     limits = dict(values.get("limits") or {})
     for name in RunConfig.model_fields["limits"].annotation.model_fields:
         value = getattr(args, name, None)
@@ -502,26 +625,34 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
             limits[name] = value
     values["limits"] = limits
     if args.request_pack_file is not None:
-        if values.get("request_pack") is not None:
-            raise ValueError("Do not combine an inline request_pack with --request-pack")
-        if values.get("custom_fixtures"):
-            raise ValueError("request_pack cannot be combined with custom_fixtures")
-        if "://" in args.request_pack_file:
-            raise ValueError("--request-pack requires a local JSON file path")
-        from giraffe.request_pack import load_request_pack
-
-        values["request_pack"] = load_request_pack(args.request_pack_file).model_dump(mode="json")
-        values["request_source"] = "request_pack"
+        embed_request_pack_file(values, args.request_pack_file)
     if args.command == "cold-start":
         values["restart_target"] = args.restart
-    if getattr(args, "deployment_file", None):
-        from giraffe.deployment import load_metadata
-        values["targets"][0].setdefault("deployment", {}).update(load_metadata(args.deployment_file))
-    for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
-        if getattr(args, key, None) is not None:
-            values["targets"][0][key] = getattr(args, key)
+    targets = values["targets"]
+    if isinstance(targets, list) and targets and isinstance(targets[0], dict):
+        _apply_first_target_flags(args, targets[0])
     args._configuration_input = values
-    return configuration_notes(RunConfig.model_validate(values), notes)
+    return RunConfig.model_validate(values)
+
+
+def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:
+    if args.deployment_file:
+        from giraffe.deployment import load_metadata
+        target.setdefault("deployment", {}).update(load_metadata(args.deployment_file))
+    for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
+        if getattr(args, key) is not None:
+            target[key] = getattr(args, key)
+    if args.max_starting_gpu_memory_mib is None and args.gpu_devices is None:
+        return
+    guard = target.get("starting_gpu_memory")
+    if guard is not None and not isinstance(guard, dict):
+        raise ValueError("starting_gpu_memory must be an object with max_mib and devices")
+    settings = dict(guard or {})
+    if args.max_starting_gpu_memory_mib is not None:
+        settings["max_mib"] = args.max_starting_gpu_memory_mib
+    if args.gpu_devices is not None:
+        settings["devices"] = [device.strip() for device in args.gpu_devices.split(",")]
+    target["starting_gpu_memory"] = settings
 
 
 def discover_model(args: argparse.Namespace, values: dict | None = None, target: dict | None = None) -> str:
@@ -537,7 +668,7 @@ def discover_model(args: argparse.Namespace, values: dict | None = None, target:
         discovered = asyncio.run(discover_models(body, allow_manual=True))
     except PreflightError as error:
         message = str(error).rstrip(". ")
-        if "environment variable" in message and "is not set" in message:
+        if error.code == rc.API_KEY_ENV_NOT_SET:
             raise ModelSelectionError(message) from None
         raise ModelSelectionError(f"{message}. Provide --model to select the served model.") from None
     models = discovered["models"]

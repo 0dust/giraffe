@@ -966,6 +966,28 @@ def test_baseline_multi_user_gap_requires_no_contradictory_token_count(counter):
     assert current.requests[-1].max_stream_gap_ms == 60
 
 
+@pytest.mark.parametrize("conversation", [False, True], ids=["stateless", "session"])
+def test_baseline_counts_wrong_multi_user_answers_as_errors(conversation):
+    previous = live_user_report(session_ids=True) if conversation else user_report()
+    current = previous.model_copy(deep=True)
+    current.requests[-1].score = False
+    current.requests[-1].finish_reason = "stop"
+    source = current.observations["targets"]["local"]["multi_user"]
+    summary = summarize(source, current.requests)
+    current.checks[0].metrics["multi_user"] = summary
+    current.checks[0].status = current.overall = summary["status"]
+
+    outcomes = summary["windows"][0]["users"][-1]["outcomes"]
+    assert outcomes["errors"] == 1
+    assert outcomes["valid_completed"] == 7
+    comparison = compare_baseline(current, previous).baseline
+    rows = {row["metric"]: row for row in comparison["targets"][0]["comparisons"]
+            if row.get("user_id") == "user-05"}
+    assert rows["error_rate"]["current"] == 1 / 8
+    assert rows["valid_completion_rate"]["current"] == 7 / 8
+    assert rows["latency_ms"]["current_samples"] == 7
+
+
 @pytest.mark.parametrize("conversation", [True, False])
 def test_baseline_counts_truncated_conversation_turn_as_unsuccessful(conversation):
     build_report = live_user_report if conversation else user_report

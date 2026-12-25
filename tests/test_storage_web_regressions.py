@@ -69,20 +69,17 @@ def test_valid_report_is_not_hidden_by_error_metadata_without_failure_summary(tm
         assert detail["error"] == "Status write warning"
 
 
-@pytest.mark.parametrize("failed_file", ["report.json", "baseline.json"])
-def test_failed_new_baseline_save_removes_its_directory(tmp_path, monkeypatch, failed_file):
-    import giraffe.web
+@pytest.mark.parametrize("failure", ["serialize", "publish"])
+def test_failed_new_baseline_save_removes_its_directory(tmp_path, monkeypatch, failure):
+    from giraffe import baselines
 
     saved(tmp_path)
-    original = giraffe.web._write
-
-    def full(path, value):
-        if ".baselines" in path.parts and path.name == failed_file:
+    if failure == "serialize":
+        def partial(*args):
+            yield '{"saved_reference":'
             raise OSError(errno.ENOSPC, "Disk full")
-        return original(path, value)
-
-    monkeypatch.setattr(giraffe.web, "_write", full)
-    if failed_file == "report.json":
+        monkeypatch.setattr(baselines, "_snapshot_chunks", partial)
+    else:
         original_replace = Path.replace
 
         def fail_publish(path, target):
@@ -91,7 +88,9 @@ def test_failed_new_baseline_save_removes_its_directory(tmp_path, monkeypatch, f
             return original_replace(path, target)
 
         monkeypatch.setattr(Path, "replace", fail_publish)
-    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+    from contextlib import closing
+
+    with closing(TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787")) as client:
         result = client.post("/api/baselines", json={"run_id": "saved", "name": "new"})
         assert result.status_code == 507
         assert list((tmp_path / ".baselines").iterdir()) == []

@@ -17,27 +17,31 @@ from typing import Callable
 
 from fastapi import HTTPException
 
-from giraffe import states
+from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
-from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
-from giraffe.reporting import comparison_summary, scenario_measurements
+from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
+from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
+from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
+from giraffe.server_errors import server_error_lines, server_error_text
 from giraffe.stop_cause import stop_kind_of, stopping_fields
-from giraffe.storage import (ReportFacts, ReportUnreadableError, journal_intact, open_run_file, read_metadata,
-                             report_facts, run_size)
+from giraffe.summary_model import headline_detail, prefill_for_display, response_warning_summary, run_headline
+from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnreadableError, is_link,
+                             journal_intact, open_run_file, read_metadata, report_facts,
+                             run_recovery as storage_run_recovery, run_size)
 
 # Request fields the compact report list keeps; full records are fetched on demand.
 COMPACT_REQUEST_FIELDS = frozenset({
     "id", "target", "fixture_id", "scenario", "condition_id", "check_ids", "status",
     "valid", "score", "elapsed_ms", "first_output_ms", "max_stream_gap_ms", "dispatch_ms", "completed_ms",
-    "started_at", "completed_at", "intentional", "http_status", "error", "score_message",
-    "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
+    "started_at", "completed_at", "intentional", "http_status", "error", "error_code", "score_message",
+    "output_chars", "stream", "finish_reason", "response_warnings", "input_tokens", "output_tokens", "evaluation_error",
     "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
     "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
     "load_point", "workload"})
 # Run metadata written after report.json is final (cleanup, keep, size, memory of
 # the export itself, warnings about later files). A stable detail leaves it out.
-VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup")
+VOLATILE_METADATA = ("error", "error_id", "resources", "auto_cleanup", "activity")
 
 
 def _read_object(path: Path) -> dict:
@@ -150,9 +154,28 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
     return result
 
 
+def public_request_record(record: RequestRecord) -> dict:
+    """Full request evidence for the browser and the portable report."""
+    return record.model_dump(mode="json", exclude={"prefill_prompt_counts", "prefill_build", "prefill_build_sha256"})
+
+
 def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
     result = report.model_dump(mode="json", exclude={"requests"})
+    if (baseline := result.get("baseline")) and baseline.get("targets"):
+        baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+    prefill = prefill_for_display(report)
+    for check in result["checks"]:
+        if check["id"] == "prefill" and check["target"] in prefill:
+            check["metrics"]["prefill"], check["summary"] = prefill[check["target"]]
+    targets = result["observations"].get("targets")
+    if isinstance(targets, dict):
+        for observation in targets.values():
+            if isinstance(observation, dict) and "host_memory" in observation:
+                observation["host_memory"] = public_host_memory(observation["host_memory"])
+    result["finding"] = {"headline": run_headline(report), "detail": headline_detail(report)}
+    if warnings := response_warning_summary(report):
+        result["response_warning_summary"] = warnings
     result["comparison_summary"] = comparison_summary(report)
     result["scenario_measurements"] = scenario_measurements(report)
     counts = (known_request_counts(report.observations.get("request_counts"))
@@ -161,8 +184,15 @@ def api_report(report: RunReport) -> dict:
         result["observations"].pop("request_counts", None)
     else:
         result["observations"]["request_counts"] = counts
+    # The same derivation and lines as the terminal summary (server_errors.py); absent when there are none.
+    if groups := server_error_lines(report):
+        result["server_errors"] = {target: {**group, "lines": server_error_text(group)} for target, group in groups.items()}
     result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True),
+                             # Standalone exports retain timing for requests outside the full-record cap.
+                             **({"prefill": row.prefill.measurements()} if row.prefill and PrefillEvidence.request_is_eligible(
+                                 status=row.status, http_status=row.http_status,
+                                 identity=row.identity, scenario=row.scenario) else {}),
                              "valid": row.valid, **({"sent": False} if row.sent is False else {}),
                              "elapsed_ms": row.elapsed_ms, "output_chars": row.output_chars,
                              "generation_tokens_per_second": row.generation_tokens_per_second}
@@ -177,14 +207,14 @@ def _journal_present(directory: Path) -> bool:
         return True  # unreadable now: never shown as given up, and the summary does not take over
 
 
-def pending_recovery(directory: Path, state: str | None, *, report_available: bool,
-                     journal_present: bool | None = None) -> bool:
-    """Whether an interrupted run still has an intact journal that recovery should turn into a report.
+def run_recovery(directory: Path, meta: dict, *, report_available: bool | None,
+                 active_id: str | None = None) -> dict:
+    """The recovery object of ``meta``, the one metadata snapshot a response was built from.
 
-    An intact journal outranks summary.json: recovery rebuilds the report (F14)."""
-    if journal_present is None:
-        journal_present = _journal_present(directory)
-    return states.run_recoverable(state, journal_present, report_available)
+    ``report_available`` True when the caller already validated a complete report, else None
+    (``storage.run_recovery`` checks report.json itself)."""
+    return storage_run_recovery(directory, meta, active_id=active_id,
+                                **({"report": True} if report_available else {}))
 
 
 def _scale_down_control(directory: Path, state: str, persisted: dict | None, summary: dict | None,
@@ -209,7 +239,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                snapshot: dict | None, journal_after: int | None,
                read_api_report: Callable[[Path], dict], read_listing_report: Callable[[Path], dict | None],
                read_summary: Callable[[Path], dict], journal_live_state: Callable[[Path, int | None], dict],
-               journal_stop_fields: Callable[[Path], dict], recoverable: Callable[..., bool],
+               journal_stop_fields: Callable[[Path], dict], recovery: Callable[..., dict],
                stable: bool = False, report_path: Path | None = None, report_content: bool = True) -> dict:
     """`GET /api/runs/{id}`. `stable` omits state that can change after report.json is final.
 
@@ -223,19 +253,19 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     # produce a snapshot with neither report nor journal.
     journal_present = directory is not None and _journal_present(directory)
     meta = metadata()
+    recovery_meta = meta
     if stable:
         meta = {key: value for key, value in meta.items() if key not in VOLATILE_METADATA}
-    meta_state = meta.get("state")
     report_path = report_path or directory / "report.json"
     summary_path = directory / "summary.json" if directory is not None else None
     summary = None
     summary_present = summary_path is not None and summary_path.is_file()
     report_valid = False
-    if summary_present and report_path.is_file() and not report_path.is_symlink():
+    if summary_present and report_path.is_file() and not is_link(report_path):
         # A valid report.json outranks a stale summary.json, as in derivation (F14).
         with contextlib.suppress(ReportUnreadableError):
             report_valid = isinstance(report_facts(report_path), ReportFacts)
-    if summary_present and not summary_path.is_symlink() and not report_valid:
+    if summary_present and not is_link(summary_path) and not report_valid:
         try:
             summary = deepcopy(read_summary(summary_path))
             # An intact journal of a run with its own metadata is still recoverable (F14).
@@ -250,18 +280,21 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     if report_path.is_file() and summary is None:
         try:
             if listing or not report_content:
+                if not listing:
+                    # Events need detail's schema verdict before the compact reader can
+                    # interpret fields that may be malformed or belong to a foreign schema.
+                    facts = report_facts(report_path)
+                    if isinstance(facts, ForeignReport):
+                        raise HTTPException(410, facts.message)
+                    if facts is None:
+                        raise HTTPException(404, "Saved report is unreadable")
                 persisted = read_listing_report(report_path)
-                if persisted is not None and not listing:
-                    # Detail semantics without the body: a schema-invalid report is
-                    # unreadable exactly as a full parse finds it (cached per revision).
-                    try:
-                        persisted = deepcopy(persisted) if report_facts(report_path) is not None else None
-                    except ReportUnreadableError:
-                        persisted = None
                 if persisted is None:
                     raise HTTPException(404, "Saved report is unreadable")
                 if "schema_version" in persisted and (schema := report_schema_error(persisted["schema_version"])):
                     raise HTTPException(410, schema)
+                if not listing:
+                    persisted = dict(persisted)  # detail adds conditions to this cached summary
             else:
                 persisted = dict(read_api_report(report_path))
         except (HTTPException, OSError) as exc:
@@ -326,7 +359,14 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
                   next((value for value in sources if value is not None), None))
     if counts is not None:
         progress = {**progress, "request_counts": counts_for_state(state, counts)}
-    detail = {"id": identifier, "state": state,
+    # Recovery comes from the same metadata snapshot as the run state (never a second read).
+    recovery_object = (dict(NO_RECOVERY) if directory is None or not journal_present else
+                       recovery(directory, recovery_meta,
+                                report_available=True if report_content and not listing
+                                and (persisted is not None or unsupported) else None))
+    activity = (storage.run_activity(directory, meta)
+                if directory is not None and not stable and not live and state in states.RUN_OWNED_STATES else None)
+    detail = {"id": identifier, "state": state, "activity": activity,
             **({"journal_reset": journal.get("reset", False), "journal_idle": journal.get("idle", True)}
                if journal_after is not None else {}),
             "timeout_warnings": timeout_warnings,
@@ -345,10 +385,8 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
             "live_checks": list(live.get("checks", {}).values()),
             "stoppable": bool(live) and state in states.RUN_OWNED_STATES,
             "terminal": state in states.RUN_TERMINAL_STATES,
-            "recoverable": recoverable(directory,
-                report_available=(persisted is not None or unsupported) if report_content and not listing else None,
-                journal_present=journal_present,
-                state=meta_state),
+            "recovery": recovery_object,
+            "recoverable": recovery_object["state"] in states.RECOVERY_ACTIVE_STATES,
             "phases": live.get("phases", meta.get("phases", [])),
             "config": meta.get("config") or (persisted or {}).get("manifest", {}).get("config") or journal.get("config", {}),
             "baseline_id": ((persisted or {}).get("baseline") or {}).get("saved_baseline_id", meta.get("baseline_id")),
@@ -377,22 +415,19 @@ def saved_run_detail(directory: Path | None, report: RunReport, *, stable: bool 
         return run_detail(None, report.run_id, metadata=dict, listing=False, snapshot=None, journal_after=None,
                           read_api_report=lambda path: api_report(report), read_listing_report=_unused,
                           read_summary=_unused, journal_live_state=_unused, journal_stop_fields=_unused,
-                          recoverable=lambda *args, **kwargs: False, stable=stable, report_path=Path(report_path))
+                          recovery=_unused, stable=stable, report_path=Path(report_path))
     directory = Path(directory)
     meta = public_metadata(read_metadata(directory))
 
     def unavailable(*args, **kwargs):
         raise AssertionError("listing, summary and journal reads are not used for a saved report")
 
-    def recoverable(directory, *, report_available, journal_present=None, state=None):
-        return pending_recovery(directory, meta.get("state") if state is None else state,
-                                report_available=bool(report_available), journal_present=journal_present)
 
     return run_detail(directory, directory.name, metadata=lambda: meta, listing=False, snapshot=None,
                       journal_after=None, read_api_report=lambda path: api_report(report),
                       read_listing_report=unavailable, read_summary=lambda path: public_summary(_read_object(path)),
                       journal_live_state=lambda *args: {}, journal_stop_fields=unavailable,
-                      recoverable=recoverable, stable=stable, report_path=report_path)
+                      recovery=run_recovery, stable=stable, report_path=report_path)
 
 
 def _unused(*args, **kwargs):

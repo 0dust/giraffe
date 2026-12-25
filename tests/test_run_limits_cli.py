@@ -6,8 +6,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from giraffe.cli import configuration, main, migrated_configuration, parser
-from giraffe.models import RunReport
+from giraffe.cli import configuration, main, parser
+from giraffe.models import RunConfig, RunReport
 
 
 TARGET = {"name": "local", "url": "http://localhost", "model": "tiny"}
@@ -20,17 +20,89 @@ def test_flag_only_configs_are_v2_without_migration_notes(capsys):
     assert config.concurrency is config.max_requests is config.max_duration_seconds is None
     assert config.default_concurrency == 4
     assert config.effective_check("correctness")["concurrency"] == 4
-    assert config._migration_notes == []
     assert not capsys.readouterr().err
 
 
-def test_a24_legacy_concurrency_sets_ceiling_and_parallelism_with_note(capsys):
-    config = configuration(parser().parse_args(BASE + ["--concurrency", "40"]))
+@pytest.mark.parametrize("flag", [["--concurrency", "40"], ["--concurrency=40"]])
+def test_a24_removed_concurrency_flag_names_its_replacement(capsys, flag):
+    assert main(BASE + flag) == 4
+    assert capsys.readouterr().err == (
+        "giraffe: --concurrency was removed; use --simultaneous-limit 40 --default-concurrency 40.\n")
+    config = configuration(parser().parse_args(BASE + ["--simultaneous-limit", "40", "--default-concurrency", "40"]))
     assert config.concurrency == config.default_concurrency == 40
     assert config.effective_check("correctness")["concurrency"] == 40
-    assert capsys.readouterr().err == f"Migration: {config._migration_notes[0]}\n"
-    assert "--concurrency 40 sets both" in config._migration_notes[0]
-    assert config._migration_notes
+
+
+REMOVE_IT = "remove it, since your other concurrency flags already set both values."
+
+
+# (flags with --concurrency, expected hint, origin/main's (limit, default) for those flags)
+@pytest.mark.parametrize(("given", "hint", "expected"), [
+    (["--concurrency", "40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--concurrency=40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--conc", "40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--concurrency"], "use --simultaneous-limit N --default-concurrency N.", None),
+    (["--default-concurrency", "2", "--concurrency", "40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--default-conc", "2", "--concurrency", "40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--default-concurrency=2", "--concurrency", "40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--concurrency", "40", "--default-conc", "2"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--simultaneous-limit", "64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--simultaneous-lim=64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--max-concurrency", "64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--max-conc", "64", "--concurrency", "40"], "use --default-concurrency 40.", (64, 40)),
+    (["--concurrency", "40", "--max-conc", "64"], "use --default-concurrency 40.", (64, 40)),
+    (["--no-simultaneous-limit", "--concurrency", "40"], "use --default-concurrency 40.", (None, 40)),
+    (["--concurrency", "40", "--no-simultaneous-limit"], "use --default-concurrency 40.", (None, 40)),
+    (["--simultaneous-limit", "8", "--default-concurrency", "2", "--concurrency", "40"], REMOVE_IT, (8, 2)),
+    (["--max-conc", "8", "--default-conc", "2", "--conc", "40"], REMOVE_IT, (8, 2)),
+    (["--concurrency", "40", "--simultaneous-lim=8", "--default-conc=2"], REMOVE_IT, (8, 2)),
+])
+def test_a24_removed_concurrency_hint_keeps_explicit_flags(capsys, given, hint, expected):
+    assert main(BASE + given) == 4
+    assert capsys.readouterr().err == f"giraffe: --concurrency was removed; {hint}\n"
+    if expected is None:
+        return
+    index = next(i for i, flag in enumerate(given) if flag.partition("=")[0] in ("--concurrency", "--conc"))
+    takes_value = "=" not in given[index]
+    suggested = hint.removeprefix("use ").removesuffix(".").split() if hint != REMOVE_IT else []
+    applied = given[:index] + suggested + given[index + 1 + takes_value:]
+    config = configuration(parser().parse_args(BASE + applied))
+    limit, default = expected
+    assert (config.concurrency, config.default_concurrency) == (limit, default)
+    assert config.effective_check("correctness")["concurrency"] == default
+
+
+@pytest.mark.parametrize(("given", "hint", "expected"), [
+    (["--default-conc", "2", "--concurrency", "+40"], "use --simultaneous-limit 40.", (40, 2)),
+    (["--concurrency", "1_0"], "use --simultaneous-limit 10 --default-concurrency 10.", (10, 10)),
+    (["--concurrency=+40"], "use --simultaneous-limit 40 --default-concurrency 40.", (40, 40)),
+    (["--concurrency", "\u00b2"], "use --simultaneous-limit N --default-concurrency N.", None),
+    (["--concurrency", "4.0"], "use --simultaneous-limit N --default-concurrency N.", None),
+    (["--concurrency", "abc"], "use --simultaneous-limit N --default-concurrency N.", None),
+])
+def test_removed_concurrency_hint_value_matches_int_conversion(capsys, given, hint, expected):
+    assert main(BASE + given) == 4
+    assert capsys.readouterr().err == f"giraffe: --concurrency was removed; {hint}\n"
+    if expected is None:
+        return
+    index = next(i for i, flag in enumerate(given) if flag.partition("=")[0] == "--concurrency")
+    takes_value = "=" not in given[index]
+    suggested = hint.removeprefix("use ").removesuffix(".").split()
+    applied = given[:index] + suggested + given[index + 1 + takes_value:]
+    config = configuration(parser().parse_args(BASE + applied))
+    limit, default = expected
+    assert (config.concurrency, config.default_concurrency) == (limit, default)
+    assert config.effective_check("correctness")["concurrency"] == default
+
+
+@pytest.mark.parametrize(("flag", "removed", "replacement"), [
+    ("--nonstr", "--nonstream", "use --no-stream"),
+    ("--struct", "--structured-output", "add json to --checks"),
+    ("--tool-call", "--tool-calling", "add tools to --checks"),
+])
+def test_abbreviated_removed_flags_name_their_replacement(capsys, flag, removed, replacement):
+    assert main(BASE + [flag]) == 4
+    assert capsys.readouterr().err == f"giraffe: {removed} was removed; {replacement}.\n"
 
 
 def test_a24_simultaneous_limit_does_not_set_default_parallelism(capsys):
@@ -40,14 +112,13 @@ def test_a24_simultaneous_limit_does_not_set_default_parallelism(capsys):
     assert not capsys.readouterr().err
 
 
-def test_default_concurrency_can_override_legacy_flag_independently(capsys):
+def test_default_concurrency_and_simultaneous_limit_are_independent(capsys):
     config = configuration(parser().parse_args(BASE + [
-        "--default-concurrency", "8", "--concurrency", "40", "--simultaneous-limit", "64",
+        "--default-concurrency", "8", "--simultaneous-limit", "64",
     ]))
     assert config.concurrency == 64 and config.default_concurrency == 8
     assert config.effective_check("correctness")["concurrency"] == 8
-    assert capsys.readouterr().err == f"Migration: {config._migration_notes[0]}\n"
-    assert "--concurrency" in config._migration_notes[0]
+    assert not capsys.readouterr().err
 
 
 @pytest.mark.parametrize("flag,field", [
@@ -71,11 +142,10 @@ def test_a4_disabled_limit_wins_after_saved_values_and_flag_overrides(tmp_path, 
 
 
 def test_a19_explicit_null_is_not_set_without_notes(capsys):
-    config = migrated_configuration({"targets": [TARGET], "checks": ["correctness"],
+    config = RunConfig.model_validate({"targets": [TARGET], "checks": ["correctness"],
                                     "concurrency": None, "max_requests": None, "max_duration_seconds": None})
     assert config.concurrency is config.max_requests is config.max_duration_seconds is None
     assert config.default_concurrency == 4
-    assert config._migration_notes == []
     assert not capsys.readouterr().err
 
 
@@ -97,7 +167,6 @@ def test_a4_save_config_and_manifest_roundtrip_null_limits(tmp_path, monkeypatch
     manifest = configuration(parser().parse_args(["run", "--manifest", str(tmp_path / "run")]))
     assert loaded == manifest
     assert loaded.model_dump(mode="json") == values
-    assert loaded._migration_notes == manifest._migration_notes == []
     assert not capsys.readouterr().err
 
 
@@ -121,7 +190,7 @@ def test_versioned_examples_and_validation_configs_load():
         if "targets" not in values:
             continue
         assert values["config_version"] == 2, path
-        assert migrated_configuration(values).config_version == 2, path
+        assert RunConfig.model_validate(values).config_version == 2, path
 
 
 def test_cli_concurrency_conflict_preserves_structured_fields_and_values(tmp_path, capsys):
@@ -143,7 +212,7 @@ def test_current_format_concurrency_override_matches_versioned_config(tmp_path, 
     if checks is not None:
         values["checks"] = checks
     path = tmp_path / "current.json"
-    args = ["run", "--config", str(path), "--concurrency", "40"]
+    args = ["run", "--config", str(path), "--simultaneous-limit", "40", "--default-concurrency", "40"]
     path.write_text(json.dumps(values))
     current = configuration(parser().parse_args(args))
     current_stderr = capsys.readouterr().err
@@ -151,11 +220,7 @@ def test_current_format_concurrency_override_matches_versioned_config(tmp_path, 
     versioned = configuration(parser().parse_args(args))
     versioned_stderr = capsys.readouterr().err
     assert current.model_dump() == versioned.model_dump()
-    assert current._migration_notes == versioned._migration_notes
     assert current_stderr == versioned_stderr
-    assert current._migration_notes == [
-        "--concurrency 40 sets both the simultaneous-request limit and default_concurrency; "
-        "use --simultaneous-limit to set only the ceiling."]
     assert current.concurrency == current.default_concurrency == 40
     assert current.effective_check("correctness")["concurrency"] == 2
     assert ("load" in current.checks) == (checks is not None)

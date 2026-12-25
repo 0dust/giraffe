@@ -37,6 +37,7 @@ def test_run_state_partitions():
     (states.SCALE_DOWN_PHASES, states.SCALE_DOWN_TRANSITIONS),
     (states.TOKEN_EVIDENCE_STATUSES, states.TOKEN_EVIDENCE_TRANSITIONS),
     (states.RESTART_STATUSES, states.RESTART_TRANSITIONS),
+    (states.TRAFFIC_OFFER_OUTCOMES, states.OFFER_TRANSITIONS),
 ])
 def test_transition_vocabulary_and_reachability(vocabulary, transitions):
     assert set(transitions) == set(vocabulary)
@@ -149,11 +150,42 @@ def test_describe():
     description = states.describe()
     assert json.loads(json.dumps(description)) == description
     assert description == {
+        "tokenizer_sources": [
+            "target_model", "remembered_mapping", "server_model_root", "hub_resolution",
+            "builtin_fallback", "configured", "builtin",
+        ],
+        "tokenizer_calibration_statuses": ["calibrated", "unavailable"],
+        "tokenizer_calibration_reasons": [
+            "tokenizer_unavailable", "minimum_prompt_length", "input_sizing_unavailable", "context_window_exceeded",
+        ],
+        "residency_states": ["unknown", "resident", "not_resident"],
+        "residency_phases": ["before_preparation", "after_preparation"],
+        "plan_confidence": ["low", "medium", "high"],
+        "judging_stop_reasons": ["cancelled", "phase_deadline"],
+        "judge_vote_error_reasons": [
+            "cancelled", "phase_deadline", "not_evaluated", "timeout", "http_error", "request_failed",
+            "truncated_response", "invalid_completion", "invalid_verdict", "client_initialization",
+        ],
+        "gateway_policy_qualifications": sorted(states.GATEWAY_POLICY_QUALIFICATIONS),
+        "gateway_access_expected": sorted(states.GATEWAY_ACCESS_EXPECTED),
+        "gateway_access_observations": sorted(states.GATEWAY_ACCESS_OBSERVATIONS),
+        "gateway_access_reasons": sorted(states.GATEWAY_ACCESS_REASONS),
+        "gateway_access_denial_kinds": sorted(states.GATEWAY_ACCESS_DENIAL_KINDS),
+        "offer_outcomes": sorted(states.OFFER_OUTCOMES),
+        "traffic_offer_outcomes": sorted(states.TRAFFIC_OFFER_OUTCOMES),
+        "multi_user_offer_outcomes": sorted(states.MULTI_USER_OFFER_OUTCOMES),
+        "offer_terminal_outcomes": sorted(states.OFFER_TERMINAL_OUTCOMES),
+        "offer_transient_outcomes": sorted(states.OFFER_TRANSIENT_OUTCOMES),
+        "gateway_policy_statuses": {key: sorted(value) for key, value in states.GATEWAY_POLICY_STATUSES.items()},
+        "gateway_access_case_statuses": states.GATEWAY_ACCESS_CASE_STATUSES,
+        "offer_transitions": {key: sorted(value) for key, value in states.OFFER_TRANSITIONS.items()},
         "check_statuses": list(states.CHECK_STATUSES), "problem_statuses": sorted(states.PROBLEM_STATUSES),
         "exit_codes": {**states.EXIT_CODES, "cancelled": states.EXIT_CODE_CANCELLED,
                        "usage_error": states.EXIT_CODE_USAGE, "default": states.EXIT_CODE_DEFAULT},
-        "metric_states": list(states.METRIC_STATES), "unavailable_causes": list(states.UNAVAILABLE_CAUSES),
+        "metric_states": list(states.METRIC_STATES),
+        "metric_value_states": ["measured", "estimated"], "unavailable_causes": list(states.UNAVAILABLE_CAUSES),
         "request_statuses": list(states.REQUEST_STATUSES), "run_states": list(states.RUN_STATES),
+        "recovery_states": ["none", "pending", "retrying", "given_up"], "recovery_max_attempts": 5,
         "request_budget_exemptions": list(states.REQUEST_BUDGET_EXEMPTIONS),
         "setup_probe_scenarios": list(states.SETUP_PROBE_SCENARIOS),
         "request_outcomes": list(states.REQUEST_OUTCOMES),
@@ -180,6 +212,7 @@ def test_describe():
         "restart_statuses": list(states.RESTART_STATUSES),
         "telemetry_snapshot_statuses": list(states.TELEMETRY_SNAPSHOT_STATUSES),
         "gateway_attribution_states": list(states.GATEWAY_ATTRIBUTION_STATES),
+        "prefill_states": list(states.PREFILL_STATES), "prefill_exclusions": list(states.PREFILL_EXCLUSIONS),
         "condition_aggregate_statuses": list(states.CONDITION_AGGREGATE_STATUSES),
         "connection_usable_statuses": sorted(states.CONNECTION_USABLE_STATUSES),
         "telemetry_discovery_statuses": list(states.TELEMETRY_DISCOVERY_STATUSES),
@@ -285,10 +318,30 @@ def test_undeclared_scale_down_transition_fails_in_tests_and_warns_in_production
 
 
 @pytest.mark.parametrize("state", states.RUN_STATES)
-@pytest.mark.parametrize("report_available", [False, True])
-def test_only_interrupted_runs_with_pending_evidence_are_recoverable(state, report_available):
-    assert states.run_recoverable(state, False, report_available) is False
-    assert states.run_recoverable(state, True, report_available) is (state == "interrupted" and not report_available)
+@pytest.mark.parametrize("report_complete", [False, True])
+def test_recovery_state_follows_what_the_sweep_will_do(state, report_complete):
+    def decide(**overrides):
+        facts = {"error_kind": None, "journal_intact": True, "report_complete": report_complete,
+                 "released": False, "attempts": 0, "adoptable": True} | overrides
+        return states.recovery_state(state, **facts)
+
+    assert decide(journal_intact=False) == "none"
+    assert decide(released=True) == "none"
+    if report_complete or state in states.RUN_IN_PROGRESS_STATES:
+        expected = "none"
+    elif state == "interrupted":
+        expected = "pending"
+    else:
+        expected = "given_up"  # completed with a corrupt report, or an error the sweep never retries
+    assert decide() == expected
+    if expected == "pending":
+        assert decide(attempts=2) == "retrying"
+        assert decide(attempts=states.RECOVERY_MAX_ATTEMPTS) == "given_up"  # capped in the projection
+        assert decide(attempts=7) == "given_up"
+        assert decide(adoptable=False) == "given_up"  # the server never adopts it
+    if state == "error" and not report_complete:
+        assert decide(error_kind=states.ERROR_KIND_REPORT_UNSAVED) == "pending"
+        assert decide(error_kind=states.ERROR_KIND_RECOVERY_FAILED, attempts=5) == "given_up"
 
 
 def test_metric_availability_vocabulary_is_shared_and_described():

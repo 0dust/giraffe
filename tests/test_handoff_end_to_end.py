@@ -7,13 +7,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from collections import Counter
 
 import pytest
 
 from giraffe.models import RunConfig
-from tests.fake_endpoint import FakeEndpoint
+from tests.fake_endpoint import FakeEndpoint, _Scenario
 from tests.evidence_helpers import workload_payloads, workload_records
 from tests.test_web import browser, finished, start
 
@@ -94,6 +95,38 @@ def assert_handoff_outcome(returncode, envelope, replay, original, *, compare):
     assert returncode == envelope["exit_code"] == 0
 
 
+def pair_loaded_pack_streams(endpoint, monkeypatch):
+    """Keep each loaded stream open until a peer has flushed its first answer."""
+    handler = endpoint._server.RequestHandlerClass
+    complete = handler._completion
+    seen = Counter()
+    lock = threading.Lock()
+    peers = threading.Barrier(2, timeout=2)
+
+    def pair_after_output(events):
+        paired = False
+        for event in events:
+            yield event
+            if not paired and event[0] == "data" and b'"content":' in event[1]:
+                peers.wait()
+                paired = True
+
+    def complete_paired(self, payload):
+        prompt = payload["messages"][-1]["content"]
+        if payload.get("stream") and prompt.startswith("Return 42 for question "):
+            with lock:
+                seen[prompt] += 1
+                loaded = seen[prompt] % 2 == 0
+            if loaded:
+                # In both runs each pack prompt is sent first as a serial control,
+                # then once as part of the concurrent repeat pass.
+                self._play(pair_after_output(_Scenario(endpoint, self)._completion(payload)))
+                return
+        complete(self, payload)
+
+    monkeypatch.setattr(handler, "_completion", complete_paired)
+
+
 @pytest.mark.parametrize("compare,pause", [(False, False), (True, False), (True, True)])
 @pytest.mark.parametrize("request_source", ["builtin", "request_pack"])
 async def test_copied_command_replays_ui_configuration_and_baseline(
@@ -121,6 +154,8 @@ async def test_copied_command_replays_ui_configuration_and_baseline(
         ).model_dump(mode="json")
         if request_source == "request_pack":
             from giraffe.cli import configuration, parser
+
+            pair_loaded_pack_streams(endpoint, monkeypatch)
 
             pack_path = tmp_path / "operator-pack.json"
             pack_path.write_text(json.dumps({"version": 1, "cases": [{
@@ -160,12 +195,16 @@ async def test_copied_command_replays_ui_configuration_and_baseline(
             env = dict(os.environ)
             env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
             env["NO_PROXY"] = "127.0.0.1,localhost"
-            # Paste into the shell via stdin: embedded baselines can exceed
-            # Linux's per-argument limit when passed through `sh -c`.
-            result = await asyncio.to_thread(
-                subprocess.run, ["/bin/sh"], input=command, cwd=tmp_path,
-                env=env, capture_output=True, text=True, timeout=30,
-            )
+            # Embedded baselines can exceed the OS argument limit. Stream the POSIX command;
+            # feed Windows PowerShell a BOM-marked script to preserve Unicode on version 5.1.
+            shell, script_input = ["/bin/sh"], command
+            if os.name == "nt":
+                script = tmp_path / "replay.ps1"
+                script.write_text(command + "\nexit $LASTEXITCODE\n", encoding="utf-8-sig")
+                shell = ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+                script_input = None
+            result = await asyncio.to_thread(subprocess.run, shell, input=script_input, cwd=tmp_path,
+                                             env=env, capture_output=True, text=True, timeout=30)
             envelope = json.loads(result.stdout)
             replay = json.loads(Path(envelope["report_paths"]["json"]).read_text())
             assert_handoff_outcome(result.returncode, envelope, replay, source_report, compare=compare)

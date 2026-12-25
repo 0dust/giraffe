@@ -43,15 +43,26 @@ Start your inference server separately and have a model ready to use.
 
 ### 1. Install
 
-Install [`giraffe-llm` from PyPI](https://pypi.org/project/giraffe-llm/) in a virtual environment. The command is `giraffe`:
-
-Giraffe runs on macOS and Linux with Python 3.11 or newer. Windows is not supported.
+Giraffe requires Python 3.11 or newer. On macOS and Linux, install the current [PyPI release](https://pypi.org/project/giraffe-llm/) in a virtual environment.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install "giraffe-llm==0.1.0a2"
+python -m pip install "giraffe-llm==0.1.0a3"
 ```
+
+Native Windows support starts with the source version after `0.1.0a3`. From the
+root of this checkout on Windows x64, use PowerShell:
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+$env:Path = "$(Resolve-Path .\.venv\Scripts);$env:Path"
+```
+
+Use the same PowerShell session for the commands below and for commands copied
+from the UI. To use `giraffe` in a new session, repeat the PATH step from this
+checkout.
 
 ### 2. Start your run
 
@@ -104,8 +115,8 @@ giraffe run --config giraffe.yaml
 
 `init` discovers the model when exactly one is served; otherwise edit the model
 placeholder. It refuses to overwrite `giraffe.yaml` without `--force`.
-Supported engines are `ollama`, `vllm`, `sglang`, `llamacpp`, `tgi`, `lmdeploy`
-and `tensorrt-llm`. The repository also has detailed examples:
+Supported engines are `ollama`, `vllm`, `sglang`, `llamacpp`, `tgi`, `lmdeploy`,
+`tensorrt-llm` and `mlx-lm`. The repository also has detailed examples:
 
 | Engine | YAML configuration |
 | --- | --- |
@@ -116,6 +127,7 @@ and `tensorrt-llm`. The repository also has detailed examples:
 | TensorRT-LLM | [`tensorrt-llm.yaml`](https://github.com/0dust/giraffe/blob/main/examples/tensorrt-llm.yaml) |
 | LMDeploy | [`lmdeploy.yaml`](https://github.com/0dust/giraffe/blob/main/examples/lmdeploy.yaml) |
 | Hugging Face TGI | [`tgi.yaml`](https://github.com/0dust/giraffe/blob/main/examples/tgi.yaml) |
+| mlx-lm (`mlx_lm.server`) | [`mlx-lm.yaml`](https://github.com/0dust/giraffe/blob/main/examples/mlx-lm.yaml) |
 
 Edit the generated `giraffe.yaml` for your endpoint, model, checks and limits:
 
@@ -254,6 +266,7 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 | Scale-down continuity · `scale_down` | Active responses, backend draining and survivor capacity during one external replica removal |
 | GPU metrics · `gpu` | Available GPU telemetry |
 | Prompt cache evidence · `prefix` | Reported cache reuse against independent controls |
+| Prompt processing speed · `prefill` | Median prompt processing rate by prompt length (llama.cpp timing) |
 | Concurrent conversations · `sessions` | Recall and timing across concurrent conversations |
 | Multi-user · `multi_user` | Persistent users sharing request slots, with individual delivery and timing outcomes |
 | Gateway quotas & priorities · `gateway_policy` | [Opt-in LiteLLM policy observations](https://github.com/0dust/giraffe/blob/main/docs/gateway-policy.md) with separate identities, bounded traffic and continued peer service |
@@ -262,11 +275,16 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 | Answer consistency · `consistency` | Answer agreement across repeated requests |
 | Tool-call correctness · `tools` | Tool-call structure, names and expected arguments |
 
-The catalog includes verdict checks and two server observations: **GPU metrics** and
-**Prompt cache evidence**. Both remain in the selected checks and baseline configuration.
-Missing GPU telemetry and missing or inactive prefix caching do not change the
-verdict. GPU hardware faults and an exceeded configured temperature limit can
-still fail the run. Prompt cache evidence never fails the run.
+The catalog includes verdict checks and three server observations: **GPU metrics**,
+**Prompt cache evidence** and **Prompt processing speed**. GPU hardware faults
+and an exceeded configured GPU temperature limit can fail the run. The prompt
+processing diagnostic measures rates from llama.cpp responses with a well-formed
+build fingerprint, usable timing and token counts. Baseline comparisons describe
+changes in matched cold rates on the same build.
+See [Prompt processing speed](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#prompt-processing-speed).
+
+For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)
+to measure how the same supplied reply scores across replays and model versions.
 
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)
@@ -330,16 +348,20 @@ limit is supplied; this catches stalls without imposing a token speed. Set
 on correctness and error rate without a timing limit; timing remains an observation.
 
 Use `--json` (an alias of `--output-format json`) for machine-readable CLI output.
-Use `--structured-output` to add the structured-JSON check, and `--verbose` to show
+Use `--checks` with `json` to add the structured-JSON check, and `--verbose` to show
 diagnostic stages and RAM measurements. JSON reports retain those measurements.
 
 Results are **pass**, **fail**, **inconclusive**, **skipped** or **blocked**. Missing delivery or measurement evidence stays inconclusive. Inspect the request evidence before attributing a failure to your inference server.
+
+To check whether a model unloads on schedule without waking it, use
+[`giraffe idle-unload`](https://github.com/0dust/giraffe/blob/main/docs/running.md#verify-idle-unloading)
+with a live local snapshot from your model controller.
 
 ## Documentation
 
 [Documentation index](https://github.com/0dust/giraffe/blob/main/docs/README.md) — detailed guides in the same repository:
 
-[Running & baselines](https://github.com/0dust/giraffe/blob/main/docs/running.md) · [Workloads & measurements](https://github.com/0dust/giraffe/blob/main/docs/workloads.md) · [Offline & Docker](https://github.com/0dust/giraffe/blob/main/docs/offline.md) · [Resource limits](https://github.com/0dust/giraffe/blob/main/docs/resources.md)
+[Running & baselines](https://github.com/0dust/giraffe/blob/main/docs/running.md) · [Experiments & saved rechecks](https://github.com/0dust/giraffe/blob/main/docs/experiments.md) · [Workloads & measurements](https://github.com/0dust/giraffe/blob/main/docs/workloads.md) · [Offline & Docker](https://github.com/0dust/giraffe/blob/main/docs/offline.md) · [Resource limits](https://github.com/0dust/giraffe/blob/main/docs/resources.md)
 
 ## Community
 

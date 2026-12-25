@@ -240,7 +240,6 @@ def test_load_timeout_above_suite_default_survives_cli_save_and_reload(tmp_path,
     assert values["load_test"]["request_timeout_seconds"] == 90
     reloaded = configuration(parser().parse_args(["run", "--config", str(saved)]))
     assert reloaded.load_test.request_timeout_seconds == 90
-    assert reloaded._migration_notes == []
     assert not capsys.readouterr().err
 
 
@@ -255,12 +254,12 @@ async def test_load_timeout_above_suite_default_survives_web_round_trip(tmp_path
         assert first.status_code == 200, first.text
         result = first.json()
         assert result["config"]["load_test"]["request_timeout_seconds"] == 90
-        assert result["migration_notes"] == []
+        assert "migration_notes" not in result
         assert result["request_plan"]["request_settings"]["load"]["request_timeout_seconds"] == 90
         second = await client.post(f"/api/config/{endpoint}", json=result["config"])
         assert second.status_code == 200, second.text
         assert second.json()["config"] == result["config"]
-        assert second.json()["migration_notes"] == []
+        assert "migration_notes" not in second.json()
 
 
 def test_disabled_first_answer_request_draft_does_not_change_endpoint_response():

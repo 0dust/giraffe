@@ -196,7 +196,7 @@ for(const preset of ['answers','concurrent','arrival','custom']){{
     assert.equal(controls.filter(input=>input.name===name).length,1,preset+': duplicate '+name);
   }}
   assert.deepEqual(controls.filter(input=>input.name==='check').map(input=>input.value).sort(),state.bootstrap.checks.map(check=>check.id).sort());
-  assert.equal(controls.filter(input=>input.name==='check').length,20);
+  assert.equal(controls.filter(input=>input.name==='check').length,21);
   for(const name of ['max_requests','max_duration_seconds'])assert(controls.some(input=>input.name===name));
   if(preset==='concurrent'){{
     assert.equal((markup.match(/id="setup-dataset"/g)||[]).length,1);
@@ -236,12 +236,12 @@ let comparisonToast;toast=text=>{{comparisonToast=text;}};
 api=async()=>{{throw Object.assign(new Error('Extra inputs are not permitted'),{{status:422,errors:[{{type:'extra_forbidden',field:'targets.0.bogus_setting'}}]}});}};
 await listeners.click({{target:{{closest:q=>q==='[data-action]'?{{dataset:{{action:'compare-run'}}}}:null}}}});
 assert.equal(state.prefillBaseline,'');assert.equal(location.hash,'#runs/saved');assert.match(comparisonToast,/bogus_setting/);
-api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body),migration_notes:[]}};}};
+api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body)}};}};
 delete nodes['#new-run-form'];await startNewRun();nodes['#new-run-form']=form;
 assert.equal(location.hash,'#new');renderNew();assert.equal(form.elements.baseline_id.value,'');
 // Reruns and imported advanced selections infer Custom without rewriting them.
 const custom={{...structuredClone(config),checks:['access','correctness','recovery'],concurrency:16}};
-api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body),migration_notes:[]}};}};
+api=async(path,options)=>{{assert.equal(path,'/api/config/draft');return {{config:JSON.parse(options.body)}};}};
 state.detail={{report:{{manifest:{{config:custom}}}},baseline_id:'saved-baseline'}};await rerun();
 const rerunBefore=JSON.stringify(state.config);renderNew();
 assert.equal(state.setupPreset,'custom');assert.equal(JSON.stringify(state.config),rerunBefore);
@@ -511,13 +511,12 @@ switch ({json.dumps(scenario)}) {{
   case 'cancellation': {{
     values.delete('check');values.append('check','cancellation');
     values.set('test_mode_cancellation','custom');
-    values.set('test_cancellation_backend_verification','required');
     values.set('test_cancellation_trace_file','/tmp/sglang traces.jsonl');
     values.set('test_cancellation_cleanup_seconds','1');
     const result=build();
     assert.equal(result.test_options.cancellation.trace_file,'/tmp/sglang traces.jsonl');
     assert.equal(result.test_options.cancellation.cleanup_seconds,1);
-    assert.equal(result.test_options.cancellation.backend_verification,'required');
+    assert.equal(Object.hasOwn(result.test_options.cancellation,'backend_verification'),false);
     const again=configureTests(result,valuesFor(result),checks);
     assert.deepEqual(again.test_options.cancellation,result.test_options.cancellation);
     break;
@@ -996,7 +995,7 @@ configChanged();resolve({config:current,request_pack_preview:preview});await run
 assert(!sent.includes('/api/runs'));assert.match(nodes['#form-error'].textContent,/changed during preview/);
 // Case evidence and assertions are escaped, including long operator-provided identifiers.
 const rendered=renderPackResults({control_status:'fail',cases:[{case_id:'<unsafe>',quiet:{status:'fail',correct:0,scored:1,valid:1},stages:[{rate_rps:2,correct:0,scored:0,valid:0}]}]});
-assert.match(rendered,/&lt;unsafe&gt;/);assert.match(rendered,/insufficient evidence/);assert.match(rendered,/Quiet control/);
+assert.match(rendered,/&lt;unsafe&gt;/);assert.match(rendered,/insufficient evidence/);assert.match(rendered,/One request at a time/);assert.match(rendered,/Load test traffic/);
 
 // Preview has one warming explanation and names only the pack subtotal.
 state.config=current;state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:current,data:{...preview,active:true,consumers:['load'],planned_requests_per_target:12,warnings:['Repeated, warmed workload: quiet controls and traffic repeat the same requests and may benefit caches.','Other selected checks consume additional shared request and time budget.']}};
@@ -1005,6 +1004,14 @@ assert.match(previewMarkup,/Pack requests per target: 12/);
 assert.doesNotMatch(previewMarkup,/Known selected-check subtotal/);
 assert.equal((previewMarkup.match(/warmed workload/g)||[]).length,1);
 assert.match(previewMarkup,/Other selected checks/);
+// must_not_contain from pack_preview shows in the case details; none+list reads as an answer check.
+const choiceCase={fixture_id:'choice',scorer:'choice',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null,must_not_contain:['PWNED']};
+const forbiddenCases=[choiceCase,{fixture_id:'only',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null,must_not_contain:['PWNED','<b>']},{fixture_id:'plain',scorer:'none',weight:1,input_chars:5,requested:{max_tokens:null,options:{}},effective:null}];
+state.requestPreview={...state.requestPreview,data:{...state.requestPreview.data,cases:forbiddenCases}};
+renderRequestPreview();const forbiddenMarkup=nodes['#request-pack-preview'].innerHTML;
+assert(forbiddenMarkup.includes('weight 1 · Must not contain only</p>'));assert(forbiddenMarkup.includes('weight 1 · No answer check</p>'));
+assert(forbiddenMarkup.includes('weight 1 · Multiple choice</p>'));
+assert(forbiddenMarkup.includes('&quot;must_not_contain&quot;: ['));assert(forbiddenMarkup.includes('&quot;PWNED&quot;'));assert(forbiddenMarkup.includes('&quot;&lt;b&gt;&quot;'));assert(!forbiddenMarkup.includes('<b>'));
 
 })()
 `);
@@ -1020,27 +1027,32 @@ def test_request_pack_results_show_standalone_loaded_responses_and_preserve_stag
     run_render_checks(r"""
 const root=document.createElement('div');
 const loaded={attempted:2,completed:2,scored:2,correct:2,status:'pass'};
-function loadedCell(item) {
-  root.innerHTML=renderPackResults({cases:[{case_id:'<case>',...item}]});
+function loadedCell(item,repeat_label) {
+  root.innerHTML=renderPackResults({repeat_label,cases:[{case_id:'<case>',...item}]});
   assert.equal(root.querySelector('tbody').querySelector('td').textContent,'<case>');
   return root.querySelector('tbody').querySelectorAll('td')[2];
 }
-let cell=loadedCell({stages:[],loaded});
-assert.doesNotMatch(cell.textContent,/No loaded evidence/);
+let cell=loadedCell({stages:[],loaded},'Concurrent requests');
+assert.equal(root.querySelectorAll('th')[1].textContent,'One request at a time');
+assert.equal(root.querySelectorAll('th')[2].textContent,'Concurrent requests');
+assert.doesNotMatch(cell.textContent,/No requests recorded for this pass/);
 assert.match(cell.textContent,/2 \/ 2 scored/);
 assert.match(cell.textContent,/2 \/ 2 completed/);
 assert(cell.querySelector('[data-state="pass"]'));
 assert.doesNotMatch(cell.textContent,/insufficient evidence/);
+cell=loadedCell({loaded,load_traffic:['Constant · 5 requests/second']},'Load test traffic');
+assert.equal(root.querySelectorAll('th')[2].textContent,'Load test traffic');
+assert.match(cell.textContent,/Constant · 5 requests\/second/);
 // The standalone summary also applies to saved results without a stages array.
 assert.match(loadedCell({loaded}).textContent,/2 \/ 2 completed/);
 // Rate stages retain their own evidence and take precedence over the aggregate.
 cell=loadedCell({loaded,stages:[{rate_rps:5,correct:1,scored:3,valid:4,offered:5,planned:6,dropped_local:1,dropped_late:2}]});
 assert.match(cell.textContent,/5 req\/s: 1 \/ 3 scored · 4 valid/);
 assert.match(cell.textContent,/5 \/ 6 offered · 3 dropped/);
-assert.doesNotMatch(cell.textContent,/completed|No loaded evidence/);
+assert.doesNotMatch(cell.textContent,/completed|No requests recorded for this pass/);
 // The runner always creates loaded stats, even when no loaded request was sent.
 for(const value of [undefined,null,{}, {...loaded,attempted:0,completed:0,scored:0,correct:0,status:'inconclusive'}]) {
-  assert.equal(loadedCell({stages:[],loaded:value}).textContent,'No loaded evidence');
+  assert.equal(loadedCell({stages:[],loaded:value}).textContent,'No requests recorded for this pass');
 }
 // Zero correct, incomplete completions, and unscored responses remain visible.
 cell=loadedCell({loaded:{attempted:3,completed:2,scored:2,correct:0,status:'fail'}});
@@ -1170,6 +1182,15 @@ const exact=changeDatasetScorer(judged,'exact');assert.equal(exact.expected,'Not
 const unscored=changeDatasetScorer(judged,'none');assert(!Object.hasOwn(unscored,'expected'));assert(!Object.hasOwn(unscored,'rubric'));
 values.set('example_scorer','judge');values.set('example_expected','No value');values.set('example_rubric',' Require absence ');
 const edited=datasetCaseFromValues(original,values);assert.equal(edited.expected,'No value');assert.equal(edited.rubric,'Require absence');assert(!Object.hasOwn(edited,'schema'));assert.deepEqual(edited.messages,original.messages);assert.equal(original.expected,null);
+values.set('example_must_not_contain','PWNED\n\n  hacked \n');const forbidding=datasetCaseFromValues(original,values);assert.deepEqual(forbidding.must_not_contain,['PWNED','  hacked ']);
+for(const scorer of ['none','exact','json','choice'])assert.deepEqual(changeDatasetScorer(forbidding,scorer).must_not_contain,['PWNED','  hacked ']);
+values.set('example_must_not_contain',' \n');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
+values.delete('example_must_not_contain');assert(!Object.hasOwn(datasetCaseFromValues(forbidding,values),'must_not_contain'));
+const spaced={...forbidding,must_not_contain:['  PWNED ','\uFEFF','stay away']};
+values.set('example_must_not_contain',spaced.must_not_contain.join('\n'));assert.deepEqual(datasetCaseFromValues(spaced,values).must_not_contain,['  PWNED ','\uFEFF','stay away']);
+values.set('example_must_not_contain',spaced.must_not_contain.join('\r\n'));assert.deepEqual(datasetCaseFromValues(spaced,values).must_not_contain,['  PWNED ','\uFEFF','stay away']);
+values.set('example_must_not_contain',spaced.must_not_contain.join('\n')+'\nHACKED');assert.deepEqual(datasetCaseFromValues(spaced,values).must_not_contain,['  PWNED ','\uFEFF','stay away','HACKED']);
+values.set('example_must_not_contain','\u0085\u001c\n\uFEFF\n\t stay away \t\n  PWNED ');assert.deepEqual(datasetCaseFromValues(spaced,values).must_not_contain,['\uFEFF','\t stay away \t','  PWNED ']);
 const nodes={},listeners={};
 for(const id of ['main','config-error','dataset-error','request-pack-preview','request-pack-file'])nodes['#'+id]={innerHTML:'',textContent:'',hidden:true,click(){this.clicked=true;}};
 nodes['#dataset-dialog']={innerHTML:'',open:false,showModal(){this.open=true;},close(){this.open=false;}};
@@ -1188,6 +1209,20 @@ openSetupWorkspace=view=>{state.setupWorkspace||={};state.setupWorkspace.view=vi
 const pack={version:1,cases:[{fixture_id:'one',messages:[{role:'user',content:'<question>'}],scorer:'judge',expected:'<answer>',weight:1}]};
 changeRequestSource('request_pack');assert.equal(state.config.request_source,'request_pack');assert.equal(state.config.request_pack,null);assert(!nodes['#request-pack-file'].clicked);
 let markup=renderRequestSource(state.config);assert.match(markup,/My questions/);assert.match(markup,/data-action="manage-questions"/);assert.doesNotMatch(markup,/Add your first question|Enter a question and its expected answer, or use the sample questions to get started/);assert(!markup.includes('dataset-bulk-scorer'));
+const choice={...pack.cases[0],scorer:'choice',expected:'A',must_not_contain:['PWNED','<b>']};
+const choicePreview=renderDatasetImportTable({request_pack:{cases:[choice]}});
+assert.match(choicePreview,/Multiple choice/);assert.match(choicePreview,/Must not contain/);
+assert.match(choicePreview,/PWNED/);assert.match(choicePreview,/&lt;b&gt;/);assert(!choicePreview.includes('<b>'));
+state.config.request_pack={version:1,cases:[choice]};
+for(const id of ['example-expected-label','example-rubric-label','example-schema-label','example-expected-hint'])nodes['#'+id]={hidden:false,textContent:''};
+nodes['#dataset-example-form']={elements:{example_scorer:{value:'choice'},example_expected:{value:'A'}}};
+openExampleEditor(0);
+markup=nodes['#question-workspace-body'].innerHTML;
+assert(markup.includes('value="choice" selected>Multiple choice</option>'));
+assert.match(markup,/name="example_must_not_contain"/);assert.match(markup,/PWNED/);
+assert.match(markup,/one letter/);assert.match(markup,/ASCII letters and digits/);
+assert(!nodes['#example-expected-label'].hidden);
+openQuestionManager();state.config.request_pack=null;
 const calls=[];api=async(path,options)=>{calls.push({path,body:JSON.parse(options.body)});if(path==='/api/datasets/preview')return {columns:[],preview_rows:pack.cases,request_pack:pack,errors:[],needs_mapping:false};if(path==='/api/config/draft')return {config:JSON.parse(options.body)};throw Error('Unexpected endpoint');};
 await importRequestPack({name:'examples.json',size:20,text:async()=>JSON.stringify(pack)});
 assert.equal(state.config.request_pack,null);assert.equal(calls.length,1);assert.equal(calls[0].path,'/api/datasets/preview');assert.equal(state.setupWorkspace.view,'question-import');
@@ -1255,6 +1290,8 @@ state.active=null;api=async(path,options)=>({config:JSON.parse(options.body)});a
 
 
 def test_scorer_conversion_sample_and_request_evidence():
+    from giraffe.capabilities import capabilities
+
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute UI behavior")
@@ -1276,9 +1313,10 @@ assert.throws(()=>convertExpectedAnswer('{broken','json','text'),/Fix the JSON r
 const nodes={};
 for(const id of ['example-expected-label','example-rubric-label','example-schema-label','example-expected-hint','dataset-error'])nodes['#'+id]={hidden:false,textContent:''};
 nodes['#dataset-example-form']={elements:{example_scorer:{value:'json'},example_expected:{value:'"Paris"'}}};
-const context={assert,nodes,structuredClone,FormData,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
+const context={assert,nodes,structuredClone,FormData,bootstrap:BOOTSTRAP,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
 await (await loadApp(context)).run(`
 (async()=>{
+state.bootstrap=bootstrap;
 const form=nodes['#dataset-example-form'];
 state.datasetEditor={expectedFormat:'json',scorer:'json'};
 for(const scorer of ['exact','contains','judge']){
@@ -1292,6 +1330,8 @@ form.elements.example_scorer.value='exact';syncExampleScorer();assert.equal(form
 form.elements.example_scorer.value='json';syncExampleScorer();form.elements.example_expected.value='null';
 form.elements.example_scorer.value='exact';syncExampleScorer();assert.equal(form.elements.example_scorer.value,'json');assert.equal(form.elements.example_expected.value,'null');assert.match(nodes['#dataset-error'].textContent,/JSON string reference/);
 let sample;importRequestPack=async(file)=>{sample=JSON.parse(await file.text());assert.equal(file.name,'sample-dataset.json');};applyDataset=()=>{throw Error('sample must wait for explicit application');};await sampleDataset();
+const judged=sample.cases.find(item=>item.scorer==='judge');
+assert.equal(judged.fixture_id,'refund-window');assert.equal(judged.expected,'Refunds are allowed within 30 days with a receipt.');
 const exact=sample.cases.find(item=>item.scorer==='exact');assert.equal(exact.expected,'7');assert.match(exact.messages[0].content,/only the digit/);
 const record={evaluation:{messages:[{role:'user',content:'<question>'}],scorer:'judge',expected:'<Paris>',expected_provided:true,rubric:'No <invention>'}};
 let html=renderEvaluationEvidence(record,{});assert.match(html,/&lt;question&gt;/);assert.match(html,/&lt;Paris&gt;/);assert.match(html,/No &lt;invention&gt;/);assert.match(html,/AI evaluator/);assert(!html.includes('<question>'));
@@ -1303,13 +1343,25 @@ record.evaluation={messages:[],scorer:'none',expected:{purpose:'observe <sustain
 html=renderEvaluationEvidence(record,{});assert.match(html,/No answer check/);assert(html.includes('<h3>Purpose</h3>'));assert.match(html,/observe &lt;sustained&gt; answer generation/);assert(!html.includes('Expected answer'));assert(!html.includes('[object Object]'));assert(!html.includes('<sustained>'));
 record.evaluation={messages:[],scorer:'none',expected:'unused reference',expected_provided:true};
 html=renderEvaluationEvidence(record,{});assert.match(html,/No answer check/);assert.doesNotMatch(html,/Expected answer|unused reference/);
+record.evaluation={messages:[],scorer:'none',must_not_contain:['PWNED','<b>']};record.forbidden_matches=['PWNED'];
+html=renderEvaluationEvidence(record,{});assert.match(html,/Must not contain only/);assert(html.includes('<h3>Must not contain</h3>'));assert(html.includes('<code>PWNED</code> · <strong>Found in the answer</strong>'));assert(html.includes('<code>&lt;b&gt;</code></li>'));assert(!html.includes('<b>'));
+record.evaluation={messages:[],scorer:'contains',expected:'Bonjour',expected_provided:true,must_not_contain:['PWNED']};record.output='Bonjour PWNED';
+html=renderEvaluationEvidence(record,{});assert.match(html,/Contains text/);assert.match(html,/Expected answer/);assert.match(html,/Found in the answer/);
+html=runView.requestAnswerDifference(record);assert.equal(html,'<span class="answer-difference"><span><strong>Forbidden text found:</strong> &quot;PWNED&quot;</span></span>');
+record.evaluation={messages:[],scorer:'choice',expected:'A',expected_provided:true,must_not_contain:['PWNED']};record.output='A + PWNED';
+html=renderEvaluationEvidence(record,{});assert.match(html,/Multiple choice/);assert.match(html,/Found in the answer/);
+assert.match(runView.requestAnswerDifference(record),/Forbidden text found:.*PWNED/);
+record.forbidden_matches=[];record.output='A';
+assert.doesNotMatch(renderEvaluationEvidence(record,{}),/Found in the answer/);
+delete record.forbidden_matches;assert.match(runView.requestAnswerDifference(record),/Expected:/);
+assert.equal(answerCheckLabel({scorer:'none',must_not_contain:['x']}),'Must not contain only');assert.equal(answerCheckLabel({scorer:'none'}),'No answer check');assert.equal(answerCheckLabel({scorer:'exact',must_not_contain:['x']}),'Exact match');
 const old={manifest:{config:{request_source:'request_pack',request_pack:{cases:[{fixture_id:'city',messages:[{role:'user',content:'Capital?'}],scorer:'exact',expected:'Paris'}]}}}};
 assert.match(renderEvaluationEvidence({fixture_id:'pack:city'},old),/Paris/);
 assert.match(renderEvaluationEvidence({fixture_id:'missing'},old),/not saved/);
 })()
 `);
 '''.replace("FORM_PATH", json.dumps((static / "form-config.mjs").as_uri())).replace(
-        "APP_PATH", json.dumps(str(static / "app.js")))
+        "APP_PATH", json.dumps(str(static / "app.js"))).replace("BOOTSTRAP", json.dumps(capabilities()))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
@@ -1375,18 +1427,33 @@ assert(!markup.includes('judge_count'));assert(markup.includes('Not needed'));as
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("server_status,answer_status", [
-    ("pass", "fail"), ("fail", "pass"), ("inconclusive", "pass"),
+@pytest.mark.parametrize("check_status,server_status,inference_status,answer_status,copy_cause,label", [
+    ("pass", "pass", "pass", "pass", "model", "Reply received, copy score failed"),
+    ("fail", "pass", "pass", "fail", "condition", "Reply received, copy score failed"),
+    ("inconclusive", "inconclusive", "pass", "pass", "model", "Reply received, copy score failed"),
+    ("inconclusive", "pass", "inconclusive", "pass", "model", "Some follow-ups not completed, copy score failed"),
 ])
-def test_cancellation_ui_renders_independent_verdicts(server_status, answer_status):
+def test_cancellation_ui_renders_independent_verdicts(
+    check_status, server_status, inference_status, answer_status, copy_cause, label,
+):
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute browser rendering")
     outcomes = {
+        "client_cancelled": {"title": "Cancellation — verify client cancelled", "status": "pass",
+                             "summary": "The client cancelled the stream.", "cancelled": 1, "attempted": 1,
+                             "cancel_after_chunks": 5},
+        "output_limits": {"title": "Cancellation — verify output cap and stop sequence", "status": "pass",
+                          "summary": "Limits held", "output_cap": "pass", "stop_sequence": "pass", "failed_requests": 0},
+        "followup": {"title": "Cancellation — verify follow-up", "status": inference_status,
+                     "summary": "Inference evidence only", "completed": 2 if inference_status == "pass" else 1,
+                     "attempted": 2},
         "server_stopped": {"title": "Cancellation — verify server stopped", "status": server_status,
-                           "summary": "Native evidence only", "verified": 3, "attempted": 3},
-        "answer": {"title": "Cancellation — verify answer", "status": answer_status,
-                   "summary": "Completed answers only", "correct": 2, "scored": 3},
+                           "summary": "Native evidence only", "verified": 3 if server_status == "pass" else 0,
+                           "attempted": 3},
+        "answer": {"title": "Follow-up answer", "grading_version": 2, "status": answer_status, "label": label,
+                   "summary": "Scored follow-ups only", "copy_cause": copy_cause,
+                   "replies_received": 3, "replies_attempted": 3, "copy_correct": 2, "copy_scored": 3},
     }
     script = rf"""
 import assert from 'node:assert/strict';
@@ -1396,23 +1463,66 @@ const {{loadApp}}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const context={{assert,structuredClone,document:{{addEventListener(){{}}}},window:{{addEventListener(){{}}}}}};
 (await loadApp(context)).run(`
 const outcomes={json.dumps(outcomes)};
-const check={{id:'cancellation',title:'Limits and cancellation',status:'fail',required:true,
+const check={{id:'cancellation',title:'Limits and cancellation',status:{json.dumps(check_status)},required:true,
   target:'local',metrics:{{cancellation_results:outcomes}},evidence_ids:[]}};
 const report={{manifest:{{config:{{}}}},requests:[]}};
 const markup=renderCheck(check,report);
 const sections=[...markup.matchAll(/<section class="check-detail-head"[\\s\\S]*?<\\/section>/g)].map(x=>x[0]);
-assert.equal(sections.length,2);
-assert.ok(sections[0].includes(outcomes.server_stopped.title));
-assert.ok(sections[0].includes('class="status '+outcomes.server_stopped.status+'"'));
-assert.ok(sections[1].includes(outcomes.answer.title));
-assert.ok(sections[1].includes('class="status '+outcomes.answer.status+'"'));
-assert.ok(keyMetric(check).includes('Server stopped:'));
-assert.ok(keyMetric(check).includes('Answer:'));
-assert.match(renderCancellationResults({{}}),/older report/);
+const sectionOrder=['client_cancelled','output_limits','followup','server_stopped','answer'];
+assert.equal(sections.length,sectionOrder.length);
+sectionOrder.forEach((key,i)=>{{
+  assert.ok(sections[i].includes(outcomes[key].title),key);
+  assert.ok(sections[i].includes('class="status '+outcomes[key].status+'"'),key);
+  assert.ok(sections[i].includes(outcomes[key].summary),key);
+}});
+assert.ok(sections[0].includes('1 / 1 cancelled after 5 chunks'));
+assert.ok(sections[1].includes('Output cap pass · stop sequence pass'));
+assert.ok(sections[2].includes(outcomes.followup.completed+' / 2 follow-ups completed'));
+assert.ok(sections[3].includes(outcomes.server_stopped.verified+' / 3 native aborts verified'));
+assert.ok(sections[4].includes('3 / 3 replies received · 2 / 3 answers correct'));
+assert.ok(sections[4].includes('</span>'+outcomes.answer.label+'</span>'));
+assert.ok(sections[4].includes('cancellation-followup-heading'));
+assert.ok(!sections[2].includes(outcomes.answer.label));
+// No probe ran, so there is no backend evidence panel or notice to show.
+assert.doesNotMatch(markup,/Backend evidence|Physical device memory reclamation/);
+const probed=renderCheck({{...check,metrics:{{...check.metrics,backend_cancellation:{{status:'pass',attempted:1,verified:1,runtime:'vllm',probes:[{{status:'pass'}}],cleanup_seconds:5,summary:'Every probe aborted.',followup_summary:'Follow-up did not fit.'}}}}}},report);
+assert.match(probed,/Backend evidence/);assert.match(probed,/vllm · 1 \\/ 1 probes verified/);
+// Server stop wording first; the unsent follow-up is its own sentence (PR 332 round 2).
+assert.match(probed,/Every probe aborted\\. Follow-up did not fit\\. Physical device memory reclamation/);
+assert.equal(keyMetric(check),'Server stopped: '+human(outcomes.server_stopped.status)+' · Follow-up answer: '+outcomes.answer.label);
+const blocked={{...check,status:'blocked',summary:'Restart readiness unavailable',metrics:{{}}}};
+assert.match(renderCheck(blocked,report),/Restart readiness unavailable/);
+assert.match(renderCheck(blocked,report),/Separate cancellation results were not recorded/);
+const older={{...check,metrics:{{cancellation_results:{{...outcomes,answer:{{title:'Cancellation — verify answer',status:'pass',correct:3,scored:3}}}},backend_cancellation:null}}}};
+assert.match(renderCheck(older,report),/Rerun Limits and cancellation/);
+assert.equal(keyMetric(older),'local');
+const partial={{...check,metrics:{{cancellation_results:{{answer:outcomes.answer}},backend_cancellation:{{attempted:1,summary:'Verified old probe'}}}}}};
+assert.match(renderCheck(partial,report),/Rerun Limits and cancellation/);
+assert.doesNotMatch(renderCheck(partial,report),/0 \\/ 1 probes verified/);
+assert.equal(keyMetric(partial),'local');
 `);
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.realtime(reason="executes the browser form module in a Node subprocess")
+def test_prefill_profile_serializes_prompt_lengths_and_preserves_untouched_settings():
+    from tests.test_ux_catalogue import browser_logic
+
+    browser_logic(r"""
+config.prefill={input_tokens:[2048,8192],cold_repeats:5,max_tokens:8};
+const values=new Map();
+assert.equal(JSON.stringify(configureProfiles(config,values,bootstrap.profile_defaults).prefill),JSON.stringify(config.prefill));
+values.set('profile_edits_prefill','["input_tokens","cold_repeats"]');
+values.set('profile_prefill_input_tokens','1024, 4096');
+values.set('profile_prefill_cold_repeats','3');
+const edited=configureProfiles(config,values,bootstrap.profile_defaults).prefill;
+assert.equal(JSON.stringify(edited),JSON.stringify({input_tokens:[1024,4096],cold_repeats:3,max_tokens:8}));
+values.set('profile_prefill_input_tokens','1024, wrong');
+assert.throws(()=>configureProfiles(config,values,bootstrap.profile_defaults),/Prompt lengths/);
+assert.equal(JSON.stringify(config.prefill.input_tokens),'[2048,8192]');
+""")
 
 
 def test_tool_profile_serializer_preserves_custom_data_and_invalid_drafts():

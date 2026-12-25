@@ -16,7 +16,7 @@ from tests.test_concurrent_load import configuration
 ARRIVAL_FIELDS = {
     "traffic_rate_rps", "traffic_class", "scheduled_offset_ms",
     "scheduled_ms", "dispatch_lag_ms", "arrival_first_output_ms", "arrival_elapsed_ms",
-    "load_point", "error", "termination_reason", "termination_limit_seconds",
+    "load_point", "error", "error_code", "termination_reason", "termination_limit_seconds",
 }
 
 
@@ -109,6 +109,9 @@ async def test_arrival_window_journals_finalized_records_once(tmp_path, cause, s
         assert record.error == {
             "user_stop": "cancelled by user", "deadline": "maximum run duration reached",
             "stage_cancel": "Traffic stage cancelled.",
+        }[cause]
+        assert record.error_code == {
+            "user_stop": "user_stop", "deadline": "run_duration_limit", "stage_cancel": "load_stage_cancelled",
         }[cause]
     assert record.dispatch_lag_ms >= 0
     assert record.arrival_elapsed_ms == pytest.approx(record.dispatch_lag_ms + record.elapsed_ms)

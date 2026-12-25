@@ -5,6 +5,7 @@ import time
 import httpx
 import pytest
 
+from giraffe import clock
 from giraffe.gateway_policy import summarize
 from giraffe.gateway_response import response_evidence
 from giraffe.models import RunConfig
@@ -17,137 +18,164 @@ from tests.test_gateway_policy import CACHE_KEY, LIMITED_KEY_HASH, MODEL_POOL, c
 @pytest.mark.parametrize("status,http_status", [
     ("failed", 500), ("timeout", None), ("cancelled", None), ("failed", 429), ("failed", 200),
 ])
-async def test_unknown_prior_admission_cannot_prove_early_exhaustion(monkeypatch, mode, status, http_status):
-    _, run, _ = await exercise(monkeypatch, mode)
-    first = next(record for record in run.records if record.identity == "limited")
-    first.status, first.http_status, first.valid = status, http_status, False
-    first.gateway_evidence = None
-    result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
-    assert result["qualification"] == "unverified", result
-    assert result["status"] == "inconclusive"
+def test_unknown_prior_admission_cannot_prove_early_exhaustion(monkeypatch, mode, status, http_status):
+    async def scenario():
+        _, run, _ = await exercise(monkeypatch, mode)
+        first = next(record for record in run.records if record.identity == "limited")
+        first.status, first.http_status, first.valid = status, http_status, False
+        first.gateway_evidence = None
+        result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
+        assert result["qualification"] == "unverified", result
+        assert result["status"] == "inconclusive"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
-async def test_malformed_2xx_cannot_prove_key_overage(monkeypatch):
-    check, report, _ = await exercise(monkeypatch, behavior="malformed_affected_admission", full=True)
-    summary = check.metrics["gateway_policy"]
-    limited = summary["users"][0]
-    assert [entry["http_status"] for entry in limited["evidence"]] == [200, 200, 200, 429, 429]
-    assert limited["admitted"] == limited["completed"] == 2
-    assert limited["other_failures"] == 1
-    assert [record.http_status for record in report.requests if record.identity == "limited" and not record.valid] == [200, 429, 429]
-    assert summary["peer_continuation"]
-    assert check.status == "inconclusive" and summary["qualification"] == "unverified"
+def test_malformed_2xx_cannot_prove_key_overage(monkeypatch):
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, behavior="malformed_affected_admission", full=True)
+        summary = check.metrics["gateway_policy"]
+        limited = summary["users"][0]
+        assert [entry["http_status"] for entry in limited["evidence"]] == [200, 200, 200, 429, 429]
+        assert limited["admitted"] == limited["completed"] == 2
+        assert limited["other_failures"] == 1
+        assert [record.http_status for record in report.requests if record.identity == "limited" and not record.valid] == [200, 429, 429]
+        assert summary["peer_continuation"]
+        assert check.status == "inconclusive" and summary["qualification"] == "unverified"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("behavior,expected", [("peer_conflicting_total", "inconclusive"), ("peer_omitted_total", "pass")])
-async def test_priority_requires_consistent_supplied_usage_total(monkeypatch, behavior, expected):
-    check, report, _ = await exercise(monkeypatch, "priority_rpm", behavior=behavior, full=True)
-    summary = check.metrics["gateway_policy"]
-    peers = [record for record in report.requests if record.identity == "peer"]
-    assert len(peers) == 8 and all(record.http_status == 200 for record in peers)
-    assert all(record.valid is (expected == "pass") for record in peers)
-    assert summary["comparable_actual_work"] is (expected == "pass")
-    assert check.status == expected
-    assert summary["qualification"] == ("observed" if expected == "pass" else "unverified")
+def test_priority_requires_consistent_supplied_usage_total(monkeypatch, behavior, expected):
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, "priority_rpm", behavior=behavior, full=True)
+        summary = check.metrics["gateway_policy"]
+        peers = [record for record in report.requests if record.identity == "peer"]
+        assert len(peers) == 8 and all(record.http_status == 200 for record in peers)
+        assert all(record.valid is (expected == "pass") for record in peers)
+        assert summary["comparable_actual_work"] is (expected == "pass")
+        assert check.status == expected
+        assert summary["qualification"] == ("observed" if expected == "pass" else "unverified")
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("mode", ["key_rpm", "priority_rpm"])
 @pytest.mark.parametrize("reasoning_tokens,valid_count", [
     (None, True), (0, True), (-1, False), (True, False), (1.5, False), ("1", False),
 ])
-async def test_policy_validates_supplied_reasoning_counts(monkeypatch, mode, reasoning_tokens, valid_count):
-    check, run, _ = await exercise(monkeypatch, mode,
-        peer_completion_details={"reasoning_tokens": reasoning_tokens})
-    qualified = valid_count or mode == "key_rpm"
-    summary = check.metrics["gateway_policy"]
-    assert check.status == ("pass" if qualified else "inconclusive")
-    assert summary["qualification"] == ("observed" if qualified else "unverified")
-    peers = [record for record in run.records if record.identity == "peer"]
-    assert len(peers) == 8
-    for record in peers:
-        assert record.http_status == 200 and record.valid is qualified
-        assert record.reasoning_tokens == (reasoning_tokens if valid_count else None)
-        if not qualified:
-            assert record.input_tokens is None and record.completion_tokens is None
-    assert summary["comparable_actual_work"] is qualified
+def test_policy_validates_supplied_reasoning_counts(monkeypatch, mode, reasoning_tokens, valid_count):
+    async def scenario():
+        check, run, _ = await exercise(monkeypatch, mode,
+            peer_completion_details={"reasoning_tokens": reasoning_tokens})
+        qualified = valid_count or mode == "key_rpm"
+        summary = check.metrics["gateway_policy"]
+        assert check.status == ("pass" if qualified else "inconclusive")
+        assert summary["qualification"] == ("observed" if qualified else "unverified")
+        peers = [record for record in run.records if record.identity == "peer"]
+        assert len(peers) == 8
+        for record in peers:
+            assert record.http_status == 200 and record.valid is qualified
+            assert record.reasoning_tokens == (reasoning_tokens if valid_count else None)
+            if not qualified:
+                assert record.input_tokens is None and record.completion_tokens is None
+        assert summary["comparable_actual_work"] is qualified
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("mode", ["key_rpm", "priority_rpm"])
 @pytest.mark.parametrize("details", [None, [], [{"reasoning_tokens": 2}], "", False, 0, 1.5])
-async def test_priority_requires_supplied_completion_details_to_be_an_object(monkeypatch, mode, details):
-    check, run, _ = await exercise(monkeypatch, mode, peer_completion_details=details)
-    qualified = details is None or mode == "key_rpm"
-    summary = check.metrics["gateway_policy"]
-    assert check.status == ("pass" if qualified else "inconclusive")
-    assert summary["qualification"] == ("observed" if qualified else "unverified")
-    assert summary["comparable_actual_work"] is qualified
-    peers = [record for record in run.records if record.identity == "peer"]
-    assert len(peers) == 8
-    for record in peers:
-        assert record.http_status == 200 and record.valid is qualified
-        assert record.input_tokens == (8 if qualified else None)
-        assert record.completion_tokens == record.output_tokens == (2 if qualified else None)
-        assert record.reasoning_tokens is None
+def test_priority_requires_supplied_completion_details_to_be_an_object(monkeypatch, mode, details):
+    async def scenario():
+        check, run, _ = await exercise(monkeypatch, mode, peer_completion_details=details)
+        qualified = details is None or mode == "key_rpm"
+        summary = check.metrics["gateway_policy"]
+        assert check.status == ("pass" if qualified else "inconclusive")
+        assert summary["qualification"] == ("observed" if qualified else "unverified")
+        assert summary["comparable_actual_work"] is qualified
+        peers = [record for record in run.records if record.identity == "peer"]
+        assert len(peers) == 8
+        for record in peers:
+            assert record.http_status == 200 and record.valid is qualified
+            assert record.input_tokens == (8 if qualified else None)
+            assert record.completion_tokens == record.output_tokens == (2 if qualified else None)
+            assert record.reasoning_tokens is None
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("mode", ["key_rpm", "priority_rpm"])
 @pytest.mark.parametrize("counter", ["completion", "reasoning", "cached", "total"])
-async def test_policy_rejects_unbounded_usage_before_reporting(monkeypatch, mode, counter):
-    check, report, _ = await exercise(monkeypatch, mode, behavior=f"peer_unbounded_{counter}", full=True)
-    assert check.status == "inconclusive"
-    assert check.metrics["gateway_policy"]["qualification"] == "unverified"
-    peers = [record for record in report.requests if record.identity == "peer"]
-    assert len(peers) == 8
-    for record in peers:
-        assert record.http_status == 200 and not record.valid
-        assert record.completion_tokens is None
-        assert record.reasoning_tokens is None
-        assert record.cached_prompt_tokens is None
-    assert str(10**309) not in report.model_dump_json()
+def test_policy_rejects_unbounded_usage_before_reporting(monkeypatch, mode, counter):
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, mode, behavior=f"peer_unbounded_{counter}", full=True)
+        assert check.status == "inconclusive"
+        assert check.metrics["gateway_policy"]["qualification"] == "unverified"
+        peers = [record for record in report.requests if record.identity == "peer"]
+        assert len(peers) == 8
+        for record in peers:
+            assert record.http_status == 200 and not record.valid
+            assert record.completion_tokens is None
+            assert record.reasoning_tokens is None
+            assert record.cached_prompt_tokens is None
+        assert str(10**309) not in report.model_dump_json()
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_strict_priority_rejection_precludes_later_borrowing(monkeypatch):
-    _, run, _ = await exercise(monkeypatch, "priority_rpm", saturation_threshold=.29,
-        users=[dict(identity="limited", requests=5, rpm=2, priority="low"),
-               dict(identity="peer", requests=5, rpm=8, priority="high")])
-    last = [record for record in run.records if record.identity == "limited"][-1]
-    last.status, last.http_status, last.valid = "completed", 200, True
-    last.input_tokens, last.output_tokens, last.completion_tokens = 8, 2, 2
-    last.gateway_evidence = response_evidence(200, headers={"x-litellm-priority": "low",
-        "x-litellm-rate-limiter-version": "v3", "x-ratelimit-priority_model-limit-requests": "2",
-        "x-litellm-model-group": MODEL_POOL}, declared_priority="low")
-    result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
-    assert result["qualification"] == "observed_failure", result
-    assert result["status"] == "fail"
+def test_strict_priority_rejection_precludes_later_borrowing(monkeypatch):
+    async def scenario():
+        _, run, _ = await exercise(monkeypatch, "priority_rpm", saturation_threshold=.29,
+            users=[dict(identity="limited", requests=5, rpm=2, priority="low"),
+                   dict(identity="peer", requests=5, rpm=8, priority="high")])
+        last = [record for record in run.records if record.identity == "limited"][-1]
+        last.status, last.http_status, last.valid = "completed", 200, True
+        last.input_tokens, last.output_tokens, last.completion_tokens = 8, 2, 2
+        last.gateway_evidence = response_evidence(200, headers={"x-litellm-priority": "low",
+            "x-litellm-rate-limiter-version": "v3", "x-ratelimit-priority_model-limit-requests": "2",
+            "x-litellm-model-group": MODEL_POOL}, declared_priority="low")
+        result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
+        assert result["qualification"] == "observed_failure", result
+        assert result["status"] == "fail"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("peer_requests,expected", [(7, "pass"), (8, "fail")])
-async def test_priority_borrowing_cannot_exceed_aggregate_model_rpm(monkeypatch, peer_requests, expected):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", behavior="overadmit", saturation_threshold=.39, full=True,
-        peer_delay=.075, early_peer_admissions=1,
-        users=[dict(identity="limited", requests=5, rpm=2, priority="low"),
-               dict(identity="peer", requests=peer_requests, rpm=8, priority="high")])
-    policy = check.metrics["gateway_policy"]
-    assert [user["admitted"] for user in policy["users"]] == [3, peer_requests]
-    assert check.status == expected
-    if expected == "fail":
-        assert "exceeded the declared model RPM" in check.summary
+def test_priority_borrowing_cannot_exceed_aggregate_model_rpm(monkeypatch, peer_requests, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", behavior="overadmit", saturation_threshold=.39, full=True,
+            peer_delay=.075, early_peer_admissions=1,
+            users=[dict(identity="limited", requests=5, rpm=2, priority="low"),
+                   dict(identity="peer", requests=peer_requests, rpm=8, priority="high")])
+        policy = check.metrics["gateway_policy"]
+        assert [user["admitted"] for user in policy["users"]] == [3, peer_requests]
+        assert check.status == expected
+        if expected == "fail":
+            assert "exceeded the declared model RPM" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("mode", ["key_rpm", "priority_rpm"])
 @pytest.mark.parametrize("behavior", ["enforce", "overadmit"])
-async def test_policy_requires_operator_confirmed_counter_scope(monkeypatch, mode, behavior):
-    check, _, seen = await exercise(monkeypatch, mode, behavior=behavior, saturation_threshold=.5,
-        window_state="isolated_fresh", full=True)
-    assert len(seen) == 13
-    assert check.status == "inconclusive"
-    assert check.metrics["gateway_policy"]["qualification"] == "unverified"
-    assert "operator-confirmed authoritative limiter counter" in check.summary
+def test_policy_requires_operator_confirmed_counter_scope(monkeypatch, mode, behavior):
+    async def scenario():
+        check, _, seen = await exercise(monkeypatch, mode, behavior=behavior, saturation_threshold=.5,
+            window_state="isolated_fresh", full=True)
+        assert len(seen) == 13
+        assert check.status == "inconclusive"
+        assert check.metrics["gateway_policy"]["qualification"] == "unverified"
+        assert "operator-confirmed authoritative limiter counter" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -243,87 +271,99 @@ async def test_policy_admits_only_at_prepared_transport(monkeypatch, shared, sta
 
 
 @pytest.mark.parametrize("late", [True, False])
-async def test_policy_admission_needs_completion_inside_observation(monkeypatch, late):
-    from giraffe.client import LLMClient
-    from giraffe.gateway_policy import execute, result
-    from giraffe.runner import _Run
+def test_policy_admission_needs_completion_inside_observation(monkeypatch, late):
+    async def scenario():
+        from giraffe.client import LLMClient
+        from giraffe.gateway_policy import execute, result
+        from giraffe.runner import _Run
 
-    cfg = configuration(duration_seconds=.15, users=[dict(identity="limited", requests=4, rpm=2),
-                                                        dict(identity="peer", requests=4, rpm=8)])
-    target = cfg.targets[0]
-    monkeypatch.setenv("LIMITED", "limited-secret")
-    monkeypatch.setenv("PEER", "peer-secret")
-    limited_count = 0
-    bucket_start = time.monotonic()
+        cfg = configuration(duration_seconds=.15, users=[dict(identity="limited", requests=4, rpm=2),
+                                                            dict(identity="peer", requests=4, rpm=8)])
+        target = cfg.targets[0]
+        monkeypatch.setenv("LIMITED", "limited-secret")
+        monkeypatch.setenv("PEER", "peer-secret")
+        limited_count = 0
+        bucket_start = clock.monotonic()
 
-    async def handler(request):
-        nonlocal limited_count
-        if request.headers.get("authorization") == "Bearer limited-secret":
-            limited_count += 1
-            if limited_count == 3:
-                message = (f"Rate limit exceeded for api_key: {LIMITED_KEY_HASH}. Limit type: requests. "
-                           "Current limit: 2, Remaining: 0. Limit resets at: 2026-01-01 00:00:00 UTC")
-                return httpx.Response(429, headers={"retry-after": "2"}, json={
-                    "error": {"type": "throttling_error", "code": "429", "message": message}})
-            if late and limited_count == 4:
-                # A synchronous transport segment can postpone timeout delivery
-                # until the gateway's next bucket has legitimately admitted it.
-                time.sleep(2.1)
-                assert time.monotonic() > bucket_start + 2
-        return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"},
-            "finish_reason": "stop"}], "usage": {"prompt_tokens": 8, "completion_tokens": 2}})
+        async def handler(request):
+            nonlocal limited_count
+            if request.headers.get("authorization") == "Bearer limited-secret":
+                limited_count += 1
+                if limited_count == 3:
+                    message = (f"Rate limit exceeded for api_key: {LIMITED_KEY_HASH}. Limit type: requests. "
+                               "Current limit: 2, Remaining: 0. Limit resets at: 2026-01-01 00:00:00 UTC")
+                    return httpx.Response(429, headers={"retry-after": "2"}, json={
+                        "error": {"type": "throttling_error", "code": "429", "message": message}})
+                if late and limited_count == 4:
+                    # A synchronous transport segment can postpone timeout delivery
+                    # until the gateway's next bucket has legitimately admitted it.
+                    asyncio.get_running_loop().now += 2.1  # blocks the loop, as a sync segment would
+                    assert clock.monotonic() > bucket_start + 2
+            return httpx.Response(200, json={"choices": [{"message": {"role": "assistant", "content": "OK"},
+                "finish_reason": "stop"}], "usage": {"prompt_tokens": 8, "completion_tokens": 2}})
 
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
-    run = _Run(cfg, None, None)
-    async with LLMClient(target, cfg, max_connections=2) as client:
-        await execute(run, target, client)
-    check = result(run, target)
-    policy = check.metrics["gateway_policy"]
-    last = [record for record in run.records if record.identity == "limited"][-1]
-    assert last.http_status == 200 and policy["users"][0]["admitted"] == 3
-    if late:
-        assert last.dispatch_ms < policy["end_ms"] < last.completed_ms
-        assert check.status == "inconclusive" and policy["qualification"] == "unverified"
-        assert not policy["complete"]
-        assert "within the observation window" in check.summary
-    else:
-        assert last.completed_ms <= policy["end_ms"]
-        assert check.status == "fail" and policy["qualification"] == "observed_failure"
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+        run = _Run(cfg, None, None)
+        async with LLMClient(target, cfg, max_connections=2) as client:
+            await execute(run, target, client)
+        check = result(run, target)
+        policy = check.metrics["gateway_policy"]
+        last = [record for record in run.records if record.identity == "limited"][-1]
+        assert last.http_status == 200 and policy["users"][0]["admitted"] == 3
+        if late:
+            assert last.dispatch_ms < policy["end_ms"] < last.completed_ms
+            assert check.status == "inconclusive" and policy["qualification"] == "unverified"
+            assert not policy["complete"]
+            assert "within the observation window" in check.summary
+        else:
+            assert last.completed_ms <= policy["end_ms"]
+            assert check.status == "fail" and policy["qualification"] == "observed_failure"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("mode", ["key_rpm", "priority_rpm"])
-async def test_restart_readiness_makes_policy_window_unverified(monkeypatch, mode):
-    check, report, _ = await exercise(monkeypatch, mode, full=True, restart=True)
-    readiness = [record for record in report.requests if record.scenario == "readiness"]
-    assert len(readiness) == 1 and readiness[0].identity is None and readiness[0].valid
-    policy = check.metrics["gateway_policy"]
-    assert [user["admitted"] for user in policy["users"]] == [1, 8]
-    assert policy["users"][0]["rejected"] == 4
-    assert check.status == "inconclusive" and policy["qualification"] == "unverified"
-    assert "no restart readiness probes" in check.summary
+def test_restart_readiness_makes_policy_window_unverified(monkeypatch, mode):
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, mode, full=True, restart=True)
+        readiness = [record for record in report.requests if record.scenario == "readiness"]
+        assert len(readiness) == 1 and readiness[0].identity is None and readiness[0].valid
+        policy = check.metrics["gateway_policy"]
+        assert [user["admitted"] for user in policy["users"]] == [1, 8]
+        assert policy["users"][0]["rejected"] == 4
+        assert check.status == "inconclusive" and policy["qualification"] == "unverified"
+        assert "no restart readiness probes" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
-async def test_genuine_early_rejection_is_not_hidden_by_a_later_failure(monkeypatch):
-    _, run, _ = await exercise(monkeypatch, behavior="early")
-    last = [record for record in run.records if record.identity == "limited"][-1]
-    last.status, last.http_status, last.valid = "failed", 500, False
-    last.gateway_evidence = None
-    result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
-    assert result["qualification"] == "observed_failure"
-    assert result["status"] == "fail"
+def test_genuine_early_rejection_is_not_hidden_by_a_later_failure(monkeypatch):
+    async def scenario():
+        _, run, _ = await exercise(monkeypatch, behavior="early")
+        last = [record for record in run.records if record.identity == "limited"][-1]
+        last.status, last.http_status, last.valid = "failed", 500, False
+        last.gateway_evidence = None
+        result = summarize(run.config.gateway_policy, run.observations["proxy"]["gateway_policy"], run.records)
+        assert result["qualification"] == "observed_failure"
+        assert result["status"] == "fail"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("behavior", ["malformed_peer", "peer_tool_call", "peer_function_call", "peer_invalid_refusal",
     "peer_duplicate_error", "peer_duplicate_role", "peer_duplicate_usage"])
-async def test_malformed_assistant_reply_does_not_show_peer_continuation(monkeypatch, behavior):
-    check, report, _ = await exercise(monkeypatch, behavior=behavior, full=True)
-    peer = [record for record in report.requests if record.identity == "peer"]
-    assert len(peer) == 8 and all(record.http_status == 200 and not record.valid for record in peer)
-    assert check.metrics["gateway_policy"]["qualification"] == "unverified"
-    assert not check.metrics["gateway_policy"]["peer_continuation"]
+def test_malformed_assistant_reply_does_not_show_peer_continuation(monkeypatch, behavior):
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, behavior=behavior, full=True)
+        peer = [record for record in report.requests if record.identity == "peer"]
+        assert len(peer) == 8 and all(record.http_status == 200 and not record.valid for record in peer)
+        assert check.metrics["gateway_policy"]["qualification"] == "unverified"
+        assert not check.metrics["gateway_policy"]["peer_continuation"]
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -332,75 +372,90 @@ async def test_malformed_assistant_reply_does_not_show_peer_continuation(monkeyp
     ("peer_zero_answer_tokens", 2, "inconclusive"),
     ("peer_consistent_reasoning", 1, "pass"),
 ])
-async def test_policy_requires_reasoning_tokens_to_fit_completion_total(monkeypatch, behavior, reasoning_tokens, expected):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", behavior=behavior, full=True)
-    summary = check.metrics["gateway_policy"]
-    assert summary["users"][1]["completion_tokens"] == [2] * 8
-    assert summary["users"][1]["reasoning_tokens"] == [reasoning_tokens] * 8
-    assert summary["comparable_actual_work"] == (expected == "pass")
-    assert check.status == expected, check.summary
+def test_policy_requires_reasoning_tokens_to_fit_completion_total(monkeypatch, behavior, reasoning_tokens, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", behavior=behavior, full=True)
+        summary = check.metrics["gateway_policy"]
+        assert summary["users"][1]["completion_tokens"] == [2] * 8
+        assert summary["users"][1]["reasoning_tokens"] == [reasoning_tokens] * 8
+        assert summary["comparable_actual_work"] == (expected == "pass")
+        assert check.status == expected, check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("behavior", ["different_pool", "missing_pool", "fallback_pool", "contradictory_pool"])
-async def test_priority_requires_one_attested_model_pool(monkeypatch, behavior):
-    check, report, seen = await exercise(monkeypatch, "priority_rpm", behavior=behavior, full=True)
-    assert len(seen) == 13
-    assert check.status == "inconclusive"
-    assert check.metrics["gateway_policy"]["qualification"] == "unverified"
-    assert "common resolved model pool" in check.summary
-    assert MODEL_POOL not in report.model_dump_json()
-    assert "other-pool" not in report.model_dump_json()
+def test_priority_requires_one_attested_model_pool(monkeypatch, behavior):
+    async def scenario():
+        check, report, seen = await exercise(monkeypatch, "priority_rpm", behavior=behavior, full=True)
+        assert len(seen) == 13
+        assert check.status == "inconclusive"
+        assert check.metrics["gateway_policy"]["qualification"] == "unverified"
+        assert "common resolved model pool" in check.summary
+        assert MODEL_POOL not in report.model_dump_json()
+        assert "other-pool" not in report.model_dump_json()
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
-async def test_malformed_secondary_header_is_rejected_before_admission(monkeypatch):
-    raw = configuration().model_dump(mode="json")
-    raw["targets"][0]["test_identities"]["limited"]["headers_env"]["x-front-gateway"] = "FRONT"
-    config = RunConfig.model_validate({**raw, "max_requests": 1})
-    monkeypatch.setenv("LIMITED", "limited-secret")
-    monkeypatch.setenv("PEER", "peer-secret")
-    monkeypatch.setenv("FRONT", "malformed-secondary-secret ")
+def test_malformed_secondary_header_is_rejected_before_admission(monkeypatch):
+    async def scenario():
+        raw = configuration().model_dump(mode="json")
+        raw["targets"][0]["test_identities"]["limited"]["headers_env"]["x-front-gateway"] = "FRONT"
+        config = RunConfig.model_validate({**raw, "max_requests": 1})
+        monkeypatch.setenv("LIMITED", "limited-secret")
+        monkeypatch.setenv("PEER", "peer-secret")
+        monkeypatch.setenv("FRONT", "malformed-secondary-secret ")
 
-    def handler(request):
-        assert request.method != "POST", "Malformed identity must fail before probe dispatch"
-        return httpx.Response(404)
+        def handler(request):
+            assert request.method != "POST", "Malformed identity must fail before probe dispatch"
+            return httpx.Response(404)
 
-    original = httpx.AsyncClient
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
-    report = await run_suite(config)
-    check = next(check for check in report.checks if check.id == "gateway_policy")
-    assert check.metrics["gateway_policy"]["qualification"] == "unverified"
-    assert all(user["dispatched"] == 0 for user in check.metrics["gateway_policy"]["users"])
-    assert not report.requests
-    assert "malformed-secondary-secret" not in report.model_dump_json()
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(transport=httpx.MockTransport(handler), **kw))
+        report = await run_suite(config)
+        check = next(check for check in report.checks if check.id == "gateway_policy")
+        assert check.metrics["gateway_policy"]["qualification"] == "unverified"
+        assert all(user["dispatched"] == 0 for user in check.metrics["gateway_policy"]["users"])
+        assert not report.requests
+        assert "malformed-secondary-secret" not in report.model_dump_json()
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("mode", ["key_rpm", "priority_rpm"])
-async def test_cached_completions_leave_policy_unverified(monkeypatch, mode):
-    check, report, sent = await exercise(monkeypatch, mode, behavior="cached_response", full=True)
-    assert len(sent) == 13
-    assert sum(record.valid for record in report.requests) == 10
-    policy = check.metrics["gateway_policy"]
-    assert check.status == "inconclusive" and policy["qualification"] == "unverified"
-    assert policy["response_cache_hit_reported"] is True
-    assert not policy["comparable_actual_work"] and not policy["peer_continuation"]
-    assert "reported a cached completion" in check.summary
-    assert CACHE_KEY not in report.model_dump_json()
+def test_cached_completions_leave_policy_unverified(monkeypatch, mode):
+    async def scenario():
+        check, report, sent = await exercise(monkeypatch, mode, behavior="cached_response", full=True)
+        assert len(sent) == 13
+        assert sum(record.valid for record in report.requests) == 10
+        policy = check.metrics["gateway_policy"]
+        assert check.status == "inconclusive" and policy["qualification"] == "unverified"
+        assert policy["response_cache_hit_reported"] is True
+        assert not policy["comparable_actual_work"] and not policy["peer_continuation"]
+        assert "reported a cached completion" in check.summary
+        assert CACHE_KEY not in report.model_dump_json()
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("mode,expected", [("key_rpm", "pass"), ("priority_rpm", "inconclusive")])
-async def test_default_pool_label_cannot_establish_distinct_priority_reservations(monkeypatch, mode, expected):
-    check, _, _ = await exercise(monkeypatch, mode, full=True,
-        users=[dict(identity="limited", requests=5, rpm=2, priority="low"),
-               dict(identity="peer", requests=5, rpm=8, priority="default_pool")])
-    assert [user["admitted"] for user in check.metrics["gateway_policy"]["users"]] == [2, 5]
-    assert check.status == expected
-    if mode == "priority_rpm":
-        assert check.metrics["gateway_policy"]["qualification"] == "unverified"
-        assert "reserves default_pool" in check.summary
+def test_default_pool_label_cannot_establish_distinct_priority_reservations(monkeypatch, mode, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, mode, full=True,
+            users=[dict(identity="limited", requests=5, rpm=2, priority="low"),
+                   dict(identity="peer", requests=5, rpm=8, priority="default_pool")])
+        assert [user["admitted"] for user in check.metrics["gateway_policy"]["users"]] == [2, 5]
+        assert check.status == expected
+        if mode == "priority_rpm":
+            assert check.metrics["gateway_policy"]["qualification"] == "unverified"
+            assert "reserves default_pool" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -409,27 +464,33 @@ async def test_default_pool_label_cannot_establish_distinct_priority_reservation
     (9, 54.9, "inconclusive", "Strict-mode evidence"),
     (10, 57.0, "inconclusive", "Reported saturation contradicts completed admissions"),
 ])
-async def test_priority_compares_reported_saturation_to_completed_admissions(monkeypatch, early_peers, reported, expected, reason):
-    check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=20,
-        saturation_threshold=.55, rejection_saturation=reported, early_peer_admissions=early_peers,
-        users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
-               dict(identity="peer", requests=16, rpm=18, priority="high")])
-    rejection = next(record for record in report.requests if record.http_status == 429)
-    assert sum(record.http_status == 200 and record.completed_ms < rejection.dispatch_ms
-               for record in report.requests) == early_peers + 2
-    assert check.status == expected, check.summary
-    assert reason in check.summary
+def test_priority_compares_reported_saturation_to_completed_admissions(monkeypatch, early_peers, reported, expected, reason):
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=20,
+            saturation_threshold=.55, rejection_saturation=reported, early_peer_admissions=early_peers,
+            users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
+                   dict(identity="peer", requests=16, rpm=18, priority="high")])
+        rejection = next(record for record in report.requests if record.http_status == 429)
+        assert sum(record.http_status == 200 and record.completed_ms < rejection.dispatch_ms
+                   for record in report.requests) == early_peers + 2
+        assert check.status == expected, check.summary
+        assert reason in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
-async def test_priority_borrowing_stops_at_the_gateway_ratio_boundary(monkeypatch):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=100, duration_seconds=3,
-        saturation_threshold=.55, admitted_affected=56, peer_delay=.5,
-        users=[dict(identity="limited", requests=57, rpm=2, priority="low"),
-               dict(identity="peer", requests=4, rpm=4, priority="high")])
-    assert [user["admitted"] for user in check.metrics["gateway_policy"]["users"]] == [56, 4]
-    assert check.status == "fail", check.summary
-    assert "exceeded the declared RPM allowance" in check.summary
+def test_priority_borrowing_stops_at_the_gateway_ratio_boundary(monkeypatch):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=100, duration_seconds=3,
+            saturation_threshold=.55, admitted_affected=56, peer_delay=.5,
+            users=[dict(identity="limited", requests=57, rpm=2, priority="low"),
+                   dict(identity="peer", requests=4, rpm=4, priority="high")])
+        assert [user["admitted"] for user in check.metrics["gateway_policy"]["users"]] == [56, 4]
+        assert check.status == "fail", check.summary
+        assert "exceeded the declared RPM allowance" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -438,41 +499,50 @@ async def test_priority_borrowing_stops_at_the_gateway_ratio_boundary(monkeypatc
     (None, .6152, "pass"), ("61.50%", .6152, "inconclusive"),
     ("62.00%", .6152, "inconclusive"), ("61.54%, 90.00%", .6152, "inconclusive"),
 ])
-async def test_priority_checks_rounded_saturation_at_an_rpm_boundary(monkeypatch, header, threshold, expected):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=13,
-        saturation_threshold=threshold, rejection_saturation=61.5, saturation_header=header, early_peer_admissions=6,
-        users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
-               dict(identity="peer", requests=8, rpm=8, priority="high")])
-    assert check.status == expected, check.summary
-    if expected == "inconclusive":
-        assert "saturation" in check.summary
+def test_priority_checks_rounded_saturation_at_an_rpm_boundary(monkeypatch, header, threshold, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=13,
+            saturation_threshold=threshold, rejection_saturation=61.5, saturation_header=header, early_peer_admissions=6,
+            users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
+                   dict(identity="peer", requests=8, rpm=8, priority="high")])
+        assert check.status == expected, check.summary
+        if expected == "inconclusive":
+            assert "saturation" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("reported,expected", [(90.0, "inconclusive"), (25.0, "inconclusive"), (20.0, "pass")])
-async def test_priority_rejects_saturation_without_a_feasible_rpm_count(monkeypatch, reported, expected):
-    check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True, saturation_threshold=.2,
-        rejection_saturation=reported, peer_delay=.2,
-        users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
-               dict(identity="peer", requests=5, rpm=8, priority="high")])
-    rejection = next(record for record in report.requests if record.http_status == 429)
-    assert sum(record.http_status == 200 and record.completed_ms < rejection.dispatch_ms
-               for record in report.requests) == 2
-    assert check.status == expected, check.summary
-    if expected == "inconclusive":
-        assert "cannot match any possible model RPM count" in check.summary
+def test_priority_rejects_saturation_without_a_feasible_rpm_count(monkeypatch, reported, expected):
+    async def scenario():
+        check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True, saturation_threshold=.2,
+            rejection_saturation=reported, peer_delay=.2,
+            users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
+                   dict(identity="peer", requests=5, rpm=8, priority="high")])
+        rejection = next(record for record in report.requests if record.http_status == 429)
+        assert sum(record.http_status == 200 and record.completed_ms < rejection.dispatch_ms
+                   for record in report.requests) == 2
+        assert check.status == expected, check.summary
+        if expected == "inconclusive":
+            assert "cannot match any possible model RPM count" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("reported,expected", [(0.1, "pass"), (0.2, "inconclusive")])
-async def test_priority_matches_gateway_formatting_at_rounding_ties(monkeypatch, reported, expected):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=2000, saturation_threshold=.0015,
-        rejection_saturation=reported, saturation_header="0.15%", early_peer_admissions=1, peer_delay=.075,
-        users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
-               dict(identity="peer", requests=5, rpm=8, priority="high")])
-    assert check.status == expected, check.summary
-    if expected == "inconclusive":
-        assert "cannot match any possible model RPM count" in check.summary
+def test_priority_matches_gateway_formatting_at_rounding_ties(monkeypatch, reported, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, model_rpm=2000, saturation_threshold=.0015,
+            rejection_saturation=reported, saturation_header="0.15%", early_peer_admissions=1, peer_delay=.075,
+            users=[dict(identity="limited", requests=3, rpm=2, priority="low"),
+                   dict(identity="peer", requests=5, rpm=8, priority="high")])
+        assert check.status == expected, check.summary
+        if expected == "inconclusive":
+            assert "cannot match any possible model RPM count" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -658,18 +728,21 @@ async def test_priority_borrowing_accounts_for_peer_admission_order(monkeypatch,
     ("enforce", False, "inconclusive"),
     ("contradictory_priority", True, "inconclusive"),
 ])
-async def test_priority_requires_canonical_rejection_and_confirmed_named_pools(monkeypatch, behavior, confirmation, expected):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, behavior=behavior,
-                                 named_reservations_confirmed=confirmation)
-    summary = check.metrics["gateway_policy"]
-    assert check.status == expected, check.summary
-    assert [user["admitted"] for user in summary["users"]] == [2, 8]
-    if behavior == "contradictory_priority":
-        assert not summary["peer_continuation"]
-        assert "does not identify" in check.summary
-    elif not confirmation:
-        assert summary["peer_continuation"]
-        assert "configured named reservations" in check.summary
+def test_priority_requires_canonical_rejection_and_confirmed_named_pools(monkeypatch, behavior, confirmation, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, behavior=behavior,
+                                     named_reservations_confirmed=confirmation)
+        summary = check.metrics["gateway_policy"]
+        assert check.status == expected, check.summary
+        assert [user["admitted"] for user in summary["users"]] == [2, 8]
+        if behavior == "contradictory_priority":
+            assert not summary["peer_continuation"]
+            assert "does not identify" in check.summary
+        elif not confirmation:
+            assert summary["peer_continuation"]
+            assert "configured named reservations" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -699,21 +772,27 @@ def test_priority_saturation_requires_independent_rpm_evidence(
 
 
 @pytest.mark.usefixtures("local_tokenizer")
-async def test_priority_rejections_require_one_model_tpm_configuration(monkeypatch):
-    check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, behavior="conflicting_model_tpm")
-    assert check.metrics["gateway_policy"]["peer_continuation"]
-    assert check.status == "inconclusive"
-    assert "Model TPM configuration differs" in check.summary
+def test_priority_rejections_require_one_model_tpm_configuration(monkeypatch):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, "priority_rpm", full=True, behavior="conflicting_model_tpm")
+        assert check.metrics["gateway_policy"]["peer_continuation"]
+        assert check.status == "inconclusive"
+        assert "Model TPM configuration differs" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("unit,expected", [(None, "pass"), ("requests", "pass"), ("tokens", "inconclusive")])
-async def test_key_rejection_unit_header_agrees_with_body_when_present(monkeypatch, unit, expected):
-    check, _, _ = await exercise(monkeypatch, full=True, rejection_unit=unit)
-    assert check.status == expected, check.summary
-    assert check.metrics["gateway_policy"]["peer_continuation"] == (expected == "pass")
-    if unit == "tokens":
-        assert "does not identify" in check.summary
+def test_key_rejection_unit_header_agrees_with_body_when_present(monkeypatch, unit, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, full=True, rejection_unit=unit)
+        assert check.status == expected, check.summary
+        assert check.metrics["gateway_policy"]["peer_continuation"] == (expected == "pass")
+        if unit == "tokens":
+            assert "does not identify" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -731,49 +810,55 @@ async def test_key_rejection_unit_header_agrees_with_body_when_present(monkeypat
     ("key_rpm", 200, "api_key-limit-requests", "3", "not configured", "inconclusive"),
     ("key_rpm", 429, "api_key-limit-requests", "garbage", "not configured", "inconclusive"),
 ])
-async def test_gateway_policy_requires_consistent_scoped_limits(
+def test_gateway_policy_requires_consistent_scoped_limits(
         monkeypatch, mode, status, scope, value, model_tpm, expected):
-    transport = httpx.MockTransport
+    async def scenario():
+        transport = httpx.MockTransport
 
-    def add_scoped_limit(handler):
-        async def response(request):
-            result = await handler(request)
-            if result.status_code == status and (mode == "priority_rpm"
-                    or request.headers["authorization"] == "Bearer limited-secret"):
-                result.headers[f"x-ratelimit-{scope}"] = value
-            return result
+        def add_scoped_limit(handler):
+            async def response(request):
+                result = await handler(request)
+                if result.status_code == status and (mode == "priority_rpm"
+                        or request.headers["authorization"] == "Bearer limited-secret"):
+                    result.headers[f"x-ratelimit-{scope}"] = value
+                return result
 
-        return transport(response)
+            return transport(response)
 
-    monkeypatch.setattr(httpx, "MockTransport", add_scoped_limit)
-    check, _, _ = await exercise(monkeypatch, mode, full=True, model_tpm=model_tpm)
-    assert check.metrics["gateway_policy"]["peer_continuation"]
-    assert check.status == expected, check.summary
+        monkeypatch.setattr(httpx, "MockTransport", add_scoped_limit)
+        check, _, _ = await exercise(monkeypatch, mode, full=True, model_tpm=model_tpm)
+        assert check.metrics["gateway_policy"]["peer_continuation"]
+        assert check.status == expected, check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("priority,expected", [(None, "pass"), ("low", "pass"), ("high" * 17, "inconclusive")])
-async def test_present_priority_rejection_header_must_agree_with_body(monkeypatch, priority, expected):
-    transport = httpx.MockTransport
+def test_present_priority_rejection_header_must_agree_with_body(monkeypatch, priority, expected):
+    async def scenario():
+        transport = httpx.MockTransport
 
-    def replace_header(handler):
-        async def response(request):
-            result = await handler(request)
-            if result.status_code == 429:
-                if priority is None:
-                    result.headers.pop("x-litellm-priority")
-                else:
-                    result.headers["x-litellm-priority"] = priority
-            return result
+        def replace_header(handler):
+            async def response(request):
+                result = await handler(request)
+                if result.status_code == 429:
+                    if priority is None:
+                        result.headers.pop("x-litellm-priority")
+                    else:
+                        result.headers["x-litellm-priority"] = priority
+                return result
 
-        return transport(response)
+            return transport(response)
 
-    monkeypatch.setattr(httpx, "MockTransport", replace_header)
-    check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True)
-    assert check.status == expected, check.summary
-    if expected == "inconclusive":
-        assert priority not in report.model_dump_json()
-        assert "Priority tier" in check.summary
+        monkeypatch.setattr(httpx, "MockTransport", replace_header)
+        check, report, _ = await exercise(monkeypatch, "priority_rpm", full=True)
+        assert check.status == expected, check.summary
+        if expected == "inconclusive":
+            assert priority not in report.model_dump_json()
+            assert "Priority tier" in check.summary
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -788,33 +873,37 @@ async def test_present_priority_rejection_header_must_agree_with_body(monkeypatc
     ("v3", "0, 0", "inconclusive"),
     ("v3", "-1", "key_only"),
 ])
-async def test_policy_rejection_version_and_scoped_remaining_agree(
+def test_policy_rejection_version_and_scoped_remaining_agree(
         monkeypatch, mode, scope, version, remaining, expected):
-    transport = httpx.MockTransport
+    async def scenario():
+        nonlocal expected
+        transport = httpx.MockTransport
 
-    def replace_headers(handler):
-        async def response(request):
-            result = await handler(request)
-            if result.status_code == 429:
-                if version is None:
-                    result.headers.pop("x-litellm-rate-limiter-version")
-                else:
-                    result.headers["x-litellm-rate-limiter-version"] = version
-                if remaining is not None:
-                    result.headers[f"x-ratelimit-{scope}-remaining-requests"] = remaining
-                result.headers[f"x-ratelimit-{scope}-remaining-tokens"] = "7"
-                result.headers["x-ratelimit-model_saturation_check-remaining-requests"] = "7"
-                result.headers["x-ratelimit-remaining-requests"] = "7"
-            return result
+        def replace_headers(handler):
+            async def response(request):
+                result = await handler(request)
+                if result.status_code == 429:
+                    if version is None:
+                        result.headers.pop("x-litellm-rate-limiter-version")
+                    else:
+                        result.headers["x-litellm-rate-limiter-version"] = version
+                    if remaining is not None:
+                        result.headers[f"x-ratelimit-{scope}-remaining-requests"] = remaining
+                    result.headers[f"x-ratelimit-{scope}-remaining-tokens"] = "7"
+                    result.headers["x-ratelimit-model_saturation_check-remaining-requests"] = "7"
+                    result.headers["x-ratelimit-remaining-requests"] = "7"
+                return result
 
-        return transport(response)
+            return transport(response)
 
-    monkeypatch.setattr(httpx, "MockTransport", replace_headers)
-    check, _, _ = await exercise(monkeypatch, mode, full=True)
-    if expected == "key_only":
-        expected = "pass" if mode == "key_rpm" else "inconclusive"
-    assert check.status == expected, check.summary
-    assert check.metrics["gateway_policy"]["peer_continuation"] == (expected == "pass")
+        monkeypatch.setattr(httpx, "MockTransport", replace_headers)
+        check, _, _ = await exercise(monkeypatch, mode, full=True)
+        if expected == "key_only":
+            expected = "pass" if mode == "key_rpm" else "inconclusive"
+        assert check.status == expected, check.summary
+        assert check.metrics["gateway_policy"]["peer_continuation"] == (expected == "pass")
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -826,24 +915,27 @@ async def test_policy_rejection_version_and_scoped_remaining_agree(
     ("2026-01-01 00:00:00 UTC", "2026-01-01 00:00:01 UTC", "inconclusive"),
     ("2026-02-31 00:00:00 UTC", "2026-02-31 00:00:00 UTC", "inconclusive"),
 ])
-async def test_key_rejection_reset_header_matches_body(monkeypatch, body_reset, header, expected):
-    transport = httpx.MockTransport
+def test_key_rejection_reset_header_matches_body(monkeypatch, body_reset, header, expected):
+    async def scenario():
+        transport = httpx.MockTransport
 
-    def add_reset_header(handler):
-        async def response(request):
-            result = await handler(request)
-            if result.status_code == 429 and header is not None:
-                result.headers["reset_at"] = header
-            return result
+        def add_reset_header(handler):
+            async def response(request):
+                result = await handler(request)
+                if result.status_code == 429 and header is not None:
+                    result.headers["reset_at"] = header
+                return result
 
-        return transport(response)
+            return transport(response)
 
-    monkeypatch.setattr(httpx, "MockTransport", add_reset_header)
-    check, report, _ = await exercise(monkeypatch, full=True, key_reset=body_reset)
-    assert check.status == expected, check.summary
-    serialized = report.model_dump_json()
-    assert f'"{body_reset}"' not in serialized
-    assert "Limit resets at:" not in serialized
+        monkeypatch.setattr(httpx, "MockTransport", add_reset_header)
+        check, report, _ = await exercise(monkeypatch, full=True, key_reset=body_reset)
+        assert check.status == expected, check.summary
+        serialized = report.model_dump_json()
+        assert f'"{body_reset}"' not in serialized
+        assert "Limit resets at:" not in serialized
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -852,12 +944,15 @@ async def test_key_rejection_reset_header_matches_body(monkeypatch, body_reset, 
     ("now", "inconclusive"),
     ("2026-02-31 00:00:00 UTC", "inconclusive"),
 ])
-async def test_key_policy_early_rejection_needs_valid_body_reset(monkeypatch, reset, expected):
-    check, _, _ = await exercise(monkeypatch, behavior="early", full=True, key_reset=reset)
-    summary = check.metrics["gateway_policy"]
-    assert summary["users"][0]["admitted"] == 1
-    assert summary["users"][0]["rejected"] == 4
-    assert check.status == expected, check.summary
-    if expected == "inconclusive":
-        assert summary["qualification"] == "unverified"
-        assert "does not identify" in check.summary
+def test_key_policy_early_rejection_needs_valid_body_reset(monkeypatch, reset, expected):
+    async def scenario():
+        check, _, _ = await exercise(monkeypatch, behavior="early", full=True, key_reset=reset)
+        summary = check.metrics["gateway_policy"]
+        assert summary["users"][0]["admitted"] == 1
+        assert summary["users"][0]["rejected"] == 4
+        assert check.status == expected, check.summary
+        if expected == "inconclusive":
+            assert summary["qualification"] == "unverified"
+            assert "does not identify" in check.summary
+
+    run_virtual(monkeypatch, scenario())

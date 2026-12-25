@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 from tests.test_run_limits_phase6_ui import Markup, rendered_form
 
 
@@ -115,7 +117,7 @@ assertValues();
 validateRunForm=()=>true;validateSetupChecks=()=>{};revealSetupStep=step=>state.setupStep=step;
 for(const step of [2,3,1]){navigateSetup(step);assert.equal(state.setupStep,step);renderNew();assertValues();}
 const saved=readForm(false).config;
-api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body),migration_notes:[]};};
+api=async(path,options)=>{assert.equal(path,'/api/config/draft');return {config:JSON.parse(options.body)};};
 state.detail={report:{manifest:{config:saved}},baseline_id:null};await rerun();renderNew();assertValues();
 state.config=structuredClone(bootstrap.config);state.jsonDraft=state.jsonBase='synced';renderNew();
 toast=()=>{};
@@ -138,6 +140,26 @@ const assertUnset=()=>{
 state.detail={report:{manifest:{config:unset}},baseline_id:null};await rerun();renderNew();assertUnset();
 state.config=structuredClone(bootstrap.config);state.jsonDraft=state.jsonBase='synced';renderNew();
 await importConfig({text:async()=>JSON.stringify(unset)});assertUnset();
+assert.equal(readForm().config.targets[0].starting_gpu_memory,undefined);
+const other={name:'second',url:'http://second/v1',model:'other',starting_gpu_memory:{max_mib:3500,devices:['2']}};
+state.config.targets.push(other);
+form.elements.max_starting_gpu_memory_mib.value='0';
+assert.equal(readForm(true).config.targets[0].starting_gpu_memory.max_mib,0);
+form.elements.gpu_devices.value='0, GPU-abc';
+const guarded=readForm().config;
+assert.equal(JSON.stringify(guarded.targets[0].starting_gpu_memory),JSON.stringify({max_mib:0,devices:['0','GPU-abc']}));
+assert.equal(JSON.stringify(guarded.targets[1]),JSON.stringify(other));
+assert.match(renderReviewScope({config:guarded}),/0 MiB per device before testing · 0, GPU-abc/);
+await importConfig({text:async()=>JSON.stringify(guarded)});
+assert.equal(form.elements.max_starting_gpu_memory_mib.value,'0');
+assert.equal(form.elements.gpu_devices.value,'0, GPU-abc');
+assert.equal(settingDestination('targets.0.starting_gpu_memory.devices.1').name,'gpu_devices');
+assert.equal(settingDestination('targets.1.starting_gpu_memory.max_mib').name,'config_editor');
+form.elements.max_starting_gpu_memory_mib.value='';
+assert.equal(readForm(true).config.targets[0].starting_gpu_memory.max_mib,'');
+form.elements.gpu_devices.value='';
+assert.equal(readForm().config.targets[0].starting_gpu_memory,undefined);
+assert.equal(JSON.stringify(readForm().config.targets[1]),JSON.stringify(other));
 ''')
 
 
@@ -228,3 +250,35 @@ for(const [path,name,step] of paths){
  assert.equal(input.focused,true,path);assert.equal(field.scrolled,true,path);
 }
 ''')
+
+
+@pytest.mark.realtime(reason="exercises model discovery via the browser setup module in Node")
+def test_connect_with_starting_gpu_limit_discovers_models_without_inference():
+    from tests.test_ux_setup import run_browser_logic
+
+    run_browser_logic(r"""
+const form={elements:{
+  url:element({value:'http://first/v1',checkValidity(){return true;},setCustomValidity(){}}),
+  model:element({setCustomValidity(){}}),max_starting_gpu_memory_mib:element({value:'0'}),gpu_devices:element({value:'0'})
+}};
+nodes['#new-run-form']=form;
+state.config={targets:[{api_key_env:'API_KEY'}],ca_bundle:'/ca.pem',request_options:{temperature:0}};
+state.jsonDraft=state.jsonBase='synced';
+sessionAPIKey={url:'http://first/v1',key:'tab-key'};
+syncSetupStep=updateBounds=()=>{};
+const calls=[];
+api=async(path,options)=>{
+  calls.push(path);
+  const body=JSON.parse(options.body);
+  assert.equal(body.api_key,'tab-key');assert.equal(body.ca_bundle,'/ca.pem');
+  assert.equal(body.request_options,undefined);assert.equal(body.model,undefined);
+  return {models:['found'],message:'No inference requests were sent.'};
+};
+await testConnection();
+assert.equal(form.elements.model.value,'found');assert.equal(currentDiscovery().status,'unverified');
+state.config.targets.push({starting_gpu_memory:{max_mib:5,devices:['1']}});
+form.elements.gpu_devices.value=form.elements.max_starting_gpu_memory_mib.value='';
+await testConnection();
+assert.equal(currentDiscovery().status,'unverified');
+assert.deepEqual(calls,['/api/targets/models','/api/targets/models']);
+""")

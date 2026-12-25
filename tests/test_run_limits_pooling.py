@@ -239,7 +239,7 @@ def test_ordinary_suites_learn_medium_ranges_from_five_small_runs(monkeypatch, s
     async def repeat():
         results = []
         # Keep all 200 consecutive seeds in two independently checked blocks so
-        # each test fits the CI watchdog, including with asyncio debug enabled.
+        # each test fits the CI watchdog.
         # Matching output allowances now pool the two serving fixtures together.
         for seed in range(seed_start, seed_start + 100):
             observations = {TARGET["name"]: []}
@@ -261,6 +261,9 @@ def test_ordinary_suites_learn_medium_ranges_from_five_small_runs(monkeypatch, s
         assert sum(low <= actual <= high for _, low, high, actual in medium) >= math.ceil(.9 * len(medium)), medium
         assert statistics.median(high / actual for _, _, high, actual in medium) <= 1.6, medium
 
+    # 600 suite runs per test: asyncio debug's traceback on every handle costs
+    # about 40% of the time. Other tests keep its cross-thread loop checks.
+    monkeypatch.delenv("PYTHONASYNCIODEBUG")
     run_virtual(monkeypatch, repeat())
 
 

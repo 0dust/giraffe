@@ -1,0 +1,30 @@
+{
+  "name": "giraffe",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "postCreateCommand": "uv sync --frozen --extra dev --extra hf-tokenizer --extra sglang-tracing",
+  "containerEnv": {
+    "UV_PROJECT_ENVIRONMENT": "${containerWorkspaceFolder}/.venv"
+  },
+  "forwardPorts": [8765],
+  "runArgs": ["--add-host=host.docker.internal:host-gateway"],
+  "initializeCommand": "mkdir -p \"$HOME/.claude\"",
+  "mounts": [
+    "type=bind,source=${localEnv:HOME}/.claude,target=/root/.claude"
+  ],
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "python.defaultInterpreterPath": "${containerWorkspaceFolder}/.venv/bin/python",
+        "python.terminal.activateEnvironment": true,
+        "terminal.integrated.defaultProfile.linux": "bash"
+      },
+      "extensions": [
+        "ms-python.python",
+        "ms-python.vscode-pylance"
+      ]
+    }
+  }
+}

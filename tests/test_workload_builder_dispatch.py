@@ -15,6 +15,7 @@ class SessionCaptureRun(CaptureRun):
         self.start = time.monotonic()
         self.deadline = self.start + 60
         self.reason = None
+        self.session_stop_codes = {}
 
     async def request(self, target, client, request, *, finalize_record=None):
         self.requests.append(request.model_copy(deep=True))

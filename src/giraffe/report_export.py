@@ -15,11 +15,11 @@ import argparse
 import base64
 import contextlib
 import gzip
+import hashlib
 import html
 import io
 import json
 import re
-import shlex
 from copy import deepcopy
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -31,17 +31,18 @@ from pydantic import ValidationError
 from giraffe import __version__, run_wire, states
 from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
 from giraffe.conditions import REQUEST_STATUS_ALIASES, REQUEST_STATUS_FILTERS, ConditionRequestIndex
-from giraffe.handoff import heredoc_delimiter
+from giraffe import handoff
 from giraffe.models import CATALOGUE_NAMES, RunConfig, RunReport
 from giraffe.report_html import HTML_RUN_ID_META
 from giraffe.reporting import check_timing_violation_ids, reproduction_export
-from giraffe.summary_model import run_headline
+from giraffe.summary_model import headline_detail, run_headline
+from giraffe.summary_text import check_status_label, comparison_verdict_label
 
 STATIC = Path(__file__).with_name("static")
 CSP = ("default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; "
        "script-src 'unsafe-inline' data:")
 # Marks a report.html written by this exporter, with the report.json it was rendered from.
-EXPORT_FORMAT = "2"
+EXPORT_FORMAT = "3"
 # Inline answers show at most three requests per check; embed a margin above it.
 FINDING_RECORDS_PER_CHECK = 10
 # Window selections embedded per target; the old report's window catalog showed the same 50.
@@ -64,8 +65,10 @@ def display_path(path: Path | str) -> str:
     try:
         relative = path.relative_to(Path.home().resolve())
     except ValueError:
-        return shlex.quote(str(path))
-    return "~" if not relative.parts else "~/" + shlex.quote(relative.as_posix())
+        return handoff.shell_word(str(path))
+    if handoff.POWERSHELL:
+        return "$HOME" if not relative.parts else f"(Join-Path -Path $HOME -ChildPath {handoff.powershell_literal(str(relative))})"
+    return "~" if not relative.parts else "~/" + handoff.shell_word(relative.as_posix())
 
 
 @lru_cache(maxsize=1)
@@ -82,6 +85,18 @@ def _assets() -> tuple[str, str, str]:
     modules = tuple("data:text/javascript;base64," + base64.b64encode(
         (STATIC / name).read_bytes()).decode("ascii") for name in ("run-view.mjs", "report-view.mjs"))
     return css, *modules
+
+
+@lru_cache(maxsize=1)
+def _renderer_version() -> str:
+    """Identify the UI assets and derived measurements embedded in a cached report."""
+    from giraffe.performance import PERFORMANCE_SCHEMA
+
+    digest = hashlib.sha256(f"performance:{PERFORMANCE_SCHEMA}\0".encode("ascii"))
+    for asset in _assets():
+        digest.update(asset.encode("utf-8"))
+        digest.update(b"\0")
+    return f"{EXPORT_FORMAT}-{digest.hexdigest()}"
 
 
 def performance_selections(report: RunReport) -> dict:
@@ -195,7 +210,7 @@ def _parse(arguments: list[str], mode: str, restart_target: str | None) -> argpa
 def _configured(arguments: list[str], mode: str, restart_target: str | None, *, saved: dict | None = None) -> RunConfig:
     from giraffe.cli_parser import configuration
 
-    # Migration notes are for an interactive run, not for building a command.
+    # Messages are for an interactive run, not for building a command.
     with contextlib.redirect_stderr(io.StringIO()):
         return configuration(_parse(arguments, mode, restart_target), saved=saved)
 
@@ -302,13 +317,13 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
     `from` reruns the saved folder (`giraffe run --from DIR`), or for a named
     report file that file (`--from FILE`, `source_kind` "file"). `portable` is a
     self-contained command: flags when they rebuild the exact configuration,
-    otherwise the configuration as a quoted here-document (`--config -`).
+    otherwise the configuration embedded in a native shell command.
     `needs_settings` names, per catalog check, why `--from` cannot add it.
     """
     saved = report.manifest.get("config") or {}
     restart_target = saved.get("restart_target")
     mode = "cold-start" if restart_target else "normal"
-    program = f"giraffe cold-start --restart={shlex.quote(restart_target)}" if restart_target else "giraffe run"
+    program = handoff.run_program(restart_target)
     source = report_file or directory
     result: dict[str, Any] = {"mode": mode, "checks": list(saved.get("checks") or []),
                               "run_dir_shell": display_path(directory), "run_dir_name": source.name,
@@ -325,14 +340,19 @@ def next_run(report: RunReport, directory: Path, catalog: list[str], *, report_f
     result["needs_settings"] = _check_blockers(saved, list(config.checks), catalog, mode, restart_target, source)
     flags = flags_command(config, mode=mode, restart_target=restart_target)
     if flags is not None:
-        result["portable"] = {"kind": "flags", "command": program + " " + shlex.join(flags)}
+        result["portable"] = {"kind": "flags", "command": program + " " + " ".join(map(handoff.shell_word, flags))}
         return result
     values = config.model_dump(mode="json")
     if restart_target:
         values["restart_target"] = restart_target
+    if handoff.POWERSHELL:
+        before, after = handoff.powershell_config_script(json.dumps(values, ensure_ascii=False, indent=2))
+        result["portable"] = {"kind": "powershell-config", "before": before, "after": after,
+                              "command": f"{program} --config $giraffeConfig --output-format json"}
+        return result
     text = json.dumps(values, indent=2)
     result["portable"] = {"kind": "config", "command": f"{program} --config - --output-format json",
-                          "delimiter": heredoc_delimiter("CONFIG", text), "config": values}
+                          "delimiter": handoff.heredoc_delimiter("CONFIG", text), "config": values}
     return result
 
 
@@ -370,7 +390,7 @@ def export_payload(report: RunReport, directory: Path, *, source_sha256: str, ge
     by_id = {record.id: record for record in report.requests}
     catalog = check_catalog(report)
     return {"schema": 2, "detail": detail, "performance": performance_selections(report),
-            "requests": {rid: by_id[rid].model_dump(mode="json") for rid in embedded_request_ids(report)},
+            "requests": {rid: run_wire.public_request_record(by_id[rid]) for rid in embedded_request_ids(report)},
             "conditions": condition_pages(report, detail), "catalog": catalog,
             "next_run": next_run(report, directory, [check["id"] for check in catalog["checks"]], report_file=named),
             "reproduction": reproduction_export(report),
@@ -399,18 +419,37 @@ def unpacked_payload(value: dict) -> dict:
 def page_source(head: str) -> dict | None:
     """The report.json a saved page was rendered from, read from the start of the page."""
     match = _SOURCE_META.search(head)
-    if match is None or match.group(1) != EXPORT_FORMAT:
+    if match is None or match.group(1) != _renderer_version():
         return None
     return {"report_sha256": match.group(2), "run_dir": html.unescape(match.group(3))}
 
 
-def _noscript(report: RunReport, report_file: str) -> str:
+def _noscript(report: RunReport, report_file: str, comparison: dict) -> str:
     """Without JavaScript: the run page's headline (``mainFinding``, as the CLI summary words it), models and run."""
     models = ", ".join(str(t.get("model", "")) for t in (report.manifest.get("config") or {}).get("targets", []))
+    evidence = ""
+    status = comparison["comparison_status"]
+    if status != "absent":
+        current = check_status_label(comparison["current_acceptance"])
+        previous = comparison["reference"].get("acceptance")
+        reference = check_status_label(previous) if previous else "Not recorded"
+        evidence = (f'<h2>Baseline comparison: {comparison_verdict_label(status)}</h2>'
+                    f'<p>Current acceptance: {html.escape(current)} · Reference acceptance: {html.escape(reference)}</p>')
+        if status == "inconclusive":
+            evidence += f'<p>{html.escape(comparison["reason"])}</p>'
+    detail = headline_detail(report)  # check names only: the payload, not this fallback, carries report text
     return (f'<noscript><main class="export-noscript"><h1>{html.escape(run_headline(report))}</h1>'
-            f'<p>{html.escape(models)} · run {html.escape(report.run_id)}</p>'
+            + (f'<p>{html.escape(detail)}</p>' if detail else '') +
+            f'<p>{html.escape(models)} · run {html.escape(report.run_id)}</p>{evidence}'
             f'<p>Enable JavaScript to read this report. The complete record is in {html.escape(report_file)} '
             'next to this file.</p></main></noscript>')
+
+
+def _page_title(report: RunReport) -> str:
+    """The tab title before the page script runs; the script sets the same from the page headline."""
+    models = ", ".join(dict.fromkeys(str(t.get("model")) for t in (report.manifest.get("config") or {}).get("targets", [])
+                                     if isinstance(t, dict) and t.get("model")))
+    return " · ".join(filter(None, [run_headline(report), models, "Giraffe"]))
 
 
 def render_report_html(report: RunReport, directory: Path, *, source_sha256: str, generated_at: str | None = None,
@@ -421,17 +460,18 @@ def render_report_html(report: RunReport, directory: Path, *, source_sha256: str
                              report_path=report_path)
     imports = script_json({"imports": {"giraffe:run-view": run_view, "giraffe:report-view": report_view}})
     source = payload["meta"]["source"]
+    fallback = _noscript(report, payload["meta"]["report_file"], payload["detail"]["report"]["comparison_summary"])
     return ("<!doctype html>\n<html lang=\"en\" data-theme=\"dark\" class=\"exported-report\"><head><meta charset=\"utf-8\">"
-            f'<meta name="giraffe-export" content="{EXPORT_FORMAT}" data-report-sha256="{source["report_sha256"]}" '
+            f'<meta name="giraffe-export" content="{_renderer_version()}" data-report-sha256="{source["report_sha256"]}" '
             f'data-run-dir="{html.escape(source["run_dir"], quote=True)}">'
             f'<meta name="{HTML_RUN_ID_META}" content="{html.escape(report.run_id, quote=True)}">'
             f'<meta http-equiv="Content-Security-Policy" content="{html.escape(CSP, quote=True)}">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             '<meta name="color-scheme" content="dark">'
-            "<title>Giraffe run report</title>"
+            f"<title>{html.escape(_page_title(report))}</title>"
             f"<style>{css}</style>"
             f'<script type="importmap">{imports}</script>'
             f'<script type="application/json" id="giraffe-report">{script_json(packed_payload(payload))}</script>'
             "<script type=\"module\">import {mountReport, readPayload} from 'giraffe:report-view';"
             "mountReport(await readPayload(document.getElementById('giraffe-report').textContent));</script>"
-            f"</head><body>{_noscript(report, payload['meta']['report_file'])}</body></html>\n")
+            f"</head><body>{fallback}</body></html>\n")

@@ -6,16 +6,18 @@ Section lines carry a depth (0 is the section's own level) and each renderer ind
 from __future__ import annotations
 
 import re
-import shlex
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 from . import states
 from .conditions import condition_display_name, condition_for
-from .display_format import elapsed
+from .display_format import elapsed, memory_size, number
+from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
+from .reporting import PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
 
 if TYPE_CHECKING:  # annotations only
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
@@ -58,6 +60,161 @@ def optional_title(summary: RunSummary, target: str) -> str:
 
 def telemetry_title(summary: RunSummary, target: str) -> str:
     return titled("Serving telemetry", target if summary.multi else "")
+
+
+def placement_title(summary: RunSummary, target: str) -> str:
+    return titled("Model placement", target if summary.multi else "")
+
+
+def load_workloads_title(summary: RunSummary, target: str) -> str:
+    return titled("Load test workloads", target if summary.multi else "")
+
+
+def key_result_items(line: dict) -> list[str]:
+    """Each ``name value`` part of a ``load_test`` key result."""
+    return [" ".join(filter(None, (item["name"], item["value_text"]))) for item in line["items"]]
+
+
+def key_result_text(line: dict) -> str:
+    """``Label: name value · name value``, the words of ``load_test`` key results (the UI emphasises each value)."""
+    return f"{line['label']}: " + " · ".join(key_result_items(line))
+
+
+def load_workload_lines(workloads: list[dict]) -> list[SectionLine]:
+    """Each workload's setup name and verdict, then its key results one level in.
+
+    With one workload its finding is the check's own, already on the check row, so only the verdict is repeated."""
+    lines: list[SectionLine] = []
+    for workload in workloads:
+        head = f"{workload['title']}: {check_status_label(workload['status'])}"
+        if len(workloads) > 1:
+            head += f" · {workload['reason']}"
+        lines.append((0, head))
+        lines.extend((1, key_result_text(line)) for line in workload["key_results"])
+    return lines
+
+
+MEMORY_MEASURES = {"total_allocation": "Total allocation", "gpu_allocation": "GPU memory (VRAM)", "weights": "Weights",
+                   "context_cache": "Context cache", "compute_buffers": "Compute buffers",
+                   "weight_load_delta": "Weight load memory", "kv_cache_pool": "KV cache pool"}
+
+
+def _placement_time(value: Any) -> str:
+    try:
+        return datetime.fromisoformat(value).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError):
+        return ""
+
+
+def placement_text(record: dict | None) -> str:
+    """Label and provenance, worded as ``placementText`` in run-view.mjs."""
+    if not isinstance(record, dict):
+        return "Unavailable · Not recorded."
+    placement, share = record.get("placement"), record.get("gpu_share")
+    if record.get("state") == "partial":
+        label = f"Memory only · {record.get('reason') or 'Not recorded.'}"
+    elif record.get("state") != "observed" or placement not in {"cpu", "gpu", "mixed"}:
+        label = f"Unavailable · {record.get('reason') or 'Not recorded.'}"
+    elif placement == "mixed" and isinstance(share, (int, float)):
+        cpu = int((1 - share) * 100 + 0.5)
+        label = f"Mixed · {cpu}% CPU / {100 - cpu}% GPU" + (" of weights" if record.get("share_basis") == "weights" else "")
+    else:
+        label = placement.upper() if placement != "mixed" else "Mixed"
+    return titled(label, record.get("source") or "", _placement_time(record.get("collected_at")))
+
+
+def memory_label(row: dict) -> str:
+    label = MEMORY_MEASURES.get(row.get("measure"), str(row.get("measure")))
+    return f"{label} ({row['device']})" if row.get("device") else label
+
+
+def placement_memory(record: dict | None) -> str:
+    rows = record.get("memory") if isinstance(record, dict) else None
+    return " · ".join(f"{memory_label(row)} {memory_size(row['bytes'])}" for row in rows or []
+                      if isinstance(row, dict) and isinstance(row.get("bytes"), int))
+
+
+def _signed_size(value: int) -> str:
+    return ("+" if value >= 0 else "-") + memory_size(abs(value))
+
+
+def placement_comparison_lines(placement: dict | None) -> list[str]:
+    """Both sides and comparable memory differences, worded as ``renderPlacementComparison``."""
+    if not placement:
+        return []
+    lines = [f"Baseline model placement: {placement_text(placement.get('baseline'))}",
+             f"Current model placement: {placement_text(placement.get('current'))}"]
+    lines.extend(f"{memory_label(row)}: {memory_size(row['baseline'])} → {memory_size(row['current'])} "
+                 f"({_signed_size(row['difference'])})" for row in placement.get("memory") or [])
+    if placement.get("memory_note"):
+        lines.append(placement["memory_note"])
+    return lines
+
+
+HOST_MEMORY_LABELS = {"ram": "Host RAM used", "swap": "Host swap used"}
+HOST_MEMORY_SOURCES = {"giraffe-local-sampler": "Giraffe's local sampler", "node_exporter": "node_exporter"}
+
+
+def _host_memory_side(row: dict | None, recorded: dict | None) -> str:
+    if row:
+        start, peak = row["start_used_bytes"], row["peak_used_bytes"]
+        value = f"{memory_size(start)} → {memory_size(peak)} of {memory_size(row['peak_total_bytes'])} ({_signed_size(peak - start)})"
+    else:
+        value = "not measured"
+    counts = row or recorded or {}
+    samples, attempted = counts.get("samples"), counts.get("attempted")
+    if type(samples) is not int:
+        return value
+    incomplete = type(attempted) is int and samples != attempted
+    count = f"{number(samples)} of {number(attempted)}" if incomplete else number(samples)
+    plural = "" if (attempted if incomplete else samples) == 1 else "s"
+    return f"{value}, {count} reading{plural}"
+
+
+def _host_memory_source(record: dict | None) -> str | None:
+    if not isinstance(record, dict) or not any(isinstance(record.get(metric), dict) and "peak_used_bytes" in record[metric]
+                                               for metric in HOST_MEMORY_LABELS):
+        return None
+    host, window = record.get("host") or {}, record.get("window") or {}
+    label = host.get("label") or "unknown host"
+    if host.get("os"):
+        label += f" ({host['os']})"
+    interval = window.get("interval_seconds")
+    every = f", every {number(interval, 1)} s" if isinstance(interval, (int, float)) else ""
+    overlapped = "; targets overlapped" if window.get("overlapping_targets") else ""
+    return (f"measured on {label} by {HOST_MEMORY_SOURCES.get(record.get('source'), record.get('source'))}; "
+            f"window: {window.get('definition') or 'not recorded'}{every}{overlapped}.")
+
+
+def host_memory_comparison_lines(comparison: dict | None) -> list[str]:
+    """Host RAM and swap, start → peak on each side, worded as ``renderHostMemoryComparison``."""
+    if not comparison:
+        return []
+    rows = comparison.get("metrics") or {}
+    reasons = {(rows.get(metric) or {}).get("reason") for metric in HOST_MEMORY_LABELS}
+    lines = []
+    has_readings = False
+    for metric, label in HOST_MEMORY_LABELS.items():
+        row = rows.get(metric) or {}
+        recorded = [(comparison.get(side) or {}).get(metric) for side in ("baseline", "current")]
+        old, new = row.get("baseline"), row.get("current")
+        has_readings |= bool(old or new or any((side or {}).get("attempted") for side in recorded))
+        reason = row.get("reason") or "not recorded"
+        result = (f"peak difference {_signed_size(row['difference_bytes'])}" if row.get("difference_bytes") is not None
+                  else f"comparison unavailable: {reason[:1].lower()}{reason[1:]}")
+        lines.append(f"{label} (host-wide, start → peak): baseline {_host_memory_side(old, recorded[0])}, "
+                     f"current {_host_memory_side(new, recorded[1])}; {result}")
+        if row.get("note"):
+            lines.append(row["note"])
+    if not has_readings and len(reasons) == 1 and (reason := reasons.pop()):
+        return [f"Host memory comparison unavailable: {reason[:1].lower()}{reason[1:].rstrip('.')}."]
+
+    sources = [_host_memory_source(comparison.get(side)) for side in ("baseline", "current")]
+    if sources[0] and sources[0] == sources[1]:
+        lines.append(sources[0][:1].upper() + sources[0][1:])
+    else:
+        lines.extend(f"{side}: {source}" for side, source in zip(("Baseline", "Current"), sources) if source)
+    return lines
 
 
 def performance_title(summary: RunSummary, block: PerformanceBlock, *, verbose: bool = False) -> str:
@@ -137,7 +294,7 @@ def report_files(summary: RunSummary) -> list[tuple[str, str]]:
     elif summary.json_path or summary.directory:
         reopen = (summary.directory if summary.directory and summary.json_path in {None, summary.directory / "report.json"}
                   else summary.json_path)
-        files.append(("HTML", f"giraffe report {shlex.quote(str(reopen.resolve()))} --html"))
+        files.append(("HTML", f"giraffe report {shell_word(str(reopen.resolve()))} --html"))
     return files
 
 
@@ -190,7 +347,7 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
 
 
 def extra_section(summary: RunSummary, section: ExtraSection, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
-    """Title and depth-tagged lines of a gateway, multi-user or baseline section.
+    """Title and depth-tagged lines of an additional report section.
 
     ``detail=False`` leaves out multi-user per-conversation, per-turn and per-request listings (Markdown)."""
     if section.kind == "baseline":
@@ -198,6 +355,21 @@ def extra_section(summary: RunSummary, section: ExtraSection, *, detail: bool = 
     if section.kind == "multi_user":
         return _multi_user(section.data, section.target if summary.multi else "", detail=detail)
     return _SECTIONS[section.kind](section.data, section.target if summary.multi else "")
+
+
+def _response_warnings(data: dict, _target: str) -> tuple[str, list[SectionLine]]:
+    count = data["count"]
+    endings = [label for code, label in (("repeated_tail", "repeated text"),
+                                         ("excessive_whitespace", "excessive whitespace"))
+               if code in data["observed"]]
+    title = titled("Response warnings", f"{count} request{'s' if count != 1 else ''}")
+    subject = "The reply" if count == 1 else "Replies"
+    ending = ", ".join(endings) + " or both" if count > 1 and len(endings) > 1 else " and ".join(endings)
+    return title, [
+        (0, f"{subject} ended with {ending}. Reported tokens still count toward throughput. "
+            "These warnings do not affect scores."),
+        (0, "Select “Show flagged requests” in the report or look for response_warnings in report.json."),
+    ]
 
 
 def _gateway_policy(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
@@ -221,6 +393,46 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
                  f" · {case['status']} · HTTP {case['http_status'] or 'not observed'} · {case['reason']}")
              for case in policy.get("cases", [])]
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
+
+
+def _prefill_rate(value: float) -> str:
+    rendered = f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
+    return f"{rendered} tok/s"
+
+
+def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
+    title = titled("Prompt processing speed", target)
+    if notice := data.get("notice"):
+        return title, [(0, notice)]
+    lines: list[SectionLine] = []
+    for entry in data["lengths"]:
+        length = entry["requested_input_tokens"]
+        for condition, row in entry["conditions"].items():
+            scope = f"{row['label']} · {length:,} tokens"
+            first = f" · first answer {number(row['first_output_median_ms'], 1)} ms" if (
+                row.get("first_output_n") and row.get("first_output_median_ms") is not None) else ""
+            samples = (f"{row['n']} of {row['planned']} samples" if "n" in row and "planned" in row
+                       else "sample counts unavailable")
+            if row["state"] == states.PREFILL_UNAVAILABLE:
+                lines.append((0, f"{scope}: Unavailable · {row['reason'] or 'no qualified sample'}"
+                                 f" · {samples}{first}"))
+            else:
+                rate = f"{_prefill_rate(row['median_tokens_per_second'])} median"
+                counts = (f"input {number(row.get('input_tokens_median'))} tokens "
+                          f"(new {number(row.get('processed_tokens_median'))}"
+                          f" / cached {number(row.get('cached_tokens_median'))})")
+                measurement = f"{rate} · " if condition == "cold" else ""
+                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · llama.cpp timings · per request"))
+                if condition == "cache_hit":
+                    prompt_ms = row.get("prompt_ms_median")
+                    time = f" · prompt time {number(prompt_ms, 1)} ms" if prompt_ms is not None else ""
+                    lines.append((1, f"Engine rate on the repeat: {rate}{time}."))
+            if first and row["first_output_text"]:
+                lines.append((1, row["first_output_text"]))
+            lines.extend((1, note) for note in row["notes"])
+    lines.append((0, "Rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
+                     "Latest-request readings need a verified request match."))
+    return title, lines
 
 
 def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, list[SectionLine]]:
@@ -324,44 +536,76 @@ def comparison_scope(row: dict) -> str:
     return scope
 
 
+def comparison_verdict_label(status: str) -> str:
+    return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
+
+
+def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> list[SectionLine]:
+    """Render the public Prefill rate comparison rows shared by run and compare."""
+    lines: list[SectionLine] = [(0, titled("Matched prompt processing rates", target or ""))]
+    for row in rates:
+        scope = f"{number(row['input_tokens'])} tokens · {number(row['matched'])} of {number(row['planned'])} matched"
+        values = row["tokens_per_second"]
+        if values is None:
+            change = "Comparison unavailable"
+        else:
+            delta = values["delta"]
+            sign = "+" if delta > 0 else ""
+            change = (f"{_prefill_rate(values['baseline'])} → {_prefill_rate(values['current'])} "
+                      f"({sign}{_prefill_rate(delta)})")
+        lines.append((1, f"{scope}: {change}"))
+        for code, count in row["exclusions"].items():
+            lines.append((2, f"{PREFILL_RATE_EXCLUSION_LABELS[code]} ({number(count)})"))
+    return lines
+
+
 def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
-    verdict = {"pass": "No material regression", "fail": "Regression detected",
-               "inconclusive": "Inconclusive"}.get(comparison["comparison_status"], "Inconclusive")
-    lines: list[SectionLine] = [(0, f"{verdict}; current acceptance: {comparison['current_acceptance']}")]
+    verdict = comparison_verdict_label(comparison["comparison_status"])
+    reference_verdict = comparison["reference"].get("acceptance") or "not recorded"
+    lines: list[SectionLine] = [(0, f"{verdict} · current acceptance: {comparison['current_acceptance']} "
+                                   f"· reference acceptance: {reference_verdict}")]
+    if comparison["comparison_status"] == "inconclusive":
+        lines.append((0, comparison["reason"]))
     for row in comparison["rows"]:
         lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
                          f"({row['change']}); {row['verdict']}"))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
     for target in data["targets"]:
-        diff = target.get("configuration_diff")
-        if not diff:
+        if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
+            lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
+        diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
+        if not (diff or placement or host_memory):
             continue
         lines.append((0, titled(target.get("target") or "" if summary.multi else "", "Deployment")))
-        changed = [row["field"] for row in diff.get("fields", []) if row["change"] != "no_observed_change"]
-        intended, launch = diff.get("intended_change"), diff.get("launch_comparison") or {}
-        text = f"Deployment change: {', '.join(changed)}" if changed else "No observed deployment changes."
-        if changed and intended and not diff.get("confounded") and launch.get("status") != "unverified":
-            text += " (one intended change)"
-        lines.append((1, text))
-        if launch.get("status") == "unverified":
-            lines.append((1, "Launch setting comparison unverified."))
-        lines.extend((1, warning) for warning in comparison_warnings(diff))
-        lines.extend((1, setting_change_text(setting)) for setting in launch.get("settings", []))
-        if diff.get("confounded"):
-            lines.append((1, "Confounded: multiple unrelated changes."))
-            if intended:
-                fields = intended if isinstance(intended, list) else [intended]
-                lines.append((1, f"Intended change: {', '.join(fields)}"))
-        if diff.get("unknown_baseline"):
-            lines.append((1, "Baseline deployment configuration was not recorded."))
-        if diff.get("interpretation"):
-            lines.append((1, diff["interpretation"]))
+        if diff:
+            changed = [row["field"] for row in diff.get("fields", []) if row["change"] != "no_observed_change"]
+            intended, launch = diff.get("intended_change"), diff.get("launch_comparison") or {}
+            text = f"Deployment change: {', '.join(changed)}" if changed else "No observed deployment changes."
+            if changed and intended and not diff.get("confounded") and launch.get("status") != "unverified":
+                text += " (one intended change)"
+            lines.append((1, text))
+            if launch.get("status") == "unverified":
+                lines.append((1, "Launch setting comparison unverified."))
+            lines.extend((1, warning) for warning in comparison_warnings(diff))
+            lines.extend((1, setting_change_text(setting)) for setting in launch.get("settings", []))
+            if diff.get("confounded"):
+                lines.append((1, "Confounded: multiple unrelated changes."))
+                if intended:
+                    fields = intended if isinstance(intended, list) else [intended]
+                    lines.append((1, f"Intended change: {', '.join(fields)}"))
+            if diff.get("unknown_baseline"):
+                lines.append((1, "Baseline deployment configuration was not recorded."))
+            if diff.get("interpretation"):
+                lines.append((1, diff["interpretation"]))
+        lines.extend((1, line) for line in placement_comparison_lines(placement))
+        lines.extend((1, line) for line in host_memory_comparison_lines(host_memory))
     return f"Baseline comparison vs {comparison['reference']['name']}", lines
 
 
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
+    "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}

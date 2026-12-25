@@ -215,7 +215,8 @@ def test_markdown_summary_preserves_comparisons_and_escapes_by_context(tmp_path)
     text = path.read_text()
     assert r'| Endpoint response | Passed | \# correctness 0.0% &lt; allowed 100.0% &gt; reference &amp; stable \| \`limit\` |' in text
     assert 'run|one' not in text  # the terminal summary does not show the run id either
-    assert r'Stopped: - partial &lt; &gt; &amp; | \`reason\`' in text
+    # The stop reason sits behind Details on the run page and so out of the default summary; never raw.
+    assert 'partial < >' not in text and 'Stopped:' not in text
     assert f"JSON: {Path('runs/a|b/report.json').resolve()}" in text
 
 
@@ -233,7 +234,7 @@ def test_markdown_summary_escapes_leading_controls(tmp_path, reason, escaped):
 
 @pytest.mark.parametrize("complete", [True, False])
 def test_request_accounting_in_ci_artifacts(tmp_path, complete):
-    from giraffe.reporting import request_count_lines
+    from giraffe.reporting import request_count_summary
 
     source = report()
     target = {"sent": 2, "budget_counted": 2, "budget_counted_unsent": 1, "budget_exempt": 1,
@@ -251,7 +252,7 @@ def test_request_accounting_in_ci_artifacts(tmp_path, complete):
     summary = tmp_path / "summary.md"
     write_summary_md(source, summary, None)
     # Like the terminal, the summary carries the headline count line; the exempt breakdown is a verbose detail.
-    assert request_count_lines(source)[0] in summary.read_text()
+    assert request_count_summary(source) + "\n" in summary.read_text()
     assert "Exempt:" not in summary.read_text()
     assert ("(recovered; may be incomplete)" in summary.read_text()) is not complete
 

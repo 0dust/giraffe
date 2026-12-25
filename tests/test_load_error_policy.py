@@ -56,6 +56,7 @@ async def test_load_overload_errors_do_not_poison_core_checks_or_watchdog(scenar
             error="request deadline exceeded"
             if fault == "timeout"
             else "maximum context length exceeded",
+            error_code="request_deadline" if fault == "timeout" else "context_length_rejected",
         )
 
     spec = runner._spec(
@@ -98,7 +99,7 @@ async def test_load_connection_failures_still_feed_unresponsive_watchdog(scenari
             check_ids=spec.check_ids,
             started_at="now",
             status="failed",
-            error="request failed (ConnectError)",
+            error="request failed (ConnectError)", error_code="request_failed", exception_class="ConnectError",
         )
 
     spec = RequestSpec(fixture_id="load", messages=[], scenario=scenario, check_ids=["load"])
@@ -169,7 +170,7 @@ def test_disconnected_cause_is_kept_in_concise_load_summary():
             check_ids=["access"],
             started_at="now",
             status="failed",
-            error="request failed (ConnectError)",
+            error="request failed (ConnectError)", error_code="request_failed", exception_class="ConnectError",
         )
     ]
     check = next(

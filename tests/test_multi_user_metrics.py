@@ -5,6 +5,7 @@ import pytest
 
 from giraffe.models import MultiUserCriteria, RequestRecord
 from giraffe.multi_user_metrics import summarize
+from tests.reasons import assert_reasons
 
 
 def record(user, *, identity=None, dispatch=0, end=1000, tokens=100, **changes):
@@ -403,6 +404,40 @@ def test_equal_work_fairness_counts_the_slowest_user(counts, expected, ratio):
     assert source == before
 
 
+@pytest.mark.parametrize(
+    ("counts", "min_rate", "status"),
+    [((2, 2), 15, "pass"), ((4, 1), None, "fail"), ((4, 1), 15, "fail")],
+)
+def test_user_and_fairness_criteria_report_reasons_in_summary_order(counts, min_rate, status):
+    from giraffe import runner
+    from giraffe.models import RunConfig, Target
+    from giraffe.multi_user import result
+
+    target = Target(name="service", url="http://service", model="test")
+    state = runner._Run(RunConfig(targets=[target], checks=["multi_user"]), None, None)
+    state.records = fairness_records(counts)
+    source = fairness_observation(state.records)
+    source["settings"]["pass_criteria"]["min_output_tokens_per_second"] = min_rate
+    state.observations[target.name]["multi_user"] = source
+
+    check = result(state, target)
+
+    assert check.status == status
+    if status == "pass":
+        assert check.reasons == []
+        return
+    fairness_reason = ("delivery_fairness_failed", {"ratio": 2.5, "limit": 1.2})
+    if min_rate is None:
+        assert_reasons(check, "delivery_fairness_failed", sentence="Observed delivery fairness failed.",
+                       ratio=2.5, limit=1.2)
+        assert [(item.code, item.params) for item in check.reasons] == [fairness_reason]
+    else:
+        assert_reasons(check, "user_criteria_failed", sentence="1 user measurements failed; user-02 at 2 users:",
+                       failed_user_windows=1, user_id="user-02", population=2)
+        assert "Observed delivery fairness failed." in check.summary
+        assert [(item.code, item.params) for item in check.reasons][1:] == [fairness_reason]
+
+
 @pytest.mark.parametrize("counts", [(2, 2), (4, 1)])
 @pytest.mark.parametrize("server_failure", [False, True])
 def test_preparation_failure_unqualifies_fairness_without_hiding_server_failure(counts, server_failure):
@@ -718,14 +753,14 @@ def test_truncated_conversation_is_partial_but_stateless_cap_is_valid(conversati
         assert user['status'] == 'pass'
 
 
-@pytest.mark.parametrize("status,error", [
-    ("completed", "reasoning exhausted the output budget before an answer"),
-    ("failed", "response contained no useful answer output"),
+@pytest.mark.parametrize("status,error,error_code", [
+    ("completed", "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"),
+    ("failed", "response contained no useful answer output", "no_answer_output"),
 ])
-def test_reasoning_budget_exhaustion_is_excluded_from_user_error_rate(status, error):
+def test_reasoning_budget_exhaustion_is_excluded_from_user_error_rate(status, error, error_code):
     records = [record("user-01", identity="ok"), record(
         "user-01", identity="budget", status=status, valid=False, output="",
-        reasoning="thinking", error=error)]
+        reasoning="thinking", error=error, error_code=error_code)]
     user = row(summarize(observation(records, users=("user-01",)), records))
     criterion = user["criteria"]["max_error_percent"]
     assert criterion["value"] == 0
@@ -790,3 +825,6 @@ def test_measured_multi_user_result_keeps_measurement_and_preparation_warning():
     assert summary["windows"][0]["users"][0]["status"] == "measured"
     assert check.summary.startswith("Per-user delivery measured; no acceptance criteria selected.")
     assert "1 request(s) could not be prepared locally" in check.summary
+    assert_reasons(check, "missing_acceptance_limit",
+                   sentence="Per-user delivery measured; no acceptance criteria selected.")
+    assert [reason.code for reason in check.reasons] == ["missing_acceptance_limit", "not_dispatched"]

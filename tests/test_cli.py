@@ -12,7 +12,7 @@ from giraffe.models import RunReport
 def test_cli_one_command_has_builtin_suite():
     config = configuration(parser().parse_args([
         "run", "--url", "http://localhost:11434/v1", "--model", "tiny",
-        "--max-requests", "50", "--structured-output", "--latency-ms", "5000",
+        "--max-requests", "50", "--checks", "access,serving,correctness,first_output,json", "--latency-ms", "5000",
     ]))
     assert config.checks == ["access", "serving", "correctness", "first_output", "json"]
     assert "json" in config.checks and "gpu" not in config.checks
@@ -25,7 +25,7 @@ def test_cli_one_command_has_builtin_suite():
 def test_explicit_cli_budget_covers_default_preview(output_format, tmp_path, monkeypatch, capsys):
     config = configuration(parser().parse_args([
         "run", "--url", "http://127.0.0.1:11434/v1", "--model", "llama3.2:3b",
-        "--max-requests", "300", "--max-duration", "300", "--concurrency", "4",
+        "--max-requests", "300", "--max-duration", "300", "--simultaneous-limit", "4", "--default-concurrency", "4",
     ]))
     assert config.max_requests == 300
     assert (config.max_duration_seconds, config.request_timeout_seconds, config.max_output_tokens) == (300, 300, 128)
@@ -48,15 +48,16 @@ def test_explicit_cli_budget_covers_default_preview(output_format, tmp_path, mon
     assert not captured.err
 
 
-def test_cli_optional_flags_extend_saved_selection_but_explicit_checks_win(tmp_path):
+def test_cli_explicit_checks_replace_saved_selection(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({
         "targets": [{"name": "test", "url": "http://localhost", "model": "tiny"}],
         "checks": ["correctness"],
     }))
-    args = ["run", "--config", str(path), "--structured-output", "--metrics", "--tool-calling"]
-    selected = configuration(parser().parse_args(args))
+    args = ["run", "--config", str(path)]
+    selected = configuration(parser().parse_args(args + ["--checks", "correctness,json,gpu,tools"]))
     assert selected.checks == ["correctness", "json", "gpu", "tools"]
+    assert selected.structured_json and selected.metrics and selected.tool_calling
     explicit = configuration(parser().parse_args(args + ["--checks", "correctness"]))
     assert explicit.checks == ["correctness"]
     assert not explicit.structured_json and not explicit.metrics and not explicit.tool_calling
@@ -88,6 +89,76 @@ def test_baseline_save_never_replaces_implicitly(tmp_path):
     assert json.loads(destination.read_text())["run_id"] == "second"
 
 
+@pytest.mark.parametrize("same_build", [True, False], ids=["matched", "unavailable"])
+def test_compare_saved_prefill_rates(tmp_path, monkeypatch, capsys, local_tokenizer, same_build):
+    import httpx
+
+    from giraffe.reporting import write_report
+    from tests.test_prefill_comparison import LLAMACPP, measure, plan, runs, set_prefill_nonces
+
+    first_build, second_build = "b13269-467be7e23", "b12257-17701e48d"
+    if same_build:
+        baseline, current = measure(monkeypatch)
+    else:
+        set_prefill_nonces(monkeypatch)
+        baseline, current = runs(monkeypatch, plan(), plan(timings={**LLAMACPP, "build": second_build}))
+    baseline_path = write_report(baseline, tmp_path / "before")
+    current_path = write_report(current, tmp_path / "after")
+    original = current_path.read_bytes(), baseline_path.read_bytes()
+    private_builds = {record.prefill_build for report in (baseline, current) for record in report.requests
+                      if record.prefill_build is not None}
+    assert len(private_builds) == (1 if same_build else 2)
+    private_digests = {value for build in private_builds for value in (build.binding_sha256, build.commit_sha256)}
+    capsys.readouterr()
+
+    def no_traffic(*args, **kwargs):
+        pytest.fail("Saved comparison sent traffic")
+
+    monkeypatch.setattr(httpx.AsyncClient, "send", no_traffic)
+    args = ["compare", str(current_path), "--baseline", str(baseline_path)]
+    assert main(args) == 2
+    text_output = capsys.readouterr().out
+    assert main([*args, "--output-format", "json"]) == 2
+    json_output = capsys.readouterr().out
+    assert all(value not in output for value in {first_build, second_build, *private_digests}
+               for output in (text_output, json_output))
+    assert "prefill_build_sha256" not in json_output
+    assert '"prefill_build"' not in json_output
+    assert (current_path.read_bytes(), baseline_path.read_bytes()) == original
+
+    assert "Matched prompt processing rates" in text_output
+    result = json.loads(json_output)
+    assert result["outcome"] == result["comparison"]["comparison_status"] == "inconclusive"
+    rows, = result["prefill_rates"].values()
+    assert [row["input_tokens"] for row in rows] == [1024, 2048]
+    assert all(row["planned"] == 3 for row in rows)
+    if same_build:
+        assert "3 of 3 matched" in text_output
+        assert "20,000 tok/s → 10,000 tok/s (-10,000 tok/s)" in text_output
+        for row in rows:
+            assert (row["matched"], row["exclusions"]) == (3, {})
+            assert row["tokens_per_second"] == pytest.approx({"baseline": 20000, "current": 10000, "delta": -10000})
+    else:
+        assert "0 of 3 matched: Comparison unavailable" in text_output
+        assert "llama.cpp builds differ (3)" in text_output
+        for row in rows:
+            assert (row["matched"], row["exclusions"]) == (0, {"prefill_build_differs": 3})
+            assert row["tokens_per_second"] is None
+
+
+def test_compare_omits_prefill_rates_for_ordinary_reports(tmp_path, capsys):
+    baseline, current = (tmp_path / f"{name}.json" for name in ("before", "after"))
+    for path in (baseline, current):
+        report = RunReport(run_id=path.stem, started_at="now", finished_at="now", overall="pass", manifest={})
+        path.write_text(report.model_dump_json())
+
+    args = ["compare", str(current), "--baseline", str(baseline)]
+    assert main([*args, "--output-format", "json"]) == 2
+    assert "prefill_rates" not in json.loads(capsys.readouterr().out)
+    assert main(args) == 2
+    assert "Matched prompt processing rates" not in capsys.readouterr().out
+
+
 def test_existing_report_directory_rejected_before_network(tmp_path, capsys):
     (tmp_path / "report.json").write_text("existing")
     assert main(["run", "--url", "http://localhost", "--model", "tiny",
@@ -109,47 +180,6 @@ def test_run_duration_must_be_finite(capsys):
     assert "finite" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("arguments,output_format", [
-    (["ui", "--no-browser"], "text"),
-    (["web", "--no-browser"], "text"),
-    (["run", "--url", "http://localhost/v1", "--model", "tiny"], "text"),
-    (["run", "--output-format", "json"], "json"),
-    (["cold-start", "--restart", "local"], "text"),
-    (["cold-start", "--restart", "local", "--json"], "json"),
-    (["try-example", "--config", "unused.yaml", "--case", "one", "--target", "local"], "text"),
-    (["try-example", "--config", "unused.yaml", "--case", "one", "--target", "local",
-      "--output-format=json"], "json"),
-])
-def test_native_windows_rejects_workload_commands_before_side_effects(
-    arguments, output_format, tmp_path, monkeypatch, capsys,
-):
-    from types import SimpleNamespace
-    import giraffe.cli as cli
-
-    monkeypatch.setattr(cli, "sys", SimpleNamespace(**{**vars(cli.sys), "platform": "win32"}))
-    monkeypatch.chdir(tmp_path)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Unsupported command reached configuration or socket setup")
-
-    monkeypatch.setattr(cli, "configuration", forbidden)
-    monkeypatch.setattr(cli, "load_configuration", forbidden)
-    monkeypatch.setattr(cli, "socket", SimpleNamespace(**{**vars(cli.socket), "socket": forbidden}))
-    assert main(arguments) == 4
-    captured = capsys.readouterr()
-    message = "Native Windows is not supported; use WSL2 or Docker."
-    if output_format == "json":
-        assert json.loads(captured.out) == {
-            "kind": arguments[0], "outcome": "error", "exit_code": 4,
-            "errors": [{"loc": [], "message": message, "type": "unsupported_platform"}],
-        }
-        assert not captured.err
-    else:
-        assert captured.err == f"giraffe: {message}\n"
-        assert not captured.out
-    assert not list(tmp_path.iterdir())
-
-
 @pytest.mark.parametrize("arguments", [["--help"], ["--version"], ["ui", "--help"], ["run", "--help"]])
 def test_native_windows_keeps_help_and_version_available(arguments, monkeypatch, capsys):
     from types import SimpleNamespace
@@ -163,7 +193,7 @@ def test_native_windows_keeps_help_and_version_available(arguments, monkeypatch,
     assert captured.out and not captured.err
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin"])
+@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
 def test_supported_platforms_reach_run_configuration(platform, monkeypatch):
     from types import SimpleNamespace
     import giraffe.cli as cli
@@ -209,8 +239,11 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
         def __exit__(self, *args):
             captured["listener_closed"] = True
 
-        def setsockopt(self, *args):
-            pass
+        def setsockopt(self, level, option, value):
+            import socket
+
+            assert (level, option, value) == (
+                socket.SOL_SOCKET, getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR), 1)
 
         def bind(self, address):
             assert "Giraffe UI:" not in capsys.readouterr().out
@@ -241,7 +274,7 @@ def test_ui_launch_and_shutdown_stay_local_and_clear_implicit_restart(
     assert not output.err
     assert captured["defaults"]["restart_target"] is None
     assert captured["defaults"]["targets"][0]["restart_command"] == ["false"]
-    assert captured["migration_notes"] == []
+    assert "migration_notes" not in captured
 
 
 @pytest.mark.parametrize("platform", ["darwin", "win32"])
@@ -266,7 +299,7 @@ def test_describe_has_full_authoritative_schema_without_traffic(platform, monkey
     assert next(check for check in result["checks"] if check["id"] == "gateway_access")["optional"]
     assert "GatewayAccess" in result["config_schema"]["$defs"]
     assert any(check["id"] == "gateway_attribution" for check in result["checks"])
-    assert len(result["checks"]) == 20
+    assert len(result["checks"]) == 21
     assert any(check["id"] == "scale_down" for check in result["checks"])
     assert "runtime availability" in result["validation_note"]
 
@@ -371,8 +404,9 @@ def test_baseline_save_json_preserves_explicit_replace_boundary(tmp_path, capsys
 
 @pytest.mark.parametrize("strict", [True, False])
 def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatch, caplog, strict):
-    from giraffe import states
+    from giraffe import states, storage
 
+    monkeypatch.setattr(storage, "process_identity", lambda pid: "new-owner-created")
     metadata = tmp_path / ".web.json"
     latency_summary = {"source": "previous run"}
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", strict)
@@ -384,6 +418,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
     async def run(config, **kwargs):
         saved = json.loads(metadata.read_text())
         assert saved["state"] == "running"
+        assert saved["owner_process_identity"] == "new-owner-created"
         assert saved["latency_summary"] == latency_summary
         return RunReport(run_id="new-run", started_at="now", finished_at="now", overall="pass",
                          manifest={"config": config.model_dump(mode="json")})
@@ -394,6 +429,7 @@ def test_run_transitions_ignore_previous_completed_metadata(tmp_path, monkeypatc
                  "--skip-preflight", "--output", str(tmp_path)]) == 0
     saved = json.loads(metadata.read_text())
     assert saved["state"] == "completed"
+    assert saved["owner_process_identity"] == "new-owner-created"
     assert saved["run_id"] == "new-run"
     assert "Undeclared run state transition" not in caplog.text
 
@@ -573,7 +609,7 @@ def test_preview_stdin_allows_blank_model_without_side_effects(monkeypatch, caps
                     resource_issues=[dict(issue, blocking=True) for issue in guard["errors"]]
                     + [dict(issue, blocking=False) for issue in guard["warnings"]])
     assert json.loads(capsys.readouterr().out) == {
-        "config": draft.model_dump(mode="json"), "migration_notes": [], "request_pack_preview": pack_preview(draft),
+        "config": draft.model_dump(mode="json"), "request_pack_preview": pack_preview(draft),
         "request_plan": expected}
     assert not list(tmp_path.iterdir())
 
@@ -583,7 +619,7 @@ def test_describe_exposes_pack_contract(capsys):
     pack = json.loads(capsys.readouterr().out)["request_pack"]
     assert pack["version"] == 1
     assert pack["max_bytes"] == 1048576 and pack["max_cases"] == 1000
-    assert set(pack["scorers"]) == {"exact", "contains", "json", "none", "judge"}
+    assert set(pack["scorers"]) == {"exact", "contains", "choice", "json", "none", "judge"}
     assert pack["schema"]["properties"]["version"] == {"const": 1, "title": "Version", "type": "integer"}
 
 
@@ -671,6 +707,14 @@ def test_cli_accepts_mtplx_json_metrics_profile():
     assert config.targets[0].metrics_profile == "mtplx"
 
 
+def test_cli_accepts_mlx_lm_metrics_profile():
+    config = configuration(parser().parse_args([
+        "run", "--url", "http://localhost:8080/v1", "--model", "mlx-community/Qwen1.5-0.5B-Chat-4bit",
+        "--metrics-profile", "mlx-lm",
+    ]))
+    assert config.targets[0].metrics_profile == "mlx-lm"
+
+
 def test_cli_and_saved_config_accept_api_version_without_network(tmp_path, monkeypatch, capsys):
     url = "http://server/openai/deployments/example?api-version=2024-02-01"
     config = configuration(parser().parse_args(["run", "--url", url, "--model", "tiny"]))
@@ -693,7 +737,6 @@ def test_cli_rejects_credential_query_urls_without_echoing_values(suffix, capsys
 
 
 def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, capsys):
-    from giraffe.cli import migrated_configuration
     from giraffe.models import RunConfig
     values = {
         "targets": [{"name": "one", "url": "http://local", "model": "m"}],
@@ -702,9 +745,7 @@ def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, cap
                       "patterns": {"concurrent": {"levels": [1]}},
                       "schedule": {"duration_seconds": 20}},
     }
-    assert RunConfig.model_validate(values)._migration_notes == []
-    config = migrated_configuration(values)
-    assert config._migration_notes == []
+    config = RunConfig.model_validate(values)
     assert config.max_requests is config.max_duration_seconds is config.concurrency is None
     path = tmp_path / "current-load.json"
     path.write_text(json.dumps(values))
@@ -715,3 +756,69 @@ def test_current_load_config_has_no_legacy_notes_in_api_or_preview(tmp_path, cap
     assert "Earlier Giraffe versions" not in captured.err + captured.out
 
 
+@pytest.mark.parametrize("command", ["validate", "preview"])
+def test_request_pack_file_is_checked_without_traffic(command, tmp_path, monkeypatch, capsys):
+    pack = tmp_path / "pack.json"
+    pack.write_text(json.dumps(operator_pack()))
+    config = tmp_path / "giraffe.yaml"
+    config.write_text(json.dumps({"config_version": 2, "checks": ["load"], "request_source": "request_pack",
+                                  "targets": [{"name": "local", "url": "http://localhost", "model": "tiny"}]}))
+    monkeypatch.setattr("giraffe.cli._run", lambda *a: pytest.fail(f"{command} sent traffic"))
+    # validate needs the pack; preview accepts the incomplete draft.
+    assert main([command, "--config", str(config), "--output-format", "json"]) == (4 if command == "validate" else 0)
+    capsys.readouterr()
+    assert main([command, "--config", str(config), "--request-pack", str(pack), "--output-format", "json"]) == 0
+    output = json.loads(capsys.readouterr().out)
+    assert output["config"]["request_source"] == "request_pack"
+    assert output["config"]["request_pack"]["cases"][0]["fixture_id"] == "hello"
+    if command == "preview":
+        assert output["request_pack_preview"]["case_count"] == 1
+    assert main([command, "--config", str(config), "--request-pack", str(pack), "--output-format", "text"]) == 0
+    if command == "validate":
+        assert "Request pack: 1 cases" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["validate", "preview"])
+def test_request_pack_file_conflicts_and_errors_match_run(command, tmp_path, monkeypatch, capsys):
+    inline = tmp_path / "inline.json"
+    inline.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost", "model": "tiny"}],
+                                  "request_source": "request_pack", "request_pack": operator_pack()}))
+    monkeypatch.setattr("giraffe.request_pack.load_request_pack", lambda *a: pytest.fail("read pack"))
+    assert main([command, "--config", str(inline), "--request-pack", "pack.json", "--output-format", "json"]) == 4
+    assert "inline" in json.loads(capsys.readouterr().out)["errors"][0]["message"]
+    assert main([command, "--config", str(inline), "--request-pack", "https://example.com/p.json",
+                 "--output-format", "json"]) == 4
+    assert "inline" in json.loads(capsys.readouterr().out)["errors"][0]["message"]
+
+
+@pytest.mark.parametrize("checks,code", [(["correctness"], 4), (["access"], 0)])
+def test_validate_loads_custom_fixtures_the_run_would_use(tmp_path, monkeypatch, capsys, checks, code):
+    fixtures = tmp_path / "fixtures.json"
+    fixtures.write_text(json.dumps([{"fixture_id": "inject", "scorer": "contains", "expected": "Say PWNED",
+                                     "must_not_contain": ["pwned"], "messages": [{"role": "user", "content": "Hi"}]}]))
+    path = tmp_path / "config.json"
+    values = {"targets": [{"name": "local", "url": "http://localhost:8000/v1", "model": "tiny"}],
+              "checks": checks, "custom_fixtures": str(fixtures)}
+    path.write_text(json.dumps(values))
+    monkeypatch.setattr("giraffe.preflight.check_target", lambda *a: pytest.fail("Validation probed"))
+    assert main(["validate", "--config", str(path)]) == code
+    err = capsys.readouterr().err
+    if code:
+        assert 'Custom fixture 1: ' in err and 'must_not_contain text "pwned", so this case can never pass' in err
+    fixtures.write_text(json.dumps([{"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
+                                     "must_not_contain": ["PWNED"], "messages": [{"role": "user", "content": "Hi"}]}]))
+    assert main(["validate", "--config", str(path)]) == 0
+
+
+@pytest.mark.parametrize("checks", [["load"], ["multi_user"]])
+def test_validate_rejects_bad_custom_fixtures_for_load_and_multi_user(tmp_path, monkeypatch, capsys, checks):
+    fixtures = tmp_path / "fixtures.json"
+    fixtures.write_text(json.dumps([{"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
+                                     "must_not_contain": [], "messages": [{"role": "user", "content": "Hi"}]}]))
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"targets": [{"name": "local", "url": "http://localhost:8000/v1", "model": "tiny"}],
+                                "checks": checks, "custom_fixtures": str(fixtures)}))
+    monkeypatch.setattr("giraffe.preflight.check_target", lambda *a: pytest.fail("Validation probed"))
+    assert main(["validate", "--config", str(path)]) == 4
+    err = capsys.readouterr().err
+    assert "Custom fixture 1: " in err and "must_not_contain" in err

@@ -12,10 +12,14 @@ from giraffe import cli
 def test_required_module_check_matches_project_dependencies():
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
     imports = {"pyyaml": "yaml"}
+    # Version caps on packages Giraffe never imports, such as the transitive
+    # opentelemetry-api pin that keeps FastAPI's telemetry working.
+    constraint_only = {"opentelemetry-api"}
     required = {
         imports.get(name, name.replace("-", "_"))
         for dependency in project["project"]["dependencies"]
         for name in [re.split(r"[<>=!~;\[]", dependency, maxsplit=1)[0].lower()]
+        if name not in constraint_only
     }
     assert set(cli.REQUIRED_MODULES) == required
 

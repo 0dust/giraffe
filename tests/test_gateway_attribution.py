@@ -232,6 +232,7 @@ async def test_out_of_range_gateway_usage_never_reaches_request_counters(monkeyp
     assert len(run.records) == 2
     for record in run.records:
         assert record.status == "failed" and "gateway evidence limit" in record.error
+        assert record.error_code == "invalid_gateway_usage"
         assert record.cached_prompt_tokens is None and record.reasoning_tokens is None
         assert (record.input_tokens, record.completion_tokens) == ((3, 2) if stream else (None, None))
 
@@ -590,3 +591,21 @@ async def test_observer_transport_echo_is_suppressed_but_shared_logs_remain(monk
     assert "SharedVisible" in caplog.text
     assert secret not in result(run, cfg.targets[0]).model_dump_json()
     assert result(run, cfg.targets[0]).metrics["state"] == "unverified"
+
+
+@pytest.mark.parametrize("source", ["target", "settings"])
+def test_unselected_attribution_is_reported_as_skipped_when_configured(source):
+    from giraffe import runner, workloads
+
+    cfg = config()
+    cfg.checks = ["correctness"]
+    cfg.targets[0].gateway = cfg.targets[0].gateway if source == "target" else None
+    cfg.gateway_attribution = cfg.gateway_attribution if source == "settings" else None
+    run = _Run(cfg, None, None)
+
+    attribution, = workloads.results(run, cfg.targets[0], runner._stats,
+                                     runner._timing_violations, runner._missing_timing)
+    assert attribution.id == "gateway_attribution"
+    assert attribution.status == "skipped"
+    assert not attribution.required
+    assert attribution.evidence_ids == []

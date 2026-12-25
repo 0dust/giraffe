@@ -56,9 +56,9 @@ const check=bootstrap.checks.find(item=>item.id==='load');
 let read=readForm(false).config;
 assert.equal(testSettingsLabel(check,read),'');
 read.load_test.profile.short.input_tokens=1;state.config=read;
-captureFormDraft=()=>{};renderNew=()=>mount();state.migrationNotes=['old'];state.dismissedMigrationNotes=['old'];
+captureFormDraft=()=>{};renderNew=()=>mount();
 await listeners.click({target:{closest:q=>q==='[data-reset-test]'?{dataset:{resetTest:'load'}}:null}});
-read=readForm(false).config;assert.equal(testSettingsLabel(check,read),'');assert.equal(state.migrationNotes.length,0);assert.equal(state.dismissedMigrationNotes.length,0);
+read=readForm(false).config;assert.equal(testSettingsLabel(check,read),'');
 assert.deepEqual(Object.keys(loadSettings(read).workloads.mixed.shares).sort(),Object.keys(bootstrap.load_test.defaults.workloads.mixed.shares).sort());
 ''')
 
@@ -150,35 +150,6 @@ assert.match(effectiveCheckSummary(bootstrap.checks.find(check=>check.id==='load
 ''')
 
 
-def test_applied_sources_replace_notes_but_same_source_validation_merges():
-    browser_logic(r'''
-state.config=structuredClone(config);state.setupStep=3;
-const form={elements:{baseline_id:{value:''},mode:{value:'normal'},restart_target:{value:''}}};nodes['#new-run-form']=form;
-for(const id of ['form-error','start-run','request-plan'])nodes['#'+id]={innerHTML:'',hidden:false};
-captureFormDraft=()=>{};renderNew=()=>{};invalidateModelDiscovery=()=>{};toast=()=>{};renderRequestPreview=()=>{};setActive=()=>{};
-readForm=()=>({config:structuredClone(state.config),mode:'normal'});validateRunForm=()=>true;
-let sent;
-api=async(path,options)=>{
- const source=JSON.parse(options.body);if(path==='/api/runs'){sent=source;return {id:'run'};}
- const normalized=structuredClone(source),notes=source.concurrent_workloads?['A migrated']:[];delete normalized.concurrent_workloads;
- return {config:normalized,migration_notes:notes,request_plan:{rows:[],errors:[]}};
-};
-await applyConfig(JSON.stringify({...config,concurrent_workloads:{samples_per_bucket:7}}));
-assert.match(renderMigrationNotes(),/A migrated/);
-state.dismissedMigrationNotes=['A migrated'];acceptMigrationNotes(['A migrated','A second note']);
-assert.doesNotMatch(renderMigrationNotes(),/A migrated/);assert.match(renderMigrationNotes(),/A second note/);
-state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan:{rows:[],errors:[]}};
-await startRun({preventDefault(){},target:form});assert.deepEqual(sent.migration_notes,['A migrated','A second note']);
-await applyConfig(JSON.stringify(config));assert.equal(renderMigrationNotes(),'');assert.equal(state.dismissedMigrationNotes.length,0);
-state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,plan:{rows:[],errors:[]}};
-await startRun({preventDefault(){},target:form});assert.deepEqual(sent.migration_notes,[]);
-// New run starts a new source lifecycle, preserving the edited configuration.
-state.migrationNotes=['old source'];state.dismissedMigrationNotes=['old source'];
-enterRoute=()=>{};state.config.max_requests=33;await startNewRun();
-assert.equal(state.config.max_requests,33);assert.equal(renderMigrationNotes(),'');assert.equal(state.migrationNotes.length,0);assert.equal(state.dismissedMigrationNotes.length,0);
-''')
-
-
 def test_server_interference_plan_wording_matches_one_point_per_level():
     from giraffe.planning import request_plan
     config=RunConfig(targets=[TARGET],checks=['load'],concurrency=8,load_test={
@@ -189,11 +160,3 @@ def test_server_interference_plan_wording_matches_one_point_per_level():
     assert '3 tests, 6 sending windows; 60 s sending' in row['summary']
     assert plan['load_test']['workloads']['interference']['test_points']==3
     assert plan['configured_load_seconds']==60
-
-
-def test_old_dismissed_draft_retains_notes_as_start_metadata():
-    browser_logic(r'''
-const note='Legacy note accepted before the UI update';
-sessionStorage.setItem('giraffe-draft-v1',JSON.stringify({bootstrap:state.bootstrap.config,config,migrationNotes:[],dismissedMigrationNotes:[note]}));
-restoreDraft();assert.equal(renderMigrationNotes(),'');assert.deepEqual(state.migrationNotes,[note]);
-''')

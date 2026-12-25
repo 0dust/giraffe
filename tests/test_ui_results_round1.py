@@ -1,4 +1,6 @@
 """Round-one regression coverage for actionable findings and safe navigation."""
+import pytest
+
 from tests.test_ux_results import run_render_checks
 
 
@@ -126,3 +128,23 @@ assert.equal((html.match(/Median · No material regression/g)||[]).length,64);as
 runViewState.comparisonFilter='with_warnings';const filtered=renderComparison(value);assert.equal((filtered.match(/data-metric=/g)||[]).length,30);
 assert.equal((html.match(/Why this warning\?/g)||[]).length,30);assert.doesNotMatch(html,/No material worsening detected in these samples\.|Entry \d/);
 """)
+
+
+@pytest.mark.realtime(reason="renders and clicks the report in a Node subprocess")
+def test_clicking_open_check_again_closes_it_and_other_check_switches():
+    run_render_checks(r"""
+(async()=>{
+ const value=report([check('access','fail',{evidence_ids:['one']}),check('correctness','fail',{evidence_ids:['bad']})],{overall:'fail',requests:[{id:'one',target:'local',status:'completed',score:false},{id:'bad',target:'local',status:'completed',score:false}]});detail(value);
+ const open=key=>$(`[data-check="${key}"]`);
+ await listeners.click({target:open('local:access')});
+ assert.equal(runViewState.selectedCheck,'local:access');assert($('.check-detail'));assert.equal(open('local:access').getAttribute('aria-pressed'),'true');
+ await listeners.click({target:open('local:correctness')});
+ assert.equal(runViewState.selectedCheck,'local:correctness');assert($('[data-finding="local:correctness"] .check-detail'));assert.equal($('[data-finding="local:access"] .check-detail'),null);
+ await listeners.click({target:open('local:correctness')});
+ assert.equal(runViewState.selectedCheck,null);assert.equal($('.check-detail'),null);assert.equal(open('local:correctness').getAttribute('aria-pressed'),'false');
+ assert.equal(document.activeElement,open('local:correctness'));
+ await listeners.click({target:$('[data-action="show-failing"]')});assert($('.check-detail'));const shown=runViewState.selectedCheck;
+ await listeners.click({target:open(shown)});
+ assert.equal(runViewState.selectedCheck,null);assert.equal(runViewState.failingRequestsOnly,false);assert.equal($('.check-detail'),null);
+})()
+""", dom=True)

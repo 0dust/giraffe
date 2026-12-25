@@ -2,9 +2,66 @@
 
 from __future__ import annotations
 
+import os
+import re
 import shlex
+import subprocess
 
 from giraffe.models import RunConfig, RunReport
+
+
+POWERSHELL = os.name == "nt"
+
+
+def powershell_literal(value: str) -> str:
+    # PowerShell recognizes typographic apostrophes as string delimiters too.
+    return "'" + re.sub("['‘’‚‛]", lambda m: m[0] * 2, value) + "'"
+
+
+def shell_word(value: str) -> str:
+    """Quote one argument for the shell used by this Giraffe installation."""
+    if not POWERSHELL:
+        return shlex.quote(value)
+    if re.fullmatch(r"[a-zA-Z0-9_./:\\=-]+", value):
+        return value
+    if '"' in value:
+        # Windows PowerShell 5.1 builds a single native command line. Modern
+        # PowerShell passes argv directly unless the caller selected Legacy.
+        legacy = subprocess.list2cmdline([value])
+        return (f"$(if ($PSVersionTable.PSVersion -lt [version]'7.3' -or "
+                f"$PSNativeCommandArgumentPassing -eq 'Legacy') {{ {powershell_literal(legacy)} }} "
+                f"else {{ {powershell_literal(value)} }})")
+    return powershell_literal(value)
+
+
+def run_program(restart_target: str | None) -> str:
+    if restart_target is None:
+        return "giraffe run"
+    if POWERSHELL:
+        return "giraffe cold-start " + shell_word("--restart=" + restart_target)
+    return "giraffe cold-start --restart=" + shell_word(restart_target)
+
+
+def powershell_config_script(config: str, baseline: str | None = None) -> tuple[str, str]:
+    """Surround the invocation with private temp files written as UTF-8 without a BOM.
+
+    JSON escapes embedded newlines, so its data cannot begin a line with the
+    closing here-string delimiter. File IO avoids the native pipe code page
+    changing non-ASCII config or evidence on Windows PowerShell.
+    """
+    files = [("giraffeConfig", config)]
+    if baseline is not None:
+        files.append(("giraffeBaseline", baseline))
+    before = ["& {", "  $ErrorActionPreference = 'Stop'", "  $PSNativeCommandUseErrorActionPreference = $false"]
+    before.extend(f"  ${name} = $null" for name, _ in files)
+    before.append("  try {")
+    for name, payload in files:
+        before.extend([f"    ${name} = [IO.Path]::GetTempFileName()",
+                       f"    [IO.File]::WriteAllText(${name}, @'", payload, "'@)"])
+    after = ["", "  } finally {"]
+    after.extend(f"    if (${name}) {{ [IO.File]::Delete(${name}) }}" for name, _ in files)
+    after.extend(["  }", "}", ""])
+    return "\n".join(before) + "\n    ", "\n".join(after)
 
 
 def heredoc_delimiter(label: str, payload: str) -> str:
@@ -26,13 +83,12 @@ def cli_command(
     restart_target: str | None = None,
     baseline: RunReport | None = None,
 ) -> str:
-    """Return a POSIX shell snippet; generating it creates no files or processes."""
+    """Return a copyable native shell command without creating files or processes."""
     if mode not in {"normal", "cold-start"}:
         raise ValueError("Unsupported run mode")
     if mode == "normal":
         if restart_target is not None or config.restart_target is not None:
             raise ValueError("Restart requires explicit cold-start mode and target")
-        command = "giraffe run"
     else:
         target = next((target for target in config.targets if target.name == restart_target), None)
         if target is None or not target.restart_command:
@@ -41,9 +97,15 @@ def cli_command(
             raise ValueError("Restart target must not contain a NUL character")
         if config.restart_target not in {None, restart_target}:
             raise ValueError("Restart targets must match")
-        command = "giraffe cold-start --restart=" + shlex.quote(target.name)
-    command += " --config - --output-format json"
+    command = run_program(restart_target)
     config_json = config.model_dump_json(indent=2)
+    if POWERSHELL:
+        before, after = powershell_config_script(config_json, baseline.model_dump_json(indent=2) if baseline else None)
+        command += " --config $giraffeConfig --output-format json"
+        if baseline is not None:
+            command += " --baseline $giraffeBaseline"
+        return before + command + after
+    command += " --config - --output-format json"
     config_delimiter = heredoc_delimiter("CONFIG", config_json)
     if baseline is None:
         return f"{command} <<'{config_delimiter}'\n{config_json}\n{config_delimiter}\n"

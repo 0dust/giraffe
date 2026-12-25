@@ -18,10 +18,14 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from . import states
+if TYPE_CHECKING:
+    from .live_progress import LiveProgress
 
-REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken")
+from . import reason_codes as rc, states
+
+REQUIRED_MODULES = ("httpx", "pydantic", "yaml", "jsonschema", "fastapi", "uvicorn", "tiktoken", "rich")
 
 
 def _required_modules_available() -> bool:
@@ -44,8 +48,8 @@ if _required_modules_available():
     from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
-    from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, load_configuration, load_report,
-                                    migrated_configuration, parser, report_file)
+    from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
+                                    load_configuration, load_report, parser, reject_removed_command, report_file)
 else:
     raise SystemExit(states.EXIT_CODE_USAGE)
 
@@ -74,13 +78,13 @@ def _storage_limits(args: argparse.Namespace) -> dict:
     return {name: getattr(args, name) for name in DEFAULT_LIMITS}
 
 
-def _reconcile(path: Path, report: RunReport | None = None, **options) -> None:
+def _reconcile(path: Path, **options) -> None:
     """Commit the metadata the files on disk imply; OSError propagates (exit 4)."""
     if path.is_dir():
         from giraffe.storage import reconcile_run_metadata
 
         try:
-            reconcile_run_metadata(path, report, **options)
+            reconcile_run_metadata(path, **options)
         except OSError as error:
             # One clear line naming the file, whichever render path failed.
             clear = OSError(f"Could not update run metadata {path / '.web.json'}: "
@@ -103,6 +107,13 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
     try:
         report = load_report(path)
+    except ValueError as error:
+        # An existing report.json is a final artifact and is never replaced here, even when
+        # corrupt. With an intact journal kept, name the manual step (recovery given_up).
+        if _corrupt_report_with_journal(path):
+            raise ValueError(f"{error}. Its evidence journal is intact: move report.json aside, then run "
+                             f"giraffe report {path} again to rebuild the report from the journal.") from None
+        raise
     except FileNotFoundError as error:
         # An intact journal outranks summary.json: it is rebuilt into a report (F14).
         from giraffe.storage import is_baseline_path, journal_intact
@@ -116,7 +127,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 except FileNotFoundError:
                     pass
                 else:
-                    _defer(deferred, _reconcile, path, report)
+                    _defer(deferred, _reconcile, path)
                     return report
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
@@ -140,7 +151,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
             alive = run_alive(path, meta)
         if alive:
             raise ValueError("Run may still be running; wait until its writer stops before recovering evidence") from None
-        from giraffe.storage import publish_recovered_report
+        from giraffe.storage import publish_recovered_report, run_folder_lock
 
         try:
             recovered = recover_evidence(path, meta)
@@ -151,23 +162,33 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 report = load_report(path)  # e.g. the web sweep recovered it meanwhile
             except FileNotFoundError:
                 raise error from None
-            _defer(deferred, _reconcile, path, report)
+            _defer(deferred, _reconcile, path)
             return report
         # The single recovery publisher (C1): under the run's lock it backs off when a
         # valid report.json was published (by the web sweep) after the journal read.
-        if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
-            report = load_report(path)
-            _defer(deferred, _reconcile, path, report)
-            return report
-        # Reconciliation removes the superseded summary.json and derives the state and
-        # stop fields from the rebuilt report in one compare-and-set write.
-        _defer(deferred, _reconcile, path, recovered, alive=False)
+        with run_folder_lock(path):
+            if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
+                report = load_report(path)
+                _defer(deferred, _reconcile, path)
+                return report
+            _defer(deferred, _reconcile, path, alive=False, published=True)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         recovered._recovered_now = True
         return recovered
-    _defer(deferred, _reconcile, path, report)
+    _defer(deferred, _reconcile, path)
     return report
+
+
+def _corrupt_report_with_journal(path: Path) -> bool:
+    from giraffe.storage import REPORT_NOT_OWNS, is_baseline_path, journal_intact, report_ownership
+
+    if not path.is_dir() or is_baseline_path(path):
+        return False
+    try:
+        return report_ownership(path) == REPORT_NOT_OWNS and journal_intact(path)
+    except OSError:
+        return False  # the journal is unreadable now
 
 
 def _defer(deferred: list[OSError] | None, function, *args, **kwargs) -> None:
@@ -241,7 +262,8 @@ def _export_failure(result, destination: Path) -> str | None:
 
 
 async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool = False, quiet: bool = False,
-               directory: Path | None = None, preflight_counts: dict[str, int] | None = None) -> RunReport:
+               directory: Path | None = None, preflight_counts: dict[str, int] | None = None,
+               live_progress: LiveProgress | None = None) -> RunReport:
     from giraffe.runner import run_suite, stop_cause_sink
 
     stop = asyncio.Event()
@@ -255,14 +277,26 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
         stop.set()
 
     loop = asyncio.get_running_loop()
-    installed = []
+    handlers = ExitStack()
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             previous = signal.getsignal(sig)
             loop.add_signal_handler(sig, request_stop)
-            installed.append((sig, previous))
-        except (NotImplementedError, RuntimeError):
-            pass
+        except NotImplementedError:
+            if sys.platform != "win32":
+                continue
+            # The Windows event loop has no signal handlers. A console interrupt
+            # must still wake the loop and take the same partial-report path.
+            try:
+                previous = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(request_stop))
+            except ValueError:  # Embedded CLI running outside the main thread.
+                continue
+            handlers.callback(signal.signal, sig, previous)
+        except RuntimeError:  # A Unix loop outside the main thread.
+            continue
+        else:
+            handlers.callback(signal.signal, sig, previous)
+            handlers.callback(loop.remove_signal_handler, sig)
     timeout_warning_counts: dict[str, int] = {}
     timeout_warning_lines: dict[str, str] = {}
     latest_timeout_warnings: dict[str, dict] = {}
@@ -275,7 +309,8 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
             writer.record_stop_cause(cause)
 
     stage_lines = None
-    if not (quiet or json_progress):
+    live = live_progress
+    if live is None and not (quiet or json_progress):
         from .terminal_summary import ProgressLines
 
         stage_lines = ProgressLines(_console(), config, verbose=verbose)
@@ -307,7 +342,10 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                     _progress_print("  Press Ctrl+C to stop; completed results are kept.")
                 timeout_warning_counts[key] = count
             return
-        stage_lines(event)
+        if live is not None:
+            live(event)
+        else:
+            stage_lines(event)
 
     try:
         stop_cause_token = stop_cause_sink.set(record_cause)
@@ -329,13 +367,33 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                 adapter = ScaleDownFileControl(directory)
                 options["on_scale_down_control"] = adapter.bind
         try:
-            report = await run_suite(config, progress=progress, stop_event=stop, **options)
+            with ExitStack() as screen:
+                if live is not None:
+                    from giraffe.runner import record_sink
+
+                    persist_record = record_sink.get()
+
+                    def on_record(record):
+                        persist_record(record)
+                        live.observe_record(record)
+
+                    screen.callback(record_sink.reset, record_sink.set(on_record))
+                    screen.enter_context(live.display(sys.stdin))
+                    screen.enter_context(live.keyboard(sys.stdin))
+                report = await run_suite(config, progress=progress, stop_event=stop, **options)
+                if live is not None:
+                    live.finish(report)
         except asyncio.CancelledError as error:
             report = getattr(error, "giraffe_report", None)
             if report is not None and (counts := known_request_counts(report.observations.get("request_counts"))) is not None:
                 counts["complete"] = False
                 report.observations["request_counts"] = counts
             raise
+        except Exception:
+            if live is None or report is None:
+                raise
+            live.scored = False
+            logger.warning("Live display could not finish. Saving the completed report.", exc_info=True)
     finally:
         if stage_lines is not None:
             stage_lines.close()
@@ -367,9 +425,7 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                             report.warnings.append(f"{writer.dropped_count} evidence records not written to evidence.jsonl")
         finally:
             stop_cause_sink.reset(stop_cause_token)
-            for sig, previous in installed:
-                loop.remove_signal_handler(sig)
-                signal.signal(sig, previous)
+            handlers.close()
     if not quiet and not json_progress:
         from giraffe.timeout_warning import format_timeout_warning
 
@@ -559,16 +615,45 @@ def _main(argv: list[str] | None = None) -> int:
         return states.EXIT_CODE_USAGE
 
     try:
+        reject_removed_command(arguments)
         args = parser().parse_args(arguments)
         if hasattr(args, "output_format"):
             json_output = args.output_format == "json"
         kind = "baseline.save" if args.command == "baseline" else args.command
-        if sys.platform == "win32" and args.command in {"ui", "web", "run", "cold-start", "try-example"}:
-            return failure([{"loc": [], "message": "Native Windows is not supported; use WSL2 or Docker.",
-                             "type": "unsupported_platform"}])
-        if arguments and arguments[0] in {"storage", "cleanup", "keep"}:
-            replacement = {"storage": "list"}.get(arguments[0], arguments[0])
-            print(f"Deprecated: giraffe {arguments[0]}; use giraffe runs {replacement}.", file=sys.stderr)
+        if args.command == "idle-unload":
+            from giraffe.idle_unload import observe
+            from giraffe.measurement_text import idle_unload_lines
+            from giraffe.terminal_summary import Terminal
+
+            result = observe(args.state_file, model=args.model, idle_timeout=args.idle_timeout,
+                             observe_for=args.observe_for, min_release_bytes=args.min_release_bytes)
+            exit_code = states.EXIT_CODES[result["outcome"]]
+            if json_output:
+                emit(result["outcome"], exit_code, result=result)
+            else:
+                print(Terminal(sys.stdout).render(idle_unload_lines(result)))
+            return exit_code
+        if args.command == "score-reply":
+            from giraffe.measurement_text import reply_plan_lines, reply_score_lines
+            from giraffe.reply_scoring import ScoreConfig, score_plan, score_reply
+            from giraffe.terminal_summary import Terminal
+
+            validation_input = load_configuration(args.config, preserve_json_text=True)
+            scoring = ScoreConfig.model_validate(validation_input)
+            if args.preview:
+                plan = score_plan(scoring)
+                if json_output:
+                    emit("preview", 0, request_plan=plan)
+                else:
+                    print(Terminal(sys.stdout).render(reply_plan_lines(plan)))
+                return 0
+            result = asyncio.run(score_reply(scoring))
+            exit_code = 0 if result["status"] == "measured" else states.EXIT_CODES["inconclusive"]
+            if json_output:
+                emit(result["status"], exit_code, report=result)
+            else:
+                print(Terminal(sys.stdout).render(reply_score_lines(result)))
+            return exit_code
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,
@@ -600,7 +685,13 @@ def _main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "validate":
             validation_input = load_configuration(args.config)
-            config = migrated_configuration(validation_input)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
+            config = RunConfig.model_validate(validation_input)
+            from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
+            if custom_fixtures_used(config):
+                # The file run would load: its errors surface here with run's message.
+                load_custom_fixtures(config.custom_fixtures)
             from giraffe.planning import request_plan
             from giraffe.latency import load_observations
 
@@ -609,16 +700,18 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError(plan["errors"][0]["msg"])
             warnings = plan["warnings"]
             if json_output:
-                emit("success", 0, config=config.model_dump(mode="json"), migration_notes=config._migration_notes, warnings=warnings)
+                emit("success", 0, config=config.model_dump(mode="json"), warnings=warnings)
             else:
                 print("Configuration is valid. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
                 print("Checks: " + ", ".join(config.checks))
                 print(f"Maximum requests: {format(config.max_requests, ',') if config.max_requests is not None else 'Not set'}")
+                if config.request_source == "request_pack" and config.request_pack is not None:
+                    print(f"Request pack: {len(config.request_pack.cases)} cases")
                 for warning in warnings:
                     print(f"Warning: {warning}")
                 if args.show_config:
-                    print(config.model_dump_json(indent=2))
+                    print(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False))
             return 0
         if args.command == "preview":
             from giraffe.request_pack import pack_preview
@@ -627,7 +720,9 @@ def _main(argv: list[str] | None = None) -> int:
             from giraffe.open_files import open_file_guard
 
             validation_input = load_configuration(args.config)
-            config = migrated_configuration(validation_input, ConfigDraft)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
+            config = ConfigDraft.model_validate(validation_input)
             preview = pack_preview(config)
             plan = request_plan(config, pack_details=preview,
                                 observations=load_observations(args.runs_dir or Path("runs"), config))
@@ -639,7 +734,7 @@ def _main(argv: list[str] | None = None) -> int:
             plan["warnings"].extend(item["msg"] for item in guard["warnings"])
             if args.output_format == "json":
                 print(json.dumps({"config": config.model_dump(mode="json"),
-                                  "migration_notes": config._migration_notes, "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
+                                  "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
             else:
                 print("Configuration preview. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -676,7 +771,11 @@ def _main(argv: list[str] | None = None) -> int:
                     print(f"{name}: {_disk_size(value) if value else 'disabled'}")
                 for row in result["runs"]:
                     protection = f"; protected: {row['protected_reason']}" if row["protected"] else ""
-                    print(f"  {row['id']}: {_disk_size(row['bytes'])} on disk{protection}")
+                    recovery = row["recovery"]
+                    recovery = ("" if recovery["state"] == states.RECOVERY_NONE else
+                                f"; recovery: {recovery['state']} ({recovery['attempts']}/{recovery['max_attempts']}"
+                                " failed attempts)")
+                    print(f"  {row['id']}: {_disk_size(row['bytes'])} on disk{protection}{recovery}")
             return 0
         if args.command == "cleanup":
             from giraffe.storage import apply_cleanup, cleanup_plan
@@ -717,17 +816,16 @@ def _main(argv: list[str] | None = None) -> int:
         if args.command in {"ui", "web"}:
             if not 1 <= args.port <= 65535:
                 raise ValueError("Port must be between 1 and 65535")
-            defaults, migration_notes = None, []
+            defaults = None
             if args.config:
-                resolved = migrated_configuration(load_configuration(args.config))
-                defaults = resolved.model_dump(mode="json")
-                migration_notes = resolved._migration_notes
+                defaults = RunConfig.model_validate(load_configuration(args.config)).model_dump(mode="json")
                 defaults["restart_target"] = None
             import uvicorn
             from giraffe.web import HTTP_SHUTDOWN_SECONDS, create_app
 
             with socket.socket(socket.AF_INET6 if ":" in args.host else socket.AF_INET, socket.SOCK_STREAM) as listener:
-                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                bind_option = getattr(socket, "SO_EXCLUSIVEADDRUSE", socket.SO_REUSEADDR)
+                listener.setsockopt(socket.SOL_SOCKET, bind_option, 1)
                 try:
                     listener.bind((args.host, args.port))
                     listener.listen(128)
@@ -736,7 +834,7 @@ def _main(argv: list[str] | None = None) -> int:
                         raise ValueError(f"port {args.port} is in use; choose another with --port") from None
                     raise
                 token = secrets.token_urlsafe(32)
-                app = create_app(runs_dir=args.runs_dir, defaults=defaults, migration_notes=migration_notes,
+                app = create_app(runs_dir=args.runs_dir, defaults=defaults,
                                  token=token, host=args.host, port=args.port, allow_restart_command=args.allow_restart_command,
                                  auto_cleanup=_auto_cleanup_policy(args), **_storage_limits(args))
                 try:
@@ -795,13 +893,13 @@ def _main(argv: list[str] | None = None) -> int:
                 elif args.html:
                     print(f"HTML: {html_path.resolve()}")  # written, even if the metadata update fails
                     if not deferred:
-                        _defer(deferred, _reconcile, args.run_dir, report)  # clears its warning (F11)
+                        _defer(deferred, _reconcile, args.run_dir)  # clears its warning (F11)
             # The file actually opened: a run directory's report.json, or the report file given, whatever its name.
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
             if html_path is None and args.run_dir.is_dir():
                 html_path = companion_html(json_path)
             _ci_outputs(report, args, json_path, html_path, directory)
-            _print_result(report, json_path, html_path, {}, directory=directory)
+            _print_result(report, json_path, html_path, {}, directory=directory, verbose=args.verbose)
             if deferred:
                 raise deferred[0]  # exit 4 after every output above was written
             return 0
@@ -830,25 +928,121 @@ def _main(argv: list[str] | None = None) -> int:
                     "workload_selection": report.manifest.get("workload_selection", {})}
             print(json.dumps(value, indent=2, allow_nan=False))
             return 0
-        if args.command == "baseline":
-            from giraffe.reporting import save_baseline_report
-            report = load_report(args.report)
-            source = args.report / "report.json" if args.report.is_dir() else args.report
-            try:
-                save_baseline_report(source, args.destination, replace=args.replace, report=report, portable=True)
-            except FileExistsError:
-                raise ValueError(f"Baseline already exists: {args.destination}; use --replace to overwrite it") from None
+        if args.command == "compare":
+            from giraffe.baselines import resolve_reference
+            from giraffe.reporting import compare_baseline, comparison_summary, comparison_target_for_display
+
+            path, reference = resolve_reference(args.baseline, args.baseline_name, args.runs_dir)
+            current = load_report(args.report)
+            baseline = load_report(path, follow_symlinks=reference is None)
+            if current.observations.get("interrupted") or baseline.observations.get("interrupted"):
+                raise ValueError("Choose two completed runs to compare")
+            if current.run_id == baseline.run_id:
+                raise ValueError("Choose a baseline from a different run")
+            compared = compare_baseline(current, baseline)
+            if reference:
+                compared.baseline.update(saved_baseline_id=reference["id"], saved_baseline_name=reference["name"])
+            summary = comparison_summary(compared)
+            status = summary["comparison_status"]
+            exit_code = states.EXIT_CODES[status]
+            targets = compared.baseline.get("targets", [])
+            host_memory = {target.get("target"): target.get("host_memory") for target in targets}
+            prefill_rates = {target["target"]: rates for target in targets if "prefill_rates" in target
+                             and (rates := comparison_target_for_display(target).get("prefill_rates"))}
             if json_output:
-                emit("success", 0, run_id=report.run_id, destination=str(args.destination.resolve()))
+                details = {"prefill_rates": prefill_rates} if prefill_rates else {}
+                emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory, **details)
             else:
-                print(f"Saved baseline {report.run_id} ({report.overall}): {args.destination.resolve()}")
+                from giraffe.summary_text import host_memory_comparison_lines, prefill_comparison_lines
+                print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
+                print(f"Current ({current.run_id}): {summary['current_acceptance']}")
+                print(f"Comparison: {status}. {summary['reason']}")
+                for name, rates in prefill_rates.items():
+                    for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
+                        print(f"{'  ' * indent}{line}")
+                for name, comparison in host_memory.items():
+                    lines = host_memory_comparison_lines(comparison)
+                    if lines and len(host_memory) > 1:
+                        print(f"{name}:")
+                    for line in lines:
+                        print(f"  {line}" if len(host_memory) > 1 else line)
+            return exit_code
+        if args.command == "recheck":
+            from giraffe.measurement_text import recheck_lines
+            from giraffe.terminal_summary import Terminal
+
+            try:
+                saved = load_report(args.report)
+            except (ValidationError, AttributeError, KeyError, TypeError, OverflowError):
+                raise ValueError(f"{report_file(args.report)} is not a supported run report. Choose an original report.json.") from None
+            try:
+                if args.min_correctness is not None:
+                    from giraffe.answer_evaluation import recheck_correctness
+
+                    result = recheck_correctness(saved, target=args.target, min_correctness=args.min_correctness)
+                else:
+                    from giraffe.first_answer import recheck_first_answer
+
+                    result = recheck_first_answer(saved, target=args.target, first_output_ms=args.first_output_ms)
+            except (ValidationError, AttributeError, KeyError, TypeError, OverflowError):
+                raise ValueError("The saved evidence is invalid for recheck.") from None
+            if json_output:
+                emit("success", 0, **result)
+            else:
+                print(Terminal(sys.stdout).render(recheck_lines(result)))
             return 0
+        if args.command == "experiment":
+            pairs = [(order, a, b) for order, a, b in args.pair]
+            for order, _, _ in pairs:
+                if order not in {"AB", "BA"}:
+                    raise UsageError(f"--pair order must be AB or BA (got {order!r}); give the A report before the B report.")
+            from giraffe.experiments import compare_pairs
+            from giraffe.measurement_text import experiment_lines
+            from giraffe.terminal_summary import Terminal, wrap
+
+            result = compare_pairs(pairs, target=args.target, point_id=args.point)
+            if json_output:
+                emit("success", 0, **result)
+            else:
+                term = Terminal(sys.stdout)
+                lines = []
+                for line in experiment_lines(result):
+                    content = line.lstrip(" ")
+                    indent = line[:len(line) - len(content)]
+                    lines.extend(wrap(content, term.width, indent, indent + "  ") if content else [""])
+                print(term.render(lines))
+            return 0
+        if args.command == "baseline":
+            source = report_file(args.report)
+            if args.name is not None:
+                from giraffe.baselines import save_named_baseline
+
+                saved = save_named_baseline(args.runs_dir, source, args.name, replace=args.replace,
+                                            follow_symlinks=True)
+                if json_output:
+                    emit("success", 0, baseline=saved)
+                else:
+                    print(f"Saved baseline {saved['name']} ({saved['overall']}) in {args.runs_dir}")
+            else:
+                from giraffe.reporting import save_baseline_report
+
+                report = load_report(source)
+                try:
+                    save_baseline_report(source, args.destination, replace=args.replace, report=report, portable=True)
+                except FileExistsError:
+                    raise ValueError(f"Baseline already exists: {args.destination}; use --replace to overwrite it") from None
+                if json_output:
+                    emit("success", 0, run_id=report.run_id, destination=str(args.destination.resolve()))
+                else:
+                    print(f"Saved baseline {report.run_id} ({report.overall}): {args.destination.resolve()}")
+            return 0
+        reference = None
         if args.command == "try-example":
             from giraffe.dataset_import import try_example_config
 
             validation_input = load_configuration(args.config)
             opened = {"the --config file": args.config}
-            config = try_example_config(migrated_configuration(validation_input, ConfigDraft),
+            config = try_example_config(ConfigDraft.model_validate(validation_input),
                                         args.fixture_id, args.target_name)
             baseline = None
         else:
@@ -857,9 +1051,12 @@ def _main(argv: list[str] | None = None) -> int:
             opened: dict[str, Path] = {}
             config = configuration(args, opened=opened)
             baseline = None
-            if args.baseline:
-                opened["the --baseline report"] = baseline_file = report_file(args.baseline)
-                baseline = load_report(baseline_file)
+            if args.baseline is not None or args.baseline_name is not None:
+                from giraffe.baselines import resolve_reference
+
+                baseline_file, reference = resolve_reference(args.baseline, args.baseline_name, args.runs_dir or Path("runs"))
+                opened["the --baseline report"] = baseline_file
+                baseline = load_report(baseline_file, follow_symlinks=reference is None)
         runs_root = getattr(args, "runs_dir", None) or Path("runs")
         directory = args.output or runs_root / datetime.now(timezone.utc).strftime(
             "%Y%m%dT%H%M%S.%fZ"
@@ -879,7 +1076,8 @@ def _main(argv: list[str] | None = None) -> int:
                                           "--save-config": getattr(args, "save_config", None)}, opened):
             raise ValueError(collision)
         if getattr(args, "save_config", None):
-            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n")
+            args.save_config.write_text(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False) + "\n",
+                                        encoding="utf-8")
         from giraffe.storage import check_start
 
         check_start(directory.parent, _storage_limits(args))
@@ -898,12 +1096,8 @@ def _main(argv: list[str] | None = None) -> int:
 
             guard = open_file_guard(config, raise_limit=True)
             if guard["errors"]:
-                message = guard["errors"][0]["msg"]
-                _say(f"giraffe: {message}")
-                _blocked_outputs(config, args, directory, message)
-                if json_output:
-                    emit("blocked", states.EXIT_CODE_BLOCKED, message=message, errors=guard["errors"])
-                return states.EXIT_CODE_BLOCKED
+                return _blocked_before_start(config, args, directory, emit if json_output else None,
+                                             "open_file_limit", guard["errors"][0]["msg"], errors=guard["errors"])
             warnings.extend(item["msg"] for item in guard["warnings"])
             for item in guard["warnings"]:
                 _warn(item["msg"])
@@ -911,11 +1105,8 @@ def _main(argv: list[str] | None = None) -> int:
         try:
             asyncio.run(ensure_tokenizers(config))
         except TokenizerUnavailable as error:
-            _say(f"giraffe: {error}")
-            _blocked_outputs(config, args, directory, str(error))
-            if json_output:
-                emit("blocked", states.EXIT_CODE_BLOCKED, message=str(error))
-            return states.EXIT_CODE_BLOCKED
+            return _blocked_before_start(config, args, directory, emit if json_output else None,
+                                         "tokenizer_unavailable", str(error))
         # Explicit identity probes must not spend or require shared credentials
         # before measuring their own gateway policy and attribution evidence.
         from giraffe.identities import gateway_identities_only
@@ -923,9 +1114,18 @@ def _main(argv: list[str] | None = None) -> int:
         preflight_targets = [target for target in config.targets
                              if not gateway_only or config.restart_target == target.name]
         preflight_counts: dict[str, int] = {}
+        gpu_block = None
         if args.command == "run" and not args.skip_preflight and preflight_targets:
             from giraffe.deployment import preparation_residency
             config._preparation_residency = asyncio.run(preparation_residency(config))
+            # The connection test itself can load a model. Measure the whole suite first
+            # and let the normal report writer persist even a blocked starting state.
+            if any(target.starting_gpu_memory for target in config.targets):
+                from giraffe.starting_gpu_memory import check_starting_gpu_memory, starting_gpu_memory_block
+
+                config._preflight_gpu_memory = asyncio.run(check_starting_gpu_memory(config))
+                gpu_block = starting_gpu_memory_block(config._preflight_gpu_memory)
+
             async def preflight():
                 for target in preflight_targets:
                     try:
@@ -934,28 +1134,28 @@ def _main(argv: list[str] | None = None) -> int:
                     except PreflightError as error:
                         preflight_counts[target.name] = error.inference_requests_sent
                         if error.blocking:
-                            return target.name, str(error).rstrip(". ") + ". Use --skip-preflight to run anyway."
+                            return (target.name, str(error).rstrip(". ") + ". Use --skip-preflight to run anyway.",
+                                    error.server_message)
                         warning = f"preflight for {target.name}: {str(error).rstrip('. ')}; continuing."
                         warnings.append(warning)
                         _warn(warning)
+                        _server_said(error.server_message)
                 return None
 
-            blocked = asyncio.run(preflight())
+            blocked = None if gpu_block else asyncio.run(preflight())
             if blocked:
-                target, message = blocked
-                _say(f"giraffe: preflight failed for {target}: {message}")
-                _blocked_outputs(config, args, directory, message)
-                if json_output:
-                    emit("blocked", states.EXIT_CODE_BLOCKED, target=target, message=message)
-                return states.EXIT_CODE_BLOCKED
-        if args.command == "run" and not args.skip_preflight and "load" in config.checks:
+                target, message, server_message = blocked
+                return _blocked_before_start(config, args, directory, emit if json_output else None,
+                                             "preflight_failed", message, target=target,
+                                             server_message=server_message)
+        if (args.command == "run" and not args.skip_preflight and not gpu_block
+                and {"load", "prefill"}.intersection(config.checks)):
             from giraffe.deployment import probe_context_windows
             windows = asyncio.run(probe_context_windows(config))
             config._preflight_context_windows = windows
             plan = request_plan(config, observations=load_observations(runs_root, config), context_windows=windows)
         planning_warnings = plan["warnings"]
-        for warning in planning_warnings:
-            _warn(warning)
+        _announce_plan_warnings(plan, verbose=getattr(args, "verbose", None))
         warnings = planning_warnings + warnings
         directory.mkdir(parents=True, exist_ok=True)
         started_at = datetime.now(timezone.utc).isoformat()
@@ -964,7 +1164,7 @@ def _main(argv: list[str] | None = None) -> int:
         def save_state(state: str, *, preserve_terminal: bool = False, **details) -> None:
             nonlocal last_saved_state
             from giraffe.reporting import _atomic_write
-            from giraffe.storage import read_run_metadata, run_lock, write_metadata_unless
+            from giraffe.storage import process_identity, read_run_metadata, run_lock, write_metadata_unless
 
             with run_lock(directory):
                 # Strict: an unreadable file raises instead of being replaced (fields lost).
@@ -975,6 +1175,7 @@ def _main(argv: list[str] | None = None) -> int:
                      "invocation_id": invocation_id,
                      **({"latency_summary": saved["latency_summary"]} if "latency_summary" in saved else {}),
                      "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                     "owner_process_identity": process_identity(os.getpid()),
                      **({"heartbeat_at": datetime.now(timezone.utc).isoformat()}
                         if state in states.RUN_OWNED_STATES else {}), **details}, allow_nan=False, separators=(",", ":")) + "\n"
                 if preserve_terminal and not write_metadata_unless(directory, json.loads(contents), lambda current: (
@@ -995,12 +1196,20 @@ def _main(argv: list[str] | None = None) -> int:
         from giraffe.reporting import _retained, compare_baseline, report_write_warning, save_failure_summary, write_report
 
         cancelled = None
+        live = None
 
         async def run_with_partial_report():
-            nonlocal interrupted
+            nonlocal interrupted, live
             cancellation = None
             try:
                 control = {"directory": directory}
+                if (args.command == "run" and not (json_output or args.quiet or args.verbose)
+                        and sys.stderr.isatty() and sys.stdout.isatty()
+                        and os.environ.get("TERM") != "dumb" and not os.environ.get("CI")):
+                    from .live_progress import LiveProgress
+
+                    live = LiveProgress(sys.stderr, config)
+                    control["live_progress"] = live
                 if preflight_counts:
                     control["preflight_counts"] = preflight_counts
                 report = await (_run(config, quiet=True, **control) if getattr(args, "quiet", False) else
@@ -1032,6 +1241,8 @@ def _main(argv: list[str] | None = None) -> int:
                         report.manifest["open_files"] = guard
                     if baseline:
                         report = compare_baseline(report, baseline)
+                        if reference:
+                            report.baseline.update(saved_baseline_id=reference["id"], saved_baseline_name=reference["name"])
                 except (KeyboardInterrupt, asyncio.CancelledError):
                     return finish_interruption(stop_heartbeat)
                 except BaseException as error:
@@ -1094,12 +1305,16 @@ def _main(argv: list[str] | None = None) -> int:
             export_resources()
             if interrupted["requested"]:
                 cancelled = asyncio.CancelledError()
-            from giraffe.storage import automatic_cleanup, update_metadata
+            from giraffe.storage import automatic_cleanup, report_identity, update_metadata
 
             policy = _auto_cleanup_policy(args)
             metadata_saved = True
+            # In the same write as the final state: listings, storage and cleanup trust this
+            # unchanged report.json without parsing it (storage.report_ownership).
+            identity = report_identity(directory / "report.json")
             try:
                 save_state(states.RUN_COMPLETED, run_id=report.run_id, finished_at=report.finished_at, **finished_fields(cause_of(report), report.abort_reason),
+                           **({"report_identity": identity} if identity is not None else {}),
                            **({"error": export_warning, "error_kind": export_warning_kind} if export_warning else {}), resources={
                     "sampled_peak_rss_bytes": dict(sampler.peaks), "sampling": resources["sampling"],
                     "memory_measurement": "measured" if sampler.peaks.get("export") is not None else "unavailable"})
@@ -1172,6 +1387,8 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 _print_result(report, json_path, html_path, resources, directory=directory, verbose=getattr(args, "verbose", False),
                               quiet=getattr(args, "quiet", False), after_progress=_console().printed)
+                if live is not None and (hint := live.rerun_hint(directory, skip_preflight=args.skip_preflight)):
+                    _say(hint)
             sys.stdout.flush()
             return states.EXIT_CODE_CANCELLED if interrupted["requested"] else exit_code
     except (KeyboardInterrupt, asyncio.CancelledError):
@@ -1207,19 +1424,36 @@ def _main(argv: list[str] | None = None) -> int:
         return failure([{"loc": [], "message": str(error), "type": type(error).__name__}])
 
 
-def _blocked_outputs(config: RunConfig, args: argparse.Namespace, directory: Path, reason: str) -> None:
-    """Export CI evidence for a valid configuration blocked before suite traffic."""
-    if not (getattr(args, "junit", None) or getattr(args, "summary_md", None)):
-        return
+def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory: Path, emit, blocker: str,
+                          message: str, *, target: str | None = None, errors: list[dict] | None = None,
+                          server_message: str | None = None) -> int:
+    """End a valid configuration that a guard blocked before suite traffic; every output carries one reason.
+
+    ``blocker`` names the guard (``blocked_before_start.blocker``). The stderr line, the CI files
+    (``--junit``, ``--summary-md``) and the ``--json`` object (``emit``; None without ``--json``)
+    all state ``message``; the preflight guard adds its ``target``, the open-file guard its ``errors``.
+    ``server_message`` (the preflight server's own words) goes to stderr alone, under the line.
+    """
     from giraffe.models import CheckResult
+    reason = rc.reason("blocked_before_start", blocker=blocker)
     now = datetime.now(timezone.utc).isoformat()
     report = RunReport(run_id=directory.name, started_at=now, finished_at=now, overall="blocked",
-                       abort_reason=reason, manifest={
+                       abort_reason=message, manifest={
                            "config": config.model_dump(mode="json"), "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
-                       checks=[CheckResult(id=check, target=target.name, title=CHECK_NAMES[check],
-                                           status="blocked", summary=reason)
-                               for target in config.targets for check in config.checks])
+                       checks=[CheckResult(id=check, target=item.name, title=CHECK_NAMES[check],
+                                           status="blocked", summary=message, reasons=[reason])
+                               for item in config.targets for check in config.checks])
+    for check in report.checks:
+        rc.check_reasons(check, labelled=True)
+    _say(f"giraffe: preflight failed for {target}: {message}" if blocker == "preflight_failed"
+         else f"giraffe: {message}")
+    _server_said(server_message)
     _ci_outputs(report, args, None, None, None)
+    if emit is not None:
+        emit("blocked", states.EXIT_CODE_BLOCKED, **({"target": target} if target is not None else {}),
+             message=message, **({"errors": errors} if errors is not None else {}),
+             reasons=[reason.model_dump(mode="json")])
+    return states.EXIT_CODE_BLOCKED
 
 
 def _ci_outputs(report: RunReport, args: argparse.Namespace, json_path: Path | None, html_path: Path | None,
@@ -1269,7 +1503,14 @@ class _PipeSafeStream:
             return len(args[0]) if args else None
 
     def write(self, text):
-        return self._call("write", text)
+        try:
+            return self._call("write", text)
+        except UnicodeEncodeError as error:
+            # Redirected Windows streams can use a legacy code page, even when
+            # paths, models and the interactive console all support Unicode.
+            escaped = text.encode(error.encoding, "backslashreplace").decode(error.encoding)
+            self._call("write", escaped)
+            return len(text)
 
     def flush(self):
         return self._call("flush")
@@ -1290,6 +1531,25 @@ def _console():
 
 def _warn(message: str) -> None:
     _console().warn(message)
+
+
+def _announce_plan_warnings(plan: dict, *, verbose: bool | None) -> None:
+    """Pre-run warnings; each check's timing allowance stays out of the way unless asked for, with one hint per run.
+
+    ``verbose`` is None for commands without a --verbose flag: no details and no hint to add a flag they lack."""
+    details = {notice["msg"]: notice["details"] for notice in plan.get("time_warnings", []) if notice.get("details")}
+    for warning in plan["warnings"]:
+        _warn(warning)
+        if verbose and warning in details:
+            _console().note(details[warning])
+    if verbose is False and any(warning in details for warning in plan["warnings"]):
+        _console().write(["Add --verbose to list each check's timing allowance."])
+
+
+def _server_said(message: str | None) -> None:
+    """The server's own error message under the preflight line: stderr only, never warnings, CI files or --json."""
+    if message:
+        _console().note([f"Server said: {message}"])
 
 
 def _say(message: str) -> None:

@@ -2,12 +2,14 @@
 import pytest
 
 from giraffe import runner
-from tests.test_runner import FakeClient, check, config
+from tests.test_runner import FakeClient, check, config, stop_verified
 
 
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    # These tests judge client cancellation and limits; server stop is verified for them.
+    stop_verified(monkeypatch)
     return FakeClient
 
 

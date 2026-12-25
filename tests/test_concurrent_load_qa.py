@@ -10,6 +10,7 @@ from giraffe.models import RunConfig
 from giraffe.planning import request_plan
 from giraffe.web import _configuration_errors
 from tests.test_concurrent_load import TARGET, configuration, perform
+from tests.test_concurrent_load import run_load_virtual
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -71,20 +72,26 @@ def test_final_validation_labels_and_exact_field(path, value, label):
     assert any(field.startswith('load_test.' + path) for field in message['fields'])
 
 
-async def test_final_summary_counts_sequential_tests_without_duplicate_status():
-    _, check, _, _ = await perform(configuration(load={
-        'combinations': {'selected': ['short_short', 'long_short']},
-        'pass_criteria': {'max_completion_ms': 1000}}))
-    assert check.summary == '2 of 2 load conditions passed.'
-    assert check.summary.count('passed') == 1
+def test_final_summary_counts_sequential_tests_without_duplicate_status(monkeypatch):
+    async def virtual_body():
+        _, check, _, _ = await perform(configuration(load={
+            'combinations': {'selected': ['short_short', 'long_short']},
+            'pass_criteria': {'max_completion_ms': 1000}}))
+        assert check.summary == '2 of 2 load conditions passed.'
+        assert check.summary.count('passed') == 1
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
-async def test_truncated_window_never_claims_highest_accepted():
-    _, check, _, _ = await perform(configuration(max_requests=5,
-        load={'pass_criteria': {'max_completion_ms': 1000}}))
-    assert any(p['cut_short'] for p in check.metrics['points'])
-    assert check.status == 'inconclusive'
-    assert check.metrics['highest_accepted'] == []
+def test_truncated_window_never_claims_highest_accepted(monkeypatch):
+    async def virtual_body():
+        _, check, _, _ = await perform(configuration(max_requests=5,
+            load={'pass_criteria': {'max_completion_ms': 1000}}))
+        assert any(p['cut_short'] for p in check.metrics['points'])
+        assert check.status == 'inconclusive'
+        assert check.metrics['highest_accepted'] == []
+
+    run_load_virtual(monkeypatch, virtual_body())
 
 
 def test_cli_preview_preserves_final_plan_and_warnings(tmp_path, capsys):

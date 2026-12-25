@@ -237,7 +237,7 @@ export function configureTests(source, values, checks, {allowEmpty=false, allowI
     for (const name of packCorrectness ? [] : check.option_fields) {
       if (!values.has(`test_${check.id}_${name}`)) continue;
       const raw = values.get(`test_${check.id}_${name}`);
-      const value = ['trace_file','server_log','backend_verification'].includes(name) ? (String(raw || '').trim() || null) : numeric(raw, name, allowInvalid);
+      const value = ['trace_file','server_log'].includes(name) ? (String(raw || '').trim() || null) : numeric(raw, name, allowInvalid);
       if (value !== null && value === optionValue(source, check, name)) continue;
       // A saved override still owns its value when the global setting happens
       // to match it. Blank options and Reset remain explicit ways to inherit.
@@ -504,6 +504,12 @@ export function datasetCaseFromValues(previous, values) {
   } else if (item.scorer !== 'none') item.expected = expected;
   const rubric = String(values.get('example_rubric') || '').trim();
   if (item.scorer === 'judge' && rubric) item.rubric = rubric;
+  // Keep each nonblank line verbatim, even when a different term changes. Match Python's
+  // whitespace set here since JavaScript trim() would discard a literal U+FEFF.
+  const forbidden = String(values.get('example_must_not_contain') || '').split(/\r\n?|\n/)
+    .filter(text => /[^\p{White_Space}\u001c-\u001f]/u.test(text));
+  if (forbidden.length) item.must_not_contain = forbidden;
+  else delete item.must_not_contain;
   item.weight = numeric(values.get('example_weight'), 'Example weight');
   item.max_tokens = numeric(values.get('example_max_tokens'), 'Example output cap');
   item.options = JSON.parse(values.get('example_options') || '{}');
@@ -570,9 +576,9 @@ export function parseToolFixtures(raw, limits={}) {
 // profile or filtering a check must not materialize defaults or erase JSON data.
 export function configureProfiles(source, values, defaults, {allowInvalid=false, limits={}}={}) {
   const config = structuredClone(source);
-  const arrayFields = new Set(['modes', 'shapes', 'levels']);
+  const arrayFields = new Set(['modes', 'shapes', 'levels', 'input_tokens']);
   const textFields = new Set(['mode', 'equality']);
-  for (const key of ['prefix', 'sessions', 'consistency', 'tools']) {
+  for (const key of ['prefix', 'prefill', 'sessions', 'consistency', 'tools']) {
     const edits = JSON.parse(values.get(`profile_edits_${key}`) || '[]');
     if (!edits.length) continue;
     if (key === 'tools') {
@@ -612,6 +618,7 @@ export function configureProfiles(source, values, defaults, {allowInvalid=false,
       } else if (arrayFields.has(name)) {
         profile[name] = String(raw || '').split(',').map(value => value.trim()).filter(Boolean);
         if (name === 'levels') profile[name] = profile[name].map(value => numeric(value, 'Concurrency levels', allowInvalid));
+        if (name === 'input_tokens') profile[name] = profile[name].map(value => numeric(value, 'Prompt lengths', allowInvalid));
       } else if (name === 'turns' || name === 'saved_answers') {
         profile[name] = String(raw || '').split('\n');
       } else if (name === 'strict') profile[name] = raw === 'true';

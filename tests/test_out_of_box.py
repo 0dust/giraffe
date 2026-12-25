@@ -89,15 +89,18 @@ def test_healthy_endpoint_passes_shared_defaults(monkeypatch, local_tokenizer):
 
     run_virtual(monkeypatch, scenario())
 
-@pytest.mark.asyncio
-async def test_generation_default_passes_and_explicit_gap_overrides(monkeypatch):
+def test_generation_default_passes_and_explicit_gap_overrides(monkeypatch):
     from tests.test_check_intent_core import install, streamed
+    from tests.virtual_clock import run_virtual
 
-    install(monkeypatch, lambda payload: streamed(8, .005))
-    report = await runner.run_suite(configuration(checks=["generation"]))
-    assert next(c for c in report.checks if c.id == "generation").status == "pass"
-    strict = await runner.run_suite(configuration(checks=["generation"], limits={"stream_gap_ms": 1}))
-    assert next(c for c in strict.checks if c.id == "generation").status == "fail"
+    async def scenario():
+        install(monkeypatch, lambda payload: streamed(8, .005))
+        report = await runner.run_suite(configuration(checks=["generation"]))
+        assert next(c for c in report.checks if c.id == "generation").status == "pass"
+        strict = await runner.run_suite(configuration(checks=["generation"], limits={"stream_gap_ms": 1}))
+        assert next(c for c in strict.checks if c.id == "generation").status == "fail"
+
+    run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("reason,flag", [
@@ -169,7 +172,11 @@ def test_fully_scored_serial_answers_conclude_only_when_parallelism_inherited(ch
     assert result.status == ('fail' if not all_correct else 'inconclusive' if explicit else 'pass')
     if not explicit:
         assert result.metrics['concurrency_evidence'].startswith('not observed')
-        assert f'{6 if all_correct else 5}/6 correct; overlapping streamed answers were not observed' in result.summary
+        # The untested concurrency is a separate caveat, never part of the pass/fail sentence.
+        assert f'{6 if all_correct else 5} of 6 answers correct' in result.summary
+        assert 'concurren' not in result.summary.lower() and 'overlap' not in result.summary
+        assert result.caveat['label'] == 'Concurrency not tested'
+        assert result.caveat['next_step'] == 'Enable streaming (stream: true, omit --no-stream) and rerun.'
 
 
 @pytest.mark.parametrize('reason', ['cancelled by user', 'maximum request budget reached', 'maximum run duration reached'])

@@ -113,7 +113,7 @@ state.config={checks:[],limits:{},targets:[]};state.configRevision=1;state.route
 const risk={kind:'estimate_risk',msg:'Specific timing explanation',fields:['max_duration_seconds']};
 const plan={estimated_seconds:10,time_warnings:[risk],rows:[],evaluator:{},planned_total:1};
 state.requestPreview={status:'current',revision:1,route:1,plan,config:state.config};
-readForm=()=>({config:state.config});syncRunBlueprint=()=>{};canStartRun=()=>false;currentSettingErrors=()=>[];localSettingWarnings=()=>[];renderPlanBounds=()=>'';renderLoadPlan=()=>'';renderMigrationNotes=()=>'';renderFlightPlan=()=>'';renderReviewPassCriteria=()=>'';setupPlanCount=()=>'';syncInlineErrors=()=>{};syncLoadDisplay=()=>{};updateCorrectnessExecution=()=>{};localSettingErrors=()=>[];acceptMigrationNotes=()=>{};
+readForm=()=>({config:state.config});syncRunBlueprint=()=>{};canStartRun=()=>false;currentSettingErrors=()=>[];localSettingWarnings=()=>[];renderPlanBounds=()=>'';renderLoadPlan=()=>'';renderFlightPlan=()=>'';renderReviewPassCriteria=()=>'';setupPlanCount=()=>'';syncInlineErrors=()=>{};syncLoadDisplay=()=>{};updateCorrectnessExecution=()=>{};localSettingErrors=()=>[];
 renderRequestPlan();let details=$('.timing-warning-details');assert(details);assert.equal(details.open,false);
 details.open=true;renderRequestPlan();details=$('.timing-warning-details');assert(details.open,'expanded timing details survive direct review rendering');
 let finish;api=()=>new Promise(resolve=>finish=resolve);

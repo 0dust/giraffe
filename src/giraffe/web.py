@@ -13,8 +13,6 @@ import os
 import queue
 import re
 import secrets
-import shutil
-import selectors
 import struct
 import subprocess
 import sys
@@ -25,7 +23,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from concurrent.futures import Future, InvalidStateError
+from concurrent.futures import Future, InvalidStateError, ThreadPoolExecutor
 from contextvars import copy_context
 from copy import deepcopy
 from contextlib import asynccontextmanager, closing, contextmanager, nullcontext
@@ -53,25 +51,31 @@ from giraffe import clock
 from . import states
 from giraffe import __version__
 
+from . import baselines
+from .analysis_wire import (
+    ExperimentRequest, ExperimentResponse, RecheckRequest, RecheckResponse,
+    public_experiment, public_reason, public_recheck,
+)
 from .caps import (
     MAX_BASELINE_NAME_CHARS, MAX_LIVE_CONDITIONS, MAX_LIVE_EVENTS,
-    MAX_LIVE_PHASES, MAX_LIVE_REQUESTS, MAX_MIGRATION_NOTES,
+    MAX_LIVE_PHASES, MAX_LIVE_REQUESTS,
     MAX_SESSION_CREDENTIALS, MAX_WEB_IDENTIFIER_CHARS,
 )
 from giraffe.configuration_errors import configuration_errors as _configuration_errors
 from giraffe.capabilities import capabilities
 from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, condition_aggregate, planned_conditions
 from giraffe.deployment import probe_context_windows, safe_config
-from giraffe.fixtures import load_custom_fixtures
+from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
 from giraffe.latency import load_observations
-from giraffe.models import ConfigDraft, CleanupCriteria, Model, RequestRecord, RunConfig, RunReport, ScaleDownMarker
+from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model, PrefillEvidence,
+                            RequestRecord, RunConfig, RunReport, ScaleDownMarker)
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
 from giraffe.preflight import APIKeyInput, ConnectionTest, ModelDiscovery, PreflightError, TokenizerSelection, attach_api_key
 from giraffe.preflight import check_connection as _check_connection, discover_models as _discover_models
 from giraffe.reporting import (refresh_saved_observations, compare_baseline, report_write_warning, reproduction_export,
-                               save_baseline_report, save_failure_summary, write_comparison_report, write_report)
+                               retained_check, save_failure_summary, write_comparison_report, write_report)
 from giraffe.report_stream import expanded_report_chunks
 from giraffe.request_pack import pack_preview
 from giraffe.resources import PhaseSampler, SAMPLING
@@ -81,13 +85,16 @@ from giraffe.runner import (record_sink, request_counts_sink, stop_cause_sink, S
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe import report_html, run_wire
+from giraffe.transport import inference_header_bindings
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
                              run_folder_lock, take_run_folder_lock,
-                             derived_run_metadata, update_metadata_if, run_lock, journal_intact, is_baseline_path,
+                             derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
-                             ReportFacts, ReportUnreadableError, open_run_file,
+                             RecoverySelection, committing, select_recovery, validated_report_identity,
+                             ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
+                             run_recovery, UNREADABLE_RUN_REASON,
                              _read as read_saved_metadata)
 from giraffe import storage as _storage
 
@@ -250,76 +257,83 @@ class _ReportProcess:
     """Isolate large cold parses/JSON encoding from the measurement thread's GIL."""
     def __init__(self):
         self.lock = threading.Lock()
+        self.state_lock = threading.RLock()  # Shutdown can interrupt a read in another thread.
         self.process = None
         self.release = None
 
     def close(self):
-        self.process = None
-        if self.release is not None:
-            self.release()
-            self.release = None
+        with self.state_lock:
+            if self.release is not None:
+                self.release()
+                self.release = None
+            self.process = None
+
+    def _child(self):
+        with self.state_lock:
+            if self.process is not None and self.process.poll() is None:
+                return self.process, False
+            self.close()
+            import giraffe
+            package_file = str(Path(giraffe.__file__).resolve())
+            # Pin only Giraffe; do not promote its site-packages over stdlib.
+            self.process = subprocess.Popen([sys.executable, "-P", "-c",
+                "import importlib.util,os,sys; protocol=os.fdopen(os.dup(1),'wb'); "
+                "os.dup2(2,1); sys.stdout=sys.stderr; "
+                f"spec=importlib.util.spec_from_file_location('giraffe',{package_file!r}); "
+                "package=importlib.util.module_from_spec(spec); "
+                "sys.modules['giraffe']=package; spec.loader.exec_module(package); "
+                "from giraffe.web import _report_process_main; _report_process_main(protocol)"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            self.release = weakref.finalize(self, _close_report_process, self.process)
+            return self.process, True
 
     def read(self, root, identifier, kind, target=None, window=None):
         with self.lock:
-            if self.process is None or self.process.poll() is not None:
-                self.close()
-                import giraffe
-                package_file = str(Path(giraffe.__file__).resolve())
-                # Pin only Giraffe; do not promote its site-packages over stdlib.
-                self.process = subprocess.Popen([sys.executable, "-P", "-c",
-                    "import importlib.util,os,sys; protocol=os.fdopen(os.dup(1),'wb'); "
-                    "os.dup2(2,1); sys.stdout=sys.stderr; "
-                    f"spec=importlib.util.spec_from_file_location('giraffe',{package_file!r}); "
-                    "package=importlib.util.module_from_spec(spec); "
-                    "sys.modules['giraffe']=package; spec.loader.exec_module(package); "
-                    "from giraffe.web import _report_process_main; _report_process_main(protocol)"],
-                    stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-                self.release = weakref.finalize(self, _close_report_process, self.process)
-                needs_identity = True
-            else:
-                needs_identity = False
-            process = self.process
-            try:
-                with selectors.DefaultSelector() as selector:
-                    selector.register(process.stdout, selectors.EVENT_READ)
-                    size = (root / identifier / "report.json").stat().st_size
-                    deadline = clock.monotonic() + 30 + size / (10 * 1024**2)
-                    def read_exact(size):
-                        chunks = []
-                        while size:
-                            if not selector.select(max(0, deadline - clock.monotonic())):
-                                raise HTTPException(504, "Report too large to open in the UI within "
-                                                    "its time limit; use giraffe report.")
-                            chunk = os.read(process.stdout.fileno(), min(size, 64 * 1024))
-                            if not chunk:
-                                raise HTTPException(503, "Report reader stopped; restart giraffe ui "
-                                                    "from the intended Giraffe installation.")
-                            chunks.append(chunk)
-                            size -= len(chunk)
-                        return b"".join(chunks)
-                    if needs_identity:
-                        import giraffe
-                        process.stdin.write(b'{"identity":true}\n')
-                        process.stdin.flush()
-                        status, length = struct.unpack("!II", read_exact(8))
-                        if status != 200 or length > 16 * 1024:
-                            raise HTTPException(503, "Report reader identity handshake failed. "
-                                                "Restart giraffe ui from the intended installation.")
-                        identity = json.loads(read_exact(length))
-                        expected = {"file": str(Path(giraffe.__file__).resolve()),
-                                    "version": giraffe.__version__}
-                        if identity != expected:
-                            raise HTTPException(503, "Report reader identity mismatch: "
-                                                f"expected {expected}, received {identity}. "
-                                                "Restart giraffe ui from the intended installation.")
-                    process.stdin.write((json.dumps([str(root), identifier, kind, target, window,
-                                                     _REPORT_CACHE_BYTES]) + "\n").encode())
-                    process.stdin.flush()
-                    status, length = struct.unpack("!II", read_exact(8))
-                    return status, read_exact(length)
-            except BaseException:
-                self.close()
-                raise
+            size = (root / identifier / "report.json").stat().st_size
+            timeout = 30 + size / (10 * 1024**2)
+            process, needs_identity = self._child()
+            request = [str(root), identifier, kind, target, window, _REPORT_CACHE_BYTES]
+            # Windows selectors cannot wait on a subprocess pipe. Bound the entire exchange,
+            # including a blocked write. Reap the child before joining the reader on timeout.
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="giraffe-report-reader") as worker:
+                try:
+                    return worker.submit(self._exchange, process, needs_identity, request).result(timeout=timeout)
+                except TimeoutError:
+                    self.close()
+                    raise HTTPException(504, "Report too large to open in the UI within "
+                                        "its time limit; use giraffe report.") from None
+                except BaseException:
+                    self.close()
+                    raise
+
+    @staticmethod
+    def _exchange(process, needs_identity, request):
+        def read_exact(size):
+            data = process.stdout.read(size)
+            if len(data) != size:
+                raise HTTPException(503, "Report reader stopped; restart giraffe ui "
+                                    "from the intended Giraffe installation.")
+            return data
+
+        def send(value):
+            process.stdin.write((json.dumps(value) + "\n").encode("utf-8"))
+            process.stdin.flush()
+            return struct.unpack("!II", read_exact(8))
+
+        if needs_identity:
+            import giraffe
+            status, length = send({"identity": True})
+            if status != 200 or length > 16 * 1024:
+                raise HTTPException(503, "Report reader identity handshake failed. "
+                                    "Restart giraffe ui from the intended installation.")
+            identity = json.loads(read_exact(length))
+            expected = {"file": str(Path(giraffe.__file__).resolve()), "version": giraffe.__version__}
+            if identity != expected:
+                raise HTTPException(503, "Report reader identity mismatch: "
+                                    f"expected {expected}, received {identity}. "
+                                    "Restart giraffe ui from the intended installation.")
+        status, length = send(request)
+        return status, read_exact(length)
 
 
 def _report_process_main(protocol):
@@ -704,7 +718,6 @@ def _validated_plan(config: RunConfig | ConfigDraft, *, pack_details: dict | Non
     return plan
 
 
-_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0," + str(MAX_WEB_IDENTIFIER_CHARS - 1) + r"}\Z")
 _SHUTDOWN_SECONDS = 5
 # On shutdown, report.html renders still running after this are stopped, and from then on no folder
 # operation waits for a run folder's lock another holder has (see _FolderOperations).
@@ -762,7 +775,6 @@ class SessionCredentials(Model):
 
 class StartRun(SessionCredentials):
     config: RunConfig
-    migration_notes: list[str] = Field(default_factory=list, max_length=MAX_MIGRATION_NOTES)
     baseline_id: str | None = None
     mode: Literal["normal", "cold-start"] = "normal"
     restart_target: str | None = None
@@ -785,7 +797,7 @@ class DatasetPreview(Model):
     format: Literal["csv", "json"]
     input_field: str | None = None
     expected_field: str | None = None
-    scorer: Literal["judge", "exact"] = "judge"
+    scorer: DatasetScorer = "judge"
 
 
 class TryExample(SessionCredentials):
@@ -807,11 +819,24 @@ async def discover_models(body: ModelDiscovery, *, allow_manual: bool = False) -
         raise HTTPException(422, str(error)) from None
 
 
+class ConnectionTestFailed(HTTPException):
+    """A failed connection test. ``detail`` names the problem; ``server_message`` is the server's own
+    sanitized words, a separate response field so the detail never carries them."""
+
+    def __init__(self, error: PreflightError):
+        super().__init__(422, str(error))
+        self.server_message = error.server_message
+
+    def response(self) -> JSONResponse:
+        return JSONResponse(status_code=self.status_code, content={
+            "detail": self.detail, **({"server_message": self.server_message} if self.server_message else {})})
+
+
 async def check_connection(body: ConnectionTest) -> dict:
     try:
         return await _check_connection(body)
     except PreflightError as error:
-        raise HTTPException(422, str(error)) from None
+        raise ConnectionTestFailed(error) from None
 
 
 def _now() -> str:
@@ -833,17 +858,17 @@ def _read(path: Path) -> dict:
 
 
 def _directory(root: Path, identifier: str) -> Path:
-    if not _ID.fullmatch(identifier):
+    if not baselines.valid_identifier(identifier):
         raise HTTPException(404, "Unknown run or baseline")
     path = root / identifier
-    if path.is_symlink() or path.resolve().parent != root.resolve():
+    if _storage.is_link(root) or _storage.is_link(path) or path.resolve().parent != root.resolve():
         raise HTTPException(404, "Unknown run or baseline")
     return path
 
 
 
 def _report(path: Path) -> RunReport:
-    if path.is_symlink():
+    if _storage.is_link(path):
         raise HTTPException(404, "Report unavailable")
     try:
         return _parsed_report(str(path), *_file_revision(path))
@@ -1108,6 +1133,7 @@ class _ReportDownload(Response):
 
 def _targets(config: dict) -> list[dict]:
     return [{key: target.get(key, "") for key in ("name", "model", "url")}
+            | {key: target.get(key) for key in ("metrics_profile", "metrics_url")}
             for target in config.get("targets", [])]
 
 
@@ -1125,7 +1151,6 @@ def _bootstrap_config(defaults: dict | None) -> dict:
 
 
 def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
-               migration_notes: list[str] | None = None,
                token: str | None = None,
                allow_restart_command: bool = False,
                host: str = "127.0.0.1",
@@ -1145,9 +1170,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         raise ValueError("Storage limits must be non-negative integers; 0 disables a limit")
     policy = CleanupCriteria.model_validate(auto_cleanup or {}).model_dump(exclude_none=True)
     root = Path(runs_dir).resolve()
-    baseline_root = root / ".baselines"
-    if baseline_root.is_symlink():
-        raise ValueError("Baseline directory cannot be a symlink")
+    baseline_root = baselines.baseline_directory(root)
     active: dict = {}
     run_loop = _RunLoop()
     report_process = _ReportProcess()
@@ -1196,7 +1219,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         nonlocal journal_cursor
         with live_journal_lock:
             path = directory / "evidence.jsonl"
-            if path.is_symlink():
+            if _storage.is_link(path):
                 return {}
             try:
                 stat = path.stat()
@@ -1251,6 +1274,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
                                     "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
                                     "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
+                                if isinstance(record.get("prefill"), dict) and PrefillEvidence.request_is_eligible(
+                                        status=record.get("status"), http_status=record.get("http_status"),
+                                        identity=record.get("identity"), scenario=record.get("scenario")):
+                                    with contextlib.suppress(ValidationError):
+                                        timing = PrefillEvidence.model_validate(record["prefill"], strict=True)
+                                        request["prefill"] = timing.measurements()
                                 if type(value.get("sent")) is bool:
                                     request["sent"] = value["sent"]
                                 elif type(record.get("sent")) is bool:
@@ -1321,7 +1350,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def journal_stop_fields(directory: Path) -> dict:
         """Find the latest journaled stop cause incrementally without parsing request rows."""
         path = directory / "evidence.jsonl"
-        if path.is_symlink():
+        if _storage.is_link(path):
             return {}
         needle = b'"stop_cause"'
         overlap = len(needle) - 1
@@ -1396,7 +1425,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return dict(cached["fields"])
             except (OSError, ValueError):
                 return {}
-    context_window_cache: dict[tuple[str, str, str], tuple[dict, float]] = {}
+    ContextRoute = tuple[str | None, str | None, str | None, dict[str, str]]
+    context_window_cache: dict[tuple[str, str, str], tuple[dict, float, ContextRoute | None]] = {}
+
+    def context_route(config, endpoint) -> ContextRoute | None:
+        key, headers = inference_header_bindings(endpoint.api_key_env, endpoint.headers_env)
+        normalized = {name.lower(): ref for name, ref in headers.items()}
+        if len(normalized) != len(headers):
+            return None
+        return config.proxy, config.ca_bundle, key, normalized
 
     admission_details = {
         ("start_run", states.SERVER_RUN_ACTIVE): "A run is already active; stop it or wait for its report",
@@ -1500,7 +1537,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except httpx.InvalidURL:
                 continue
             if cached is not None:
-                entry, inserted_at = cached
+                entry, inserted_at, route = cached
+                if "prefill" in config.checks and (route is None or route != context_route(config, target)):
+                    continue
                 try:
                     collected_at = datetime.fromisoformat(entry["collected_at"]).timestamp()
                 except (KeyError, TypeError, ValueError):
@@ -1528,14 +1567,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return run_wire.public_metadata(_read(Path(path)))
 
     def metadata(directory: Path) -> dict:
+        path = directory / ".web.json"
+        try:
+            saved = saved_metadata(str(path), *_file_revision(path))
+        except (OSError, ValueError):
+            saved = {}
         with metadata_lock:
-            if directory.name in unsaved_metadata:
-                return deepcopy(unsaved_metadata[directory.name])
-            try:
-                path = directory / ".web.json"
-                return deepcopy(saved_metadata(str(path), *_file_revision(path)))
-            except (OSError, ValueError):
-                return {}
+            cached = unsaved_metadata.get(directory.name)
+            if cached is None:
+                return deepcopy(saved)
+            meta = deepcopy(cached)
+        # A journal release saved after this server cached a status it could not
+        # save (set_kept writes .web.json directly) wins on every surface.
+        if saved.get("released_evidence") is not None:
+            meta["released_evidence"] = deepcopy(saved["released_evidence"])
+        return meta
 
     def merge_resources(current: dict, saved: dict) -> dict:
         resources = {**saved, **current}
@@ -1585,7 +1631,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def record_download_resources(directory: Path, sampler: PhaseSampler) -> None:
         path = directory / ".web.json"
         # A download never adopts a legacy directory or invents lifecycle state.
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             return
         with run_lock(directory):
             try:
@@ -1692,7 +1738,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         unreadable_logged.add(key)
                         logger.warning("Skipping run %s: %s", directory.name, error)
             return False
-        # A latency-only row (standalone write_report) has no lifecycle to reconcile.
+        # A latency-only row (standalone write_report) has no lifecycle to reconcile, and a
+        # folder the server does not adopt is never written to. The projection reads both
+        # as settled (none, or given_up with an intact journal), so this agrees with it.
         if not meta.get("state") or not is_giraffe_run(directory, meta):
             return False
         alive = run_alive(directory, meta)
@@ -1715,19 +1763,20 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         changes, remove = derived(meta)
         effective = {key: value for key, value in (meta | changes).items() if key not in remove}
         if saved is not None:
-            commit_metadata(directory, meta, derived)
             # A valid report supersedes a summary left by an interrupted cleanup (F14).
-            if directory.is_dir():
-                with contextlib.suppress(OSError):
-                    (directory / "summary.json").unlink(missing_ok=True)
+            commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return False
-        # An empty or unparseable journal is not recoverable: derivation falls back to
-        # summary.json or the writer-stopped error, and the sweep stops retrying it.
-        if not journal_intact(directory) or effective.get("state") != states.RUN_INTERRUPTED:
-            commit_metadata(directory, meta, derived)
+        # The sweep's whole decision is the projection every surface reports
+        # (storage.select_recovery over this snapshot): an empty or unparseable journal, a
+        # released journal, given_up and an unreadable report are never selected. A journal
+        # that cannot be read now is selected; its failed rebuild counts as an attempt.
+        selection = select_recovery(directory, meta)
+        if selection is None:
+            commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return False
-        if meta.get("recovery_retry_at", 0) > time.time():
-            commit_metadata(directory, meta, derived)
+        retry_at = selection.recovery["retry_at"]
+        if retry_at is not None and datetime.fromisoformat(retry_at).timestamp() > time.time():
+            commit_report(RecoverySelection.for_report(directory, meta, saved), derived)
             return True
         work = dict(effective)
         if meta.get("state") in states.RUN_OWNED_STATES:
@@ -1735,106 +1784,132 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         try:
             recovered = recover_evidence(directory, work, pause=recovery_pause)
         except Exception as error:
-            return recovery_attempt_failed(directory, meta, now, error)
+            return recovery_attempt_failed(selection, now, error)
         if recovery_pause.is_set():
             return True
         if recovered is None:
             # The journal can never become a report: give up once, keeping any
             # summary.json text, instead of re-parsing it every sweep (#8).
             error_id = uuid.uuid4().hex[:8]
-            with run_logging(directory):
-                logger.warning("Evidence journal is unrecoverable [error %s]", error_id)
             summary = read_saved_metadata(directory / "summary.json")
             reason = (summary.get("error") if isinstance(summary.get("error"), str) else None) or (
                 "Recovery failed: the evidence journal is unrecoverable.")
 
             def unrecoverable(current):
-                if not recovering(directory, current):
-                    return None
                 return ({"state": states.RUN_ERROR, "finished_at": current.get("finished_at") or now,
                          "error_id": error_id, "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
                          "error": f"{reason} [error {error_id}]"}, states.RUN_RECOVERY_KEYS)
 
-            commit_metadata(directory, meta, unrecoverable)
+            if commit_selection(selection, unrecoverable):
+                with run_logging(directory):
+                    logger.warning("Evidence journal is unrecoverable [error %s]", error_id)
             return False
         if not directory.is_dir():
             return False  # Cleaned up meanwhile; write_report would recreate it (R-f).
-        # The report write is one folder operation scheduled from the event loop (finish_recovery).
-        return _RECOVERY_WRITE, recovered, (meta, now)
+        # The report write is one folder operation scheduled from the event loop (publish_and_finish_recovery).
+        return _RECOVERY_WRITE, recovered, (selection, now)
 
-    def recovering(directory: Path, current: dict) -> bool:
-        # Every state recovery starts from (F14's error/report_unsaved included), so a
-        # failed attempt always counts toward backoff and the cap (I2).
-        return ((current.get("state") in (*states.RUN_OWNED_STATES, states.RUN_INTERRUPTED)
-                 or (current.get("state") == states.RUN_ERROR
-                     and current.get("error_kind") == states.ERROR_KIND_REPORT_UNSAVED))
-                and not (directory / "report.json").is_file())
+    def commit_report(token: RecoverySelection, compute, *, extra: dict | None = None) -> bool:
+        """Every derived-metadata commit: computed from the report.json read ``token`` names,
+        and made only while report.json still reads the same (storage.committing). A valid
+        report also records its ``report_identity`` (listings trust it unparsed) and
+        removes the summary.json it supersedes."""
+        directory = token.directory
+        identity = validated_report_identity(directory / "report.json", token.report)
 
-    def recovery_attempt_failed(directory: Path, meta: dict, now: str, error: Exception) -> bool:
-        """Count one failed recovery attempt (backoff, then error after 5); True while it stays pending."""
+        def with_identity(current):
+            changes, remove = compute(current, token.report)
+            if identity:
+                changes.update(report_identity=identity, run_id=token.report.run_id)
+            return {**(extra or {}), **changes}, remove
+
+        with run_folder_lock(directory, blocking=False), committing(token) as holds:
+            if holds and directory.is_dir():
+                if isinstance(token.report, ReportFacts):
+                    with contextlib.suppress(OSError):
+                        (directory / "summary.json").unlink(missing_ok=True)
+                commit_metadata(directory, token.meta, with_identity)
+            return holds
+
+    def commit_selection(selection: RecoverySelection, compute) -> bool:
+        """The sweep's metadata commits: compare-and-set from the selection's snapshot, only
+        while the selection still holds (storage.committing). False when it wrote nothing."""
+        with committing(selection) as holds:
+            if holds:
+                commit_metadata(selection.directory, selection.meta, compute)
+            return holds
+
+    def recovery_attempt_failed(selection: RecoverySelection, now: str, error: Exception) -> bool:
+        """Count one failed recovery attempt (backoff, then error after RECOVERY_MAX_ATTEMPTS); True while pending.
+
+        Only a rebuild whose selection still holds counts: a released, superseded or
+        resolved rebuild writes and counts nothing (the next sweep re-derives)."""
+        directory = selection.directory
         error_id = uuid.uuid4().hex[:8]
-        with run_logging(directory):
-            if not meta.get("recovery_attempts"):
-                logger.error("Could not recover evidence [error %s]", error_id, exc_info=error)
-            else:
-                logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
-                               meta["recovery_attempts"] + 1, type(error).__name__, error_id)
         reason = ("disk full" if getattr(error, "errno", None) == 28 else type(error).__name__)
         outcome = {}
 
         def failed(current):
-            if not recovering(directory, current):
-                return None  # Someone else resolved it; the next sweep re-derives.
-            attempts = current.get("recovery_attempts", 0) + 1
-            outcome["terminal"] = attempts >= 5
-            return ({"state": states.RUN_ERROR if attempts >= 5 else states.RUN_INTERRUPTED,
+            attempts = recovery_attempts(current) + 1
+            outcome.update(terminal=attempts >= states.RECOVERY_MAX_ATTEMPTS, attempts=attempts)
+            return ({"state": states.RUN_ERROR if outcome["terminal"] else states.RUN_INTERRUPTED,
                      "finished_at": current.get("finished_at") or now,
                      "error_id": error_id, "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
                      "recovery_attempts": attempts,
                      "recovery_retry_at": time.time() + _RECOVERY_SECONDS * 2 ** (attempts - 1),
-                     "error": f"Recovery failed: {reason} (attempt {attempts}/5). [error {error_id}]"}, ())
+                     "error": f"Recovery failed: {reason} (attempt {attempts}/{states.RECOVERY_MAX_ATTEMPTS})."
+                              f" [error {error_id}]"}, ())
 
-        commit_metadata(directory, meta, failed)
+        if not commit_selection(selection, failed):
+            return False
+        with run_logging(directory):
+            if outcome.get("attempts", 1) <= 1:
+                logger.error("Could not recover evidence [error %s]", error_id, exc_info=error)
+            else:
+                logger.warning("Evidence recovery attempt %s failed (%s) [error %s]",
+                               outcome["attempts"], type(error).__name__, error_id)
         return not outcome.get("terminal", False)
 
-    def finish_recovery(directory: Path, recovered: RunReport, context: tuple, outcome) -> tuple[bool, bool]:
-        """After the folder operation that published (or failed to publish) a recovered report:
-        ``(pending, published_here)``. ``outcome`` is publish_recovered_report's result or its exception."""
-        meta, now = context
-
+    def publish_and_finish_recovery(directory: Path, recovered: RunReport, context: tuple) -> tuple[bool, bool]:
+        """Publish and reconcile in the same folder operation. Return (pending, published_here)."""
+        selection, now = context
+        meta = selection.meta
         def derived(current, report):
             return derived_metadata(directory, current, report=report, alive=False, now=now)
 
-        if isinstance(outcome, ReportUnreadableError):
-            return True, False  # Nothing was written; not a failed attempt. The next sweep retries.
-        if isinstance(outcome, BaseException):
-            if not getattr(outcome, "json_complete", False):
-                return recovery_attempt_failed(directory, meta, now, outcome), False
+        try:
+            outcome = publish_recovered_report(directory, recovered, writer=write_report,
+                                               max_run_storage=max_run_storage, selection=selection)
+        except ReportUnreadableError:
+            return True, False  # No write or failed attempt; the next sweep retries.
+        except Exception as error:
+            if not getattr(error, "json_complete", False):
+                return recovery_attempt_failed(selection, now, error), False
             # report.json is durably published; only cleanup after it failed (F4, F5).
             logger.warning("Recovered report saved for %s, but cleanup failed (%s)",
-                           directory.name, type(outcome).__name__)
+                           directory.name, type(error).__name__)
             outcome = True
+        try:
+            on_disk = report_facts(directory / "report.json")
+        except ReportUnreadableError:
+            return True, False
         if not outcome:
             # Another publisher won: adopt its report.json, exactly as for a saved report.
-            try:
-                on_disk = report_facts(directory / "report.json")
-            except ReportUnreadableError:
+            if on_disk is None:
                 return True, False
             if isinstance(on_disk, ReportFacts):
-                commit_metadata(directory, meta, lambda current: derived(current, on_disk))
+                commit_report(RecoverySelection.for_report(directory, meta, on_disk), derived)
             return False, False
-        try:
-            (directory / "summary.json").unlink(missing_ok=True)  # The rebuilt report supersedes it (F14).
-        except OSError:
-            pass
-        stop = {"run_id": recovered.run_id, **finished_fields(cause_of(recovered), recovered.abort_reason)}
-
-        def published(current):
-            changes, remove = derived(current, recovered)  # report_unsaved is resolved by the report.
-            return {**stop, **changes}, remove
-
-        # Same metadata as `giraffe report` recovery: no error once the report is saved (R-d).
-        commit_metadata(directory, meta, published)
+        # Tied to the rebuild: only while report.json is still the valid report read right
+        # after publishing. Same metadata as `giraffe report` recovery: no error once the
+        # report is saved (R-d); report_unsaved is resolved by the report.
+        # The run ID and stop fields come from on_disk, the report the token (and its
+        # report_identity) names, so a report another publisher put in place meanwhile
+        # is never recorded under this rebuild's run ID.
+        if isinstance(on_disk, ReportFacts):
+            commit_report(selection.after_publish(on_disk), derived,
+                          extra={"run_id": on_disk.run_id,
+                                 **finished_fields(cause_of(on_disk), on_disk.abort_reason)})
         return False, True
 
     # Recovery's blocking work runs in worker threads and returns to the event loop; the report write is
@@ -1856,7 +1931,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         _RECOVERY_PAUSED, or (_RECOVERY_WRITE, recovered report, context) for the loop to write."""
         if recovery_pause.is_set():
             return _RECOVERY_PAUSED
-        if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
+        if not directory.is_dir() or _storage.is_link(directory) or directory.name.startswith("."):
             return False
         if unsaved(directory.name) and not flush_unsaved(directory):
             return True
@@ -1885,21 +1960,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return True
             if isinstance(step, tuple):
                 _, recovered, context = step
+                # Publishes only while the selection holds (storage.committing, under the
+                # same locks): a release, an append or a lost eligibility since selection wins.
                 # A folder operation that never waits: a folder another writer holds is recovered
                 # on the next pass, with nothing saved and no attempt counted. Re-checks report.json
                 # under the folder's and the run's locks (C1): when `giraffe report` published
                 # meanwhile, its report and journal stay.
-                write = partial(publish_recovered_report, directory, recovered, max_run_storage=max_run_storage,
-                                writer=write_report)
+                write = partial(guarded_recovery, directory, publish_and_finish_recovery, directory,
+                                recovered, context)
                 try:
-                    outcome = await folder_operations.write(directory, write, wait=False)
+                    step = await folder_operations.write(directory, write, wait=False)
                 except FolderBusy:
                     pending = True
                     continue
-                except Exception as error:
-                    outcome = error
-                step = await run_in_threadpool(guarded_recovery, directory, finish_recovery, directory,
-                                               recovered, context, outcome)
                 if isinstance(step, tuple):
                     step, published_here = step
                     if published_here:
@@ -2196,34 +2269,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 if reader.peek() or not result.get("run_id") or "overall" not in result:
                     raise ValueError("Invalid report summary")
             return result
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, AttributeError):
             return None
 
     @lru_cache(maxsize=64)
     def saved_summary(path: str, modified: int, size: int, inode: int, changed: int) -> dict:
         return run_wire.public_summary(_read(Path(path)))
-
-    def pending_recovery(directory: Path, *, report_available: bool | None = None,
-                         journal_present: bool | None = None,
-                         state: str | None = None) -> bool:
-        if state is None:
-            state = metadata(directory).get("state")
-        if journal_present is None:
-            try:
-                journal_present = journal_intact(directory)
-            except OSError:
-                journal_present = True  # unreadable now: never shown as given up
-        # An intact journal outranks summary.json: recovery rebuilds the report (F14).
-        if state == states.RUN_INTERRUPTED and journal_present and report_available is None:
-            # A listing summary does not validate the full report accepted by recovery.
-            # A report from another schema is complete, not recoverable; one that cannot
-            # be read now is never offered for replacement.
-            try:
-                report_available = report_facts(directory / "report.json") is not None
-            except ReportUnreadableError:
-                report_available = True
-        return run_wire.pending_recovery(directory, state, report_available=bool(report_available),
-                                         journal_present=journal_present)
 
     @_gone_as_404
     def run_detail(identifier: str, *, listing: bool = False, snapshot: dict | None = None,
@@ -2261,13 +2312,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             read_listing_report=lambda path: listing_report(str(path), *_file_revision(path)),
             read_summary=lambda path: saved_summary(str(path), *_file_revision(path)),
             journal_live_state=journal_live_state, journal_stop_fields=journal_stop_fields,
-            recoverable=pending_recovery)
+            recovery=partial(run_wire.run_recovery, active_id=active.get("id")))
 
     # Two selections per run, four runs total. Cache derived values only, never
     # expanded retained request evidence. File identity invalidates saved values.
     performance_cache = OrderedDict()
     performance_lock = threading.Lock()
-    baseline_lock = threading.Lock()
 
     @_gone_as_404
     def selected_performance(identifier, target=None, window=None, snapshot=None):
@@ -2277,7 +2327,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         live = snapshot if snapshot and snapshot.get("id") == identifier and snapshot.get("state") in states.RUN_OWNED_STATES else None
         path = directory / "report.json"
         if live is None:
-            if path.is_symlink() or not path.is_file():
+            if _storage.is_link(path) or not path.is_file():
                 raise HTTPException(404, "Report is not available")
             revision = _file_revision(path)
         else:
@@ -2348,27 +2398,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         for check in report.get("checks", []):
             counts[check["status"]] += 1
         request_counts = detail["progress"].get("request_counts")
-        return {key: detail[key] for key in ("id", "state", "terminal", "recoverable", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
+        return {key: detail[key] for key in ("id", "state", "activity", "terminal", "recoverable", "recovery", "error", "abort_reason", "stop_kind", "progress", "baseline_id",
                                              "started_at", "finished_at", "bytes", "kept")} | {
             "run_id": report.get("run_id"), "overall": report.get("overall"),
             "targets": _targets(detail["config"]), "check_counts": counts,
             "request_counts": request_counts}
-
-    def saved_baselines() -> list[dict]:
-        if not baseline_root.exists():
-            return []
-        rows = []
-        for directory in baseline_root.iterdir():
-            if directory.is_symlink() or not directory.is_dir():
-                continue
-            try:
-                value = _read(directory / "baseline.json")
-                _directory(baseline_root, directory.name)
-                if (directory / "report.json").is_file():
-                    rows.append(value)
-            except (OSError, ValueError, HTTPException):
-                continue
-        return sorted(rows, key=lambda item: item.get("saved_at", ""), reverse=True)
 
     async def execute(job: dict, config: RunConfig, baseline: RunReport | None) -> None:
         nonlocal active
@@ -2513,7 +2547,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     report.observations.setdefault("client_timing_health", {}).update(pauses)
                     for check in report.checks:
                         progress({"event": "check_finished", "target": check.target,
-                                  "check": check.model_dump(mode="json")})
+                                  "check": retained_check(check, config.retention).model_dump(mode="json")})
                     # Pass the exception as data: asyncio may replace a task's
                     # CancelledError when it crosses a Future/loop boundary.
                 finally:
@@ -2731,7 +2765,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def disk_active_id():
         candidates = []
         for directory in root.iterdir() if root.exists() else ():
-            if (directory.is_dir() and not directory.is_symlink() and not directory.name.startswith(".")
+            if (directory.is_dir() and not _storage.is_link(directory) and not directory.name.startswith(".")
                     and directory.name != active.get("id")):
                 meta = metadata(directory)
                 if meta.get("state") in states.RUN_OWNED_STATES and run_alive(directory, meta):
@@ -2741,13 +2775,12 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def setup_baseline_configs():
         # Setup drift uses the saved snapshot, even after its source run changes.
         configs = {}
-        with baseline_lock:
-            for item in saved_baselines():
-                try:
-                    path = _directory(baseline_root, item["id"]) / "report.json"
-                    configs[item["id"]] = safe_config(_report(path).manifest.get("config", {}))
-                except (OSError, ValueError, HTTPException):
-                    continue
+        for item in baselines.saved_baselines(root):
+            try:
+                path = _directory(baseline_root, item["id"]) / "report.json"
+                configs[item["id"]] = safe_config(_report(path).manifest.get("config", {}))
+            except (OSError, ValueError, HTTPException):
+                continue
         return configs
 
     @app.get("/api/bootstrap")
@@ -2756,7 +2789,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         resolved = ConfigDraft.model_validate(configuration)
         return {**capabilities(resolved, restart_allowed=allow_restart_command), "config": resolved.model_dump(mode="json"),
                 "baseline_configs": await run_in_threadpool(setup_baseline_configs),
-                "migration_notes": list(dict.fromkeys([*(migration_notes or []), *resolved._migration_notes])),
                 "active_run_id": active.get("id"), "disk_active_id": await run_in_threadpool(disk_active_id), "request_plan": await run_in_threadpool(preview_plan, resolved)}
 
     @app.get("/api/capabilities")
@@ -2785,14 +2817,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # No await between checking and reserving: probes and runs share the event loop.
         connection_pending = True
         try:
-            result = await check_connection(body)
+            try:
+                result = await check_connection(body)
+            except ConnectionTestFailed as error:
+                return error.response()
             if result.get("status") in states.CONNECTION_USABLE_STATUSES:
                 from giraffe.client import models_url
                 try:
                     key = (models_url(body.url), result["model"], body.deployment.discovery)
                     if result.get("context_window") is not None:
                         context_window_cache.pop(key, None)
-                        context_window_cache[key] = (result["context_window"], time.time())
+                        # The draft has no pasted credential to match against the probe.
+                        route = context_route(body, body) if body.api_key is None else None
+                        context_window_cache[key] = (result["context_window"], time.time(), route)
                         if len(context_window_cache) > 64:
                             context_window_cache.pop(next(iter(context_window_cache)))
                     elif result.get("context_window_reason") == states.CONNECTION_CONTEXT_NO_WINDOW:
@@ -2807,19 +2844,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @app.post("/api/config/draft")
     def validate_draft(config: ConfigDraft):
         """Normalize a draft for editing or export without requiring run readiness."""
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_plan": preview_plan(config)}
+        return {"config": config.model_dump(mode="json"), "request_plan": preview_plan(config)}
 
     @app.post("/api/config/plan")
     @app.post("/api/config/validate")
     def validate_config(config: RunConfig):
         """Normalize edits using the same contract as a run without sending traffic."""
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_plan": preview_plan(config, validate=True)}
+        return {"config": config.model_dump(mode="json"), "request_plan": preview_plan(config, validate=True)}
 
     @app.post("/api/config/preview")
     def preview_config(config: ConfigDraft):
         """Describe effective requests and coverage without target calls or file imports."""
         preview = pack_preview(config)
-        return {"config": config.model_dump(mode="json"), "migration_notes": config._migration_notes, "request_pack_preview": preview,
+        return {"config": config.model_dump(mode="json"), "request_pack_preview": preview,
                 "request_plan": preview_plan(config, pack_details=preview, validate=True)}
 
     @app.post("/api/datasets/preview")
@@ -2845,8 +2882,20 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.get("/api/storage")
     async def get_storage():
-        result = await run_in_threadpool(storage_summary, root, active_id=active.get("id"), limits=limits,
-                                         auto_cleanup=policy)
+        def read_storage():
+            result = storage_summary(root, active_id=active.get("id"), limits=limits, auto_cleanup=policy)
+            for row in result["runs"]:
+                with metadata_lock:
+                    cached = row["id"] in unsaved_metadata
+                if cached and row["protected_reason"] != UNREADABLE_RUN_REASON:
+                    # A status this server could not save drives its recovery, as on run detail.
+                    # One run whose files fail now keeps the row storage built; the rest still list.
+                    with contextlib.suppress(OSError, ValueError, TypeError, RecursionError):
+                        row["recovery"] = run_recovery(root / row["id"], metadata(root / row["id"]),
+                                                       active_id=active.get("id"))
+            return result
+
+        result = await run_in_threadpool(read_storage)
         def latest_cleanup():
             if last_auto_cleanup:
                 return dict(last_auto_cleanup)
@@ -2879,7 +2928,10 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if not directory.is_dir() or not any((directory / name).is_file() for name in
                                                 ("report.json", ".web.json", "summary.json")):
                 raise HTTPException(404, "Unknown run")
-            set_kept(directory, body.keep)
+            try:
+                set_kept(directory, body.keep)
+            except ValueError as error:  # nothing could be recorded: never a silent success
+                raise HTTPException(409, str(error)) from None
             return {"id": identifier, "kept": body.keep}
 
         return await run_in_threadpool(update_keep)
@@ -2892,7 +2944,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def list_runs_saved(snapshot):
         rows = []
         for directory in (root.iterdir() if root.exists() else ()):
-            if not directory.is_dir() or directory.is_symlink() or directory.name.startswith("."):
+            if not directory.is_dir() or _storage.is_link(directory) or directory.name.startswith("."):
                 continue
             try:
                 rows.append(run_summary(run_detail(directory.name, listing=True, snapshot=snapshot)))
@@ -2902,8 +2954,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 # One unreadable run must not hide the rest of History.
                 rows.append(dict.fromkeys(("run_id", "overall", "abort_reason", "stop_kind", "progress",
                                            "baseline_id", "started_at", "finished_at", "bytes"))
-                            | {"id": directory.name, "state": states.RUN_ERROR, "terminal": True,
-                               "recoverable": False, "error": "Saved run files are unreadable.",
+                            | {"id": directory.name, "state": states.RUN_ERROR, "activity": None, "terminal": True,
+                               "recoverable": False, "recovery": dict(NO_RECOVERY),
+                               "error": "Saved run files are unreadable.",
                                "kept": (directory / ".keep").exists(), "targets": [],
                                "check_counts": dict.fromkeys(states.CHECK_STATUSES, 0),
                                "request_counts": None})
@@ -2915,7 +2968,6 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         config = body.config
         if execute:
             require_restart_allowed(config, mode=body.mode, restart_target=body.restart_target)
-        config._migration_notes = list(dict.fromkeys([*config._migration_notes, *body.migration_notes]))
         body.attach_api_keys(config)
         if body.mode == "normal":
             if config.restart_target or body.restart_target:
@@ -2930,7 +2982,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if config.restart_target and config.restart_target != body.restart_target:
                 raise HTTPException(422, "Restart targets must match")
             config = config.model_copy(update={"restart_target": body.restart_target})
-        if config.custom_fixtures and "correctness" in config.checks:
+        if custom_fixtures_used(config):
             try:
                 load_custom_fixtures(config.custom_fixtures)
             except (OSError, ValueError, ValidationError) as exc:
@@ -2957,7 +3009,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             recovery_pause.set()
             admit("start_run")
             config, baseline = await run_in_threadpool(prepare_run, body)
-            if "load" in config.checks:
+            if "prefill" in config.checks:
+                config._preflight_context_windows = await probe_context_windows(config)
+            elif "load" in config.checks:
                 windows = await probe_context_windows(config)
                 config._preflight_context_windows = {**cached_context_windows(config), **windows}
             _validated_plan(config)
@@ -2980,6 +3034,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             directory = _directory(root, identifier)
             await run_in_threadpool(directory.mkdir, parents=True)
             meta = {"id": identifier, "state": states.RUN_RUNNING, "started_at": _now(), "heartbeat_at": _now(), "owner_pid": os.getpid(), "owner_host": socket.gethostname(),
+                    "owner_process_identity": _storage.process_identity(os.getpid()),
                     "config": safe_config(config.model_dump(mode="json")), "baseline_id": body.baseline_id,
                     **stopping_fields(None)}
             await run_in_threadpool(save_metadata, directory, meta)
@@ -3003,7 +3058,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             while len(feeds) > 4:
                 feeds.popitem(last=False)
             active["task"] = asyncio.create_task(execute(active, config, baseline))
-            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False, "migration_notes": config._migration_notes,
+            return {"id": identifier, "state": states.RUN_RUNNING, "terminal": False,
                     "live_conditions": waiting}
 
     def unsaved(identifier: str) -> bool:
@@ -3019,7 +3074,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             path = directory / "report.json"
             meta = metadata(directory)
             # A cached unsaved status is not part of the file revision key (R-b).
-            if (snapshot.get("id") != identifier and path.is_file() and not path.is_symlink()
+            if (snapshot.get("id") != identifier and path.is_file() and not _storage.is_link(path)
                     and not unsaved(identifier)
                     and meta.get("state") not in states.RUN_IN_PROGRESS_STATES):
                 def revision(name):
@@ -3039,12 +3094,25 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             return _json_response(run_detail(identifier, snapshot=snapshot))
         return await run_in_threadpool(read)
 
+    def run_files_revision(identifier: str) -> tuple:
+        """The identity of the run files recovery and derivation decide from (no parse)."""
+        directory = root / identifier
+
+        def revision(name):
+            try:
+                return _file_revision(directory / name)
+            except OSError:
+                return None
+
+        return tuple(revision(name) for name in ("report.json", ".web.json", "evidence.jsonl"))
+
     @app.get("/api/runs/{identifier}/events")
     async def run_events(identifier: str, after: int = Query(0, ge=0)):
         _directory(root, identifier)
         deadline = asyncio.get_running_loop().time() + _EVENT_WAIT_SECONDS
-        recoverable = False
+        recovery = dict(NO_RECOVERY)
         while True:
+            activity = None
             feed = feeds.get(identifier)
             if feed is None:
                 detail = await run_in_threadpool(partial(run_detail, identifier, journal_after=after,
@@ -3053,36 +3121,53 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining > 0 and detail["journal_idle"]:
                         await asyncio.sleep(remaining)
-                        detail = await run_in_threadpool(run_detail, identifier, journal_after=after)
+                        detail = await run_in_threadpool(partial(run_detail, identifier, journal_after=after,
+                                                                 report_content=False))
                     if detail["state"] in states.RUN_IN_PROGRESS_STATES:
                         return {"seq": detail["seq"], "reset": detail["journal_reset"], "idle": detail["journal_idle"],
                                 "events": [], "records": detail["live_requests"], "checks": [], "state": detail["state"],
-                                "terminal": detail["terminal"], "recoverable": detail["recoverable"],
-                                "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
+                                "activity": detail["activity"], "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                                "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                                 "scale_down_control": detail.get("scale_down_control"),
                                 "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
                                 "live_request_summary": detail["live_request_summary"],
                                 "live_request_count": detail["live_request_count"]}
                 return {"seq": detail["seq"], "reset": True, "events": [], "records": [], "checks": [],
                         "state": detail["state"], "error": detail.get("error"),
-                        "terminal": detail["terminal"], "recoverable": detail["recoverable"],
-                        "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
+                        "activity": detail["activity"], "terminal": detail["terminal"], "recoverable": detail["recoverable"],
+                        "recovery": detail["recovery"], "stop_kind": detail["stop_kind"], "abort_reason": detail["abort_reason"],
                         "scale_down_control": detail.get("scale_down_control"),
                         "timeout_warnings": detail["timeout_warnings"], "progress": detail["progress"],
                         "live_request_summary": detail["live_request_summary"],
                         "live_request_count": detail["live_request_count"]}
-            recoverable = False
-            # Rows the files can still advance show the same derived state as detail/list (I1).
-            if feed.get("terminal") and feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR):
-                revision = metadata_revision(identifier)  # taken before the read
-                # Listing mode: derivation needs the small cached report fields, never a
-                # full parse of an unchanged (possibly huge) report per poll (C2).
-                detail = await run_in_threadpool(partial(run_detail, identifier, listing=True))
-                recoverable = detail["recoverable"]
-                reconcile_feed(identifier, {key: detail.get(key) for key in (
-                    "state", "abort_reason", "stop_kind", "error", "error_id")},
-                    request_counts=detail["progress"].get("request_counts"), revision=revision)
+            recovery = dict(NO_RECOVERY)
+            terminal_detail = None
+            if feed.get("terminal"):
+                # Every terminal poll re-derives (state, recovery) from the files, as detail
+                # does. Requesting detail without its report body uses the schema validation
+                # and compact fields cached for this revision, including validation failures.
+                # Nothing derived is kept between polls. The terminal fields and the feed's
+                # reconcile come from one run_detail snapshot; it reconciles the feed only
+                # when the files and metadata did not change during the read. If no read is
+                # stable, the last read's terminal fields are answered and nothing is stored.
+                for _ in range(3):
+                    read_from = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
+                    detail = await run_in_threadpool(partial(run_detail, identifier, report_content=False))
+                    read_to = (await run_in_threadpool(run_files_revision, identifier), metadata_revision(identifier))
+                    if read_from == read_to:
+                        break
                 feed = feeds.get(identifier, feed)
+                terminal_detail = detail
+                # Interrupted/error rows always reconcile; any other terminal row adopts the
+                # files' state only when it differs (no extra delta when unchanged).
+                if read_from == read_to and (feed["state"] in (states.RUN_INTERRUPTED, states.RUN_ERROR)
+                                             or detail["state"] != feed["state"]):
+                    reconcile_feed(identifier, {key: detail.get(key) for key in (
+                        "state", "abort_reason", "stop_kind", "error", "error_id")},
+                        request_counts=detail["progress"].get("request_counts"), revision=read_from[1])
+                    feed = feeds.get(identifier, feed)
+                recovery = dict(detail["recovery"])
+                activity = detail["activity"]
             seq = feed["seq"]
             oldest = feed["deltas"][0]["seq"] if feed["deltas"] else seq + 1
             reset = after < oldest - 1 or after > seq
@@ -3123,18 +3208,20 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 key = (event.get("target"), event["condition"]["id"])
                 checks[key] = feed.get("conditions", {}).get(key, event)
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
-                "checks": list(checks.values()), "state": feed["state"],
-                "terminal": feed["state"] in states.RUN_TERMINAL_STATES,
-                "recoverable": recoverable,
+                "checks": list(checks.values()), "state": terminal_detail["state"] if terminal_detail else feed["state"],
+                "terminal": (terminal_detail["state"] if terminal_detail else feed["state"]) in states.RUN_TERMINAL_STATES,
+                "recovery": recovery, "recoverable": recovery["state"] in states.RECOVERY_ACTIVE_STATES,
                 "progress": run_wire.progress_snapshot(feed), "live_request_count": feed["live_request_count"],
                 "scale_down_control": feed.get("scale_down_control", feed["meta"].get("scale_down_control")),
                 "live_request_summary": feed["live_request_summary"],
+                "activity": activity,
                 "live_preparations": list(feed["live_preparations"].values()),
                 "timeout_warnings": list(feed["live_timeout_warnings"].values()),
-                "phases": feed["phases"], "abort_reason": feed["stop"]["abort_reason"],
-                "stop_kind": feed["stop"]["stop_kind"],
-                "error": feed["meta"].get("error"),
-                "error_id": feed["meta"].get("error_id")}
+                "phases": feed["phases"],
+                "abort_reason": terminal_detail.get("abort_reason") if terminal_detail else feed["stop"]["abort_reason"],
+                "stop_kind": terminal_detail.get("stop_kind") if terminal_detail else feed["stop"]["stop_kind"],
+                "error": terminal_detail.get("error") if terminal_detail else feed["meta"].get("error"),
+                "error_id": terminal_detail.get("error_id") if terminal_detail else feed["meta"].get("error_id")}
 
     @app.get("/api/runs/{identifier}/performance")
     async def performance_selection(identifier: str, target: str | None = None, window: str | None = None):
@@ -3159,6 +3246,99 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return _json_response(selected_performance(identifier, target, window, snapshot))
         return await run_in_threadpool(select)
 
+    def read_analysis_report(identifier: str) -> RunReport:
+        directory = _directory(root, identifier)
+        path = directory / "report.json"
+        # Analysis only needs lifecycle facts, without the History event projection.
+        try:
+            meta = read_run_metadata(directory / ".web.json")
+        except UnreadableMetadataError:
+            raise HTTPException(404, "Saved run status is unavailable") from None
+        state, events = meta.get("state"), meta.get("events", [])
+        if ((state is not None and state not in states.RUN_STATES)
+                or not isinstance(events, list) or any(not isinstance(event, dict) for event in events)):
+            raise HTTPException(404, "Saved run status is unavailable")
+        if state in states.RUN_IN_PROGRESS_STATES and run_alive(directory, meta):
+            raise HTTPException(409, "Wait for the run to finish before analyzing its report")
+
+        def revision():
+            try:
+                if _directory(root, identifier) == directory and not _storage.is_link(path):
+                    return _file_revision(path)
+            except (OSError, HTTPException):
+                pass
+            return None
+
+        before = revision()
+        try:
+            report = _report(path)
+        except (AttributeError, KeyError, TypeError, OverflowError):
+            # Legacy readers can raise on incompatible nested saved aggregates.
+            raise HTTPException(404, "Report unavailable or unreadable") from None
+        finally:
+            if revision() != before:
+                raise HTTPException(409, "The saved report changed while it was read. Refresh History and try again.") from None
+        if before is None:
+            raise HTTPException(404, "Report unavailable")
+        return report
+
+    @app.post("/api/runs/{identifier}/recheck", response_model=RecheckResponse, response_model_exclude_unset=True)
+    async def recheck_saved_run(identifier: str, body: RecheckRequest):
+        def recheck():
+            report = read_analysis_report(identifier)
+            if not report.finished_at.strip():
+                raise HTTPException(422, "The saved report does not record a finished run")
+            try:
+                if body.first_output_ms is not None:
+                    from .first_answer import recheck_first_answer
+
+                    check_id = "first_output"
+                    result = recheck_first_answer(report, target=body.target, first_output_ms=body.first_output_ms)
+                else:
+                    from .answer_evaluation import recheck_correctness
+
+                    check_id = "correctness"
+                    result = recheck_correctness(report, target=body.target, min_correctness=body.min_correctness)
+            except ValueError as exc:
+                raise HTTPException(422, public_reason(str(exc))) from None
+            except (AttributeError, KeyError, TypeError, OverflowError):
+                raise HTTPException(422, "The saved evidence is invalid for recheck") from None
+            try:
+                return public_recheck(result, check_id)
+            except ValidationError:
+                raise HTTPException(422, "The saved evidence is invalid for recheck") from None
+
+        async with start_lock:
+            admit("compare")
+            return await run_in_threadpool(recheck)
+
+    @app.post("/api/experiments", response_model=ExperimentResponse)
+    async def compare_experiment(body: ExperimentRequest):
+        def read_side(identifier):
+            try:
+                return read_analysis_report(identifier), None
+            except HTTPException as exc:
+                reason = {
+                    404: "The saved report is unavailable. Refresh History and try again.",
+                    410: "The saved report uses an incompatible schema.",
+                    409: exc.detail,
+                    422: exc.detail,
+                }[exc.status_code]
+                return None, reason
+
+        def compare():
+            from .experiments import compare_saved_pairs
+
+            result = compare_saved_pairs(
+                ((pair.order, pair.a_id, pair.b_id) for pair in body.pairs),
+                target=body.target, point_id=body.point_id, reader=read_side,
+            )
+            return public_experiment(result)
+
+        async with start_lock:
+            admit("compare")
+            return await run_in_threadpool(compare)
+
     @app.post("/api/runs/{identifier}/compare")
     async def compare_saved_run(identifier: str, body: CompareRun):
         # Serialize with cleanup and start. Comparison uses only saved evidence; it
@@ -3169,7 +3349,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             detail = run_detail(identifier)
             if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
                 raise HTTPException(409, "Wait for a completed report before comparing")
-            reference = next((item for item in saved_baselines() if item["id"] == body.baseline_id), None)
+            reference = next((item for item in baselines.saved_baselines(root) if item["id"] == body.baseline_id), None)
             if reference is None:
                 raise HTTPException(404, "Unknown saved baseline")
             directory = _directory(root, identifier)
@@ -3209,7 +3389,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def request_evidence(identifier: str, request_id: str):
         directory = _directory(root, identifier)
         path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             raise HTTPException(404, "Saved request evidence is not available yet")
         from .report_stream import load_request
         try:
@@ -3218,7 +3398,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(404, "Saved request evidence is unavailable or unreadable") from error
         if record is None:
             raise HTTPException(404, "Unknown request")
-        return record.model_dump(mode="json")
+        return run_wire.public_request_record(record)
 
     @app.get("/api/runs/{identifier}/conditions/{condition_id}/requests")
     async def condition_requests(identifier: str, condition_id: str, status: str | None = None,
@@ -3237,7 +3417,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     @_gone_as_404
     def saved_condition_page(directory, condition_id, target, status, page, page_size):
         path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             raise HTTPException(404, "Report is not available")
         index = saved_condition_requests(str(path), *_file_revision(path))
         meta = metadata(directory)
@@ -3300,7 +3480,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(404, "Unknown report format")
         directory = _directory(root, identifier)
         path = directory / "report.json"
-        if path.is_symlink() or not path.is_file():
+        if _storage.is_link(path) or not path.is_file():
             raise HTTPException(404, "Report is not available yet")
         return _ReportDownload(path, extension, identifier, json_download_lock, page_renders.render,
                                record_download_resources, render_admission)
@@ -3311,7 +3491,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
 
     @app.get("/api/baselines")
     def list_baselines():
-        return {"baselines": saved_baselines()}
+        return {"baselines": baselines.saved_baselines(root)}
 
     @app.post("/api/baselines", status_code=201)
     async def save_baseline(body: SaveBaseline):
@@ -3319,42 +3499,21 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         return await run_in_threadpool(save_baseline_saved, body, snapshot)
 
     def save_baseline_saved(body: SaveBaseline, snapshot: dict):
-        with baseline_lock:
-            return save_baseline_locked(body, snapshot)
-
-    def save_baseline_locked(body: SaveBaseline, snapshot: dict):
         name = body.name.strip()
         if not name:
             raise HTTPException(422, "Choose a baseline name")
         detail = run_detail(body.run_id, snapshot=snapshot)
         if detail["state"] != states.RUN_COMPLETED or detail["report"] is None:
             raise HTTPException(409, "Wait for the run report before saving a baseline")
-        existing = next((item for item in saved_baselines() if item["name"] == name), None)
-        if existing and not body.replace:
-            raise HTTPException(409, "That baseline name exists; explicitly replace it or use another name")
-        identifier = existing["id"] if existing else uuid.uuid4().hex
-        directory = _directory(baseline_root, identifier)
-        created = not directory.exists()
-        directory.mkdir(parents=True, exist_ok=True)
-        summary = {"id": identifier, "name": name, "run_id": body.run_id,
-                   "saved_at": _now(), "overall": detail["report"]["overall"],
-                   "targets": _targets(detail["config"])}
         try:
-            save_baseline_report(_directory(root, body.run_id) / "report.json",
-                                 directory / "report.json", replace=True)
-            _write(directory / "baseline.json", summary)
-        except BaseException as error:
-            if created:
-                try:
-                    shutil.rmtree(directory)
-                except OSError:
-                    pass
-            if isinstance(error, ValueError):
-                raise HTTPException(422, "Baseline source is invalid or changed; reload the run and try again.") from None
-            if isinstance(error, OSError):
-                raise HTTPException(507, "Baseline could not be saved. Check disk space and write permissions.") from None
-            raise
-        return summary
+            return baselines.save_named_baseline(root, _directory(root, body.run_id) / "report.json",
+                                                 name, replace=body.replace)
+        except baselines.NamedBaselineExists as error:
+            raise HTTPException(409, str(error)) from None
+        except ValueError:
+            raise HTTPException(422, "Baseline source is invalid or changed; reload the run and try again.") from None
+        except OSError:
+            raise HTTPException(507, "Baseline could not be saved. Check disk space and write permissions.") from None
 
     static = Path(__file__).with_name("static")
 

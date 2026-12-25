@@ -5,15 +5,25 @@ really wait. The guard *counts* real waits (it never times anything) and fails
 the test at teardown when the count is above zero.
 
 Counted waits
-- A real event-loop timer that *fires* after waiting more than 5 ms: a
+- A real event-loop timer of more than 5 ms, counted when it is *created*: a
   ``call_at``/``call_later`` (so ``asyncio.sleep``, ``wait_for``, ``timeout``...)
-  scheduled on a loop that is not a ``VirtualLoop``, from an attributed thread,
-  whose callback actually runs. Only a fired timer proves the test waited for
-  the clock. A timer that is cancelled first (a hang guard such as a request
-  timeout or ``asyncio.run``'s executor-shutdown cap) is never counted, so the
-  verdict does not depend on whether the loop happened to be idle in ``select``
-  when work arrived (it did, on a loaded CI runner: findings F95). ``VirtualLoop``
-  timers are virtual and never counted.
+  on a loop that is not a ``VirtualLoop``, from an attributed thread. Counting at
+  creation makes the verdict independent of runner speed. Counting only timers
+  that *fired* flagged product code with a periodic timer (the run monitor's
+  ``asyncio.sleep(.05)``) only when a slow runner made the run outlast one period,
+  so the same test passed locally and failed on CI. A hang guard (request
+  timeout, ``wait_for``) on a real loop is counted too: it is real time the test
+  is exposed to, whether or not the loop is idle when work arrives (F95).
+  ``VirtualLoop`` timers are virtual and never counted.
+  Excluded asyncio-internal timers (``ASYNCIO_INTERNAL_TIMERS``), which every
+  ``asyncio.run``/``asyncio.Runner`` creates whatever the test does:
+  * ``BaseEventLoop.shutdown_default_executor``: from Python 3.12.4 runner close
+    wraps the executor join in a 300 s ``timeouts.timeout`` cap (3.11 has no cap
+    and creates no timer). Counting it would flag every ``asyncio.run`` with an
+    executor job on 3.12.4+ only, so the lists would differ by Python version.
+  No other timer is created by ``asyncio.run``/``Runner`` themselves on 3.11-3.13
+  (``shutdown_asyncgens`` and task cancellation create none); the planted tests in
+  ``tests/test_realtime_baseline.py`` pin both cases.
 - ``select`` on the concrete selector classes (Kqueue/Epoll/Poll/Select/Devpoll)
   with a finite ``timeout > 0`` from *no* running loop, when a frame under
   ``tests/`` is on the stack (``subprocess`` timeouts, raw ``selectors`` use).
@@ -76,6 +86,9 @@ RECORD_ENV = "GIRAFFE_REALTIME_RECORD"
 EXEMPT_FRAMES = {
     ("giraffe/open_files.py", "_macos_cap"): "macOS sysctl kernel-constant probe; cached; not timing (F33)",
 }
+# asyncio functions whose own timers every asyncio.run/Runner creates (module docstring).
+ASYNCIO_INTERNAL_TIMERS = frozenset({("base_events.py", "shutdown_default_executor")})
+_ASYNCIO_DIR = os.path.dirname(os.path.abspath(asyncio.__file__)) + os.sep
 import giraffe as _giraffe  # noqa: E402
 _GIRAFFE_DIR = os.path.dirname(os.path.abspath(_giraffe.__file__)) + os.sep
 _THREADING_FILE = threading.__file__
@@ -194,6 +207,18 @@ def _exempt(frame) -> bool:
     return False
 
 
+def _asyncio_internal(frame) -> bool:
+    """Whether an ``ASYNCIO_INTERNAL_TIMERS`` function is on the stack below any non-asyncio frame."""
+    while frame is not None:
+        name = frame.f_code.co_filename
+        if not name.startswith(_ASYNCIO_DIR):
+            return False
+        if (name[len(_ASYNCIO_DIR):], frame.f_code.co_name) in ASYNCIO_INTERNAL_TIMERS:
+            return True
+        frame = frame.f_back
+    return False
+
+
 def _hit(kind: str, timeout, frame) -> None:
     if _exempt(frame):
         return
@@ -250,12 +275,8 @@ def install() -> None:
         if (_State.nodeid is not None and delay > THRESHOLD_SECONDS
                 and not isinstance(self, VirtualLoop) and _attributed()):
             frame = sys._getframe(1)
-            scheduled = callback
-
-            def fired(*fired_args):
-                _hit(f"{type(self).__name__} timer fired", round(delay, 3), frame)
-                return scheduled(*fired_args)
-            callback = fired
+            if not _asyncio_internal(frame):
+                _hit(f"{type(self).__name__} timer created", round(delay, 3), frame)
         return real_call_at(self, when, callback, *args, context=context)
     call_at.__wrapped__ = real_call_at
     asyncio.BaseEventLoop.call_at = call_at

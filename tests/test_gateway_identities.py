@@ -66,6 +66,7 @@ async def test_missing_identity_credentials_never_fall_back(monkeypatch, identit
         record = await client.execute(request(identity))
     assert not seen and record.status == "failed"
     assert record.error == "Test identity credentials are unavailable."
+    assert (record.error_code, record.exception_class) == ("identity_unavailable", None)
     assert record.identity == identity
 
 

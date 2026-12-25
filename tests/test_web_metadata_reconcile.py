@@ -270,7 +270,8 @@ async def test_s7_concurrent_keep_and_cleanup_during_sweep(tmp_path, monkeypatch
             return
         meta, _ = await assert_consistent(client, directory)
     assert "released_evidence" in meta and meta["state"] == states.RUN_INTERRUPTED
-    assert (directory / "report.json").exists()
+    # #213 (4751070565): the release saved mid-sweep wins; nothing is published over it.
+    assert not (directory / "report.json").exists() and (directory / "evidence.jsonl").exists()
 
 
 # R-b: a row whose final status lives only in unsaved_metadata is never served from the

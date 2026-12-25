@@ -25,7 +25,7 @@ function reset(){
   state.detail={id:'saved',report:{manifest:{config:saved}},baseline_id:'saved-parent'};
   state.baselines=[{id:'saved-baseline',run_id:'saved'}];
   state.prefillBaseline='current-baseline';state.setupStep=3;state.focusSetupOnEntry=true;
-  state.migrationNotes=['initial-note'];state.gatewayAccessDraft={};
+  state.gatewayAccessDraft={};
   location.hash='#runs/saved';requests=[];toasts=[];renders=0;
   nodes['#config-error']={hidden:true,textContent:''};
   nodes['#form-error']={hidden:true,textContent:''};
@@ -33,7 +33,7 @@ function reset(){
 api=(path,options)=>new Promise((resolve,reject)=>{
   const body=JSON.parse(options.body);
   requests.push({path,body,
-    succeed:()=>resolve({config:clone(body),migration_notes:[body.targets[0].model+'-note']}),
+    succeed:()=>resolve({config:clone(body)}),
     fail:()=>reject(new Error(body.targets[0].model+'-error'))});
 });
 function click(action){return listeners.click({target:{closest:q=>q==='[data-action]'?{dataset:{action}}:null}});}
@@ -42,7 +42,7 @@ async function flush(){for(let i=0;i<12;i++)await Promise.resolve();}
 async function settle(index,success){requests[index][success?'succeed':'fail']();await flush();}
 function snapshot(){return JSON.stringify({
   model:state.config.targets[0].model,baseline:state.prefillBaseline,step:state.setupStep,
-  focus:state.focusSetupOnEntry,notes:state.migrationNotes,hash:location.hash,toasts,
+  focus:state.focusSetupOnEntry,hash:location.hash,toasts,
   jsonDraft:state.jsonDraft,jsonValidation:state.jsonValidation,configError:nodes['#config-error'],
   formError:nodes['#form-error'],renders
 });}

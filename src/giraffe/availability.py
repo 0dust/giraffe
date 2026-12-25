@@ -82,9 +82,6 @@ class WindowFacts:
         self.owned_checks = self.identity.owned_checks
         self.d = len(self.dispatched)
         self.c_in = len(self.population)
-        end = self.window.get("end_ms")
-        self.late = [r for r in self.dispatched if r.completed_ms is not None and end is not None
-                     and (r.completed_ms > end if self.window.get("end_inclusive") else r.completed_ms >= end)]
         self.in_flight = [r for r in self.dispatched if r.completed_ms is None]
         self.config = self.report.manifest.get("config", {})
         target = self.window.get("target") or (self.cohort[0].target if self.cohort else None)
@@ -93,7 +90,7 @@ class WindowFacts:
         self.judging_stop = self.evidence.judging_stop
         # A cohort identifies workload ownership, never interruption of a stage.
         # Only this window's dispatches/completions can establish that it stopped.
-        own = [*self.dispatched, *self.late, *self.in_flight, *self.population]
+        own = [*self.dispatched, *self.in_flight, *self.population]
         interrupted = any(cancelled_by_stop(r) or (r.completed_ms is None and not r.intentional
                           and r.status != states.REQUEST_COMPLETED and r.dispatch_ms is not None) for r in own)
         start = self.window.get("start_ms")
@@ -133,6 +130,7 @@ class WindowFacts:
         self.reasoning_unseparated = sum(self.has_reasoning(r) and r.output_tokens is None
                                         and r.completion_tokens is not None for r in self.good)
         self.pace_reasons = Counter(reason[0] for r in self.good if (reason := r.generation_pace_reason))
+        self.token_timing_reasons = Counter(reason[0] for r in self.good if (reason := r.token_timing_reason))
         self.first_token_reasons = Counter(r.first_token_reason for r in self.population if r.first_token_reason)
         self.no_usage = sum(r.completion_tokens is None and r.output_tokens is None for r in self.good)
         self.no_cached = sum(r.cached_prompt_tokens is None for r in self.good)
@@ -287,19 +285,6 @@ def failed_reply_summary(f):
     return f"; most common: {label}, {count} of {f.n_failed}" if label else ""
 
 
-def window_gap(rule, f):
-    if "replies" not in rule.dependencies or f.c_in or not f.d or f.window.get("kind") != "stage":
-        return None
-    duration = f"{f.duration:g} s " if f.duration else ""
-    outcome = (f"{len(f.late)} finished after it ended (during drain)." if f.late else
-               f"{len(f.in_flight)} had not finished when the run ended.")
-    reason = f"This {duration}stage dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
-    action = ("Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
-              if f.ran("load") else
-              "Choose the Drain window or the full run in the Measurement menu to see these replies.")
-    return Explanation("too_few_samples", reason, action)
-
-
 def precondition(rule, f):
     if "replies" not in rule.dependencies:
         return None
@@ -377,8 +362,11 @@ def usage(key, row, f):
 
 
 def pace(key, row, f):
+    return pace_reason(key, f, *f.dominant(f.pace_reasons))
+
+
+def pace_reason(key, f, code, count):
     from . import states
-    code, count = f.dominant(f.pace_reasons)
     m = f.n_good
     name = "generation pace" if key == "generation_pace" else "TPOT"
     if code == "not_streamed":
@@ -406,10 +394,6 @@ def pace(key, row, f):
         return Explanation("endpoint_unsupported", f"The endpoint reported only a final token total on {count}/{m} replies; {name} needs token counts at the first and last streamed read.",
             "Use streamed logprobs or set request_options.stream_options.continuous_usage_stats: true on a compatible server.",
             "Giraffe uses streamed logprobs automatically when supported. Enable cumulative completion token usage alongside streamed content; final-only usage cannot establish generation pace (README: Measuring generation pace).")
-    # Direct TPOT additionally needs a proven first event boundary and schema 1.
-    if key == "tpot_direct":
-        return Explanation("data_missing", "No proven first answer-token boundary was recorded for direct TPOT.",
-                           "Rerun with streaming and token evidence; the TPOT estimate remains available when read-boundary counts are known.")
     return Explanation("data_missing", "No usable answer-read token interval was recorded.", "Rerun with streaming and token counts at the first and last answer reads.")
 
 
@@ -441,12 +425,41 @@ def client_ttft(key, row, f):
                        "Open the streamed content-event evidence for these requests.")
 
 
-def itl(key, row, f):
+def token_timing(key, row, f):
+    """ITL and direct TPOT share one per-reply eligibility rule, so they share its explanation.
+
+    An observed exclusion reason explains the gap first; only unproven token counts
+    look to the logprobs probe evidence for why the tokens could not be proven.
+    """
     from . import states
     evidence = f.token_evidence["logprobs"]
+    code, count = f.dominant(f.token_timing_reasons)
+    m = f.n_good
+    if code == "no_timing":
+        return LEGACY_TIMING
+    if code == "not_streamed":
+        return nonstreamed(f)
+    if code == "no_usage":
+        return usage(key, row, f)
+    if code in {"reasoning_unseparated", "short_answer"}:
+        return pace_reason(key, f, code, count)
+    if code == "truncated":
+        return Explanation("data_missing", f"Receipt-event evidence was truncated on {count}/{m} valid replies.", "Collect a shorter response.")
+    if code == "reasoning_inline":
+        return Explanation("data_missing", f"Reasoning appeared inline in the answer on {count}/{m} replies, so answer tokens have no separate arrival times.",
+                           "Use a server reasoning parser that returns reasoning as a separate field.")
+    if code == "single_arrival":
+        return Explanation("data_missing", f"Every answer token arrived in one network read on {count}/{m} replies, so there is no interval to time.",
+                           "Raise the output length; if answers are long and still arrive at once, something is buffering the stream before Giraffe reads it.")
+    if code not in (None, "unproven_tokens"):
+        return Explanation("data_missing", "No answer-arrival interval with proven token counts was recorded.",
+                           "Open the streamed content-event evidence for these requests.")
     if evidence.get(states.TOKEN_EVIDENCE_SUPPORTED):
-        return Explanation("data_missing", f"Streamed logprobs were requested but {evidence[states.TOKEN_EVIDENCE_SUPPORTED]}/{f.n_good} replies lack separate single-token reads with matching answer usage.",
-                           "The server or a proxy is batching tokens; test the endpoint directly. Mean TPOT is still reported when token counts are available.")
+        if code == "unproven_tokens":
+            return Explanation("data_missing", f"Streamed logprobs did not account for every answer token or did not match usage on {count}/{m} valid replies.",
+                               "Check that every streamed answer chunk carries logprobs.content and that usage counts match the streamed tokens.")
+        return Explanation("data_missing", "No answer-arrival interval with proven token counts was recorded.",
+                           "Open the streamed content-event evidence for these requests.")
     if evidence.get(states.TOKEN_EVIDENCE_REJECTED):
         return Explanation("endpoint_unsupported", "The endpoint rejected logprobs, so chunk gaps cannot establish individual token arrival times.")
     if evidence.get(states.TOKEN_EVIDENCE_NOT_RETURNED):
@@ -516,7 +529,9 @@ def load_owned(key, row, f):
         if f.interference_enabled:
             return Explanation("not_applicable", "This window has no matched short/long interference comparison; enabling interference alone does not create a comparison here.",
                                "Choose an interference comparison in the Measurement menu.")
-        label = "Short request during an active long answer" if f.interference_mode == "short_during_long" else "Long input during an active short stream"
+        from .load_test import workload_title
+
+        label = workload_title("interference", f.interference_mode)
         return Explanation("not_configured", "Interference is not enabled for this Load test window.",
                            f"Enable {label} (workloads.interference.enabled) in Load test settings.")
     if key == "sampled_concurrency":
@@ -526,7 +541,7 @@ def load_owned(key, row, f):
         return Explanation("data_missing", "No intended-concurrency transitions were recorded for this Load test window.",
                            "Rerun with the current Giraffe to record the concurrency schedule.")
     if key == "workload_occupancy":
-        return Explanation("data_missing", "Per-workload occupancy and share accounting was not recorded for this Load test window.",
+        return Explanation("data_missing", "No reliable per-workload occupancy and share accounting is available for this Load test window.",
                            "Open the load-point results and check workload delivery and occupancy accounting.")
     if key == "highest_acceptable_rate":
         if not f.latency_limits:
@@ -535,10 +550,10 @@ def load_owned(key, row, f):
             gap = scoring_gap(f, "load")
             if gap:
                 return gap
-        return Explanation("data_missing", "No tested arrival rate met the recorded acceptance criteria in this window.",
-                           "Open the arrival-rate load-point results and resolve their failed acceptance criteria.")
+        return Explanation("data_missing", "The available evidence does not establish an accepted arrival rate in this window.",
+                           "Check the arrival-rate results for delivery gaps and failed acceptance criteria.")
     if key == "drops":
-        return Explanation("data_missing", "The scheduled-arrival ledger was not recorded for this Load test window; local drops cannot be distinguished from unsent work.",
+        return Explanation("data_missing", "No reliable scheduled-arrival ledger is available for this Load test window. Local drops cannot be distinguished from unsent work.",
                            "Rerun with the current Giraffe to record scheduled, dispatched and unsent requests.")
     return Explanation("data_missing", "No intended arrival-rate transitions were recorded for this Load test window.",
                        "Rerun with the current Giraffe to record the arrival schedule.")
@@ -638,12 +653,14 @@ RULES = {
     "delayed_intervals": lambda k, r, f: Explanation("data_missing", "No client scheduling-health samples were recorded in this run.", "Rerun with a current Giraffe version to record client scheduling health."),
     "timing_quality": request_rate,
     "response_latency": response_latency, "first_useful_output": first_output,
-    "client_ttft": client_ttft, "itl": itl,
+    "client_ttft": client_ttft, "itl": token_timing,
     "first_reasoning": reasoning, "reasoning_tokens": reasoning, "reasoning_length": reasoning, "reasoning_read_gap": reasoning,
-    "tpot": pace, "tpot_estimate": pace, "tpot_direct": pace, "generation_pace": pace,
+    "tpot": pace, "tpot_estimate": pace, "tpot_direct": token_timing, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
     "completion_tail": lambda k, r, f: Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.", "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text."),
-    "client_preparation": lambda k, r, f: Explanation("data_missing", "Client preparation timestamps were not recorded for these requests.", "Rerun with a current Giraffe version to record client preparation timing."),
+    "client_preparation": lambda k, r, f: Explanation(
+        "data_missing", f"Preparation time was not recorded for {sum(x.client_preparation_ms is None for x in f.population)}/{f.n} requests in this window.",
+        "Open the request results (see Outcomes) for the requests without it."),
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,
     "cached_tokens": cache, "cached_length": cache, "cached_share": cache,
@@ -671,7 +688,7 @@ for _key in ("kv_cache", "prefix_cache", "prefix_hit_rate", "preemptions", "thro
 # rates, collectors and baseline caches do not require successful replies.
 RATE_USAGE = {"input_throughput", "output_throughput", "completion_throughput", "total_throughput",
               "output_rate", "output_per_in_flight", "total_per_in_flight"}
-REPLY_KEYS = {"response_latency", "first_useful_output", "first_reasoning", "reasoning_tokens", "reasoning_length",
+REPLY_KEYS = {"client_preparation", "response_latency", "first_useful_output", "first_reasoning", "reasoning_tokens", "reasoning_length",
               "reasoning_read_gap", "client_ttft", "itl", "tpot", "tpot_estimate", "tpot_direct", "generation_pace",
               "answer_read_gap", "longest_stream_pause", "answer_streaming", "completion_tail", "cached_tokens",
               "cached_length", "cached_share", "input_tokens", "input_length", "answer_tokens", "answer_length",
@@ -709,7 +726,7 @@ def with_stop(explanation, rule, f):
 def explain_window(metrics, distributions, facts):
     """Apply shared preconditions, then specific causes; never alter measured rows."""
     common_rule = Rule(None, frozenset({"replies", "timing", "streaming"}), stop_sensitive=True)
-    common = applicability(common_rule, facts) or window_gap(common_rule, facts) or precondition(common_rule, facts)
+    common = applicability(common_rule, facts) or precondition(common_rule, facts)
     common = with_stop(common, common_rule, facts)
     availability = ({name: getattr(common, name) for name in ("cause", "reason", "action")}
                     if common else None)
@@ -725,7 +742,7 @@ def explain_window(metrics, distributions, facts):
         if rule is None:
             rule = next((rule for prefix, rule in FAMILY_RULES if key.startswith(prefix)), Rule(unknown_rule))
         if row.get("cause") is None:
-            explanation = applicability(rule, facts) or window_gap(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
+            explanation = applicability(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
             explanation = with_stop(explanation, rule, facts)
             state = explanation.state or {
                 "not_applicable": "not_applicable", "endpoint_unsupported": "not_supported",

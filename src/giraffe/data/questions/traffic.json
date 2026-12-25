@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "traffic.long_input.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Notes:\nThe box label is L8N2.\nThe box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The box is gray. The bo\nReply with the box label only."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "L8N2"
+    },
+    {
+      "fixture_id": "traffic.long_output.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy exactly, with no extra text:\nblue red green yellow orange silver violet brown white black blue red green yellow orange silver violet brown white black blue red green yellow orange silver violet brown white black blue red"
+        }
+      ],
+      "scorer": "exact",
+      "expected": "blue red green yellow orange silver violet brown white black blue red green yellow orange silver violet brown white black blue red green yellow orange silver violet brown white black blue red"
+    }
+  ]
+}

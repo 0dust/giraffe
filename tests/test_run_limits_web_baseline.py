@@ -24,7 +24,7 @@ async def test_a4_null_limits_round_trip_web_config_channels(tmp_path, endpoint)
         second = await client.post(f"/api/config/{endpoint}", json=normalized)
         assert second.status_code == 200, second.text
         assert second.json()["config"] == normalized
-        assert second.json()["migration_notes"] == []
+        assert "migration_notes" not in second.json()
 
 
 async def test_a4_fresh_bootstrap_has_browser_limits_without_migration_notes(tmp_path):
@@ -32,7 +32,7 @@ async def test_a4_fresh_bootstrap_has_browser_limits_without_migration_notes(tmp
         result = (await client.get("/api/bootstrap")).json()
     assert result["config"]["config_version"] == 2
     assert {field: result["config"][field] for field in BROWSER_DEFAULT_RUN_LIMITS} == BROWSER_DEFAULT_RUN_LIMITS
-    assert result["migration_notes"] == []
+    assert "migration_notes" not in result
 
 
 @pytest.mark.parametrize("endpoint", ["draft", "preview", "validate", "plan"])

@@ -120,3 +120,270 @@ detail(multi);
 assert.deepEqual([...document.querySelectorAll('.comparison-group-heading')].map(node=>node.textContent).join('|'),
   'alpha · Answer correctness · Warm-up|beta · Answer correctness · Warm-up');
 ''', dom=True)
+
+
+UNSUPPORTED = {
+    "vllm": "vLLM reports KV-cache usage only as a fraction, not where it loaded the model.",
+    "tensorrt-llm": "TensorRT-LLM reports model memory only through its opt-in signed /memory_report, which Giraffe does not read.",
+    "tgi": "TGI /info names the model but reports no device or memory.",
+    "lmdeploy": "LMDeploy reports model identity only, not device or memory.",
+}
+PLACEMENTS = {
+    "cpu": {"state": "observed", "placement": "cpu", "gpu_share": 0.0, "share_basis": "total_allocation", "runtime": "ollama",
+            "source": "ollama /api/ps", "memory": [{"measure": "total_allocation", "device": None, "bytes": 4 * 1024**3},
+                                                   {"measure": "gpu_allocation", "device": None, "bytes": 0}]},
+    "gpu": {"state": "observed", "placement": "gpu", "gpu_share": 1.0, "share_basis": "weights", "runtime": "llamacpp",
+            "source": "llamacpp /models", "memory": [{"measure": "weights", "device": "CUDA0", "bytes": 512 * 1024**2}]},
+    "mixed": {"state": "observed", "placement": "mixed", "gpu_share": 5333539264 / 6591830464,
+              "share_basis": "total_allocation", "runtime": "ollama", "source": "ollama /api/ps", "memory": []},
+    "mixed_weights": {"state": "observed", "placement": "mixed", "gpu_share": 0.95, "share_basis": "weights",
+                      "runtime": "llamacpp", "source": "llamacpp /models", "memory": []},
+    "unavailable": {"state": "unavailable", "placement": None, "runtime": "ollama", "source": "ollama /api/ps",
+                    "reason": "Requested model was not loaded when placement was observed.", "memory": []},
+    "sglang": {"state": "partial", "placement": None, "gpu_share": None, "share_basis": None, "runtime": "sglang",
+               "source": "sglang /get_server_info",
+               "scope": "configured endpoint; per data-parallel rank, measured on each rank's first tensor-parallel "
+                        "device; other replicas unverified",
+               "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
+               "memory": [{"measure": "weight_load_delta", "device": "cuda DP0", "location": "gpu", "bytes": 3 * 1024**3},
+                          {"measure": "kv_cache_pool", "device": "cuda DP0", "location": "gpu", "bytes": 1024**3}]},
+    **{engine: {"state": "unavailable", "placement": None, "runtime": engine, "source": None, "reason": reason, "memory": []}
+       for engine, reason in UNSUPPORTED.items()},
+    "disabled": {"state": "unavailable", "placement": None, "runtime": None, "source": None,
+                 "reason": "Runtime discovery is not enabled.", "memory": []},
+}
+UNSUPPORTED_PLACEMENTS = tuple(UNSUPPORTED)
+PLACEMENT_TEXT = {
+    "cpu": "CPU · ollama /api/ps", "gpu": "GPU · llamacpp /models", "mixed": "Mixed · 19% CPU / 81% GPU · ollama /api/ps",
+    "mixed_weights": "Mixed · 5% CPU / 95% GPU of weights · llamacpp /models",
+    "unavailable": "Unavailable · Requested model was not loaded when placement was observed. · ollama /api/ps",
+    "sglang": "Memory only · SGLang reports device memory for the model but not a CPU/GPU split. · sglang /get_server_info",
+    **{engine: f"Unavailable · {PLACEMENTS[engine]['reason']}" for engine in UNSUPPORTED_PLACEMENTS},
+}
+PLACEMENT_MEMORY = {"cpu": "Total allocation 4 GiB · GPU memory (VRAM) 0 MiB", "gpu": "Weights (CUDA0) 512 MiB",
+                    "sglang": "Weight load memory (cuda DP0) 3 GiB · KV cache pool (cuda DP0) 1 GiB"}
+PLACEMENT_COMPARISON = {"baseline": PLACEMENTS["cpu"], "current": {**PLACEMENTS["cpu"], "memory": [
+    {"measure": "total_allocation", "device": None, "bytes": 5 * 1024**3},
+    {"measure": "gpu_allocation", "device": None, "bytes": 0}]}, "changed": False, "memory": [
+    {"measure": "total_allocation", "device": None, "baseline": 4 * 1024**3, "current": 5 * 1024**3, "difference": 1024**3}],
+    "memory_note": None, "interpretation": "Placement is a runtime observation; it does not change the comparison outcome."}
+PLACEMENT_COMPARISON_LINES = [
+    "Baseline model placement: CPU · ollama /api/ps", "Current model placement: CPU · ollama /api/ps",
+    "Total allocation: 4 GiB → 5 GiB (+1 GiB)"]
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_model_placement_line_follows_answered_by_for_supported_runtimes():
+    import json
+    run_render_checks(r'''
+const placements=%s,texts=%s,memory=%s;
+const targets=Object.fromEntries(Object.entries(placements).map(([name,record])=>[name,{deployment:{model_placement:record}}]));
+const saved=report([check('access','pass')],{observations:{targets}});
+saved.manifest.config.targets=Object.keys(placements).map(name=>({name,model:'m',url:'http://a/v1'}));
+state.detail={id:'saved-run',state:'completed',report:saved};
+document.querySelector('#main').innerHTML=renderConfig(saved);
+const lines=[...document.querySelectorAll('.deployment-placement')];
+assert.equal(lines.length,Object.keys(texts).length);
+for(const [index,name] of Object.keys(texts).entries()){
+  const line=lines[index];
+  assert.equal(line.querySelector('strong').textContent,'Model placement');
+  assert.equal(line.childNodes[1].textContent.trim(),texts[name]);
+  assert(line.parentNode.childNodes[line.parentNode.childNodes.indexOf(line)-1].textContent.startsWith('Answered by'));
+  const next=line.parentNode.childNodes[line.parentNode.childNodes.indexOf(line)+1];
+  if(memory[name])assert.equal(next.textContent,memory[name]);
+}
+assert(lines[0].querySelector('.field-help').textContent.includes('other replicas unverified'));
+const sglangHelp=lines[Object.keys(texts).indexOf('sglang')].querySelector('.field-help').textContent;
+assert(sglangHelp.includes(`Scope: ${placements.sglang.scope}.`));
+const timed=renderPlacement({...placements.cpu,collected_at:'2026-12-04T10:00:00Z'});
+assert(timed.includes('CPU · ollama /api/ps · '));
+''' % (json.dumps(PLACEMENTS), json.dumps(PLACEMENT_TEXT), json.dumps(PLACEMENT_MEMORY)), dom=True)
+
+
+def _host_record(ram, swap):
+    def metric(values, definition, total):
+        if values is None:
+            return {"state": "not_measured", "reason": "Not measured on this platform or the measurement failed."}
+        start, peak = values
+        return {"definition": definition, "unit": "bytes", "start_used_bytes": start, "peak_used_bytes": peak,
+                "peak_total_bytes": total, "end_used_bytes": peak, "samples": 12, "attempted": 12,
+                "coverage_complete": True}
+    return {"scope": "host-wide", "source": "giraffe-local-sampler",
+            "host": {"label": "Machine running Giraffe", "os": "macOS"},
+            "window": {"definition": "this target's requests", "interval_seconds": 1.0, "elapsed_seconds": 11.0,
+                       "requests": 12, "cut_requests": 0, "workload": {"serving": 12},
+                       "started_at": "2026-12-07T10:00:00+00:00", "finished_at": "2026-12-07T10:00:11+00:00"},
+            "ram": metric(ram, "macos-app-wired-compressed", 64 * 1024**3),
+            "swap": metric(swap, "macos-vm-swapusage", 6 * 1024**3)}
+
+
+def _host_memory_comparison():
+    from giraffe.resources import host_memory_comparison
+    return host_memory_comparison(_host_record((17 * 1024**3, 18 * 1024**3), None),
+                                  _host_record((20 * 1024**3, 22 * 1024**3), (1024**3, 1536 * 1024**2)))
+
+
+def _host_memory_unmeasured():
+    from giraffe.resources import host_memory_comparison
+    return host_memory_comparison(_host_record(None, None), _host_record(None, None))
+
+
+HOST_MEMORY_COMPARISON = _host_memory_comparison()
+HOST_MEMORY_COMPARISON_LINES = [
+    "Host RAM used (host-wide, start → peak): baseline 20 GiB → 22 GiB of 64 GiB (+2 GiB), 12 readings, "
+    "current 17 GiB → 18 GiB of 64 GiB (+1 GiB), 12 readings; peak difference -4 GiB",
+    "Host swap used (host-wide, start → peak): baseline 1 GiB → 1.5 GiB of 6 GiB (+512 MiB), 12 readings, "
+    "current not measured; comparison unavailable: not measured in the current run: "
+    "not measured on this platform or the measurement failed",
+    "Measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s."]
+HOST_MEMORY_OVERLAP_SOURCE_LINES = [
+    "Baseline: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s.",
+    "Current: measured on Machine running Giraffe (macOS) by Giraffe's local sampler; window: this target's requests, every 1 s; targets overlapped."]
+HOST_MEMORY_UNMEASURED = _host_memory_unmeasured()
+HOST_MEMORY_UNMEASURED_LINES = ["Host memory comparison unavailable: not measured in either run: "
+                                "not measured on this platform or the measurement failed."]
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_comparison_shows_host_memory_side_by_side():
+    import json
+    run_render_checks(r'''
+const comparison=%s,expected=%s,unmeasured=%s,unmeasuredLines=%s,overlapSources=%s;
+const container=document.createElement('div');
+const lines=()=>[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
+container.innerHTML=renderHostMemoryComparison(comparison,'local');
+assert.deepEqual(lines(),expected);
+const help=container.querySelector('.field-help').textContent;
+assert(help.includes('every process on the serving host')&&help.includes('targets[].host_metrics_url')&&help.includes(comparison.interpretation));
+container.innerHTML=renderHostMemoryComparison(unmeasured,'local');
+assert.deepEqual(lines(),unmeasuredLines);
+assert.equal(renderHostMemoryComparison(null),'');
+const overlapped={...comparison,current:{...comparison.current,window:{...comparison.current.window,overlapping_targets:true}}};
+container.innerHTML=renderHostMemoryComparison(overlapped,'local');
+assert.deepEqual(lines().slice(-2),overlapSources);
+''' % (json.dumps(HOST_MEMORY_COMPARISON), json.dumps(HOST_MEMORY_COMPARISON_LINES),
+       json.dumps(HOST_MEMORY_UNMEASURED), json.dumps(HOST_MEMORY_UNMEASURED_LINES),
+       json.dumps(HOST_MEMORY_OVERLAP_SOURCE_LINES)), dom=True)
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_comparison_shows_both_placements_and_comparable_memory():
+    import json
+    run_render_checks(r'''
+const placement=%s,expected=%s,unsupported=%s,sglang=%s;
+const container=document.createElement('div');
+container.innerHTML=renderPlacementComparison(placement,'local');
+const text=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
+assert.deepEqual(text,expected);
+assert(container.querySelector('.field-help').textContent.includes(placement.interpretation));
+container.innerHTML=renderPlacementComparison({...placement,memory:[],memory_note:'Memory values come from different sources and are not compared.'},'local');
+assert.equal(container.querySelectorAll('p.hint')[0].textContent,'Memory values come from different sources and are not compared.');
+assert.equal(renderPlacementComparison(null),'');
+container.innerHTML=renderPlacementComparison({...placement,current:sglang},'local');
+assert(container.querySelector('.field-help').textContent.includes(`Scope: ${sglang.scope}.`));
+for(const [record,line] of unsupported){
+  container.innerHTML=renderPlacementComparison({baseline:record,current:record,changed:null,memory:[],memory_note:null},'local');
+  assert.deepEqual([...container.querySelectorAll('p.deployment-placement')].map(node=>node.childNodes[0].textContent),
+    [`Baseline model placement: ${line}`,`Current model placement: ${line}`]);
+}
+''' % (json.dumps(PLACEMENT_COMPARISON), json.dumps(PLACEMENT_COMPARISON_LINES),
+       json.dumps([[PLACEMENTS[e], PLACEMENT_TEXT[e]] for e in UNSUPPORTED_PLACEMENTS]),
+       json.dumps(PLACEMENTS["sglang"])), dom=True)
+
+
+@pytest.mark.realtime(reason="renders the shared saved run view in a Node subprocess")
+def test_starting_gpu_memory_shows_verified_and_unverified_measurements():
+    run_render_checks(r"""
+const gate={status:'blocked',max_mib:1024,source:'https://host/metrics?x=<img>',devices:[
+  {device:'0',gpu:'0',status:'pass',used_mib:0,sample_timestamp_ms:1700000000123,metric:'DCGM_FI_DEV_FB_USED'},
+  {device:'GPU-abc',gpu:'1',uuid:'GPU-abc',status:'over_limit',used_mib:1536,sample_timestamp_ms:1700000000124},
+  {device:'2',status:'unverified',used_mib:null,sample_timestamp_ms:null,reason:'Missing <img>'}
+]};
+const saved=report([check('access','blocked')],{overall:'blocked',observations:{targets:{local:{starting_gpu_memory:gate}}}});
+detail(saved);
+assert.equal(document.querySelector('[data-action="show-inconclusive"]').textContent,'Show blocked checks');
+const panel=document.querySelector('.starting-gpu-memory');assert(panel.open);
+assert.equal(panel.querySelector('img'),null);
+assert(panel.textContent.includes('https://host/metrics?x=<img>'));
+assert(panel.textContent.includes('Blocked'));
+assert(panel.textContent.includes(number(1024)+' MiB'));
+const rows=panel.querySelectorAll('tbody tr');
+assert.equal(rows.length,3);
+assert.match(rows[0].textContent,/GPU 0\s*0 MiB\s*Within limit/);
+assert(rows[0].textContent.includes('2023-11-14T22:13:20.123Z'));
+assert(rows[0].textContent.includes('DCGM_FI_DEV_FB_USED'));
+assert(rows[1].textContent.includes('GPU-abc'));
+assert(rows[1].textContent.includes(number(1536)+' MiB'));
+assert(rows[1].textContent.includes('Above limit'));
+assert.match(rows[2].textContent,/Unavailable\s*Unverified\s*Missing <img>/);
+gate.status='pass';gate.devices.length=1;
+detail(report([check('access','pass')],{observations:{targets:{local:{starting_gpu_memory:gate}}}}));
+assert.match(document.querySelector('.starting-gpu-memory').textContent,/Pass/);
+detail(report([check('access','blocked')],{
+  overall:'blocked',observations:{targets:{local:{starting_gpu_memory:gate}}}
+}));
+assert.equal(document.querySelector('[data-action="show-inconclusive"]').textContent,'Show inconclusive checks');
+detail(report([check('access','blocked')],{overall:'blocked'}));
+assert.equal(document.querySelector('[data-action="show-inconclusive"]').textContent,'Show inconclusive checks');
+assert.equal(document.querySelector('.starting-gpu-memory'),null);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_results_and_performance_tabs_have_unique_host_memory_and_placement_help_ids():
+    """F10 (PR 312): both report tabs render the comparison; each popover ID must resolve to its own tab."""
+    import json
+    run_render_checks(r'''
+const target={target:'local',placement:%s,host_memory:%s};
+const result=report([],{baseline:{run_id:'reference',targets:[target]}});
+const page=document.createElement('div');
+page.innerHTML=renderComparison(result,{scope:'results'})+renderComparison(result,{scope:'performance'});
+const ids=[...page.querySelectorAll('.field-help')].map(node=>node.id).filter(id=>/host-memory|placement/.test(id));
+assert.equal(ids.length,4);
+assert.equal(new Set(ids).size,4);
+const all=[...page.querySelectorAll('[id]')].map(node=>node.id);
+for(const button of page.querySelectorAll('.field-info'))assert.equal(all.filter(id=>id===button.getAttribute('popovertarget')).length,1);
+assert(page.textContent.includes('of 64 GiB'));
+''' % (json.dumps(PLACEMENT_COMPARISON), json.dumps(HOST_MEMORY_COMPARISON)), dom=True)
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_host_memory_single_reading_is_singular_like_the_cli():
+    import json
+    from giraffe.resources import host_memory_comparison
+    from giraffe.summary_text import host_memory_comparison_lines
+    record = _host_record((1024**3, 2 * 1024**3), None)
+    record["ram"]["samples"] = record["ram"]["attempted"] = 1
+    comparison = host_memory_comparison(record, record)
+    run_render_checks(r'''
+const container=document.createElement('div');
+container.innerHTML=renderHostMemoryComparison(%s,'local');
+const lines=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
+assert.equal(lines[0],%s);
+''' % (json.dumps(comparison), json.dumps(host_memory_comparison_lines(comparison)[0])), dom=True)
+    assert host_memory_comparison_lines(comparison)[0].count("1 reading") == 2
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_host_memory_reports_coverage_for_each_metric():
+    import json
+
+    from giraffe.resources import host_memory_comparison
+    from giraffe.summary_text import host_memory_comparison_lines
+
+    gib = 1024**3
+    baseline = _host_record((19 * gib, 20 * gib), (gib, gib))
+    current = _host_record((14 * gib, 15 * gib), (gib, 2 * gib))
+    current["swap"].update(samples=3, attempted=12, coverage_complete=False)
+    comparison = host_memory_comparison(current, baseline)
+    lines = host_memory_comparison_lines(comparison)
+    assert "peak difference -5 GiB" in lines[0]
+    assert lines[0].count("12 readings") == 2
+    assert "3 of 12 readings" in lines[1]
+    assert "comparison unavailable" in lines[1]
+    run_render_checks(r'''
+const container=document.createElement('div');
+container.innerHTML=renderHostMemoryComparison(%s,'local');
+const lines=[...container.childNodes].filter(node=>node.tagName==='P').map(node=>node.childNodes[0].textContent);
+assert.deepEqual(lines,%s);
+''' % (json.dumps(comparison), json.dumps(lines)), dom=True)

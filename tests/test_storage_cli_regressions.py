@@ -36,11 +36,11 @@ def test_cli_symlinked_runs_root_for_run_storage_and_cleanup(tmp_path, monkeypat
     monkeypatch.setattr("giraffe.cli._run", run)
     assert main(run_arguments(linked / "one")) == 0
     capsys.readouterr()
-    assert main(["storage", "--runs-dir", str(linked), "--output-format", "json"]) == 0
+    assert main(["runs", "list", "--runs-dir", str(linked), "--output-format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["runs"][0]["id"] == "one"
-    assert main(["cleanup", "--runs-dir", str(linked), "--older-than", "0"]) == 0
+    assert main(["runs", "cleanup", "--runs-dir", str(linked), "--older-than", "0"]) == 0
     assert (root / "one").exists() and "No runs deleted" in capsys.readouterr().out
-    assert main(["cleanup", "--runs-dir", str(linked), "--older-than", "0", "--yes"]) == 0
+    assert main(["runs", "cleanup", "--runs-dir", str(linked), "--older-than", "0", "--yes"]) == 0
     assert not (root / "one").exists()
 
 
@@ -49,17 +49,17 @@ def test_cleanup_max_total_requires_positive_size_without_deleting(tmp_path, cap
     directory = tmp_path / "one"
     directory.mkdir()
     (directory / "report.json").write_text(report().model_dump_json())
-    assert main(["cleanup", "--runs-dir", str(tmp_path), "--max-total", value, "--yes"]) == 4
+    assert main(["runs", "cleanup", "--runs-dir", str(tmp_path), "--max-total", value, "--yes"]) == 4
     assert "--older-than 0" in capsys.readouterr().err
     assert directory.exists()
 
 
 def test_storage_command_reports_user_configured_limits(tmp_path, capsys):
-    assert main(["storage", "--runs-dir", str(tmp_path), "--output-format", "json",
+    assert main(["runs", "list", "--runs-dir", str(tmp_path), "--output-format", "json",
                  "--max-total-storage", "2GiB", "--min-free-disk", "0", "--max-run-storage", "3MB"]) == 0
     assert json.loads(capsys.readouterr().out)["limits"] == {
         "max_total_storage": 2 * 1024 ** 3, "min_free_disk": 0, "max_run_storage": 3000000}
-    assert "protected runs count toward N" in parser()._subparsers._group_actions[0].choices["cleanup"].format_help()
+    assert "protected runs count toward N" in parser()._subparsers._group_actions[0].choices["runs"]._subparsers._group_actions[0].choices["cleanup"].format_help()
 
 
 def test_cli_heartbeat_refreshes_during_traffic_and_export_then_stops(tmp_path, monkeypatch, capsys, local_tokenizer):

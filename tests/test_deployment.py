@@ -467,6 +467,13 @@ def test_import_is_allowlisted_and_bounded(tmp_path):
         load_metadata(path)
 
 
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16"])
+def test_load_metadata_with_unicode_bom(tmp_path, encoding):
+    path = tmp_path / "部署.json"
+    path.write_bytes('{"runtime":{"image":"部署🦒"}}'.encode(encoding))
+    assert load_metadata(path)["runtime"]["image"] == "部署🦒"
+
+
 def test_unknown_metadata_does_not_claim_unchanged():
     diff = deployment_diff({}, {})
     assert diff["unknown_baseline"] and "cannot establish unchanged" in diff["interpretation"]

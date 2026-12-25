@@ -23,6 +23,12 @@ Where you see it: `report.json` `overall` and `checks[].status`, CLI JSON `outco
 
 - A `skipped` overall verdict exits 2.
 - Exit 3 wins over the verdict when a required check is blocked or a target had a client error, so `outcome` can be `fail` with exit code 3.
+- A guard can block a valid configuration before the suite starts; no run report is written. The CLI JSON
+  object then has `outcome` `blocked`, the guard's `message` and `reasons`, one entry in the shape of
+  `checks[].reasons`: `{"code": "blocked_before_start", "params": {"blocker": ...}}`. `blocker` is
+  `preflight_failed` (the object also names the `target`), `tokenizer_unavailable` or `open_file_limit`
+  (the object also lists the guard's `errors`). `--junit` and `--summary-md` show each selected check as
+  blocked with the same message.
 - `--fail-on` never changes exit 3 or 130.
 
 | Check status | JUnit mapping |
@@ -30,6 +36,55 @@ Where you see it: `report.json` `overall` and `checks[].status`, CLI JSON `outco
 | `fail` | `failure` |
 | `blocked` | `error` |
 | `skipped`, `inconclusive` | `skipped` |
+
+### Check verdict reasons
+
+In `report.json`, `checks[].reasons` is an ordered list of machine-readable
+objects with a `code` and `params`. The first entry names the cause that set
+the final check status. Later entries add context. Use `checks[].status` to
+read the verdict. Passing checks omit `reasons`. An inconclusive result can
+also omit it when its check type lacks structured reasons or the report was
+saved before those reasons were added.
+
+For example, a First answer failure based on two timing violations outside
+client scheduling delays can report this entry:
+
+```json
+{"code": "timing_limit_exceeded", "params": {"violations": 2, "qualified": true}}
+```
+
+Configuration identifiers in reason parameters are limited to 256 characters.
+If an imported baseline run ID exceeds that limit, the baseline regression
+reason omits the ID. The baseline check still carries the full ID in
+`metrics.baseline_run_id`.
+
+Cancellation reports five section statuses in `metrics.cancellation_results`.
+The overall result can pass when all five pass. Its reasons list any verified
+mechanism failures in verdict order, starting with `server_stop_failed` when
+matching server evidence shows that a cancelled request kept running. When the
+server-stop section determines an inconclusive verdict, its code is
+`backend_unverified`. An unrun cap probe is `cap_not_run`, an incomplete set of
+follow-ups is `followup_not_run`, and unscored completed answers are
+`missing_judgments`.
+
+The interaction checks report these verdict reasons, among others. Check
+metrics retain the supporting per-case evidence.
+
+| Check | Example reason | Evidence |
+| --- | --- | --- |
+| Prefix | `prefix_reuse_not_observed` | A majority of planned repeats did not show reuse. Prefix is observational, so a failing evaluation is reported as inconclusive. |
+| Sessions | `session_concurrency_below_two` | The configured concurrency did not allow two conversations to overlap. |
+| Consistency | `strict_consistency_violated` | Completed answers varied within a level or against the level-1 comparison. |
+| Tools | `tool_fixture_failed` | One or more fixture and delivery-mode cases failed. The reason lists the failed components and counts the cases. |
+
+Multi-user reports established failures in summary order. A failed per-user
+criterion uses `user_criteria_failed`, including a failed recovery comparison.
+Fairness uses `delivery_fairness_failed` with the highest failed ratio, its
+limit, and the window role when one exists. A failed matched noisy-neighbor
+comparison uses `noisy_neighbor_interference_failed`. A failed cancellation
+follow-up uses `followup_failed` with the simulated user ID. Measurement-only
+runs use `missing_acceptance_limit`. Missing acceptance evidence uses
+`multi_user_evidence_incomplete`.
 
 ## Baseline comparability
 
@@ -49,10 +104,13 @@ reasons. A target with a Load acceptance point whose `acceptance_change` is
 `work_changed` is also `not_comparable` (or `unknown` when that point's reason is
 missing dispatched request metadata), even though such points add no
 `reasons` entry; read `load_test.points[]` for the affected levels.
-Codes ending in `_differs` require evidence recorded on both sides; when one
-run lacks or has invalid evidence the matching `_unknown`, `_missing` or
-`_incomplete` code is used, with `side` naming the run that lacks it
-(judged from the saved manifests, before defaults are filled in).
+Most codes ending in `_differs` require evidence recorded on both sides. When one
+run lacks or has invalid evidence, the matching `_unknown`, `_missing` or
+`_incomplete` code names that run in `side` based on the saved manifests before
+defaults are filled in. For `cancellation_grading_differs`, differing grading
+versions or missing or invalid required grading withhold only the affected
+target's cancellation comparisons. Runs with the same valid grading version can
+compare different cancellation results.
 When several items (turns, users, requests, recovery phases) are compared, a
 difference confirmed on both runs for any item wins over missing evidence on
 another: the code is `_differs`. Only with no confirmed difference does missing
@@ -107,7 +165,7 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `request_pack_differs` | `not_comparable` | Request pack identity differs. |
 | `judge_incomplete` | `unknown` | Judge results are incomplete. |
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
-| `cancellation_grading_differs` | `not_comparable` | Cancellation verdict definitions differ. |
+| `cancellation_grading_differs` | `not_comparable` | Required cancellation grading versions differ or the grading is missing or invalid. |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
@@ -138,6 +196,171 @@ These preserve the existing acceptance comparison independently of comparability
 | `accepted_baseline_not_established` | Accepted now; baseline acceptance was not established. |
 | `not_established_in_current` | Preservation is unverified in the current run. |
 | `not_established_in_baseline` | Baseline acceptance was not established. |
+
+## Gateway policy qualification
+
+Where you see it: check `metrics.gateway_policy.qualification`, paired with the
+check status the gateway policy evaluator returns. These are final conclusions, not run phases.
+`GATEWAY_POLICY_QUALIFICATIONS` and `GATEWAY_POLICY_STATUSES` declare the complete pairs.
+
+| Value | Meaning | Terminal? | Check status |
+| --- | --- | --- | --- |
+| `unverified` | Evidence or window assumptions cannot establish enforcement. | Yes | `inconclusive` |
+| `unavailable` | Policy is absent or the selected capability is unsupported. | Yes | `inconclusive` |
+| `observed_failure` | Qualified evidence contradicts the declared allowance. | Yes | `fail` |
+| `observed` | Attributed rejection and continued peer service establish the bounded observation. | Yes | `pass` |
+| `unexercised` | No dispatched policy traffic, no attributed rejection, or no continued peer service. | Yes | `inconclusive` |
+
+A would-be `observed` / `pass` becomes `unverified` / `inconclusive` when request
+preparation or output-budget exclusions exist. Failure evidence retains its verdict.
+`unavailable` is optional unless gateway policy is the only selected check; all other
+qualifications remain required. Reasons and `interpretation` are prose, not enums.
+`peer_continuation`, `overlap_observed`, `comparable_actual_work`, `complete`,
+`identities_distinct` and `response_cache_hit_reported` are booleans, not qualifications.
+There is no additional summary vocabulary: `settings` retains declared configuration,
+`users` retains counts and evidence, and `stop_reason` retains its original reason text.
+Run-level blockers in `check_finalization.py` apply afterwards: a client setup error makes a
+non-failing check `blocked`, and an interruption makes a passing check `inconclusive`.
+They change the final check verdict, not the qualification.
+
+## Gateway access observation
+
+Where you see it: `metrics.gateway_access.cases[]`. `GATEWAY_ACCESS_EXPECTED`
+declares the policy-side `expected` values `allow` and `deny`.
+`GATEWAY_ACCESS_OBSERVATIONS` declares the observed decisions.
+`GATEWAY_ACCESS_CASE_STATUSES` maps observed decision to expected decision to status.
+
+| Value | Meaning | Terminal? | Case status |
+| --- | --- | --- | --- |
+| `allow` | Qualified assistant completion, refusal, or metered reasoning completion. | Yes | `pass` for expected `allow`; otherwise `fail` |
+| `deny` | Recognized gateway authentication or model-access denial. | Yes | `pass` for expected `deny`; otherwise `fail` |
+| `unverified` | Unrun or unsupported/incomplete evidence. | Initial and final | `inconclusive` for either expectation |
+
+`denial_kind()` has a separate `GATEWAY_ACCESS_DENIAL_KINDS` vocabulary:
+
+| Value | Meaning | Terminal? | Effect |
+| --- | --- | --- | --- |
+| `unknown` | The response does not prove a supported denial. | Yes | Does not establish `deny` |
+| `authentication` | Recognized LiteLLM HTTP 401 authentication denial. | Yes | Establishes `deny` with matching request evidence |
+| `model_access` | Recognized LiteLLM HTTP 403 model-access denial. | Yes | Establishes `deny` with matching request evidence |
+
+Case `reason` uses `GATEWAY_ACCESS_REASONS`. Reasons describe evidence; they do not
+independently determine a verdict. The observation/expectation table above does.
+
+| Value | Meaning | Terminal? | Observation / status rule |
+| --- | --- | --- | --- |
+| `not_run` | No completed case probe. | Initial and final | `unverified` |
+| `request_cancelled` | Probe cancelled. | Yes | `unverified` |
+| `identity_changed` | Credentials changed after preflight. | Yes | `unverified` |
+| `identity_unavailable` | Declared credentials are unavailable. | Yes | `unverified` |
+| `fallback_reported` | Gateway reported attempted fallback routing. | Yes | `unverified` |
+| `model_group_mismatch` | Resolved model group differs. | Yes | `unverified` |
+| `valid_completion` | Qualified valid assistant answer. | Yes | `allow` |
+| `assistant_refusal` | Qualified nonempty assistant refusal. | Yes | `allow` |
+| `metered_reasoning_completion` | Full output cap accounted for by reasoning. | Yes | `allow` |
+| `gateway_authentication` | Qualified authentication denial. | Yes | `deny` |
+| `gateway_model_access` | Qualified model-access denial. | Yes | `deny` |
+| `incomplete_or_unsupported_response` | No supported access proof. | Yes | `unverified` |
+| `request_not_dispatched` | Probe could not reach transport dispatch. | Yes | `unverified` |
+| `auth_header_unverified` | Credential headers could not be qualified. | Yes | `unverified` |
+| `identity_conflict` | Opposite expectations share credentials. | Yes | `unverified` |
+| `unsupported_profile` | Access profile is unsupported. | Yes | `unverified` |
+| `run_deadline` | Run duration prevented the probe. | Yes | `unverified` |
+| `run_stopped` | Another run stop prevented the probe. | Yes | `unverified` |
+| `request_budget_exhausted` | Request budget prevented the probe. | Yes | `unverified` |
+
+Rows retain their original decisions and reasons; aggregation does not fold them.
+Any failed case makes the check fail. A pass requires both expected `allow` and
+expected `deny`, with every case verified; otherwise the check is inconclusive.
+A preparation failure downgrades a would-be check pass. Run-level blockers in
+`check_finalization.py` apply afterwards: a client setup error makes a non-failing check
+`blocked`, and an interruption makes a passing check `inconclusive`. They change the final
+check verdict, not the case rows. The summary's `qualification` is explanatory prose,
+independent of gateway policy qualification above.
+
+## Traffic offer outcomes
+
+`OFFER_OUTCOMES` is the union of the traffic and multi-user offer vocabularies.
+It is independent of request outcomes: an offer can exist without an HTTP attempt.
+`TRAFFIC_OFFER_OUTCOMES` contains the six values below. `OFFER_TRANSIENT_OUTCOMES`
+is only `dispatching`; `OFFER_TERMINAL_OUTCOMES` contains every other union value.
+Here terminal means eligible for final accounting, not immutable: dispatch can still
+revise `started` and cancellation can still revise `cancelled`.
+
+| Value | Meaning | Terminal? | Load-test summary effect |
+| --- | --- | --- | --- |
+| `not_offered` | Initial entry or offer that never dispatched. | Initial and final | Counts in its result group's `not_offered` and `not_sent`; if no earlier `blocked`, `fail`, `client_delay` or cut-short reason applies to that group, the group is `inconclusive` with `incomplete_delivery` |
+| `dispatching` | Slot acquired, coroutine not yet entered. | No | Counted as `not_offered` |
+| `started` | Dispatch coroutine entered; transport dispatch is not yet established. | Yes, revisable | Not counted from the ledger; `dispatched` comes from request records |
+| `cancelled` | Dispatch coroutine was cancelled. | Yes, revisable | Not counted from the ledger; the request record's cancellation provenance sets its outcome |
+| `dropped_local` | No immediate local slot. | Yes | Counts in its result group's `local_drops` and `not_sent`; same group rule as `not_offered` |
+| `dropped_late` | Scheduled arrival missed its lag tolerance. | Yes | Counts in its result group's `late_arrivals` and `not_sent`; same group rule as `not_offered` |
+
+These effects apply per result group. A point takes the worst status among its result
+groups (`fail`, then `blocked`, then `inconclusive`, then `pass`); its `reason` and
+`reason_code` come from the first group, in group order, with that status. A point can
+therefore report another group's reason, for example `insufficient_responses`, while the
+group with dropped offers shows `incomplete_delivery`. A local preparation failure can then
+turn a passing point into `inconclusive` with `not_dispatched`, and an interference
+comparison can change the status and reason; the code then comes from the first group with
+the new status, or is `comparison` if none has it.
+
+Every traffic ledger write is guarded against `OFFER_TRANSITIONS`, including the
+idempotent `not_offered` write. Initialization fills the ledger with `not_offered`.
+
+| From | Allowed writes |
+| --- | --- |
+| `not_offered` | `not_offered`, `dispatching`, `dropped_local`, `dropped_late` |
+| `dispatching` | `started`, `dropped_late`, `not_offered` |
+| `started` | `cancelled`, `dropped_late`, `not_offered` |
+| `cancelled` | `not_offered` |
+| `dropped_local` | None |
+| `dropped_late` | None |
+
+Tasks cancelled before coroutine entry become `not_offered`. Explicit traffic also
+maps cancellation without a request record to `not_offered`. A normal cancellation
+with a record retains `cancelled`. Load-test result groups (`load_test.py`) fold
+`dispatching` into `not_offered`; drop counts stay separate. The point sums its groups' `local_drops`,
+`late_arrivals` and `not_sent`, and has no `not_offered` count.
+Offer `started` is not the count of proven endpoint attempts. Request record outcome
+counts retain the independent per-module rules in the request outcome section.
+
+## Multi-user offer outcomes
+
+`MULTI_USER_OFFER_OUTCOMES` contains five final accounting values. `offered` and
+`dispatched` are separate boolean flags: reservation sets `offered`; the transport
+start callback sets `dispatched`. Initialization uses `not_offered` with both false.
+
+| Value | Meaning | Terminal? | Summary / verdict effect |
+| --- | --- | --- | --- |
+| `dispatched` | Transport start callback ran, regardless of the raw traffic value. | Yes | Counts one dispatched offer; request evidence determines verdict |
+| `dropped_local` | No dispatch and raw traffic outcome is a local drop. | Yes | Counts a local drop |
+| `dropped_late` | No dispatch and raw traffic outcome is a late drop. | Yes | Counts a late drop |
+| `unissued` | No dispatch/drop, but the offer was reserved. | Yes | Counts reserved work without an endpoint attempt |
+| `not_offered` | No dispatch/drop and offer was not reserved. | Initial and final | Counts work beyond the budget/stop boundary |
+
+Final mapping uses that table's order: `dispatched` flag first, then raw drop value,
+then `offered` flag for `unissued`, else `not_offered`. Final values are guarded
+against the multi-user subset. Counts preserve `planned = offered + not_offered` and
+`offered = dispatched + dropped_local + dropped_late + unissued`. Traffic's `dispatching`
+folding is deliberately not used for multi-user accounting.
+
+Any `dropped_local`, `dropped_late`, `unissued` or `not_offered` offer in a measurement
+window marks that user's coverage `partial` (or `unexercised` with no attempts).
+The user and the window each become `inconclusive` unless they already failed.
+
+With fewer than two users, fairness is `not_applicable`. Otherwise, fairness reports
+the undelivered schedule. Recovery checks each phase separately. If a phase is missing,
+was cut short, lacks a start or end time, or has an incomplete drain, recovery reports
+incomplete coverage and skips the schedule check for that phase. For other phases,
+recovery reports any undelivered schedule.
+
+The gateway policy, gateway access, traffic and multi-user guards always log a warning.
+Under `STRICT_TRANSITIONS` in tests they also record the violation, and the test fails
+when it ends; the run itself behaves as in production. These guards run inside workload
+tasks that contain exceptions on purpose, so raising there would change the run instead
+of failing the test.
+The declarations and sorted JSON-serialisable mappings appear in `describe()`.
 
 ## Check phases
 
@@ -248,7 +471,7 @@ CLI-owned runs write `running`, `completed`, `interrupted` or `error`. They neve
 | `completed` | `error` |
 | `error` | `interrupted` |
 
-An interrupted run can recover on the next server start to `completed` or `error`.
+An interrupted run can recover on the next server start, or on a later pass of the server's recovery sweep, to `completed` or `error`.
 After the server gives up recovering a run, `giraffe report <run-dir> --html` can manually recover its retained evidence and move `error` to `interrupted`.
 The API reports `error` for a completed run whose saved report is unreadable. This does not rewrite `.web.json`.
 Repeated writes of the same run state are allowed.
@@ -270,6 +493,38 @@ Every writer of `.web.json` `error` also sets `error_kind`, so reconciliation ne
 | `finalization_failed` | Server finalization raised |
 
 Reconciliation derives state from the files on disk. A valid `report.json` clears the recovery keys `recovery_attempts` and `recovery_retry_at`, and clears `error`, `error_id` and `error_kind` for `recovery_failed`, `writer_stopped`, `server_stopped`, `status_unsaved` and `report_unsaved`, and for `html_export` once `report.html` exists. Error keys are cleared only when the row leaves `error`; an `error` row always keeps its explanation. A valid `report.json` also sets `stop_kind` and `abort_reason` from the report and outranks `summary.json` everywhere: reconciliation (and server recovery) removes a superseded `summary.json`, and a leftover one is ignored. An intact `evidence.jsonl` (its first line is a complete header or record; an empty or truncated journal is not intact) keeps the run recoverable even when `summary.json` exists; any other `error` row (for example a given-up recovery) stays `error` until recovered explicitly. Only an in-progress row (`queued`, `running`, `stopping`) with a live owner is left alone. Reconciliation and recovery never write, lock or remove anything under `.baselines`, and read run metadata files (`.web.json`, `summary.json`) only up to 1 MiB.
+
+## Evidence recovery
+
+Evidence recovery has one state per run directory, separate from the run lifecycle. The server's recovery sweep and every surface below use the same decision:
+
+| State | Meaning | What to do |
+| --- | --- | --- |
+| `none` | Nothing needs recovery: there is no intact `evidence.jsonl` (missing, empty, or truncated before its first complete line), a valid `report.json` (or one from another schema) owns the outcome, the journal was released, or a live writer owns the run. | Read the report or summary when available. |
+| `pending` | An intact, unreleased journal the server will rebuild into a report, with no failed attempt yet. A journal that cannot be read right now also reads `pending`: each failed read counts as a failed attempt. A dead writer still labeled `queued`, `running` or `stopping` reads `pending` before the sweep updates its run state. | Wait for the server's recovery sweep (it runs at start and periodically for the server's lifetime), or run `giraffe report RUN_DIR` with an export option. |
+| `retrying` | As `pending`, after at least one failed attempt. | The server retries at `retry_at`; `giraffe report RUN_DIR` can also try. |
+| `given_up` | An intact, unreleased journal the server will not rebuild: the maximum attempts failed, the folder is not one the server adopts (its `.web.json` `id` does not name the folder, for example a renamed or copied run), or the run is in a state recovery never starts from (for example a `completed` run whose `report.json` is corrupt). The journal stays protected from cleanup. | Run `giraffe report RUN_DIR` with an export option (no attempt limit; it never replaces an existing `report.json`, so move a corrupt one aside first, as its error says), or release the journal with `giraffe runs keep RUN_DIR --off`, then [preview and apply cleanup](resources.md#recovering-an-interrupted-run). A folder the server does not adopt cannot record a release: the release fails with an error, and `giraffe report RUN_DIR` is the manual step. |
+
+Run detail, history, events, `/api/storage` and `giraffe runs list` include a `recovery` object:
+
+| Field | Meaning |
+| --- | --- |
+| `state` | One of `none`, `pending`, `retrying`, `given_up`. |
+| `attempts` | Failed automatic recovery attempts; 0 for `none`. Invalid stored counts (booleans, negative numbers, non-integers) read as 0. |
+| `max_attempts` | The automatic attempt limit, 5. |
+| `retry_at` | ISO-8601 UTC time of the next automatic attempt for `retrying`, else null. An invalid or out-of-range stored time reads as null, and the server retries on its next pass. |
+
+Rules that affect what you see:
+
+- **Competing publishers.** The server and `giraffe report` hold the run folder's report lock through recovery publication and metadata reconciliation. A second recovery uses the complete report already on disk. A run's final export can supersede a recovered report. Reconciliation then records the replacement's run ID and stop fields.
+- **Report validity.** `report.json` owns the evidence when it is a valid report (or one from another schema). A missing, corrupt or truncated report does not. One that exists but cannot be read right now is unknown: it is never replaced, no attempt is counted, and recovery reads `none` until it can be read again.
+- **Cleanup protection.** Cleanup removes a run that has an `evidence.jsonl` only when `report.json` owns it or that exact journal version was released. Otherwise the journal stays protected.
+- **Release.** `giraffe runs keep RUN_DIR --off` and `POST /api/runs/{id}/keep` with `{"keep": false}` release the current journal version whenever `report.json` does not own it. The server then never rebuilds that journal automatically. When no release can be recorded (a folder the server does not adopt), they fail with an error (HTTP 409).
+- **Journal check before saving.** The server rechecks the selected journal revision, release, and recovery state before publishing. An open evidence writer or a changed revision defers the rebuild without consuming a retry. Publication holds the journal lock until cleanup finishes. A writer starting during that commit opens the journal after cleanup. Recovery keeps journals created by older versions, whose writers can still have the file open.
+
+Successful recovery clears `recovery_attempts` and `recovery_retry_at`, and the failed attempt's `error`, `error_id` and `error_kind` (by `error_kind` `recovery_failed`); other errors stay.
+
+Retry attempts belong to the run, not to a journal version: appending to or replacing a released journal protects it from cleanup again and restores the earlier outcome. A run that had given up reads `given_up` with its attempts again; a run that was still retrying reads `pending` or `retrying` and the server recovers it. `giraffe report RUN_DIR` is a manual rebuild: it ignores the release and the attempt count, and never replaces an existing `report.json`.
 
 ## Stop reasons
 
@@ -306,6 +561,7 @@ Polling checks user stop, duration, all endpoints unresponsive, error threshold,
 
 After inference finishes, a user stop latches only when no cause exists: it never replaces a request budget. User-stop polling, forced cancellation, and the judging stop path follow the same phase rule. The duration checks continue to use the inference deadline during judging.
 For example, with `max_requests=1`, cancelling during judging leaves `observations.stop_cause.kind` as `request_budget` and sets `observations.judging.stop_reason` to `cancelled`. With no earlier cause, a judging-only user stop latches `user`.
+See [Judging stop and vote error reasons](#judging-stop-and-vote-error-reasons) for the separate judging outcome.
 
 `report.json` `observations.stop_cause` is the raw latched cause as `{"kind", "text", "scope"}`, or null when no cause was latched. It records the cause across inference and judging. A user cause can have `scope: "gateway"`; other causes have null scope.
 `abort_reason` is the verdict-relevant stop text: it may be null for a budget-only or optional memory stop. On `run_stopping`, it is raw cause text; on `run_finished`, it is verdict text. A recovered report's `abort_reason` is free text describing the interruption and recorded request count, not a fixed stop reason; read its `observations.stop_cause.kind` for the cause.
@@ -457,6 +713,33 @@ Where you see it: `report.json` `observations.targets.*.serving_telemetry.snapsh
 
 Discovery remembers runtime scrape outcomes except `run_stopped`, which returns before discovery is recorded. Host scrapes do not update runtime discovery. `available`, `stale_samples`, and `absent_families` are usable collection outcomes and do not count toward `serving_telemetry.failures`; this does not make stale or missing measurements fresh evidence. Same-origin discovery is retried only after `available` or `stale_samples`; other remembered outcomes are reused without another attempt.
 
+## Prompt processing speed
+
+| Value | Meaning |
+| --- | --- |
+| `measured` | At least one eligible request supplied a rate for the prompt length and condition. |
+| `unavailable` | The run lacks eligible timing and token counts for that length and condition. |
+
+The Prompt processing speed check records the state in
+`metrics.prefill.lengths[].conditions.cold.state` and
+`metrics.prefill.lengths[].conditions.cache_hit.state`. **Unique prompt** and
+**Exact repeat** describe planned traffic. **Cold** and **Cache hit** require
+supporting reuse counts. The condition's `excluded` counts explain gaps in
+measured rates.
+
+| Value | Meaning |
+| --- | --- |
+| `no_engine_timing` | The request lacks request-linked engine timing. |
+| `no_engine_build` | The response lacks a well-formed, consistent llama.cpp build fingerprint. |
+| `mixed_engine_builds` | Otherwise eligible rates for the condition report different llama.cpp build fingerprints. |
+| `inconsistent_timing` | Timing or counts are invalid, timing and usage counts conflict, or prefill time exceeds a measured first generated token, reasoning, answer or completion time beyond the timing tolerance. |
+| `partial_reuse` | Reuse exceeds 10% for a unique prompt or falls below 50% for an exact repeat. |
+| `failed` | The request failed to complete successfully. |
+| `cancelled` | The request was cancelled after sending. |
+| `context_rejected` | The endpoint rejected the request for context length. |
+| `window_exceeded` | The prepared prompt plus output cap exceeds the known context window. |
+| `not_sent` | The planned request was left unsent. |
+
 ## Gateway attribution state
 
 | Value | Meaning | Check status |
@@ -508,15 +791,102 @@ Where you see it: condition rows and condition API/event `reason`.
 
 Aggregation compares these fixed values exactly. For reason text emitted by source-hashed workloads, it also retains the case-insensitive markers `run stopped`, `time limit`, `request budget`, `cancelled`, and `aborted`. A stopped condition aggregates to `stopped` if any request started, or `skipped` otherwise, unless an explicit verdict or request failure takes precedence.
 
+## Tokenizer source and calibration
+
+Load calibration records in `observations.targets.*.load_test.calibrations[]` and
+context preparation records in `observations.targets.*.context_calibration.preparations[]`
+use these `tokenizer_source` values.
+
+| Value | Meaning |
+| --- | --- |
+| `target_model` | Selected from the served model name. |
+| `remembered_mapping` | Selected from a previously successful endpoint and model mapping. |
+| `server_model_root` | Selected from server model metadata. |
+| `hub_resolution` | Resolved to an exact or repository-suffix Hugging Face Hub match. |
+| `builtin_fallback` | Automatic resolution or loading fell back to the built-in tokenizer. |
+| `configured` | Selected from an explicit tokenizer setting, or inferred from a tokenizer setting when preparation has no recorded source. |
+| `builtin` | Explicitly selected built-in tokenizer, or the default when neither a tokenizer setting nor a source is recorded. |
+
+Use `auto` in configuration to request automatic selection. The local
+calibration record's `status` is `calibrated` or `unavailable`. Its optional
+`reason_code` is null or one of the following values.
+
+| Value | Meaning |
+| --- | --- |
+| `tokenizer_unavailable` | Local tokenizer preparation could not complete. |
+| `minimum_prompt_length` | Calibration succeeded with the minimum prompt, which exceeded the requested token target. |
+| `input_sizing_unavailable` | Bounded sizing attempts could not reach an acceptable prompt length. |
+| `context_window_exceeded` | The minimum context prompt plus reserved output exceeded the window. |
+
+The `reason` field is explanatory text. The `states` keys are
+`tokenizer_sources`, `tokenizer_calibration_statuses` and `tokenizer_calibration_reasons`.
+
+## Model residency
+
+`observations.targets.*.deployment.model_residency` has two ordered phases,
+`before_preparation` and `after_preparation`. Each has its own `state`.
+
+| Value | Meaning |
+| --- | --- |
+| `unknown` | Runtime inventory was unavailable, invalid, disabled, unsupported or not yet collected. |
+| `resident` | The requested model appeared in a valid runtime inventory. |
+| `not_resident` | A valid runtime inventory did not list the requested model. |
+
+Both phases retain their source, collection time and scope. The reproduction
+export retains these observations, and the HTML report includes them in its
+deployment snapshot. See [Model residency around preparation](workloads.md#model-residency-around-preparation)
+for what the inventory can establish. The `states` keys are `residency_phases`
+and `residency_states`.
+
+## Plan confidence
+
+The plan's duration estimate uses `low`, `medium` or `high` for `confidence`.
+Unknown duration components, uncertain observations or an empty estimate lead
+to `low`. Otherwise, confidence is `high` when fixed duration accounts for at
+least 80% of the duration midpoint and drain uncertainty accounts for at most
+20%. Of the remaining estimates, those with a range wider than the midpoint
+have `low` confidence and the rest have `medium` confidence. The `states` key is
+`plan_confidence`.
+
+## Judging stop and vote error reasons
+
+When a judging summary is saved, `observations.judging.stop_reason` is null
+for normal completion, `cancelled` for a stop signal or cancellation, or
+`phase_deadline` when judging reaches its own time limit. Read
+`observations.stop_cause` for the separately latched run stop. For example,
+when the judging phase reaches its time limit after inference completes normally,
+`stop_reason` is `phase_deadline` and `stop_cause` can be null.
+
+A judge vote's `error_category` uses these values.
+
+| Value | Meaning |
+| --- | --- |
+| `cancelled` | The judge request or judging phase was cancelled. |
+| `phase_deadline` | The vote was unfinished when judging reached its phase deadline. |
+| `not_evaluated` | An unfinished vote had no recorded judging stop reason. |
+| `timeout` | The individual judge request timed out. |
+| `http_error` | The judge request failed with an HTTP error response. |
+| `request_failed` | The judge request otherwise failed or produced an invalid record. |
+| `truncated_response` | The judge response reported a length limit. |
+| `invalid_completion` | The judge response did not report a normal finish. |
+| `invalid_verdict` | The judge output failed the verdict JSON contract. |
+| `client_initialization` | The judge client could not initialize. |
+
+The `states` keys are `judging_stop_reasons` and `judge_vote_error_reasons`.
+
 ## Reading states from a program
 
-`giraffe describe` and GET `/api/capabilities` include a `states` block with vocabularies, transitions, stop reasons and exit codes.
+`giraffe describe` and GET `/api/capabilities` include a `states` block with vocabularies, transitions, stop reasons and exit codes, plus `recovery_states` and `recovery_max_attempts`.
 Its `exit_codes` maps verdicts to codes and includes `cancelled`, `usage_error` and `default` keys. Stop reasons are open to free text.
+
+Guards for tokenizer source and calibration, residency state, plan confidence,
+judging stop reason and vote errors log undeclared values. In strict test mode,
+they also record a violation for pytest to report during teardown.
 
 Run detail, history, events, start and cancel responses include `terminal`.
 It is true for `completed`, `interrupted` and `error`: no process is working on the run.
 
-Run detail, history and events also include `recoverable`. It is true only for an `interrupted` run that still has its `evidence.jsonl` and has no valid saved report; such a run can still become `completed` or `error`. A valid report finishes recovery even if journal cleanup failed or a crash left the journal behind. To wait for a final state, poll until `terminal` is true and `recoverable` is false, with your own time limit: recovery runs when the server starts or when you run the recovery command.
+Run detail, history and events also include `recoverable`: true exactly when `recovery.state` is `pending` or `retrying` (see [Evidence recovery](#evidence-recovery)); such a run can still become `completed` or `error`. A valid report finishes recovery even if journal cleanup failed or a crash left the journal behind. To wait for a final state, poll until `terminal` is true and `recovery.state` is `none` or `given_up`, with your own time limit. `given_up` ends automatic recovery; manual recovery can still move the run to `interrupted` with recovery `none`.
 
 The web metadata helper, CLI run writer, and storage metadata updater check run-state writes against the transition table above. A write the table does not declare is still saved, and logged as a warning; the test suite fails on it.
 
@@ -555,6 +925,24 @@ Test-connection and tokenizer preview are allowed during worker wind-down (`run_
 Tokenizer preview is allowed during a connection test: the UI resolves the tokenizer automatically while the user may be testing the connection, and both only read.
 Test-connection is allowed during storage cleanup and saved-report comparison when no run start is waiting, because neither touches targets.
 
+## Idle-unload command outcomes
+
+[`idle-unload`](running.md#verify-idle-unloading) reports one verdict on stdout.
+
+- `pass` (0) requires an unload within the configured window and any requested
+  process GPU memory drop at the closing sample.
+- `fail` (1) means complete evidence shows the model stayed loaded past the
+  window, unloaded late or missed the requested memory drop.
+- `inconclusive` (2) covers an unconfirmed initial load, an early unload,
+  traffic, a changed load or missing or inconsistent evidence. A sample age
+  or gap over two seconds also invalidates the observation.
+- Invalid options exit 4. Interruption exits 130.
+
+Each JSON verdict includes a command-specific `result.reason_code`.
+Success reports `unloaded`. Failures report `still_resident`, `late_unload` or
+`release_below_minimum`. Inconclusive reasons include `activity_changed`,
+`telemetry_gap`, `process_changed` and `memory_unavailable`.
+
 ## Scale-down command outcomes
 
 `mark-scale-down` has its own outcomes and exit codes: `accepted` exits 0, `rejected` exits 1, and `submitted_without_acknowledgment` exits 2.
@@ -576,6 +964,8 @@ Performance values retain a state; unavailable values also give a cause, a reaso
 | `not_supported` | The endpoint cannot supply the required evidence. |
 | `not_observed` | The event was not observed. |
 | `no_baseline` | No baseline report is attached. |
+
+Only `measured` and `estimated` carry a value; every other state has a null value. `states.check_metric_state` enforces this on every metric row.
 
 | Cause | Meaning |
 | --- | --- |

@@ -54,7 +54,7 @@ values.set('load_workloads_combinations_enabled','on');
 for(const shape of ['short_short','long_short','short_long'])values.set('load_workloads_combinations_selected_'+shape,'on');
 values.set('load_patterns_concurrent_enabled','on');
 values.set('load_patterns_concurrent_levels','1, 4, 8');
-values.set('load_schedule_finish_seconds','0.3');
+
 values.set('load_schedule_duration_seconds','1');
 values.set('load_mixed_enabled','');
 values.set('load_profile_short_output_tokens','8');

@@ -2,27 +2,33 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from copy import deepcopy
 from decimal import Decimal, ROUND_FLOOR
 from fractions import Fraction
-from functools import cached_property
+from functools import cache, cached_property
 import math
 import re
+import sys
 from typing import Annotated, Any, Literal, get_args, get_origin
+from urllib.parse import SplitResult, urlsplit
+
 from typing_extensions import TypedDict
 
 from pydantic_core import PydanticCustomError
-from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
+from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
 
 
-from . import __version__
+from . import __version__, states
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
                    MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
-                   MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS)
+                    MAX_FORBIDDEN_TEXTS, MAX_FORBIDDEN_TEXT_CHARS,
+                    MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS, MAX_METRICS_LABEL_CHARS,
+                    MAX_SERVER_MESSAGE_CHARS)
 
 
 Status = Literal["pass", "fail", "inconclusive", "skipped", "blocked"]
@@ -41,6 +47,7 @@ CHECK_NAMES = {
     "recovery": "Recovery after load",
     "gpu": "GPU metrics",
     "prefix": "Prompt cache evidence",
+    "prefill": "Prompt processing speed",
     "sessions": "Concurrent conversations",
     "multi_user": "Multi-user",
     "gateway_access": "Gateway access policy",
@@ -55,7 +62,6 @@ SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attri
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
                "correctness", "json", "cancellation", "recovery", "gpu", "scale_down")
 DEFAULT_CHECKS = ("access", "serving", "correctness", "first_output")
-SESSION_REPEAT_PROMPT = "Repeat exactly the above answer."
 
 
 class Model(BaseModel):
@@ -67,10 +73,10 @@ class PersistedModel(Model):
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False)
 
 
-CURRENT_SCHEMA = "6"
+CURRENT_SCHEMA = "8"
 SUPPORTED_SCHEMAS = frozenset({CURRENT_SCHEMA})
 # Every report schema an earlier Giraffe wrote; matched as text, never parsed as a number.
-EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5"})
+EARLIER_SCHEMAS = frozenset({"1", "2", "3", "4", "5", "6", "7"})
 
 
 def _schema_text(value: Any) -> str | None:
@@ -137,6 +143,22 @@ class Prefix(Model):
     prefix_chars: int = Field(default=8192, ge=32, le=65536)
     repeats: int = Field(default=6, ge=2, le=100)
     history_turns: int = Field(default=3, ge=2, le=32)
+
+
+class Prefill(Model):
+    input_tokens: list[Annotated[StrictInt, Field(ge=1024, le=262144)]] = Field(
+        default_factory=lambda: [2048, 8192], min_length=1, max_length=8,
+        description="Prompt lengths to measure, in tokens counted by the selected tokenizer; strictly increasing.")
+    cold_repeats: StrictInt = Field(default=5, ge=1, le=20,
+        description="Requests with a fresh opening line per length; one exact repeat of the last follows.")
+    max_tokens: StrictInt = Field(default=8, ge=1, le=256, description="Output cap per request.")
+
+    @field_validator("input_tokens")
+    @classmethod
+    def increasing(cls, values):
+        if any(later <= earlier for earlier, later in zip(values, values[1:])):
+            raise ValueError("List each prompt length once, in increasing order.")
+        return values
 
 
 SIZES = ("short", "medium", "long")
@@ -294,17 +316,19 @@ class LoadPatterns(Model):
         return values
 
 
+REMOVED_TARGET_SETTINGS = {"restart_script": "'restart_script' was removed; "
+                                             "to use cold start, set restart_command for this endpoint."}
+REMOVED_SCHEDULE_SETTINGS = {"finish_seconds": "'finish_seconds' was removed; there is no replacement: "
+                                               "each request finishes or reaches its own timeout."}
+
+
 class LoadWindow(Model):
     duration_seconds: StrictInt = Field(default=15, ge=1, le=MAX_STAGE_SECONDS)
 
     @model_validator(mode="before")
     @classmethod
-    def discard_legacy_finish_limit(cls, value):
-        # Older saved runs remain readable; admission windows no longer cancel
-        # outstanding requests before their own timeout.
-        if isinstance(value, dict):
-            return {key: item for key, item in value.items() if key != "finish_seconds"}
-        return value
+    def reject_removed_settings(cls, value):
+        return reject_removed_keys(value, REMOVED_SCHEDULE_SETTINGS)
 
 
 class ResponseCriteria(Model):
@@ -359,35 +383,6 @@ class LoadTestSettings(Model):
         if standard and p.bursts.enabled and p.bursts.first_seconds >= self.schedule.duration_seconds:
             load_validation_error(["patterns.bursts.first_seconds", "schedule.duration_seconds"], "The first burst must start before the sending window ends.")
         return self
-
-
-def migrate_removed_restart_script(value):
-    """Drop removed script settings without turning saved data into commands."""
-    if not isinstance(value, dict):
-        return value, []
-    targets = value.get("targets")
-    if "restart_script_timeout_seconds" not in value and not (
-        isinstance(targets, list) and any(
-            isinstance(target, dict) and "restart_script" in target for target in targets
-        )
-    ):
-        return value, []
-    value = deepcopy(value)
-    value.pop("restart_script_timeout_seconds", None)
-    notes = []
-    targets = value.get("targets")
-    for index, target in enumerate(targets if isinstance(targets, list) else []):
-        if not isinstance(target, dict) or "restart_script" not in target:
-            continue
-        script = target.pop("restart_script")
-        if isinstance(script, str) and script:
-            name = target.get("name")
-            if not isinstance(name, str):
-                name = f"#{index + 1}"
-            notes.append(f"Endpoint {name}: restart_script ({script}) is no longer supported and was removed. To use cold start, set restart_command for this endpoint.")
-    if not notes:
-        notes.append("Removed restart_script settings saved by an earlier Giraffe build; this version does not use them.")
-    return value, notes
 
 
 def scheduled_multi_user_slots(config) -> int:
@@ -533,32 +528,31 @@ class SessionWorkload(Model):
         return self
 
 
+@cache
+def _builtin_session_settings() -> tuple[tuple[str, ...], tuple[SessionWorkload, ...]]:
+    from .question_data import data
+
+    source = data("sessions.json")
+    defaults = SessionWorkload(name="default", turns=source["turns"])
+    presets = tuple(SessionWorkload.model_validate(item) for item in source["workloads"])
+    if len({preset.name for preset in presets}) != len(presets):
+        raise ValueError("Built-in session preset names must be unique")
+    return tuple(defaults.turns), presets
+
+
 def session_workload_presets() -> list[SessionWorkload]:
-    return [
-        SessionWorkload(name="coding", turns=[
-            "Write a Python function that removes duplicates from a list while preserving order. Explain how it works.",
-            "Extend your previous solution to handle unhashable items. Explain the trade-offs.",
-            "Add tests for your previous solution, including empty input and repeated values. Explain each test.",
-        ]),
-        SessionWorkload(name="essay", turns=[
-            "Write three paragraphs explaining the benefits and drawbacks of public transport in cities.",
-            "Expand your previous discussion with a concrete example and a counterargument in three paragraphs.",
-            "Revise your argument into three paragraphs aimed at a city council. Include a practical recommendation.",
-        ]),
-        SessionWorkload(name="chat", turns=[
-            "Explain in a full paragraph how to plan a weekend picnic with friends.",
-            "Using your previous plan, explain in a full paragraph how you would adapt it for rainy weather.",
-            "Using our discussion, give a detailed checklist and explain the most important preparations.",
-        ]),
-    ]
+    return [preset.model_copy(deep=True) for preset in _builtin_session_settings()[1]]
+
+
+def _default_session_turns() -> list[str]:
+    return list(_builtin_session_settings()[0])
 
 
 class ConversationSettings(Model):
     profile: Literal["correctness", "performance"] = "correctness"
     modes: list[Literal["fixed", "live"]] = Field(default_factory=lambda: ["fixed", "live"])
-    turns: list[Annotated[str, Field(min_length=1, max_length=MAX_SESSION_TURN_CHARS)]] = Field(min_length=2, max_length=MAX_SESSION_TURNS, default_factory=lambda: [
-        "Remember the name assigned to this conversation and reply with that name only.",
-        SESSION_REPEAT_PROMPT])
+    turns: list[Annotated[str, Field(min_length=1, max_length=MAX_SESSION_TURN_CHARS)]] = Field(
+        min_length=2, max_length=MAX_SESSION_TURNS, default_factory=_default_session_turns)
     saved_answers: list[str] = Field(default_factory=list,
         description="Retained for config compatibility; seeded name-recall histories use the session name at every turn.")
     delay_seconds: float = Field(default=0, ge=0, le=60)
@@ -862,6 +856,34 @@ def _validate_inference_query(query: str) -> None:
                          "api-version=YYYY-MM-DD-preview; use environment-referenced headers for credentials")
 
 
+def parse_target_url(value: str) -> SplitResult:
+    """Parse an inference endpoint using the same credential and API-version rules as setup."""
+    parsed = urlsplit(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("target url must start with http:// or https:// (for example http://localhost:11434/v1)")
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise ValueError("use an endpoint URL without credentials or fragment")
+    _validate_inference_query(parsed.query)
+    return parsed
+
+
+GPU_DEVICE_PATTERN = r"^(?:0|[1-9][0-9]*|GPU-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)$"
+
+
+class StartingGPUMemory(Model):
+    max_mib: StrictInt = Field(ge=0, le=2**53 - 1, description="Maximum total memory already used on each selected device, in MiB.")
+    devices: list[Annotated[str, Field(pattern=GPU_DEVICE_PATTERN, max_length=MAX_METRICS_LABEL_CHARS)]] = Field(
+        min_length=1, max_length=MAX_SANITIZE_ITEMS, json_schema_extra={"uniqueItems": True},
+        description="Serving GPU indices as strings or exact GPU- UUIDs from the target's metrics endpoint.")
+
+    @field_validator("devices")
+    @classmethod
+    def unique_devices(cls, devices: list[str]) -> list[str]:
+        if len(devices) != len(set(devices)):
+            raise ValueError("Select each serving GPU only once")
+        return devices
+
+
 class Target(Model):
     tokenizer: str | None = Field(default=None, min_length=1,
         description="Prompt sizing tokenizer: null or auto resolves the served model name and falls back to builtin; builtin uses tiktoken o200k_base. A model ID or local directory remains an optional CLI override. Tokenizer assets download and cache locally; no inference is used for sizing.")
@@ -879,22 +901,30 @@ class Target(Model):
     parent: str | None = None
     identity: dict[str, str] = Field(default_factory=dict)
     metrics_url: str | None = None
+    starting_gpu_memory: StartingGPUMemory | None = None
     host_metrics_url: str | None = Field(default=None, description="Optional node_exporter Prometheus-text URL for server host CPU/RAM; independent of runtime metrics credentials.")
     metrics_api_key_env: str | None = None
     metrics_headers_env: dict[str, str] = Field(default_factory=dict)
-    metrics_profile: Literal["unknown", "vllm-v1", "vllm-legacy", "ollama", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx"] = "unknown"
+    metrics_profile: Literal["unknown", "vllm-v1", "vllm-legacy", "ollama", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"] = "unknown"
     metrics_runtime_version: str | None = None
     instrumentation: Literal["unknown", "enabled", "disabled", "unsupported"] = "unknown"
     deployment: Deployment = Field(default_factory=Deployment)
     restart_command: list[str] | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_removed_settings(cls, value):
+        return reject_removed_keys(value, REMOVED_TARGET_SETTINGS)
+
     @model_serializer(mode="wrap")
-    def serialize_optional_identity_settings(self, handler):
+    def serialize_optional_settings(self, handler):
         result = handler(self)
         if not self.test_identities:
             result.pop("test_identities", None)
         if self.gateway is None:
             result.pop("gateway", None)
+        if self.starting_gpu_memory is None:
+            result.pop("starting_gpu_memory", None)
         return result
 
     @field_validator("tokenizer", mode="before")
@@ -904,17 +934,10 @@ class Target(Model):
 
     @model_validator(mode="after")
     def validate_target(self) -> Target:
-        from urllib.parse import urlsplit
-
         if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", name) for name in self.test_identities):
             raise ValueError("test identity names must be short labels using letters, numbers, underscores or hyphens")
 
-        parsed = urlsplit(self.url)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-            raise ValueError("target url must start with http:// or https:// (for example http://localhost:11434/v1)")
-        if parsed.username is not None or parsed.password is not None or parsed.fragment:
-            raise ValueError("use an endpoint URL without credentials or fragment")
-        _validate_inference_query(parsed.query)
+        parse_target_url(self.url)
         if self.metrics_url:
             metrics = urlsplit(self.metrics_url)
             if metrics.scheme not in {"http", "https"} or not metrics.hostname:
@@ -1058,7 +1081,6 @@ class CheckOptions(Model):
     metrics_max_age_seconds: float | None = Field(default=None, gt=0)
     cancel_after_ms: float | None = Field(default=None, gt=0)
     deadline_probe_ms: float | None = Field(default=None, gt=0)
-    backend_verification: Literal["off", "required"] | None = None
     server_log: str | None = Field(default=None, max_length=4096)
     trace_file: str | None = Field(default=None, max_length=4096)
     cancel_after_chunks: int | None = Field(default=None, ge=1, le=128)
@@ -1077,10 +1099,11 @@ CHECK_OPTION_FIELDS = {
     "context": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "correctness": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
     "json": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
-    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms", "backend_verification",
+    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms",
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
+    "prefill": {"request_timeout_seconds"},
     "sessions": {"context_limit", "request_timeout_seconds"},
     "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
     "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
@@ -1095,6 +1118,7 @@ CHECK_LIMIT_FIELDS = {
     "context": {"min_correctness"}, "correctness": {"min_correctness"},
     "json": {"min_correctness"}, "cancellation": set(),
     "recovery": (_TRAFFIC_LIMITS - {"min_samples"}) | {"recovery_max_ratio"}, "gpu": {"gpu_max_temperature_c"},
+    "prefill": set(),
 }
 
 # Extended workloads have dedicated top-level configuration blocks.
@@ -1106,6 +1130,20 @@ for _check in ("prefix", "sessions", "consistency", "tools"):
 CHECK_LIMIT_FIELDS["tools"] = _TRAFFIC_LIMITS - {"min_correctness", "min_samples"}
 CHECK_OPTION_FIELDS["load"] = set()
 CHECK_LIMIT_FIELDS["load"] = set()
+
+
+def raise_removed_settings(problems: list[tuple[str, str]]) -> None:
+    """Reject removed settings by name, with their replacement; runs before extra="forbid"."""
+    if problems:
+        raise PydanticCustomError("removed_setting", "{message}", {
+            "message": " ".join(dict.fromkeys(message for _, message in problems)),
+            "fields": list(dict.fromkeys(field for field, _ in problems))})
+
+
+def reject_removed_keys(value, removed: dict[str, str]):
+    if isinstance(value, dict):
+        raise_removed_settings([(key, message) for key, message in removed.items() if key in value])
+    return value
 
 
 # Removed Load check ids and blocks; RunConfig rejects them with their replacement.
@@ -1436,22 +1474,71 @@ class ToolEvaluation(ToolContractModel):
     content: ToolCheckOutcome
 
 
+def _forbidden_text(value: str) -> str:
+    if not value.strip():
+        raise ValueError("must_not_contain entries must contain text")
+    if "\n" in value or "\r" in value:
+        # Matching normalizes whitespace, so one line per entry loses nothing and the editor's one-per-line list is exact.
+        raise ValueError("each must_not_contain entry must be one line; whitespace is normalized when matching")
+    return value
+
+
+# Texts the final answer must not contain (case-insensitive, ASCII-boundary aware; fixtures.forbidden_matches).
+ForbiddenTexts = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=MAX_FORBIDDEN_TEXT_CHARS), AfterValidator(_forbidden_text)]],
+    Field(min_length=1, max_length=MAX_FORBIDDEN_TEXTS),
+]
+
+
+def validate_forbidden_texts(scorer: str, expected: Any, must_not_contain: list[str] | None) -> None:
+    """Reject a case whose required text or choice is itself forbidden."""
+    if must_not_contain is None or scorer not in {"exact", "contains", "choice"} or not isinstance(expected, str):
+        return
+    from giraffe.fixtures import forbidden_matches
+
+    found = forbidden_matches(expected, must_not_contain)
+    if found:
+        raise ValueError("the expected answer contains must_not_contain text "
+                         + ", ".join(json.dumps(text, ensure_ascii=False) for text in found)
+                         + ", so this case can never pass")
+
+
+DatasetScorer = Literal["judge", "exact", "choice"]
+DATASET_SCORERS = get_args(DatasetScorer)
+
+
+def _validate_choice_expected(value: Any, info: ValidationInfo) -> Any:
+    if info.data.get("scorer") != "choice":
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]", value.strip()):
+        raise ValueError("Multiple choice requires one expected letter (A-Z)")
+    return value.strip().upper()
+
+
 class RequestPackCase(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True,
                               serialize_by_alias=True)
     fixture_id: str = Field(min_length=1)
     messages: list[RequestPackMessage] = Field(min_length=1)
     weight: float = Field(default=1, gt=0)
-    scorer: Literal["none", "exact", "contains", "json", "judge"]
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "judge"]
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     rubric: str | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
     options: dict[str, Any] = Field(default_factory=dict)
+    must_not_contain: ForbiddenTexts | None = None
+
+    @property
+    def answer_checked(self) -> bool:
+        return self.scorer != "none" or self.must_not_contain is not None
 
     @model_serializer(mode="wrap")
     def serialize_case(self, handler):
         value = handler(self)
+        if self.must_not_contain is None:
+            value.pop("must_not_contain", None)
         if "expected" not in self.model_fields_set:
             value.pop("expected", None)
         elif self.expected is None:
@@ -1480,6 +1567,7 @@ class RequestPackCase(Model):
             if self.scorer != "judge" or not self.rubric.strip():
                 raise ValueError("rubric requires a judge scorer and non-empty text")
         validate_pack_options(self.options)
+        validate_forbidden_texts(self.scorer, self.expected, self.must_not_contain)
         return self
 
 
@@ -1561,8 +1649,16 @@ class JudgeVote(PersistedModel):
     verdict: StrictBool | None = None
     status: Literal["completed", "error"]
     error_category: str | None = None
+    http_status: int | None = Field(default=None, description="HTTP status of an http_error vote.")
     reason: str | None = None
     observed_model: str | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_status(self, handler):
+        result = handler(self)
+        if self.http_status is None:
+            result.pop("http_status", None)
+        return result
 
 
 class RequestJudgement(PersistedModel):
@@ -1766,7 +1862,7 @@ class RunConfig(Model):
     sustained_seconds: float = Field(default=5, ge=0)
     stop_after_errors: int = Field(default=20, ge=1)
     unresponsive_after_failures: int | None = Field(default=5, ge=0,
-        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress timeouts do not count.")
+        description="Stop a target after this many consecutive no-body inference failures and unresponsive_for_seconds of silence. 0 or null disables. Readiness and intentional deadlines/cancellations are excluded; stress and prompt processing speed timeouts do not count.")
     unresponsive_for_seconds: float = Field(default=45, gt=0,
         description="Minimum seconds without response body data before the target stops (default 45s; 5 failures). Body bytes, including error bodies and partial streams, reset the policy; headers alone do not.")
     checks: list[str] = Field(default_factory=lambda: list(DEFAULT_CHECKS))
@@ -1781,11 +1877,12 @@ class RunConfig(Model):
     cache_pressure_threshold: float = Field(default=.9, gt=0, le=1)
     scale_down: ScaleDownConfig | None = None
     prefix: Prefix | None = None
+    prefill: Prefill | None = None
     load_test: LoadTestSettings = Field(default_factory=LoadTestSettings)
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
+    _preflight_gpu_memory: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
     _preflight_context_windows: dict = PrivateAttr(default_factory=dict)
-    _migration_notes: list[str] = PrivateAttr(default_factory=list)
     _concurrency_warnings: list[dict[str, Any]] = PrivateAttr(default_factory=list)
     sessions: Sessions | None = None
     multi_user: MultiUser | None = None
@@ -1811,16 +1908,6 @@ class RunConfig(Model):
     limits: Limits = Field(default_factory=Limits)
     test_options: dict[str, CheckOptions] = Field(default_factory=dict)
 
-    @model_validator(mode="wrap")
-    @classmethod
-    def migrate_restart_script(cls, value, handler):
-        if isinstance(value, dict):
-            value, notes = migrate_removed_restart_script(value)
-            result = handler(value)
-            result._migration_notes = list(dict.fromkeys([*notes, *result._migration_notes]))
-            return result
-        return handler(value)
-
     @model_validator(mode="before")
     @classmethod
     def reject_removed_settings(cls, value):
@@ -1844,10 +1931,21 @@ class RunConfig(Model):
             for check in options if isinstance(options, dict) else []:
                 if check in REMOVED_LOAD_CHECKS:
                     problems.append((f"{field}.{check}", f"'{field}.{check}' was removed; configure it under load_test."))
-        if problems:
-            raise PydanticCustomError("removed_setting", "{message}", {
-                "message": " ".join(dict.fromkeys(message for _, message in problems)),
-                "fields": list(dict.fromkeys(field for field, _ in problems))})
+        if "restart_script_timeout_seconds" in value:
+            problems.append(("restart_script_timeout_seconds", "'restart_script_timeout_seconds' was removed; "
+                             "cold start uses each target's restart_command."))
+        if problems:  # Raising here skips the nested validators, so report their removed keys too.
+            targets = value.get("targets")
+            for index, target in enumerate(targets if isinstance(targets, list) else []):
+                if isinstance(target, dict) and "restart_script" in target:
+                    problems.append((f"targets.{index}.restart_script",
+                                     f"targets.{index}: {REMOVED_TARGET_SETTINGS['restart_script']}"))
+            load_test = value.get("load_test")
+            schedule = load_test.get("schedule") if isinstance(load_test, dict) else None
+            if isinstance(schedule, dict) and "finish_seconds" in schedule:
+                problems.append(("load_test.schedule.finish_seconds",
+                                 f"load_test.schedule: {REMOVED_SCHEDULE_SETTINGS['finish_seconds']}"))
+        raise_removed_settings(problems)
         return value
 
     @model_validator(mode="before")
@@ -1901,7 +1999,7 @@ class RunConfig(Model):
         if "checks" not in self.model_fields_set:
             self.checks = [*self.checks, *(["json"] if self.structured_json else []),
                            *(["gpu"] if self.metrics else [])]
-            for field, check in (("prefix", "prefix"),
+            for field, check in (("prefix", "prefix"), ("prefill", "prefill"),
                                  ("sessions", "sessions"), ("multi_user", "multi_user"),
                                  ("consistency", "consistency"), ("tool_calling", "tools"),
                                  ("tool_checks", "tools")):
@@ -1919,6 +2017,8 @@ class RunConfig(Model):
         # settings for later edits without silently selecting their checks.
         if "prefix" in self.checks and self.prefix is None:
             self.prefix = Prefix()
+        if "prefill" in self.checks and self.prefill is None:
+            self.prefill = Prefill()
         if "multi_user" in self.checks and self.multi_user is None:
             self.multi_user = MultiUser()
         if "sessions" in self.checks and self.sessions is None:
@@ -1982,10 +2082,6 @@ class RunConfig(Model):
         if "load" in self.checks:
             from giraffe.load_test import validate_config
             validate_config(self)
-            from giraffe.planning import request_plan
-            errors = request_plan(self)["errors"]
-            if errors:
-                load_validation_error(errors[0]["fields"], errors[0]["msg"])
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
@@ -2017,7 +2113,7 @@ class RunConfig(Model):
         if check_id == "load":
             return self.load_test.model_dump(mode="json")
         options = self.test_options.get(check_id, CheckOptions())
-        special_defaults = {"backend_verification": "off", "cancel_after_ms": 100, "deadline_probe_ms": 50,
+        special_defaults = {"cancel_after_ms": 100, "deadline_probe_ms": 50,
                             "cancel_after_chunks": 5, "cleanup_seconds": 5,
                             "trace_wait_seconds": 10}
         resolved = {}
@@ -2049,6 +2145,12 @@ class RunConfig(Model):
         supplied = self.limits.model_fields_set | (options.limits.model_fields_set if options and options.limits else set())
         return [name for name, value in self.effective_check(check_id).get("limits", {}).items()
                 if value is not None and name not in supplied]
+
+    def gpu_metrics_max_age_seconds(self) -> float:
+        """A disabled GPU check's draft override must not affect starting conditions."""
+        if "gpu" in self.checks:
+            return self.effective_check("gpu")["metrics_max_age_seconds"]
+        return self.metrics_max_age_seconds
 
     def effective_response(self) -> dict[str, Any]:
         """Response validity owns shared initial/warm requests.
@@ -2185,6 +2287,18 @@ class RunConfig(Model):
         return {name: value.model_dump(exclude_unset=True) for name, value in options.items()}
 
 
+def _check_config(config: RunConfig, check_id: str) -> RunConfig:
+    """Apply one check’s effective settings while retaining its timeout source."""
+    effective = config.effective_check(check_id)
+    resolved = config.model_copy(update={
+        key: Limits.model_validate(value) if key == "limits" else value
+        for key, value in effective.items() if key in RunConfig.model_fields
+    })
+    options = config.test_options.get(check_id)
+    resolved._request_timeout_check = check_id if options and options.request_timeout_seconds is not None else None
+    return resolved
+
+
 class DraftTarget(Target):
     """An endpoint being configured may not have a model selected yet."""
 
@@ -2216,8 +2330,9 @@ class RequestSpec(Model):
     scenario: str
     check_ids: list[str]
     messages: list[dict[str, Any]]
-    scorer: Literal["none", "exact", "contains", "json", "tool", "judge", "label"] = "none"
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "tool", "judge", "label"] = "none"
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     expected_provided: bool = False
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None
@@ -2238,12 +2353,18 @@ class RequestSpec(Model):
     requested_input_tokens: int | None = None
     requested_output_tokens: int | None = None
     workload: dict[str, Any] = Field(default_factory=dict)
+    must_not_contain: ForbiddenTexts | None = None
+
+    @property
+    def answer_checked(self) -> bool:
+        return self.scorer != "none" or self.must_not_contain is not None
 
     @model_serializer(mode="wrap")
     def serialize_optional_identity(self, handler):
         result = handler(self)
-        if self.identity is None:
-            result.pop("identity", None)
+        for name in ("identity", "must_not_contain"):
+            if getattr(self, name) is None:
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -2252,6 +2373,9 @@ class RequestSpec(Model):
             raise ValueError("tool_expectation requires the tool scorer")
         if self.scorer == "tool" and (self.expected is not None or self.schema_ is not None or self.rubric is not None):
             raise ValueError("tool scoring requires tool_expectation instead of expected/schema/rubric")
+        if self.must_not_contain is not None and self.scorer in {"tool", "label"}:
+            raise ValueError("must_not_contain is not supported with the tool or label scorer")
+        validate_forbidden_texts(self.scorer, self.expected, self.must_not_contain)
         return self
 
 
@@ -2280,6 +2404,30 @@ def _persisted_model_input(model, value):
     return result
 
 
+class AnswerDiffSide(PersistedModel):
+    """UTF-16 offsets (JavaScript string indexes) into one saved text, on grapheme boundaries."""
+    start: int = Field(ge=0)
+    end: int = Field(ge=0)
+    context_start: int = Field(ge=0)
+    context_end: int = Field(ge=0)
+    length: int = Field(ge=0)
+    more_before: bool = False  # compared text exists before context_start
+    more_after: bool = False  # compared text exists after context_end
+
+
+class AnswerDiff(PersistedModel):
+    """Where a failed exact answer departs from the expected one, as the scorer compared them."""
+    # expected indexes evaluation.expected; received indexes output. summary holds counts only,
+    # never answer text, so it survives every retention policy.
+    kind: Literal["stopped", "continued", "changed", "empty"]
+    position: int = Field(ge=1)
+    summary: str
+    expected: AnswerDiffSide
+    received: AnswerDiffSide
+    # UTF-16 ranges of output that the scorer compared (reasoning blocks excluded).
+    received_spans: list[tuple[int, int]] = Field(default_factory=list)
+
+
 class EvaluationEvidence(PersistedModel):
     """The actual input and answer check used for one request; never credentials."""
     model_config = ConfigDict(extra="ignore", allow_inf_nan=False, populate_by_name=True, serialize_by_alias=True)
@@ -2290,6 +2438,14 @@ class EvaluationEvidence(PersistedModel):
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
+    must_not_contain: ForbiddenTexts | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_forbidden(self, handler):
+        result = handler(self)
+        if self.must_not_contain is None:
+            result.pop("must_not_contain", None)
+        return result
 
     @field_validator("tool_expectation", mode="before")
     @classmethod
@@ -2320,14 +2476,143 @@ class GatewayResponseEvidence(PersistedModel):
     saturation_percent: float | None = Field(default=None, ge=0, le=100)
 
 
+ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
+ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
+
+
+def _exact_prefill_count(value: object) -> int | None:
+    # JSON and JavaScript must agree on each exact count.
+    return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+
+_PrefillTokenCount = Annotated[int | None, BeforeValidator(_exact_prefill_count)]
+
+
+class PrefillPromptCounts(PersistedModel):
+    """Private engine counts when a dedicated request has no usable prompt duration."""
+
+    processed_tokens: _PrefillTokenCount = None
+    cached_tokens: _PrefillTokenCount = None
+
+    @property
+    def has_counts(self) -> bool:
+        return self.processed_tokens is not None or self.cached_tokens is not None
+
+
+class PrefillEvidence(PersistedModel):
+    """Engine-reported prompt processing for one completed request."""
+
+    source: Literal["llamacpp.timings"]
+    scope: Literal["per_request"]
+    duration_ms: float = Field(gt=0)
+    processed_tokens: _PrefillTokenCount = None
+    cached_tokens: _PrefillTokenCount = None
+
+    @field_validator("duration_ms", mode="before")
+    @classmethod
+    def finite_duration(cls, value):
+        # Bound before conversion so an oversized integer cannot overflow.
+        if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+            raise ValueError("Prefill duration must be a finite positive number")
+        return float(value)
+
+    @staticmethod
+    def request_is_eligible(*, status, http_status, identity, scenario) -> bool:
+        return (status == states.REQUEST_COMPLETED and type(http_status) is int and http_status == 200
+                and identity is None and isinstance(scenario, str) and scenario not in states.SETUP_PROBE_SCENARIOS)
+
+    def measurements(self) -> dict:
+        return self.model_dump()
+
+
+class PrefillBuildEvidence(Model):
+    """Private representation of a canonical build marker observed on a response."""
+
+    model_config = ConfigDict(frozen=True)
+    version: StrictInt = Field(ge=1, le=1)
+    number: StrictInt = Field(ge=1, le=9_999_999_999)
+    commit_sha256: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$", max_length=64)
+
+    @classmethod
+    def from_fingerprint(cls, fingerprint: object) -> PrefillBuildEvidence | None:
+        if not isinstance(fingerprint, str):
+            return None
+        match = re.fullmatch(r"b([1-9][0-9]{0,9})-([0-9a-f]{7,40})", fingerprint)
+        if match is None:
+            return None
+        number, commit = match.groups()
+        if not commit.strip("0"):
+            return None
+        return cls(version=1, number=int(number),
+                   commit_sha256=hashlib.sha256(commit.encode("ascii")).hexdigest())
+
+    @property
+    def binding_sha256(self) -> str:
+        binding = f"prefill-build:{self.version}:{self.number}:{self.commit_sha256}"
+        return hashlib.sha256(binding.encode("ascii")).hexdigest()
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
 
+    @field_validator("prefill", "prefill_prompt_counts", mode="wrap")
+    @classmethod
+    def optional_prefill(cls, value, handler, info: ValidationInfo):
+        # Optional diagnostics cannot invalidate other evidence in a saved record.
+        if value is None or not PrefillEvidence.request_is_eligible(
+            status=info.data.get("status"), http_status=info.data.get("http_status"),
+            identity=info.data.get("identity"), scenario=info.data.get("scenario"),
+        ):
+            return None
+        counts_only = info.field_name == "prefill_prompt_counts"
+        if counts_only and (info.data.get("check_ids") != ["prefill"] or info.data.get("prefill") is not None):
+            return None
+        try:
+            evidence = handler(value)
+        except ValidationError:
+            return None
+        if counts_only and not evidence.has_counts:
+            return None
+        return evidence
+
+    @field_validator("prefill_build", "prefill_build_sha256", mode="wrap")
+    @classmethod
+    def optional_prefill_build(cls, value, handler):
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
+
+    @model_validator(mode="after")
+    def bind_prefill_build(self):
+        if self.prefill_build is None and self.prefill_build_sha256 is None:
+            return self
+        if (self.check_ids != ["prefill"] or self.prefill is None or self.prefill_build is None
+                or self.prefill_build_sha256 != self.prefill_build.binding_sha256):
+            self.prefill_build = None
+            self.prefill_build_sha256 = None
+        return self
+
+    @field_validator("server_message", mode="wrap")
+    @classmethod
+    def optional_server_message(cls, value, handler):
+        try:
+            return handler(value)
+        except ValidationError:
+            # An invalid optional excerpt must not discard the request's measurements.
+            return None
+
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
-        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage"):
+        if not self.response_warnings:
+            result.pop("response_warnings", None)
+        for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
+                     "identity", "gateway_evidence",
+                     "retry_after_seconds", "sent",
+                     "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
+                     "forbidden_matches", "choice_diagnostic", "error_code", "exception_class", "server_message"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2337,6 +2622,11 @@ class RequestRecord(PersistedModel):
     _budget_request_slot: int | None = PrivateAttr(default=None)
     _timeout_fixture: dict | None = PrivateAttr(default=None)
     _timing_started_monotonic: float | None = PrivateAttr(default=None)
+    # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
+    # used to name the engine in load-test advice; never persisted.
+    _system_fingerprint: str | None = PrivateAttr(default=None)
+    _prefill_build_invalid: bool = PrivateAttr(default=False)
+    _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -2355,6 +2645,11 @@ class RequestRecord(PersistedModel):
     started_at: str
     status: Literal["completed", "failed", "timeout", "cancelled"]
     http_status: int | None = None
+    prefill: PrefillEvidence | None = None
+    # Private evidence for the dedicated workload. Public views omit it.
+    prefill_prompt_counts: PrefillPromptCounts | None = Field(default=None, repr=False)
+    prefill_build: PrefillBuildEvidence | None = Field(default=None, repr=False)
+    prefill_build_sha256: str | None = Field(default=None, repr=False, strict=True)
     retry_after_seconds: float | None = Field(default=None, ge=0)
     sent: StrictBool | None = Field(
         default=None,
@@ -2362,6 +2657,16 @@ class RequestRecord(PersistedModel):
     )
     response_body_bytes: int = Field(default=0, ge=0)
     error: str | None = None
+    # Machine-readable label of ``error`` (reason_codes.REQUEST_ERROR_CODES); readers
+    # use it, never the sentence. ``exception_class`` names the exception where the
+    # sentence states one.
+    error_code: str | None = None
+    exception_class: str | None = None
+    server_message: str | None = Field(
+        default=None,
+        max_length=MAX_SERVER_MESSAGE_CHARS,
+        description="Sanitized excerpt of a non-2xx response body, omitted when retention is none.",
+    )
     request_timeout_seconds: float | None = None
     deadline_source: Literal["run", "check", "load"] = "run"
     timeout_check: str | None = None
@@ -2390,6 +2695,8 @@ class RequestRecord(PersistedModel):
     last_output_ms: float | None = None
     answer_chunks: int = 0
     generation_chunks: int = 0
+    # Generation chunks of the stream read that carried finish_reason; None when read ends are unknown.
+    final_read_generation_chunks: int | None = Field(default=None, ge=0)
     answer_reads: int = 0
     answer_chars: int = 0
     first_read_answer_chars: int = 0
@@ -2409,9 +2716,15 @@ class RequestRecord(PersistedModel):
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
+    response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None
+    answer_diff: AnswerDiff | None = None
+    # must_not_contain texts found in the final answer: None when not checked, [] when checked clean.
+    forbidden_matches: list[str] | None = None
+    # Diagnostic for a scored choice miss. No answer letters are stored here.
+    choice_diagnostic: ChoiceDiagnostic | None = None
     refused: bool = False
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
@@ -2440,7 +2753,7 @@ class RequestRecord(PersistedModel):
     completed_ms: float | None = None
     timing_start_ms: float | None = None
     request_body_sent_ms: float | None = None
-    client_preparation_ms: float = 0
+    client_preparation_ms: float | None = None
     scheduled_ms: float | None = None
     client_wait_ms: float | None = None
     overlap: int = 1
@@ -2496,60 +2809,62 @@ class RequestRecord(PersistedModel):
         return None
 
     @property
-    def tpot_direct_reason(self) -> str | None:
+    def token_timing_reason(self) -> tuple[str, str] | None:
+        """Why streamed logprobs cannot time this reply's answer arrivals (ITL and direct TPOT)."""
         if not self.timing_schema:
-            return "Timing schema predates client content-event collection."
+            return "no_timing", "Timing schema predates client content-event collection."
         if not self.stream:
-            return "Non-streamed replies do not provide token arrival timing."
+            return "not_streamed", "Reply was not streamed."
         if not self.valid or self.status != "completed":
-            return "A valid completed answer and matching usage are required."
+            return "not_complete", "A valid completed reply is required."
         if self.output_tokens is None:
-            return "Answer-token usage is missing or includes unseparated reasoning."
+            if self.completion_tokens is None:
+                return "no_usage", "Reply carried no token counts."
+            return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1 or self.streamed_answer_tokens == 1:
-            return "Single-token answers have no subsequent-token interval."
+            return "short_answer", "Single-token answers have no subsequent-token interval."
         if self.output_events_truncated or self.read_timestamps_truncated:
-            return "Receipt-event evidence was truncated; collect a shorter response."
+            return "truncated", "Receipt-event evidence was truncated; collect a shorter response."
         if self.reasoning_stripped:
-            return "Inline reasoning lacks an independently aligned answer-token population."
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        if not events or events[0].get("token_count") != 1:
-            return "The first answer event is not proven to contain exactly one token; collect aligned streamed logprobs."
+            return "reasoning_inline", "Inline reasoning lacks an independently aligned answer-token population."
         if self.streamed_answer_tokens is None:
-            return "Streamed token-boundary evidence does not match answer usage."
-        if (len(events) < 2 or len({event["read_id"] for event in events}) != len(events)
-                or events[-1]["at_ms"] <= events[0]["at_ms"]):
-            return "Buffered answer events do not supply independent token arrival times."
+            return "unproven_tokens", "Streamed logprobs do not account for every answer token or do not match usage."
+        reads = {event["read_id"] for event in self.output_events if event["kind"] == "answer"}
+        if len(reads) < 2:
+            return "single_arrival", "Every answer token arrived in one network read."
         return None
+
+    @property
+    def answer_arrivals(self) -> list[tuple[float, int]] | None:
+        """(receipt ms, proven tokens) per answer-bearing network read."""
+        if self.token_timing_reason is not None:
+            return None
+        arrivals = {}
+        for event in self.output_events:
+            if event["kind"] == "answer":
+                at, tokens = arrivals.get(event["read_id"], (event["at_ms"], 0))
+                arrivals[event["read_id"]] = at, tokens + event["token_count"]
+        return list(arrivals.values())
 
     @property
     def tpot_direct_ms(self) -> float | None:
-        """Mean answer-token interval, excluding one proven first-event token.
+        """Mean answer-token interval after the first answer read.
 
-        Later multi-token events retain their actual shared receipt timestamp;
-        this mean is not an observed individual-token latency distribution.
+        Tokens in the first read all arrived at its receipt time, so none of them
+        has an interval; later reads keep their actual shared receipt time.
         """
-        if self.tpot_direct_reason is not None:
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        events = [event for event in self.output_events if event["kind"] == "answer"]
-        return (events[-1]["at_ms"] - events[0]["at_ms"]) / (self.streamed_answer_tokens - 1)
-
-    @property
-    def itl_reason(self) -> str | None:
-        reason = self.tpot_direct_reason
-        if reason is not None:
-            return reason
-        if any(event.get("token_count") != 1 for event in self.output_events
-               if event["kind"] == "answer"):
-            return "Multi-token answer events lack individual token arrival timestamps."
-        return None
+        return (arrivals[-1][0] - arrivals[0][0]) / (self.streamed_answer_tokens - arrivals[0][1])
 
     @property
     def itl_ms(self) -> list[float] | None:
-        """Only proven one-token, independent-read events yield token ITL."""
-        if self.itl_reason is not None:
+        """Gaps between answer arrivals; tokens sharing a network read form one arrival."""
+        arrivals = self.answer_arrivals
+        if arrivals is None:
             return None
-        times = [event["at_ms"] for event in self.output_events if event["kind"] == "answer"]
-        return [right - left for left, right in zip(times, times[1:])]
+        return [right[0] - left[0] for left, right in zip(arrivals, arrivals[1:])]
 
     @property
     def stream_gap_applicable(self) -> bool:
@@ -2599,6 +2914,15 @@ class RequestRecord(PersistedModel):
         return (self.last_read_output_tokens - self.first_read_output_tokens) * 1000 / (self.last_output_ms - self.first_output_ms)
 
 
+class Reason(PersistedModel):
+    # One machine-readable cause of a check verdict (reason_codes.VERDICT_REASONS). A comment,
+    # not a docstring: a docstring becomes this model's description in the public report schema.
+    # No validator on purpose: saved reports must load, and verdict overlays write
+    # CheckResult.reasons in place; reason_codes.check_reasons checks it.
+    code: str
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 class CheckResult(PersistedModel):
     id: str
     target: str
@@ -2609,15 +2933,23 @@ class CheckResult(PersistedModel):
     # UI findings and actions are separate from CLI guidance retained in summary.
     finding_summary: str | None = None
     remediation: dict[str, Any] | None = None
+    # A limitation of a pass/fail verdict, kept out of the verdict sentence: {label, text, next_step}.
+    caveat: dict[str, str] | None = None
+    # Evidence behind a short verdict (mechanism result, controls, Expected/received); shown on request.
+    detail: str | None = None
     metrics: dict[str, Any] = Field(default_factory=dict)
     evidence_ids: list[str] = Field(default_factory=list)
+    # reasons[0] is the cause the summary states; later entries are context. Pass checks carry none.
+    reasons: list[Reason] = Field(default_factory=list)
 
     @model_serializer(mode="wrap")
     def serialize_finding_metadata(self, handler):
         value = handler(self)
-        for name in ("finding_summary", "remediation"):
+        for name in ("finding_summary", "remediation", "caveat", "detail"):
             if getattr(self, name) is None:
                 value.pop(name, None)
+        if not self.reasons:
+            value.pop("reasons", None)
         return value
 
     @model_validator(mode="before")
@@ -2699,6 +3031,10 @@ class RunReport(PersistedModel):
     def _source_schema(self) -> str | int | None:
         return CURRENT_SCHEMA
 
+    @cached_property
+    def _invalid_reassessment_inputs(self) -> set[tuple[str, str]]:
+        return set()
+
     schema_version: str = CURRENT_SCHEMA
     suite_version: str = __version__
     run_id: str
@@ -2723,18 +3059,27 @@ class RunReport(PersistedModel):
         report = handler(value)
         if isinstance(value, dict):
             report._source_schema = value.get("schema_version")
+            from .answer_evaluation import invalid_reassessment_inputs
+            report._invalid_reassessment_inputs = invalid_reassessment_inputs(value, report)
         return report
 
     @model_validator(mode="after")
     def aggregate_performance(self, info: ValidationInfo):
-        self._stored_derived = "performance" in self.model_fields_set
+        from .performance import PERFORMANCE_SCHEMA
+
+        # A stored summary is a cache: trust it only when this code derived it the same way.
+        self._stored_derived = ("performance" in self.model_fields_set
+                                and self.performance.get("performance_schema") == PERFORMANCE_SCHEMA)
         if not (info.context or {}).get("metadata_only"):
             from .performance import build_performance
             from .conditions import aggregate_conditions, scheduled_multi_user_window
 
+            from .pack_results import refresh_saved_pack_labels
+
+            refresh_saved_pack_labels(self)
             missing = {"performance", "conditions"} - self.model_fields_set
-            if "performance" in missing or self._stored_derived:
-                self.performance = build_performance(self)
+            # Reuses a current stored summary; derives a missing or stale one from request evidence.
+            self.performance = build_performance(self)
             if "conditions" in missing or any(
                     row.get("planned_kind") != "exact" and scheduled_multi_user_window(row.get("condition_id"))
                     for row in self.conditions):
@@ -2763,8 +3108,9 @@ class RunReport(PersistedModel):
         if error := report_schema_error(value["schema_version"]):
             raise PydanticCustomError("report_schema", "{message}", {"message": error})
         value = {**value, "schema_version": str(value["schema_version"])}
-        if not {"performance", "conditions"} <= value.keys():
-            value["observations"] = {**value.get("observations", {}), "derived_recomputed": True}
+        observations = value.get("observations", {})
+        if isinstance(observations, dict) and not {"performance", "conditions"} <= value.keys():
+            value["observations"] = {**observations, "derived_recomputed": True}
         return value
 
     @model_validator(mode="before")

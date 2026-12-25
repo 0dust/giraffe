@@ -18,11 +18,14 @@ MAX_LIVE_CONDITIONS = 2048
 MAX_LIVE_EVENTS = 100
 MAX_LIVE_PHASES = 1024
 MAX_SERVER_ID_CHARS = 4096
+MAX_SERVER_MESSAGE_CHARS = 240
 MAX_METRICS_BODY_BYTES = 1024 * 1024
 MAX_METRICS_LABELS = 16
 MAX_METRICS_LABEL_CHARS = 256
 MAX_DEPLOYMENT_HISTORY = 32
 MAX_DEPLOYMENT_BODY_BYTES = 65536
+# SGLang /get_server_info repeats every server arg per data-parallel rank (~10 KB each).
+MAX_PLACEMENT_BODY_BYTES = 1024 * 1024
 MAX_SANITIZE_DEPTH = 8
 MAX_REPORT_SANITIZE_DEPTH = 24
 MAX_SANITIZE_KEYS = 128
@@ -40,7 +43,6 @@ MAX_DEPLOYMENT_SCOPE_CHARS = 512
 MAX_OLLAMA_HEADER_BYTES = 512 * 1024
 MAX_SESSION_CREDENTIALS = 64
 MAX_WEB_IDENTIFIER_CHARS = 160
-MAX_MIGRATION_NOTES = 1000
 MAX_BASELINE_NAME_CHARS = 120
 MAX_DATASET_PREVIEW_ROWS = 5
 MAX_TOOL_CALLS = 16
@@ -57,6 +59,9 @@ MAX_REPORT_TOP_LEVEL_MEMBERS = 64
 MAX_PLANNED_ARRIVALS = 100_000
 MAX_REQUEST_PACK_BYTES = 1024 * 1024
 MAX_REQUEST_PACK_CASES = 1000
+# must_not_contain: forbidden texts per case and characters per text.
+MAX_FORBIDDEN_TEXTS = 32
+MAX_FORBIDDEN_TEXT_CHARS = 1000
 
 
 # Explanations carry policy, not a second copy of schema maxima. Capabilities and
@@ -89,7 +94,7 @@ def cap_policy(path):
     if path.startswith("load_test."):
         label = {"rates": "Rates (requests/second)", "size": "Burst size (requests)",
                  "first_seconds": "First burst after (seconds)", "gap_seconds": "Time between bursts (seconds)",
-                 "finish_seconds": "Finish allowance (seconds)", "seed": "Random seed",
+                 "seed": "Random seed",
                  "max_first_answer_ms": "First answer within (ms)", "max_completion_ms": "Completion within (ms)",
                  "max_error_percent": "Errors allowed (%)", "min_correct_percent": "Correct answers required (%)",
                  "min_valid_responses": "Minimum valid responses per result group",

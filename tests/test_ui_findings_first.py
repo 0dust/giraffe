@@ -116,9 +116,9 @@ const visible=visibleText(summary);
 assert.match(visible,/Current acceptance:.*Failed/);assert.match(visible,/Baseline comparison:/);
 assert.match(visible,/Reference <upgrade>/);assert.match(visible,/Reference acceptance:.*Failed/);
 assert.doesNotMatch(visible,/Saving a reference does not approve/);
-assert(!visible.includes(value.comparison_summary.reason));
+assert.equal(visible.includes(value.comparison_summary.reason),value.baseline.status==='inconclusive');
 const help=Array.from(summary.querySelectorAll('.field-help')).map(node=>node.textContent).join(' ');
-assert(help.includes(value.comparison_summary.reason));assert.match(help,/Saving a reference does not approve/);
+assert.equal(help.includes(value.comparison_summary.reason),value.baseline.status!=='inconclusive');assert.match(help,/Saving a reference does not approve/);
 assert.match(summary.textContent,/222\.6 ms/);assert.match(summary.textContent,/288\.4 ms/);assert.match(summary.textContent,/\+29\.5%/);
 assert.match(summary.textContent,/Baseline n=6.*Current n=6/);
 assert.match(summary.textContent,/Sample variation crosses the threshold/);
@@ -320,13 +320,21 @@ for(const reference of [{run_id:'unique-reference-id'}, {name:'Named reference'}
  if(reference.run_id==='unique-reference-id'){assert.equal((line.textContent.match(/unique-reference-id/g)||[]).length,1);assert.equal(line.querySelector('code'),null);}
  else if(!reference.run_id)assert.match(line.textContent,/Run not recorded/);
  else assert.equal(line.querySelector('code').textContent,'other-run');
- assert.equal(card.querySelector('.comparison-summary-details summary').textContent,'Full comparison');
- assert.equal(card.querySelector('.comparison-summary-details').open,false);
+ assert.equal(card.querySelector('.comparison-summary-details'),null);
  assert.match(card.querySelector('#field-comparison-summary-reason-help').textContent,/Summary unavailable for this report/);
  assert.equal(card.querySelector('.comparison-summary-reason'),null);
- assert(card.querySelector('.comparison-summary-details .baseline-delta'));
+ assert.equal(card.querySelectorAll('a').length,1);
  assert(card.querySelector('.comparison-summary-actions [data-comparison-summary-section="comparison"]'));
 }
+const ambiguous={run_id:'unique-reference-id',status:'pass',targets:[]};
+state.baselines=['Wrong alias','Chosen alias'].map((name,i)=>({name,id:String(i),run_id:ambiguous.run_id}));
+const card=document.createElement('section');
+card.innerHTML=renderBaselineSummary({baseline:ambiguous},'pass');assert(!card.textContent.includes('Wrong alias'));
+state.detail.baseline_id='1';card.innerHTML=renderBaselineSummary({baseline:ambiguous},'pass');
+assert.match(card.textContent,/Chosen alias/);assert(!card.textContent.includes('Wrong alias'));
+assert.match(baselineIdentity(ambiguous),/Chosen alias/);
+card.innerHTML=renderBaselineSummary({baseline:{...ambiguous,saved_baseline_name:'Recorded alias'}},'pass');
+assert.match(card.textContent,/Recorded alias/);assert(!card.textContent.includes('Chosen alias'));
 const value=report([check('access','pass')],{baseline:{run_id:'reference',status:'pass'},comparison_summary:{comparison_status:'pass',reference:{name:'Reference',run_id:'reference'},rows:[{label:'Latency',scope:'Warm',baseline:'200 ms',current:'260 ms',change:'+30%',other_scopes:2}]}});
 detail(value);assert.match($('.comparison-summary-scope').textContent,/same result in 2 other scopes/);
 value.comparison_summary.rows[0].other_scopes=1;detail(value);assert.match($('.comparison-summary-scope').textContent,/same result in 1 other scope$/);
@@ -493,4 +501,38 @@ for(const reason of ['cancelled by user','run cancelled']){
 }
 state.detail={id:'live',state:'stopping',progress:{phase:'saving_partial_report',message:'Saving partial report…'},config:{targets:[],checks:[]},events:[]};
 renderDetail();assert.match(nodes['#main'].innerHTML,/Saving partial report…/);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="renders and navigates the report in a Node subprocess")
+def test_blocked_comparison_shows_the_reason_beside_verdicts_and_links_to_evidence():
+    run_render_checks(r"""
+(async()=>{
+ const reason='The target URL changed. The current run added ?api-version=2024-02-01.';
+ const reference={name:'Before',run_id:'before',acceptance:'pass'};
+ const baseline={run_id:'before',status:'inconclusive',acceptance:{baseline:'pass',current:'pass'},
+   targets:[{target:'local',reasons:[reason]}]};
+ const value=report([check('access','pass'),check('serving','pass'),check('baseline','inconclusive',{summary:reason})],
+   {overall:'inconclusive',baseline,comparison_summary:{comparison_status:'inconclusive',reference,
+     current_acceptance:'pass',reason,rows:[]},observations:{targets:{local:{preparations:{
+     performance_evidence_probe:{status:'unavailable',reason:'Missing stream tokens.'}}}}}});
+ detail(value);
+ assert.equal($('#main h1').textContent,'Selected acceptance checks passed');
+ assert.equal($('.page-heading [data-action="show-inconclusive"]'),null);
+ const card=$('.comparison-summary');
+ assert.match(card.textContent,/Baseline comparison: Inconclusive/);
+ assert.match(card.textContent,/Current acceptance: Passed/);
+ assert.match(card.textContent,/Reference acceptance: Passed/);
+ assert.equal(card.querySelector('.comparison-summary-reason').textContent,reason);
+ assert.equal(card.querySelector('.comparison-summary-reason').closest('details,[popover],[hidden]'),null);
+ assert.equal(card.querySelector('.comparison-summary-details'),null);
+ assert.equal(card.querySelectorAll('a').length,1);
+ const link=card.querySelector('a');assert.equal(link.closest('details'),null);
+ await listeners.click({target:link,preventDefault(){}});await route();
+ assert.equal(document.activeElement,$('#report-baseline-reference summary'));
+ assert.doesNotMatch($('#baseline-content').textContent,/0 measurements|0 with warnings/);
+ assert.match($('#baseline-content').textContent,/No measurements were compared/);
+ const optional=$('.run-preparation');assert(optional && $('#report-performance').contains(optional));
+ assert.match(optional.textContent,/Missing stream tokens/);
+})()
 """, dom=True)

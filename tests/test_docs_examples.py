@@ -34,7 +34,7 @@ def test_examples_validate_and_preview_without_traffic(path, monkeypatch, capsys
     assert not validated.err
     assert main(['validate', '--config', str(path), '--output-format', 'json']) == 0
     validation = json.loads(capsys.readouterr().out)
-    assert validation['migration_notes'] == []
+    assert 'migration_notes' not in validation
     assert validation['warnings'] == []
     assert main(['preview', '--config', str(path)]) == 0
     preview = json.loads(capsys.readouterr().out)
@@ -63,7 +63,7 @@ def test_readme_quickstart_uses_shared_defaults_and_model_discovery():
     assert 'git clone' not in install
     assert 'python3 -m venv .venv' in install
     assert 'source .venv/bin/activate' in install
-    assert 'python -m pip install "giraffe-llm==0.1.0a2"' in install
+    assert 'python -m pip install "giraffe-llm==0.1.0a3"' in install
     block = README.split('### 2. Start your run\n', 1)[1].split('\n### ', 1)[0]
     command = next(line for line in block.splitlines() if line.startswith('giraffe run '))
     assert command == 'giraffe run --url http://127.0.0.1:11434/v1'
@@ -77,14 +77,15 @@ def test_readme_quickstart_uses_shared_defaults_and_model_discovery():
 
 
 def test_docs_use_current_flags_and_describe_output_controls():
-    # Legacy spellings remain documented as migrations, but runnable examples
-    # should teach the current interface.
+    # Runnable examples teach the current interface; removed flags are not documented.
     for document in DOCUMENTS:
         for block in re.findall(r'```sh\n(.*?)```', document, re.DOTALL):
             assert '--concurrency' not in block
-    assert '`--concurrency` still sets both and prints a migration note' in RUNNING
+    for document in (README, RUNNING):
+        for flag in ('--concurrency ', '--nonstream', '--structured-output', '--tool-calling', '`--metrics`'):
+            assert flag not in document
     assert '--output-format json' in README and '--json' in README
-    assert '--structured-output' in README and '--verbose' in README
+    assert '--checks' in README and '--verbose' in README
 
 
 @pytest.mark.parametrize('command', ['run', 'cold-start'])
@@ -137,13 +138,29 @@ def test_readme_catalog_matches_available_checks():
     assert {check_id: title.strip() for title, check_id in rows} == CHECK_NAMES
 
 
-@pytest.mark.parametrize('name', ['local', 'vllm', 'llamacpp', 'lmdeploy', 'tgi', 'tensorrt-llm', 'sglang'])
+@pytest.mark.parametrize('name', ['local', 'vllm', 'llamacpp', 'lmdeploy', 'tgi', 'tensorrt-llm', 'sglang', 'mlx-lm'])
 def test_engine_examples_inherit_shared_defaults(name):
     values = yaml.safe_load((ROOT / 'examples' / f'{name}.yaml').read_text())
     assert 'checks' not in values
     config = RunConfig.model_validate(values)
     assert config.checks == list(DEFAULT_CHECKS)
     assert not request_plan(config)['warnings']
+
+
+def test_mlx_lm_example_uses_default_port_and_metrics_profile():
+    values = yaml.safe_load((ROOT / 'examples' / 'mlx-lm.yaml').read_text())
+    target = RunConfig.model_validate(values).targets[0]
+    assert target.url == 'http://127.0.0.1:8080/v1'
+    assert target.metrics_profile == 'mlx-lm'
+    assert 'examples/mlx-lm.yaml' in README
+
+
+def test_llamacpp_example_uses_default_port_and_metrics_profile():
+    values = yaml.safe_load((ROOT / 'examples' / 'llamacpp.yaml').read_text())
+    target = RunConfig.model_validate(values).targets[0]
+    assert target.url == 'http://127.0.0.1:9931/v1'
+    assert target.metrics_url == 'http://127.0.0.1:9931/metrics'
+    assert target.metrics_profile == 'llamacpp'
 
 
 def test_sglang_example_uses_default_port_and_metrics_profile():

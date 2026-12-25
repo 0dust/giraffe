@@ -403,17 +403,21 @@ def test_arrival_schedule_reports_steady_activation_stages_and_burst_offers(monk
         metrics = view["summaries"][view["default_window"]]["metrics"]
         assert metrics["offered_rate"]["value"] == [20, 40]
         assert metrics["offered_rate"]["label"] == "Scheduled steady arrival rate"
-        stage, *_ = [entry for entry in view["windows"] if entry["kind"] == "stage" and not entry["includes_drain"]]
+        # Both activation steps share one drain, so they are one stage: its offers
+        # ledger covers every offer scheduled while it was sending.
+        stage, = [entry for entry in view["windows"] if entry["kind"] == "stage"]
+        assert stage["label"] == "20 requests/s → 40 requests/s"
+        assert (stage["start_ms"], stage["sending_end_ms"], stage["end_ms"]) == (first["start_ms"], second["end_ms"], drain["end_ms"])
         stage_metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
-        assert stage_metrics["drops"]["value"][0]["planned"] == 5
+        assert stage_metrics["drops"]["value"][0]["planned"] == window["scheduled_offers"] == 9
 
     run_virtual(monkeypatch, run())
 
 
-def test_http_single_user_burst_overlaps_under_global_cap():
+def test_http_single_user_burst_overlaps_under_global_cap(monkeypatch):
     from giraffe.client import LLMClient
     from giraffe.models import Target, required_concurrency
-    from tests.fake_endpoint import FakeEndpoint
+    from tests.sim_endpoint import SimEndpoint
 
     async def run(endpoint):
         cfg = settings(levels=[1], scenarios=["arrivals"], duration_seconds=.5, profile=PROFILE,
@@ -436,9 +440,14 @@ def test_http_single_user_burst_overlaps_under_global_cap():
         assert len({r.workload["request_sequence"] for r in state.records}) == len(state.records)
         assert all(r.workload["ready_ms"] == r.workload["scheduled_ms"] for r in state.records)
         assert all(r.workload["ready_ms"] >= window["start_ms"] for r in state.records)
-        assert any(a.dispatch_ms < b.dispatch_ms < a.completed_ms for a in state.records for b in state.records)
-    with FakeEndpoint(first_token_delay=.05, chunk_delay=.03) as endpoint:
-        asyncio.run(run(endpoint))
+        # Virtual time dispatches a burst at the same instant; overlap still needs a distinct request in flight.
+        assert any(a is not b and a.dispatch_ms <= b.dispatch_ms < a.completed_ms
+                   for a in state.records for b in state.records)
+    async def scenario():
+        with SimEndpoint(first_token_delay=.05, chunk_delay=.03) as endpoint:
+            await run(endpoint)
+
+    run_virtual(monkeypatch, scenario())
 
 
 def test_generator_stall_discards_due_user_offers_without_catchup(monkeypatch):
@@ -837,7 +846,7 @@ def test_transport_lane_wait_respects_actual_user_sending_end(monkeypatch, scena
                 manifest={"config": cfg.model_dump(mode="json")}, requests=state.records,
                 checks=[check], observations={"targets": {target.name: observation}})
             view = build_performance(report)["targets"][0]
-            stage, = [entry for entry in view["windows"] if entry["kind"] == "stage" and not entry["includes_drain"]]
+            stage, = [entry for entry in view["windows"] if entry["kind"] == "stage"]
             metrics = build_performance(report, window=stage["id"])["targets"][0]["summaries"][stage["id"]]["metrics"]
             assert metrics["dispatch_rate"]["value"] == window["dispatched_requests_per_second"] == accepted / .04
         else:
@@ -1037,7 +1046,7 @@ async def test_web_conditions_keep_scheduled_cell_visible_while_awaiting_verdict
     scoring, release = threading.Event(), threading.Event()
     identifier = "multi_user_2_arrivals"
     cfg = settings(levels=[2], scenarios=["arrivals"], duration_seconds=.1, profile=PROFILE,
-                   arrivals={"requests_per_second": 10}, pass_criteria={"max_completion_ms": 500})
+                   arrivals={"requests_per_second": 10}, pass_criteria={"max_error_percent": 0})
 
     async def measured(config, *, progress, stop_event):
         def observe(event):
@@ -1070,3 +1079,17 @@ async def test_web_conditions_keep_scheduled_cell_visible_while_awaiting_verdict
         saved, = [row for row in detail["report"]["conditions"] if row["condition_id"] == identifier]
         assert saved["aggregate_status"] == "passed"
         assert saved["planned"] == 2 and saved["planned_kind"] == "exact"
+
+
+def test_inconclusive_scheduled_window_condition_records_why():
+    from giraffe.conditions import aggregate_conditions
+
+    reason = "Some max_completion_ms measurements are missing or affected by client scheduling delay."
+    window = {"id": "multi_user_2_arrivals", "scheduled_offers": 2, "status": "inconclusive",
+              "users": [{"user_id": "u1", "reasons": [reason]}, {"user_id": "u2", "reasons": [reason]}]}
+    report = {"observations": {"targets": {}}, "requests": [],
+              "checks": [{"id": "multi_user", "target": "t", "status": "inconclusive",
+                          "metrics": {"multi_user": {"windows": [window]}}}]}
+    row, = aggregate_conditions(report)
+    assert row["aggregate_status"] == "inconclusive"
+    assert row["reasons"] == [reason]

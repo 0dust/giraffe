@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import logging
 import hashlib
 import json
@@ -25,7 +26,7 @@ from .launch_settings import (
 )
 
 from .caps import (
-    MAX_DEPLOYMENT_BODY_BYTES, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_LAUNCH_ARGUMENTS,
+    MAX_DEPLOYMENT_BODY_BYTES, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLACEMENT_BODY_BYTES, MAX_LAUNCH_ARGUMENTS,
     MAX_REPORT_SANITIZE_DEPTH, MAX_SANITIZE_DEPTH, MAX_SANITIZE_ITEMS,
     MAX_SANITIZE_KEYS, MAX_SANITIZE_KEY_CHARS, MAX_SANITIZE_STRING_CHARS,
 )
@@ -56,6 +57,9 @@ CATEGORIES = {
         "resolved_settings",
         "configuration",
         "instrumentation",
+        # Declared single-slot isolation: Ollama server-stop eligibility reads it from saved reports too.
+        "parallelism",
+        "exclusive",
     },
     "backend": {"attention", "kernel", "graphs", "compilation"},
     "hardware": {
@@ -278,7 +282,7 @@ def load_metadata(path):
     if path.stat().st_size > MAX_DEPLOYMENT_BODY_BYTES:
         raise ValueError("deployment metadata file exceeds 64 KiB")
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(path.read_bytes())
         result = safe_metadata(data)
         for key in ("scope", "collected_at"):
             if key in data and data[key] is not None:
@@ -318,14 +322,18 @@ def _fact(value, source, scope, stamp, status=None):
     }
 
 
-async def _read(client, url, *, body=None):
+class _ResponseTooLarge(ValueError):
+    """A discovery response body exceeded its byte bound."""
+
+
+async def _read(client, url, *, body=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
     async with client.stream("POST" if body is not None else "GET", url, json=body) as response:
         response.raise_for_status()
         data = bytearray()
         async with aclosing(response.aiter_bytes()) as chunks:
             async for chunk in chunks:
-                if len(data) + len(chunk) > MAX_DEPLOYMENT_BODY_BYTES:
-                    raise ValueError("discovery response exceeds 64 KiB")
+                if len(data) + len(chunk) > limit:
+                    raise _ResponseTooLarge(f"discovery response exceeds {limit // 1024} KiB")
                 data.extend(chunk)
     return json.loads(data)
 
@@ -518,7 +526,9 @@ async def probe_context_windows(config) -> dict[str, dict]:
 
 
 def unknown_residency(target, reason):
-    return {"state": "unknown", "source": "ollama /api/ps" if target.deployment.discovery == "ollama" else None,
+    states.check_residency_state(states.RESIDENCY_UNKNOWN)
+    return {"state": states.RESIDENCY_UNKNOWN,
+            "source": "ollama /api/ps" if target.deployment.discovery == "ollama" else None,
             "target": target.name, "model": sanitize(target.model),
             "scope": "configured endpoint; other replicas unverified",
             "collected_at": None, "reason": reason}
@@ -539,27 +549,35 @@ def _ollama_model_name(name):
     return tuple(value.lower() for value in values)
 
 
-async def model_residency(target, config, *, deadline=None, stop=None):
-    """Observe residency without issuing an inference request."""
+class _RunStopped(Exception):
+    """The run stopped or its deadline passed before a runtime route could be read."""
+
+
+async def _read_runtime_route(target, config, route, *, deadline=None, stop=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
+    """GET one route on the target's origin within the run budget; no inference request."""
     from .client import _headers
 
-    result = unknown_residency(target, "Residency discovery is not enabled for this runtime.")
-    if target.deployment.discovery != "ollama":
-        return result
     remaining = config.metrics_timeout_seconds
     if deadline is not None:
         remaining = min(remaining, deadline - clock.monotonic())
     if remaining <= 0 or stop is not None and stop.is_set():
-        result["reason"] = "Run stopped before residency could be observed."
-        return result
+        raise _RunStopped
     parsed = urlsplit(target.url)
-    url = urlunsplit((parsed.scheme, parsed.netloc, "/api/ps", "", ""))
+    url = urlunsplit((parsed.scheme, parsed.netloc, route, "", ""))
+    async with asyncio.timeout(remaining):
+        client = await asyncio.to_thread(_discovery_client, config, remaining)
+        async with client:
+            client.headers.update(_headers(target))
+            return await _read(client, url, limit=limit)
+
+
+async def model_residency(target, config, *, deadline=None, stop=None):
+    """Observe residency without issuing an inference request."""
+    result = unknown_residency(target, "Residency discovery is not enabled for this runtime.")
+    if target.deployment.discovery != "ollama":
+        return result
     try:
-        async with asyncio.timeout(remaining):
-            client = await asyncio.to_thread(_discovery_client, config, remaining)
-            async with client:
-                client.headers.update(_headers(target))
-                payload = await _read(client, url)
+        payload = await _read_runtime_route(target, config, "/api/ps", deadline=deadline, stop=stop)
         entries = payload.get("models") if isinstance(payload, dict) else None
         if not isinstance(entries, list) or any(
             not isinstance(entry, dict) or not isinstance(entry.get("model", entry.get("name")), str)
@@ -569,10 +587,205 @@ async def model_residency(target, config, *, deadline=None, stop=None):
         requested = _ollama_model_name(target.model)
         names = [_ollama_model_name(entry.get("model", entry.get("name"))) for entry in entries]
         resident = requested in names
-        result.update(state="resident" if resident else "not_resident", collected_at=now(),
+        result.update(state=states.RESIDENCY_RESIDENT if resident else states.RESIDENCY_NOT_RESIDENT,
+                      collected_at=now(),
                       reason="Requested model listed by runtime." if resident else "Requested model absent from runtime inventory.")
+    except _RunStopped:
+        result["reason"] = "Run stopped before residency could be observed."
     except (httpx.HTTPError, ValueError, OSError, TimeoutError):
         result["reason"] = "Runtime residency inventory unavailable or invalid."
+    states.check_residency_state(result["state"])
+    return result
+
+
+PLACEMENT_RUNTIMES = {"ollama": "/api/ps", "llamacpp": "/models", "sglang": "/get_server_info"}
+_PLACEMENT_UNREPORTED = {
+    "vllm": "vLLM reports KV-cache usage only as a fraction, not where it loaded the model.",
+    "tensorrt-llm": "TensorRT-LLM reports model memory only through its opt-in signed /memory_report, which Giraffe does not read.",
+    "tgi": "TGI /info names the model but reports no device or memory.",
+    "lmdeploy": "LMDeploy reports model identity only, not device or memory.",
+}
+
+
+def placement_visible(record):
+    """Shown when observed or when runtime discovery is configured (``placementVisible`` in run-view.mjs)."""
+    return isinstance(record, dict) and (record.get("state") == "observed" or record.get("runtime") is not None)
+
+
+_PLACEMENT_INVALID_INVENTORY = "Runtime placement inventory unavailable or invalid."
+_PLACEMENT_INVALID_VALUES = "Runtime reported invalid placement values."
+_PLACEMENT_NOT_LOADED = "Requested model was not loaded when placement was observed."
+_PLACEMENT_AMBIGUOUS = "Runtime listed the requested model more than once; placement is ambiguous."
+_PLACEMENT_OBSERVED = "Runtime reported placement for the requested model."
+
+
+class _PlacementUnavailable(Exception):
+    """Carries the neutral reason a placement could not be classified."""
+
+
+def unknown_placement(target, reason):
+    discovery = target.deployment.discovery
+    return {"target": target.name, "state": "unavailable", "placement": None, "gpu_share": None,
+            "share_basis": None, "runtime": None if discovery == "none" else discovery, "model": None,
+            "requested_model": sanitize(target.model), "source": None, "collected_at": None,
+            "scope": "configured endpoint; other replicas unverified", "memory": [], "reason": reason}
+
+
+def _byte_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _single_match(matches):
+    if not matches:
+        raise _PlacementUnavailable(_PLACEMENT_NOT_LOADED)
+    if len(matches) > 1:
+        raise _PlacementUnavailable(_PLACEMENT_AMBIGUOUS)
+    return matches[0]
+
+
+def _ollama_placement(payload, target):
+    entries = payload.get("models") if isinstance(payload, dict) else None
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("model", entry.get("name")), str)
+        for entry in entries
+    ):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY)
+    try:
+        requested = _ollama_model_name(target.model)
+        names = [_ollama_model_name(entry.get("model", entry.get("name"))) for entry in entries]
+    except ValueError:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY) from None
+    entry = _single_match([entry for entry, name in zip(entries, names) if name == requested])
+    size, vram = entry.get("size"), entry.get("size_vram")
+    if not _byte_count(size) or size == 0 or not _byte_count(vram) or vram > size:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    placement = "cpu" if vram == 0 else "gpu" if vram == size else "mixed"
+    return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
+            "placement": placement, "gpu_share": vram / size, "share_basis": "total_allocation",
+            "model": sanitize(entry.get("model", entry.get("name"))),
+            "memory": [{"measure": "total_allocation", "device": None, "location": None, "bytes": size},
+                       {"measure": "gpu_allocation", "device": None, "location": "gpu", "bytes": vram}]}
+
+
+_LLAMACPP_MEASURES = (("model", "weights"), ("context", "context_cache"), ("compute", "compute_buffers"))
+
+
+def _llamacpp_placement(payload, target):
+    items = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or any(not isinstance(item, dict) for item in items):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY)
+    # Same lookup as llama-server's router: canonical id first, then aliases.
+    matches = [item for item in items if item.get("id") == target.model]
+    if not matches:
+        matches = [item for item in items if isinstance(item.get("aliases"), list)
+                   and any(isinstance(alias, str) and alias == target.model for alias in item["aliases"])]
+    if not matches:
+        raise _PlacementUnavailable("Runtime did not list the requested model.")
+    item = _single_match(matches)
+    if not isinstance(item.get("id"), str):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    status = item.get("status")
+    if not isinstance(status, dict) or status.get("value") != "loaded":
+        raise _PlacementUnavailable(_PLACEMENT_NOT_LOADED)
+    memory = item.get("memory")
+    effective = memory.get("effective") if isinstance(memory, dict) else None
+    devices = effective.get("devices") if isinstance(effective, dict) else None
+    if not isinstance(devices, list) or not devices:
+        raise _PlacementUnavailable(
+            "Runtime did not report the loaded model's device memory (llama.cpp router with --models-memory-margin).")
+    weights, rows = {"device": 0, "host": 0}, []
+    for device in devices:
+        if (not isinstance(device, dict) or not isinstance(device.get("kind"), str) or device["kind"] not in weights
+                or not isinstance(device.get("name"), str) or not _byte_count(device.get("model"))
+                or any(key in device and not _byte_count(device[key]) for key in ("context", "compute"))):
+            raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+        weights[device["kind"]] += device["model"]
+        location = "gpu" if device["kind"] == "device" else "cpu"
+        rows.extend({"measure": measure, "device": sanitize(device["name"]), "location": location,
+                     "bytes": device[key]} for key, measure in _LLAMACPP_MEASURES if key in device)
+    gpu, host = weights["device"], weights["host"]
+    if gpu == 0 and host == 0:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    placement = "gpu" if host == 0 else "cpu" if gpu == 0 else "mixed"
+    return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
+            "placement": placement, "gpu_share": gpu / (gpu + host), "share_basis": "weights",
+            "model": sanitize(item["id"]), "memory": rows}
+
+
+_SGLANG_GPU_DEVICES = {"cuda", "xpu", "musa", "mps"}
+_GIB = 1 << 30  # SGLang memory_usage is in GiB (get_available_gpu_memory divides by 1 << 30).
+
+
+def _gib_amount(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+_SGLANG_MEASURES = (("weight", "weight_load_delta"), ("kvcache", "kv_cache_pool"))
+
+
+def _sglang_placement(payload, target):
+    # /get_server_info also carries server args (keys, paths): read only the fields below.
+    if not isinstance(payload, dict) or not isinstance(payload.get("served_model_name"), str):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY)
+    if payload["served_model_name"] != target.model:
+        raise _PlacementUnavailable("Runtime serves a different model than the one tested.")
+    device, states = payload.get("device"), payload.get("internal_states")
+    if not isinstance(device, str) or not isinstance(states, list) or not states:
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    usages = [state.get("memory_usage") if isinstance(state, dict) else None for state in states]
+    if any(not isinstance(usage, dict) or not all(_gib_amount(usage.get(key)) for key, _ in _SGLANG_MEASURES)
+           for usage in usages):
+        raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
+    location = "cpu" if device == "cpu" else "gpu" if device in _SGLANG_GPU_DEVICES else None
+    label = sanitize(device)
+    # Entries arrive in reply order without a rank, so rows carry the device only. A weight
+    # delta can be <= 0 where free memory is system-wide; non-positive readings are not usable.
+    rows = [{"measure": measure, "device": label, "location": location, "bytes": round(usage[key] * _GIB)}
+            for usage in usages for key, measure in _SGLANG_MEASURES if usage[key] > 0]
+    if not rows:
+        raise _PlacementUnavailable("Runtime reported no usable memory readings for the model.")
+    if len(usages) > 1:
+        # Several unranked entries: even a key that ends up unique cannot be tied to one worker.
+        rows = [row | {"identified": False} for row in rows]
+    return {"state": "partial", "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
+            "scope": "configured endpoint; one reading per data-parallel rank in reply order, ranks not identified, "
+                     "each measured on that rank's first tensor-parallel device; other replicas unverified",
+            "model": sanitize(payload["served_model_name"]), "memory": rows}
+
+
+_PLACEMENT_PARSERS = {"ollama": _ollama_placement, "llamacpp": _llamacpp_placement, "sglang": _sglang_placement}
+
+
+async def model_placement(target, config, *, deadline=None, stop=None):
+    """Observe where the runtime loaded the tested model, once, without an inference request."""
+    discovery = target.deployment.discovery
+    if discovery == "none":
+        return unknown_placement(target, "Runtime discovery is not enabled.")
+    route = PLACEMENT_RUNTIMES.get(discovery)
+    if route is None:
+        return unknown_placement(target, _PLACEMENT_UNREPORTED[discovery])
+    result = unknown_placement(target, _PLACEMENT_INVALID_INVENTORY)
+    result["source"] = f"{discovery} {route}"
+    try:
+        payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop,
+                                            limit=MAX_PLACEMENT_BODY_BYTES)
+        result["collected_at"] = now()
+        try:
+            parsed = _PLACEMENT_PARSERS[discovery](payload, target)
+        except (TypeError, AttributeError, KeyError):
+            raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES) from None
+        result.update(parsed)
+    except _RunStopped:
+        result.update(source=None, reason="Run stopped before placement could be observed.")
+    except _PlacementUnavailable as error:
+        result["reason"] = str(error)
+    except _ResponseTooLarge:
+        result["reason"] = f"Runtime placement response exceeds {MAX_PLACEMENT_BODY_BYTES >> 20} MiB."
+    except (httpx.TimeoutException, TimeoutError):
+        if deadline is not None and clock.monotonic() >= deadline:
+            result.update(source=None, reason="Run stopped before placement could be observed.")
+    except (httpx.HTTPError, ValueError, OSError):
+        pass
     return result
 
 
@@ -967,6 +1180,45 @@ def deployment_diff(current, baseline):
         "launch_comparison": launch_comparison,
         "interpretation": "Changes are investigation context, not evidence of causality. Missing/stale/unobserved fields cannot establish unchanged configuration.",
     }
+
+
+def placement_comparison(current, baseline):
+    """Both sides' placement records; memory differs only for the same source, measure and device."""
+    current = current if isinstance(current, dict) else None
+    baseline = baseline if isinstance(baseline, dict) else None
+    if not (placement_visible(current) or placement_visible(baseline)):
+        return None
+    observed = bool(current and baseline and current.get("state") == baseline.get("state") == "observed")
+    measured = bool(current and baseline and {current.get("state"), baseline.get("state")} <= {"observed", "partial"})
+    memory, note = [], None
+    if measured and current.get("source") == baseline.get("source"):
+        unidentified = False
+
+        def readings(record):
+            nonlocal unidentified
+            rows = record.get("memory") or []
+            identified = [row for row in rows if row.get("identified") is not False]
+            unidentified = unidentified or len(identified) < len(rows)
+            return identified, Counter((row.get("measure"), row.get("device")) for row in identified)
+        old_rows, old_counts = readings(baseline)
+        new_rows, new_counts = readings(current)
+        # A repeated (measure, device) key has no worker identity: pairing by position would invent differences.
+        old = {key: row.get("bytes") for row in old_rows
+               if old_counts[key := (row.get("measure"), row.get("device"))] == 1}
+        for row in new_rows:
+            key = (row.get("measure"), row.get("device"))
+            if new_counts[key] == 1 and key in old:
+                memory.append({"measure": key[0], "device": key[1], "baseline": old[key],
+                               "current": row.get("bytes"), "difference": row.get("bytes") - old[key]})
+        if unidentified or any(count > 1 for count in (*old_counts.values(), *new_counts.values())):
+            note = "Memory readings without a worker identity are not compared."
+    elif measured:
+        note = "Memory values come from different sources and are not compared."
+    return {"baseline": baseline, "current": current,
+            "changed": (baseline.get("placement") != current.get("placement")
+                        or baseline.get("gpu_share") != current.get("gpu_share")) if observed else None,
+            "memory": memory, "memory_note": note,
+            "interpretation": "Placement is a runtime observation; it does not change the comparison outcome."}
 
 
 def fixture_hash(value):

@@ -10,6 +10,7 @@ import pytest
 from giraffe import judging, resources, runner
 from tests.test_runner import (FakeClient, client as client, config, judge_summary,
                                judged_pack_config, load_config)
+from tests.virtual_clock import run_virtual
 
 
 def outcome_bytes(report, events):
@@ -102,10 +103,23 @@ async def scenario_outcome(implementation, monkeypatch, scenario):
     return outcome_bytes(report, events)
 
 
-@pytest.mark.parametrize("scenario", SCENARIOS)
-async def test_real_suite_outcome_bytes_match_original_pr(client, monkeypatch, scenario):
+def expected_bytes(scenario):
     expected = json.loads((Path(__file__).parent / "fixtures" / "stop_cause_outcomes.json").read_text())
-    actual = await scenario_outcome(runner, monkeypatch, scenario)
-    assert actual == json.dumps(expected[scenario], sort_keys=True, separators=(",", ":")).encode(), (
-        {key: (value, expected[scenario][key]) for key, value in json.loads(actual).items()
-         if value != expected[scenario][key]})
+    return expected[scenario], json.dumps(expected[scenario], sort_keys=True, separators=(",", ":")).encode()
+
+
+def assert_outcome(actual, scenario):
+    expected, encoded = expected_bytes(scenario)
+    assert actual == encoded, (
+        {key: (value, expected[key]) for key, value in json.loads(actual).items() if value != expected[key]})
+
+
+@pytest.mark.parametrize("scenario", [scenario for scenario in SCENARIOS if scenario != "duration"])
+async def test_real_suite_outcome_bytes_match_original_pr(client, monkeypatch, scenario):
+    assert_outcome(await scenario_outcome(runner, monkeypatch, scenario), scenario)
+
+
+def test_real_suite_outcome_bytes_match_original_pr_duration(client, monkeypatch):
+    # A duration stop is decided by elapsed time; on virtual time the 1 s limit
+    # against .4 s requests lands at the same request boundary on every runner.
+    assert_outcome(run_virtual(monkeypatch, scenario_outcome(runner, monkeypatch, "duration")), "duration")

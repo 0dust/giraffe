@@ -31,7 +31,7 @@ def test_main_request_pack_per_check_pass_criteria_still_load(versioned):
         values["config_version"] = 2
     values["test_options"] = {"correctness": {"limits": {"min_correctness": .5}}}
     before = deepcopy(values)
-    configured = cli.migrated_configuration(values)
+    configured = RunConfig.model_validate(values)
     assert values == before
     assert configured.test_options["correctness"].limits.min_correctness == .5
     assert runner._check_config(configured, "correctness").limits.min_correctness == .5

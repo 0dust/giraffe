@@ -228,7 +228,7 @@ def test_backend_client_cancellation_does_not_fail_drain(client):
 def test_output_budget_exhaustion_is_inconclusive_not_endpoint_failure():
     settings, evidence, records = scenario()
     records[2] = records[2].model_copy(update=dict(
-        status="completed", valid=False, error=REASONING_BUDGET_ERROR, finish_reason="length",
+        status="completed", valid=False, error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted", finish_reason="length",
         output="", reasoning="thinking...", reasoning_tokens=50, score=None, answer_chars=0))
     assert reasoning_budget(records[2]) is True
     result = evaluate(settings, evidence, records)
@@ -320,7 +320,7 @@ def test_correlated_hedge_admission_supports_client_attribution():
 def test_retained_output_budget_exhaustion_is_not_endpoint_failure():
     settings, evidence, records = scenario()
     records[2] = records[2].model_copy(update=dict(
-        status="completed", valid=False, error=REASONING_BUDGET_ERROR, finish_reason="length",
+        status="completed", valid=False, error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted", finish_reason="length",
         output="", reasoning="", reasoning_stripped=True, reasoning_tokens=None, score=None, answer_chars=0))
     assert reasoning_budget(records[2]) is True
     result = evaluate(settings, evidence, records)
@@ -335,7 +335,7 @@ def test_completed_budget_diagnostic_is_its_own_reasoning_evidence():
     # `retention: none` record saved by main keeps it without the reasoning.
     settings, evidence, records = scenario()
     records[2] = records[2].model_copy(update=dict(
-        status="completed", valid=False, error=REASONING_BUDGET_ERROR, finish_reason="length",
+        status="completed", valid=False, error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted", finish_reason="length",
         output="", reasoning="", reasoning_tokens=None, score=None, answer_chars=0))
     assert records[2].outcome == "budget_exhausted"
     result = evaluate(settings, evidence, records)

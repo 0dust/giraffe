@@ -287,10 +287,8 @@ def test_run_help_has_all_flags_examples_and_exit_codes(capsys):
     app = parser()
     run = app._subparsers._group_actions[0].choices["run"]
     assert all(action.help for action in run._actions)
-    for flag in ["--json", "--structured-output"]:
-        config = configuration(app.parse_args(["run", "--url", "http://server", "--model", "tiny", flag]))
-        assert config.structured_json == (flag == "--structured-output")
-        assert ("json" in config.checks) == (flag == "--structured-output")
+    config = configuration(app.parse_args(["run", "--url", "http://server", "--model", "tiny", "--json"]))
+    assert not config.structured_json and "json" not in config.checks
 
 
 def test_parser_errors_exit_four():
@@ -410,9 +408,12 @@ def test_run_surfaces_optional_overall_summary(summary, output_format, tmp_path,
     else:
         lines = [line.strip() for line in output.splitlines()]
         assert lines[0].startswith("BLOCKED  ")  # the blank line after the header is on stderr
-        assert lines[1:4] == ["tiny · http://server", "Requests: not recorded for this report", "Stopped: stopped"]
+        # Under the headline, the run page's line: the stop when nothing else explains the run;
+        # never a repeat of the headline.
+        expected = ["tiny · http://server", "Requests: not recorded for this report"]
+        assert lines[1:4] == ([] if summary else ["Stopped"]) + expected + ([""] if summary else [])
         if summary:
-            assert summary in lines[0] or lines[4] == summary
+            assert summary in lines[0] and output.count(summary) == 1
         assert "RAM" not in output
 
 

@@ -23,7 +23,7 @@ async def generate_load_report(monkeypatch, *, restart=False):
             "workloads": {"combinations": {"selected": ["short_short"]}},
             "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": True},
                          "rates": [40]},
-            "schedule": {"duration_seconds": 1, "finish_seconds": .1},
+            "schedule": {"duration_seconds": 1},
             "pass_criteria": {"min_valid_responses": 1, "max_completion_ms": 1000},
         },
     })

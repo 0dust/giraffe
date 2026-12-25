@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from typing import Any
 
 from . import states
+from .pack_results import SERIAL_PASS, repeat_pass_label
+from .response_plan import ResponseBatch, response_batches
 
 
 _SCENARIOS = {
@@ -42,8 +44,8 @@ _SCENARIOS = {
     "backend_cancel_followup": ("Server cancellation follow-up", "cancellation"),
     "cancellation_probe": ("Cancellation probes", "cancellation"),
     "cancellation_baseline": ("Cancellation baseline", "cancellation"),
-    "pack_control": ("Quiet baseline", "correctness"),
-    "pack_loaded": ("Your questions under load", "correctness"),
+    "pack_control": (SERIAL_PASS, "correctness"),
+    "pack_loaded": ("Repeat requests", "correctness"),
     "request_pack": ("Your questions", "correctness"),
     "prefix_shared": ("Shared prefix", "prefix"),
     "prefix_independent": ("Independent prefixes", "prefix"),
@@ -155,6 +157,12 @@ def _identity(scenario: str, workload: Mapping[str, Any] | None = None) -> dict[
         fixture, mode = conversation.groups()
         return {"id": f"tools_{fixture}_{mode}", "label": f"{_plain(fixture)} conversation · {'streaming' if mode == 'stream' else 'non-streaming'}",
                 "check": "tools"}
+    if prefill := re.fullmatch(r"prefill_(cold|cache_hit)_(\d+)", scenario):
+        from .prefill import PLANNED_LABELS
+
+        condition, length = prefill.groups()
+        return {"id": scenario, "label": f"{PLANNED_LABELS[condition]} · {int(length):,} tokens",
+                "check": "prefill", "input_tokens": int(length), "cache_condition": condition}
     if levelled := re.fullmatch(r"(correctness|json)_c(\d+)", scenario):
         check, level = levelled.groups()
         return {"id": scenario, "label": f"{_SCENARIOS[check][0]} · {int(level)} at once",
@@ -184,6 +192,7 @@ _PURPOSES = {
     "recovery": "Checks whether normal answers return after sustained heavy traffic.",
     "cancellation": "Checks request limits, cancellation, and the server's ability to keep serving afterwards.",
     "prefix": "Compares serving behavior when requests share an input prefix or use independent prefixes.",
+    "prefill": "Measures the engine-reported prompt processing rate at each prompt length, with a fresh opening line and with an exact repeat.",
     "consistency": "Checks whether repeated copies of each prompt produce consistent answers under load.",
     "sessions": "Checks whether answers stay correct as conversation history grows across turns.",
     "tools": "Checks whether the model selects tools and uses their results correctly.",
@@ -216,7 +225,9 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
         "backend_cancel", "backend_cancel_control", "backend_cancel_followup"}
     parameters["same_prompt"] = details.get("same_prompt", same)
     if config is not None:
-        if check == "load":
+        if scenario in {"initial", "warm", "generation"} and details.get("request_timeout_seconds") is not None:
+            parameters["request_timeout_seconds"] = details["request_timeout_seconds"]
+        elif check == "load":
             parameters["request_timeout_seconds"] = config.load_test.request_timeout_seconds
         else:
             from .models import CHECK_OPTION_FIELDS
@@ -237,15 +248,20 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
                 parameters.update(repetitions_per_prompt=width * settings.repetitions,
                                   priming_requests=width * settings.logprobs.priming_rounds,
                                   prompts_per_shape=1)
+        if check == "prefill" and config.prefill:
+            parameters.update(concurrency=1, output_tokens=config.prefill.max_tokens,
+                              same_prompt=condition["cache_condition"] == "cache_hit")
         if check == "sessions" and config.sessions:
             parameters["concurrency"] = min(config.sessions.concurrency, config.sessions.sessions)
         if check == "recovery":
             parameters["concurrency"] = config.effective_check("recovery")["concurrency"] if scenario == "sustained" else 1
         if check in {"correctness", "json"}:
-            parameters.setdefault("concurrency", 1)
+            parameters.setdefault("concurrency", effective["concurrency"] if scenario == "pack_loaded" else 1)
     for key in ("input_chars", "output_tokens", "repetitions_per_prompt", "concurrency", "request_timeout_seconds"):
         if details.get(key) is not None:
             parameters[key] = details[key]
+    if scenario == "pack_loaded" and parameters.get("concurrency"):
+        condition["label"] = repeat_pass_label(parameters["concurrency"])
     if "output_tokens" not in parameters and workload.get("requested_output_tokens") is not None:
         parameters["output_tokens"] = workload["requested_output_tokens"]
     if details.get("requested_input_tokens") is not None:
@@ -271,7 +287,8 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
 
 
 
-def planned_conditions(config: Any) -> list[dict[str, Any]]:
+def planned_conditions(config: Any, *,
+                       _response: Mapping[str, ResponseBatch] | None = None) -> list[dict[str, Any]]:
     """Describe configured test cells before execution, without building requests.
 
     IDs come from the same point/scenario constructors as the executors. These
@@ -279,15 +296,18 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
     authoritative lifecycle events replace them under the same target/id key.
     Setup, calibration and warm-up remain request/check evidence only.
     """
+    from .cancellation_recipe import cancellation_recipe
     from .fixtures import builtin_fixtures
     from .gateway_access import eligible_probe_count
     from .load_test import scheduled_count, test_points
     from .logprob_workload import corpus_width, sample_count
-    from .planning import request_plan
+    from .planning import count_plan
+    from .prefill import CACHE_HIT, COLD, scenario as prefill_scenario
     from .session_metrics import workload_plan
     from .tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
     selected = set(config.checks)
+    response = _response if _response is not None else {batch.scenario: batch for batch in response_batches(config)}
     scenarios: dict[str, dict[str, Any]] = {}
 
     def waiting(condition, planned, kind):
@@ -297,7 +317,9 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
             "not_sent": planned, "reason": None, "request_statuses": {}}
 
     def add(scenario, planned=None, kind="unknown", workload=None):
-        condition = condition_for(scenario, workload, config)
+        batch = response.get(scenario)
+        parameters = {"request_timeout_seconds": batch.request_timeout_seconds} if batch else None
+        condition = condition_for(scenario, workload, config, request_parameters=parameters)
         key = condition["id"]
         if key in scenarios:
             previous = scenarios[key]
@@ -310,7 +332,7 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
     # The request preview already accounts for shared initial work and finite
     # core batches; only rows that actually have a meaningful executor scenario
     # are cells (never check aliases that merely reuse another request).
-    plan = request_plan(config)
+    plan = count_plan(config, _response=response)
     plan_rows = {row["id"]: row for row in plan["rows"]}
     # Preview/catalogue order differs from dispatch order. Match _target first,
     # then workloads.execute; ordering changes metadata only, never execution.
@@ -337,18 +359,9 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
         add("scale_down_long", config.scale_down.long_cohort_size, "upper_bound")
         add("scale_down_followup")
     if "cancellation" in selected:
-        options = config.effective_check("cancellation")
-        fixtures = builtin_fixtures(config)["limits"]
-        normal = sum(spec.cancel_after_ms is None and not spec.fixture_id.startswith("limits.stop_control") for spec in fixtures)
-        cancelled = sum(spec.cancel_after_ms is not None for spec in fixtures)
-        add("stop_control", 1, "exact")
-        add("limits", max(options["samples"], normal), "exact")
-        if cancelled:
-            add("cancellation_baseline", 1, "exact")
-            add("client_cancel", cancelled, "exact")
-        add("cancellation_probe", options["samples"], "exact")
-        if cancelled:
-            add("client_deadline", 1, "exact")
+        # Only the fixed steps are planned conditions. Runtime evidence decides which backend requests exist.
+        for step in cancellation_recipe(config.effective_check("cancellation"), builtin_fixtures(config)["limits"]):
+            add(step.scenario, step.count, step.kind)
     for identifier in ("recovery_baseline", "sustained", "recovery"):
         row = plan_rows.get(identifier)
         if row and row["requests_per_target"] != 0:
@@ -360,6 +373,10 @@ def planned_conditions(config: Any) -> list[dict[str, Any]]:
         add("prefix_shared", settings.repeats, "exact")
         add("prefix_independent", settings.repeats, "exact")
         add("prefix_history", settings.history_turns, "upper_bound")
+    if "prefill" in selected and config.prefill:
+        for length in config.prefill.input_tokens:
+            add(prefill_scenario(COLD, length), config.prefill.cold_repeats, "exact")
+            add(prefill_scenario(CACHE_HIT, length), 1, "exact")
     if "load" in selected:
         for point in test_points(config.load_test):
             count = scheduled_count(config.load_test, point)
@@ -570,6 +587,12 @@ def aggregate_conditions(report: Any) -> list[dict[str, Any]]:
             summary.update(planned=planned, planned_kind="exact", planned_condition=True)
             if window.get("status"):
                 verdicts[key] = window["status"]
+                if window["status"] in {"fail", "inconclusive"} and not summary.get("reason"):
+                    # A non-passing window verdict must carry why, e.g. client scheduling delay.
+                    why = list(dict.fromkeys([*window.get("reasons", []), *(
+                        reason for user in window.get("users", []) for reason in user.get("reasons", []))]))
+                    if why:
+                        summary["reason"] = " ".join(why)
     counts = {}
     for item in records:
         record = plain(item)

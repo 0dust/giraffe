@@ -29,7 +29,7 @@ import fs from 'node:fs';
 import vm from 'node:vm';
 const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
 const nodes={},groups={},listeners={},storage=new Map();
-const context={assert,structuredClone,FormData,AbortController,TextEncoder,nodes,groups,listeners,console,
+const context={assert,structuredClone,FormData,AbortController,TextEncoder,URL,nodes,groups,listeners,console,
   sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value),removeItem:key=>storage.delete(key)},
   document:{querySelector:q=>nodes[q],querySelectorAll:q=>groups[q] || [],addEventListener:(event,fn)=>listeners[event]=fn},
   window:{addEventListener(){}},location:{hash:'#new'},setTimeout(){},clearTimeout(){}};
@@ -56,7 +56,7 @@ def test_all_checks_have_local_settings_and_one_question_source():
     browser_logic(r"""
 const original=JSON.stringify(config),markup=renderCheckSelection(config);
 assert.equal((markup.match(/data-test-card="/g)||[]).length,bootstrap.checks.length);
-assert.equal((markup.match(/data-test-card="/g)||[]).length,20);
+assert.equal((markup.match(/data-test-card="/g)||[]).length,21);
 for(const check of bootstrap.checks){
   assert.equal((markup.match(new RegExp('data-test-card="'+check.id+'"','g'))||[]).length,1);
   const row=renderTestCard(check,config);
@@ -209,8 +209,12 @@ assert.equal(taskNodes['custom-1'].open,true);assert.equal(focused,'custom-1');a
 assert.equal(JSON.stringify(state.config.sessions.workloads.slice(0,-1)),original);
 editSessionWorkload('add-session-workload');assert.equal(taskNodes['custom-2'].open,true);
 const index=state.config.sessions.workloads.findIndex(item=>item.name==='custom-1');
+const starter=['Explain a topic relevant to your users in detail.','Build on your previous answer with a detailed example.'];
+assert.equal(JSON.stringify(state.config.sessions.workloads[index].turns),JSON.stringify(starter));
 editSessionWorkload('add-session-turn',index);
-assert.equal(state.config.sessions.workloads[index].turns.length,3);
+const expected=[...starter,'Build on your previous answer and explain the next step in detail.'];
+assert.equal(JSON.stringify(state.config.sessions.workloads[index].turns),JSON.stringify(expected));
+assert.equal(JSON.stringify(state.config.sessions.workloads.at(-1).turns),JSON.stringify(starter));
 assert.equal(advanced.open,true);assert.equal(taskNodes['custom-1'].open,true);
 editSessionWorkload('remove-session-turn',index);
 assert.equal(state.config.sessions.workloads[index].turns.length,2);
@@ -290,7 +294,7 @@ for(const check of bootstrap.checks){
   nodes['[data-test-card="'+check.id+'"]']=card;cards.push(card);
 }
 syncTestControls();assert.equal(cards.filter(x=>!x.hidden).length,bootstrap.checks.length);
-assert.equal(cards.filter(x=>!x.hidden).length,20);
+assert.equal(cards.filter(x=>!x.hidden).length,21);
 state.catalogueFilter='all';syncTestControls();assert.equal(cards.filter(x=>!x.hidden).length,bootstrap.checks.length);
 state.catalogueCategory='server';syncTestControls();assert.equal(cards.filter(x=>!x.hidden).map(x=>x.id).sort().join(','),'cancellation,gateway_access,gateway_attribution,gateway_policy,gpu,prefix');
 state.catalogueCategory='all';state.catalogueFilter='selected';syncTestControls();assert.equal(cards.filter(x=>!x.hidden).length,2);
@@ -299,7 +303,7 @@ state.catalogueCategory='server';state.catalogueSearch='gpu';syncTestControls();
 state.catalogueCategory='all';
 state.catalogueFilter='all';state.catalogueSearch='concurrent conversations';syncTestControls();assert.equal(cards.filter(x=>!x.hidden)[0].id,'sessions');
 revealCatalogueCheck('prefix');assert.equal(state.openTest,'prefix');assert.equal(cards.filter(x=>!x.hidden).length,bootstrap.checks.length);
-assert.equal(cards.filter(x=>!x.hidden).length,20);
+assert.equal(cards.filter(x=>!x.hidden).length,21);
 assert.equal(JSON.stringify(config),original);
 """)
 

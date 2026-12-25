@@ -348,7 +348,7 @@ assert.match(html,/<h1>Selected acceptance checks passed<\/h1>/);
 assert.match(html,/class="button primary" data-action="baseline-dialog"/);
 html=detail({...passed,overall:'fail',baseline:{status:'fail'}});
 assert.match(html,/A material regression was detected/);
-assert.match(html,/class="button primary" data-action="show-comparison">Show comparison/);
+assert.match(html,/data-comparison-summary-section="comparison">Open full comparison/);
 assert.doesNotMatch(html,/data-action="show-failing"/);
 html=detail(report([]));
 assert.match(html,/<h1>No checks ran<\/h1>/);
@@ -675,6 +675,48 @@ const html=comparisonTable(rows);
 assert.match(html,/Answers are longer/);assert.match(html,/Client delayed &lt;8\/10&gt;/);
 assert.match(html,/Baseline/);assert.match(html,/Current/);assert.match(html,/Change/);
 assert.doesNotMatch(html,/Regression detected/);
+""")
+
+
+@pytest.mark.realtime(reason="renders saved prefill evidence in a Node subprocess")
+def test_prefill_views_escape_labels_and_keep_diagnostics_outside_acceptance():
+    run_render_checks(r"""
+const target={target:'local',comparisons:[{check:'first_output',metric:'first_output_ms',baseline:100,current:80,status:'pass'}],
+  request_timings:[{request_id:'one',fixture_id:'known',scenario:'warm',prefill_ms:{baseline:2,current:3,delta:1}}],
+  prefill_rates:[
+    {input_tokens:1024,matched:3,planned:3,tokens_per_second:{baseline:20000,current:10000,delta:-10000},exclusions:{}},
+    {input_tokens:2048,matched:2,planned:3,tokens_per_second:null,exclusions:{request_work_differs:1}},
+  ]};
+detail(report([check('first_output','pass')],{baseline:{targets:[target]}}));
+const rate=$('#baseline-content .prefill-rate-comparison').textContent;
+assert.match(rate,/1,024 tokens.*3 of 3 matched.*20,000 tok\/s → 10,000 tok\/s \(-10,000 tok\/s\)/s);
+assert.match(rate,/2,048 tokens.*2 of 3 matched.*Comparison unavailable.*Prompt work or request settings differ \(1\)/s);
+assert.doesNotMatch(rate,/Regression detected|Inconclusive|No material regression/);
+assert.match($('#baseline-content .request-timing-comparison').textContent,/2 ms → 3 ms \(\+1 ms\)/);
+assert.match($('#results-comparison').textContent,/1 measurements/);
+const label='<img src=x onerror=alert(1)>';
+const available={label,state:'measured',n:1,planned:1,median_tokens_per_second:20000};
+const p={lengths:[{requested_input_tokens:1024,conditions:{cold:available}}]};
+const prefillCheck={id:'prefill',target:'test',status:'inconclusive',metrics:{prefill:p},evidence_ids:[]};
+const rendered=renderCheck(prefillCheck,report([prefillCheck]));
+assert.match(rendered,/<td>&lt;img src=x onerror=alert\(1\)&gt;<\/td>/);
+assert.match(rendered,/<td>Exact repeat<\/td><td>Unavailable/);
+assert.equal(scenarioLabel({scenario:'prefill_cold_1024'}),'Unique prompt · 1,024 tokens');
+assert.equal(scenarioLabel({scenario:'prefill_cache_hit_2048'}),'Exact repeat · 2,048 tokens');
+assert.equal(scenarioLabel({scenario:'prefill_cache_hit_2048',condition_summary:{
+  condition:{id:'prefill_cache_hit_2048',label:'Cache hit · 2,048 tokens'}}}),'Exact repeat · 2,048 tokens');
+assert.doesNotMatch(rendered,/<img src=x|NaN|undefined/);
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="renders blocked prefill evidence in a Node subprocess")
+def test_blocked_prefill_shows_its_reason_without_unrecorded_metrics():
+    run_render_checks(r"""
+const blockedPrefill={id:'prefill',target:'local',status:'blocked',required:false,
+  summary:'The starting GPU memory prerequisite blocked this check.',metrics:{},evidence_ids:[]};
+const markup=renderCheck(blockedPrefill,report([blockedPrefill]));
+assert.match(markup,/The starting GPU memory prerequisite blocked this check/);
+assert.doesNotMatch(markup,/undefined|0 \/ 0|Lengths measured|Prompt processing by length|Requests completed/);
 """)
 
 
@@ -1174,7 +1216,7 @@ def test_timeout_rerun_opens_and_focuses_actual_setting(setting, field):
 state.config={...structuredClone(bootstrap.defaults),targets:[{name:'local',url:'http://localhost:8000/v1',model:'m'}]};state.bootstrap.config=structuredClone(state.config);
 state.config.checks=['serving','load'];
 state.detail={id:'live',state:'running',config:structuredClone(state.config)};
-api=async(path,options)=>path==='/api/config/draft'?{config:JSON.parse(options.body),migration_notes:[]}:{};
+api=async(path,options)=>path==='/api/config/draft'?{config:JSON.parse(options.body)}:{};
 updateNav=()=>{};
 Object.defineProperty(Object.getPrototypeOf(document.body),'parentElement',{get(){return this.parentNode;}});
 let revealedStep,revealedCheck;
@@ -1234,6 +1276,85 @@ let options;rerun=async value=>{options=value;};await listeners.click({target:bu
 runViewState.mosaicPage=2;await listeners.click({target:notice.querySelector('[data-action="show-timeouts"]'),preventDefault(){}});
 assert.equal(runViewState.requestStatusFilter,'timed_out');assert.equal(runViewState.mosaicPage,0);assert.equal(runViewState.conditionDialog,null);assert.equal(document.querySelector('#test-dialog').open,false);
 const requests=document.querySelector('.all-requests');assert(requests.open);assert.equal(requests.querySelectorAll('.request-spot').length,2);assert.equal(requests.querySelector('[data-request-id="good"]'),null);
+})();
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="executes report interaction tests in a Node subprocess")
+def test_response_warning_filter_and_inspection_with_compact_records():
+    run_render_checks(r"""
+(async()=>{
+const ordinary={id:'ordinary',target:'local',scenario:'generation',status:'completed',valid:true,finish_reason:'stop',elapsed_ms:5};
+const saved=report([check('generation','pass'),check('first_output','fail')],{
+  requests:[ordinary],requests_compact:true,overall:'fail',
+  finding:{headline:'First answer failed',detail:'Recorded p95 exceeded the limit.'}
+});
+saved.manifest.config.retention='none';
+location.hash='#runs/saved-run';
+const analysis=document.createElement('dialog');
+analysis.id='saved-analysis-dialog';document.body.insertBefore(analysis,null);
+detail(saved);
+assert.equal(document.querySelector('[data-action="show-response-warnings"]'),null);
+const repeated={...ordinary,id:'repeated',response_warnings:['repeated_tail'],output_chars:288};
+const mixed={...ordinary,id:'mixed',response_warnings:['repeated_tail','excessive_whitespace'],finish_reason:'length',score:true};
+saved.requests.push(repeated,mixed);
+chooseReportTab('performance');
+assert.equal(document.querySelector('[data-action="show-response-warnings"]'),null);
+saved.response_warning_summary={count:2,observed:['excessive_whitespace','repeated_tail']};
+api=async (path,options)=>{
+  if(path.endsWith('/requests/repeated'))return {...repeated,output:''};
+  if(path==='/api/runs/saved-run/recheck'){
+    assert.equal(options.method,'POST');
+    assert.deepEqual(JSON.parse(options.body),{target:'local',first_output_ms:800});
+    return {run_id:'saved-run',target:'local',check_id:'first_output',
+      original:{limit_ms:500,p95_ms:620,eligible_count:5,status:'fail',reason:'Recorded p95 exceeded the limit.'},
+      revised:{limit_ms:800,p95_ms:620,eligible_count:5,status:'pass',reason:'Recorded p95 met the revised limit.'}};
+  }
+  throw Error('Full record is in report.json');
+};
+chooseReportTab('performance');
+const show=document.querySelector('[data-action="show-response-warnings"]');
+assert.match(show.closest('section').textContent,/2 requests with response warnings/);
+runViewState.mosaicPage=2;
+await listeners.click({target:show,preventDefault(){}});
+assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.mosaicPage,0);
+const filter=document.querySelector('#all-requests-filter');
+assert.equal(filter.value,'response_warnings');assert.equal(document.activeElement,filter);
+assert(document.querySelector('.all-requests').open);
+assert.equal(document.querySelectorAll('.all-requests .request-spot').length,2);
+assert.equal(document.querySelector('.all-requests [data-request-id="ordinary"]'),null);
+assert.equal(document.querySelector('.page-heading h1').textContent,'First answer failed');
+const recheck=document.querySelector('[data-action="saved-recheck"]');
+await listeners.click({target:recheck,preventDefault(){}});
+assert(analysis.open);
+const form=analysis.querySelector('#saved-analysis-form');
+form.querySelector('[name="target"]').value='local';
+form.querySelector('[name="first_output_ms"]').value='800';
+await submitSavedAnalysis({target:form,preventDefault(){}});
+assert.match(analysis.querySelector('#analysis-output').textContent,/Recorded p95 met the revised limit/);
+closeSavedAnalysis();
+assert.equal(document.querySelector('#all-requests-filter').value,'response_warnings');
+assert.equal(document.querySelector('.page-heading h1').textContent,'First answer failed');
+const spot=document.querySelector('.all-requests [data-request-id="repeated"]');
+assert.match(spot.getAttribute('aria-label'),/Request 2 of 3.*Repeated text/);
+assert.equal(spot.getAttribute('data-state'),'inconclusive');
+assert.equal(document.querySelector('.all-requests [data-request-id="mixed"]').getAttribute('data-state'),'pass');
+const dialog=document.querySelector('#request-dialog');
+await openRequest('repeated');
+assert.match(dialog.textContent,/Request 2 of 3/);
+assert.match(dialog.textContent,/Repeated text/);assert.doesNotMatch(dialog.textContent,/Excessive whitespace/);
+assert.match(dialog.textContent,/Body not retained/);assert.match(dialog.textContent,/Answer unscored/);
+await openRequest('mixed');
+assert.equal(dialog.querySelector('#request-title').textContent,'Request summary');
+assert.equal(dialog.querySelector('.request-sent'),null);
+assert.match(dialog.textContent,/Full record is in report.json/);
+assert.match(dialog.textContent,/mixed/);assert.match(dialog.textContent,/completed/);assert.match(dialog.textContent,/length/);
+assert.match(dialog.textContent,/Repeated text/);assert.match(dialog.textContent,/Excessive whitespace/);
+dialog.close();
+filter.value='unscored';listeners.change({target:filter});
+assert.equal(document.querySelectorAll('.all-requests .request-spot').length,2);
+assert(document.querySelector('.all-requests [data-request-id="ordinary"]'));
+assert(document.querySelector('.all-requests [data-request-id="repeated"]'));
 })();
 """, dom=True)
 

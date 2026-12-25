@@ -50,11 +50,14 @@ def test_footprint_round_trip_preserves_models_api_and_failure_evidence(tmp_path
             "current_acceptance": expected.overall, "comparison_status": "absent", "reference": None,
             "reason": "No baseline selected.", "rows": [], "total_rows": 0, "omitted_rows": 0,
         }
+        assert new["finding"] == {"headline": "Answer correctness failed", "detail": ""}
+        assert "finding" not in raw
+        assert "finding" not in expected.model_dump(mode="json")
         assert "comparison_summary" not in raw
         assert "comparison_summary" not in expected.model_dump(mode="json")
         assert {k: v for k, v in new.items()
                 if k not in {"requests", "request_counts", "requests_compact", "comparison_summary",
-                             "scenario_measurements"}} == expected.model_dump(mode="json", exclude={"requests"})
+                             "scenario_measurements", "finding"}} == expected.model_dump(mode="json", exclude={"requests"})
         for record in expected.requests:
             evidence = client.get(f"/api/runs/saved/requests/{record.id}")
             assert evidence.status_code == 200
@@ -187,7 +190,7 @@ def test_cli_automatic_cleanup_with_and_without_html(tmp_path, monkeypatch, caps
     assert result["auto_cleanup"]["deleted"] == ["old"]
     metadata = json.loads((directory / ".web.json").read_text())
     assert metadata["auto_cleanup"]["deleted"] == ["old"]
-    assert main(["storage", "--runs-dir", str(tmp_path), "--auto-cleanup-keep-latest", "5",
+    assert main(["runs", "list", "--runs-dir", str(tmp_path), "--auto-cleanup-keep-latest", "5",
                  "--output-format", "json"]) == 0
     assert json.loads(capsys.readouterr().out)["auto_cleanup"] == {"keep_latest": 5}
 

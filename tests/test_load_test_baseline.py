@@ -120,6 +120,20 @@ def test_losing_accepted_rate_fails_baseline_without_bootstrap_sample_minimum():
     assert next(check for check in compared.checks if check.id == "baseline").evidence_ids == point["request_ids"]
 
 
+@pytest.mark.parametrize("pooled_current", [False, True])
+def test_pooled_arrival_rates_cannot_establish_an_acceptance_gain_or_loss(pooled_current):
+    clean = arrival_report(count=5)
+    pooled = clean.model_copy(deep=True)
+    point = lose_rate(pooled)
+    # Older rounded point IDs could link a failed point to both rates' requests.
+    point.update(request_ids=[r.id for r in pooled.requests], dispatched=len(pooled.requests))
+
+    compared = compare_baseline(pooled, clean) if pooled_current else compare_baseline(clean, pooled)
+    load = compared.baseline["targets"][0]["load_test"]
+    assert [row["acceptance_change"] for row in load["points"]] == ["unchanged_accepted", "work_changed"]
+    assert load["points"][1]["status"] == "inconclusive"
+
+
 def test_load_acceptance_qualifies_only_the_point_with_changed_stream_options():
     baseline = arrival_report(count=5)
     baseline.manifest["config"]["limits"]["min_samples"] = 2
@@ -267,6 +281,39 @@ def test_same_config_with_changed_or_missing_actual_request_work_cannot_establis
                                   "input_chars": "Requested work differs: input identities.",
                                   "requested_max_tokens": "Requested work differs: requested output caps."}[change]
     assert not next(check for check in compared.checks if check.id == "baseline").evidence_ids
+
+
+@pytest.mark.parametrize("change", ["intact", "changed_input", "missing_record", "wrong_count",
+                                    "duplicate_reference", "duplicate_record"])
+def test_load_comparison_retains_unsent_evidence_separately_from_dispatch_count(change):
+    old = arrival_report(count=3)
+    current = old.model_copy(deep=True)
+    point = lose_rate(current, status="inconclusive")
+    point.update(dispatched=2, not_sent=1, reason_code="not_dispatched",
+                 reason="A request could not be prepared locally.")
+    unsent = current.requests[-1]
+    unsent.status, unsent.valid, unsent.score = "failed", False, None
+    unsent.sent, unsent.not_dispatched = False, True
+    if change == "changed_input":
+        unsent.input_chars += 1
+    elif change == "missing_record":
+        current.requests.remove(unsent)
+    elif change == "wrong_count":
+        point["dispatched"] = 3
+    elif change == "duplicate_reference":
+        point["request_ids"].append(unsent.id)
+    elif change == "duplicate_record":
+        current.requests[-2].id = current.requests[-3].id
+
+    row = compare_baseline(current, old).baseline["targets"][0]["load_test"]["points"][1]
+    if change == "intact":
+        assert row["acceptance_change"] == "not_established_in_current"
+        assert row["current"]["valid"] == row["current"]["dispatched"] == 2
+        assert row["evidence_ids"] == point["request_ids"]
+    else:
+        assert row["acceptance_change"] == "work_changed"
+        assert row["reason"] == ("Requested work differs: input identities." if change == "changed_input"
+                                 else "Dispatched request metadata is incomplete.")
 
 
 def test_observed_mixed_share_variation_does_not_change_work_within_each_shape():
@@ -622,11 +669,19 @@ def test_gained_level_cannot_hide_lost_or_unverified_baseline_acceptance(outcome
     assert target['summary'].count(comparison['reason']) == 1
 
 
+QUEUED_EVIDENCE = {'multi_chunk_streams': 8, 'required_streams': 8, 'first_answer_p50_ms': 300,
+                   'completion_p50_ms': 400, 'baseline_first_answer_p50_ms': 10,
+                   'baseline_completion_p50_ms': 100, 'stalled_fraction': 0, 'window_ms': 10_000}
+
+
 def server_limited(point):
+    from giraffe.load_test import delivery_cause
     point['status'] = point['groups'][0]['status'] = 'inconclusive'
     point.update(reason_code='load_not_delivered', reason='Requested concurrency not delivered.',
                  client_mean_inflight=point['level'], server_evidenced_concurrency=1,
-                 concurrency_reason=None)
+                 concurrency_reason=None, delivery_evidence=dict(QUEUED_EVIDENCE))
+    point['delivery_cause'] = delivery_cause(point, True)
+    assert point['delivery_cause'] == 'serialised'
 
 
 @pytest.mark.parametrize('baseline_status,current_status,change,status', [
@@ -650,7 +705,7 @@ def test_server_capacity_shortfall_and_failure_are_established_not_accepted(base
     assert row['baseline']['valid'] == row['baseline']['dispatched'] == 12
     assert row['baseline']['required'] == 2
     if 'limited' in (baseline_status, current_status) and change in {'gained', 'lost'}:
-        assert 'streamed output evidenced peak overlap of 1 against 4' in row['reason']
+        assert 'the endpoint did not run requests in parallel at 4 requested concurrent requests' in row['reason']
 
 
 @pytest.mark.parametrize('reason_code', ['insufficient_responses', 'client_delay', 'context_exceeded', 'cached_input', 'load_not_delivered', 'cut_short'])
@@ -698,7 +753,7 @@ def test_not_delivered_metric_qualification_depends_on_side(side, latency, expec
     target = compared.baseline['targets'][0]
     row = next(row for row in target['comparisons'] if row['metric'] == 'latency_ms' and row['load_point']['level'] == 4)
     assert row['status'] == expected
-    assert any(w['code'] == 'load_not_delivered' and 'streamed output evidenced peak overlap of 1 against 4' in w['message'] for w in row['warnings'])
+    assert any(w['code'] == 'load_not_delivered' and 'the endpoint did not run requests in parallel at 4 requested concurrent requests' in w['message'] for w in row['warnings'])
     if expected != 'fail':
         assert not any(r['status'] == 'fail' for r in target['comparisons'])
 
@@ -750,7 +805,8 @@ def test_scoring_failure_preserves_independent_delivery_qualification(side, late
     labels = {'Current', 'Baseline'} if side == 'both' else {side.title()}
     assert {warning['message'].split()[0] for warning in warnings} == (labels if unqualified else set())
     for warning in warnings:
-        assert 'streamed output evidenced peak overlap of 1 against 4' in warning['message']
+        # Non-overlapping streams without a queue baseline do not establish a server limit.
+        assert 'Server queueing is not established' in warning['message']
     acceptance = target['load_test']['points'][1]
     assert acceptance['acceptance_change'] == {
         'baseline': 'gained', 'current': 'lost', 'both': 'unchanged_not_accepted'}[side]
@@ -820,12 +876,12 @@ def test_native_stream_evidence_qualification_controls_gain_or_loss(mode, peak, 
         assert point['server_evidenced_concurrency'] == (peak if unavailable else 4)
         assert point['reason_code'] == ('load_not_delivered' if unavailable else 'criteria_met')
     row = compare_baseline(current, old).baseline['targets'][0]['load_test']['points'][1]
+    # Non-overlapping output alone (no multi-chunk streams, no 1-concurrent queue
+    # baseline) does not establish a server limit, so neither side counts as a loss.
+    assert point['delivery_cause'] in (None, 'few_streams', 'no_stream')
     for label in ('baseline', 'current'):
-        assert row[label + '_acceptance'] == (('fail' if peak else 'not_established') if side in {label, 'both'} else 'pass')
-    if peak:
-        assert row['acceptance_change'] == {'baseline': 'gained', 'current': 'lost', 'both': 'unchanged_not_accepted'}[side]
-    else:
-        assert row['acceptance_change'] not in {'gained', 'lost', 'unchanged_not_accepted'}
+        assert row[label + '_acceptance'] == ('not_established' if side in {label, 'both'} else 'pass')
+    assert row['acceptance_change'] not in {'gained', 'lost', 'unchanged_not_accepted'}
     assert 'at most' not in row['reason']
 
 
@@ -895,8 +951,10 @@ def test_work_exclusion_for_unaccepted_baseline_does_not_taint_target():
 def test_server_shortfall_requires_client_occupancy_and_stream_evidence(field, value, change):
     old, current = concurrent_report(), concurrent_report()
     point = old.checks[0].metrics['points'][1]
+    from giraffe.load_test import delivery_cause
     server_limited(point)
     point[field] = value
+    point['delivery_cause'] = delivery_cause(point, True)
     row = compare_baseline(current, old).baseline['targets'][0]['load_test']['points'][1]
     assert row['acceptance_change'] == change
 
@@ -932,5 +990,5 @@ def test_html_load_acceptance_uses_qualified_outcomes_not_raw_point_status(limit
                       + json.dumps(change) + ';' + r'''
 const html=renderLoadAcceptance([target]);
 assert(html.includes(`>${change}<`),html);
-assert(html.includes('streamed output evidenced peak overlap of 1 against 4'),html);
+assert(html.includes('the endpoint did not run requests in parallel at 4 requested concurrent requests'),html);
 ''')

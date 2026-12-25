@@ -389,14 +389,16 @@ wheels = [
 
 [[package]]
 name = "giraffe-llm"
-version = "0.1.0a3.dev0"
+version = "0.1.0a4.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
     { name = "httpx" },
     { name = "jsonschema" },
+    { name = "opentelemetry-api" },
     { name = "pydantic" },
     { name = "pyyaml" },
+    { name = "rich" },
     { name = "tiktoken" },
     { name = "uvicorn" },
 ]
@@ -428,11 +430,13 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.28,<0.29" },
     { name = "jinja2", marker = "extra == 'hf-tokenizer'", specifier = ">=3.1,<4" },
     { name = "jsonschema", specifier = ">=4.23,<5" },
+    { name = "opentelemetry-api", specifier = "<1.46" },
     { name = "opentelemetry-proto", marker = "extra == 'sglang-tracing'", specifier = ">=1.40,<2" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8,<10" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.25,<2" },
     { name = "pyyaml", specifier = ">=6,<7" },
+    { name = "rich", specifier = ">=14,<16" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.11" },
     { name = "tiktoken", specifier = ">=0.8,<1" },
     { name = "transformers", marker = "extra == 'hf-tokenizer'", specifier = ">=4.45,<6" },

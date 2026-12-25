@@ -11,7 +11,7 @@ from giraffe.models import RunReport
 from giraffe.storage import derive_run_metadata, reconcile_run_metadata
 
 NAME = "run-1"
-JOURNAL = '{"type":"header","run_id":"rid","started_at":"2020-01-01T00:00:00Z","manifest":{}}\n'
+JOURNAL = '{"type":"header","schema_version":"8","run_id":"rid","started_at":"2020-01-01T00:00:00Z","manifest":{}}\n'
 
 
 def make_report(*, interrupted=False, run_id="rid", finished_at="2020-01-01T00:00:01Z"):
@@ -473,9 +473,9 @@ def test_stalled_run_lock_never_blocks_other_runs(tmp_path):
         directory.mkdir()
         (directory / ".web.json").write_text(json.dumps({"id": directory.name}))
     holder = subprocess.Popen([sys.executable, "-c", (
-        "import fcntl, os, sys, time; fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600);"
-        "fcntl.flock(fd, fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)"),
-        str(a / ".web.json.lock")], stdout=subprocess.PIPE, text=True)
+        "import sys, time\nfrom pathlib import Path\nfrom giraffe import storage\n"
+        "with storage.run_lock(Path(sys.argv[1])):\n print('held', flush=True)\n time.sleep(30)"),
+        str(a)], stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"
         blocked = threading.Thread(target=storage.update_metadata, args=(a, {"x": 1}), daemon=True)

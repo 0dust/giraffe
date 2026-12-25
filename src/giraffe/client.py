@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import math
 import codecs
+import html
+import io
 import json
 import hashlib
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
 import os
@@ -18,18 +21,23 @@ import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+import unicodedata
 
 import httpx
+from pydantic import ValidationError
 
 from giraffe import clock, outbound
-from . import states
+from . import reason_codes as rc, states
+from .deployment import REDACTED, sanitize
 from .caps import (
-    MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
+    MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
+    MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.models import RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
+from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
-from giraffe.transport import HTTPClientPool, _finish_cleanup
+from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +59,18 @@ _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
+_SERVER_MESSAGE_SCAN_CHARS = 8192
+_SERVER_MESSAGE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
+_NON_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+_HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title\s*>", re.IGNORECASE | re.DOTALL)
+# Masked or labelled keys that gateways echo (LiteLLM "API Key = sk-...wxyz, Key Hash (Token)=<hex>").
+# A value of 8+ characters: "Invalid api key: please check" and "Token: expired" stay readable.
+_LABELLED_KEY = re.compile(r"(?i)(?:api[-_ ]?key|key[-_ ]?hash|token)(?:\s*\(token\))?\s*[=:]\s*[^\s,;]{8,}")
+_LABELLED_AUTH = re.compile(r"(?i)\b(?:proxy-)?authorization\s*[:=]\s*\w+\s+[^\s,;]+")
+_LABELLED_COOKIE = re.compile(r"(?i)\b(?:set-)?cookie\s*[:=]\s*[^;\s=]+=.*")
+_EMBEDDED_JSON = re.compile(r'[\[{]\s*["\[{]')
+_SSE_LINE = re.compile(r"^(?:(?:data|event|id|retry)[^\S\r\n]*)?:", re.MULTILINE)
+_PERCENT_ESCAPE = re.compile(r"%[0-9a-fA-F]{2}")
 
 
 @dataclass(frozen=True)
@@ -77,17 +97,20 @@ def no_response_failure(record: RequestRecord, *, include_timeouts=True) -> bool
     if record.response_body_bytes or record.chunks or record.output or record.reasoning:
         return False
     if record.status == "timeout":
-        return include_timeouts and record.error != "request timeout (PoolTimeout)"
+        return include_timeouts and not (record.error_code == rc.TRANSPORT_TIMEOUT
+                                         and record.exception_class == "PoolTimeout")
     network_errors = (httpx.NetworkError, httpx.ConnectError, httpx.ReadError, httpx.WriteError,
                       httpx.CloseError, httpx.ConnectTimeout, httpx.RemoteProtocolError,
                       OSError, ConnectionError, ConnectionResetError, ConnectionRefusedError,
                       BrokenPipeError)
-    return record.status == "failed" and record.error in {
-        f"request failed ({kind.__name__})" for kind in network_errors}
+    return (record.status == "failed" and record.error_code == rc.REQUEST_FAILED
+            and record.exception_class in {kind.__name__ for kind in network_errors})
 
 
 class _ProtocolError(Exception):
-    pass
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
 
 
 class _IntentionalCancellation(Exception):
@@ -111,20 +134,166 @@ def models_url(url: str) -> str:
 
 
 def _headers(target: Target) -> dict[str, str]:
+    key, custom = inference_header_bindings(target.api_key_env, target.headers_env)
     headers = {"Accept": "application/json, text/event-stream"}
     if target._api_key is not None:
         headers["Authorization"] = f"Bearer {target._api_key.get_secret_value()}"
-    elif target.api_key_env:
-        value = os.environ.get(target.api_key_env)
+    elif key:
+        value = os.environ.get(key)
         if not value:
-            raise ValueError(f"API key environment variable {target.api_key_env} is not set")
+            error = ValueError(f"API key environment variable {key} is not set")
+            error.code = rc.API_KEY_ENV_NOT_SET
+            raise error
         headers["Authorization"] = f"Bearer {value}"
-    for header, name in target.headers_env.items():
+    for header, name in custom.items():
         value = os.environ.get(name)
         if not value:
-            raise ValueError(f"Missing header environment variable: {name}")
+            error = ValueError(f"Missing header environment variable: {name}")
+            error.code = rc.HEADER_ENV_NOT_SET
+            raise error
         headers[header] = value
     return headers
+
+
+def _credential_values(target: Target, headers: httpx.Headers) -> list[str]:
+    """Find credential values on the sent request, including HTTPX-added cookies."""
+    values = set()
+    for name in {"authorization", "proxy-authorization", *target.headers_env}:
+        for value in headers.get_list(name):
+            values.add(value.strip())
+            parts = value.split(None, 1)
+            if len(parts) == 2:
+                scheme, token = parts
+                values.add(token)
+                if name.lower() in {"authorization", "proxy-authorization"} and scheme.lower() == "basic":
+                    try:
+                        decoded = base64.b64decode(token, validate=True).decode("utf-8")
+                    except ValueError:
+                        continue
+                    username, _, password = decoded.partition(":")
+                    values.update((decoded, username, password))
+    for cookie in headers.get_list("cookie"):
+        values.add(cookie)
+        for entry in cookie.split(";"):
+            name, separator, value = entry.strip().partition("=")
+            if separator and name:
+                values.update((entry.strip(), value.strip().strip('"')))
+    values.discard("")
+    return list(values | {quote(value, safe="") for value in values})
+
+
+def _json_error_message(value: Any) -> str | None:
+    """Only documented message fields; never request echoes such as FastAPI ``input``/``ctx``/``loc``."""
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], dict):
+        value = value[0]  # Gemini wraps its error object in a list
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return None
+    error, detail, message = value.get("error"), value.get("detail"), value.get("message")
+    candidates = [error.get("message") if isinstance(error, dict) else None,
+                  # NestJS/Spring: "error" is the status phrase, "message" the reason.
+                  message if isinstance(error, str) else None, error, detail,
+                  "; ".join(item["msg"] for item in detail if isinstance(item, dict) and isinstance(item.get("msg"), str))
+                  if isinstance(detail, list) else None, message]
+    return next((item for item in candidates if isinstance(item, str) and item.strip()), None)
+
+
+def _json_message(text: str) -> str | None:
+    try:
+        return _json_error_message(json.loads(text))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _sse_error_message(text: str) -> str | None:
+    data = []
+    with io.StringIO(text, newline=None) as lines:
+        for line in lines:
+            line = line.removesuffix("\n")
+            if not line and data:
+                break
+            field, _, value = line.partition(":")
+            if field == "data":
+                data.append(value.removeprefix(" "))
+    return _json_message("\n".join(data)) if data else None
+
+
+def _single_line(message: str) -> str:
+    if not message.isascii():
+        message = _SURROGATE.sub("\ufffd", message)
+        message = "".join(char for char in message if unicodedata.category(char) != "Cf")
+    return " ".join(_SERVER_MESSAGE_CONTROL.sub(" ", message).split(None, _SERVER_MESSAGE_SCAN_CHARS))
+
+
+def _canonical_percent_escapes(text: str) -> str:
+    return _PERCENT_ESCAPE.sub(lambda match: match[0].upper(), text)
+
+
+def _redact_credential_echoes(message: str, secrets: Iterable[str]) -> str | None:
+    values = {_canonical_percent_escapes(_single_line(secret)) for secret in secrets}
+    values.discard("")
+    longest = max(map(len, values), default=0)
+    if longest > _SERVER_MESSAGE_SCAN_CHARS:
+        return None
+    # Keep lookahead for any credential that starts before the scan limit.
+    # Never cut one in half and then try to match its original value.
+    scan = _SERVER_MESSAGE_SCAN_CHARS
+    canonical = _canonical_percent_escapes(message[:scan + longest])
+    spans = []
+    for value in values:
+        start = canonical.find(value)
+        while 0 <= start < scan:
+            spans.append((start, start + len(value)))
+            start = canonical.find(value, start + 1)
+    parts = []
+    end = 0
+    for start, stop in sorted(spans):
+        if start >= end:
+            parts.extend((message[end:start], REDACTED))
+        end = max(end, stop)
+    parts.append(message[end:scan])
+    return "".join(parts)
+
+
+def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = ()) -> str | None:
+    """A one-line, credential-redacted excerpt of a non-2xx response's own error message, or None."""
+    media_type = (content_type or "").partition(";")[0].strip().lower()
+    is_json = media_type == "application/json" or media_type.endswith("+json")
+    if not is_json and media_type not in {"", "text/plain", "text/html", "text/event-stream"}:
+        return None
+    try:
+        text = body.decode("utf-8-sig").strip(" \t\r\n")
+    except UnicodeDecodeError:
+        return None
+    if media_type == "text/event-stream" or _SSE_LINE.search(text):
+        message = _sse_error_message(text)
+    elif is_json or text[:1] in {"{", "[", '"'}:
+        # A JSON-looking body is never shown as plain text, even when it does not parse.
+        message = _json_message(text)
+    elif media_type == "text/html" or (media_type in {"", "text/plain"} and text.startswith("<")):
+        title = _HTML_TITLE.search(text, 0, _SERVER_MESSAGE_SCAN_CHARS)
+        message = html.unescape(title[1]) if title else None
+    elif (media_type in {"", "text/plain"} and not _NON_TEXT_CONTROL.search(text)
+          and not _EMBEDDED_JSON.search(text)):
+        message = text
+    else:
+        return None
+    if message is None:
+        return None
+    message = _redact_credential_echoes(_single_line(message), secrets)
+    if message is None:
+        return None
+    message = _LABELLED_AUTH.sub(REDACTED, message)
+    message = _LABELLED_COOKIE.sub(REDACTED, message)
+    message = sanitize(_LABELLED_KEY.sub(REDACTED, message))
+    if len(message) > MAX_SERVER_MESSAGE_CHARS:
+        cut = MAX_SERVER_MESSAGE_CHARS - 1
+        # Never leave a partial marker that reads like server text.
+        cut = next((match.start() for match in re.finditer(re.escape(REDACTED), message)
+                    if match.start() < cut < match.end()), cut)
+        message = message[:cut].rstrip() + "…"
+    return message or None
 
 
 async def _limited_body(response: httpx.Response, *, on_read=None, on_body=None) -> bytes:
@@ -136,7 +305,7 @@ async def _limited_body(response: httpx.Response, *, on_read=None, on_body=None)
             if on_read is not None:
                 on_read(clock.perf_counter())
             if len(body) + len(chunk) > _MAX_RESPONSE_BYTES:
-                raise _ProtocolError("response exceeded the 4 MiB safety limit")
+                raise _ProtocolError(rc.RESPONSE_TOO_LARGE, "response exceeded the 4 MiB safety limit")
             body.extend(chunk)
     return bytes(body)
 
@@ -165,7 +334,7 @@ async def _sse_events(
             observed_at = clock.perf_counter()
             consumed += len(chunk)
             if consumed > _MAX_RESPONSE_BYTES:
-                raise _ProtocolError("response exceeded the 4 MiB safety limit")
+                raise _ProtocolError(rc.RESPONSE_TOO_LARGE, "response exceeded the 4 MiB safety limit")
             decoded = decoder.decode(chunk, final=final)
             if skip_lf and decoded:
                 decoded = decoded.removeprefix("\n")
@@ -196,7 +365,7 @@ async def _sse_events(
             or (not data and buffer in {"data: [DONE]", "data:[DONE]"})):
         yield "message", "[DONE]", observed_at
     elif buffer or data:
-        raise _ProtocolError("unterminated SSE event at end of response")
+        raise _ProtocolError(rc.MALFORMED_STREAM, "unterminated SSE event at end of response")
 
 
 def _object(payload: str | bytes, *, strict_gateway_json: bool = False) -> dict[str, Any]:
@@ -205,27 +374,64 @@ def _object(payload: str | bytes, *, strict_gateway_json: bool = False) -> dict[
 
         value = parse_gateway_json(payload)
         if value is None:
-            raise _ProtocolError("malformed JSON in response")
+            raise _ProtocolError(rc.INVALID_JSON, "malformed JSON in response")
     else:
         try:
             value = json.loads(payload)
         except (ValueError, RecursionError) as exc:
-            raise _ProtocolError("malformed JSON in response") from exc
+            raise _ProtocolError(rc.INVALID_JSON, "malformed JSON in response") from exc
     if not isinstance(value, dict):
-        raise _ProtocolError("response must contain a JSON object")
+        raise _ProtocolError(rc.INVALID_JSON, "response must contain a JSON object")
     if value.get("error") is not None:
         # Arbitrary endpoint messages can include prompt content or credentials.
-        raise _ProtocolError("endpoint returned an API error in the response body")
+        raise _ProtocolError(rc.ENDPOINT_ERROR_REPORTED, "endpoint returned an API error in the response body")
     return value
+
+
+@asynccontextmanager
+async def json_probe_client(headers: dict[str, str]) -> AsyncIterator[HTTPClientPool]:
+    """Keep one credential-scoped connection for a sequence of bounded JSON probes."""
+    from .identities import IdentityCookieJar, identity_scope
+
+    def factory():
+        return outbound.attach(httpx.AsyncClient(
+            headers=headers, cookies=IdentityCookieJar(), follow_redirects=False, timeout=None,
+        ))
+
+    task = asyncio.current_task()
+    cancellations = task.cancelling()
+    try:
+        with identity_scope(True):
+            async with aclosing(HTTPClientPool(factory, max_connections=1)) as client:
+                yield client
+    except Exception as exc:
+        # A failing stream close can replace CancelledError. Preserve caller cancellation
+        # across targets. Each request deadline has already withdrawn its own cancellation.
+        if task.cancelling() > cancellations:
+            raise asyncio.CancelledError from exc
+        raise
+
+
+async def post_bounded_json(client: HTTPClientPool, url: str, payload: dict, timeout: float) -> dict:
+    """Read one non-streaming JSON response within a single deadline and byte budget."""
+    async with asyncio.timeout(timeout):
+        async with client.stream("POST", url, json=payload,
+                                 headers={"Accept": "application/json", "Accept-Encoding": "identity"}) as response:
+            if response.status_code != 200:
+                raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
+            # Avoid inflating a compressed body before the byte limit can be checked.
+            if response.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                raise _ProtocolError(rc.UNEXPECTED_CONTENT_ENCODING, "Compressed JSON responses are unsupported")
+            return _object(await _limited_body(response), strict_gateway_json=True)
 
 
 def _text(value: Any) -> str:
     if value is None:
         return ""
     if not isinstance(value, str):
-        raise _ProtocolError("response content must be text")
+        raise _ProtocolError(rc.INVALID_TEXT, "response content must be text")
     if not value.isascii() and _SURROGATE.search(value):
-        raise _ProtocolError("response text contains invalid Unicode")
+        raise _ProtocolError(rc.INVALID_TEXT, "response text contains invalid Unicode")
     return value
 
 
@@ -252,7 +458,7 @@ def _token_count(value: Any) -> int | None:
 def _gateway_token_count(value: Any) -> int | None:
     count = _token_count(value)
     if count is not None and count > MAX_GATEWAY_USAGE_TOKENS:
-        raise _ProtocolError("token usage exceeded the gateway evidence limit")
+        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "token usage exceeded the gateway evidence limit")
     return count
 
 
@@ -261,13 +467,13 @@ def _gateway_usage_total(usage: dict[str, Any]) -> int | None:
         return None
     total = _gateway_token_count(usage["total_tokens"])
     if total is None:
-        raise _ProtocolError("invalid total usage in gateway response")
+        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "invalid total usage in gateway response")
     return total
 
 
 def _check_gateway_usage_total(prompt: int | None, completion: int | None, total: int | None) -> None:
     if total is not None and prompt is not None and completion is not None and total != prompt + completion:
-        raise _ProtocolError("inconsistent total usage in gateway response")
+        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "inconsistent total usage in gateway response")
 
 
 def _rejected_evidence_field(body: bytes) -> str | None:
@@ -357,8 +563,13 @@ class _StreamGeneration:
     """Classify complete text while retaining a possible split inline delimiter."""
 
     def __init__(self):
-        self.pending: list[tuple[str, float, bool, bool]] = []
+        self.pending: list[tuple[str, float, int, bool, bool]] = []
         self.stack: list[str] = []
+        self.start_read(0)
+
+    def start_read(self, read_id: int) -> None:
+        self.read_id = read_id
+        self.read_chunks = 0
 
     def receive(self, at: float, answer: str = "", reasoning: str = "", *,
                 final: bool = False) -> tuple[int, int, float | None, bool]:
@@ -366,11 +577,13 @@ class _StreamGeneration:
         counted = bool(reasoning.strip())
         if not self.pending and "<" not in answer:
             useful = bool(answer.strip())
-            return (int(counted or useful), int(useful and not self.stack),
+            chunks = int(counted or useful)
+            self.read_chunks += chunks
+            return (chunks, int(useful and not self.stack),
                     at if answer or reasoning else None, False)
 
-        parts = [*self.pending, (answer, at, counted, False)]
-        text = "".join(part for part, _, _, _ in parts)
+        parts = [*self.pending, (answer, at, self.read_id, counted, False)]
+        text = "".join(part[0] for part in parts)
         end = len(text)
         if not final:
             start = text.rfind("<", max(0, end - _MAX_REASONING_TAG_PREFIX))
@@ -392,13 +605,17 @@ class _StreamGeneration:
         answer_text = "".join(visible)
 
         count, answers, offset = int(counted), 0, 0
+        self.read_chunks += count
         self.pending = []
-        for part, received_at, already_counted, already_answered in parts:
+        for part, received_at, read_id, already_counted, already_answered in parts:
             next_offset = offset + len(part)
             if offset <= token_offset < min(next_offset, end):
                 token_at = received_at
             if not already_counted and generated[offset:next_offset].strip():
                 count += 1
+                # A literal may only become distinguishable from a tag in a later read.
+                if read_id == self.read_id:
+                    self.read_chunks += 1
                 already_counted = True
             if answer_reset:
                 already_answered = False
@@ -406,7 +623,7 @@ class _StreamGeneration:
                 answers += 1
                 already_answered = True
             if next_offset > max(end, offset):
-                self.pending.append((part[max(0, end - offset):], received_at, already_counted, already_answered))
+                self.pending.append((part[max(0, end - offset):], received_at, read_id, already_counted, already_answered))
             offset = next_offset
         return count, answers, token_at, answer_reset
 
@@ -475,7 +692,7 @@ class LLMClient:
         # A single token can be a hidden reasoning delimiter. Give the bounded
         # probe room to observe visible output, without waiting for a full answer.
         return RequestSpec(fixture_id="performance-evidence", scenario=states.SETUP_PROBE_PERFORMANCE_EVIDENCE,
-            check_ids=[], messages=[{"role": "user", "content": "Reply with 1."}], max_tokens=16,
+            check_ids=[], messages=probe_messages("performance-evidence"), max_tokens=16,
             request_timeout_seconds=self.config.request_timeout_seconds, options=options,
             workload={"performance_evidence_probe": True, "role": "setup", "phase": "preparation",
                       "evidence_fields": sorted(self._evidence_fields)})
@@ -698,13 +915,15 @@ class LLMClient:
             try:
                 selected_headers = identity_headers(self.target, spec.identity)
             except ValueError:
-                record.error, record.not_dispatched = "Test identity credentials are unavailable.", True
+                record.error, record.error_code, record.exception_class, record.not_dispatched = (
+                    "Test identity credentials are unavailable.", rc.IDENTITY_UNAVAILABLE, None, True)
                 return record
             if access_probe:
                 from .gateway_access import IDENTITY_CHANGED, credential_digest, denial_kind, routing_issue
 
                 if credential_digest(selected_headers) != spec._gateway_access_credential_digest:
-                    record.error, record.not_dispatched = IDENTITY_CHANGED, True
+                    record.error, record.error_code, record.exception_class, record.not_dispatched = (
+                        IDENTITY_CHANGED, rc.IDENTITY_CHANGED, None, True)
                     return record
             if attribution:
                 from .identities import litellm_key_fingerprint
@@ -782,9 +1001,17 @@ class LLMClient:
             record.response_body_bytes += size
             if self.on_response is not None and spec.identity is None:
                 self.on_response()
+        request_options = {k: v for k, v in payload.items() if k not in {"model", "messages"}}
         record.request_hash = hashlib.sha256(json.dumps({
-            "messages": spec.messages, "options": {k: v for k, v in payload.items() if k not in {"model", "messages"}},
+            "messages": spec.messages, "options": request_options,
         }, sort_keys=True).encode()).hexdigest()
+        if spec.check_ids == ["prefill"]:
+            from .prefill import shape_messages
+
+            if (normalized_messages := shape_messages(spec)) is not None:
+                record.workload["prefill_shape_hash"] = hashlib.sha256(json.dumps({
+                    "messages": normalized_messages, "options": request_options,
+                }, sort_keys=True).encode()).hexdigest()
         record.history_hash = hashlib.sha256(json.dumps(spec.messages[:-1], sort_keys=True).encode()).hexdigest()
         start = preparation_start
         tool_parts: dict[int, dict] = {}
@@ -794,9 +1021,13 @@ class LLMClient:
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
         usage_consistent = True
+        fingerprint_conflict = False
+        prefill_candidate = None
+        observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
         reads_truncated = False
         read_id = 0
+        finish_read_id = None
         reasoning_read_ids: set[int] = set()
         content_event_spans: list[tuple[dict[str, Any], int, int]] = []
         response_sequence = -1
@@ -866,10 +1097,17 @@ class LLMClient:
                 answer_observed = True
                 observe("answer")
 
+        def settle_finish_read():
+            # The read that carried finish_reason is complete: record how many generation chunks it held.
+            if finish_read_id == read_id and record.final_read_generation_chunks is None:
+                record.final_read_generation_chunks = generation.read_chunks
+
         def stream_body_received(size):
             nonlocal read_id
             if not record.stream_terminated:
+                settle_finish_read()
                 read_id += 1
+                generation.start_read(read_id)
                 body_received(size)
 
         def first_token(at: float, *, notify=True):
@@ -946,20 +1184,46 @@ class LLMClient:
 
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
-            nonlocal pending_live_first
+            nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
-                raise _ProtocolError("completion request ID exceeded the safety limit")
+                raise _ProtocolError(rc.INVALID_REQUEST_ID, "completion request ID exceeded the safety limit")
             if isinstance(server_id, str) and 0 < len(server_id) <= MAX_SERVER_ID_CHARS:
                 if (spec.cancel_after_chunks is not None and record.server_request_id is not None
                         and server_id != record.server_request_id):
-                    raise _ProtocolError("completion request ID changed during the response")
+                    raise _ProtocolError(rc.INVALID_REQUEST_ID, "completion request ID changed during the response")
                 record.server_request_id = server_id
             model = data.get("model")
             if isinstance(model, str) and model:
                 record.observed_model = model
+            fingerprint = data.get("system_fingerprint")
+            if isinstance(fingerprint, str) and fingerprint:
+                if len(fingerprint) > MAX_SERVER_ID_CHARS:
+                    fingerprint_conflict = True
+                else:
+                    if record._system_fingerprint is not None and record._system_fingerprint != fingerprint:
+                        fingerprint_conflict = True
+                    record._system_fingerprint = fingerprint
+            elif "system_fingerprint" in data and record.check_ids == ["prefill"]:
+                record._prefill_build_invalid = True
+            timings = data.get("timings")
+            if observe_prefill and isinstance(timings, dict):
+                # Servers can put these fields in a final event with empty choices.
+                processed = timings.get("prompt_n")
+                cached = timings.get("cache_n")
+                try:
+                    prefill_candidate = PrefillEvidence(
+                        source="llamacpp.timings", scope="per_request", duration_ms=timings.get("prompt_ms"),
+                        processed_tokens=processed, cached_tokens=cached,
+                    )
+                except ValidationError:
+                    prefill_candidate = None
+                    if record.check_ids == ["prefill"]:
+                        counts = PrefillPromptCounts(processed_tokens=processed, cached_tokens=cached)
+                        if counts.has_counts:
+                            prefill_candidate = counts
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend
@@ -975,12 +1239,12 @@ class LLMClient:
                 cached_tokens = count(cached.get("cached_tokens")) if isinstance(cached, dict) else None
                 details = usage.get("completion_tokens_details")
                 if priority_probe and details is not None and not isinstance(details, dict):
-                    raise _ProtocolError("invalid completion token details in gateway response")
+                    raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "invalid completion token details in gateway response")
                 raw_reasoning_tokens = details.get("reasoning_tokens") if isinstance(details, dict) else None
                 reasoning_tokens = count(raw_reasoning_tokens)
                 if priority_probe:
                     if raw_reasoning_tokens is not None and reasoning_tokens is None:
-                        raise _ProtocolError("invalid reasoning token usage in gateway response")
+                        raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "invalid reasoning token usage in gateway response")
                     _check_gateway_usage_total(prompt_tokens, completion_tokens, _gateway_usage_total(usage))
                 elif gateway_probe:
                     _gateway_token_count(usage.get("total_tokens"))
@@ -1015,23 +1279,23 @@ class LLMClient:
                 usage_consistent = False
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):
-                raise _ProtocolError("response is missing completion choices")
+                raise _ProtocolError(rc.INVALID_CHOICES, "response is missing completion choices")
             if not choices:
                 return
             if len(choices) != 1 or not isinstance(choices[0], dict):
-                raise _ProtocolError("response must contain one completion choice")
+                raise _ProtocolError(rc.INVALID_CHOICES, "response must contain one completion choice")
             choice = choices[0]
             if "index" in choice and (type(choice["index"]) is not int or choice["index"] != 0):
-                raise _ProtocolError("invalid completion choice index")
+                raise _ProtocolError(rc.INVALID_CHOICES, "invalid completion choice index")
             response_sequence += 1
             content = choice.get("delta" if streaming else "message")
             if not isinstance(content, dict):
-                raise _ProtocolError("response is missing assistant content")
+                raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "response is missing assistant content")
             if conversation:
                 if content.get("role", "assistant") != "assistant":
-                    raise _ProtocolError("conversation response must have assistant role")
+                    raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "conversation response must have assistant role")
                 if set(content) - {"role", "content", "tool_calls", "reasoning_content", "reasoning", "refusal"}:
-                    raise _ProtocolError("unsupported assistant field in conversation")
+                    raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "unsupported assistant field in conversation")
                 for key in ("reasoning_content", "reasoning", "refusal"):
                     if content.get(key) is not None:
                         value = _text(content[key])
@@ -1044,14 +1308,14 @@ class LLMClient:
             if policy_probe:
                 if (content.get("role") != "assistant" or choice.get("finish_reason") not in ("stop", "length")
                         or content.get("tool_calls") not in (None, []) or content.get("function_call") is not None):
-                    raise _ProtocolError("gateway policy probe requires a completed assistant answer")
+                    raise _ProtocolError(rc.GATEWAY_PROBE_REPLY_UNUSABLE, "gateway policy probe requires a completed assistant answer")
                 for field in ("reasoning_content", "reasoning", "refusal"):
                     _text(content.get(field))
             if (attribution and streaming and record.finish_reason is not None
                     and _has_post_finish_delta_payload(content)):
                 record._gateway_terminal_usage = False
                 kind = "reasoning" if content.get("reasoning_content") or content.get("reasoning") else "generated"
-                raise _ProtocolError(f"{kind} content arrived after the finish reason")
+                raise _ProtocolError(rc.CONTENT_AFTER_FINISH, f"{kind} content arrived after the finish reason")
             if access_probe:
                 from .gateway_access import assistant_reply
 
@@ -1086,7 +1350,14 @@ class LLMClient:
                     # Some endpoints attach a mixed reasoning/answer token batch
                     # to the reasoning delta. Count only exact, unambiguous text
                     # matches; observed tokens do not establish final usage.
-                    if answer and not reasoning and token_text == answer:
+                    # Speculative decoding can accept the stop token in the answer's last step: vLLM
+                    # lists its logprob but omits its text, and usage counts it. The trailing stop
+                    # entry may render as "" or as special-token text (e.g. "<|im_end|>"), so test
+                    # for it before the exact join; otherwise an empty stop entry would be counted.
+                    if (answer and not reasoning and choice.get("finish_reason") == "stop"
+                            and "".join(part["token"] for part in token_parts[:-1]) == answer):
+                        tokens = len(token_parts) - 1
+                    elif answer and not reasoning and token_text == answer:
                         tokens = len(token_parts)
                     elif reasoning and not answer and token_text == reasoning:
                         reasoning_token_count = len(token_parts)
@@ -1098,29 +1369,29 @@ class LLMClient:
             calls = content.get("tool_calls")
             if calls is not None:
                 if not isinstance(calls, list) or len(calls) > MAX_TOOL_CALLS:
-                    raise _ProtocolError("invalid tool-call structure or count")
+                    raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call structure or count")
                 for ordinal, call in enumerate(calls):
                     if not isinstance(call, dict):
-                        raise _ProtocolError("invalid tool-call structure")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call structure")
                     if conversation and set(call) - {"id", "type", "index", "function"}:
-                        raise _ProtocolError("unsupported tool-call field in conversation")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "unsupported tool-call field in conversation")
                     index = call.get("index") if streaming else ordinal
                     if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < 16:
-                        raise _ProtocolError("invalid tool-call index")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call index")
                     part = tool_parts.setdefault(index, {"id": "", "type": "", "function": {"name": "", "arguments": ""}})
                     if record.finish_reason is not None:
-                        raise _ProtocolError("tool-call content arrived after finish reason")
+                        raise _ProtocolError(rc.CONTENT_AFTER_FINISH, "tool-call content arrived after finish reason")
                     for key in ("id", "type"):
                         if call.get(key) is not None:
                             value = _text(call[key])
                             if part[key] and part[key] != value:
-                                raise _ProtocolError("conflicting tool-call ID/type")
+                                raise _ProtocolError(rc.INVALID_TOOL_CALL, "conflicting tool-call ID/type")
                             part[key] = value
                     function = call.get("function", {})
                     if not isinstance(function, dict):
-                        raise _ProtocolError("invalid tool-call function")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "invalid tool-call function")
                     if conversation and set(function) - {"name", "arguments"}:
-                        raise _ProtocolError("unsupported tool function field in conversation")
+                        raise _ProtocolError(rc.INVALID_TOOL_CALL, "unsupported tool function field in conversation")
                     name = _text(function.get("name"))
                     arguments = _text(function.get("arguments"))
                     trace("tool_call", index=index, name_length=len(name),
@@ -1140,7 +1411,7 @@ class LLMClient:
                             pending_live_first = True
             if answer:
                 if record.finish_reason is not None:
-                    raise _ProtocolError("answer content arrived after the finish reason")
+                    raise _ProtocolError(rc.CONTENT_AFTER_FINISH, "answer content arrived after the finish reason")
                 trace("content", offset=len(record.output), length=len(answer))
                 if not content_reads or content_reads[-1][2] != read_id:
                     if len(content_reads) < _MAX_CONTENT_READS:
@@ -1178,11 +1449,12 @@ class LLMClient:
                 finish = None
             if finish is not None:
                 if not isinstance(finish, str) or not finish:
-                    raise _ProtocolError("invalid completion finish reason")
+                    raise _ProtocolError(rc.INVALID_FINISH_REASON, "invalid completion finish reason")
                 if record.finish_reason is not None:
-                    raise _ProtocolError("repeated completion finish reason")
+                    raise _ProtocolError(rc.INVALID_FINISH_REASON, "repeated completion finish reason")
                 record.finish_reason = finish
                 if streaming:
+                    finish_read_id = read_id
                     finish_progress(now)
 
         request_timeout = (spec.request_timeout_seconds if spec.request_timeout_seconds is not None
@@ -1271,6 +1543,13 @@ class LLMClient:
                     observe_attribution()
                     if not 200 <= response.status_code < 300:
                         error_body = await _limited_body(response, on_body=body_received)
+                        if spec.identity is None and spec.scenario != "judging" and not probing:
+                            secrets = _credential_values(self.target, request.headers)
+                            # An unauthenticated denial may still echo a credential
+                            # from the server's own state.
+                            if secrets or response.status_code not in {401, 403}:
+                                record.server_message = server_error_message(
+                                    error_body, response.headers.get("content-type"), secrets=secrets)
                         if access_probe and response.status_code in (401, 403):
                             custom_header = self.config.gateway_access.auth_header
                             anonymous = (selected_headers.keys() == {"Accept"}
@@ -1297,7 +1576,7 @@ class LLMClient:
                                     record.workload["rejected_request_option"] = rejected_option
                                 if other_field_named:
                                     record.workload["rejected_other_field"] = True
-                            # Keep only the classification, never arbitrary server error text.
+                            # Classify from the full body, independently of the display excerpt.
                             body = error_body.decode("utf-8", errors="replace").lower()
                             try:
                                 payload = json.loads(body)
@@ -1326,20 +1605,19 @@ class LLMClient:
                             record.logprob_evidence = LogprobEvidence(status="rejected" if rejected else "incomplete",
                                 reason="Logprob request field rejected." if rejected else "HTTP request failed; logprob support unverified.",
                                 requested_top_logprobs=spec.workload["top_logprobs"])
-                        if response.status_code in {400, 413, 422} and spec.scenario.startswith(("context", "prefix_")):
-                            # Classify only documented engine rejections (vLLM/SGLang, TGI, llama.cpp);
-                            # never retain arbitrary server error text or echoed request content.
+                        if response.status_code in {400, 413, 422} and spec.scenario.startswith(("context", "prefix_", "prefill_")):
+                            # Classify documented engine rejections from vLLM/SGLang, TGI and llama.cpp.
                             body = error_body.decode("utf-8", errors="replace").lower()
                             if any(term in body for term in (
                                     "context length", "context_length", "maximum context", "too many tokens",
                                     "context size", "context window", "max_model_len",
                                     "inputs` tokens + `max_new_tokens`", "inputs` must have less than")):
-                                raise _ProtocolError(f"HTTP {response.status_code}: context length rejection")
-                        raise _ProtocolError(f"HTTP {response.status_code}")
+                                raise _ProtocolError(rc.CONTEXT_LENGTH_REJECTED, f"HTTP {response.status_code}: context length rejection")
+                        raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
                     if stream:
                         if "application/json" in response.headers.get("content-type", ""):
                             _object(await _limited_body(response, on_body=body_received))
-                            raise _ProtocolError("endpoint returned JSON instead of an SSE stream")
+                            raise _ProtocolError(rc.UNEXPECTED_CONTENT_TYPE, "endpoint returned JSON instead of an SSE stream")
                         chunk_limit = spec.cancel_after_chunks
                         terminal_usage = (None, None, None)
                         events = _sse_events(response, on_read=stream_body_received,
@@ -1362,7 +1640,7 @@ class LLMClient:
                                     raise _IntentionalCancellation
                                 continue
                             if event_type == "error":
-                                raise _ProtocolError("endpoint returned an SSE error event")
+                                raise _ProtocolError(rc.ENDPOINT_ERROR_REPORTED, "endpoint returned an SSE error event")
                             if event_type == "ping" and not event.strip():
                                 continue
                             if event.strip() == "[DONE]":
@@ -1381,13 +1659,14 @@ class LLMClient:
                                 if any(previous is not None and current is not None and previous != current
                                        for previous, current in zip(terminal_usage, counts)):
                                     record._gateway_terminal_usage = False
-                                    raise _ProtocolError("conflicting terminal usage in gateway response")
+                                    raise _ProtocolError(rc.INVALID_GATEWAY_USAGE, "conflicting terminal usage in gateway response")
                                 terminal_usage = tuple(current if current is not None else previous
                                                        for previous, current in zip(terminal_usage, counts))
                                 _check_gateway_usage_total(*terminal_usage)
                                 record._gateway_terminal_usage = None not in counts[:2]
                         if not record.stream_terminated:
-                            raise _ProtocolError("SSE stream ended without [DONE]")
+                            raise _ProtocolError(rc.MALFORMED_STREAM, "SSE stream ended without [DONE]")
+                        settle_finish_read()
                     else:
                         def body_read(at):
                             record.stream_end_ms = (at - start) * 1000
@@ -1401,7 +1680,7 @@ class LLMClient:
                             _check_gateway_usage_total(record.input_tokens, record.completion_tokens, _gateway_usage_total(usage))
                         record.stream_terminated = True
                     if record.finish_reason is None:
-                        raise _ProtocolError("response ended without a completion finish reason")
+                        raise _ProtocolError(rc.INVALID_FINISH_REASON, "response ended without a completion finish reason")
                     if record.finish_reason not in {"stop", "length", "tool_calls", "function_call"}:
                         message = "endpoint did not finish a usable answer"
                         if spec.identity is None:
@@ -1409,12 +1688,12 @@ class LLMClient:
                             if len(record.finish_reason) > 80:
                                 reason += "..."
                             message += f" (finish_reason={reason})"
-                        raise _ProtocolError(message)
+                        raise _ProtocolError(rc.UNUSABLE_FINISH_REASON, message)
                     record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
                     if spec.scorer == "tool" and record.tool_calls:
                         ids = [call["id"] for call in record.tool_calls]
                         if any(not call["id"] or call["type"] != "function" or not call["function"]["name"] for call in record.tool_calls) or len(set(ids)) != len(ids):
-                            raise _ProtocolError("incomplete tool-call ID/type/function structure")
+                            raise _ProtocolError(rc.INVALID_TOOL_CALL, "incomplete tool-call ID/type/function structure")
                     from .fixtures import final_answer
                     final, stripped, _ = final_answer(record.output)
                     if spec.scorer != "tool" and not final.strip():
@@ -1425,11 +1704,12 @@ class LLMClient:
                                                                   or (record.reasoning_tokens or 0) > 0):
                             # The endpoint honoured Giraffe's own output budget: not a
                             # serving failure, but also not an answer.
-                            record.status, record.error = "completed", REASONING_BUDGET_ERROR
+                            record.status, record.error, record.error_code, record.exception_class = (
+                                "completed", REASONING_BUDGET_ERROR, rc.REASONING_BUDGET_EXHAUSTED, None)
                             return record
-                        raise _ProtocolError(NO_ANSWER_ERROR)
+                        raise _ProtocolError(rc.NO_ANSWER_OUTPUT, NO_ANSWER_ERROR)
                     if record.first_output_ms is None:
-                        raise _ProtocolError(NO_ANSWER_ERROR)
+                        raise _ProtocolError(rc.NO_ANSWER_OUTPUT, NO_ANSWER_ERROR)
                     if conversation and stream:
                         record.assistant_message = {"role": "assistant",
                             "content": record.output if assistant_content_present else None,
@@ -1450,36 +1730,44 @@ class LLMClient:
                             await response.aclose()
         except _IntentionalCancellation:
             record.intentional = True
-            record.status, record.error = "cancelled", "intentional cancellation after generation chunks"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "cancelled", "intentional cancellation after generation chunks", rc.INTENTIONAL_CANCELLATION, None)
             record.termination_reason = "generation_chunk_limit"
         except TimeoutError:
             record.intentional = intentional
             record.status = "cancelled" if intentional else "timeout"
-            record.error = "intentional cancellation" if intentional else "request deadline exceeded"
+            record.error, record.error_code, record.exception_class = (
+                ("intentional cancellation", rc.INTENTIONAL_CANCELLATION, None) if intentional
+                else ("request deadline exceeded", rc.REQUEST_DEADLINE, None))
             record.termination_reason = "intentional_cancellation_deadline" if intentional else "request_deadline"
             record.termination_limit_seconds = timeout
         except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
-            record.status, record.error = "failed", f"request failed ({type(exc).__name__})"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "failed", f"request failed ({type(exc).__name__})", rc.REQUEST_FAILED, type(exc).__name__)
             if isinstance(exc, httpx.ConnectTimeout):
                 record.termination_reason = "connect_timeout"
                 record.termination_limit_seconds = min(request_timeout * .9, 10)
         except httpx.TimeoutException as exc:
-            record.status, record.error = "timeout", f"request timeout ({type(exc).__name__})"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "timeout", f"request timeout ({type(exc).__name__})", rc.TRANSPORT_TIMEOUT, type(exc).__name__)
             record.termination_reason = {httpx.ReadTimeout: "read_timeout", httpx.WriteTimeout: "write_timeout",
                                          httpx.PoolTimeout: "pool_timeout"}.get(type(exc), "transport_timeout")
         except asyncio.CancelledError:
-            record.status, record.error = "cancelled", "run cancelled"
+            record.status, record.error, record.error_code, record.exception_class = (
+                "cancelled", "run cancelled", rc.EXTERNAL_CANCELLATION, None)
             # The runner supplies the authoritative stop reason and enclosing limit.
             # Cancellation payloads may contain arbitrary text; never persist them.
             record.termination_reason = "external_cancellation"
         except _ProtocolError as exc:
-            record.error = str(exc)
+            record.error, record.error_code, record.exception_class = str(exc), exc.code, None
         except UnicodeDecodeError:
-            record.error = "response contains invalid UTF-8"
+            record.error, record.error_code, record.exception_class = (
+                "response contains invalid UTF-8", rc.INVALID_TEXT, None)
         except (httpx.HTTPError, OSError, ValueError) as exc:
             if spec.identity is None:
                 logger.debug("Endpoint request failed", exc_info=True)
-            record.error = f"request failed ({type(exc).__name__})"
+            record.error, record.error_code, record.exception_class = (
+                f"request failed ({type(exc).__name__})", rc.REQUEST_FAILED, type(exc).__name__)
         finally:
             if not prepared and record.status == "failed":
                 record.not_dispatched = True
@@ -1606,6 +1894,8 @@ class LLMClient:
                 if record.workload.get("equality") == "whitespace":
                     answer = " ".join(answer.split())
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
+            if not fingerprint_conflict:
+                record._prefill_candidate = prefill_candidate
             observe("terminal")
             if spec.identity is not None:
                 from .identities import discard_identity_response
