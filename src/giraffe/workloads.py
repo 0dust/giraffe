@@ -14,7 +14,6 @@ from giraffe.logprob_workload import refill, sample_count
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
 from giraffe.models import _check_config
 from giraffe.question_data import data, pack
-from giraffe.question_identity import bind_generated_question
 from giraffe.question_templates import fragment, template
 from giraffe.response_evaluation import context_rejection as _context_rejection
 from giraffe.response_evaluation import serving_failure as _serving_failure
@@ -164,11 +163,10 @@ def prefix_requests(config, *, nonce=lambda: uuid.uuid4().hex):
                 cache_state="first unique use is not proof of empty server cache",
             )
             request.options = deterministic_options(config, request.options)
-            bind_generated_question(
-                request, start=len(shared_nonce if kind == "shared" else independent_nonce),
-                generator="prefix.v1", variant=kind, trial=index, prefix_chars=settings.prefix_chars,
-                nonce_template=_PREFIX_NONCE,
-            )
+            request._generated_question = (len(shared_nonce if kind == "shared" else independent_nonce), {
+                "generator": "prefix.v1", "variant": kind, "trial": index, "prefix_chars": settings.prefix_chars,
+                "nonce_template": _PREFIX_NONCE,
+            })
             yield request
     history = []
     for turn in range(settings.history_turns):

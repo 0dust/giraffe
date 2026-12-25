@@ -939,6 +939,10 @@ async def request(
                     logger.exception("Could not persist terminal request %s", record.id)
 
 
+def _record_occurrence(cycle: int, record: RequestRecord) -> None:
+    record.answer_occurrence = cycle
+
+
 async def group(run: _Run, target, client, specs, scenario, count=None, concurrency=1, checks=()):
     count = count if count is not None else run.config.samples
     workload = specs[0].workload if specs else {}
@@ -956,8 +960,6 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
         next_index = 0
         failed = False
         workers = []
-        def annotate_occurrence(record: RequestRecord, cycle: int):
-            record.answer_occurrence = cycle
 
         async def worker():
             nonlocal next_index, failed
@@ -973,11 +975,9 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
                     # Repeated questions use planned position regardless of completion order.
                     spec.workload = {**spec.workload, "request_index": index, "concurrency": concurrency}
                 try:
-                    finalize_record = (partial(annotate_occurrence, cycle=index // len(specs))
-                                       if spec.answer_checked and scenario not in ("pack_loaded", "pack_control")
-                                       else None)
                     results[index] = await run.request(
-                        target, client, spec, request_parameters=request_parameters, finalize_record=finalize_record)
+                        target, client, spec, request_parameters=request_parameters,
+                        finalize_record=partial(_record_occurrence, index // len(specs)))
                 except BaseException:
                     failed = True
                     current = asyncio.current_task()

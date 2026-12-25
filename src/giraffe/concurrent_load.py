@@ -9,7 +9,6 @@ from giraffe.stats import distribution
 from giraffe.models import RequestSpec
 from giraffe.local_tokenizer import prepare_messages
 from giraffe.question_data import data
-from giraffe.question_identity import bind_generated_question
 from giraffe.question_templates import fragment, template
 
 def context_window(target, observation=None):
@@ -84,11 +83,10 @@ def make_spec(settings, shape, scenario, point, filler_chars, *, calibration=Fal
         input_chars=len(text), max_tokens=cap, requested_input_tokens=input_tokens,
         requested_output_tokens=cap, request_timeout_seconds=request_timeout_seconds, load_point=point)
     if not calibration:
-        bind_generated_question(
-            request, start=-len(_task_text(variant)), generator="load.v1",
-            shape=shape, variant=variant, requested_input_tokens=input_tokens,
-            nonce_template=_NONCE, filler_template=_LOAD_FILLER,
-        )
+        request._generated_question = (-len(_task_text(variant)), {
+            "generator": "load.v1", "shape": shape, "variant": variant, "requested_input_tokens": input_tokens,
+            "nonce_template": _NONCE, "filler_template": _LOAD_FILLER,
+        })
     return request
 
 

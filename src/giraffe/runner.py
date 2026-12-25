@@ -113,7 +113,7 @@ from .pack_results import (
     pack_schedule_note,
     repeat_pass_label,
 )
-from .question_identity import GRADING_VERSIONS, finalize_question_version
+from .question_identity import GRADING_VERSIONS, question_version
 from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
@@ -2619,8 +2619,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                                             memory_limit_interrupted=memory_required_interrupted), manifest=manifest, checks=checks,
                      requests=run.records, warnings=warnings, observations=observations,
                      abort_reason=verdict_reason, limits_reached=sorted(run.limits_reached))
-    for record in report.requests:
-        finalize_question_version(record)
+    for record in report.requests:  # Hashing waits until measured work has finished.
+        record.question_version = question_version(record)
     if outer_cancellation is not None:
         # Callers can send the partial report through the existing writer even
         # when asyncio.timeout converts this cancellation into TimeoutError.

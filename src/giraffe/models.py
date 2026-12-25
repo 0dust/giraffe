@@ -21,7 +21,6 @@ from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationErr
 
 
 from . import __version__, states
-from .scoring_facts import EMPTY_RESPONSE_CONSTRAINTS
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -2323,7 +2322,8 @@ class ConfigDraft(RunConfig):
 
 
 class RequestSpec(Model):
-    _question_input: tuple[int, dict[str, str | int], dict[str, Any]] | None = PrivateAttr(default=None)
+    # Where the question starts in a generated prompt, and what else identifies it.
+    _generated_question: tuple[int, dict[str, str | int]] | None = PrivateAttr(default=None)
     _gateway_access_credential_digest: bytes | None = PrivateAttr(default=None)
     identity: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$",
         description="Explicit gateway probe identity. Probes retain numeric response evidence, not response text.")
@@ -2443,15 +2443,10 @@ class EvaluationEvidence(PersistedModel):
     must_not_contain: ForbiddenTexts | None = None
 
     @model_serializer(mode="wrap")
-    def serialize_optional_assertion(self, handler):
+    def serialize_optional_forbidden(self, handler):
         result = handler(self)
         if self.must_not_contain is None:
             result.pop("must_not_contain", None)
-        if "expected_provided" not in self.model_fields_set:
-            result.pop("expected_provided", None)
-        if self.expected_provided and "expected" not in self.model_fields_set:
-            # Keep a missing assertion distinguishable from a saved JSON null.
-            result.pop("expected", None)
         return result
 
     @field_validator("tool_expectation", mode="before")
@@ -2610,20 +2605,6 @@ class RequestRecord(PersistedModel):
             # An invalid optional excerpt must not discard the request's measurements.
             return None
 
-    @field_validator("question_version", "question_input", "response_constraints_sha256", "answer_checked",
-                     "answer_occurrence", mode="wrap")
-    @classmethod
-    def optional_question_evidence(cls, value, handler):
-        try:
-            return handler(value)
-        except ValidationError:
-            return None
-
-    @field_validator("response_constraints_sha256", mode="before")
-    @classmethod
-    def expand_empty_response_constraints(cls, value):
-        return EMPTY_RESPONSE_CONSTRAINTS if value == "-" else value
-
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
@@ -2637,22 +2618,8 @@ class RequestRecord(PersistedModel):
                      "question_version", "response_constraints_sha256", "answer_checked", "answer_occurrence"):
             if getattr(self, name) is None:
                 result.pop(name, None)
-        # Preserve explicit proof of empty constraints in compact form.
-        if result.get("response_constraints_sha256") == EMPTY_RESPONSE_CONSTRAINTS:
-            result["response_constraints_sha256"] = "-"
-        if "question_input" not in self.model_fields_set:
-            result.pop("question_input", None)
         return result
-
-    _pending_question_version: Literal[True] | tuple[int, dict[str, str | int], dict[str, Any]] | None = PrivateAttr(default=None)
-    # An empty tuple marks an absent score. Explicit null is ordinary unscored evidence.
-    _saved_score_override: tuple[int | float | str, ...] | None = PrivateAttr(default=None)
-
-    @property
-    def _untrusted_score(self) -> bool:
-        return self._saved_score_override is not None
-
-    _question_requires_exact_messages: bool = PrivateAttr(default=False)
+    _generated_question: tuple[int, dict[str, str | int]] | None = PrivateAttr(default=None)
     _request_slot: int | None = PrivateAttr(default=None)
     _budget_exempt: bool = PrivateAttr(default=False)
     _budget_exemption: str | None = PrivateAttr(default=None)
@@ -2803,11 +2770,10 @@ class RequestRecord(PersistedModel):
     answer_hash: str | None = None
     request_hash: str | None = None
     history_hash: str | None = None
-    question_version: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    question_input: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
-    response_constraints_sha256: str | None = Field(default=None, pattern=r"^(?:[0-9a-f]{64}|-)$")
-    answer_checked: StrictBool | None = None
-    answer_occurrence: int | None = Field(default=None, strict=True, ge=0)
+    question_version: str | None = None
+    response_constraints_sha256: str | None = None
+    answer_checked: bool | None = None
+    answer_occurrence: int | None = None
     cached_prompt_tokens: int | None = None
     cache_source: str | None = None
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
@@ -3103,18 +3069,6 @@ class RunReport(PersistedModel):
             report._source_schema = value.get("schema_version")
             from .answer_evaluation import invalid_reassessment_inputs
             report._invalid_reassessment_inputs = invalid_reassessment_inputs(value, report)
-            for raw, record in zip(value.get("requests", []), report.requests):
-                if not isinstance(raw, dict):
-                    continue
-                score = raw.get("score")
-                if "score" not in raw:
-                    record._saved_score_override = ()
-                elif score is not None and type(score) is not bool:
-                    # The original JSON value remains private. Python validation also
-                    # accepts bytes and Decimals, which need a JSON representation.
-                    record._saved_score_override = (
-                        score if isinstance(score, (int, float, str)) else int(record.score),
-                    )
         return report
 
     @model_validator(mode="after")

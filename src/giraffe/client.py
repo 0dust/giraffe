@@ -1900,8 +1900,9 @@ class LLMClient:
             observe("terminal")
             if spec.answer_checked:
                 record.response_constraints_sha256 = response_constraint_digest(request_options)
-                # Truncation can remove meaningful content after padding has changed.
-                record._question_requires_exact_messages = "truncate_prompt_tokens" in request_options
+                # Truncation can remove part of the question, so only the exact messages identify it.
+                if "truncate_prompt_tokens" not in request_options:
+                    record._generated_question = spec._generated_question
             if spec.identity is not None:
                 from .identities import discard_identity_response
                 discard_identity_response(record)
