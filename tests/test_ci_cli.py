@@ -90,7 +90,7 @@ def test_init_valid_without_warnings_and_no_overwrite(engine, tmp_path, capsys):
 
 
 @pytest.mark.parametrize('models,expected', [(['only'], 'only'), (['one', 'two'], 'replace-with-served-model-id'), ([], 'replace-with-served-model-id')])
-def test_init_discovers_only_single_model(models, expected, tmp_path, monkeypatch):
+def test_init_discovers_only_single_model(models, expected, tmp_path, monkeypatch, capsys):
     async def discover(body, **kwargs):
         assert body.url == 'http://server/v1'
         return {'models': models}
@@ -98,6 +98,7 @@ def test_init_discovers_only_single_model(models, expected, tmp_path, monkeypatc
     output = tmp_path / 'giraffe.yaml'
     assert main(['init', '--url', 'http://server/v1', '--output', str(output)]) == 0
     assert yaml.safe_load(output.read_text())['targets'][0]['model'] == expected
+    assert ('no model list or no models' in capsys.readouterr().err) == (not models)
 
 
 def test_init_lists_served_models_when_several(tmp_path, monkeypatch, capsys):
@@ -136,8 +137,13 @@ def test_init_compares_and_writes_the_unescaped_model_id(tmp_path, monkeypatch, 
     assert not capsys.readouterr().err
 
 
-@pytest.mark.parametrize('models,warned', [(['one', 'two'], False), (['other'], True), ([], False), (None, False)])
-def test_init_model_flag_writes_model(models, warned, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize('models,message', [
+    (['one', 'two'], ''),
+    (['other'], 'Warning: two is not in the served model list: other\n'),
+    ([], "Note: could not check --model; the server's model list was unavailable or empty.\n"),
+    (None, "Note: could not check --model; the server's model list was unavailable or empty.\n"),
+])
+def test_init_model_flag_writes_model(models, message, tmp_path, monkeypatch, capsys):
     from giraffe.preflight import PreflightError
 
     async def discover(body, **kwargs):
@@ -148,9 +154,7 @@ def test_init_model_flag_writes_model(models, warned, tmp_path, monkeypatch, cap
     output = tmp_path / 'giraffe.yaml'
     assert main(['init', '--url', 'http://server/v1', '--model', 'two', '--output', str(output)]) == 0
     assert yaml.safe_load(output.read_text())['targets'][0]['model'] == 'two'
-    err = capsys.readouterr().err
-    assert ('not in the served model list: other' in err) == warned
-    assert 'discovery unavailable' not in err
+    assert capsys.readouterr().err == message
 
 
 def test_init_model_flag_without_url_skips_discovery(tmp_path, monkeypatch, capsys):

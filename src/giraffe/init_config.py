@@ -37,13 +37,16 @@ def write_config(output: Path, *, engine: str, url: str | None = None, model: st
     if url:
         from giraffe.preflight import ModelDiscovery, PreflightError, discover_models
         from giraffe.terminal_summary import visible_text
+        unchecked = "Note: could not check --model; the server's model list was unavailable or empty."
         try:
             discovered = asyncio.run(discover_models(ModelDiscovery(url=url), allow_manual=True))
             models = discovered["models"]
             # Server-supplied IDs may hold terminal control characters; escape them for display only.
             served = ", ".join(visible_text(item) for item in models)
             if model is not None:
-                if models and model not in models:
+                if not models:
+                    print(unchecked, file=sys.stderr)
+                elif model not in models:
                     print(f"Warning: {visible_text(model)} is not in the served model list: {served}",
                           file=sys.stderr)
             elif len(models) == 1:
@@ -52,11 +55,11 @@ def write_config(output: Path, *, engine: str, url: str | None = None, model: st
                 print(f"Served models: {served}", file=sys.stderr)
                 print(f"Note: set targets[].model in {output} to one of them.", file=sys.stderr)
             else:
-                print("Note: set targets[].model to the served model ID; discovery returned no models.",
+                print("Note: set targets[].model to the served model ID; discovery found no model list or no models.",
                       file=sys.stderr)
         except PreflightError:
-            if model is None:
-                print("Warning: model discovery unavailable; set targets[].model before running.", file=sys.stderr)
+            print("Warning: model discovery unavailable; set targets[].model before running."
+                  if model is None else unchecked, file=sys.stderr)
     comments = ("# url: OpenAI-compatible API base for your running server.\n"
                 "# model: exact served model ID; replace the placeholder before running.\n"
                 "# checks: select the checks to run (giraffe describe lists all checks).\n"
