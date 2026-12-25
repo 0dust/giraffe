@@ -107,7 +107,33 @@ def test_init_lists_served_models_when_several(tmp_path, monkeypatch, capsys):
     output = tmp_path / 'giraffe.yaml'
     assert main(['init', '--url', 'http://server/v1', '--output', str(output)]) == 0
     err = capsys.readouterr().err
-    assert 'Served models: one, two' in err and '--model' in err
+    assert 'Served models: one, two' in err
+    # The file now exists, so a plain rerun with --model would be refused; the hint must not suggest one.
+    assert f'set targets[].model in {output} to one of them' in err and 'rerun' not in err
+
+
+@pytest.mark.parametrize('flags', [[], ['--model', 'alias\x1b[1A']])
+def test_init_escapes_control_characters_in_displayed_model_ids(flags, tmp_path, monkeypatch, capsys):
+    async def discover(body, **kwargs):
+        return {'models': ['evil\x1b[2K\x07', 'two']}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--output', str(output), *flags]) == 0
+    err = capsys.readouterr().err
+    assert 'evil\\x1b[2K\\x07, two' in err
+    assert '\x1b' not in err and '\x07' not in err
+    if flags:
+        assert 'alias\\x1b[1A is not in the served model list' in err
+
+
+def test_init_compares_and_writes_the_unescaped_model_id(tmp_path, monkeypatch, capsys):
+    async def discover(body, **kwargs):
+        return {'models': ['odd\x1b[2K', 'two']}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--model', 'odd\x1b[2K', '--output', str(output)]) == 0
+    assert yaml.safe_load(output.read_text())['targets'][0]['model'] == 'odd\x1b[2K'
+    assert not capsys.readouterr().err
 
 
 @pytest.mark.parametrize('models,warned', [(['one', 'two'], False), (['other'], True), ([], False), (None, False)])

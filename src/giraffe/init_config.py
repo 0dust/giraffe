@@ -36,18 +36,21 @@ def write_config(output: Path, *, engine: str, url: str | None = None, model: st
     RunConfig.model_validate(values)
     if url:
         from giraffe.preflight import ModelDiscovery, PreflightError, discover_models
+        from giraffe.terminal_summary import visible_text
         try:
             discovered = asyncio.run(discover_models(ModelDiscovery(url=url), allow_manual=True))
             models = discovered["models"]
+            # Server-supplied IDs may hold terminal control characters; escape them for display only.
+            served = ", ".join(visible_text(item) for item in models)
             if model is not None:
                 if models and model not in models:
-                    print(f"Warning: {model} is not in the served model list: {', '.join(models)}",
+                    print(f"Warning: {visible_text(model)} is not in the served model list: {served}",
                           file=sys.stderr)
             elif len(models) == 1:
                 target["model"] = models[0]
             elif models:
-                print("Served models: " + ", ".join(models), file=sys.stderr)
-                print("Note: rerun with --model ID, or set targets[].model to one of them.", file=sys.stderr)
+                print(f"Served models: {served}", file=sys.stderr)
+                print(f"Note: set targets[].model in {output} to one of them.", file=sys.stderr)
             else:
                 print("Note: set targets[].model to the served model ID; discovery returned no models.",
                       file=sys.stderr)
