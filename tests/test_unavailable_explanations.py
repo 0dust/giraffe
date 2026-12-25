@@ -4,7 +4,6 @@ import json
 from types import SimpleNamespace
 
 from giraffe import states
-from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER
 from giraffe.models import EvaluationEvidence, JudgeVote, RequestJudgement
 from giraffe.scoring_facts import scoring_facts, scoring_gap
 import re
@@ -765,8 +764,10 @@ def test_scoring_timeout_uses_recorded_outcome_before_absent_config():
     ({"score_message": "AI judge panel tied", "judgement": RequestJudgement(status="inconclusive", votes=[
         JudgeVote(judge="j", url="http://x", model="m", status="completed", verdict=True)])}, {}, "data_missing", "tied", "odd number"),
     ({"judgement": None, "score_message": "AI judgment pending."}, {}, "data_missing", "pending or cancelled", "judging.max_duration_seconds"),
-    ({"score_message": TRUNCATED_ANSWER}, {}, "data_missing", "cut off", "--max-output-tokens"),
-    ({"score_message": REASONING_WITHOUT_ANSWER}, {}, "data_missing", "reasoning", "--max-output-tokens"),
+    ({"score_code": "truncated"}, {}, "data_missing", "cut off", "--max-output-tokens"),
+    ({"score_code": "reasoning_only"}, {}, "data_missing", "reasoning", "--max-output-tokens"),
+    ({"score_code": "repeated_text"}, {}, "data_missing", "repeated text", "chat template"),
+    ({"score_code": "SECRET-UNKNOWN"}, {}, "data_missing", "timed out", "judging.request_timeout_seconds"),
     ({"evaluation_error": "schema_recursion", "check_ids": ["json"]}, {}, "data_missing", "not a wrong answer", "JSON schema"),
     ({}, {"judging": {"judges": []}}, "not_configured", "no judge endpoint", "judging.judges"),
 ])
@@ -924,6 +925,7 @@ EVIDENCE_CONTRADICTIONS = [
 def test_recorded_evidence_contradiction_table(stop_case, usage, scorer):
     from giraffe.models import EvaluationEvidence, JudgeVote, RequestJudgement
     from giraffe.fixtures import TRUNCATED_ANSWER, REASONING_WITHOUT_ANSWER
+    codes = {TRUNCATED_ANSWER: 'truncated', REASONING_WITHOUT_ANSWER: 'reasoning_only'}
     variants = [(None, 'AI judgment pending.'), ('inconclusive', 'AI judge panel tied'),
                 ('inconclusive', TRUNCATED_ANSWER), ('inconclusive', REASONING_WITHOUT_ANSWER), ('pass', None)]
     variants += [(category, 'AI judge evaluation incomplete') for category in (
@@ -938,7 +940,7 @@ def test_recorded_evidence_contradiction_table(stop_case, usage, scorer):
         rows = [record(str(i), check_ids=['correctness'], timing_schema=1, stream=True,
                        status='cancelled' if stopped else 'completed', valid=not stopped,
                        termination_reason='run_duration_limit' if stopped else None, evaluation=evaluation,
-                       judgement=judge, score_message=message, output_chars=20,
+                       judgement=judge, score_message=message, score_code=codes.get(message), output_chars=20,
                        workload={'token_evidence': {'usage': usage}}) for i in range(2)]
         value = report(rows, config={'targets': [{'name': 't'}], 'retention': 'none',
                                     'checks': ['correctness'], 'judging': {'judges': [{'name': 'j'}]}},
@@ -1247,7 +1249,7 @@ def test_unrecorded_client_preparation_names_failed_requests_not_giraffe_version
 
 def test_forbidden_only_cases_are_scored_checks_in_scoring_facts():
     forbidding = EvaluationEvidence(messages=[], scorer="none", must_not_contain=["SECRET-FORBIDDEN"])
-    truncated = scoring_record(evaluation=forbidding, judgement=None, score_message=TRUNCATED_ANSWER)
+    truncated = scoring_record(evaluation=forbidding, judgement=None, score_code="truncated")
     facts = scoring_facts(truncated)
     assert facts["forbidden"] is True and "SECRET-" not in json.dumps(facts)
     row = scoring_gap(scoring_context([truncated, truncated]), "correctness")

@@ -143,7 +143,7 @@ def test_end_only_parallel_responses_do_not_prove_serial_execution(unscored):
         "score": None if unscored and i >= 2 else True,
         "output": "thinking" if unscored and i >= 2 else "4",
         "finish_reason": "length" if unscored and i >= 2 else "stop",
-        "score_message": "truncated before a complete answer" if unscored and i >= 2 else None,
+        "score_code": "truncated" if unscored and i >= 2 else None,
     }) for i in range(14 if unscored else 4)]
     result = next(c for c in runner._checks(state, settings.targets[0]) if c.id == "correctness")
     assert result.metrics["evidenced_overlap"] < 2

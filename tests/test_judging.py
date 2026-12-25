@@ -504,3 +504,14 @@ def test_judging_shared_pack_cases_preserves_target_traffic_scopes(monkeypatch):
                and event["condition_summary"]["failed"] > 0 for event in events)
     multi = check(report, "multi_user").metrics["multi_user"]
     assert sum(user["outcomes"]["errors"] for window in multi["windows"] for user in window["users"]) == len(arrivals)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("output,code", [
+    ("<think>a</think>", "reasoning_only"), ("Within thirty", "truncated"), ("again and again. " * 40, "repeated_text"),
+])
+async def test_skipped_replies_keep_a_reason_code(output, code):
+    warnings = ["repeated_tail"] if code == "repeated_text" else []
+    item = record(output=output, finish_reason="length", response_warnings=warnings)
+    await judge_records(configuration(), [item], [fixture()])
+    assert (item.score, item.score_code) == (None, code)

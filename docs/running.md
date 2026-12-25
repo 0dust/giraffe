@@ -72,7 +72,9 @@ Standard built-in answer fixtures, including `short.copy`, use `max_output_token
 output allowance. For a reasoning model that exhausts its budget before answering,
 raise it with `--max-output-tokens 2048` or YAML `max_output_tokens: 2048`.
 Unmatched exact-answer text cut at the token cap remains unscored because the final
-answer may be unfinished, including when reasoning has no tags. A completed mismatch
+answer may be unfinished, including when reasoning has no tags. The exception is a
+reply that [repeats text until the cap](#response-warnings) without giving the
+expected answer: it counts as wrong, since a larger cap only extends the loop. A completed mismatch
 still fails; a complete matching exact answer can still be scored at the cap.
 Supported `test_options.<check>.max_output_tokens` values override that default;
 `access` has no separate output setting and shares the initial request's resolved
@@ -375,8 +377,13 @@ and answer checking off.
   CRLF counts as one break. Giraffe also counts standalone CR and LF, vertical
   tab, form feed, next line (NEL), line separator and paragraph separator.
 
-These patterns can be intentional. The warnings leave scores, request status
-and stop reasons unchanged. Throughput still uses reported token counts,
+These patterns can be intentional. The warnings leave request status and stop
+reasons unchanged. `excessive_whitespace` never affects scores. `repeated_tail`
+affects them only when the reply also reached the output cap (`finish_reason: length`):
+an `exact` or `contains` answer then counts as wrong if it neither includes the
+expected text nor is the start of it. Other scorers follow their usual rules.
+For replies that repeat text until the cap, check the chat template, stop
+sequences and sampling settings rather than raising the cap. Throughput still uses reported token counts,
 including tokens spent on repeated text or blank lines.
 
 ## Run a saved run again

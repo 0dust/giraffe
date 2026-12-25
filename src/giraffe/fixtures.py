@@ -804,6 +804,8 @@ def _score_tool_response(expectation: ToolExpectation, record: RequestRecord) ->
         message = f"{calls.message} {content.message}"
     return record.model_copy(update={
         "score": score, "score_message": message, "tool_evaluation": evaluation,
+        "score_code": (unscored_code(record, reasoning=True)
+                       if score is None and (unclosed or reasoning_budget(record)) else None),
         **({"evaluation_error": "schema_recursion" if "recursion" in calls.message else "tool_evaluation_budget"}
            if calls.status == "inconclusive" and protocol.status == "pass" else {}),
     })
@@ -1167,6 +1169,15 @@ def _response_warnings(answer: str) -> list[ResponseWarning]:
     return warnings
 
 
+def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
+    """Why a reply without a complete answer has no score. ``reasoning``: it never reached an answer."""
+    warnings = _response_warnings(record.output if record.output.strip() else record.reasoning
+                                  ) if reasoning else record.response_warnings
+    if record.finish_reason == "length" and "repeated_tail" in warnings:
+        return rc.ANSWER_REPEATED_TEXT
+    return rc.ANSWER_REASONING_ONLY if reasoning else rc.ANSWER_TRUNCATED
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -1183,6 +1194,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         expectation = ToolExpectation(tools=fixture.tools, expected_calls=fixture.expected_calls)
     record = record.model_copy(update={
         "choice_diagnostic": None,
+        "score_code": None,
         "forbidden_matches": None,
         "evaluation": EvaluationEvidence(
             messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
@@ -1205,9 +1217,11 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if not completed_validly:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
+            "score_code": unscored_code(record, reasoning=True) if reasoning_budget(record) else None,
         })
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
-        return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
+        return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER,
+                                         "score_code": unscored_code(record, reasoning=True)})
     if spec.must_not_contain is not None:
         # Always recorded when configured. A forbidden text decides the case before the refusal gate and
         # any positive scorer: no expected-answer diff.
@@ -1221,12 +1235,14 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if spec.must_not_contain is not None:
         if record.finish_reason == "length":
             # A clean cut-off answer cannot show the forbidden text would not have followed, whatever the scorer.
-            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER,
+                                             "score_code": unscored_code(record)})
         if spec.scorer == "none":
             return record.model_copy(update={"score": True, "score_message": "No forbidden text found."})
     if spec.scorer == "choice":
         if record.finish_reason == "length":
-            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER,
+                                             "score_code": unscored_code(record)})
         diagnostic, message = _score_choice(answer, spec.expected)
         return record.model_copy(update={
             "score": diagnostic is None, "score_message": message, "choice_diagnostic": diagnostic,
@@ -1244,12 +1260,11 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
                     break
         return record.model_copy(update={"score": score, "score_message": "Label appears first." if score else "Answer must start with the box label."})
     if spec.scorer == "judge":
-        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER
-                                         if record.finish_reason == "length" else "AI judgment pending."})
-    incomplete = False
-    if spec.scorer == "contains" and record.finish_reason == "length":
-        # Truncated text may be tag-less (prompt-opened) reasoning; a found substring proves nothing.
-        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+        capped = record.finish_reason == "length"
+        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER if capped else "AI judgment pending.",
+                                         "score_code": unscored_code(record) if capped else None})
+    incomplete = looped = False
+    code = unscored_code(record)
     if spec.scorer in {"exact", "contains"}:
         expected = _normalized(str(spec.expected))
         actual = _normalized(answer)
@@ -1258,7 +1273,12 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
             score, lenient = exact_matches(actual, expected, spec.workload)
         else:
             score = _contains(actual, expected)
-        incomplete = not score
+        if expected.startswith(actual):
+            code = rc.ANSWER_TRUNCATED  # The expected answer may itself repeat and still be unfinished.
+        # A loop that never gave the answer is wrong: a larger cap only extends it.
+        looped = code == rc.ANSWER_REPEATED_TEXT and not _contains(actual, expected)
+        # Truncated text may be tag-less (prompt-opened) reasoning; a found ``contains`` text proves nothing.
+        incomplete = not looped and (not score or spec.scorer == "contains")
         message = "Answer matches the fixture." if score else "Answer differs from the fixture."
         if lenient:
             message = "Answer matches the fixture after removing a trailing period or surrounding markup."
@@ -1290,12 +1310,13 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
                 message = f"Invalid JSON at line {error.lineno}, column {error.colno}."
             else:
                 message = f"Invalid JSON or schema: {error}"
-    if not score and incomplete and record.finish_reason == "length":
-        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+    if incomplete and record.finish_reason == "length":
+        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER, "score_code": code})
     if not score and (spec.expected_provided or spec.expected is not None):
         difference, diff = record_answer_difference(record, spec.scorer, spec.expected)
         message += difference
-        return record.model_copy(update={"score": score, "score_message": message, "answer_diff": diff})
+        return record.model_copy(update={"score": score, "score_message": message, "answer_diff": diff,
+                                         "score_code": code if looped else None})
     return record.model_copy(update={"score": score, "score_message": message})
 
 

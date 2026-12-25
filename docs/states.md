@@ -874,6 +874,14 @@ A judge vote's `error_category` uses these values.
 
 The `states` keys are `judging_stop_reasons` and `judge_vote_error_reasons`.
 
+A request's `score_code` uses these values. It is absent for other results.
+
+| Value | Meaning |
+| --- | --- |
+| `truncated` | The reply reached the output cap before a complete answer, so it is unscored. |
+| `reasoning_only` | The reply contains reasoning but no final answer, so it is unscored. |
+| `repeated_text` | The reply repeated text until the output cap. It is wrong if `score` is false, otherwise unscored. |
+
 ## Reading states from a program
 
 `giraffe describe` and GET `/api/capabilities` include a `states` block with vocabularies, transitions, stop reasons and exit codes, plus `recovery_states` and `recovery_max_attempts`.

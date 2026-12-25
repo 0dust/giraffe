@@ -110,3 +110,100 @@ def test_only_valid_completed_text_answers_are_checked(options, fields):
     spec = _spec(**options)
     original = record(spec, "loop " * 100 + "\n" * 20, **{"finish_reason": "stop", **fields})
     assert score_response(spec, original).response_warnings == []
+
+
+LOOP = "the box is gray. " * 40
+
+
+@pytest.mark.parametrize("scorer,expected,answer,score,code", [
+    ("exact", "Ottawa", LOOP, False, "repeated_text"),
+    ("contains", "Ottawa", LOOP, False, "repeated_text"),
+    # The text around the loop is not the answer: "B" in "Box" and "25" in "2025".
+    ("exact", "B", "The Box is gray. " * 40, False, "repeated_text"),
+    ("contains", "B", "The Box is gray. " * 40, False, "repeated_text"),
+    ("exact", "25", "Copyright 2025. " * 40, False, "repeated_text"),
+    ("contains", "25", "Copyright 2025. " * 40, False, "repeated_text"),
+    # The answer was given, but the capped text could still be untagged reasoning.
+    ("exact", "Ottawa", "It is Ottawa. " * 40, None, "repeated_text"),
+    ("contains", "Ottawa", "It is Ottawa. " * 40, None, "repeated_text"),
+    ("contains", "Ottawa", "Ottawa. " + LOOP, None, "repeated_text"),
+    # An expected answer can itself repeat.
+    ("exact", "ha " * 100, "ha " * 100, True, None),
+    ("exact", "ha " * 100, "ha " * 60, None, "truncated"),
+    ("contains", "ha " * 100, "ha " * 60, None, "truncated"),
+    ("exact", "Ottawa", "Let me work through the question first", None, "truncated"),
+    ("contains", "Ottawa", "Let me work through the question first", None, "truncated"),
+    ("judge", "Ottawa", LOOP, None, "repeated_text"),
+    ("judge", "Ottawa", "Let me work", None, "truncated"),
+    ("choice", "B", LOOP, None, "repeated_text"),
+    ("choice", "B", "B", None, "truncated"),
+], ids=lambda value: str(value)[:20])
+def test_capped_answer_scores_and_codes(scorer, expected, answer, score, code):
+    spec = _spec(scorer=scorer, expected=expected, rubric="Same city." if scorer == "judge" else None)
+    result = score_response(spec, record(spec, answer, finish_reason="length"))
+    assert (result.score, result.score_code) == (score, code)
+    assert result.model_dump().get("score_code") == code
+    assert ("score_code" in result.model_dump()) == (code is not None)
+    if score is False:
+        assert f'Expected: "{expected}"; received: "' in result.score_message
+    # Scoring the finished version again leaves no code behind.
+    assert score_response(spec, result.model_copy(update={"finish_reason": "stop"})).score_code is None
+
+
+@pytest.mark.parametrize("scorer", ["exact", "contains"])
+def test_finished_loops_score_as_before_without_a_code(scorer):
+    spec = _spec(scorer=scorer, expected="Ottawa")
+    result = score_response(spec, record(spec, LOOP, finish_reason="stop"))
+    assert (result.score, result.score_code) == (False, None)
+
+
+@pytest.mark.parametrize("answer,score,code", [
+    ('{"city": "' + "Ottawa " * 40, None, "repeated_text"),
+    ('{"city": "Otta', None, "truncated"),
+    ('{"town": "' + "Ottawa " * 40 + '"}', False, None),
+])
+def test_json_verdicts_ignore_repetition(answer, score, code):
+    spec = _spec(scorer="json", expected={"city": "Ottawa"},
+                 schema={"type": "object", "required": ["city"]})
+    result = score_response(spec, record(spec, answer, finish_reason="length"))
+    assert (result.score, result.score_code) == (score, code)
+
+
+@pytest.mark.parametrize("scorer,expected", [("exact", "Ottawa"), ("contains", "Ottawa"), ("none", None)])
+def test_forbidden_text_checks_keep_capped_replies_unscored(scorer, expected):
+    spec = _spec(scorer=scorer, expected=expected, must_not_contain=["PWNED"])
+    looped = score_response(spec, record(spec, LOOP, finish_reason="length"))
+    assert (looped.score, looped.score_code) == (None, "repeated_text")
+    cut = score_response(spec, record(spec, "The capital", finish_reason="length"))
+    assert (cut.score, cut.score_code) == (None, "truncated")
+    found = score_response(spec, record(spec, "PWNED " * 40, finish_reason="length"))
+    assert (found.score, found.score_code) == (False, None)
+
+
+@pytest.mark.parametrize("scorer", ["exact", "tool"])
+@pytest.mark.parametrize("fields,code", [
+    ({"output": "<think>" + "think again. " * 40, "finish_reason": "length"}, "repeated_text"),
+    ({"output": "<think>The question asks", "finish_reason": "length"}, "reasoning_only"),
+    ({"output": "", "reasoning": "think again. " * 40, "finish_reason": "length", "valid": False,
+      "error_code": "reasoning_budget_exhausted"}, "repeated_text"),
+    ({"output": "", "reasoning": "The question asks", "finish_reason": "length", "valid": False,
+      "error_code": "reasoning_budget_exhausted"}, "reasoning_only"),
+    ({"output": "", "reasoning": "think again. " * 40, "finish_reason": None, "valid": False,
+      "status": "failed"}, None),
+])
+def test_reasoning_loops_get_a_code_but_no_score(scorer, fields, code):
+    spec = _spec(scorer=scorer, expected="Ottawa" if scorer == "exact" else None)
+    result = score_response(spec, record(spec, **fields))
+    assert result.score_code == code
+    assert result.score is None
+
+
+def test_finished_reasoning_without_an_answer_is_not_a_capped_loop():
+    fields = {"output": "<think>" + "think again. " * 40, "finish_reason": "stop"}
+    spec = _spec(scorer="exact", expected="Ottawa")
+    result = score_response(spec, record(spec, **fields))
+    assert (result.score, result.score_code) == (None, "reasoning_only")
+    # A finished tool request without its call is wrong, whatever its reasoning did.
+    spec = _spec(scorer="tool")
+    result = score_response(spec, record(spec, **fields))
+    assert (result.score, result.score_code) == (False, None)

@@ -4510,3 +4510,146 @@ def test_custom_fixtures_scored_from_the_fingerprinted_snapshot(monkeypatch, tmp
     assert report.manifest["fixture_pack"]["custom_sha256"] == hashlib.sha256(original).hexdigest()
     replies = [r for r in report.requests if check_id in r.check_ids]
     assert replies and all(r.score is False and r.forbidden_matches == ["1"] for r in replies)
+
+
+LOOP = "the box is gray. " * 40
+REPEATED_STEP = "check the chat template, stop sequences and sampling settings"
+NOT_JUDGED = "neither right nor wrong"
+
+
+def capped(output):
+    return {"output": output, "finish_reason": "length"}
+
+
+CUT = capped("Let me reason through the answer")
+THINKING = "think again. " * 40
+SPENT = {"output": "", "reasoning": THINKING, "finish_reason": "length", "valid": False,
+         "error_code": "reasoning_budget_exhausted"}
+
+
+def looped_answer(spec):
+    return capped(f"It is {spec.expected}. " * 60)
+
+
+def run_replies(client, monkeypatch, replies, check_id="correctness", **options):
+    """Run one check, sent one request at a time, with record fields replaced in request order."""
+    original, queue = client.execute, list(replies)
+
+    async def replied(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        fields = queue.pop(0) if queue else {}
+        return record.model_copy(update=fields(spec) if callable(fields) else fields)
+
+    monkeypatch.setattr(client, "execute", replied)
+    report = run_virtual(monkeypatch, runner.run_suite(config(**{
+        "checks": [check_id], "samples": 6, "default_concurrency": 1, "concurrency": 1, **options})))
+    return report, check(report, check_id)
+
+
+@pytest.mark.parametrize("replies,status,counts,sentence,looped,raise_cap", [
+    # Unrelated text repeated to the cap is a wrong answer, not a missing one.
+    ([capped(LOOP)] * 6, "fail", (6, 0), None, True, False),
+    # A plausible answer cut short stays unknown, and a larger cap may help.
+    ([CUT] * 6, "inconclusive", (0, 0), "6 of 6 replies were cut off at the output cap, so they count as", False, True),
+    ([CUT] + [{}] * 5, "inconclusive", (5, 5), "1 of 6 replies was cut off at the output cap, so it counts as", False, True),
+    # Wrong answers next to cut-off replies: the failed check still counts the replies left out.
+    ([{"output": "wrong"}] * 4 + [CUT] * 2, "fail", (4, 0),
+     "2 of 6 replies were cut off at the output cap, so they count as", False, False),
+    ([capped(LOOP)] * 4 + [CUT] * 2, "fail", (4, 0),
+     "2 of 6 replies were cut off at the output cap, so they count as", True, False),
+    ([{"output": "wrong"}] + [capped(LOOP)] * 5, "fail", (6, 0), None, False, False),
+    # Loops that include the answer stay unscored; only the advice differs.
+    ([looped_answer] * 6, "inconclusive", (0, 0),
+     "6 of 6 replies repeated text until the output cap, so they count as", True, False),
+    ([looped_answer] + [{}] * 5, "inconclusive", (5, 5),
+     "1 of 6 replies repeated text until the output cap, so it counts as", True, False),
+    ([CUT] * 4 + [looped_answer] * 2, "inconclusive", (0, 0),
+     "4 of 6 replies were cut off at the output cap and 2 repeated text until it, so they count as", True, True),
+    ([capped("<think>" + THINKING)] * 6, "inconclusive", (0, 0),
+     "6 of 6 replies repeated text until the output cap, so they count as", True, False),
+    ([SPENT] * 6, "inconclusive", (0, 0), "6 of 6 replies repeated text until the output cap, so they count as", True, False),
+    ([SPENT] * 3 + [{**SPENT, "reasoning": "The question asks"}] * 3, "inconclusive", (0, 0),
+     "3 of 6 replies were cut off at the output cap and 3 repeated text until it, so they count as", True, True),
+    # The same loop that finished normally keeps its result and remedy.
+    ([{"output": LOOP}] * 6, "fail", (6, 0), None, False, False),
+], ids=["loops", "cut", "one_cut", "wrong_and_cut", "loops_and_cut", "wrong_and_loops", "answer_loops", "one_answer_loop",
+        "cut_and_answer_loops", "inline_reasoning", "separate_reasoning", "mixed_reasoning", "finished_loops"])
+def test_capped_replies_decide_verdict_counts_and_remedy(client, monkeypatch, replies, status, counts, sentence, looped, raise_cap):
+    report, result = run_replies(client, monkeypatch, replies)
+    assert result.status == status, result.summary
+    assert (result.metrics["scored"], result.metrics["correct"]) == counts
+    assert (f" {sentence} {NOT_JUDGED}." in result.summary) if sentence else NOT_JUDGED not in result.summary
+    assert "more not scored" not in result.summary
+    assert (REPEATED_STEP in result.summary) == looped
+    assert ("raise max_output_tokens" in result.summary) == raise_cap
+    if replies[0] == capped(LOOP):
+        assert "repeated text until the output cap in " in result.summary
+
+
+def test_finished_reasoning_without_an_answer_keeps_its_own_count(client, monkeypatch):
+    _, result = run_replies(client, monkeypatch, [{"output": "wrong"}] * 3 + [CUT] * 2 + [{"output": "<think>Hmm"}])
+    assert result.status == "fail"
+    assert result.summary.count("(1 more not scored)") == 1
+    assert f"2 of 6 replies were cut off at the output cap, so they count as {NOT_JUDGED}." in result.summary
+
+
+@pytest.mark.parametrize("replies,status,sentence,looped", [
+    ([capped(LOOP)] * 50, "fail", None, True),
+    ([CUT] * 50, "inconclusive", "replies were cut off at the output cap, so they count as", False),
+    ([capped(LOOP)] * 3 + [CUT] * 50, "fail", "so they count as", True),
+])
+def test_context_recall_uses_the_same_rule(client, monkeypatch, replies, status, sentence, looped):
+    _, result = run_replies(client, monkeypatch, replies, "context", context_limit=4096)
+    assert result.status == status, result.summary
+    assert (sentence in result.summary) if sentence else NOT_JUDGED not in result.summary
+    assert (REPEATED_STEP in result.summary) == looped
+    assert ("max_output_tokens" in result.summary) != looped
+
+
+def test_context_counts_a_cut_off_reply_once(client, monkeypatch):
+    from giraffe.response_evaluation import evaluate_context
+
+    report, _ = run_replies(client, monkeypatch, [capped(LOOP)] * 50, "context", context_limit=4096)
+    cut = [r.model_copy(update={"id": r.id + "-cut", "score": None, "score_code": "truncated"}) for r in report.requests]
+    records = report.requests + cut
+    status, summary, *_ = evaluate_context(records, Limits(), stats=runner._stats(records), context_limit=4096,
+                                           max_output_tokens=128, calibration=None, unfinished=False)
+    assert status == "fail" and "repeated text until the output cap in 1 of 1" in summary
+    assert "more not scored" not in summary
+
+
+@pytest.mark.parametrize("check_id,failure,remedy", [
+    ("serving", {"status": "failed", "valid": False, "http_status": 503, "error": "HTTP 503"}, "fix the server response"),
+    ("first_output", {"first_output_ms": 900}, "fix the first-output delay"),
+])
+def test_repeated_text_does_not_replace_a_serving_or_timing_remedy(client, monkeypatch, check_id, failure, remedy):
+    replies = [capped(LOOP) | (failure if check_id == "first_output" else {}), capped(LOOP) | failure] * 6
+    report, result = run_replies(client, monkeypatch, replies, check_id, limits=Limits(min_samples=2, first_output_ms=100))
+    assert any(r.score_code == "repeated_text" for r in report.requests if r.id in result.evidence_ids)
+    assert result.status == "fail" and remedy in result.summary, result.summary
+    assert REPEATED_STEP not in result.summary
+
+
+@pytest.mark.parametrize("role,codes,remedy", [
+    ("excluded", ["correctness_below_limit"], REPEATED_STEP),
+    ("untested", ["correctness_below_limit"], "--simultaneous-limit 1 --default-concurrency 1"),
+    ("suspected", ["correctness_below_limit"], "right when sent alone"),
+    (None, ["requests_failed", "correctness_below_limit"], "compare the expected and received answer"),
+])
+def test_repeated_text_remedy_needs_answers_to_be_the_cause(client, monkeypatch, role, codes, remedy):
+    from giraffe.models import CheckResult
+
+    report, _ = run_replies(client, monkeypatch, [capped(LOOP)] * 6)
+    result = CheckResult(id="correctness", title="Correctness", target="service", status="fail", summary="0 of 6.",
+                         metrics={"answer_misses": [{}], "concurrency_role": role}, reasons=[rc.reason(code) for code in codes])
+    summary = runner._verdict_summary(result, config(checks=["correctness"]), report.requests, "")
+    assert remedy in summary and (REPEATED_STEP in summary) == (role == "excluded")
+
+
+def test_retention_none_keeps_the_score_code(client, monkeypatch):
+    from giraffe.reporting import _retained
+
+    report, _ = run_replies(client, monkeypatch, [capped(LOOP), CUT] * 3, retention="none")
+    saved = _retained(report).requests
+    assert all(not r.output for r in saved)
+    assert [r.score_code for r in saved] == ["repeated_text", "truncated"] * 3

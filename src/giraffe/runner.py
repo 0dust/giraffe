@@ -42,11 +42,14 @@ from .check_finalization import (
     blocked_before_checks,
 )
 from .check_verdicts import (
+    REPEATED_TEXT_STEP,
     access_remedy,
     answer_failures,
     answer_remedy,
     cancellation_inconclusive_remedy,
     cancellation_section_prefix,
+    capped_sentence,
+    capped_unscored,
     concurrency_caveat,
     forbidden_fixtures,
     forbidden_sentence,
@@ -76,7 +79,6 @@ from .first_answer import (
 )
 from .fixtures import (
     FIXTURE_VERSION,
-    TRUNCATED_ANSWER,
     custom_fixture_snapshot,
     custom_fixtures_used,
     reasoning_budget,
@@ -1617,7 +1619,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             metrics.update(assessed)
             metrics["fixtures"] = sorted({r.fixture_id for r in records})
             if status == "fail":
-                metrics["answer_misses"] = misses(records)
+                metrics["answer_misses"] = misses([r for r in records if not capped_unscored(r)])
                 summary = summary.removesuffix(".") + "; " + misses_text(metrics["answer_misses"]) + "."
                 detail = "" if pack_active else _concurrency_role(run, metrics, records, warm, all_records)
             if "concurrency_evidence" in metrics:
@@ -1650,6 +1652,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             pack, control_reasons = _pack_results(run, target)
             metrics["request_pack"] = pack
             status, summary, why = pack_verdict(status, summary, pack, why, control_reasons, stream=config.stream)
+        if family in {"answers", "context"} and status in {"fail", "inconclusive"}:
+            summary += capped_sentence(records)
         unfinished = check_id in run.unfinished[target.name]
         if check_id == "cancellation":
             if unfinished and "cancellation_results" in metrics:
@@ -1818,6 +1822,13 @@ def _budget_guidance(config, check_id=None):
 
 
 def _output_budget_guidance(config, records, check_id):
+    unscored = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length" and r.score is None]
+    looped = [r for r in unscored if r.score_code == rc.ANSWER_REPEATED_TEXT]
+    if looped:
+        if len(looped) == len(unscored):
+            return REPEATED_TEXT_STEP + ", then rerun"
+        others = [r for r in records if r.score_code != rc.ANSWER_REPEATED_TEXT]
+        return _output_budget_guidance(config, others, check_id) + "; for replies that repeated text, " + REPEATED_TEXT_STEP
     capped = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length"]
     owner = check_id
     value = config.max_output_tokens
@@ -1859,6 +1870,15 @@ def _output_budget_guidance(config, records, check_id):
 _READ_COUNT_GUIDANCE = ("enable streamed logprobs or cumulative completion token usage alongside streamed content "
                         "(request_options.stream_options.continuous_usage_stats: true on a compatible server); "
                         "final-only usage cannot establish generation pace")
+
+
+def _repeated_text_failure(check, records) -> bool:
+    """Wrong answers alone failed the check, and every one repeated text until the output cap."""
+    codes = {reason.code for reason in check.reasons}
+    wrong = [r for r in records if r.score is False]
+    return (bool(check.metrics.get("answer_misses") or codes & {"correctness_below_limit", "near_limit_recall_missed"})
+            and "requests_failed" not in codes and bool(wrong)
+            and all(r.score_code == rc.ANSWER_REPEATED_TEXT for r in wrong))
 
 
 def _verdict_summary(check, config, records, budget, engine=None):
@@ -2009,6 +2029,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
     elif check.status == "fail" and metrics.get("concurrency_role") == "suspected":
         remedy = ("check how the server handles concurrent requests (batching, cache reuse, sampling settings), "
                   "since the same fixtures were right when sent alone, then rerun")
+    elif check.status == "fail" and _repeated_text_failure(check, records):
+        remedy = REPEATED_TEXT_STEP + ", then rerun the same cases"
     elif reason == "missing_concurrent_answers":
         summary += (" Plain words: answers could not be checked under concurrent load. "
                     "The recorded streaming/client timing did not expose overlapping answers; server concurrency is unverified."
@@ -2024,7 +2046,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = "verify the endpoint or gateway request quota and rerun within that allowance"
     elif check.status == "inconclusive" and metrics.get("reasoning_budget_exhausted"):
         remedy = _output_budget_guidance(config, records, check.id)
-    elif check.status == "inconclusive" and any(r.score is None and r.score_message == TRUNCATED_ANSWER for r in records):
+    elif check.status == "inconclusive" and any(
+            r.score is None and r.score_code in {rc.ANSWER_TRUNCATED, rc.ANSWER_REPEATED_TEXT} for r in records):
         remedy = _output_budget_guidance(config, records, check.id)
     elif check.id == "access" and check.status == "inconclusive" and (advice := access_remedy(records)):
         remedy = advice + ", then rerun"
