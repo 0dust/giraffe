@@ -476,37 +476,29 @@ correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
 
-**Answer changes** show where saved grades differ. If two runs get five of
-the same six questions right and miss different questions, the comparison
-shows one gain, one loss and four unchanged pairs. Acceptance and regression
-verdicts are evaluated separately. See [issue #293](https://github.com/0dust/giraffe/issues/293).
+**Answer changes** show which questions changed grade. Two runs can both get
+five of six questions right and miss different ones. The rates match, and the
+comparison still shows one question lost and one gained. Answer changes never
+affect verdicts or exit codes. See [issue #293](https://github.com/0dust/giraffe/issues/293).
 
-Giraffe pairs attempts at the same target when the fixture source and ID,
-saved question version, effective task constraints, grading rules, and
-workload occurrence agree. Serial samples use their planned occurrence.
-Scheduled traffic uses the planned offer index and offset, including slots
-for dropped offers. Sessions and Multi-user conversations use their recorded
-turns and history. Scale-down pairs verified attempts within their own phases.
-Serving conditions can differ between paired attempts, so a changed grade
-alone cannot establish what caused the change.
+Giraffe pairs attempts that asked the same question in the same role at the
+same planned position, with the same task constraints and grading rules.
+Token limits, concurrency and arrival rate can differ. A question counts once,
+however many times it was asked, and its row shows how many of the paired
+attempts were correct in each run, such as `2/2 → 0/2`. A question that both
+lost and gained attempts is **mixed**. Attempts that cannot be paired are
+counted with the reason.
 
-Each shared request counts once. The counts cover measured work with scoring
-enabled. A pair can show a gain or loss when both grades are usable. Missing
-grades and inconclusive evaluations can count as unscored pairs. Partial
-reports can show verified changes alongside unmatched attempts and unknown
-coverage. Older reports can still show known attempt totals when they lack
-the question or grading identity needed to pair those attempts. Rerun the
-indicated baseline or current target with this Giraffe version to capture
-that evidence.
+Models can answer the same question differently from run to run. Giraffe runs
+an exact sign test on the questions lost and gained, and says when random
+variation could explain the split. To separate a real change from chance, ask
+each question several times or set temperature to 0.
 
-Expand either direction in the browser to see individual changes. Baseline
-evidence opens in the same request dialog once Giraffe verifies the request.
-Named baselines use the snapshot, even after the original run leaves History.
-Other comparisons use a uniquely identifiable saved run in History. The
-comparison remains readable when evidence is unavailable. Text output from
-`giraffe compare` shows up to 10 examples per target and direction.
-Use `--output-format json` for all available examples under `answer_changes`.
-Run summaries and CI show counts and coverage.
+Reports from older versions lack the identity needed for pairing. Giraffe
+names the run to repeat. Baseline evidence opens from the named snapshot, or
+from the matching run in History. `giraffe compare` lists up to 10 questions
+per target and direction. Use `--output-format json` for all of them under
+`answer_changes`.
 
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing

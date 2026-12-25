@@ -584,14 +584,8 @@ export function renderRequestTimings(record,baseline) {
       if(Number.isSafeInteger(count)&&count>=0)source.push(`${number(count)} ${label} ${count===1?'token':'tokens'}`);
     }
   }
-  // The wire has verified each timing row against its unique request and target.
-  let match;
-  if(duration!=null){
-    for(const target of baseline?.targets||[]){
-      match=target.request_timings?.find(item=>item.request_id===record.id);
-      if(match)break;
-    }
-  }
+  const target=baseline?.targets?.find(item=>item.target===record.target);
+  const match=duration!=null&&Array.isArray(target?.request_timings)&&target.request_timings.find(item=>item?.request_id===record.id);
   const hint=(description,measurement)=>[description,baseline&&`Baseline comparison · ${requestTimingChange(measurement)}`].filter(Boolean).join(' · ');
   return metric('Time to first answer',requestMilliseconds(record.first_output_ms),hint('First answer observed by the client',match?.first_output_ms))
     +metric('Server prefill time',requestMilliseconds(duration),hint(source.join(' · '),match?.prefill_ms));
@@ -823,7 +817,7 @@ export function createRunViewState() {
     // loadPerformance owns pending, again and sequence. resetPerformance invalidates that work.
     reportView:{id:null,tab:null,explicit:false,wasLive:false,terminalSwitch:false,performance:null,target:null,window:null,error:'',pending:false,again:false,sequence:0,lastFetch:0},announcedRuns:new Set(),
     performanceCharts:new Map(),performancePlotViews:new Map(),performanceChartWidths:new Map(),performanceResizeObserver:null,performancePlotScope:null,
-    pendingReportReveal:null,pendingComparisonFocus:null,answerChangePaging:null,requestEvidenceSequence:0,requestEvidenceFocus:null,requestEvidenceCache:new Map(),spotTipTarget:null,spotTipPosition:null};
+    pendingReportReveal:null,pendingComparisonFocus:null,answerChangePages:new Map(),requestEvidenceSequence:0,requestEvidenceFocus:null,requestEvidenceCache:new Map(),spotTipTarget:null,spotTipPosition:null};
 }
 export const mosaicPageSize=240;
 // Coat geometry for recent request counts; pure, so a small shared memo is safe.
@@ -1476,7 +1470,7 @@ function renderBaselineSummary(report,absolute) {
     ${status==='inconclusive'?`<p class="comparison-summary-reason">${escape(reason)}</p>`:''}
     <div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance||baseline?.acceptance?.current||absolute))}</strong></p><p>Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong></p></div>
     <div class="comparison-summary-reference">Reference: <strong>${escape(name)}</strong>${run} · ${timestamp?`<time datetime="${escape(when)}">${escape(timestamp)}</time>`:'Date not recorded'} ${infoHelp('comparison-summary-reference','Reference run','Saving a reference does not approve its acceptance result.')}</div>
-    ${summary?.answer_changes?.text?`<p class="comparison-summary-answer-changes">${link('answer-changes',summary.answer_changes.text)}</p>`:''}
+    ${summary?.answer_changes?`<p class="comparison-summary-answer-changes">${link('answer-changes',summary.answer_changes.headline)}</p>`:''}
     ${changes}<div class="comparison-summary-actions">${fallback||link('comparison','Open full comparison')}</div></section>`;
 }
 // A comparison scope names each part once, and the target only when the run has several (as the wire's row.scope does).
@@ -1494,95 +1488,52 @@ function baselineIdentity(baseline) {
   return `<strong>${escape(label)}</strong>${when?`<span>${date(when)}</span>`:''}<details class="baseline-identifier"><summary>Reference ID</summary><code>${escape(baseline.run_id || 'Not recorded')}</code></details>`;
 }
 const answerChangePageSize=25;
-const answerChangeDirections={correct_to_incorrect:['Correct','Incorrect'],incorrect_to_correct:['Incorrect','Correct']};
-function answerChangeReference(report) {
-  const baseline=report?.baseline;
-  return [baseline?.saved_baseline_id??source.detail?.baseline_id,baseline?.run_id,baseline?.source_started_at,baseline?.source_finished_at];
+const answerChangeDirections={correct_to_incorrect:'Correct → incorrect',incorrect_to_correct:'Incorrect → correct',mixed:'Mixed'};
+function answerChangeRow({question,attempt}) {
+  const lost=attempt.change==='correct_to_incorrect',labels=[...new Set([catalogTitle(attempt.check),attempt.label])];
+  const side=(correct,evidence)=>`<td><span class="status ${correct?'pass':'fail'}">${correct?'Correct':'Incorrect'}</span><small>${evidence}</small></td>`;
+  return `<tr><td><span class="mono">${escape(question.fixture_id)}</span><small>${number(question.baseline.correct)}/${number(question.baseline.total)} → ${number(question.current.correct)}/${number(question.current.total)} correct</small><small>${escape(labels.join(' · '))}</small>${attempt.representative?'<small>representative requests</small>':''}</td>${
+    side(lost,data.loadBaselineRequest?`<button type="button" class="text-button" data-baseline-request="${escape(attempt.baseline_id)}">Open baseline evidence</button>`:`<span class="mono">Baseline request ${escape(attempt.baseline_id)}</span>`)}${
+    side(!lost,`<button type="button" class="text-button" data-request="${escape(attempt.current_id)}">Current request ${escape(attempt.current_id)}</button>`)}</tr>`;
 }
-function answerChangePaging(report) {
-  const key=JSON.stringify([source.routeVersion,source.detail?.id,report.run_id,...answerChangeReference(report)]);
-  if(viewState.answerChangePaging?.key!==key)viewState.answerChangePaging={key,pages:new Map()};
-  return viewState.answerChangePaging;
+function renderAnswerChangePage(questions,listKey) {
+  const rows=questions.flatMap(question=>question.attempts.map(attempt=>({question,attempt})));
+  const page=viewState.answerChangePages.get(listKey)||0,start=page*answerChangePageSize,end=Math.min(start+answerChangePageSize,rows.length);
+  const step=(value,label,disabled)=>`<button type="button" class="button ghost" data-action="answer-change-page" data-answer-change-step="${value}"${disabled?' disabled':''}>${label}</button>`;
+  return `<div class="evidence-table answer-change-table"><table><thead><tr><th scope="col">Question</th><th scope="col">Baseline</th><th scope="col">Current</th></tr></thead><tbody>${rows.slice(start,end).map(answerChangeRow).join('')}</tbody></table></div>${rows.length>answerChangePageSize?`<div class="answer-change-pagination">
+    <span class="hint" aria-live="polite">${number(start+1)}–${number(end)} of ${number(rows.length)} changed attempts</span>
+    <div class="page-controls">${step(-1,'Previous',page===0)}${step(1,'Next',end===rows.length)}</div></div>`:''}`;
 }
-function answerChangeSide(outcome,evidence) {
-  return `<td><span class="status ${outcome==='Correct'?'pass':'fail'}">${outcome}</span>${evidence}</td>`;
-}
-function renderAnswerChangePage(report,records,target,direction,page) {
-  const items=target.answer_changes.changes[direction];
-  const [before,after]=answerChangeDirections[direction],start=page*answerChangePageSize;
-  const rows=items.slice(start,start+answerChangePageSize).map(({baseline_id,current_id,fixture_id,repeats,representative,phase_label,check})=>{
-    // The wire projection has already verified the request ID and its target.
-    const current=records.get(current_id);
-    const currentLabel=`Current request ${escape(current_id)}`;
-    const currentEvidence=current?`<button type="button" class="text-button" data-request="${escape(current_id)}">${currentLabel}</button>`:`<span class="mono">${currentLabel}</span>`;
-    const referenceEvidence=current&&data.loadBaselineRequest
-      ?`<small><button type="button" class="text-button" data-baseline-request="${escape(current_id)}">Open baseline evidence</button></small>`
-      :baseline_id?`<small class="mono">Baseline request ${escape(baseline_id)}</small>`
-      :'<small class="hint">Baseline request evidence unavailable</small>';
-    const phase=phase_label||(current?scenarioLabel(current,report):null);
-    const owner=check||(current?.check_ids?.length===1?current.check_ids[0]:null);
-    const labels=[...new Set([owner?catalogTitle(owner):null,phase].filter(Boolean))];
-    const repeatNote=[repeats>1?`repeated ×${number(repeats)}`:'',representative?'representative requests':''].filter(Boolean).join(' · ');
-    return `<tr><td><span class="mono">${escape(fixture_id||current?.fixture_id||'Question ID unavailable')}</span>${labels.length?`<small>${escape(labels.join(' · '))}</small>`:''}${repeatNote?`<small>${repeatNote}</small>`:''}</td>${answerChangeSide(before,referenceEvidence)}${answerChangeSide(after,`<small>${currentEvidence}</small>`)}</tr>`;
+function renderAnswerChangeTarget({target,answer_changes:changes},index,{heading,sectionPrefix,baseline}) {
+  const {counts,unmatched_reasons:reasons}=changes;
+  const lists=!changes.comparable?'':Object.entries(answerChangeDirections).map(([direction,title])=>{
+    if(!counts[direction])return direction==='mixed'?'':`<p>${title} (0)</p>`;
+    const listKey=JSON.stringify([source.detail?.id,baseline.run_id,sectionPrefix,index,direction]);
+    return `<details class="comparison-support answer-change-list" data-live-key="${escape(listKey)}" data-answer-target="${index}" data-answer-direction="${direction}"><summary>${title} (${number(counts[direction])})</summary><div class="answer-change-page">${renderAnswerChangePage(changes.changes[direction],listKey)}</div></details>`;
   }).join('');
-  const end=Math.min(start+answerChangePageSize,items.length);
-  return `<div class="evidence-table answer-change-table"><table><thead><tr><th scope="col">Question</th><th scope="col">Baseline</th><th scope="col">Current</th></tr></thead><tbody>${rows}</tbody></table></div>${items.length>answerChangePageSize?`<div class="answer-change-pagination">
-    <span class="hint" aria-live="polite">${number(start+1)}–${number(end)} of ${number(items.length)} changes</span>
-    <div class="page-controls"><button type="button" class="button ghost" data-action="answer-change-page" data-answer-change-step="-1"${page===0?' disabled':''}>Previous</button>
-    <button type="button" class="button ghost" data-action="answer-change-page" data-answer-change-step="1"${end===items.length?' disabled':''}>Next</button></div></div>`:''}`;
-}
-function renderAnswerChangeCoverage(changes) {
-  const {coverage_text,candidate_text,coverage_rerun,unmatched_reasons}=changes;
-  const notes=[coverage_text,candidate_text,coverage_rerun];
-  return notes.filter(Boolean).map(text=>`<p class="hint">${escape(text)}</p>`).join('')+
-    (unmatched_reasons?.length?`<details class="comparison-support"><summary>Why observations went unmatched</summary><ul>${unmatched_reasons.map(({text})=>`<li>${escape(text)}</li>`).join('')}</ul></details>`:'');
+  return `<div class="answer-change-target">${heading?`<h4 class="comparison-group-heading hint">${escape(heading)}</h4>`:''}
+    <p>${changes.comparable?`Unchanged (${number(counts.unchanged)})`:'<strong>No comparable grades</strong>'}</p>
+    ${[changes.chance_text,changes.coverage_text,changes.candidate_text,changes.coverage_rerun].filter(Boolean).map(text=>`<p class="hint">${escape(text)}</p>`).join('')}
+    ${reasons.length?`<details class="comparison-support"><summary>Why attempts went unmatched</summary><ul>${reasons.map(text=>`<li>${escape(text)}</li>`).join('')}</ul></details>`:''}${lists}</div>`;
 }
 function renderAnswerChanges(report,sectionPrefix) {
   const baseline=report.baseline,targets=baseline.targets||[],baselineOnly=baseline.baseline_only_answer_changes||[];
-  const paging=answerChangePaging(report);
-  const details=targets.map((target,index)=>({target,index,changes:target.answer_changes})).filter(({changes})=>changes);
-  if(!details.length&&!baselineOnly.length)return '';
-  const records=new Map(report.requests.map(request=>[request.id,request]));
-  const id=`${sectionPrefix}-answer-changes`;
-  const {method,context_note}=details[0]?.changes||baselineOnly[0].answer_changes;
-  return `<section id="${id}" class="comparison-section comparison-answer-changes"><h3>Per-question changes ${infoHelp(id,'Per-question changes',method||'Requests asking the same question are paired across the two runs.')}</h3>${context_note?`<p class="hint">${escape(context_note)}</p>`:''}${details.map(({target,index,changes})=>{
-    const {counts}=changes;
-    const lists=Object.entries(answerChangeDirections).map(([direction,outcomes])=>{
-      const total=changes.changes?.[direction]?.length||0;
-      const missing=counts[direction]-total;
-      const title=`${outcomes[0]} → ${outcomes[1].toLowerCase()}`;
-      if(!total){
-        if(changes.no_comparable_grades)return '';
-        return `<p>${title} (${number(counts[direction])})${missing>0?' · Request evidence unavailable.':''}</p>`;
-      }
-      const listKey=`${sectionPrefix}:${index}:${direction}`;
-      const page=Math.min(paging.pages.get(listKey)||0,Math.ceil(total/answerChangePageSize)-1);
-      const detail=missing>0?`, ${number(missing)} without request evidence`:'';
-      return `<details class="comparison-support answer-change-list" data-live-key="${escape(paging.key)}:${listKey}" data-answer-change-list="${listKey}" data-answer-target="${index}" data-answer-direction="${direction}"><summary>${title} (${number(counts[direction])}${detail})</summary><div class="answer-change-page">${renderAnswerChangePage(report,records,target,direction,page)}</div></details>`;
-    }).join('');
-    return `<div class="answer-change-target">${targets.length+baselineOnly.length>1?`<h4 class="comparison-group-heading hint">${escape(target.target||target.name||'Target')}</h4>`:''}
-      ${changes.no_comparable_grades?'<p><strong>No comparable grades</strong></p>':`<p>Unchanged (${number(changes.unchanged_grades)})</p>`}
-      ${renderAnswerChangeCoverage(changes)}${lists}</div>`;
-  }).join('')}${baselineOnly.map(({target,answer_changes:changes})=>`<div class="answer-change-target">
-    <h4 class="comparison-group-heading hint">${escape(target)} · Baseline only</h4><p><strong>No comparable grades</strong></p>${renderAnswerChangeCoverage(changes)}
-    </div>`).join('')}</section>`;
+  const several=targets.length+baselineOnly.length>1,id=`${sectionPrefix}-answer-changes`;
+  const content=[...targets.map((target,index)=>target.answer_changes?renderAnswerChangeTarget(target,index,{heading:several&&target.target,sectionPrefix,baseline}):''),
+    ...baselineOnly.map(target=>renderAnswerChangeTarget(target,null,{heading:`${target.target} · Baseline only`,sectionPrefix,baseline}))].join('');
+  const method=[...targets,...baselineOnly].find(target=>target.answer_changes)?.answer_changes.method;
+  return content&&`<section id="${id}" class="comparison-section comparison-answer-changes"><h3>Per-question changes ${infoHelp(id,'Per-question changes',method)}</h3>${content}</section>`;
 }
 function changeAnswerChangePage(event) {
-  const button=event.target.closest('[data-answer-change-step]'),list=button?.closest('[data-answer-change-list]');
-  const report=source.detail?.report;
-  if(!list||button.hasAttribute('disabled')||!report?.baseline)return;
-  const {answerChangeList:listKey,answerTarget:index,answerDirection:direction}=list.dataset;
-  const paging=answerChangePaging(report);
-  if(list.getAttribute('data-live-key')!==`${paging.key}:${listKey}`)return;
-  const target=report.baseline.targets[index],items=target?.answer_changes?.changes?.[direction];
-  if(!items?.length)return;
-  const step=Number(button.dataset.answerChangeStep);
-  const page=Math.min(Math.max(0,(paging.pages.get(listKey)||0)+step),Math.ceil(items.length/answerChangePageSize)-1);
-  paging.pages.set(listKey,page);
-  const content=$('.answer-change-page',list),records=new Map(report.requests.map(request=>[request.id,request]));
-  env.patch(content,renderAnswerChangePage(report,records,target,direction,page));
-  const controls=$$('[data-answer-change-step]',content);
-  (controls.find(control=>!control.hasAttribute('disabled')&&control.dataset.answerChangeStep===String(step))||controls.find(control=>!control.hasAttribute('disabled')))?.focus({preventScroll:true});
+  const button=event.target.closest('[data-answer-change-step]'),list=button?.closest('.answer-change-list');
+  const {answerTarget,answerDirection}=list?.dataset||{};
+  const questions=source.detail?.report?.baseline?.targets?.[answerTarget]?.answer_changes?.changes[answerDirection];
+  if(!questions||button.hasAttribute('disabled'))return;
+  const listKey=list.getAttribute('data-live-key'),step=Number(button.dataset.answerChangeStep),content=$('.answer-change-page',list);
+  viewState.answerChangePages.set(listKey,(viewState.answerChangePages.get(listKey)||0)+step);
+  env.patch(content,renderAnswerChangePage(questions,listKey));
+  const controls=$$('[data-answer-change-step]',content).filter(control=>!control.hasAttribute('disabled'));
+  (controls.find(control=>control.dataset.answerChangeStep===String(step))||controls[0])?.focus({preventScroll:true});
 }
 const requestTimingExclusionLabels={
   request_work_differs:'No unique match for the same request',
@@ -2512,7 +2463,7 @@ async function openRequest(id,baselineTrigger) {
   }
   const compact=report?.requests?.find(x=>x.id===id);
   let r=compact;
-  if(!r&&!activeState(detail))return;
+  if(!r&&!baselineTrigger&&!activeState(detail))return;
   const dialog=$('#request-dialog');viewState.requestEvidenceFocus={id,element:baselineTrigger||env.document.activeElement};
   const sequence=++viewState.requestEvidenceSequence;
   let evidenceReport=report||{requests:detail.live_requests||[],manifest:{config:detail.config}};
@@ -2520,14 +2471,8 @@ async function openRequest(id,baselineTrigger) {
     dialog.innerHTML='<div class="dialog-head"><h2 id="request-title">Baseline request evidence</h2></div><div class="dialog-body"><p role="status">Loading baseline request evidence…</p></div><div class="dialog-footer"><button class="button" data-action="close-dialog">Close</button></div>';
     if(!dialog.open)dialog.showModal();
     try{
-      const direction=baselineTrigger.closest('[data-answer-direction]')?.dataset.answerDirection;
-      const reference=answerChangeReference(report);
-      const result=await data.loadBaselineRequest(id,[...reference,direction]);
+      const result=await data.loadBaselineRequest(id);
       if(sequence!==viewState.requestEvidenceSequence||!dialog.open)return;
-      if(JSON.stringify(answerChangeReference(source.detail?.report))!==JSON.stringify(reference)){
-        $('[role=status]',dialog).textContent='Baseline request evidence is unavailable.';
-        return;
-      }
       r=result.record;
       evidenceReport={requests:[r],manifest:{config:{retention:result.retention}}};
     }catch{
@@ -2557,7 +2502,7 @@ async function openRequest(id,baselineTrigger) {
     }
   }
   if(!r)return;
-  const retention=reportConfig(evidenceReport).retention || (baselineTrigger?'not recorded':'failures'),exact=storedAnswerDiff(r);
+  const retention=reportConfig(evidenceReport).retention || 'failures',exact=storedAnswerDiff(r);
   const condition=conditionInfo(r,evidenceReport,!baselineTrigger);
   // Render a full record only after the explicit inspection action; compact rows stay compact.
   dialog.innerHTML=`<div class="dialog-head"><div><div class="eyebrow">${baselineTrigger?'Baseline request evidence':'Request evidence'}</div><h2 id="request-title">${escape(condition.label)}</h2><p class="hint">${escape(condition.purpose)}</p></div><button class="button ghost" data-action="close-dialog" aria-label="Close request evidence">✕</button></div><div class="dialog-body">${renderRequestEvidenceContext(r,evidenceReport,conditionContext,!!baselineTrigger)}${renderRequestTermination(r)}<div class="statline"><span class="pill">${escape(r.target)}</span><span>Response: ${escape(r.status)}</span>${r.score===false?badge('fail','Incorrect answer'):r.score===true?badge('pass','Correct answer'):'<span class="dim">Answer unscored</span>'}</div>${isProbe(r)?'<div class="notice" style="margin-top:20px">This request is an intentional cancellation or deadline probe. Its transport status alone does not indicate a failed suite check.</div>':''}${optionalProbeRejection(r)?`<div class="notice" style="margin-top:20px">Unsupported optional capability: the endpoint rejected <code>${escape(optionalProbeRejection(r))}</code> (HTTP ${r.http_status}). This setup probe is not a serving failure${optionalProbeRejection(r)==='stream_options'?'.':'; per-token timing stays unavailable.'}</div>`:''}${r.error?`<div class="notice ${isProbe(r)||optionalProbeRejection(r)?'':'error'}${r.server_message?' server-error-detail':''}" style="margin-top:20px">${escape(r.error)}${r.server_message?`<br>Server message: ${escape(r.server_message)}`:''}</div>`:''}${r.score_message&&!exact&&!(r.score_message==='No semantic scorer.'&&requestEvaluation(r,evidenceReport)?.scorer==='none'&&!requestEvaluation(r,evidenceReport)?.tool_expectation)?`<p class="hint" style="margin-top:18px">${escape(r.score_message)}</p>`:''}${renderToolEvaluation(r)}${renderAnswerDiff(exact)}<div class="request-comparison"><section>${renderEvaluationEvidence(r,evidenceReport)}</section><section><h3>Actual answer <span class="hint">${number(r.output_chars)} recorded characters</span></h3><div class="body-output">${r.output?`<pre>${exact?markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{spans:exact.spans}):escape(r.output)}</pre>`:r.output_chars>0?`<p class="body-not-retained">Body not retained (retention: ${escape(retention)}). Measurements and scoring are preserved.</p>`:'<p class="body-not-retained">No answer text was recorded for this request.</p>'}</div>${renderLogprobEvidence(r)}${renderActualToolCalls(r)}</section></div>${renderResponseEvents(r)}${renderJudgement(r.judgement)}<details class="request-timing"><summary>Timing & transport details</summary><dl class="metrics-grid" style="margin-top:24px">${r.traffic_rate_rps!=null?metric('Arrival rate',`${number(r.traffic_rate_rps,2)} requests/s`,r.traffic_class || '')+metric('Local dispatch delay',ms(r.dispatch_lag_ms),'Measured from planned arrival; not server queue time'):''}${metric('Elapsed',ms(r.elapsed_ms))}${renderRequestTimings(r,evidenceReport.baseline)}${metric('Last answer',ms(r.last_output_ms))}${metric('First reasoning',ms(r.first_reasoning_ms))}${metric('Longest stream gap',ms(r.max_stream_gap_ms))}${metric('Input / output tokens',`${r.load_point&&r.input_tokens==null?'not reported':number(r.input_tokens)} / ${r.load_point&&r.output_tokens==null?'not reported':number(r.output_tokens)}`,'Server-reported usage')}${metric('HTTP / finish reason',`${r.http_status ?? '—'} / ${r.finish_reason || '—'}`)}</dl></details><details class="request-reasoning"><summary>Reasoning output</summary><div class="body-output">${r.reasoning?`<pre>${escape(r.reasoning)}</pre>`:`<p class="body-not-retained">${retention==='all'?'No reasoning text was recorded.':'No reasoning body retained. This does not establish whether the model reasoned.'}</p>`}</div></details><p class="hint" style="margin-top:18px">${r.valid?'Valid non-empty completion':'Completion not validated'} · ${r.stream?'Streaming':'Non-streaming'} · ${r.stream_terminated?'Stream termination observed':'Stream termination not recorded'}</p></div><div class="dialog-footer"><button class="button" data-action="close-dialog">${$('#test-dialog')?.open?'Back to test details':'Close'}</button></div>`;

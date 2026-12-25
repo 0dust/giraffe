@@ -3400,6 +3400,25 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(404, "Unknown request")
         return run_wire.public_request_record(record)
 
+    @app.get("/api/runs/{identifier}/baseline-requests/{request_id}")
+    def baseline_request_evidence(identifier: str, request_id: str):
+        directory = _directory(root, identifier)
+        comparison = _report(directory / "report.json").baseline
+        if comparison is None:
+            raise HTTPException(404, "This run has no baseline")
+        if snapshot_id := comparison.get("saved_baseline_id") or metadata(directory).get("baseline_id"):
+            sources = [_directory(baseline_root, snapshot_id)]
+        else:
+            sources = [_directory(root, row["id"]) for row in list_runs_saved({})["runs"]
+                       if row.get("run_id") == comparison["run_id"]]
+        if len(sources) == 1:
+            baseline = _report(sources[0] / "report.json")
+            record = next((record for record in baseline.requests if record.id == request_id), None)
+            if record is not None and baseline.run_id == comparison["run_id"]:
+                return {"record": run_wire.public_request_record(record),
+                        "retention": baseline.manifest.get("config", {}).get("retention")}
+        raise HTTPException(404, "Baseline request evidence is unavailable")
+
     @app.get("/api/runs/{identifier}/conditions/{condition_id}/requests")
     async def condition_requests(identifier: str, condition_id: str, status: str | None = None,
                                  page: int = Query(1, ge=1), page_size: int = Query(10, ge=1, le=50),

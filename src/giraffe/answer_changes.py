@@ -298,24 +298,6 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
     }, bounded=False)
 
 
-def total_answer_changes(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Add up the targets for the comparison summary."""
-    if not entries:
-        return None
-
-    def add(name: str) -> dict[str, int]:
-        return {key: sum(entry[name][key] for entry in entries) for key in entries[0][name] if key != "reasons"}
-
-    return {
-        **{name: add(name) for name in ("counts", "attempts", "scorable")},
-        "coverage": {side: "known" if all(entry["coverage"][side] == "known" for entry in entries) else "unavailable"
-                     for side in SIDES},
-        "unmatched": {**add("unmatched"), "reasons": {
-            reason: {side: sum(entry["unmatched"]["reasons"][reason][side] for entry in entries) for side in SIDES}
-            for reason in REASONS}},
-    }
-
-
 def _count(number: int, noun: str) -> str:
     return f"{number:,} {noun}{'' if number == 1 else 's'}"
 
@@ -369,3 +351,30 @@ def describe_answer_changes(changes: dict[str, Any]) -> dict[str, Any]:
                               for reason, sides in reasons.items() if any(sides.values())],
         "method": METHOD,
     }
+
+
+def answer_change_targets(baseline: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every compared target, then targets that only the baseline measured."""
+    return [
+        {"target": sanitize(entry["target"], bounded=False), "baseline_only": key != "targets",
+         "answer_changes": describe_answer_changes(entry["answer_changes"])}
+        for key in ("targets", "baseline_only_answer_changes") for entry in baseline.get(key, ())
+        if "answer_changes" in entry
+    ]
+
+
+def total_answer_changes(baseline: dict[str, Any]) -> dict[str, Any] | None:
+    """Add up the targets for the comparison summary."""
+    entries = [target["answer_changes"] for target in answer_change_targets(baseline)]
+    if not entries:
+        return None
+
+    def add(rows: list[dict[str, Any]]) -> dict[str, Any]:
+        return {key: add([row[key] for row in rows]) if isinstance(value, dict) else sum(row[key] for row in rows)
+                for key, value in rows[0].items()}
+
+    return describe_answer_changes({
+        **{name: add([entry[name] for entry in entries]) for name in ("counts", "attempts", "scorable", "unmatched")},
+        "coverage": {side: "known" if all(entry["coverage"][side] == "known" for entry in entries) else "unavailable"
+                     for side in SIDES},
+    })

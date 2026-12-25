@@ -4337,13 +4337,10 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             break
     shown = len(selected) + sum(row.get("other_scopes", 0) for row in selected)
     result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
-    from .answer_changes import describe_answer_changes, total_answer_changes
+    from .answer_changes import total_answer_changes
 
-    if changes := total_answer_changes([
-        entry["answer_changes"] for key in ("targets", "baseline_only_answer_changes")
-        for entry in baseline.get(key, ()) if entry.get("answer_changes")
-    ]):
-        result["answer_changes"] = describe_answer_changes(changes)
+    if changes := total_answer_changes(baseline):
+        result["answer_changes"] = changes
     return result
 
 
@@ -4553,6 +4550,7 @@ def write_comparison_report(report: RunReport, directory: Path, *, max_run_stora
     Baseline snapshots may share the original inode. Atomic replacement preserves
     those snapshots, and a comparison never discards existing request evidence.
     """
+    report = report.model_copy(update={"baseline": sanitize(report.baseline, bounded=False)})
     if max_run_storage and _json_size(report) > max_run_storage:
         raise OSError(errno.ENOSPC, "Comparison exceeds the per-run storage limit")
     directory = Path(directory)
