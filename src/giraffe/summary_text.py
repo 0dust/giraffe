@@ -105,8 +105,8 @@ def _load_figures(group: dict) -> list[str]:
     return [
         "response time unknown (no valid responses)" if times == [None, None]
         else " / ".join("unknown" if value is None else number(value) for value in times) + " ms",
-        "req/s unknown" if requests is None else f"{number(requests, 2)} req/s",
-        "tok/s unknown (answer token counts incomplete)" if tokens is None else f"{number(tokens, 2)} tok/s",
+        "req/s unknown" if requests is None else f"{_rate(requests)} req/s",
+        "tok/s unknown (answer token counts incomplete)" if tokens is None else f"{_rate(tokens)} tok/s",
         _valid_count(group),
     ]
 
@@ -480,9 +480,13 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _rate(value: float) -> str:
+    """Two decimals, or three significant digits where those would show a measured rate as zero."""
+    return f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
+
+
 def _prefill_rate(value: float) -> str:
-    rendered = f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
-    return f"{rendered} tok/s"
+    return f"{_rate(value)} tok/s"
 
 
 def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:

@@ -321,6 +321,9 @@ def test_level_rows_show_each_verdict_with_its_figures_and_reason(monkeypatch):
     ({"aggregate_output_tokens_per_second": None},
      "61 / 1,288 ms · 12.35 req/s · tok/s unknown (answer token counts incomplete) · 9 valid"),
     ({"completed_requests_per_second": None}, "61 / 1,288 ms · req/s unknown · 98.7 tok/s · 9 valid"),
+    # One answer in five minutes is slow, not zero.
+    ({"completed_requests_per_second": 1 / 300, "aggregate_output_tokens_per_second": 2 / 300},
+     "61 / 1,288 ms · 0.00333 req/s · 0.00667 tok/s · 9 valid"),
     ({"first_answer_p95_ms": None}, "unknown / 1,288 ms · 12.35 req/s · 98.7 tok/s · 9 valid"),
     ({"first_answer_p95_ms": None, "completion_p95_ms": None, "valid": 0},
      "response time unknown (no valid responses) · 12.35 req/s · 98.7 tok/s · 0 of 9 valid"),
