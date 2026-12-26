@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from functools import cache
 from typing import Literal
@@ -71,11 +71,18 @@ def tool_cases(config: RunConfig) -> list[ToolCase]:
     return cases
 
 
-def tool_schedule(config: RunConfig) -> Iterator[ToolCase]:
-    """Attempts in send order: rounds over every case, so a stopped run covers each case before repeating one."""
+def tool_schedule(config: RunConfig, given_up: Collection[str] = ()) -> Iterator[ToolCase]:
+    """Attempts in send order: rounds over every case, so a stopped run covers each case before repeating one.
+
+    Cases whose scenario the caller adds to ``given_up`` are left out of later rounds.
+    """
     cases = tool_cases(config)
+    pending = [case for case in cases if case.kind != "forced"]
     for _ in range(config.effective_check("tools")["samples"]):
-        yield from (case for case in cases if case.kind != "forced")
+        yield from pending
+        pending = [case for case in pending if case.scenario not in given_up]
+        if not pending:
+            break
     yield from (case for case in cases if case.kind == "forced")
 
 

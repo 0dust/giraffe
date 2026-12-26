@@ -182,7 +182,7 @@ def test_workload_timing_uses_core_generator_qualification(lag, warm_first, corr
     ]
     run = SimpleNamespace(config=settings, records=records, max_lag_ms=lag, pack_specs=[],
                           observations={"local": {"restart": None}},
-                          unfinished={"local": set()})
+                          unfinished={"local": set()}, reason=None, remaining=lambda target: None)
     outcome = _checks(run, settings.targets[0])
     assert next(c for c in outcome if c.id == "prefix").status == expected
 

@@ -16,7 +16,7 @@ from giraffe.reporting import write_report
 from giraffe.runner import run_suite
 from giraffe.summary_model import build_run_summary
 from giraffe.summary_text import extra_section
-from giraffe.tool_checks import default_tool_fixture
+from giraffe.tool_checks import default_tool_fixture, tool_schedule
 from tests.evidence_helpers import workload_records
 from tests.fake_endpoint import _Scenario
 from tests.sim_endpoint import SimEndpoint
@@ -172,6 +172,44 @@ def test_request_budget_leaves_attempts_unfinished_and_names_the_budget(monkeypa
     assert check.reasons[0].params["minimum"] >= 12
     assert "Request budget reached" in check.summary and "tool parser" not in check.summary
     assert condition(report, "tools_auto_complete")["reason"] == "request budget reached"
+
+
+def test_target_that_uses_up_its_share_is_told_to_raise_the_budget(monkeypatch):
+    """The other target gives up early, so the run as a whole never reaches its request budget."""
+    async def body():
+        with ScriptedEndpoint(lambda payload, n: "healthy") as good, \
+                ScriptedEndpoint(lambda payload, n: "http_error") as broken:
+            return await run_suite(config(good, broken, max_requests=20))
+
+    report = run_virtual(monkeypatch, body())
+    check = tools_check(report)
+    assert report.abort_reason is None
+    assert [len([r for r in report.requests if r.target == name]) for name in ("local", "local1")] == [10, 2]
+    assert (check.status, check.reasons[0].code) == ("inconclusive", "budget_limited")
+    assert "Request budget reached" in check.summary and "tool parser" not in check.summary
+
+
+@pytest.mark.parametrize("samples", [1, 3])
+def test_cases_named_into_one_condition_add_up_their_plans(monkeypatch, samples):
+    single = default_tool_fixture().model_dump() | {"fixture_id": "weather"}
+    conversation = conversation_fixture() | {"fixture_id": "weather_auto"}
+    report, endpoint = execute(monkeypatch, lambda payload, n: "conversation_success", stream=False, samples=samples,
+                               tool_checks={"fixtures": [single], "conversations": [conversation]})
+    assert condition(report, "tools_weather_auto_complete")["planned"] == len(endpoint.tool_requests) == 3 * samples
+
+
+def test_schedule_drops_a_case_once_it_is_given_up():
+    settings = RunConfig.model_validate({
+        "targets": [{"name": "local", "url": "http://localhost:1", "model": "fake"}], "checks": ["tools"],
+        "samples": 4, "forced_tool_diagnostic": True})
+    given_up = set()
+    sent = []
+    for case in tool_schedule(settings, given_up):
+        sent.append(case.scenario)
+        if len(sent) in (1, 4):
+            given_up.add(case.scenario)
+    assert sent == ["tools_auto_complete", "tools_auto_stream", "tools_auto_stream", "tools_auto_stream",
+                    "tools_forced_complete", "tools_forced_stream"]
 
 
 def test_budget_that_only_cuts_the_forced_diagnostic_names_the_budget(monkeypatch):

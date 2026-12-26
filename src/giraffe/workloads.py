@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import random
 import uuid
+from collections import Counter
 from functools import partial
 
 from giraffe import clock, reason_codes as rc, states
 from giraffe.check_catalog import CHECK_CATALOG
+from giraffe.conditions import condition_for
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import refill, sample_count
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
@@ -546,14 +548,15 @@ async def tools(run, target, client):
 
     config = _check_config(run.config, "tools")
     cases = tool_cases(config)
+    planned = Counter()  # A conversation and a fixture can be named so that they share one condition.
     for case in cases:
-        run.plan_condition(target.name, case.scenario, planned=case.planned,
+        condition_id = condition_for(case.scenario)["id"]
+        planned[condition_id] += case.planned
+        run.plan_condition(target.name, case.scenario, planned=planned[condition_id],
                            planned_kind="upper_bound" if case.kind == "conversation" else "exact")
     answered, given_up = set(), set()
     try:
-        for case in tool_schedule(config):
-            if case.scenario in given_up:
-                continue
+        for case in tool_schedule(config, given_up):
             if not run.allowed(target.name):
                 run.unfinished[target.name].add("tools")
                 return

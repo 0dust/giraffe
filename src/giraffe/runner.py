@@ -1701,6 +1701,9 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
     budget = getattr(run, "verdict_budget_guidance", None) or _budget_guidance(run.config)
     disconnected = connection_summary(all_records, target.url)
     stop_kind = states.STOP_REASON_KIND.get(getattr(run, "reason", None))
+    if run.reason is None and run.remaining(target.name) == 0:
+        # A target can use up its own share of the request budget while the run still has some left.
+        stop_kind = states.STOP_KIND_REQUEST_BUDGET
     for check in checks:
         prefix = ""
         copy_note = ""
