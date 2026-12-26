@@ -19,7 +19,7 @@ LOST, GAINED, MIXED = CHANGED = ("correct_to_incorrect", "incorrect_to_correct",
 DIRECTIONS = (*CHANGED, "unchanged", "unscored", "not_fully_compared")
 SIDES = ("baseline", "current")
 REASONS = {
-    "only_in_one_run": "No reliable match",
+    "only_in_one_run": "No matching attempt in the other run",
     "question_changed": "Question or answer key changed",
     "repeated_unpaired": "Repeats could not be aligned",
     "extra_repeats": "Extra observations of a matched question",
@@ -343,7 +343,7 @@ def describe_answer_changes(changes: dict[str, Any]) -> dict[str, Any]:
     """Add the wording shared by the terminal, CI, browser and portable report."""
     counts, attempts, unmatched, coverage = (changes[key] for key in ("counts", "attempts", "unmatched", "coverage"))
     comparable = attempts["paired"] > attempts["unscored"]
-    headline = "No comparable grades"
+    headline = "Answer changes · No comparable grades"
     if comparable:
         headline = (f"Answer changes · {_count(counts[LOST], 'question')} correct → incorrect, "
                     f"{counts[GAINED]:,} incorrect → correct, {counts['unchanged']:,} unchanged"
@@ -359,7 +359,8 @@ def describe_answer_changes(changes: dict[str, Any]) -> dict[str, Any]:
                          f"{attempts['unscored']:,} unscored",
         "candidate_text": " · ".join(
             f"{side.capitalize()} coverage unavailable" if side in unknown else
-            f"{side.capitalize()} {_count(changes['scorable'][side], 'answer attempt')}" for side in SIDES),
+            f"{side.capitalize()} {_count(changes['scorable'][side], 'answer attempt')}"
+            for side in SIDES) if unknown else "",
         "coverage_rerun": " ".join(filter(None, (
             _rerun([side for side in SIDES if reasons["missing_identity"][side]], "question and grading identity"),
             _rerun(unknown, "answer-attempt coverage")))),

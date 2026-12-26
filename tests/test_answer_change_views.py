@@ -22,6 +22,8 @@ from tests.test_report_export import node
 from tests.test_ux_results import run_render_checks
 from tests.test_web import browser
 
+CONDITION = {"id": "pack_loaded", "check": "correctness", "label": "Loaded pass", "purpose": "Answer under load.",
+             "parameters": {"concurrency": 4, "same_prompt": False}}
 PRIVATE = ("Private", "question_version", "response_constraints_sha256", "answer_checked", "answer_occurrence")
 
 
@@ -46,7 +48,7 @@ def test_compare_prints_and_exports_the_changed_questions(tmp_path, capsys):
     assert "Answer changes · 1 question correct → incorrect, 1 incorrect → correct, 0 unchanged, 1 mixed" in text
     assert "Too few changed questions to rule out random variation." in text
     assert "6 paired attempts · 0 unmatched (baseline 0, current 0) · 0 unscored" in text
-    assert "Baseline 6 answer attempts · Current 6 answer attempts" in text
+    assert "answer attempts" not in text
     assert "correct → incorrect · question-1 · 2/2 → 0/2 correct · " in text
     assert "baseline baseline-1-0 → current current-1-0" in text
     assert "Private" not in text
@@ -72,7 +74,7 @@ def test_every_view_names_the_older_run_to_repeat(tmp_path, capsys, older):
     paths = {side: write_report(report, tmp_path / side) for side, report in reports.items()}
     guidance = f"Rerun the {older} target with this Giraffe version to record question and grading identity."
     _, text = cli(capsys, "compare", paths["current"], "--baseline", paths["baseline"])
-    assert "No comparable grades" in text and guidance in " ".join(text.split())
+    assert "Answer changes · No comparable grades" in text and guidance in " ".join(text.split())
     wire = api_report(compare_baseline(reports["current"], reports["baseline"]))
     for changes in (wire["baseline"]["targets"][0]["answer_changes"], wire["comparison_summary"]["answer_changes"]):
         assert changes["coverage_rerun"] == guidance and changes["comparable"] is False
@@ -130,7 +132,8 @@ def test_a_target_only_in_the_baseline_adds_coverage_without_a_verdict(tmp_path,
 
     paths = [write_report(report, tmp_path / report.run_id) for report in (current, baseline)]
     _, text = cli(capsys, "compare", paths[0], "--baseline", paths[1])
-    assert "removed · Baseline only · No comparable grades" in text
+    assert "No matching attempt in the other run · baseline 3, current 0" in text
+    assert "removed · Baseline only · Answer changes · No comparable grades" in text
 
 
 @pytest.mark.parametrize("web_save", [False, True])
@@ -180,7 +183,10 @@ def test_public_payloads_hide_identity_and_sanitize_names(tmp_path, capsys, web_
 @pytest.mark.parametrize("source", ["history", "snapshot", "launch-metadata"])
 async def test_baseline_evidence_comes_only_from_the_compared_run(tmp_path, source):
     current, baseline = five_of_six("current", 1), five_of_six("source", 0)
-    baseline.requests[1].id = "archived request:25"
+    baseline.requests[1].id, baseline.requests[1].condition_id = "archived request:25", CONDITION["id"]
+    rows = [{"target": "local", "condition": condition, "planned": 12, "started": 12, "reason": "Private reason"}
+            for condition in (CONDITION, {**CONDITION, "id": "other"})]
+    baseline.observations["targets"] = {"local": {"conditions": rows}, "other": {"conditions": rows}}
     original = write_report(baseline, tmp_path / "original")
     comparison = compare_baseline(current, baseline)
     named = source != "history"
@@ -197,6 +203,7 @@ async def test_baseline_evidence_comes_only_from_the_compared_run(tmp_path, sour
         result = (await fetch("archived request:25")).json()
         assert result["record"]["id"] == "archived request:25" and result["record"]["score"] is True
         assert result["retention"] == "none"
+        assert result["conditions"] == [{"condition": CONDITION, "planned": 12, "started": 12}]
         assert not any(name in result["record"] for name in PRIVATE)
         assert (await fetch("unknown")).status_code == 404
         assert (await fetch("current-1-0")).status_code == 404
@@ -315,12 +322,14 @@ const rows=list=>list.querySelectorAll('tbody tr');
 const control=(list,step)=>list.querySelector('[data-answer-change-step="'+step+'"]');
 lost.open=gained.open=true;
 assert(control(lost,-1).hasAttribute('disabled'));
-const first=rows(lost)[0].textContent;
+const first=rows(lost)[0].textContent,revealed=[];
+for(const list of [lost,gained])list.querySelector('summary').scrollIntoView=options=>revealed.push([list,options.block]);
 await click(control(lost,1));
 assert.equal(rows(lost).length,25);assert.notEqual(rows(lost)[0].textContent,first);
 assert.equal(lost.querySelector('[aria-live="polite"]').textContent,'26–50 of 60 changed attempts');
 await click(control(gained,1));
 assert.equal(rows(gained).length,1);
+assert.deepEqual(revealed,[[lost,'nearest'],[gained,'nearest']]);
 assert(control(gained,1).hasAttribute('disabled'));
 assert.equal(document.activeElement,control(gained,-1));
 assert.equal(lost.querySelector('[aria-live="polite"]').textContent,'26–50 of 60 changed attempts');
@@ -335,14 +344,17 @@ await click(control(lost,-1));assert.equal(rows(lost)[0].textContent,first);
 def test_browser_opens_each_side_and_returns_to_the_same_row(dismiss):
     wire = comparison(["1"] * 26, ["0"] * 26)
     records = {side: public_request_record(answer(side, 0, side == "old")) for side in ("old", "new")}
-    run_render_checks("const value=" + json.dumps(wire) + ",records=" + json.dumps(records) + r""";
+    records["old"]["condition_id"] = CONDITION["id"]
+    conditions = [{"condition": CONDITION, "planned": 12, "started": 12}]
+    run_render_checks("const value=" + json.dumps(wire) + ",records=" + json.dumps(records)
+                      + ",conditions=" + json.dumps(conditions) + r""";
 (async()=>{
 value.requests_compact=true;
 detail(value);
 const calls=[];let available=true;
 api=async path=>{
   const [kind,id]=path.split('/').slice(-2);calls.push(kind);
-  if(kind==='baseline-requests'&&available)return {record:{...records.old,id,output:'Historical good answer'},retention:'all'};
+  if(kind==='baseline-requests'&&available)return {record:{...records.old,id,output:'Historical good answer'},conditions,retention:'all'};
   if(kind==='requests')return {...records.new,id,output:'Current bad answer'};
   throw Error('unexpected detail');
 };
@@ -359,6 +371,8 @@ await click(button);
 assert(dialog.open);
 assert.match(dialog.textContent,/Baseline request evidence/);
 assert.match(dialog.textContent,/Historical good answer/);
+assert.match(dialog.textContent,/Loaded pass.*4 at once/s);
+assert.doesNotMatch(dialog.textContent,/legacy/);
 assert.doesNotMatch(dialog.textContent,/Current bad answer/);
 assert.deepEqual(calls,['requests','baseline-requests']);
 if(DISMISS==='escape')listeners.cancel({target:dialog,preventDefault(){}});

@@ -3416,7 +3416,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             baseline = _report(_directory(root, matches[0]) / "report.json") if len(matches) == 1 else None
         record = next((record for record in baseline.requests if record.id == request_id), None) if baseline else None
         if record is not None:
+            observed = (baseline.observations.get("targets") or {}).get(record.target) or {}
             return {"record": run_wire.public_request_record(record),
+                    "conditions": [{key: row.get(key) for key in ("condition", "planned", "started")}
+                                   for row in observed.get("conditions") or ()
+                                   if row["condition"]["id"] == record.condition_id],
                     "retention": baseline.manifest.get("config", {}).get("retention")}
         raise HTTPException(404, "Baseline request evidence is unavailable")
 

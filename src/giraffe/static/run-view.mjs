@@ -1505,7 +1505,7 @@ function answerChangeRow({question,attempt}) {
   const side=(correct,evidence)=>`<td><span class="status ${correct?'pass':'fail'}">${correct?'Correct':'Incorrect'}</span><small>${evidence}</small></td>`;
   return `<tr><td><span class="mono">${escape(question.fixture_id)}</span><small>${number(question.baseline.correct)}/${number(question.baseline.total)} → ${number(question.current.correct)}/${number(question.current.total)} correct</small><small>${escape(labels.join(' · '))}</small>${attempt.representative?'<small>representative requests</small>':''}</td>${
     side(lost,data.loadBaselineRequest?`<button type="button" class="text-button" data-baseline-request="${escape(attempt.baseline_id)}">Open baseline evidence</button>`:`<span class="mono">Baseline request ${escape(attempt.baseline_id)}</span>`)}${
-    side(!lost,`<button type="button" class="text-button" data-request="${escape(attempt.current_id)}">Current request ${escape(attempt.current_id)}</button>`)}</tr>`;
+    side(!lost,`<button type="button" class="text-button" data-request="${escape(attempt.current_id)}">Open current evidence</button>`)}</tr>`;
 }
 function renderAnswerChangePage(questions,listKey) {
   const rows=questions.flatMap(question=>question.attempts.map(attempt=>({question,attempt})));
@@ -1545,6 +1545,8 @@ function changeAnswerChangePage(event) {
   env.patch(content,renderAnswerChangePage(questions,listKey));
   const controls=$$('[data-answer-change-step]',content).filter(control=>!control.hasAttribute('disabled'));
   (controls.find(control=>control.dataset.answerChangeStep===String(step))||controls[0])?.focus({preventScroll:true});
+  // A shorter page can leave the reader below the list.
+  $('summary',list).scrollIntoView?.({block:'nearest'});
 }
 const requestTimingExclusionLabels={
   request_work_differs:'No unique match for the same request',
@@ -2486,7 +2488,7 @@ async function openRequest(id,baselineTrigger) {
       const result=await data.loadBaselineRequest(id);
       if(sequence!==viewState.requestEvidenceSequence||!dialog.open)return;
       r=result.record;
-      evidenceReport={requests:[r],manifest:{config:{retention:result.retention}}};
+      evidenceReport={requests:[r],manifest:{config:{retention:result.retention}},observations:{targets:{[r.target]:{conditions:result.conditions}}}};
     }catch{
       if(sequence!==viewState.requestEvidenceSequence||!dialog.open)return;
       $('[role=status]',dialog).textContent='Baseline request evidence is unavailable.';
