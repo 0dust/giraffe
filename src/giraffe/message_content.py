@@ -10,7 +10,7 @@ import base64
 import binascii
 import hashlib
 import re
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable
 from typing import Any
 
 from pydantic import BaseModel
@@ -116,14 +116,48 @@ def images_omitted(content: Any) -> bool:
         part["type"] == "image_url" and _OMITTED.fullmatch(part["image_url"]["url"]) for part in content)
 
 
-def image_data(messages: Iterable[dict[str, Any]]) -> list[str]:
-    """The base64 data of every different image in these messages."""
-    return list(dict.fromkeys(part["image_url"]["url"].partition(",")[2] for message in messages
-                              if image_count(message.get("content"))
-                              for part in message["content"] if part["type"] == "image_url"))
+class ImageData:
+    """The base64 data of the images a run sends, prepared for looking up text in it.
+
+    Every response is searched while other requests are being timed, so a lookup must not read all images.
+    A bitmap of their 8-character pieces rules out over 99% of other text, such as hashes and paths. It takes at
+    most as much memory as the images."""
+
+    def __init__(self, images: list[str]):
+        self._images = images
+        pieces = sum(len(image) // 8 for image in images)
+        self._mask = (1 << (32 * pieces).bit_length()) - 1  # 32 to 64 bits for each piece, of which 3 are set.
+        self._bitmap = bytearray((self._mask >> 3) + 1)
+        for image in images:
+            for start in range(0, len(image) - 7, 8):
+                for bit in self._bits(image[start:start + 8]):
+                    self._bitmap[bit >> 3] |= 1 << (bit & 7)
+
+    def __bool__(self) -> bool:
+        return bool(self._images)
+
+    def _bits(self, piece: str) -> tuple[int, int, int]:
+        value = hash(piece)
+        return value & self._mask, value >> 20 & self._mask, value >> 40 & self._mask
+
+    def _may_contain(self, piece: str) -> bool:
+        return all(self._bitmap[bit >> 3] >> (bit & 7) & 1 for bit in self._bits(piece))
+
+    def contains(self, text: str) -> bool:
+        # Any 15 characters of an image hold one of its pieces whole, at one of 8 positions.
+        if len(text) >= 15 and not any(self._may_contain(text[start:start + 8]) for start in range(8)):
+            return False
+        return any(text in image for image in self._images)
 
 
-def without_quoted_images(value: Any, images: Collection[str]) -> Any:
+def image_data(messages: Iterable[dict[str, Any]]) -> ImageData:
+    """The data of every different image in these messages."""
+    return ImageData(list(dict.fromkeys(
+        part["image_url"]["url"].partition(",")[2] for message in messages if image_count(message.get("content"))
+        for part in message["content"] if part["type"] == "image_url")))
+
+
+def without_quoted_images(value: Any, images: ImageData | None) -> Any:
     """Text or JSON a server returned, without data it quoted from these images. The rest is unchanged."""
     if not images or value is None or isinstance(value, (int, float)):
         return value
@@ -143,6 +177,6 @@ def without_quoted_images(value: Any, images: Collection[str]) -> Any:
         data = _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", match[0])).rstrip("=")
         # The middle identifies the image even if the quote is cut or touches other text.
         middle = data[max(0, len(data) // 2 - 10):len(data) // 2 + 10]
-        return IMAGE_DATA_OMITTED if any(middle in image for image in images) else match[0]
+        return IMAGE_DATA_OMITTED if images.contains(middle) else match[0]
 
     return _QUOTED_DATA.sub(replace, value)

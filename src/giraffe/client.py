@@ -20,7 +20,7 @@ import ssl
 import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Collection, Iterable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
 from urllib.parse import quote, urlsplit
 import unicodedata
 
@@ -34,7 +34,7 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.message_content import IMAGE_DATA_OMITTED, without_quoted_images
+from giraffe.message_content import IMAGE_DATA_OMITTED, ImageData, without_quoted_images
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
@@ -260,7 +260,7 @@ def _redact_credential_echoes(message: str, secrets: Iterable[str]) -> str | Non
 
 
 def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = (),
-                         images: Collection[str] = ()) -> str | None:
+                         images: ImageData | None = None) -> str | None:
     """A one-line excerpt of a non-2xx response's own error message, or None.
 
     Credentials and data quoted from these images are redacted."""
@@ -672,8 +672,8 @@ class LLMClient:
             max_connections = min(required["per_target_peak"], pool)
         self.max_connections = max_connections
         self.logprob_budget = LogprobBudget()
-        # The data of every image the run sends, to remove from server errors.
-        self.images: Collection[str] = ()
+        # Of every image the run sends, to remove from server errors.
+        self.images: ImageData | None = None
         self._client: httpx.AsyncClient | HTTPClientPool | None = None
         self._tls_context = _tls_context
         self._stream_drains: set[asyncio.Task[None]] = set()

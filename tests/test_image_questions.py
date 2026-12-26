@@ -15,10 +15,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
+from giraffe import request_engine
 from giraffe.cli import main
 from giraffe.client import server_error_message
 from giraffe.fixtures import load_custom_fixtures, remove_quoted_images, score_response
-from giraffe.message_content import image_data, without_images, without_quoted_images
+from giraffe.message_content import ImageData, image_data, without_images, without_quoted_images
 from giraffe.models import ConfigDraft, RequestPackCase, RequestRecord, RunConfig, SavedConfig
 from giraffe.cli_parser import load_report
 from giraffe.request_pack import pack_identity, pack_preview, pack_specs
@@ -317,7 +318,7 @@ def test_a_completion_reason_that_quotes_the_image_is_saved_without_it(tmp_path,
 @pytest.mark.realtime(reason="sends real loopback requests")
 @pytest.mark.parametrize("failing", ["scoring", "removal"])
 def test_an_internal_error_does_not_save_the_image(tmp_path, monkeypatch, failing):
-    from giraffe import request_engine, runner
+    from giraffe import runner
 
     def fail(*_):
         raise OverflowError("internal")
@@ -331,6 +332,53 @@ def test_an_internal_error_does_not_save_the_image(tmp_path, monkeypatch, failin
     assert [path.name for path in output.rglob("*") if path.is_file() and CANARY in path.read_text()] == []
     answers = [record.output for record in load_report(output).requests]
     assert answers == (["apple data:image/png;base64,[image data omitted]"] if failing == "scoring" else [])
+
+
+def count_searches(monkeypatch):
+    """The images read from start to end, which is what makes a lookup slow."""
+    searches = []
+
+    class CountedImage(str):
+        def __contains__(self, text):
+            searches.append(text)
+            return super().__contains__(text)
+
+    prepare = ImageData.__init__
+    monkeypatch.setattr(ImageData, "__init__", lambda self, images: prepare(self, [CountedImage(i) for i in images]))
+    return searches
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+def test_ordinary_responses_are_cleaned_without_reading_the_images(tmp_path, monkeypatch):
+    # Cleaning runs beside timed requests. Records also hold ids and hashes, which look like base64.
+    searches, cleaned = count_searches(monkeypatch), []
+    remove = request_engine.remove_quoted_images
+    monkeypatch.setattr(request_engine, "remove_quoted_images", lambda record, images: (
+        cleaned.append(record), remove(record, images)))
+    images = [bytes([seed]) + hashlib.sha512(bytes([seed])).digest() * 40 for seed in range(20)]
+    messages = [user(text("Which fruit?"), *(image(data_url(data)) for data in images))]
+    with server("apple") as (url, _):
+        main(["run", "--config", write_config(tmp_path, url, "pack", messages), "--output", str(tmp_path / "run")])
+    assert any(record.request_hash and len(record.id) == 32 for record in cleaned)
+    # The bitmap may be wrong about a rare hash. Without it, every hash of every record is searched in every image.
+    assert len(searches) < len(cleaned) * len(images)
+
+
+def test_a_lookup_reads_the_images_only_for_likely_matches(monkeypatch):
+    searches = count_searches(monkeypatch)
+    images = image_data([user(*(image(data_url(hashlib.sha512(bytes([seed])).digest() * 40)) for seed in range(100)))])
+    paths = "\n".join(f"/usr/local/share/applications/fruit/catalogue{n}/{hashlib.sha256(bytes([n])).hexdigest()}"
+                      for n in range(150))
+    assert without_quoted_images(paths, images) == paths
+    assert len(searches) < 0.1 * 300 * 100  # 300 texts, 100 images
+
+
+def test_every_part_of_an_image_is_found():
+    data = base64.b64encode(hashlib.sha512(b"fruit").digest() * 3).decode()
+    images = image_data([user(image("data:image/png;base64," + data), image())])
+    for length in range(1, 41):
+        assert all(images.contains(data[at:at + length]) for at in range(len(data) - length + 1)), length
+    assert not images.contains("a" * 20) and not images.contains("fruit")
 
 
 def test_no_field_of_a_record_keeps_the_image():

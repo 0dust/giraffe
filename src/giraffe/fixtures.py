@@ -14,7 +14,7 @@ import os
 import re
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from string import ascii_letters, digits
 from types import MappingProxyType
@@ -27,7 +27,7 @@ from referencing.exceptions import Unresolvable
 from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
-from giraffe.message_content import (accepted_content, image_count, images_omitted, without_images,
+from giraffe.message_content import (ImageData, accepted_content, image_count, images_omitted, without_images,
                                       without_quoted_images)
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence,
                            RecallDiagnostic, RequestPackCase, RequestRecord, RequestSpec, ResponseWarning, RunConfig,
@@ -1257,7 +1257,7 @@ def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
     return rc.ANSWER_REASONING_ONLY if reasoning else rc.ANSWER_TRUNCATED
 
 
-def remove_quoted_images(record: RequestRecord, images: Collection[str]) -> None:
+def remove_quoted_images(record: RequestRecord, images: ImageData) -> None:
     """Remove data quoted from these images from every field of a finished record.
 
     A server can put it in any field, and a faulty one can return one question's data to another."""
