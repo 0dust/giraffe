@@ -10,8 +10,9 @@ import pytest
 
 from giraffe import states
 from giraffe.cli import load_report
+from giraffe.evidence import recover_evidence
 from giraffe.gateway_response import service_timing
-from giraffe.models import RequestRecord
+from giraffe.models import CURRENT_SCHEMA, RequestRecord
 from giraffe.reporting import write_report
 from giraffe.run_wire import api_report, public_request_record
 from giraffe.runner import run_suite
@@ -25,6 +26,7 @@ from tests.test_workloads import config
 GATEWAY = "x-litellm-overhead-duration-ms"
 PROVIDER = "llm_provider-openai-processing-ms"
 TOTAL = "x-litellm-response-duration-ms"
+RECOVERED = "x-litellm-recovered-provider-errors"
 PAIR = {"source": "litellm.openai_headers", "scope": "non_streaming_response",
         "gateway_overhead_ms": 2.5, "provider_processing_ms": 9}
 
@@ -62,6 +64,8 @@ async def test_only_headers_on_the_same_completion_are_paired(monkeypatch, tmp_p
     [(TOTAL, "invalid")], [("x-litellm-cache-key", "hit")], [("x-litellm-attempted-retries", "1")],
     [("x-litellm-attempted-fallbacks", "1")], [("x-litellm-max-retries", "2")],
     [("x-litellm-fallback-reason", "rate_limit")],
+    [("x-litellm-attempted-retries", "0"), (RECOVERED, "1")],
+    [(RECOVERED, "invalid")], [(RECOVERED, "0"), (RECOVERED, "0")],
 ])
 def test_ambiguous_response_does_not_supply_a_pair(extra):
     headers = httpx.Headers([(GATEWAY, "2.5"), (PROVIDER, "9"), *extra])
@@ -74,7 +78,7 @@ def test_invalid_latency_is_not_zero(value):
 
 
 def test_zero_overhead_is_measured_without_a_gateway_total():
-    headers = httpx.Headers({GATEWAY.upper(): "0", PROVIDER: "9", "x-litellm-attempted-retries": "0"})
+    headers = httpx.Headers({GATEWAY.upper(): "0", PROVIDER: "9", "x-litellm-attempted-retries": "0", RECOVERED: "0"})
     assert service_timing(headers, 20).model_dump() == PAIR | {"gateway_overhead_ms": 0}
 
 
@@ -102,6 +106,22 @@ def test_decimal_measurements_can_exactly_fill_the_response():
 def test_ineligible_saved_timing_preserves_the_request(changes):
     record = RequestRecord.model_validate(REQUEST | changes)
     assert record.id == "one" and "service_timing" not in public_request_record(record)
+
+
+def test_recovery_qualifies_timing_with_the_journal_send_flag(tmp_path):
+    lines = [
+        {"type": "header", "schema_version": CURRENT_SCHEMA},
+        {"type": "record", "sent": False, "record": REQUEST},
+        {"type": "record", "sent": True, "record": REQUEST | {"id": "two", "sent": False}},
+        {"type": "record", "record": REQUEST | {"id": "three"}},
+        {"type": "record", "sent": True, "record": REQUEST | {"id": "invalid", "sent": "yes"}},
+    ]
+    (tmp_path / "evidence.jsonl").write_text("".join(json.dumps(line) + "\n" for line in lines))
+    path = write_report(recover_evidence(tmp_path, {}), tmp_path)
+    # Reloading alone would hide a stale pair written to report.json.
+    for rows in (json.loads(path.read_text())["requests"], api_report(load_report(path))["requests"]):
+        assert [(r["id"], r.get("service_timing")) for r in rows] == [
+            ("one", None), ("two", PAIR), ("three", PAIR)]
 
 
 @pytest.mark.realtime(reason="reads CLI journal measurements through the live ASGI API")

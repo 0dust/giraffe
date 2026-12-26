@@ -39,6 +39,7 @@ def service_timing(headers, receipt_ms: float) -> ServiceTiming | None:
     if (any(name in headers for name in ("x-litellm-cache-key", "x-litellm-max-retries",
                                          "x-litellm-fallback-reason"))
             or headers.get("x-litellm-attempted-retries", "0") != "0"
+            or headers.get("x-litellm-recovered-provider-errors", "0") != "0"
             or headers.get("x-litellm-attempted-fallbacks", "0") != "0"):
         return None
     # HTTPX combines repeated fields with commas. Reject those along with
