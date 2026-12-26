@@ -147,7 +147,7 @@ def _load_level_lines(points: list[dict]) -> list[LoadLine]:
                 shape = point["shape"]
                 lines.append((1, load_shape_label(shape), ()))
         notes = []
-        if point["cut_short"] and sent and point["status"] != states.CHECK_INCONCLUSIVE:
+        if point["cut_short"] and sent:
             notes.append("stopped early")
         if point["status"] != states.CHECK_PASS and not separate:
             notes.append(_load_level_reason(point))

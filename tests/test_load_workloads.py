@@ -376,11 +376,11 @@ def test_interference_levels_show_no_single_figure_and_the_reason_they_stopped(m
     pooled = "valid · no single response time or throughput: this level compares two windows"
     assert level_rows(result) == [
         f"    2 concurrent: Passed · 18 {pooled}",
-        f"    3 concurrent: Inconclusive · 17 of 18 {pooled} · Test truncated: time limit reached",
+        f"    3 concurrent: Inconclusive · 17 of 18 {pooled} · stopped early · Test truncated: time limit reached",
         "    4 concurrent: Inconclusive · no requests sent · Test truncated: time limit reached",
         f"    5 concurrent: Failed · 18 {pooled} · stopped early · {prefix}5 fail",
         # No group is inconclusive: the level's own reason is the only one.
-        f"    6 concurrent: Inconclusive · 18 {pooled} · {prefix}6 inconclusive"]
+        f"    6 concurrent: Inconclusive · 18 {pooled} · stopped early · {prefix}6 inconclusive"]
 
 
 def test_a_failed_level_that_was_cut_short_keeps_its_own_reason(monkeypatch):
@@ -421,8 +421,30 @@ def test_a_stopped_run_shows_measured_and_untested_levels(monkeypatch):
     assert measured == (f"      1 concurrent: Passed · {number(group['first_answer_p95_ms'])} / "
                         f"{number(group['completion_p95_ms'])} ms · {number(group['completed_requests_per_second'], 2)} req/s · "
                         f"{number(group['aggregate_output_tokens_per_second'], 2)} tok/s · {group['valid']} valid")
-    assert re.fullmatch(r"      2 concurrent: Inconclusive · .* ms · .* of \d+ valid · Test truncated: .+", cut)
+    assert re.fullmatch(r"      2 concurrent: Inconclusive · .* ms · .* of \d+ valid · stopped early · Test truncated: .+", cut)
     assert re.fullmatch(r"      4 concurrent: Inconclusive · no requests sent · Test truncated: .+", untested)
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+def test_a_shortened_level_says_so_when_its_reason_names_another_cause(monkeypatch):
+    data = values()
+    data["load_test"]["pass_criteria"]["max_completion_ms"] = 5
+    config = RunConfig.model_validate(data)
+    target = config.targets[0]
+
+    async def body():
+        run = _Run(config, None, None)
+        run.deadline = clock.monotonic() + .35
+        run.timing_health.windows.append({"start_ms": 0, "end_ms": 1000, "lag_ms": 950})
+        await load_test.execute(run, target, Client((.01,)))
+        return load_test.result(run, target)
+
+    result = run_load_virtual(monkeypatch, body())
+    (point,) = result.metrics["points"]
+    assert point["cut_short"] and point["delivered_window_seconds"] < point["configured_window_seconds"]
+    assert point["groups"][0]["reason_code"] == "client_delay"
+    assert level_rows(result)[-1].endswith(
+        " valid · stopped early · Client scheduling delay overlapped a response limit violation.")
 
 
 def test_each_target_shows_its_own_levels_and_the_report_is_not_changed(monkeypatch):
