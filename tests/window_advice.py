@@ -35,17 +35,18 @@ def assert_window_advice(value):
                 match = NAMED.fullmatch(action)
                 assert not UNNAMED.search(row["reason"] or ""), (wid, key, row["reason"])
                 assert match or not UNNAMED.search(action), (wid, key, action)
+                if key is not None:
+                    assert bool(match) is bool(row.get("action_window")), (wid, key, row)
                 if not match or key is None:
                     continue  # The shared line only stands for rows with the same action, checked here themselves.
                 assert len(action) <= LIMITS["action"], action
                 found = [window for window in menu(target, wid) if window["selection_label"] == match[1]]
-                assert found, (wid, key, action, "not in the menu")
-                rule = RULES.get(key)
-                for window in found:
-                    other = opened[window["id"]]["summaries"][window["id"]]["metrics"][key]
-                    assert other["value"] is not None, (wid, key, action, "has no value there")
-                    assert not rule or rule.owner_check in {None, *window["check_ids"]}, (wid, key, action)
-                named[wid, key] = found[0]["id"]
+                assert [window["id"] for window in found] == [row["action_window"]], (wid, key, action, "not one menu entry")
+                window, rule = found[0], RULES.get(key)
+                other = opened[window["id"]]["summaries"][window["id"]]["metrics"][key]
+                assert other["value"] is not None, (wid, key, action, "has no value there")
+                assert not rule or rule.owner_check in {None, *window["check_ids"]}, (wid, key, action)
+                named[wid, key] = window["id"]
             if NAMED.fullmatch(availability.get("action") or ""):
                 assert any(row["action"] == availability["action"] for _, row in rows[:-1]), (wid, availability)
     return named

@@ -22,6 +22,11 @@ LIMITS = {"reason": 200, "action": 170}
 ACTION_COMMANDS = ("--retention all", "giraffe run --baseline REPORT")
 
 
+def window_action(label):
+    """The one sentence that sends the user to another Measurement window, by its menu label."""
+    return f'Choose "{label}" in the Measurement menu.'
+
+
 def action_commands(action, issued=()):
     """The commands an action text contains, in reading order."""
     if not action:
@@ -74,7 +79,7 @@ class WindowFacts:
     finished: list
     cohort: list | None = None
     dispatched: list | None = None
-    # (measure, owning check, window kind) -> menu label of another offered window with a value, else None.
+    # (measure, owning check, window kind) -> another offered window with a value, else None.
     measured_in: object = None
 
     def __post_init__(self):
@@ -762,8 +767,9 @@ def explain_window(metrics, distributions, facts):
             explanation = applicability(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
             explanation = with_stop(explanation, rule, facts)
             if explanation.elsewhere and facts.measured_in and (
-                    label := facts.measured_in(key, rule.owner_check, explanation.elsewhere)):
-                explanation = replace(explanation, action=f'Choose "{label}" in the Measurement menu.')
+                    other := facts.measured_in(key, rule.owner_check, explanation.elsewhere)):
+                explanation = replace(explanation, action=window_action(other["selection_label"]))
+                row["action_window"] = other["id"]
             state = explanation.state or {
                 "not_applicable": "not_applicable", "endpoint_unsupported": "not_supported",
                 "check_not_selected": "not_collected", "collector_unavailable": "not_collected",
@@ -780,7 +786,7 @@ def explain_window(metrics, distributions, facts):
             row["action_commands"] = commands
         if key in distributions and distributions[key]["value"] is None:
             distributions[key].update({field: row[field] for field in
-                                       ("cause", "reason", "action", "action_commands", "detail", "state") if field in row})
+                                       ("cause", "reason", "action", "action_commands", "action_window", "detail", "state") if field in row})
     if availability:
         # Views show this line once for the rows that match it exactly, so it carries the advice most of them have.
         shared = Counter(row["action"] for row in metrics.values() if row["value"] is None

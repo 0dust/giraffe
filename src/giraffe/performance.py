@@ -17,7 +17,7 @@ import math
 import re
 
 from . import states
-from .availability import action_commands, window_check_ids
+from .availability import LIMITS, action_commands, window_action, window_check_ids
 from .load_observations import WINDOW_TOLERANCE_MS, load_stage_window_consistent
 from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
@@ -410,7 +410,8 @@ def _window_labels(window, full_start):
 
 def _preparation(record):
     return (record.scenario in {"warm", "initial", "readiness", "connection", "recovery_prime"}
-            or "calibration" in record.scenario or not record.check_ids)
+            or "calibration" in record.scenario or not record.check_ids
+            or record.workload.get("phase") == "warmup")  # Multi-user warm-up; its scenario name varies.
 
 
 def _observed_interval(records):
@@ -1230,11 +1231,15 @@ def _measured_in(windows, cohorts, default, selected, values):
 
     ``values(window)`` returns that window's own metrics, so advice cannot disagree with what the user then opens.
     They are derived only when a missing measure asks, once per window. A full window covers all its stages, so
-    stages are searched only for measures that are not pooled across them.
+    stages are searched only for measures that are not pooled across them. Advice quotes the menu label, so a window
+    whose label is shared with another one, or too long to quote, is never returned.
     """
+    labels = Counter(w["selection_label"] for w in windows)
     offered = {row["id"] for row in cohorts if row["measurement_scope"] and not row["preparation"]}
     own = selected["cohort_id"]
-    candidates = sorted((w for w in windows if w["id"] != selected["id"] and w["cohort_id"] in offered),
+    candidates = sorted((w for w in windows if w["id"] != selected["id"] and w["cohort_id"] in offered
+                         and labels[w["selection_label"]] == 1
+                         and len(window_action(w["selection_label"])) <= LIMITS["action"]),
                         key=lambda w: (w["cohort_id"] != own, w["cohort_id"] != default))
     found = {}
 
@@ -1248,7 +1253,7 @@ def _measured_in(windows, cohorts, default, selected, values):
                 found[item["id"]] = values(item)
             row = found[item["id"]].get(key)
             if row is not None and row["value"] is not None:
-                return item["selection_label"]
+                return item
         return None
     return measured_in
 

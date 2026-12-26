@@ -126,6 +126,55 @@ def test_hidden_and_preparation_windows_are_never_named(scenario, check_ids):
     assert rows(value, f"full:{scenario}")["tpot"]["value"] is not None
 
 
+def tool(identifier, scenario, start, **updates):
+    return record(identifier, start=start, end=start + 500, check_ids=["tools"], scenario=scenario, **updates)
+
+
+def users(phase, start, count=2):
+    return [record(f"{phase}{index}", **{**PACE_BASE, "start": start + index * 600, "end": start + index * 600 + 500,
+                   "check_ids": ["multi_user"], "scenario": f"multi_user_2_{phase}",
+                   "workload": {"window_id": f"multi_user_2_{phase}", "phase": phase, "user_id": f"user-0{index + 1}"}})
+            for index in range(count)]
+
+
+def test_multi_user_warm_up_is_neither_named_nor_the_default_window():
+    # More warm-up replies than measured ones, and they come first.
+    value = run(gateway(), *users("warmup", 1000, 3), *users("measurement", 4000))
+    named = assert_window_advice(value)
+    assert named["full:gateway_access", "tpot"] == "full:multi_user_2_measurement"
+    assert value.performance["targets"][0]["default_window"] == "full:multi_user_2_measurement"
+
+
+def test_window_is_not_named_when_its_label_does_not_identify_it():
+    # Both fixture ids read "Tool order id" in the menu, with the same times and counts.
+    replies = (tool("failed", "tool_order-id", 2000, status="failed", valid=False), tool("scored", "tool_order_id", 3000, score=True))
+    value = run(generation(start=0, end=1000), *replies)
+    assert len({label(value, f"full:{reply.scenario}") for reply in replies}) == 1
+    assert not assert_window_advice(value)
+    assert rows(value, "full:generation")["tool_correctness"]["action"] == "Open the Tool-call correctness results."
+
+
+def test_window_is_not_named_when_its_label_is_too_long_to_quote():
+    for length, action in ((20, "Choose"), (128, "Open the Tool-call correctness results.")):
+        value = run(generation(start=0, end=1000), tool("scored", "tool_" + "a" * length, 3000, score=True))
+        assert_window_advice(value)
+        assert rows(value, "full:generation")["tool_correctness"]["action"].startswith(action)
+
+
+def test_exported_report_embeds_every_window_its_advice_names(monkeypatch):
+    from giraffe import report_export
+
+    monkeypatch.setattr(report_export, "EMBEDDED_WINDOWS_PER_TARGET", 1)
+    value = run(gateway(), *(record(f"json{index}", start=index * 1000, end=index * 1000 + 500, check_ids=["json"],
+                             scenario="json_c1") for index in range(1, 4)), tool("tool", "tools", 7000), generation(start=8000, end=9000))
+    exported = report_export.performance_selections(value)
+    embedded = {key.split("|", 1)[1] for key in exported["keys"]}
+    named = {row["action_window"] for item in exported["values"] for target in item["targets"]
+             for result in target["summaries"].values() for row in result["metrics"].values() if row.get("action_window")}
+    assert named == {"full:generation"} and named <= embedded
+    assert exported["errors"] == {"t|full:tools": report_export.WINDOW_NOT_EMBEDDED}
+
+
 def test_arrival_advice_names_an_arrival_window_or_a_setting_that_is_off():
     window = "full:gateway_access"
     value = run(gateway(), load("load", "constant", scheduled=True), enabled=["constant"])
