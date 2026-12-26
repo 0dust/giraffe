@@ -267,9 +267,11 @@ def test_settings_of_a_check_that_is_not_selected_do_not_apply(monkeypatch):
     assert lines[2].startswith("First attempt: answered. First visible answer after 3s")
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 422])
+@pytest.mark.parametrize(("status", "retried"), [
+    (200, True), (202, True), (401, False), (422, False), (503, True)])
 @pytest.mark.parametrize("failure", ["timeout", "disconnect"])
-def test_a_rejection_whose_body_breaks_off_is_still_a_rejection(monkeypatch, status, failure):
+@pytest.mark.parametrize("streaming", [True, False])
+def test_the_status_decides_the_retry_when_the_body_breaks_off(monkeypatch, status, retried, failure, streaming):
     class Body(httpx.AsyncByteStream):
         async def __aiter__(self):
             yield b"{"
@@ -277,8 +279,12 @@ def test_a_rejection_whose_body_breaks_off_is_still_a_rejection(monkeypatch, sta
                 await asyncio.sleep(1000)
             raise httpx.ReadError("gone")
     server = Server(monkeypatch, lambda body: httpx.Response(status, stream=Body()))
-    _, observed, _ = run(monkeypatch, configured())
-    assert len(server.wire) == 1 and observed["restart"]["status"] == states.RESTART_BLOCKED
+    _, observed, lines = run(monkeypatch, configured(stream=streaming))
+    assert (len(server.wire) > 1) == retried
+    assert observed["restart"]["status"] == (states.RESTART_READY if retried else states.RESTART_BLOCKED)
+    assert lines[3].startswith("Retry: answered." if retried else "Restart to giving up")
+    # The report says why a cut-off rejection was not sent again; a 2xx reply had no error status to name.
+    assert lines[2].endswith(f" The server had replied HTTP {status}.") == (status >= 300)
 
 
 def test_which_verdicts_the_first_request_reaches(monkeypatch):
@@ -368,6 +374,15 @@ def test_the_plan_names_the_question_and_does_not_call_its_dataset_unused():
     assert "First request after restart: request_pack.cases.0.max_tokens=128 leaves no room" in warnings
     unused = configured(checks=["access"], restart_first_case=None)
     assert any("inactive" in warning for warning in request_plan(unused)["warnings"])
+
+
+def test_the_plan_warns_about_the_built_in_request_only_when_it_is_sent():
+    def warned(**overrides):
+        warnings = request_plan(configured(checks=["access"], max_output_tokens=128, context_limit=128, **overrides))
+        return any("max_output_tokens=128 leaves no room" in warning for warning in warnings["warnings"])
+    assert warned(restart_first_case=None)
+    assert not warned()  # The question's own limit of 33 is what is sent.
+    assert warned(targets=[TARGET, TARGET | {"name": "second", "restart_command": None}])
 
 
 @pytest.mark.realtime(reason="drives the setup form in a Node subprocess")

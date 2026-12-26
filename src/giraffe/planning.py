@@ -1257,13 +1257,14 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         response = {batch.scenario: batch for batch in response_batches(config)}
     initial_batch = response.get("initial")
     initial = initial_batch is not None
-    if initial_batch or config.restart_target:
+    first_case = config.restart_first_case if sends_restart_first_case(config) else None
+    # The chosen question replaces the built-in request on the restarted target; other targets still send it.
+    if (initial_batch or config.restart_target) and (first_case is None or initial_batch and len(config.targets) > 1):
         preparation_batch = initial_batch or initial_response_batch(config)
         owner = preparation_batch.output_cap_check
         warn_output_space("Initial connection" if initial else "Restart readiness",
                           preparation_batch.max_output_tokens, config.context_limit,
                           f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
-    first_case = config.restart_first_case if sends_restart_first_case(config) else None
     if first_case is not None:
         index, case = next((index, case) for index, case in enumerate(config.request_pack.cases)
                            if case.fixture_id == first_case)

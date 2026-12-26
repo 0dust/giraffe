@@ -26,9 +26,14 @@ def may_retry(record: RequestRecord | None) -> bool:
     """
     if record is None or not record.sent or record.not_dispatched:
         return False
-    if record.http_status is not None and record.http_status != 200:
+    if _error_status(record):
         return record.http_status == 429 or record.http_status >= 500
     return record.status == "timeout" or record.error_code == rc.REQUEST_FAILED
+
+
+def _error_status(record: RequestRecord) -> bool:
+    """The client reads an answer from any 2xx reply."""
+    return record.http_status is not None and not 200 <= record.http_status < 300
 
 
 def first_request_lines(report: RunReport) -> dict[str, list[str]]:
@@ -83,6 +88,9 @@ def _attempt(record: RequestRecord) -> str:
         result = f"stopped after {seconds} ({record.error or 'run stopped'})."
     else:
         result = f"failed after {seconds} ({record.error or 'no usable answer'})."
+    # A reply cut off while its body was read reports the cut, not the status that decided the retry.
+    if _error_status(record) and f"HTTP {record.http_status}" not in result:
+        result += f" The server had replied HTTP {record.http_status}."
     if outcome != "ok" and record.answer_read_timestamps_ms:
         result += f" {_first_answer(record)}."
     return result
