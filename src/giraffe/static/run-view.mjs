@@ -2032,9 +2032,57 @@ function performancePlotView(id) {
   if(!viewState.performancePlotViews.has(id))viewState.performancePlotViews.set(id,{hidden:new Set(),index:null,zoom:'all'});
   return viewState.performancePlotViews.get(id);
 }
+function lmcachePanel(rows) {
+  if(!rows.some(row=>'lmcache_restore' in row))return '';
+  const matched=rows.map(row=>row.lmcache_restore).filter(Boolean);
+  const partial=rows.map(row=>row.lmcache_partial).filter(Boolean);
+  const missing=rows.length-matched.length-partial.length;
+  let body=`<h3 class="performance-table-heading">LMCache restore evidence · selected requests</h3>
+    <p class="performance-caption">Matched ${number(matched.length)} of ${number(rows.length)} requests in full.
+    Partial: ${number(partial.length)}. Unavailable: ${number(missing)}.
+    Select a point on the cached-token chart to inspect one request.</p>`;
+  if(partial.length){
+    const hints=partial.reduce((total,x)=>total+x.engine_hint_tokens,0);
+    const unknown=partial.reduce((total,x)=>total+x.unattributed_tokens,0);
+    body+=`<p class="hint">For the ${number(partial.length)} partial requests, the API reported ${number(hints+unknown)} cached tokens.
+      The engine hints cover ${number(hints)}. The source of the remaining ${number(unknown)} is unknown.</p>`;
+  }
+  if(matched.length){
+    const columns=[['engine_tokens','Engine hits'],['l1_full_tokens','L1 full chunks'],
+      ['l2_full_tokens','L2 full chunks'],['retrieved_tokens','Retrieved including tails']];
+    const sum=key=>matched.reduce((total,row)=>total+(row[key]??0),0);
+    body+=`<div class="metric-table"><table aria-label="Fully matched requests in tokens">
+      <thead><tr>${columns.map(([,label])=>`<th scope="col">${label}</th>`).join('')}</tr></thead>
+      <tbody><tr>${columns.map(([key])=>`<td>${matched.some(row=>row[key]!=null)?number(sum(key))+' tokens':'—'}</td>`).join('')}</tr></tbody>
+      </table></div><p class="performance-caption">Only fully matched requests are included in this table.
+      L1 and L2 count full chunks. The retrieval total already includes those tokens and may also include a tail.
+      A dash means no matching transfer event. A filesystem hit alone cannot prove physical disk I/O.</p>`;
+  }
+  return `<div class="lmcache-evidence">${body}</div>`;
+}
+
+function lmcacheInspection(row) {
+  const hit=row.lmcache_restore, partial=row.lmcache_partial;
+  if(hit){
+    const retrieval=hit.retrieved_tokens==null?'no matching transfer event':`retrieved ${number(hit.retrieved_tokens)} tokens`;
+    return ` · LMCache evidence: engine ${number(hit.engine_tokens)}, L1/L2 full chunks ${number(hit.l1_full_tokens)}/${number(hit.l2_full_tokens)}, ${retrieval}`;
+  }
+  if(partial)return ` · Engine hint: ${number(partial.engine_hint_tokens)} tokens. Source unknown for ${number(partial.unattributed_tokens)} tokens.`;
+  const reasons={
+    missing_usage:'The API did not report token usage.',
+    ambiguous_session:'The request ID or session is ambiguous.',
+    missing_lookup:'No matching lookup was found.',
+    invalid_window:'Event times do not match the request.',
+    incomplete_retrieval:'A transfer started without a matching completion.',
+    inconsistent_counts:'Token counts disagree or are incomplete.',
+  };
+  return ' · LMCache evidence unavailable. '+(reasons[row.lmcache_unavailable]||'No unique match.');
+}
+
 function renderPerformanceLineChart(id,title,caption,rows,series,{step=false,stages=[],bounds=null,controls='',xlabel='Request number · dispatch order',ylabel='seconds'}={}) {
+  const restore=id==='cached'?lmcachePanel(rows):'';
   const view=performancePlotView(id),prepared=series.map(item=>({...item,points:rows.map((row,index)=>({x:row.x??row.number,y:item.value?item.value(row):row.values?.[item.key],row,index})).filter(point=>finitePerformance(point.x)&&finitePerformance(point.y)).map(point=>({...point,y:point.y*(item.scale??1)}))}));
-  if(!prepared.some(item=>item.points.length))return `<article class="performance-plot performance-chart-empty"><h3>${escape(title)}</h3><p class="hint">${escape(id==='cached'?'No cached prompt usage was reported in this window.':id==='size'?'No input or answer token counts were reported in this window.':'No eligible timestamped observations were recorded in this window.')}</p></article>`;
+  if(!prepared.some(item=>item.points.length))return `<article class="performance-plot performance-chart-empty"><h3>${escape(title)}</h3><p class="hint">${escape(id==='cached'?'No cached prompt usage was reported in this window.':id==='size'?'No input or answer token counts were reported in this window.':'No eligible timestamped observations were recorded in this window.')}</p></article>`+restore;
   let xmin=bounds?.[0]??Infinity,xmax=bounds?.[1]??-Infinity;
   if(!bounds)for(const item of prepared)for(const point of item.points){xmin=Math.min(xmin,point.x);xmax=Math.max(xmax,point.x);}
   const visiblePoints=points=>{
@@ -2062,7 +2110,7 @@ function renderPerformanceLineChart(id,title,caption,rows,series,{step=false,sta
   const visibleStages=stages.filter(stage=>stage.end_elapsed_s>xmin&&stage.elapsed_s<xmax);
   const bands=visibleStages.slice(0,40).map((stage,index)=>{const left=Math.max(xmin,stage.elapsed_s),right=Math.min(xmax,stage.end_elapsed_s);return `<g class="performance-stage-band"><rect x="${axes.sx(left)}" y="27" width="${Math.max(0,axes.sx(right)-axes.sx(left))}" height="211" opacity="${index%2?.055:.025}"/><text x="${axes.sx(left)+5}" y="42">${escape(stage.label||'Stage')}</text></g>`;}).join('');
   const description=`${title}. ${rows.length} ${step?'recorded events':'request observations'}, x ${number(xmin,2)} to ${number(xmax,2)}, y 0 to ${performanceNumber(ymax)} ${ylabel}. Series: ${prepared.filter(item=>item.points.length).map(item=>item.label).join(', ')}. Arrow keys inspect every retained observation; drawing uses min/max reduction.`;
-  return `<article class="performance-plot" data-live-key="plot-${id}"><div class="performance-chart-toolbar"><div><h3>${escape(title)}</h3><p class="performance-caption">${escape(caption)}</p></div>${controls}</div><div class="performance-chart-legend">${prepared.filter(item=>item.points.length).map(item=>`<button type="button" data-live-key="legend-${item.key}" data-performance-series="${escape(item.key)}" data-chart="${id}" aria-pressed="${!view.hidden.has(item.key)}" style="--series-color:${item.color}"><i aria-hidden="true"></i>${escape(item.label)}</button>`).join('')}</div><svg class="performance-chart" data-performance-chart="${id}" viewBox="0 0 ${axes.width} 292" role="img" tabindex="0" aria-label="${escape(description)}" aria-describedby="performance-inspection-${id}"><desc>${escape(description)}</desc><defs><clipPath id="performance-clip-${id}"><rect x="${axes.left}" y="27" width="${axes.right-axes.left}" height="211"/></clipPath></defs>${axes.html}<g clip-path="url(#performance-clip-${id})">${bands}${paths}<line class="performance-crosshair" x1="${axes.left}" x2="${axes.left}" y1="27" y2="238" hidden/></g></svg><p class="performance-caption">Drawn from ${number(rows.length)} ${step?'recorded events':'requests'}; every eligible request is included in metrics. Min/max per drawing bucket preserves extrema; lines connect observations.${step?' Steps hold each recorded value until its next transition.':id==='timing'?' Timing phases are not all additive.':id==='size'?' Input and answer counts are reported separately; they describe request size, not generation rate.':' Cached prompt tokens are part of input usage; missing cache usage is unavailable, not zero.'}${visibleStages.length>40?' Showing the first 40 of '+number(visibleStages.length)+' stage bands; complete schedule evidence is retained in JSON.':''}</p><div id="performance-inspection-${id}" class="performance-inspection" role="status" aria-live="polite">Focus the chart and use ← / → to inspect ${step?'events':'every request'}, or point at the chart.</div></article>`;
+  return `<article class="performance-plot" data-live-key="plot-${id}"><div class="performance-chart-toolbar"><div><h3>${escape(title)}</h3><p class="performance-caption">${escape(caption)}</p></div>${controls}</div><div class="performance-chart-legend">${prepared.filter(item=>item.points.length).map(item=>`<button type="button" data-live-key="legend-${item.key}" data-performance-series="${escape(item.key)}" data-chart="${id}" aria-pressed="${!view.hidden.has(item.key)}" style="--series-color:${item.color}"><i aria-hidden="true"></i>${escape(item.label)}</button>`).join('')}</div><svg class="performance-chart" data-performance-chart="${id}" viewBox="0 0 ${axes.width} 292" role="img" tabindex="0" aria-label="${escape(description)}" aria-describedby="performance-inspection-${id}"><desc>${escape(description)}</desc><defs><clipPath id="performance-clip-${id}"><rect x="${axes.left}" y="27" width="${axes.right-axes.left}" height="211"/></clipPath></defs>${axes.html}<g clip-path="url(#performance-clip-${id})">${bands}${paths}<line class="performance-crosshair" x1="${axes.left}" x2="${axes.left}" y1="27" y2="238" hidden/></g></svg><p class="performance-caption">Drawn from ${number(rows.length)} ${step?'recorded events':'requests'}; every eligible request is included in metrics. Min/max per drawing bucket preserves extrema; lines connect observations.${step?' Steps hold each recorded value until its next transition.':id==='timing'?' Timing phases are not all additive.':id==='size'?' Input and answer counts are reported separately; they describe request size, not generation rate.':' Cached prompt tokens are part of input usage; missing cache usage is unavailable, not zero.'}${visibleStages.length>40?' Showing the first 40 of '+number(visibleStages.length)+' stage bands; complete schedule evidence is retained in JSON.':''}</p><div id="performance-inspection-${id}" class="performance-inspection" role="status" aria-live="polite">Focus the chart and use ← / → to inspect ${step?'events':'every request'}, or point at the chart.</div></article>`+restore;
 }
 function renderPerformanceCompletions(summary) {
   const data=summary.completion_buckets,buckets=data?.buckets||[];
@@ -2088,6 +2136,7 @@ function inspectPerformanceChart(id,index) {
   let text;
   if(chart.kind==='buckets')text=`${number(row.start_s,2)}–${number(row.end_s,2)} s · ${number(row.count)} completed requests · ${number(row.valid_completions)} valid · ${performanceNumber(row.duration_s)} s actual duration${row.partial?' · partial bucket':''}`;
   else text=`${chart.kind==='requests'?`Request #${String(row.number).padStart(4,'0')} · ${row.request_id}`:`Elapsed ${performanceNumber(row.x)} s`}: ${chart.series.map(series=>{const value=chart.kind==='step'?performanceStepValue(series,row.x):series.value?series.value(row):row.values?.[series.key];return `${series.label}: ${finitePerformance(value)?performanceNumber(value*(series.scale??1))+' '+(series.unit||''):'Unavailable'}`;}).join(' · ')}`;
+  if(id==='cached' && 'lmcache_restore' in row)text+=lmcacheInspection(row);
   if(inspection)inspection.textContent=text;
 }
 function handlePerformanceKeydown(event) {

@@ -1067,6 +1067,8 @@ def _main(argv: list[str] | None = None) -> int:
                              "without --runs-dir, --output must be inside the default runs directory")
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Output directory is not empty: {directory}; choose a new directory")
+        if getattr(args, "lmcache_events", None):
+            opened["--lmcache-events"] = args.lmcache_events
         from giraffe.report_html import output_collision
         # Nothing this run writes may be a file it read: checked before any output is written.
         if collision := output_collision({"report JSON": directory / "report.json",
@@ -1237,6 +1239,9 @@ def _main(argv: list[str] | None = None) -> int:
                         _stop_cause_observer.reset(observer_token)
                     from giraffe.invocation import cli_invocation
                     report.manifest["invocation"] = cli_invocation(arguments)
+                    if getattr(args, "lmcache_events", None) and cancelled is None:
+                        from .lmcache_evidence import attach_lmcache_events
+                        attach_lmcache_events(report, args.lmcache_events)
                     if guard is not None:
                         report.manifest["open_files"] = guard
                     if baseline:
