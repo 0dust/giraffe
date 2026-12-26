@@ -114,19 +114,41 @@ def test_tokens_reported_before_the_final_usage_event_still_count(monkeypatch, e
     assert found(record)[1:] == ("unverified_usage", [])
 
 
-@pytest.mark.parametrize("stream", [False, True])
-def test_the_reasoning_field_with_text_is_read_without_an_off_setting(monkeypatch, stream):
-    message = {"reasoning_content": "\n", "reasoning": "Two and two."}
-    record, _ = ask(monkeypatch, reply(message, finish="length"), stream=stream)
-    assert record.reasoning == "Two and two."
-    assert record.status == "completed" and record.error_code == rc.REASONING_BUDGET_EXHAUSTED
+def streamed(*deltas):
+    rows = [{"choices": [{"delta": delta, "finish_reason": None}]} for delta in deltas]
+    rows.append({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+    return lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, text="".join(
+        f"data: {json.dumps(row)}\n\n" for row in rows) + "data: [DONE]\n\n")
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({"reasoning_content": "<think></think>", "reasoning": "Two"}, ("mismatch", ["field"])),
+    ({"reasoning_content": "Two", "reasoning": "<think></think>"}, ("mismatch", ["field"])),
+    ({"reasoning_content": "<think></think>", "reasoning": "<think></think>"}, ("not_observed", [])),
+    ({"reasoning": "<think>\n</think>"}, ("not_observed", [])),
+])
+def test_the_result_does_not_depend_on_how_the_stream_is_split(monkeypatch, fields, expected):
+    results = set()
+    for cut in range(max(map(len, fields.values())) + 1):
+        parts = [{name: text[:cut] for name, text in fields.items()}, {name: text[cut:] for name, text in fields.items()}]
+        with monkeypatch.context() as patch:
+            record, _ = ask(patch, streamed(*parts, {"content": "4"}), EFFORT_NONE, stream=True)
+        results.add((record.reasoning_off.result, *record.reasoning_off.evidence))
+    assert results == {(expected[0], *expected[1])}
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_an_unusable_second_reasoning_field_does_not_fail_a_correct_answer(monkeypatch, stream):
-    message = {"reasoning_content": "\n", "reasoning": {"summary": "Two and two."}, "content": "4"}
-    record, _ = ask(monkeypatch, reply(message), stream=stream)
-    assert record.valid and record.score is True and record.reasoning == "\n"
+@pytest.mark.parametrize("options", [{}, EFFORT_NONE])
+@pytest.mark.parametrize("message,status,error_code", [
+    ({"reasoning_content": "\n", "reasoning": "<think></think>"}, "failed", rc.NO_ANSWER_OUTPUT),
+    ({"reasoning_content": "\n", "reasoning": "Two and two."}, "failed", rc.NO_ANSWER_OUTPUT),
+    ({"reasoning_content": "Two and two."}, "completed", rc.REASONING_BUDGET_EXHAUSTED),
+    ({"reasoning_content": "\n", "reasoning": {"summary": "Two and two."}, "content": "4"}, "completed", None),
+])
+def test_the_comparison_never_changes_the_request_outcome(monkeypatch, message, status, error_code, options, stream):
+    record, _ = ask(monkeypatch, reply(message, finish="length"), options, stream=stream)
+    assert (record.status, record.error_code) == (status, error_code)
+    assert record.reasoning == message["reasoning_content"]
 
 
 @pytest.mark.parametrize("stream", [False, True])

@@ -593,14 +593,15 @@ def _reasoning_off_setting(options: dict[str, Any]) -> tuple[str, bool] | None:
     return found and (found[0], found[1] and not contradicted)
 
 
-def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, tokens_reported: bool) -> ReasoningOff:
+def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, fields: list[str],
+                   tokens_reported: bool) -> ReasoningOff:
     """Compare a request for no reasoning with the reasoning the reply shows."""
     text, recognized = setting
     # Text before an unclosed tag is not reasoning, although it is not a final answer either.
     spans, _ = _answer_spans(record.output, stream_stack=[])
     output = _mask_reasoning_tags(record.output)
     evidence: list[Literal["field", "inline"]] = []
-    if _mask_reasoning_tags(record.reasoning).strip():
+    if any(_mask_reasoning_tags(text).strip() for text in fields):
         evidence.append("field")
     if any(output[a:b].strip() for a, b in _reasoning_spans(spans, len(output))):
         evidence.append("inline")
@@ -1109,6 +1110,9 @@ class LLMClient:
         prefill_candidate = None
         observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
+        # Each field's whole text, for the reasoning-off comparison only: a tag can span events,
+        # and one field can be blank while the other has text.
+        reasoning_fields: dict[str, list[str]] = {"reasoning_content": [], "reasoning": []}
         # Any count proves a report, even one the token accounting below rejects or a later event omits.
         reasoning_tokens_reported = False
         reads_truncated = False
@@ -1426,11 +1430,10 @@ class LLMClient:
                                                           spec.workload["top_logprobs"])
             if not access_probe:
                 reasoning = _text(content.get("reasoning_content") or content.get("reasoning"))
-                alternate = content.get("reasoning")
-                if (isinstance(alternate, str) and alternate.strip()
-                        and not _mask_reasoning_tags(reasoning).strip()):
-                    # A field without reasoning text must not hide text in the other one.
-                    reasoning = _text(alternate)
+                if reasoning_off_setting is not None:
+                    for field, parts in reasoning_fields.items():
+                        if isinstance(content.get(field), str):
+                            parts.append(content[field])
             now = observed_at
             if streaming:
                 token_evidence = choice.get("logprobs")
@@ -1911,6 +1914,7 @@ class LLMClient:
             if reasoning_off_setting is not None:
                 record.reasoning_off = _reasoning_off(
                     reasoning_off_setting, record,
+                    fields=["".join(parts) for parts in reasoning_fields.values()],
                     tokens_reported=reasoning_tokens_reported)
             # Inline reasoning is known only once all fragments/tags have been
             # parsed. Reclassify bounded metadata without retaining extra text.
