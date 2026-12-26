@@ -34,7 +34,7 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
+from giraffe.models import PrefillEvidence, PrefillPromptCounts, ReasoningOff, ReasoningOffResult, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
@@ -562,6 +562,59 @@ def _mask_reasoning_tags(text: str) -> str:
     return _REASONING_TAG.sub(lambda tag: " " * len(tag[0]), text)
 
 
+# Request settings that ask for no reasoning: path, value, and whether the setting is recognized.
+# OpenAI, vLLM, SGLang, Ollama and llama.cpp document the first for chat completions; vLLM, SGLang
+# and llama.cpp document the second. The others depend on the server or chat template.
+_REASONING_OFF_SETTINGS: tuple[tuple[tuple[str, ...], str | bool, bool], ...] = (
+    (("reasoning_effort",), "none", True),
+    (("chat_template_kwargs", "enable_thinking"), False, True),
+    (("chat_template_kwargs", "thinking"), False, False),
+    (("enable_thinking",), False, False),
+    (("think",), False, False),
+    (("thinking", "type"), "disabled", False),
+    (("reasoning", "effort"), "none", False),
+)
+
+
+def _reasoning_off_setting(options: dict[str, Any]) -> tuple[str, bool] | None:
+    """The setting that asks for no reasoning and whether it is recognized, or None without one."""
+    found, contradicted = None, False
+    for path, off, recognized in _REASONING_OFF_SETTINGS:
+        value: Any = options
+        for key in path:
+            value = value.get(key) if isinstance(value, dict) else None
+        if value is None:
+            continue
+        if type(value) is not type(off) or value != off:
+            # Servers disagree on which of two opposite settings wins.
+            contradicted = True
+        elif found is None:
+            found = f"{'.'.join(path)}: {json.dumps(off)}", recognized
+    return found and (found[0], found[1] and not contradicted)
+
+
+def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, inline: bool) -> ReasoningOff:
+    """Compare a request for no reasoning with the reasoning the reply shows."""
+    text, recognized = setting
+    evidence: list[Literal["field", "inline"]] = []
+    if _mask_reasoning_tags(record.reasoning).strip():
+        evidence.append("field")
+    if inline:
+        evidence.append("inline")
+    result: ReasoningOffResult
+    if not recognized:
+        result = "unverified_setting"
+    elif evidence:
+        result = "mismatch"
+    elif record.reasoning_tokens:
+        result = "unverified_usage"
+    elif record.status != states.REQUEST_COMPLETED:
+        result = "unverified_reply"
+    else:
+        result = "not_observed"
+    return ReasoningOff(setting=text, result=result, evidence=evidence)
+
+
 class _StreamGeneration:
     """Classify complete text while retaining a possible split inline delimiter."""
 
@@ -1032,6 +1085,7 @@ class LLMClient:
         record.request_hash = hashlib.sha256(json.dumps({
             "messages": spec.messages, "options": request_options,
         }, sort_keys=True).encode()).hexdigest()
+        reasoning_off_setting = _reasoning_off_setting(request_options)
         if spec.check_ids == ["prefill"]:
             from .prefill import shape_messages
 
@@ -1842,6 +1896,10 @@ class LLMClient:
             record.reasoning_stripped = record.reasoning_stripped or stripped
             reasoning_spans = _reasoning_spans(spans, len(record.output))
             reasoning_output = _mask_reasoning_tags(record.output) if stripped else ""
+            if reasoning_off_setting is not None:
+                record.reasoning_off = _reasoning_off(
+                    reasoning_off_setting, record,
+                    inline=any(reasoning_output[a:b].strip() for a, b in reasoning_spans))
             # Inline reasoning is known only once all fragments/tags have been
             # parsed. Reclassify bounded metadata without retaining extra text.
             answer_events = 0

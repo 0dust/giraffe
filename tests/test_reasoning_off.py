@@ -1,0 +1,176 @@
+"""A request that asked for no reasoning is compared with the reasoning in its reply."""
+
+import json
+
+import httpx
+import pytest
+
+from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
+from giraffe.cli_parser import load_report
+from giraffe.fixtures import score_response
+from giraffe.report_html import WRITTEN, write_report_html
+from giraffe.reporting import write_report
+from giraffe.request_pack import pack_specs
+from tests.test_question_tools import execute, pack_config
+from tests.test_report_export import mount
+from tests.test_request_prefill_comparison import timed_report
+from tests.test_ux_results import run_render_checks
+
+EFFORT_NONE = {"reasoning_effort": "none"}
+THINKING_FALSE = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def reply(message, *, usage=None, finish="stop"):
+    def respond(payload):
+        body = {"usage": usage} if usage else {}
+        if not payload["stream"]:
+            return httpx.Response(200, json={**body, "choices": [{"message": message, "finish_reason": finish}]})
+        rows = [{"choices": [{"delta": {key: value}, "finish_reason": None}]} for key, value in message.items()]
+        rows.append({**body, "choices": [{"delta": {}, "finish_reason": finish}]})
+        return httpx.Response(200, headers={"content-type": "text/event-stream"},
+                              text="".join(f"data: {json.dumps(row)}\n\n" for row in rows) + "data: [DONE]\n\n")
+    return respond
+
+
+def ask(monkeypatch, response, run_options=None, question_options=None, *, stream=False):
+    config = pack_config([{"fixture_id": "sum", "scorer": "exact", "expected": "4",
+                           "messages": [{"role": "user", "content": "2+2?"}], "options": question_options or {}}],
+                         request_options=run_options or {}, stream=stream)
+    spec = pack_specs(config)[0]
+    record, calls, _ = execute(monkeypatch, response, config=config, spec=spec)
+    return score_response(spec, record), calls[0]
+
+
+def found(record):
+    check = record.reasoning_off
+    return check and (check.setting, check.result, check.evidence)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("message,evidence", [
+    ({"reasoning_content": "Two and two.", "content": "4"}, ["field"]),
+    ({"reasoning": "Two and two.", "content": "4"}, ["field"]),
+    ({"content": "<think>Two and two.</think>4"}, ["inline"]),
+    ({"content": "Two and two.</think>4"}, ["inline"]),
+])
+def test_reasoning_in_a_correct_answer_is_a_mismatch(monkeypatch, message, evidence, stream):
+    record, _ = ask(monkeypatch, reply(message), EFFORT_NONE, stream=stream)
+    assert found(record) == ('reasoning_effort: "none"', "mismatch", evidence)
+    assert record.valid and record.score is True
+
+
+@pytest.mark.parametrize("content", ["4", "<think>\n\n</think>\n\n4", "</think>4"])
+def test_a_reply_without_reasoning_text_shows_none_observed(monkeypatch, content):
+    record, _ = ask(monkeypatch, reply({"reasoning_content": "", "content": content}), THINKING_FALSE)
+    assert found(record) == ("chat_template_kwargs.enable_thinking: false", "not_observed", [])
+    assert record.score is True
+
+
+@pytest.mark.parametrize("options", [
+    {}, {"reasoning_effort": "low"}, {"reasoning_effort": "minimal"}, {"include_reasoning": False},
+    {"chat_template_kwargs": {"enable_thinking": True}}, {"chat_template_kwargs": "enable_thinking"}])
+def test_a_request_without_an_off_setting_reports_nothing(monkeypatch, options):
+    record, _ = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), options)
+    assert record.reasoning_off is None and "reasoning_off" not in record.model_dump()
+
+
+@pytest.mark.parametrize("options,setting", [
+    ({"think": False}, "think: false"),
+    ({"enable_thinking": False}, "enable_thinking: false"),
+    ({"thinking": {"type": "disabled"}}, 'thinking.type: "disabled"'),
+    ({"reasoning": {"effort": "none"}}, 'reasoning.effort: "none"'),
+    ({"chat_template_kwargs": {"thinking": False}}, "chat_template_kwargs.thinking: false"),
+    # Opposite settings: servers differ on which one wins.
+    ({**EFFORT_NONE, "chat_template_kwargs": {"enable_thinking": True}}, 'reasoning_effort: "none"'),
+    ({**THINKING_FALSE, "reasoning_effort": "high"}, "chat_template_kwargs.enable_thinking: false"),
+])
+def test_an_unverified_setting_is_never_a_mismatch(monkeypatch, options, setting):
+    record, _ = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), options)
+    assert found(record) == (setting, "unverified_setting", ["field"])
+
+
+def test_reported_tokens_without_text_are_unverified(monkeypatch):
+    usage = {"prompt_tokens": 5, "completion_tokens": 9, "completion_tokens_details": {"reasoning_tokens": 8}}
+    record, _ = ask(monkeypatch, reply({"content": "4"}, usage=usage), EFFORT_NONE)
+    assert found(record)[1:] == ("unverified_usage", [])
+
+
+@pytest.mark.parametrize("body", ['{"error": {"param": "reasoning_effort", "message": "unsupported"}}', "not json"])
+def test_a_rejected_request_is_unverified_and_keeps_its_own_error(monkeypatch, body):
+    config = pack_config([{"fixture_id": "a", "scorer": "none", "messages": [{"role": "user", "content": "Hi"}]}],
+                         request_options=EFFORT_NONE)
+    spec = pack_specs(config)[0].model_copy(update={"scenario": "connection", "check_ids": ["access"]})
+    record, _, _ = execute(monkeypatch, lambda _: httpx.Response(400, text=body), config=config, spec=spec)
+    assert record.http_status == 400 and record.status == "failed"
+    assert record.workload.get("rejected_request_option") == ("reasoning_effort" if "param" in body else None)
+    assert found(record)[1:] == ("unverified_reply", [])
+
+
+@pytest.mark.parametrize("run,question,sent,result", [
+    (EFFORT_NONE, {"reasoning_effort": "high"}, "high", None),
+    (EFFORT_NONE, {"reasoning_effort": None}, None, None),
+    ({"reasoning_effort": "high"}, EFFORT_NONE, "none", "mismatch"),
+])
+def test_the_question_setting_overrides_the_run_setting(monkeypatch, run, question, sent, result):
+    record, payload = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), run, question)
+    assert payload.get("reasoning_effort") == sent and "chat_template_kwargs" not in payload
+    assert (record.reasoning_off and record.reasoning_off.result) == result
+
+
+@pytest.mark.parametrize("retention", ["failures", "none"])
+def test_the_saved_report_keeps_the_mismatch_after_the_text_is_cleared(monkeypatch, tmp_path, retention):
+    record, _ = ask(monkeypatch, reply({"reasoning_content": "Secret thoughts.", "content": "4"}), EFFORT_NONE)
+    report = timed_report("saved")
+    report.manifest["config"]["retention"] = retention
+    report.requests[0] = report.requests[0].model_copy(update={
+        "reasoning": record.reasoning, "reasoning_off": record.reasoning_off})
+    path = write_report(report, tmp_path / "saved")
+    assert "Secret thoughts" not in path.read_text()
+    saved = load_report(path).requests[0]
+    assert saved.score is True and not saved.reasoning
+    assert found(saved) == ('reasoning_effort: "none"', "mismatch", ["field"])
+
+
+@pytest.mark.realtime(reason="mounts the standalone HTML report in a Node subprocess")
+def test_the_exported_report_shows_the_mismatch_beyond_the_full_record_limit(monkeypatch, tmp_path):
+    record, _ = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), EFFORT_NONE)
+    report = timed_report("saved", count=DEFAULT_HTML_REQUEST_DETAILS + 2)
+    report.requests[-1].reasoning_off = record.reasoning_off
+    write_report(report, tmp_path / "saved")
+    assert write_report_html(tmp_path / "saved").status == WRITTEN
+    mount(tmp_path / "saved" / "report.html", r"""
+const {id}=payload.detail.report.requests.at(-1);
+assert(!Object.hasOwn(payload.requests,id));
+await fire('click',$('[data-request="'+id+'"]'));
+assert.match($('#request-dialog .request-reasoning-off').textContent,/reasoning_effort: "none".*separate field.*Mismatch/s);
+""")
+
+
+@pytest.mark.realtime(reason="renders the request dialog in a Node subprocess")
+def test_the_request_dialog_shows_setting_reply_and_result_apart_from_the_score():
+    run_render_checks(r"""
+const base={target:'local',scenario:'correctness',check_ids:['correctness'],status:'completed',valid:true,score:true,output:'4',output_chars:1};
+const show=reasoning_off=>{
+  detail(report([check('correctness','pass')],{requests:[{...base,id:'one',reasoning_off}]}));
+  openRequest('one');
+  return $('#request-dialog');
+};
+const block=dialog=>dialog.querySelector('.request-reasoning-off');
+const cells=dialog=>[...block(dialog).querySelectorAll('dd')].map(node=>node.textContent);
+const setting='reasoning_effort: "none"';
+let dialog=show({setting,result:'mismatch',evidence:['field','inline']});
+assert.deepEqual(cells(dialog),[setting,'Reasoning in a separate field · Reasoning inside the answer text','Mismatch']);
+assert.match(block(dialog).querySelector('.notice.warning').textContent,/asked for no reasoning, but the reply contains reasoning/);
+assert.match(dialog.querySelector('.statline').textContent,/Correct answer/);
+assert.match(dialog.querySelector('.request-reasoning').textContent,/Reasoning text not retained/);
+assert.doesNotMatch(dialog.textContent,/does not establish whether the model reasoned/);
+dialog=show({setting,result:'not_observed',evidence:[]});
+assert.deepEqual(cells(dialog),[setting,'No reasoning text','No reasoning observed']);
+assert(!block(dialog).querySelector('.notice'));
+dialog=show({setting:'think: false',result:'unverified_setting',evidence:['field']});
+assert.deepEqual(cells(dialog),['think: false','Reasoning in a separate field','Unverified']);
+assert(!block(dialog).querySelector('.notice'));
+const reasons=['unverified_setting','unverified_reply','unverified_usage'].map(result=>block(show({setting,result,evidence:[]})).querySelector('small').textContent);
+assert.equal(new Set(reasons).size,3);
+assert.equal(block(show(undefined)),null);
+""", dom=True)

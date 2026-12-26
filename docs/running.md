@@ -195,8 +195,14 @@ request_options:
 Models and servers differ: GPT-OSS takes `low`, `medium` or `high`; on Ollama,
 `none` falls back to `low` and still reasons. For models with on/off thinking, such
 as Qwen3, Ollama's `none` turns reasoning off. Ollama ignores `chat_template_kwargs`.
-A server may ignore a field it does not support, so check the reasoning output in
-the request evidence. When a server rejects a field, the preflight warning can point
+A server may ignore a field it does not support. When a request sends
+`reasoning_effort: none` or `chat_template_kwargs: {enable_thinking: false}`, its
+request evidence shows that setting beside what the reply contained. It flags a
+mismatch if the reply still has reasoning, in a separate field or in inline reasoning
+tags. This does not change the answer score. The result is **Unverified** for other
+ways to turn reasoning off, such as `think: false`, for opposite settings sent
+together, and for replies that did not complete or only report reasoning tokens.
+`report.json` keeps the result in `requests[].reasoning_off` with every retention setting. When a server rejects a field, the preflight warning can point
 to `request_options` and the serving check reports the HTTP error. See
 [`examples/reasoning.yaml`](https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml).
 
