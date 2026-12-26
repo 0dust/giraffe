@@ -516,8 +516,7 @@ def _rate_limit(run, target):
 
 
 def _shutdown(run, target):
-    run.stop.kind = "shutdown"
-    run.stop.set()
+    run.stop.request("shutdown")
 
 
 def _unresponsive(run, target):
@@ -544,7 +543,7 @@ def test_stop_ladder_relabels_the_record_code(monkeypatch, arrange, code, termin
 
     async def virtual_body():
         config = cfg(checks=["access", "serving"], stop_after_errors=50)
-        run = runner._Run(config, None, asyncio.Event())
+        run = runner._Run(config, None, None)
         target = config.targets[0]
 
         class Cancelled(FakeClient):

@@ -202,8 +202,7 @@ async def _user(run, target):
 
 
 async def _shutdown(run, target):
-    run.stop.kind = "shutdown"
-    run.stop.set()
+    run.stop.request("shutdown")
 
 
 async def _errors(run, target):

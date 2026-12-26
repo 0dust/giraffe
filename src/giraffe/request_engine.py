@@ -864,9 +864,6 @@ async def request(
                 reason = run.stop_reason(target.name)
                 # Stress phases can cancel their own requests while the run continues.
                 if reason or not run._stress(spec.scenario):
-                    if run.endpoint_health[target.name]["abort_reason"]:
-                        record.error, record.error_code, record.exception_class = (
-                            run.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
                     run.mark_unfinished(target.name, run._scenario_checks(spec))
             budget_only = (bool(set(spec.check_ids) & {"prefix", "prefill", "sessions", "tools"})
                            and run._reasoning_budget(record))

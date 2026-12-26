@@ -137,6 +137,7 @@ from .stats import cannot_meet_correctness as _cannot_meet_correctness  # noqa: 
 from .stats import percentile as percentile
 from .stats import request_stats as _stats
 from .stop_cause import StopCause as StopCause
+from .stop_cause import StopSignal
 from .stop_cause import cause_of as cause_of
 from .stop_cause import finished_fields as finished_fields
 from .stop_cause import latch_cause as latch_cause
@@ -349,7 +350,7 @@ class _Run:
         self.response_batches = {batch.scenario: batch for batch in response_batches(config)}
         self.pack_specs = pack_specs(config)
         self.progress = progress
-        self.stop = stop_event or asyncio.Event()
+        self.stop = stop_event or StopSignal()
         self.start = clock.monotonic()
         self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         self.load_custom_specs: list[RequestSpec] = []
@@ -487,8 +488,9 @@ class _Run:
         return True
 
     def _latch_requested_stop(self) -> bool:
-        """Latch the stop somebody asked for; a plain event (Python API) does not say who, so it means the user."""
-        return self.stop.is_set() and self._latch_stop(getattr(self.stop, "kind", None) or states.STOP_KIND_USER,
+        """Latch the stop somebody asked for; only our own signal says who, so a caller's event means the user."""
+        kind = self.stop.kind if isinstance(self.stop, StopSignal) else None
+        return self.stop.is_set() and self._latch_stop(kind or states.STOP_KIND_USER,
                                                        replace_soft=not self.inference_finished)
 
     def externally_cut_host_requests(self) -> dict[str, int]:

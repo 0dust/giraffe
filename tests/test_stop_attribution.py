@@ -12,6 +12,7 @@ import pytest
 from giraffe import conditions, judging, runner, states, summary_model, web
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.models import RunReport, Target
+from giraffe.stop_cause import StopSignal
 from tests.test_runner import (FakeClient, client as client, config, judge_summary, judged_pack_config,
                                load_config)
 from tests.test_stop_cause_contract import wait_event
@@ -23,12 +24,12 @@ SERVER_REALTIME = pytest.mark.realtime(reason="drives the web app's real run thr
 OVER_LIMIT = 2 * 1024**2
 
 
-class Shutdown(asyncio.Event):
+class Shutdown(StopSignal):
     """The stop event a shutting-down server or a SIGTERM hands to the runner."""
     kind = "shutdown"
 
 
-class UserStop(asyncio.Event):
+class UserStop(StopSignal):
     kind = "user"
 
 
@@ -438,8 +439,7 @@ def _target_abort(run): run.endpoint_health["service"]["abort_reason"] = "Endpoi
 
 
 def _shutdown(run):
-    run.stop.kind = "shutdown"
-    run.stop.set()
+    run.stop.request("shutdown")
 
 
 REQUEST_CAUSES = {
@@ -455,6 +455,10 @@ REQUEST_CAUSES = {
     # The target's own abort explains its requests better than an error count shared by every target.
     "errors_with_target_abort": (_then(_errors, _target_abort), "endpoint_unresponsive", "endpoint_unresponsive",
                                  "Endpoint service unresponsive", 45),
+    # A stop latched before the endpoint went silent decides every field of the record.
+    "shutdown_then_target_abort": (_then(_shutdown, _target_abort), "server_shutdown", "server_shutdown",
+                                   "server shut down", None),
+    "user_then_target_abort": (_then(_user, _target_abort), "user_stop", "user_stop", "cancelled by user", None),
 }
 
 
@@ -477,6 +481,24 @@ def test_cut_request_records_the_latched_cause(monkeypatch, client, current_run,
     record, = report.requests
     assert (record.status, record.termination_reason, record.error_code) == ("cancelled", termination, code)
     assert record.error.startswith(error) and record.termination_limit_seconds == limit
+
+
+@pytest.mark.parametrize("kind", ["maintenance", "memory", "shutdown"])
+def test_a_callers_own_event_is_a_user_stop_whatever_attributes_it_has(monkeypatch, client, kind):
+    """The Python API takes any asyncio.Event; only our own StopSignal names a cause."""
+    event = asyncio.Event()
+    event.kind = kind
+
+    class StoppingClient(FakeClient):
+        async def execute(self, spec, **kwargs):
+            event.set()
+            return await super().execute(spec, **kwargs)
+
+    FakeClient.delay = 1
+    monkeypatch.setattr(runner, "LLMClient", StoppingClient)
+    report = run_virtual(monkeypatch, runner.run_suite(config(samples=2, concurrency=1), stop_event=event))
+    assert report.observations["stop_cause"] == {"kind": "user", "text": "cancelled by user", "scope": None}
+    assert {row.termination_reason for row in report.requests} == {"user_stop"}
 
 
 def test_forced_cancellation_never_blames_the_user(monkeypatch, client):
