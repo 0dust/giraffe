@@ -382,6 +382,25 @@ def test_partly_run_conversation_condition_is_not_passed(monkeypatch):
     assert check.reasons[0].code == "budget_limited"
 
 
+@pytest.mark.parametrize("cause", ["timeout", "history_limit", "budget", "pass"])
+def test_saved_sessions_alone_keep_their_condition_verdict(monkeypatch, cause):
+    value = conversation_fixture()
+    if cause == "history_limit":
+        value["steps"][0]["expected_calls"][0]["result"]["padding"] = "x" * 1024
+    options = {"timeout": {}, "history_limit": {"context_limit": 512}, "budget": {"max_requests": 3}, "pass": {}}[cause]
+    report, _ = execute(monkeypatch, lambda payload, n: "conversation_success",
+                        delay=lambda payload, n: 60 if cause == "timeout" else 0,
+                        samples=1, tool_checks={"conversations": [value]}, **options)
+    # Three requests complete the first session and cut the second.
+    expected = {"pass": {"passed"}, "budget": {"passed", "inconclusive"}}.get(cause, {"inconclusive"})
+
+    def verdicts():
+        return {condition(report, f"tools_weather-result_{mode}")["status"] for mode in ("complete", "stream")}
+    assert verdicts() == expected
+    del tools_check(report).metrics["attempts"]
+    assert verdicts() == expected
+
+
 def test_duplicate_attempts_cannot_stand_in_for_a_missing_case():
     configured = RunConfig.model_validate({
         "targets": [{"name": "local", "url": "http://localhost/v1", "model": "fake"}], "checks": ["tools"], "samples": 2})
@@ -418,6 +437,10 @@ const conditions=['trip','other'].map(id=>({target:'local',condition:{id:`tools_
   planned:12,planned_kind:'upper_bound',started:2,completed:2,failed:0,status:'finished',request_statuses:{passed:2}}));
 renderTests([],{conditions,report:report([tools])});
 assert.deepEqual([...runViewState.conditionViews.values()].map(view=>view.status),['failed','inconclusive']);
+const sessions=check('tools','inconclusive',{metrics:{conversations:[
+  {fixture_id:'trip',mode:'complete',status:'inconclusive'},{fixture_id:'other',mode:'complete',status:'pass'}]}});
+renderTests([],{conditions:conditions.map(item=>({...item,failed:1,request_statuses:{failed:1,passed:1}})),report:report([sessions])});
+assert.deepEqual([...runViewState.conditionViews.values()].map(view=>view.status),['inconclusive','passed']);
 """)
 
 

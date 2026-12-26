@@ -1707,6 +1707,7 @@ function conditionResults(report) {
     for(const [scenario,row] of Object.entries(metrics.buckets || {}))result(check.target,scenario,row.status);
     for(const row of metrics.logprobs?.conditions || [])result(check.target,`consistency_c${row.level}_${row.shape}`,row.status);
     for(const [name,item] of Object.entries(metrics.cases || {}))for(const [level,row] of Object.entries(item.levels || {}))result(check.target,`stress_${name}_c${level}`,row.status);
+    for(const row of metrics.conversations || [])result(check.target,`tools_${row.fixture_id}_${row.mode}`,row.status);
     for(const row of metrics.attempts || [])if(row.kind==='conversation')result(check.target,row.condition_id,row.status);
     for(const item of Object.values(metrics.scenarios || {}))component({...item,target:check.target});
   };

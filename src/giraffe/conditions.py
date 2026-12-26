@@ -536,7 +536,9 @@ def _condition_verdicts(checks: list[dict]) -> dict[tuple[str, str], str]:
             add(target, identifier, row.get("status"))
         for row in (metrics.get("logprobs") or {}).get("conditions", []):
             add(target, f"consistency_c{row['level']}_{row['shape']}", row.get("status"))
-        for row in metrics.get("attempts", []):
+        for row in metrics.get("conversations", []):
+            add(target, f"tools_{row.get('fixture_id')}_{row.get('mode')}", row.get("status"))
+        for row in metrics.get("attempts", []):  # Adds attempts that never became a session.
             if row["kind"] == "conversation":
                 add(target, row["condition_id"], row["status"])
         for scenario in (metrics.get("scenarios") or {}).values():
