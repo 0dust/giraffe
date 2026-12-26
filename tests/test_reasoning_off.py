@@ -5,6 +5,7 @@ import json
 import httpx
 import pytest
 
+from giraffe import reason_codes as rc
 from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
 from giraffe.cli_parser import load_report
 from giraffe.fixtures import score_response
@@ -53,6 +54,7 @@ def found(record):
     ({"content": "<think>Two and two.</think>4"}, ["inline"]),
     ({"content": "Two and two.</think>4"}, ["inline"]),
     ({"reasoning_content": "\n", "reasoning": "Two and two.", "content": "4"}, ["field"]),
+    ({"reasoning_content": "<think></think>", "reasoning": "Two and two.", "content": "4"}, ["field"]),
 ])
 def test_reasoning_in_a_correct_answer_is_a_mismatch(monkeypatch, message, evidence, stream):
     record, _ = ask(monkeypatch, reply(message), EFFORT_NONE, stream=stream)
@@ -96,16 +98,35 @@ def test_reported_tokens_without_text_are_unverified(monkeypatch):
     assert found(record)[1:] == ("unverified_usage", [])
 
 
-def test_tokens_reported_before_the_final_usage_event_still_count(monkeypatch):
+@pytest.mark.parametrize("earlier", [
+    {"completion_tokens": 12}, {},
+    {"completion_tokens": 1},  # xAI counts reasoning tokens outside completion_tokens.
+])
+def test_tokens_reported_before_the_final_usage_event_still_count(monkeypatch, earlier):
     usage = {"prompt_tokens": 5, "completion_tokens": 12}
     rows = [{"choices": [{"delta": {"content": "4"}, "finish_reason": None}],
-             "usage": {**usage, "completion_tokens_details": {"reasoning_tokens": 10}}},
+             "usage": {"prompt_tokens": 5, **earlier, "completion_tokens_details": {"reasoning_tokens": 10}}},
             {"choices": [{"delta": {}, "finish_reason": "stop"}]}, {"choices": [], "usage": usage}]
     record, _ = ask(monkeypatch, lambda _: httpx.Response(
         200, headers={"content-type": "text/event-stream"},
         text="".join(f"data: {json.dumps(row)}\n\n" for row in rows) + "data: [DONE]\n\n"), EFFORT_NONE, stream=True)
     assert record.reasoning_tokens is None and record.score is True
     assert found(record)[1:] == ("unverified_usage", [])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_reasoning_field_with_text_is_read_without_an_off_setting(monkeypatch, stream):
+    message = {"reasoning_content": "\n", "reasoning": "Two and two."}
+    record, _ = ask(monkeypatch, reply(message, finish="length"), stream=stream)
+    assert record.reasoning == "Two and two."
+    assert record.status == "completed" and record.error_code == rc.REASONING_BUDGET_EXHAUSTED
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_an_unusable_second_reasoning_field_does_not_fail_a_correct_answer(monkeypatch, stream):
+    message = {"reasoning_content": "\n", "reasoning": {"summary": "Two and two."}, "content": "4"}
+    record, _ = ask(monkeypatch, reply(message), stream=stream)
+    assert record.valid and record.score is True and record.reasoning == "\n"
 
 
 @pytest.mark.parametrize("stream", [False, True])

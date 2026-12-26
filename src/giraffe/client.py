@@ -593,7 +593,7 @@ def _reasoning_off_setting(options: dict[str, Any]) -> tuple[str, bool] | None:
     return found and (found[0], found[1] and not contradicted)
 
 
-def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, reported_tokens: int | None) -> ReasoningOff:
+def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, tokens_reported: bool) -> ReasoningOff:
     """Compare a request for no reasoning with the reasoning the reply shows."""
     text, recognized = setting
     # Text before an unclosed tag is not reasoning, although it is not a final answer either.
@@ -609,7 +609,7 @@ def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, reported
         result = "unverified_setting"
     elif evidence:
         result = "mismatch"
-    elif reported_tokens:
+    elif tokens_reported:
         result = "unverified_usage"
     elif not record.valid:
         result = "unverified_reply"
@@ -1109,6 +1109,8 @@ class LLMClient:
         prefill_candidate = None
         observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
+        # Any count proves a report, even one the token accounting below rejects or a later event omits.
+        reasoning_tokens_reported = False
         reads_truncated = False
         read_id = 0
         finish_read_id = None
@@ -1270,6 +1272,7 @@ class LLMClient:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
+            nonlocal reasoning_tokens_reported
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1339,6 +1342,7 @@ class LLMClient:
                     if cached_tokens is not None:
                         record.cache_source = "usage.prompt_tokens_details.cached_tokens"
                 record.reasoning_tokens = reasoning_tokens
+                reasoning_tokens_reported = reasoning_tokens_reported or bool(reasoning_tokens)
                 if record.output_tokens is not None and reasoning_tokens is not None:
                     record.output_tokens = max(0, record.output_tokens - reasoning_tokens)
                 if completion_tokens is None:
@@ -1422,9 +1426,11 @@ class LLMClient:
                                                           spec.workload["top_logprobs"])
             if not access_probe:
                 reasoning = _text(content.get("reasoning_content") or content.get("reasoning"))
-                if not reasoning.strip():
-                    # A blank field must not hide text in the other one.
-                    reasoning = _text(content.get("reasoning") or reasoning)
+                alternate = content.get("reasoning")
+                if (isinstance(alternate, str) and alternate.strip()
+                        and not _mask_reasoning_tags(reasoning).strip()):
+                    # A field without reasoning text must not hide text in the other one.
+                    reasoning = _text(alternate)
             now = observed_at
             if streaming:
                 token_evidence = choice.get("logprobs")
@@ -1905,8 +1911,7 @@ class LLMClient:
             if reasoning_off_setting is not None:
                 record.reasoning_off = _reasoning_off(
                     reasoning_off_setting, record,
-                    # A final usage event can omit the count that an earlier one reported.
-                    reported_tokens=record.reasoning_tokens or previous_reasoning)
+                    tokens_reported=reasoning_tokens_reported)
             # Inline reasoning is known only once all fragments/tags have been
             # parsed. Reclassify bounded metadata without retaining extra text.
             answer_events = 0
