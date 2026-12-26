@@ -3088,11 +3088,13 @@ class RequestRecord(PersistedModel):
             return "reasoning_unseparated", "Reply mixed reasoning into the token count without reasoning_tokens."
         if self.output_tokens <= 1:
             return "short_answer", "Reply had one answer token or fewer."
-        if self.answer_reads < 2:
-            return "single_read", "Answer arrived in fewer than two network reads."
-        if (self.first_output_ms is None or self.last_output_ms is None
+        if self.answer_reads == 1:
+            return "single_read", "Only one network read contained visible answer text."
+        if self.answer_reads < 1 and self.read_timestamps_truncated:
+            return "truncated", "Answer-read timing evidence was truncated."
+        if (self.answer_reads < 1 or self.first_output_ms is None or self.last_output_ms is None
                 or self.last_output_ms <= self.first_output_ms):
-            return "no_timing", "First/last answer times were not recorded."
+            return "no_timing", "First/last answer times do not establish an interval."
         if self.tool_calls:
             return "tool_call", "Tool-call replies have no answer-token stream to time."
         first, last = self.first_read_output_tokens, self.last_read_output_tokens

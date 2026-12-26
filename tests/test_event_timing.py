@@ -366,6 +366,7 @@ async def test_read_evidence_cap_marks_read_distribution_unavailable(monkeypatch
         (.2, sse({"content": "B"})), (.3, sse({"content": "C"})),
         (.4, sse(finish="stop", usage={"completion_tokens": 3})), (.5, b"data: [DONE]\n\n")])
     assert record.read_timestamps_truncated and len(record.answer_read_timestamps_ms) == 2
+    assert record.generation_pace_reason[0] == "truncated"
     assert record.read_gaps_ms is None and record.tpot_direct_ms is None
 
 

@@ -11,7 +11,7 @@ import re
 import pytest
 
 from giraffe.availability import CAUSES, FORBIDDEN_TEXT, LIMITS, NO_ACTION_OK, WindowFacts, explain_window
-from giraffe.models import CHECK_NAMES, RequestRecord
+from giraffe.models import CHECK_NAMES, RequestRecord, RunReport
 from giraffe.performance import KPI_IDS, build_performance, metric
 from giraffe.states import METRIC_STATES
 from tests.performance_fixture import synthetic_report_1000
@@ -81,7 +81,8 @@ PACE_BASE = dict(stream=True, timing_schema=1, answer_reads=2, first_output_ms=1
                           "workload": {"token_evidence": {"usage": "rejected"}}}, "endpoint_unsupported", "rejected"),
     ("tpot", {"first_read_output_tokens": None, "last_read_output_tokens": None}, "endpoint_unsupported", "final token total"),
     ("tpot", {"output_tokens": 1, "completion_tokens": 1}, "too_few_samples", "Generation"),
-    ("tpot", {"answer_reads": 1}, "endpoint_unsupported", "single network read"),
+    ("tpot", {"answer_reads": 0}, "data_missing", "First/last"),
+    ("tpot", {"answer_reads": 0, "read_timestamps_truncated": True}, "data_missing", "shorter response"),
     ("tpot", {"first_output_ms": None}, "data_missing", "First/last"),
     ("tpot", {"reasoning": "private thought", "output_tokens": None}, "data_missing", "reasoning_tokens"),
     ("tpot", {"reasoning": "private thought", "reasoning_tokens": None}, "data_missing", "reasoning_tokens"),
@@ -117,6 +118,30 @@ def test_every_cause_branch_has_specific_copy(key, updates, cause, needle):
         assert row["action"] is None
     if key == "first_reasoning" and not updates:
         assert row["action"] is None
+
+
+def test_single_read_explains_the_missing_interval_without_diagnosing_buffering():
+    value = issue_report(**{**PACE_BASE, "answer_reads": 1, "output_events": SHARED_READ})
+    window = summary(value)
+    for key in ("tpot", "tpot_estimate", "generation_pace", "itl", "tpot_direct"):
+        row = window["metrics"][key]
+        assert row["value"] is None
+        assert (row["cause"], row["state"]) == ("data_missing", "insufficient_evidence")
+        assert "5/5" in row["reason"] and "network read" in row["reason"] and "interval" in row["reason"]
+        assert "buffer" not in row["reason"].lower() and "proxy" not in str(row).lower()
+        assert row["action"] == "Raise the output length. Check for buffering only if long answers still arrive all at once."
+        if key in window["distributions"]:
+            assert window["distributions"][key]["reason"] == row["reason"]
+
+
+def test_saved_single_read_diagnosis_is_recomputed_from_request_evidence():
+    raw = issue_report(**{**PACE_BASE, "answer_reads": 1}).model_dump(mode="json")
+    raw["performance"]["performance_schema"] = 8
+    target = raw["performance"]["targets"][0]
+    target["summaries"][target["default_window"]]["metrics"]["tpot"]["reason"] = "Old proxy diagnosis"
+    row = summary(RunReport.model_validate(raw))["metrics"]["tpot"]
+    assert "single network read" in row["reason"]
+    assert row["state"] == "insufficient_evidence"
 
 
 @pytest.mark.parametrize("load", [False, True])
@@ -205,6 +230,7 @@ def _old_pace(r):
     ({}, None), ({"valid": False}, "not_complete"), ({"status": "failed"}, "not_complete"),
     ({"stream": False}, "not_streamed"), ({"completion_tokens": None, "output_tokens": None}, "no_usage"),
     ({"output_tokens": None}, "reasoning_unseparated"), ({"output_tokens": 1}, "short_answer"),
+    ({"answer_reads": 0}, "no_timing"), ({"answer_reads": 0, "read_timestamps_truncated": True}, "truncated"),
     ({"answer_reads": 1}, "single_read"), ({"first_output_ms": None}, "no_timing"),
     ({"last_output_ms": None}, "no_timing"), ({"last_output_ms": 10}, "no_timing"),
     ({"first_read_output_tokens": None}, "final_only_usage"), ({"last_read_output_tokens": None}, "final_only_usage"),
