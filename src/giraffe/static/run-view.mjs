@@ -607,8 +607,15 @@ export function renderRequestTimings(record,baseline) {
   const target=baseline?.targets?.find(item=>item.target===record.target);
   const match=duration!=null&&Array.isArray(target?.request_timings)&&target.request_timings.find(item=>item?.request_id===record.id);
   const hint=(description,measurement)=>[description,baseline&&`Baseline comparison · ${requestTimingChange(measurement)}`].filter(Boolean).join(' · ');
+  const pair=record.service_timing;
+  const services=pair?.source==='litellm.openai_headers'&&pair.scope==='non_streaming_response'
+    &&[pair.gateway_overhead_ms,pair.provider_processing_ms].every(value=>finitePerformance(value)&&value>=0)
+    ?metric('Gateway overhead',requestMilliseconds(pair.gateway_overhead_ms),'Reported by LiteLLM for this response')
+      +metric('Model server processing',requestMilliseconds(pair.provider_processing_ms),'Provider API time. Any remaining wait is unattributed.')
+    :'';
   return metric('Time to first answer',requestMilliseconds(record.first_output_ms),hint('First answer observed by the client',match?.first_output_ms))
-    +metric('Server prefill time',requestMilliseconds(duration),hint(source.join(' · '),match?.prefill_ms));
+    +metric('Server prefill time',requestMilliseconds(duration),hint(source.join(' · '),match?.prefill_ms))
+    +services;
 }
 export function renderRequestTermination(record) {
   const labels={request_timeout:'Request timeout reached',user_stop:'Stopped by user',run_duration_limit:'Run traffic duration limit reached',memory_limit:'Memory guardrail reached',error_threshold:'Error threshold reached',rate_limit_threshold:'HTTP 429 rate limit threshold',intentional_deadline:'Intentional deadline probe'};

@@ -2685,6 +2685,34 @@ class PrefillPromptCounts(PersistedModel):
         return any(value is not None for value in (self.source, self.processed_tokens, self.cached_tokens))
 
 
+class ServiceTiming(PersistedModel):
+    """Two durations reported on a single non-streaming response."""
+
+    source: Literal["litellm.openai_headers"]
+    scope: Literal["non_streaming_response"]
+    gateway_overhead_ms: float = Field(strict=True, ge=0)
+    provider_processing_ms: float = Field(strict=True, ge=0)
+
+    @classmethod
+    def qualified(cls, value, request: dict) -> ServiceTiming | None:
+        """Use the terminal outcome and body receipt, including on saved and journal reads."""
+        if (value is None or request.get("stream") is not False or request.get("sent") is not True
+                or request.get("not_dispatched") or request.get("status") != states.REQUEST_COMPLETED
+                or request.get("valid") is not True or request.get("http_status") != 200
+                or not isinstance(request.get("scenario"), str) or request["scenario"] in states.SETUP_PROBE_SCENARIOS):
+            return None
+        try:
+            pair = cls.model_validate(value)
+        except ValidationError:
+            return None
+        receipt, elapsed = request.get("stream_end_ms"), request.get("elapsed_ms")
+        if (type(receipt) not in (int, float) or type(elapsed) not in (int, float)
+                or not 0 < receipt <= elapsed <= sys.float_info.max
+                or pair.gateway_overhead_ms + pair.provider_processing_ms > math.nextafter(receipt, math.inf)):
+            return None
+        return pair
+
+
 PREFILL_SOURCES = {"llamacpp.timings": "llama.cpp", "ollama.timings": "Ollama"}
 
 
@@ -2745,6 +2773,11 @@ class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
 
+    @field_validator("service_timing", mode="before")
+    @classmethod
+    def optional_service_timing(cls, value, info: ValidationInfo):
+        return ServiceTiming.qualified(value, info.data)
+
     @field_validator("prefill", "prefill_prompt_counts", mode="wrap")
     @classmethod
     def optional_prefill(cls, value, handler, info: ValidationInfo):
@@ -2800,7 +2833,7 @@ class RequestRecord(PersistedModel):
         if not self.tool_call_reply:
             result.pop("tool_call_reply", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
-                     "identity", "gateway_evidence",
+                     "identity", "gateway_evidence", "service_timing",
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
@@ -2819,6 +2852,7 @@ class RequestRecord(PersistedModel):
     _system_fingerprint: str | None = PrivateAttr(default=None)
     _prefill_build_invalid: bool = PrivateAttr(default=False)
     _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
+    _service_timing_candidate: ServiceTiming | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -2940,6 +2974,7 @@ class RequestRecord(PersistedModel):
     input_chars: int = 0
     requested_max_tokens: int = 0
     stream: bool = True
+    service_timing: ServiceTiming | None = None
     traffic_rate_rps: float | None = None
     traffic_class: str | None = None
     scheduled_offset_ms: float | None = None
