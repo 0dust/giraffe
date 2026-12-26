@@ -493,14 +493,15 @@ Repeats sent in different numbers pair only when each run graded them all alike.
 
 Models can answer the same question differently from run to run. Giraffe runs
 an exact sign test on the questions lost and gained, and says when random
-variation could explain the split, unless some repeats were left out. To separate a real change from chance, ask
-each question several times or set temperature to 0.
+variation could explain the split, unless some repeats were left out. To
+separate a real change from chance, ask each question several times or set
+temperature to 0.
 
 Reports from older versions lack the identity needed for pairing. Giraffe
 names the run to repeat. Baseline evidence opens from the named snapshot, or
-from the matching run in History if the snapshot was deleted or replaced. `giraffe compare` lists up to 10 questions
-per target and direction. Use `--output-format json` for all of them under
-`answer_changes`.
+from the matching run in History if the snapshot was deleted or replaced.
+`giraffe compare` lists up to 10 questions per target and direction. Use
+`--output-format json` for all of them under `answer_changes`.
 
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing
