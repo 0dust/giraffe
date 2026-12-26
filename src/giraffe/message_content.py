@@ -125,7 +125,7 @@ def image_data(messages: Iterable[dict[str, Any]]) -> list[str]:
 
 def without_quoted_images(value: Any, images: Collection[str]) -> Any:
     """Text or JSON a server returned, without data it quoted from these images. The rest is unchanged."""
-    if not images:
+    if not images or value is None or isinstance(value, (int, float)):
         return value
     if isinstance(value, dict):
         return {key: without_quoted_images(item, images) for key, item in value.items()}
@@ -134,7 +134,7 @@ def without_quoted_images(value: Any, images: Collection[str]) -> Any:
     if isinstance(value, BaseModel):
         return value.model_copy(update={name: without_quoted_images(getattr(value, name), images)
                                         for name in type(value).model_fields})
-    if not isinstance(value, str):
+    if not isinstance(value, str) or len(value) < 20:  # Too short for a match or a data URL.
         return value
 
     def replace(match: re.Match[str]) -> str:
