@@ -4683,10 +4683,11 @@ NOT_JUDGED = "neither right nor wrong"
 
 
 def capped(output):
-    return {"output": output, "finish_reason": "length"}
+    return {"output": output, "output_chars": len(output), "finish_reason": "length"}
 
 
 CUT = capped("Let me reason through the answer")
+LONG_CUT = capped("Let me reason through the answer. " + " ".join(map(str, range(100))))
 THINKING = "think again. " * 40
 SPENT = {"output": "", "reasoning": THINKING, "finish_reason": "length", "valid": False,
          "error_code": "reasoning_budget_exhausted"}
@@ -4828,6 +4829,8 @@ def saved_by_scoring_version_1(report, *, warnings=True):
     """
     old = report.model_copy(deep=True, update={"run_id": "older"})
     del old.manifest["answer_scoring_version"]
+    if not warnings:
+        del old.manifest["config"]["prefill"]
     for index, record in enumerate(old.requests):
         if record.score_code is not None:
             old.requests[index] = record.model_copy(update={
@@ -4929,8 +4932,8 @@ def test_ordinary_truncation_keeps_an_older_baseline_comparable(client, monkeypa
 
 @pytest.mark.parametrize("retention,reply,withheld", [
     ("all", capped(LOOP), True), ("none", capped(LOOP), True),
-    # Without the text, an ordinary cut-off reply cannot be told from a loop.
-    ("all", CUT, False), ("none", CUT, True),
+    # Without the text, a long ordinary cut-off reply cannot be told from a loop.
+    ("all", LONG_CUT, False), ("none", LONG_CUT, True),
 ])
 def test_baselines_saved_before_repetition_warnings(client, monkeypatch, retention, reply, withheld):
     from giraffe.reporting import _retained
@@ -4940,6 +4943,32 @@ def test_baselines_saved_before_repetition_warnings(client, monkeypatch, retenti
     assert all(bool(r.output) == (retention == "all") for r in old.requests)
     target, rows, reasons = compared(report, old)
     assert target["status"] == ("inconclusive" if withheld else "pass"), target["summary"]
+    assert bool(reasons) == bool(withheld_rows(rows)) == withheld
+
+
+@pytest.mark.parametrize("warnings,reply,withheld", [
+    (False, capped(LONG_CUT["output"][:3]), False),
+    (False, capped(LONG_CUT["output"][:63]), False),
+    (False, capped(LONG_CUT["output"][:64]), True),
+    # Builds that recorded the warning ruled out a loop, whatever the length.
+    (True, LONG_CUT, False),
+    (True, capped(LOOP), True),
+], ids=["3_chars", "63_chars", "64_chars", "warning_absent", "warning_recorded"])
+def test_a_removed_reply_hides_a_real_drop_only_if_it_may_have_looped(client, monkeypatch, warnings, reply, withheld):
+    from giraffe.reporting import _retained
+
+    replies = every(30, reply, start=1)
+    old = _retained(saved_by_scoring_version_1(
+        scored_run(client, monkeypatch, replies, retention="none"), warnings=warnings))
+    cut, = (r for r in old.requests if r.finish_reason == "length")
+    assert (cut.output, cut.output_chars, cut.score) == ("", len(reply["output"]), None)
+    wrong = every(5, {"output": "wrong"})
+    also_wrong = every(5, {"output": "wrong"}, start=1)
+    report = scored_run(client, monkeypatch, lambda spec: wrong(spec) | also_wrong(spec), retention="none")
+    target, rows, reasons = compared(report, old)
+    row = rows["correctness", "correctness_c1", "correctness_rate"]
+    assert (row["baseline"], row["current"]) == (1, .6)
+    assert row["status"] == target["status"] == ("inconclusive" if withheld else "fail"), target["summary"]
     assert bool(reasons) == bool(withheld_rows(rows)) == withheld
 
 

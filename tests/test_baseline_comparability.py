@@ -55,12 +55,17 @@ def test_comparison_requires_both_sides_on_current_outcome_counting(current_vers
 @pytest.mark.parametrize("change,named", [
     ({}, True),
     ({"valid": False}, False),
-    # Early reports lack the warning: the saved text decides, and removed text cannot rule a loop out.
+    # Builds that recorded the warning: a missing one means no loop.
     ({"response_warnings": []}, False),
-    ({"response_warnings": [], "output": "the box is gray. " * 40}, True),
-    ({"response_warnings": [], "output": "<think>" + "the box is gray. " * 40}, False),
-    ({"response_warnings": [], "output": ""}, True),
-    ({"response_warnings": [], "output": "", "output_chars": 0}, False),
+    ({"response_warnings": [], "output": "", "output_chars": 5000}, False),
+    # Earlier builds: the saved text decides, then its length. A loop needs at least 64 characters.
+    ({"predates_warning": True}, True),
+    ({"predates_warning": True, "response_warnings": []}, False),
+    ({"predates_warning": True, "response_warnings": [], "output": "the box is gray. " * 40}, True),
+    ({"predates_warning": True, "response_warnings": [], "output": "<think>" + "the box is gray. " * 40}, False),
+    ({"predates_warning": True, "response_warnings": [], "output": "", "output_chars": 64}, True),
+    ({"predates_warning": True, "response_warnings": [], "output": "", "output_chars": 63}, False),
+    ({"predates_warning": True, "response_warnings": [], "output": "", "output_chars": 0}, False),
     ({"finish_reason": "stop"}, False),
     ({"score": True}, False),
     ({"scorer": "judge"}, False),
@@ -75,6 +80,8 @@ def test_answer_scoring_reason_needs_a_loop_the_older_rules_left_unscored(change
     previous = current.model_copy(deep=True)
     del previous.manifest["answer_scoring_version"]
     change = dict(change)
+    if change.pop("predates_warning", False):
+        del previous.manifest["config"]["prefill"]
     required, scorer = change.pop("required", True), change.pop("scorer", "contains")
     for run in (current, previous):
         run.checks[0].required = required

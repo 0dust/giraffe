@@ -33,7 +33,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
-from .fixtures import _response_warnings, custom_fixture_checks_active, final_answer
+from .fixtures import _MIN_REPEATED_CHARS, _response_warnings, custom_fixture_checks_active, final_answer
 from .load_observations import WINDOW_TOLERANCE_MS, arrival_clocks_consistent
 from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
@@ -3074,11 +3074,15 @@ def _unscored_by_older_rules(run: RunReport) -> dict[str, RequestRecord]:
     if run.manifest.get("answer_scoring_version", 1) == states.ANSWER_SCORING_VERSION:
         return {}
 
+    # Configurations gained this key after replies gained the warning, so with it a missing warning means no loop.
+    warned = "prefill" in run.manifest.get("config", {})
+
     def may_repeat(record: RequestRecord) -> bool:
-        # Early reports never recorded this warning. Without the reply text a loop cannot be ruled out.
-        return ("repeated_tail" in record.response_warnings
-                or (not record.output and bool(record.output_chars))
-                or "repeated_tail" in _response_warnings(final_answer(record.output)[0]))
+        if warned or "repeated_tail" in record.response_warnings:
+            return "repeated_tail" in record.response_warnings
+        if not record.output:
+            return record.output_chars >= _MIN_REPEATED_CHARS
+        return "repeated_tail" in _response_warnings(final_answer(record.output)[0])
 
     return {r.id: r for r in run.requests if r.valid and r.finish_reason == "length" and r.score is None
             and r.evaluation and r.evaluation.scorer in {"exact", "contains"} and may_repeat(r)}

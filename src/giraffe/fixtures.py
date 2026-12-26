@@ -423,14 +423,18 @@ def _joins_number(text: str, start: int, end: int) -> bool:
 
 
 def _contains(actual: str, expected: str) -> bool:
+    # Repetitive text can match at every position. After the first match, search for a short
+    # prefix and compare the whole text only where the boundaries fit.
+    head = expected[:32]
+    limit = len(actual) - len(expected) + len(head)
     start = actual.find(expected)
     while start >= 0:
         end = start + len(expected)
         left = expected and expected[0].isalnum() and start and actual[start - 1].isalnum()
         right = expected and expected[-1].isalnum() and end < len(actual) and actual[end].isalnum()
-        if not left and not right and not _joins_number(actual, start, end):
+        if not left and not right and not _joins_number(actual, start, end) and actual.startswith(expected, start):
             return True
-        start = actual.find(expected, start + 1)
+        start = actual.find(head, start + 1, limit)
     return False
 
 
@@ -1350,7 +1354,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
                 spec.scorer == "contains" and code == rc.ANSWER_REPEATED_TEXT and _unfinished_loop(answer, actual, expected)):
             code = rc.ANSWER_TRUNCATED  # The expected answer may itself repeat and still be unfinished.
         # A loop that never gave the answer is wrong: a larger cap only extends it.
-        looped = code == rc.ANSWER_REPEATED_TEXT and not _contains(actual, expected)
+        looped = code == rc.ANSWER_REPEATED_TEXT and not (score if spec.scorer == "contains" else _contains(actual, expected))
         # Truncated text may be tag-less (prompt-opened) reasoning; a found ``contains`` text proves nothing.
         incomplete = not looped and (not score or spec.scorer == "contains")
         message = "Answer matches the fixture." if score else "Answer differs from the fixture."

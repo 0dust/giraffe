@@ -2,7 +2,8 @@
 
 import pytest
 
-from giraffe.fixtures import _unfinished_loop, score_response
+from giraffe import fixtures
+from giraffe.fixtures import _contains, _unfinished_loop, score_response
 from giraffe.models import RequestRecord, RequestSpec
 from tests.test_fixtures import record
 
@@ -223,6 +224,58 @@ def test_unfinished_loop_search_copies_little_text(actual, expected, unfinished)
 
     assert _unfinished_loop(actual, Counted(actual), Counted(expected)) is unfinished
     assert copied <= 50 * min(len(actual), len(expected))
+
+
+HA_END = "ha " * 12 + "end"
+
+
+@pytest.mark.parametrize("actual,expected,found", [
+    ("aaaa", "aa", False),
+    ("aaaa aa", "aa", True),
+    ("- - - -", "- -", True),
+    ("1.42 then 42", "42", True),
+    ("1.42 then 42.5", "42", False),
+    ("0" * 100 + " " + "0" * 40, "0" * 40, True),
+    # Longer than the prefix searched after a first match that has no boundary.
+    (f"x{HA_END} {HA_END}", HA_END, True),
+    (f"x{HA_END} {HA_END}s", HA_END, False),
+    (f"x{HA_END} {HA_END[:-1]}x", HA_END, False),
+    (f"x{HA_END} {HA_END[:-1]}", HA_END, False),
+])
+def test_contains_checks_every_overlapping_match(actual, expected, found):
+    assert _contains(actual, expected) is found
+
+
+@pytest.mark.parametrize("finish_reason", ["length", "stop"])
+@pytest.mark.parametrize("answer,expected", [
+    ("0" * 20_000, "0" * 10_000),
+    ("-" * 20_000, "-" * 9_998 + "X-"),
+], ids=["every_match_joins_digits", "only_the_prefix_matches"])
+def test_repetitive_contains_mismatch_is_searched_once_in_bounded_work(monkeypatch, answer, expected, finish_reason):
+    searched, calls = 0, 0
+
+    class Counted(str):
+        def find(self, text, *args):
+            nonlocal searched
+            searched += len(text)
+            return super().find(text, *args)
+
+        def startswith(self, text, *args):
+            nonlocal searched
+            searched += len(text)
+            return super().startswith(text, *args)
+
+    def contains(actual, wanted):
+        nonlocal calls
+        calls += 1
+        return _contains(Counted(actual), wanted)
+
+    monkeypatch.setattr(fixtures, "_contains", contains)
+    spec = _spec(scorer="contains", expected=expected)
+    result = score_response(spec, record(spec, answer, finish_reason=finish_reason))
+    assert result.score is (None if finish_reason == "length" and "X" in expected else False)
+    assert calls == 1
+    assert searched <= 50 * len(answer)
 
 
 @pytest.mark.parametrize("scorer", ["exact", "contains"])

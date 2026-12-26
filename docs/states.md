@@ -469,9 +469,9 @@ used version 1, which left every unmatched `exact` or `contains` answer at the o
 cap unscored. When the versions differ and the older run has unscored `exact` or
 `contains` replies that [repeat text until the output cap](running.md#response-warnings),
 the affected correctness comparisons are withheld with `answer_scoring_differs`.
-Early reports did not record that warning, so their saved reply text is checked
-instead. If `retention` removed the text, every such reply cut off at the cap counts
-as possibly repeated. Timing and
+Reports whose saved configuration has no `prefill` key may predate that warning, so
+their saved reply text is checked instead. If `retention` removed the text, such a
+reply counts as possibly repeated when it had at least 64 characters. Timing and
 delivery still compare, except in `multi_user`, where a wrong answer is also a
 request error.
 
