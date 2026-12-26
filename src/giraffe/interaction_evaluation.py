@@ -11,7 +11,7 @@ from .request_outcome import request_outcome
 from .session_metrics import performance
 from .states import REQUEST_OUTCOME_ERRORS
 from .timing import qualified_violations
-from .tool_checks import is_discovery_rejection, tool_cases
+from .tool_checks import got_no_answer, is_discovery_rejection, tool_cases
 
 
 _WORKLOAD_OBSERVED = "Bounded workload observed; untested combinations remain unverified."
@@ -224,9 +224,8 @@ def _tool_attempts(cases, records, results, conversations):
     rows = []
     for case_id, case in cases.items():
         count = counts[case_id]
-        # The runner gives up on a case whose first attempt ends in a request error.
-        not_repeated = (count.total() == 1 < case.attempts and case_id in last
-                        and request_outcome(last[case_id]) in REQUEST_OUTCOME_ERRORS)
+        # The runner gives up on a case whose first attempt got no answer.
+        not_repeated = count.total() == 1 < case.attempts and case_id in last and got_no_answer(last[case_id])
         count["unfinished"] += max(0, case.attempts - count.total())
         condition = condition_for(case.scenario)
         rows.append({

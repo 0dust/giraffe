@@ -1007,7 +1007,7 @@ the end. One wrong or failed attempt fails the check. An unverified or unfinishe
 attempt prevents a pass. Results list the attempts passed for each case.
 
 A case whose first attempt ends in a request error (an HTTP error, a timeout or a
-malformed response) is not repeated. A server that cannot handle a tool request
+malformed response), or cannot be prepared locally, is not repeated. A server that cannot handle a tool request
 therefore uses no more of `stop_after_errors` and `unresponsive_after_failures` than a
 single attempt, and the other checks and targets still run. Once a case has been
 answered, later errors are treated as intermittent and its attempts continue.

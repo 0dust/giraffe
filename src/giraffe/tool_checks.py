@@ -8,6 +8,8 @@ from typing import Literal
 from giraffe.models import RequestRecord, RunConfig, ToolConversationFixture, ToolFixture
 
 from . import question_data
+from .request_outcome import request_outcome
+from .states import REQUEST_OUTCOME_ERRORS
 
 
 @cache
@@ -75,6 +77,12 @@ def tool_schedule(config: RunConfig) -> Iterator[ToolCase]:
     for _ in range(config.effective_check("tools")["samples"]):
         yield from (case for case in cases if case.kind != "forced")
     yield from (case for case in cases if case.kind == "forced")
+
+
+def got_no_answer(record: RequestRecord) -> bool:
+    """Whether an attempt ended in a request error or could not be prepared; both spend the run's error allowance."""
+    outcome = request_outcome(record)
+    return outcome in REQUEST_OUTCOME_ERRORS or outcome == "not_dispatched"
 
 
 def is_discovery_rejection(record: RequestRecord) -> bool:

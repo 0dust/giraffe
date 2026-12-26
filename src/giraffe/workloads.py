@@ -15,11 +15,10 @@ from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, Che
 from giraffe.models import _check_config
 from giraffe.question_data import data, pack
 from giraffe.question_templates import fragment, template
-from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection as _context_rejection
 from giraffe.response_evaluation import serving_failure as _serving_failure
 from giraffe.session_sampling import session_prompt, session_value
-from giraffe.tool_checks import default_tool_fixture, tool_cases, tool_schedule
+from giraffe.tool_checks import default_tool_fixture, got_no_answer, tool_cases, tool_schedule
 
 # One settings block can drive multiple selectable workloads.
 WORKLOAD_CHECKS: dict[str, set[str]] = {}
@@ -564,7 +563,7 @@ async def tools(run, target, client):
                 record = await run.request(target, client, tool_request(config, case))
             if record is None:
                 continue
-            if request_outcome(record) not in states.REQUEST_OUTCOME_ERRORS:
+            if not got_no_answer(record):
                 answered.add(case.scenario)
             elif case.attempts > 1 and case.scenario not in answered:
                 # Repeating a case the server never answered could end the run or mark the server

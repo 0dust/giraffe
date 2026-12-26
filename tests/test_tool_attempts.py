@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections import Counter
 
+import httpx
 import pytest
 
 from giraffe.ci_output import _md_lines
@@ -285,6 +286,30 @@ def test_server_error_on_every_tool_request_leaves_the_next_target_tested(monkey
     assert report.abort_reason is None
     assert (tools_check(report).status, tools_check(report, "local1").status) == ("fail", "pass")
     assert all(counts(item) == {"errored": 1, "unfinished": 5} for item in tools_check(report).metrics["attempts"])
+
+
+@pytest.mark.parametrize("fixtures", [
+    {"fixtures": [choice_fixture("required").model_dump() | {"fixture_id": name} for name in ("one", "two")]},
+    {"conversations": [conversation_fixture() | {"fixture_id": name} for name in ("one", "two")]}])
+def test_unprepared_tool_requests_leave_the_next_target_tested(monkeypatch, fixtures):
+    build = httpx.AsyncClient.build_request
+
+    async def body():
+        with ScriptedEndpoint(lambda payload, n: "healthy") as broken, ScriptedEndpoint(
+                lambda payload, n: "tool_choice_honored" if "fixtures" in fixtures else "conversation_success") as healthy:
+            def build_request(self, method, url, **options):
+                if str(url).startswith(broken.url) and "get_weather" in str(options):
+                    raise ValueError("cannot prepare")
+                return build(self, method, url, **options)
+            monkeypatch.setattr(httpx.AsyncClient, "build_request", build_request)
+            return await run_suite(config(broken, healthy, tool_checks=fixtures)), broken
+    report, broken = run_virtual(monkeypatch, body())
+    assert report.abort_reason is None
+    assert broken.tool_requests == []
+    assert sum(record.not_dispatched for record in report.requests) == 4
+    assert (tools_check(report).status, tools_check(report, "local1").status) == ("inconclusive", "pass")
+    assert all(counts(item) == {"unverified": 1, "unfinished": 5} and item["not_repeated"]
+               for item in tools_check(report).metrics["attempts"])
 
 
 def test_discovery_rejection_is_inconclusive_and_not_called_unfinished(monkeypatch):
