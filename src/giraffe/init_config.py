@@ -21,28 +21,45 @@ ENGINES = {
 }
 
 
-def write_config(output: Path, *, engine: str, url: str | None = None, force: bool = False) -> None:
+def write_config(output: Path, *, engine: str, url: str | None = None, model: str | None = None,
+                 force: bool = False) -> None:
     if output.exists() and not force:
         raise ValueError(f"Configuration already exists: {output}; use --force to overwrite it")
+    if model is not None and not model.strip():
+        raise ValueError("--model must not be empty")
     port, profile = ENGINES[engine]
     target = {"name": engine, "url": url or f"http://127.0.0.1:{port}/v1",
-              "model": "replace-with-served-model-id", "metrics_profile": profile}
+              "model": model or "replace-with-served-model-id", "metrics_profile": profile}
     values = {"config_version": 2, "targets": [target], "checks": list(DEFAULT_CHECKS),
               "max_requests": None, "default_concurrency": 4}
     # Validate before discovery so invalid URLs cannot create an unusable file.
     RunConfig.model_validate(values)
     if url:
         from giraffe.preflight import ModelDiscovery, PreflightError, discover_models
+        from giraffe.terminal_summary import visible_text
+        unchecked = "Note: could not check --model; the server's model list was unavailable or empty."
         try:
             discovered = asyncio.run(discover_models(ModelDiscovery(url=url), allow_manual=True))
             models = discovered["models"]
-            if len(models) == 1:
+            # Server-supplied IDs may hold terminal control characters; escape them for display only.
+            served = ", ".join(visible_text(item) for item in models)
+            if model is not None:
+                if not models:
+                    print(unchecked, file=sys.stderr)
+                elif model not in models:
+                    print(f"Warning: {visible_text(model)} is not in the served model list: {served}",
+                          file=sys.stderr)
+            elif len(models) == 1:
                 target["model"] = models[0]
+            elif models:
+                print(f"Served models: {served}", file=sys.stderr)
+                print(f"Note: set targets[].model in {output} to one of them.", file=sys.stderr)
             else:
-                print("Note: set targets[].model to the served model ID; discovery did not return exactly one model.",
+                print("Note: set targets[].model to the served model ID; discovery found no model list or no models.",
                       file=sys.stderr)
         except PreflightError:
-            print("Warning: model discovery unavailable; set targets[].model before running.", file=sys.stderr)
+            print("Warning: model discovery unavailable; set targets[].model before running."
+                  if model is None else unchecked, file=sys.stderr)
     comments = ("# url: OpenAI-compatible API base for your running server.\n"
                 "# model: exact served model ID; replace the placeholder before running.\n"
                 "# checks: select the checks to run (giraffe describe lists all checks).\n"
