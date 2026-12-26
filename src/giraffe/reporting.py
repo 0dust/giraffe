@@ -981,19 +981,22 @@ def _stream_options_difference(current: list[RequestRecord], old: list[RequestRe
             if record.stream:
                 shape = (record.fixture_id, (record.load_point or {}).get("shape"))
                 counts[shape][signature(record) or known.get(record.request_hash)] += 1
-        mixes.append({shape: {options: Fraction(count, counts.total()) for options, count in counts.items()}
-                      for shape, counts in counts.items()})
+        mixes.append(counts)
     results = []
     for shape in mixes[0].keys() & mixes[1].keys():
-        latest, previous = (mix[shape] for mix in mixes)
-        if latest == previous:
+        cohorts = [mix[shape] for mix in mixes]
+        sizes = [counts.total() for counts in cohorts]
+        options = cohorts[0].keys() | cohorts[1].keys()
+        if all(cohorts[0][option]*sizes[1] == cohorts[1][option]*sizes[0] for option in options):
             continue
-        # Unrecorded options could be anything. The mixes differ for certain only
-        # when the recorded shares alone cannot fit in one common mix.
-        recorded = sum(max(latest.get(options, 0), previous.get(options, 0))
-                       for options in (latest.keys() | previous.keys()) - {None})
-        results.append(_WORK_DIFFERS if recorded > 1 else
-                       _work_unrecorded(None not in latest, None not in previous))
+        # Runs with equal mixes split into the same number of equal blocks per option.
+        # Unrecorded options could be anything, so the mixes differ for certain only
+        # when the recorded requests alone need more blocks than there are.
+        blocks = math.gcd(*sizes)
+        needed = sum(max(math.ceil(Fraction(counts[option]*blocks, size)) for counts, size in zip(cohorts, sizes))
+                     for option in options - {None})
+        results.append(_WORK_DIFFERS if needed > blocks else
+                       _work_unrecorded(*[None not in counts for counts in cohorts]))
     return _combine_work(*results)
 
 
@@ -1196,12 +1199,16 @@ def _input_work_changed(current, old, threshold, *, include_tail=False, compare_
 
 
 def _work_samples_changed(lengths, threshold):
-    recorded = [bool(values) and None not in values for values in lengths]
-    if not all(recorded):
-        return _work_unrecorded(*recorded)
-    medians = [median(values) for values in lengths]
-    changed = max(medians) > min(medians) * (1 + threshold / 100) or _length_mix_differs(lengths, threshold)
-    return _WORK_DIFFERS if changed else None
+    if not all(lengths):
+        return _work_unrecorded(*map(bool, lengths))
+    # A missing count could be anything from zero up. The medians differ for certain
+    # only when they stay apart for every value it could have.
+    lowest, highest = ([median([missing if value is None else value for value in values]) for values in lengths]
+                       for missing in (0, float_info.max))
+    if max(lowest) > min(highest) * (1 + threshold / 100):
+        return _WORK_DIFFERS
+    return (_work_unrecorded(*[None not in values for values in lengths])
+            or (_WORK_DIFFERS if _length_mix_differs(lengths, threshold) else None))
 
 
 def _measured_token_work_changed(current, old, threshold, measure):
@@ -1257,19 +1264,21 @@ def _live_input_work_changed(current, old, threshold, *, compare_output=False):
                 or differs(latest.input_tokens, previous.input_tokens)
                 or compare_output and any(map(differs, output_work(latest), output_work(previous)))):
             return _WORK_DIFFERS
-    recorded = [bool(records) and len(history) == len(turns)
-                and all(record.request_hash and record.input_tokens is not None for record in turns)
-                and not (compare_output and any(None in output_work(history[position]) for position in shared))
-                for records, turns, history in zip((current, old), live, histories)]
-    if not all(recorded):
-        return _work_unrecorded(*recorded)
+    unrecorded = _work_unrecorded(*[
+        all(record.request_hash and record.input_tokens is not None for record in turns)
+        and not (compare_output and any(None in output_work(history[position]) for position in shared))
+        for turns, history in zip(live, histories)])
+    # Turns can only be matched further when both runs record every position.
+    if unpositioned := _work_unrecorded(*[bool(records) and len(history) == len(turns)
+                                          for records, turns, history in zip((current, old), live, histories)]):
+        return _combine_work(unpositioned, unrecorded)
 
     positions = [sorted(history) for history in histories]
     common = min(map(len, positions))
     if not common or positions[0][:common] != positions[1][:common]:
         return _WORK_DIFFERS
     if len(positions[0]) == len(positions[1]):
-        return None
+        return unrecorded
 
     # An extra exact-recall repetition has a fresh marker. Other extra turns
     # need a witnessed repetition of the same history and actual work.
@@ -1279,6 +1288,9 @@ def _live_input_work_changed(current, old, threshold, *, compare_output=False):
     def completed(record):
         return _user_valid_completion(record) and None not in output_work(record)
 
+    unrecorded = _combine_work(unrecorded, _work_unrecorded(*[
+        all(None not in output_work(record) for record in history.values()) for history in histories]))
+    results = [unrecorded]
     shorter, longer = sorted(histories, key=len)
     witnessed = {observed_turn(turn, record) for (_, turn), record in shorter.items() if completed(record)}
     for (sequence, turn), record in longer.items():
@@ -1286,8 +1298,8 @@ def _live_input_work_changed(current, old, threshold, *, compare_output=False):
             continue
         verified_recall = record.workload.get("task_type") == "exact_repeat" and record.score is True
         if not completed(record) or not (verified_recall or observed_turn(turn, record) in witnessed):
-            return _work_unrecorded(*[all(None not in output_work(item) for item in history.values())
-                                      for history in histories]) or _WORK_DIFFERS
+            # A turn is only known to be unwitnessed when nothing it could match is missing.
+            results.append(unrecorded or _WORK_DIFFERS)
 
     cohorts = []
     for history in histories:
@@ -1300,7 +1312,6 @@ def _live_input_work_changed(current, old, threshold, *, compare_output=False):
     measures = (lambda r: r.input_tokens, lambda r: r.output_tokens, _total_generated_tokens)
     if compare_output:
         measures += (lambda r: r.output_chars,)
-    results = []
     for turn in cohorts[0]:
         for measure in measures:
             lengths = [[measure(record) for record in turns[turn]] for turns in cohorts]

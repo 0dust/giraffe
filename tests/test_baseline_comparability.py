@@ -828,6 +828,21 @@ def test_load_point_separates_missing_stream_options_from_changed_ones(
             "work_changed", _STREAM, comparability)
 
 
+def test_load_point_stream_options_differ_when_no_assignment_of_a_missing_request_matches():
+    current, previous = _stream_load_report(), _stream_load_report()
+    for run in (current, previous):
+        for index, record in enumerate(_point_requests(run)):
+            _set_requests([record], {"requested_stream_usage": index < 2, "request_hash": f"payload-{index < 2}"})
+    extra = _point_requests(current)[0].model_copy(update={"id": "extra", **_NO_FLAGS})
+    current.requests.append(extra)
+    point = current.checks[0].metrics["points"][1]
+    point.update(dispatched=6, scheduled=6, request_ids=[*point["request_ids"], "extra"])
+    # Two of five requests ask for usage in the baseline; no choice for the sixth makes that share.
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert target["load_test"]["points"][1]["reason"] == _STREAM
+    assert target["comparability"] == "not_comparable"
+
+
 def test_load_point_with_changed_work_outweighs_a_point_missing_evidence():
     current, previous = _stream_load_report(), _stream_load_report()
     _set_requests(_point_requests(previous), _NO_FLAGS)
@@ -951,6 +966,17 @@ def test_drained_work_separates_missing_tokens_from_changed_tokens(current_chang
     assert baseline["comparability"] == states.BASELINE_REASON_CODES[code]
 
 
+@pytest.mark.parametrize("missing,known", [(1, True), (3, True), (4, False)])
+def test_one_missing_token_count_does_not_hide_a_changed_median(missing, known):
+    current, previous = _late_user_report(True), _late_user_report(False)
+    _set_requests(_user_requests(current), {"output_tokens": 20})
+    _set_requests(_user_requests(current)[:missing], {"output_tokens": None})
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    # The baseline median is 100. With four of eight counts missing, the current one could be too.
+    assert _codes(target) == [("user_delivery_differs", None) if known else
+                              ("user_delivery_incomplete", "current")] * 2
+
+
 def _scheduled_user_report(*, slow=False, prepare=lambda report: None):
     def scheduled(report):
         source = report.observations["targets"]["local"]["multi_user"]
@@ -1021,6 +1047,32 @@ def test_live_turn_recorded_twice_cannot_confirm_a_difference():
     turns[2].workload.update(conversation_sequence=1, turn_id=0)  # Repeats turns[0] with another history.
     target = compare_baseline(current, previous).baseline["targets"][0]
     assert _codes(target) == [("user_delivery_incomplete", "current")]
+
+
+@pytest.mark.parametrize("change,known", [
+    ({"input_tokens": 400}, True), ({}, False)], ids=["extra_inputs_differ", "output_missing_only"])
+def test_extra_live_repetition_without_output_does_not_hide_changed_inputs(change, known):
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    for record in _user_requests(current)[4:]:
+        current.requests.remove(record)
+    extra = _user_requests(previous)[4:]
+    _set_requests(extra, change)
+    extra[-1].output_tokens = None
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert _codes(target) == [("user_delivery_differs", None) if known else ("user_delivery_incomplete", "baseline")]
+
+
+def test_missing_live_hash_does_not_hide_different_recorded_turns():
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    turns = _user_requests(current)
+    turns[0].request_hash = None
+    turns[-1].workload["conversation_sequence"] = 9
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    assert _codes(target) == [("user_delivery_differs", None)]
 
 
 def test_matched_recovery_difference_outweighs_another_request_without_identity():
