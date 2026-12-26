@@ -686,6 +686,10 @@ def test_fixed_acceptance_only_qualifies_work_behind_the_observed_miss(miss):
     ("fixed", "fixed", "miss", {"requested_max_tokens": 64}, "requested_work_changed", "inconclusive"),
     ("live", "live", "miss", {"request_hash": "other-history"}, "input_work_changed", "inconclusive"),
     ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None}, None, "fail"),
+    ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None,
+                              "request_hash": "other-history"}, None, "inconclusive"),
+    ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None,
+                              "request_hash": None}, None, "inconclusive"),
 ])
 @pytest.mark.parametrize("criterion", ["max_completion_ms", "max_first_answer_ms"])
 def test_mixed_conversation_deadline_compares_the_missed_turn(
@@ -723,6 +727,13 @@ def test_mixed_conversation_deadline_compares_the_missed_turn(
     rows = {row["metric"]: row for row in comparison["targets"][0]["comparisons"]
             if row.get("user_id") == "user-05"}
     assert rows["user_acceptance"]["status"] == comparison["status"] == expected
+    if expected == "inconclusive":
+        detail, = [detail for detail in comparison["targets"][0]["reason_details"]
+                   if detail["text"] == rows["user_acceptance"]["reason"]]
+        # An unmatched turn or a missing hash is missing evidence, not changed work.
+        side = "baseline" if "workload" in change else "current" if change.get("request_hash", "") is None else None
+        assert (detail["code"], detail.get("side")) == (
+            "user_delivery_incomplete" if side else "user_delivery_differs", side)
     if warning:
         assert rows["latency_ms"]["status"] == "inconclusive"
         assert any(item["code"] == warning for item in rows["latency_ms"]["warnings"])

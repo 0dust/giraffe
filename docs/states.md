@@ -130,10 +130,10 @@ of regression `status` or absolute acceptance.
 
 A target is `not_comparable` if any `reason_details[].code` maps to that verdict;
 otherwise it is `unknown` if any code maps to unknown, and `comparable` with no
-reasons. A target with a Load acceptance point whose `acceptance_change` is
-`work_changed` is also `not_comparable` (or `unknown` when that point's reason is
-missing dispatched request metadata), even though such points add no
-`reasons` entry; read `load_test.points[]` for the affected levels.
+reasons. A Load acceptance point whose `acceptance_change` is `work_changed` also
+bounds the target verdict, even though such points add no `reasons` entry. Its own
+`load_test.points[].comparability` is `not_comparable` when both runs record different
+work and `unknown` when request evidence is missing.
 Most codes ending in `_differs` require evidence recorded on both sides. When one
 run lacks or has invalid evidence, the matching `_unknown`, `_missing` or
 `_incomplete` code names that run in `side` based on the saved manifests before
@@ -145,11 +145,9 @@ When several items (turns, users, requests, recovery phases) are compared, a
 difference confirmed on both runs for any item wins over missing evidence on
 another: the code is `_differs`. Only with no confirmed difference does missing
 evidence give the `_unknown` or `_incomplete` code.
-Limitation: some delivery, fairness and load-point comparisons inherited from the
-comparison logic do not yet separate missing per-request evidence (request hash,
-recorded stream flags, output tokens) from changed work; there the verdict is
-`not_comparable`, matching the existing "differs" reason text. Tracked in
-[issue #244](https://github.com/0dust/giraffe/issues/244).
+Missing per-request evidence, such as a request hash, stream flags or token counts,
+never counts as changed work. Some `reasons` text covers both cases ("differs or lacks
+evidence"); the code tells them apart.
 The report uses the worst target verdict:
 `not_comparable` > `unknown` > `comparable` (empty targets are `comparable`).
 In gateway-access-only comparisons, `reasons` and `comparability` cover only
@@ -202,12 +200,12 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
 | `gateway_access_transport_differs` | `not_comparable` | Gateway access transport settings differ. |
 | `gateway_access_workload_version_differs` | `not_comparable` | Gateway access workload versions differ. |
-| `user_delivery_differs` | `not_comparable` | Per-user work differs or cannot be matched. |
+| `user_delivery_differs` | `not_comparable` | Per-user work differs. |
 | `user_delivery_zero_baseline` | `unknown` | Zero baseline delivery prevents relative comparison. |
 | `user_slots_differs` | `not_comparable` | Changed available slots constrained scheduled offers. |
 | `load_work_excluded` | `not_comparable` | Load work cannot be compared. |
 | `scale_down_unsupported` | `not_comparable` | Separate scale-down events cannot be compared. |
-| `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs or lacks evidence. |
+| `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs. |
 
 ### Load acceptance changes
 
@@ -219,7 +217,7 @@ These preserve the existing acceptance comparison independently of comparability
 | `not_established` | Acceptance is not established. |
 | `not_tested_in_current` | Level was not tested in the current run. |
 | `not_tested_in_baseline` | Level was not tested in the baseline. |
-| `work_changed` | Work changed; acceptance change is not attributable. |
+| `work_changed` | Work changed or cannot be matched; acceptance change is not attributable. `comparability` tells which. |
 | `unchanged_accepted` | Tested load remains accepted. |
 | `unchanged_not_accepted` | Tested load remains not accepted. |
 | `lost` | Previously accepted tested load now fails. |
