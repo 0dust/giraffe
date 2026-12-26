@@ -83,8 +83,9 @@ def test_readme_request_pack_example_scores_answers(product, exit_code, correct,
     section = README.split('### 3. Test your own prompts\n', 1)[1].split('\n### ', 1)[0]
     assert '(#3-test-your-own-prompts)' in README
     pack = re.search(r'```json\n(.*?)```', section, re.DOTALL).group(1)
-    command = re.search(r'```sh\n(.*?)```', section, re.DOTALL).group(1)
-    args = shlex.split(command.replace('\\\n', ' '))[1:]
+    # One line: Windows users paste this into PowerShell, which has no backslash continuation.
+    command, = re.search(r'```sh\n(.*?)```', section, re.DOTALL).group(1).splitlines()
+    args = shlex.split(command)[1:]
     url, path = args.index('--url') + 1, args[args.index('--request-pack') + 1]
     assert f'Save this example as `{path}`' in section
     monkeypatch.chdir(tmp_path)

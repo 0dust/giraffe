@@ -123,8 +123,7 @@ Save this example as `prompts.json`:
 Then run it, adding `--model MODEL_ID` if you needed it in step 2:
 
 ```sh
-giraffe run --url http://127.0.0.1:11434/v1 --request-pack prompts.json \
-  --checks correctness --default-concurrency 1
+giraffe run --url http://127.0.0.1:11434/v1 --request-pack prompts.json --checks correctness --default-concurrency 1
 ```
 
 Give each prompt its own `fixture_id`. `scorer` sets how the reply is checked:
