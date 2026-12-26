@@ -30,6 +30,7 @@ from pydantic import ValidationError
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
 from .deployment import REDACTED, sanitize
+from .measurement_reasons import record_client_reasons
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
@@ -944,6 +945,7 @@ class LLMClient:
             except ValueError:
                 record.error, record.error_code, record.exception_class, record.not_dispatched = (
                     "Test identity credentials are unavailable.", rc.IDENTITY_UNAVAILABLE, None, True)
+                record_client_reasons(record)
                 return record
             if access_probe:
                 from .gateway_access import IDENTITY_CHANGED, credential_digest, denial_kind, routing_issue
@@ -951,6 +953,7 @@ class LLMClient:
                 if credential_digest(selected_headers) != spec._gateway_access_credential_digest:
                     record.error, record.error_code, record.exception_class, record.not_dispatched = (
                         IDENTITY_CHANGED, rc.IDENTITY_CHANGED, None, True)
+                    record_client_reasons(record)
                     return record
             if attribution:
                 from .identities import litellm_key_fingerprint
@@ -1915,6 +1918,7 @@ class LLMClient:
                     record.last_read_output_tokens = sum(event["token_count"] for event in events
                         if event["read_id"] <= last_read_id)
                     record.read_output_tokens_source = "logprobs"
+            reasoning_reads_truncated = record.read_timestamps_truncated
             if reads_truncated:
                 record.read_timestamps_truncated = True
                 record.answer_reads = 0
@@ -1938,6 +1942,8 @@ class LLMClient:
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
+            record_client_reasons(record, reads_truncated=reads_truncated,
+                                  reasoning_reads_truncated=reasoning_reads_truncated)
             observe("terminal")
             if spec.identity is not None:
                 from .identities import discard_identity_response

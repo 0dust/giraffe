@@ -21,6 +21,7 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
+from .measurement_reasons import record_engine_reasons
 from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
@@ -827,6 +828,7 @@ async def request(
                         "transport_timeout", "request_deadline",
                     })))
         record.intentional = intentional
+        record_engine_reasons(record)
         if (sent and not intentional and record.status == states.REQUEST_CANCELLED
                 and (transport_interrupted or record.error_code == rc.EXTERNAL_CANCELLATION)
                 and run.suite_cancel_requested is not None and run.suite_cancel_requested()
@@ -905,7 +907,7 @@ async def request(
                     "started_at", "dispatch_ms", "completed_ms", "timing_start_ms",
                     "tool_call_reply",
                     *({"request_body_sent_ms"} if record.request_body_sent_ms is not None else ()),
-                    "timing_schema", "first_token_ms", "first_reasoning_ms", "last_output_ms",
+                    "timing_schema", "missing_reasons", "first_token_ms", "first_reasoning_ms", "last_output_ms",
                     "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",
                     "first_read_answer_chars", "first_read_output_tokens", "last_read_output_tokens",
                     "read_output_tokens_source",

@@ -369,6 +369,32 @@ async def test_read_evidence_cap_marks_read_distribution_unavailable(monkeypatch
     assert record.read_gaps_ms is None and record.tpot_direct_ms is None
 
 
+def test_capped_reply_preserves_distinct_interval_and_tail_reasons_after_retention(monkeypatch):
+    from giraffe.reporting import _without_response
+    from tests.test_performance import report, summary
+
+    monkeypatch.setattr("giraffe.client._MAX_CONTENT_READS", 2)
+    replies = []
+    for chunks, reasoning in [(("A", "B", "C"), 0), (("<think>A", "B</think>", "C"), 2)]:
+        usage = {"completion_tokens": 3, "completion_tokens_details": {"reasoning_tokens": reasoning}}
+        reply = streamed(monkeypatch, [
+            *[(i / 10, sse({"content": chunk})) for i, chunk in enumerate(chunks, 1)],
+            (.4, sse(finish="stop", usage=usage)), (.5, b"data: [DONE]\n\n")])
+        assert reply.valid and reply.last_output_ms is None
+        assert reply.missing_reasons["last_output_ms"] == "read_timestamps_capped"
+        assert reply.missing_reasons["generation_pace"] == ("short_answer" if reasoning else "read_timestamps_capped")
+        replies.append(RequestRecord.model_validate_json(_without_response(reply).model_dump_json()))
+
+    rows = summary(report(replies, config={"targets": [{"name": "fake"}]}))["metrics"]
+    assert rows["completion_tail"]["reason"].count("2/2") == 1
+    assert "cap" in rows["completion_tail"]["reason"]
+    for key in ("generation_pace", "tpot_direct", "itl"):
+        assert rows[key]["reason"].count("1/2") == 2
+        assert "cap" in rows[key]["reason"] and "token" in rows[key]["reason"]
+    assert rows["answer_tokens"]["value"] == 4
+    assert rows["first_useful_output"]["value"] == 100
+
+
 async def test_saved_record_roundtrip_keeps_token_arrival_evidence(monkeypatch):
     record, _ = await execute(monkeypatch, [(.1, sse({"content": "A"}, tokens=["A"])),
         (.5, sse({"content": "B"}, tokens=["B"])),

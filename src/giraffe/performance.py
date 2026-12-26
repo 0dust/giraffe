@@ -573,15 +573,12 @@ def _window_summary(report, target, window, records, series, observation):
     dist("tpot_direct", direct, "Direct TPOT", "ms/token", "(last answer receipt − first answer receipt) / (answer tokens − tokens in the first answer read); token counts proven by streamed logprobs and usage")
     selected_tpot = metrics["tpot_direct"] if metrics["tpot_direct"]["value"] is not None else metrics["tpot_estimate"]
     metrics["tpot"] = {**selected_tpot, "id": "tpot", "label": "Time per output token (TPOT)"}
-    timing_exclusions = Counter(reason[1] for r in good if (reason := r.token_timing_reason))
-    metrics["tpot_direct"]["exclusion_reasons"] = dict(timing_exclusions)
     dist("generation_pace", generation_rates, "Generation pace (per request)", "tok/s",
          "Client-observed pace from server token counts (cumulative usage or streamed logprobs) at first/last answer reads", state="estimated")
     itl = [gap for r in modern for gap in (r.itl_ms or [])]
     evidence_states = Counter(r.workload.get("token_evidence", {}).get("logprobs", "not_recorded") for r in good)
     dist("itl", itl, "Inter-token latency (ITL)", "ms", "Gaps between answer arrivals (network reads, including whitespace-only reads) with token counts proven by streamed logprobs and usage; tokens that arrive together form one arrival")
     metrics["itl"]["capability_evidence"] = dict(evidence_states)
-    metrics["itl"]["exclusion_reasons"] = dict(timing_exclusions)
     for key, prop in (("answer_read_gap", "read_gaps_ms"), ("reasoning_read_gap", "reasoning_read_gaps_ms"), ("itl", "itl_ms")):
         eligible_records = modern if key == "itl" else event_records
         eligible_count = len(good) if key == "itl" else n
@@ -767,9 +764,16 @@ def _window_summary(report, target, window, records, series, observation):
     }
     if source_rows:
         sections["prompt_sources"] = source_rows
-    from .availability import WindowFacts, explain_window
+    from .availability import WindowFacts, explain_window, timing_exclusion
+    # Both measures require the same proven token arrivals. A retained reply
+    # can lack the original stream, so count only exclusions recorded at receipt.
+    timing_exclusions = Counter(reason for r in good
+                                if (reason := timing_exclusion(r.missing_reasons.get("token_timing"))))
+    for key in ("itl", "tpot_direct"):
+        metrics[key]["exclusion_reasons"] = dict(timing_exclusions)
     facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
-                        cohort=records, dispatched=dispatched)
+                        cohort=records, dispatched=dispatched, cache_den=cache_den,
+                        occupancy_average=own_occupancy["average"])
     availability = explain_window(metrics, distributions, facts)
     for row in (*metrics.values(), *distributions.values()):
         states.check_metric_state(row["state"], row["value"])

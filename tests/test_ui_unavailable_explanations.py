@@ -3,17 +3,10 @@
 import json
 
 from giraffe.performance import build_performance
-from tests.test_performance import record, report
+from tests.test_performance import report
 from tests.test_ui_performance import render_assertions
+from tests.test_unavailable_explanations import issue_report, record
 from tests.test_ux_results import run_render_checks
-
-
-def issue_report():
-    checks = ['access', 'serving', 'correctness', 'first_output']
-    records = [record(str(index), start=index * 1000, end=index * 1000 + 100,
-                      stream=True, timing_schema=1, answer_reads=1, first_output_ms=25)
-               .model_copy(update={'check_ids': ['correctness']}) for index in range(5)]
-    return report(records, config={'targets': [{'name': 't'}], 'checks': checks})
 
 
 def test_unavailable_kpi_shows_reason_and_next_step_with_detail_only_in_popover():
@@ -23,7 +16,7 @@ def test_unavailable_kpi_shows_reason_and_next_step_with_detail_only_in_popover(
     row = summary['metrics']['output_throughput']
     row['detail'] = 'Additional <endpoint> evidence belongs in the popover.'
     assert row['value'] is None
-    assert row['reason'] and row['action']
+    assert 'no token counts' in row['reason'] and row['action']
     render_assertions(value, r'''
 const unavailableMetric=summary.metrics.output_throughput;
 const card=$('[data-live-key="kpi-output_throughput"]');assert(card);
@@ -76,8 +69,8 @@ assert(!$('#main').textContent.includes('A card-specific display note'));
 
 
 def test_all_failed_window_note_covers_cards_and_tables_once_per_section():
-    failed = [record(str(index), timing_schema=1).model_copy(
-        update={'valid': False, 'status': 'failed', 'http_status': 503}) for index in range(3)]
+    failed = [record(str(index), timing_schema=1, valid=False, status='failed', http_status=503)
+              for index in range(3)]
     value = build_performance(report(failed))
     target = value['targets'][0]
     summary = target['summaries'][target['default_window']]
