@@ -160,6 +160,7 @@ class CheckLine:
     baseline_note: str = ""  # a baseline regression touching this check; never changes its status
     caveat: str = ""  # a labelled limitation shown under the finding, never inside it
     detail: str = ""  # evidence behind a short finding; terminal --verbose and the HTML Details only
+    overlap: str = ""  # how many scored answers overlapped, against the request limit; never changes the status
 
 
 @dataclass(frozen=True)
@@ -527,7 +528,8 @@ def _check_lines(report: RunReport, targets: list[str], prefill: dict[str, tuple
             _, summary = prefill[check.target]
         rows.append(CheckLine(check.target, check.id, check_name(check), check.status, " ".join(summary.split()),
                               position, " ".join(note.split()), caveat_text(check.caveat),
-                              "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail))))
+                              "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail)),
+                              check.metrics.get("reply_overlap", {}).get("text", "")))
     return [row for target in targets for row in sorted(
         (row for row in rows if row.target == target), key=lambda row: ATTENTION_ORDER.get(row.status, 3))]
 

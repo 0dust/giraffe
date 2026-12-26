@@ -530,8 +530,14 @@ Without a comparable score, the cause remains unknown. A passing cancellation ve
 requires confirmed server stop.
 
 Built-in correctness and JSON with effective check concurrency above one require
-observed overlap of at least two scored requests; otherwise they are inconclusive
-("not exercised concurrently"). Effective concurrency one measures serial behavior.
+at least one scored reply observed overlapping any other reply from the same target;
+otherwise they are inconclusive ("not shown to run concurrently"). Effective
+concurrency one measures serial behavior.
+Answer correctness also reports the request limit and how many scored answers were
+seen overlapping at once, or that recorded timing cannot tell. Reaching the limit is
+not required to pass. When the "Concurrency not tested" caveat appears, it gives this
+information instead. A request pack counts only its second pass, and shows no line when
+Load test is selected.
 Request-pack correctness first sends one request at a time, then scores the same
 cases using the configured Load test traffic. Without Load test the second pass
 sends concurrent requests (one at a time again if concurrency is one), covering all cases and sending at

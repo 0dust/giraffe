@@ -657,7 +657,7 @@ def parallel_remedy(engine: str | None, level, lower: str = "") -> str:
             f"to at least {level}{lower or ','} then rerun.")
 
 
-def concurrency_caveat(metrics: dict, stream: bool, engine: str | None = None) -> dict:
+def concurrency_caveat(metrics: dict, stream: bool, engine: str | None = None, *, complete: bool = True) -> dict:
     """Requested overlap that never happened: a separate caveat stating only the evidence.
 
     Without the load test's queue-wait evidence, serialisation is a likely cause, not a finding.
@@ -669,10 +669,16 @@ def concurrency_caveat(metrics: dict, stream: bool, engine: str | None = None) -
                         "could not be observed; correctness under concurrent load was not tested.",
                 "next_step": STREAMING_OFF_REMEDY}
     remedy = parallel_remedy(engine, level)
+    step = f"If {engine_subject(engine)} runs requests one at a time, {remedy[0].lower()}{remedy[1:]}"
+    if not complete:
+        return {"label": "Concurrency not tested",
+                "text": f"Giraffe kept up to {level} requests open at once, but reply timing could not show whether "
+                        "answers overlapped, so correctness under concurrent load is unverified.",
+                "next_step": f"If a proxy buffers responses, disable that. {step}"}
     return {"label": "Concurrency not tested",
             "text": f"{overlap_evidence(level, metrics.get('evidenced_overlap'))}, so correctness under "
                     "concurrent load was not tested.",
-            "next_step": f"If {engine_subject(engine)} runs requests one at a time, {remedy[0].lower()}{remedy[1:]}"}
+            "next_step": step}
 
 
 def caveat_text(caveat: dict | None) -> str:

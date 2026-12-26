@@ -108,8 +108,8 @@ async def test_configured_concurrency_without_observed_overlap_is_inconclusive(c
     assert result.metrics["evidenced_overlap"] < 2
     if explicit:
         assert result.status == "inconclusive"
-        assert "not exercised concurrently" in result.summary
-        assert_reasons(result, "missing_concurrent_answers", sentence="Known-answer checks were not exercised concurrently",
+        assert "not shown to run concurrently" in result.summary
+        assert_reasons(result, "missing_concurrent_answers", sentence="Known-answer checks were not shown to run concurrently",
                        configured_concurrency=2, evidenced_overlap=result.metrics["evidenced_overlap"])
     else:
         assert result.status == "pass"
@@ -118,7 +118,7 @@ async def test_configured_concurrency_without_observed_overlap_is_inconclusive(c
         assert result.caveat["label"] == "Concurrency not tested"
         # No engine is declared, so no engine-specific setting is named.
         assert "OLLAMA_NUM_PARALLEL" not in result.caveat["next_step"]
-        assert "no two streamed answers overlapped" in result.caveat["text"]
+        assert "reply timing could not show whether answers overlapped" in result.caveat["text"]
         assert result.metrics["concurrency_evidence"].startswith("not observed")
 
 

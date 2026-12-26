@@ -30,6 +30,7 @@ from .answer_evaluation import (
     evaluate_answer_counts,
     evaluate_pack,
     pack_verdict,
+    reply_overlap,
     select_answer_records,
 )
 from .check_catalog import CHECK_CATALOG
@@ -1621,6 +1622,12 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 restart_blocker=None, client_error=None, pack_active=pack_active,
                 scoring_disabled=check_id == "correctness" and not all(spec.answer_checked for spec in run.pack_specs),
             )
+            replies = reply_overlap([r for r in records if r.scenario == "pack_loaded"] if pack_active else records,
+                                    config.concurrency, scheduling_delay_windows(run))
+            if replies and check_id == "correctness":
+                # A concurrency caveat already states the limit and the finding.
+                metrics["reply_overlap"] = {key: value for key, value in replies.items()
+                                            if key != "text" or "concurrency_evidence" not in assessed}
             metrics.update(assessed)
             metrics["fixtures"] = sorted({r.fixture_id for r in records})
             if status == "fail":
@@ -1628,7 +1635,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 summary = summary.removesuffix(".") + "; " + misses_text(metrics["answer_misses"]) + "."
                 detail = "" if pack_active else _concurrency_role(run, metrics, records, warm, all_records)
             if "concurrency_evidence" in metrics:
-                caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target))
+                caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target),
+                                            complete=replies["complete"])
         elif check_id == "cancellation":
             from .stress_evaluation import evaluate_cancellation
             options = run.config.effective_check("cancellation")
