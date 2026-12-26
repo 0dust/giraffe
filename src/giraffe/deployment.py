@@ -660,7 +660,9 @@ def _ollama_placement(payload, target):
     if not _byte_count(size) or size == 0 or not _byte_count(vram) or vram > size:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
     placement = "cpu" if vram == 0 else "gpu" if vram == size else "mixed"
+    digest = entry.get("digest") if target.deployment.expected_placement else None
     return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
+            **({"digest": sanitize(digest)} if isinstance(digest, str) else {}),
             "placement": placement, "gpu_share": vram / size, "share_basis": "total_allocation",
             "model": sanitize(entry.get("model", entry.get("name"))),
             "memory": [{"measure": "total_allocation", "device": None, "location": None, "bytes": size},
@@ -855,7 +857,15 @@ def _lifecycle_snapshot(payload, target, run_start, start, end, wall_start, wall
     return snap.model_dump(mode="json"), limitations
 
 
-async def snapshot(target, config, deadline, stop, *, run_start=None):
+def _same_ollama_model(name, model):
+    try:
+        return _ollama_model_name(name) == _ollama_model_name(model)
+    except (ValueError, AttributeError):
+        return False
+
+
+async def snapshot(target, config, deadline, stop, *, run_start=None, digest_by_tag=False):
+    """``digest_by_tag`` also reads the digest of an untagged model Ollama lists as ``name:latest``."""
     import time
     from giraffe.client import _headers, models_url
 
@@ -965,7 +975,11 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
                             try:
                                 inventory = await _read(client, origin + route)
                                 for entry in inventory.get("models", []):
-                                    if entry.get("model", entry.get("name")) != target.model:
+                                    name = entry.get("model", entry.get("name"))
+                                    if name != target.model:
+                                        if (digest_by_tag and isinstance(entry.get("digest"), str)
+                                                and _same_ollama_model(name, target.model)):
+                                            reported["model"]["digest"] = entry["digest"]
                                         continue
                                     if isinstance(entry.get("digest"), str):
                                         reported["model"]["digest"] = entry["digest"]

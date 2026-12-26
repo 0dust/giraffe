@@ -1312,7 +1312,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             current = run.observations[target.name]["deployment"]
             if current and (target.deployment.discovery != "none" or target.deployment.collector_url):
                 end = await deployment.snapshot(target, config, run.deadline, run.stop,
-                    **({"run_start": run.start} if "scale_down" in config.checks else {}))
+                    **({"run_start": run.start} if "scale_down" in config.checks else {}),
+                    **({"digest_by_tag": True} if target.deployment.expected_placement else {}))
                 run.observations[target.name]["deployment_history"].append(end)
                 observations = [current, *run.observations[target.name]["deployment_history"]]
                 initial_signature = deployment.observed_signature(current)
@@ -2475,6 +2476,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     target_abort_reasons = {target: health["abort_reason"] for target, health in run.endpoint_health.items()
                            if health["abort_reason"]}
     apply_interruptions(run, checks, target_abort_reasons)
+    if any(target.deployment.expected_placement for target in config.targets):
+        from .placement_check import evaluate_placement
+        checks.extend(evaluate_placement(config, target, run.observations[target.name], run.records)
+                      for target in config.targets if target.deployment.expected_placement)
     gateway_conditions = []
     for check in checks:
         if check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS:

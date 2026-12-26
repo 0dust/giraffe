@@ -132,11 +132,30 @@ class Deployment(Model):
     metadata_file: str | None = None
     launch_command: str | list[str] | None = None
     discovery: Literal["none", "ollama", "vllm", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi"] = "none"
+    expected_placement: Literal["gpu", "partial", "cpu"] | None = Field(default=None, description=(
+        "Where the runtime must report the tested model: gpu needs the entire model on GPU; partial needs any amount "
+        "on GPU, and full GPU also passes; cpu needs CPU only. Verifiable only with Ollama and with llama.cpp's "
+        "router started with --models-memory-margin. llama.cpp normally keeps some weights on the host, so use "
+        "partial there."))
     collector_url: str | None = None
     intended_change: str | Annotated[
         list[Annotated[str, Field(min_length=1, max_length=MAX_SANITIZE_STRING_CHARS)]],
         Field(min_length=1, max_length=MAX_SANITIZE_ITEMS),
     ] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_settings(self, handler):
+        result = handler(self)
+        if self.expected_placement is None:
+            result.pop("expected_placement", None)
+        return result
+
+    @model_validator(mode="after")
+    def placement_needs_a_source(self) -> Deployment:
+        if self.expected_placement is not None and self.discovery == "none":
+            raise ValueError("Expected model placement needs a model server that reports it: choose Ollama or llama.cpp "
+                             "(deployment.discovery, --runtime-discovery ollama or llamacpp).")
+        return self
 
 
 class Prefix(Model):

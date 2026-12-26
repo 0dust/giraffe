@@ -1700,8 +1700,44 @@ successful inference request also leave placement unavailable with a short reaso
 placement is not shown.
 A baseline comparison shows both runs' placement and, for observed and memory-only
 readings, memory differences only for values with the same source, measure and
-device; readings that repeat a measure and device have no worker identity and are not compared. Placement never changes a check status, verdict, comparability or outcome;
-issue #13 tracks asserting an expected placement.
+device; readings that repeat a measure and device have no worker identity and are not compared. Without a declared expectation, placement never changes a check status,
+verdict, comparability or outcome.
+
+#### Expected placement
+
+`deployment.expected_placement` adds one required **Expected placement** result
+(check ID `placement`) to that target. It sends no request, and setting it does not change
+baseline comparability. [How to set it](running.md#check-where-the-model-was-loaded).
+
+| Expected | Passes when the runtime reports | Fails on |
+| --- | --- | --- |
+| `gpu` | The entire model on GPU | A CPU/GPU split, CPU |
+| `partial` | Any amount on GPU, including full GPU | CPU |
+| `cpu` | CPU only | A CPU/GPU split, full GPU |
+
+The result is inconclusive, never a CPU verdict, when:
+
+- Placement was not observed: any unavailable or memory-only reading described above.
+- The target can reach several servers: a gateway route, a target that another target
+  names as `parent`, or responses from more than one backend ID. Test each server as its
+  own target.
+- The loaded model's digest differs from a declared `deployment.model.digest`, or from the
+  one the runtime reports at the end of the run. Case and a `sha256:` prefix are ignored,
+  and 12 or more declared hex characters match as a prefix. A missing digest is not a mismatch.
+- llama.cpp reports a split and `gpu` is expected. It keeps some weights in host memory even
+  with every layer on the GPU, so use `partial`.
+- llama.cpp keeps every weight in host memory but allocated GPU memory for context or compute
+  buffers, and `cpu` is expected.
+
+A failure establishes a mismatch with the expectation, not its cause: drivers, libraries,
+free memory and server settings can all change placement.
+
+Limits: placement is read once, after the first successful request, so a later reload of the
+same model is not seen. Ollama's own figures are trusted, and its size can fall back to the
+model file size. With `cpu`, any GPU allocation Ollama reports counts as a mismatch. For
+llama.cpp, placement describes the weights: `gpu` can pass with the context cache in host
+memory. A load balancer that sends no backend header cannot be detected; other replicas stay
+unverified.
 
 
 ## Persistent multi-user work
