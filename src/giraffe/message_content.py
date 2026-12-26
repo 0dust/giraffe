@@ -21,8 +21,8 @@ IMAGE_DATA_OMITTED = "[image data omitted]"
 _ESCAPED_PLUS = re.compile(r"(?:\\+u00|%)2[bB]")
 _ESCAPED_SLASH = re.compile(r"\\+/|(?:\\+u00|%)2[fF]")
 _BASE64 = rf"(?:[A-Za-z0-9+/]|{_ESCAPED_PLUS.pattern}|{_ESCAPED_SLASH.pattern})"
-# Text that can be quoted image data: anything after a data URL prefix, or a run too long to be a word.
-_QUOTED_DATA = re.compile(rf"(?:(?<=;base64,){_BASE64}+|{_BASE64}{{40,}})={{0,2}}")
+# Text to look up in the image data: anything after a data URL prefix, or 20 characters, which cannot match by chance.
+_QUOTED_DATA = re.compile(rf"(?:(?<=;base64,){_BASE64}+|{_BASE64}{{20,}})={{0,2}}")
 
 
 def _image_file(url: str) -> tuple[str, bytes]:

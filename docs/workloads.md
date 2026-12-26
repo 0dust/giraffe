@@ -404,9 +404,11 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   `omitted:image/png;bytes=1234;sha256=...`. The image data is not written to reports,
   the run journal or logs, and is not shown in results or by `giraffe validate` and
   `giraffe preview`. If the server quotes the image data in an error or an answer,
-  Giraffe replaces it with `[image data omitted]` before scoring and saving. Files and
-  commands you ask for that must run again keep the images: `--save-config`, imported
-  datasets, and in the UI the configuration export and **Copy CLI** before a run.
+  Giraffe replaces it with `[image data omitted]` before saving it or sending it to a
+  judge. Answers are scored as received. Fragments shorter than 20 characters that do not
+  follow a data URL prefix are not recognized. Files and commands you ask for that must run
+  again keep the images: `--save-config`, imported datasets, and in the UI the
+  configuration export and **Copy CLI** before a run.
 - **Run again:** `giraffe run --from RUN_DIR` needs the original questions, so add
   `--request-pack FILE`. Two runs count as the same workload only if their images are
   identical.

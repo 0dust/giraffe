@@ -275,7 +275,7 @@ SLASHES = b"\xff" * 60 + bytes(range(200, 256)) + b"\xfb\xef\xbe" * 20
 def test_escaped_image_data_is_removed_whole(escape):
     data = base64.b64encode(SLASHES).decode()
     messages = [user(image(data_url(SLASHES)))]
-    for quoted in (escape(data), escape(data)[:-30], "\\n" + escape(data)):
+    for quoted in (escape(data), escape(data)[:-30], escape(data[:30]), "\\n" + escape(data)):
         error = json.dumps({"error": f"bad url data:image/png;base64,{escape(data)} at 7; got {quoted}, sorry"}).encode()
         redacted = server_error_message(error, "application/json", messages=messages)
         # Only the letter of an escaped line break may stay beside the marker.
@@ -298,6 +298,49 @@ def test_answers_keep_long_text_that_is_not_the_image():
         "url": "data:image/png;base64,[image data omitted]", "to": path}
     text_only = pack_specs(pack_config([case([{"role": "user", "content": "Hi"}])]))[0]
     assert score_response(text_only, record(output=DATA)).output == DATA
+
+
+GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+
+
+def test_every_saved_form_of_a_response_loses_the_image():
+    from giraffe.models import LogprobEvidence
+    from tests.test_judging import record
+
+    data = base64.b64encode(GIF).decode()
+    wrapped = "\n".join(data[at:at + 24] for at in range(0, len(data), 24))
+    tokens = [{"token": data[at:at + 4], "bytes": None, "logprob": -1, "position": at, "top_logprobs": []}
+              for at in range(0, len(data), 4)]
+    evidence = LogprobEvidence(status="available", reason="", requested_top_logprobs=0, tokens=tokens)
+    spec = pack_specs(pack_config([case([user(text("Which fruit?"), image(data_url(GIF)))])]))[0]
+    for quoted in (data, wrapped, data_url(GIF)):
+        answer = record(output=f"apple {quoted}", reasoning=quoted, logprob_evidence=evidence,
+                        assistant_message={"role": "assistant", "content": quoted, "refusal": None})
+        scored = score_response(spec, answer)
+        saved = scored.model_dump_json()
+        assert not any(data[at:at + 20] in saved for at in range(len(data) - 20)), quoted
+        assert scored.output.startswith("apple ") and "[image data omitted]" in scored.output
+        assert scored.logprob_evidence.tokens == [] and scored.assistant_message["refusal"] is None
+        # The marked difference still points into the saved text.
+        assert scored.score is False and scored.answer_diff.received.length == len(scored.output)
+    plain = score_response(spec, record(output="pear", logprob_evidence=evidence.model_copy(update={"tokens": evidence.tokens[:2]})))
+    assert len(plain.logprob_evidence.tokens) == 2
+
+
+@pytest.mark.parametrize("answer,check,score", [
+    (DATA, {"scorer": "contains", "expected": "image"}, False),
+    (DATA, {"scorer": "contains", "expected": "omitted"}, False),
+    ("apple " + DATA, {"scorer": "contains", "expected": "apple", "must_not_contain": ["omitted"]}, True),
+    (json.dumps({"url": data_url()}), {"scorer": "json", "schema": {
+        "type": "object", "properties": {"url": {"type": "string", "pattern": "^data:image/png;base64,iVBOR"}}}}, True),
+], ids=["marker word", "marker word omitted", "forbidden marker word", "json"])
+def test_the_answer_is_scored_as_received(answer, check, score):
+    from tests.test_judging import record
+
+    question = {key: value for key, value in {**case(), **check}.items() if key != "expected" or "expected" in check}
+    scored = score_response(pack_specs(pack_config([question]))[0], record(output=answer))
+    assert scored.score is score
+    assert CANARY not in scored.model_dump_json() and "[image data omitted]" in scored.output
 
 
 @pytest.mark.parametrize("secret", ["sk-" + "Ab1" * 20 + "-tail", "head." + DATA[100:160] + ".tail"])
@@ -630,6 +673,9 @@ openRequest('request-one');
 const markup=nodes['#request-dialog'].innerHTML;
 assert.match(markup,/12 characters · 1 image/);
 assert.doesNotMatch(markup,/12 characters · ~/);
+record.output='apple [image data omitted]';record.output_chars=400;
+assert.equal(responseSavingNote(record),'');
+record.output='apple';assert.equal(responseSavingNote(record),'Response truncated');
 assert.match(markup,/Which fruit\?\n\[Image · omitted:image\/png;bytes=\d+;sha256=[0-9a-f]{64}\]/);
 """.replace("MESSAGES", messages))
 

@@ -1258,6 +1258,30 @@ def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
 
 
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
+    """Score a response as received, then return it without image data it quoted from the request.
+
+    Everything that saves the response or sends it to a judge uses the returned record."""
+    return _without_response_images(spec, _score_response(spec, record))
+
+
+def _without_response_images(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
+    if not any(image_count(message.get("content")) for message in spec.messages):
+        return record
+    # The fields that hold response text; reporting._without_response empties the same ones.
+    updates: dict[str, Any] = {name: without_quoted_images(getattr(record, name), spec.messages)
+                               for name in ("output", "reasoning", "tool_calls", "assistant_message", "score_message")}
+    if record.logprob_evidence:
+        tokens = "".join(token.token for token in record.logprob_evidence.tokens)
+        if without_quoted_images(tokens, spec.messages) != tokens:
+            updates["logprob_evidence"] = record.logprob_evidence.model_copy(update={"tokens": []})
+    cleaned = record.model_copy(update=updates)
+    if record.answer_diff and cleaned.output != record.output:
+        # Its positions point into the output.
+        cleaned.answer_diff = record_answer_difference(cleaned, spec.scorer, spec.expected)[1]
+    return cleaned
+
+
+def _score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
     Exact checks compare the complete case-sensitive answer after whitespace
@@ -1276,10 +1300,6 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         "score_code": None,
         "recall_diagnostic": None,
         "forbidden_matches": None,
-        # The answer is saved and sent to judges, so image data it quotes is removed here, before both.
-        "output": without_quoted_images(record.output, spec.messages),
-        "reasoning": without_quoted_images(record.reasoning, spec.messages),
-        "tool_calls": without_quoted_images(record.tool_calls, spec.messages),
         "evaluation": EvaluationEvidence(
             messages=without_images(spec.messages), scorer=spec.scorer, expected=spec.expected,
             expected_provided=spec.expected_provided or spec.expected is not None,
