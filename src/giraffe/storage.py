@@ -1847,7 +1847,8 @@ def check_start(root: Path | str, limits: dict, *, web: bool = False) -> None:
         from .handoff import shell_word
 
         # Suggest cleanup only when deleting every unprotected run would allow the start.
-        cleanup_helps = summary["free_bytes"] + cleanup_plan(root, older_than_days=0)["bytes_freed"] >= minimum
+        short = minimum - summary["free_bytes"]
+        cleanup_helps = sum(run["bytes"] for run in summary["runs"] if not run["protected"]) >= short
         if web:
             advice = ("On the machine running giraffe ui, free up space on that disk, or restart giraffe ui with "
                       "--runs-dir on another disk or a lower --min-free-disk (0 disables it).")
@@ -1858,7 +1859,8 @@ def check_start(root: Path | str, limits: dict, *, web: bool = False) -> None:
             cleanup = (" Or preview deleting all unprotected saved runs with: "
                        f"giraffe runs cleanup --runs-dir {shell_word(str(root))} --older-than 0")
         raise ValueError(f"Not enough free disk space in {root}: {format_size(summary['free_bytes'])} free, "
-                         f"{format_size(minimum)} required. {advice}{cleanup if cleanup_helps else ''}")
+                         f"{format_size(minimum)} required ({format_size(short)} short). "
+                         f"{advice}{cleanup if cleanup_helps else ''}")
 
 
 def cleanup_plan(root: Path | str, *, older_than_days: int | None = None, keep_latest: int | None = None,

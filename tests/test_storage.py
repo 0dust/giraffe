@@ -7,7 +7,7 @@ import pytest
 
 from giraffe.handoff import shell_word
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, check_start, cleanup_plan,
-                             parse_size, run_size, set_kept, storage_summary)
+                             format_size, parse_size, run_size, set_kept, storage_summary)
 
 
 def saved(root, identifier, days=0, **metadata):
@@ -221,7 +221,7 @@ def test_low_disk_error_names_folder_and_only_advice_that_helps(tmp_path, monkey
         check_start(root, {"max_total_storage": 0, "min_free_disk": minimum}, web=web)
     error = str(caught.value)
     size = "1.5 GiB" if case == "missing" else "3 GiB"
-    assert f"in {root.resolve()}: {size} free, 3 GiB required." in error
+    assert f"in {root.resolve()}: {size} free, 3 GiB required ({format_size(minimum - free)} short)." in error
     assert "--min-free-disk (0 disables it)" in error
     assert ("--runs-dir on another disk" in error) == web
     assert ("--output OTHER_DISK/NEW_RUN" in error) == (not web)
@@ -229,6 +229,23 @@ def test_low_disk_error_names_folder_and_only_advice_that_helps(tmp_path, monkey
     assert ("Clean up in Runs" in error) == (web and case == "cleanable")
     assert error.endswith(command) == (not web and case == "cleanable")
     assert ("giraffe runs cleanup" in error) == (not web and case == "cleanable")
+
+
+def test_low_disk_error_survives_a_folder_that_turns_unreadable_after_the_check(tmp_path, monkeypatch):
+    saved(tmp_path, "run")
+
+    def summary_then_unreadable(*args, **kwargs):
+        result = storage_summary(*args, **kwargs)
+        monkeypatch.setattr("giraffe.storage._runs", unreadable)
+        return result
+
+    def unreadable(*args):
+        raise PermissionError("unreadable")
+
+    monkeypatch.setattr("giraffe.storage.storage_summary", summary_then_unreadable)
+    monkeypatch.setattr("giraffe.storage.shutil.disk_usage", lambda path: SimpleNamespace(free=2))
+    with pytest.raises(ValueError, match="Not enough free disk space.*giraffe runs cleanup"):
+        check_start(tmp_path, {"max_total_storage": 0, "min_free_disk": 3})
 
 
 @pytest.mark.parametrize("layout", ["directory", "file"])
