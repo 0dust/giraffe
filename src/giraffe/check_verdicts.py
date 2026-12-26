@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from decimal import Decimal
 
-from .fixtures import final_answer, is_refusal
+from .fixtures import RECALL_MISS_TEXT, final_answer, is_context_recall, is_refusal
 from .models import RequestRecord
 from .request_outcome import request_outcome
 from .timeout_warning import REQUEST_TIMEOUT_REASONS, output_started, setting_label, timeout_setting
@@ -69,11 +69,15 @@ def miss_kind(record: RequestRecord) -> str:
         return "cut off at the output cap"
     if record.choice_diagnostic is not None:
         return "wrong choice" if record.choice_diagnostic == "wrong_option" else "unclear choice"
+    if record.recall_diagnostic is not None:
+        return RECALL_MISS_TEXT[record.recall_diagnostic]
     if evaluation is not None and evaluation.scorer == "json":
         if "differs from the expected" in message:
             return "wrong JSON values"
         return "schema violation" if "schema violation" in message.lower() else "invalid JSON"
     expected = evaluation.expected if evaluation is not None else None
+    if is_context_recall(record) and evaluation is not None and evaluation.scorer == "exact" and isinstance(expected, str):
+        return "wrong answer"
     if isinstance(expected, str) and normalized and record.finish_reason in {"stop", None}:
         expected = " ".join(expected.split())
         if len(normalized) < len(expected) and expected.startswith(normalized):
