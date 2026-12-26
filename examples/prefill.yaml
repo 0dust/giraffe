@@ -4,6 +4,8 @@ config_version: 2
 # Use a llama.cpp endpoint that preserves each response's build fingerprint
 # (b<build>-<revision>), prompt timing and token counts. For --baseline, use a
 # Prefill run measured with v4 on the same reported build.
+# For Ollama, replace the deployment settings with {discovery: ollama} and keep
+# streaming on. --baseline needs the same reported Ollama version in both runs.
 # This diagnostic plans 12 requests when all lengths fit. A completed
 # Prefill-only run is inconclusive and exits 2 by default.
 targets:

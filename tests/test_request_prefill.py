@@ -12,6 +12,7 @@ from giraffe.reporting import write_report
 from giraffe.runner import _Run, record_sink, run_suite
 from tests.sim_endpoint import SimEndpoint
 from tests.test_client import event, setup_client, spec
+from tests.test_prefill import LLAMACPP, OLLAMA, lengths, plan, runs
 from tests.test_workloads import config
 from tests.virtual_clock import run_virtual
 
@@ -105,6 +106,7 @@ def test_prefill_trailer_preserves_generation_finishing_read(monkeypatch, status
     ("b123-abc", "llamacpp", None, "b321-def", False),
     ("b123-abc", "llamacpp", None, "fp_ollama", False),
     ("fp_ollama", "llamacpp", None, None, False),
+    ("fp_ollama", "ollama", None, None, False),
     ("fp_other", "unknown", None, None, False),
     ("b123-abc!", "unknown", None, None, False),
 ])
@@ -124,6 +126,17 @@ def test_only_qualified_engine_metadata_is_kept(monkeypatch, build, profile, eng
     assert report.requests and all(r.valid for r in report.requests)
     ordinary = [r for r in report.requests if r.scenario not in states.SETUP_PROBE_SCENARIOS]
     assert ordinary and all((r.prefill is not None) is qualified for r in ordinary)
+
+
+@pytest.mark.parametrize(("timings", "profile", "measured"), [
+    (OLLAMA, "ollama", 3), (OLLAMA, "llamacpp", 0), (LLAMACPP, "ollama", 0),
+])
+def test_dedicated_rate_requires_the_declared_engine(monkeypatch, local_tokenizer, timings, profile, measured):
+    report, = runs(monkeypatch, plan(timings=timings, settings={"input_tokens": [1024]},
+                                     target={"metrics_profile": profile}, stream=True))
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert (cold["n"], cold["first_output_n"]) == (measured, 3)
+    assert cold["excluded"] == ({} if measured else {"no_engine_timing": 3})
 
 
 @pytest.mark.parametrize("duration", [False, "2.5", 0, -2, 10**400, float("inf"), float("nan")])

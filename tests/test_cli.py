@@ -140,7 +140,7 @@ def test_compare_saved_prefill_rates(tmp_path, monkeypatch, capsys, local_tokeni
             assert row["tokens_per_second"] == pytest.approx({"baseline": 20000, "current": 10000, "delta": -10000})
     else:
         assert "0 of 3 matched: Comparison unavailable" in text_output
-        assert "llama.cpp builds differ (3)" in text_output
+        assert "Engine builds differ (3)" in text_output
         for row in rows:
             assert (row["matched"], row["exclusions"]) == (0, {"prefill_build_differs": 3})
             assert row["tokens_per_second"] is None

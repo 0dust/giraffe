@@ -2499,10 +2499,13 @@ class PrefillPromptCounts(PersistedModel):
         return self.processed_tokens is not None or self.cached_tokens is not None
 
 
+PREFILL_SOURCES = {"llamacpp.timings": "llama.cpp", "ollama.timings": "Ollama"}
+
+
 class PrefillEvidence(PersistedModel):
     """Engine-reported prompt processing for one completed request."""
 
-    source: Literal["llamacpp.timings"]
+    source: Literal["llamacpp.timings", "ollama.timings"]
     scope: Literal["per_request"]
     duration_ms: float = Field(gt=0)
     processed_tokens: _PrefillTokenCount = None

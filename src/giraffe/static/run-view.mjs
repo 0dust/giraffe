@@ -568,6 +568,8 @@ function requestMilliseconds(value) {
   if(!finitePerformance(value))return 'Unavailable';
   return `${Math.abs(value)<.001?performanceNumber(value):number(value,3)} ms`;
 }
+// Same names as PREFILL_SOURCES in models.py.
+const prefillSources={'llamacpp.timings':'llama.cpp','ollama.timings':'Ollama'};
 function requestTimingChange(measurement) {
   if(!measurement||![measurement.baseline,measurement.current,measurement.delta].every(finitePerformance))return 'Unavailable';
   const {baseline,current,delta}=measurement;
@@ -575,11 +577,11 @@ function requestTimingChange(measurement) {
 }
 export function renderRequestTimings(record,baseline) {
   const evidence=record.prefill;
-  const qualified=evidence?.source==='llamacpp.timings'&&evidence.scope==='per_request';
-  const duration=qualified&&finitePerformance(evidence.duration_ms)&&evidence.duration_ms>0?evidence.duration_ms:null;
+  const engine=evidence?.scope==='per_request'?prefillSources[evidence.source]:undefined;
+  const duration=engine&&finitePerformance(evidence.duration_ms)&&evidence.duration_ms>0?evidence.duration_ms:null;
   const source=[];
   if(duration!=null){
-    source.push('llama.cpp');
+    source.push(engine);
     for(const [count,label] of [[evidence.processed_tokens,'new'],[evidence.cached_tokens,'cached']]){
       if(Number.isSafeInteger(count)&&count>=0)source.push(`${number(count)} ${label} ${count===1?'token':'tokens'}`);
     }
@@ -754,7 +756,7 @@ export function renderPrefillResults(p){
     if(!measured)return `<tr>${cells}<td>Unavailable${infoHelp(key,heading,row.reason||'No qualified sample.',notes?`<p>${escape(notes)}</p>`:'')}</td><td>${samples}</td><td>—</td><td>—</td><td>${first}</td><td>—</td></tr>`;
     const rate=prefillRate(row.median_tokens_per_second);
     const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${rate} for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
-    return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>llama.cpp timings · per request</td></tr>`;
+    return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${prefillSources[row.source]||'Engine'} timings · per request</td></tr>`;
   }));
   return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
@@ -1517,7 +1519,8 @@ const prefillRateExclusionLabels={
   prefill_evidence_unavailable:'Prefill evidence unavailable',
   prefill_evidence_invalid:'Saved prefill evidence is inconsistent',
   prefill_definition_differs:'Prefill measurement version differs or is unavailable',
-  prefill_build_differs:'llama.cpp builds differ',
+  prefill_engine_version_unavailable:'Ollama version not reported or changed during the run',
+  prefill_build_differs:'Engine builds differ',
   request_work_differs:'Prompt work or request settings differ',
   endpoint_traffic_unavailable:'Endpoint traffic evidence unavailable',
   endpoint_traffic_differs:'Endpoint traffic or routing differs',
@@ -1536,7 +1539,7 @@ function renderPrefillRateComparisons(targets) {
       return `<tr><th scope="row">${number(row.input_tokens)} tokens</th><td>${number(row.matched)} of ${number(row.planned)} matched</td><td>${change}${exclusions.length?`<ul class="hint">${exclusions.join('')}</ul>`:''}</td></tr>`;
     }).join('');
     return `<section class="comparison-section prefill-rate-comparison"><h3>${escape(label)}Matched prompt processing rates</h3>
-      <p class="hint">Cold requests · llama.cpp timings · baseline → current (change). Rates are diagnostic.</p>
+      <p class="hint">Cold requests · engine timings · baseline → current (change). Rates are diagnostic.</p>
       <div class="comparison-table"><table><thead><tr><th>Length</th><th>Samples</th><th>Median rate</th></tr></thead><tbody>${body}</tbody></table></div></section>`;
   }).join('');
 }

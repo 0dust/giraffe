@@ -3,6 +3,7 @@
 import math
 
 from .load_observations import WINDOW_TOLERANCE_MS
+from .models import PREFILL_SOURCES
 from .request_outcome import request_outcome
 
 
@@ -36,7 +37,7 @@ def prompt_work(record, *, allow_budget_exhausted=False) -> tuple[int, int] | No
     timing = record.prefill
     outcomes = {"ok", "budget_exhausted"} if allow_budget_exhausted else {"ok"}
     if (record.http_status != 200 or record.sent is not True or request_outcome(record) not in outcomes
-            or timing is None or timing.source != "llamacpp.timings" or timing.scope != "per_request"
+            or timing is None or timing.source not in PREFILL_SOURCES or timing.scope != "per_request"
             or type(timing.duration_ms) not in (int, float)
             or not math.isfinite(timing.duration_ms) or timing.duration_ms <= 0):
         return None

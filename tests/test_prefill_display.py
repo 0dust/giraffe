@@ -12,7 +12,7 @@ from giraffe.reporting import compare_baseline, write_report
 from giraffe.run_wire import api_report
 from giraffe.summary_model import build_run_summary
 from giraffe.summary_text import extra_section
-from tests.test_prefill import LLAMACPP, check, plan, runs, terminal_lines
+from tests.test_prefill import LLAMACPP, OLLAMA, check, plan, runs, terminal_lines
 from tests.test_prefill_comparison import set_prefill_nonces
 from tests.test_prefill_execution import run_prefill_context_rejection
 from tests.test_report_export import rendered_text
@@ -22,7 +22,7 @@ pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
 
 @pytest.mark.realtime(reason="mounts browser and portable report views in Node")
-@pytest.mark.parametrize("source", [None, "llamacpp.metrics"])
+@pytest.mark.parametrize("source", [None, "llamacpp.metrics", ["llamacpp.timings"]])
 def test_saved_prefill_source_withholds_only_the_affected_rate(monkeypatch, tmp_path, source):
     set_prefill_nonces(monkeypatch, 6)
     (report,) = runs(monkeypatch, plan())
@@ -263,3 +263,29 @@ def test_saved_baseline_renders_matched_rates_and_withheld_sibling(monkeypatch, 
     assert "Matched prompt processing rates" in page
     assert "20,000 tok/s → 10,000 tok/s (-10,000 tok/s)" in page
     assert "Saved prefill evidence is inconsistent (3)" in page
+
+
+@pytest.mark.realtime(reason="renders the Ollama results and comparison from the standalone report in Node")
+def test_ollama_source_and_missing_version_are_visible_everywhere(monkeypatch, tmp_path):
+    set_prefill_nonces(monkeypatch, 6)
+    options = {"timings": OLLAMA, "settings": {"input_tokens": [1024]}, "stream": True}
+    baseline, current = runs(monkeypatch, plan(**options), plan(**options))
+    write_report(compare_baseline(current, baseline), tmp_path)
+    restored = RunReport.model_validate_json((tmp_path / "report.json").read_text())
+    source, reason = "Ollama timings · per request", "Ollama version not reported or changed during the run (3)"
+
+    _, lines = terminal_lines(restored)
+    assert sum(source in line for _, line in lines) == 2
+    assert (1, "Ollama reports whole milliseconds, so this rate may be overstated by up to 25%.") in lines
+    summary = build_run_summary(restored)
+    _, compared = extra_section(summary, next(section for section in summary.sections if section.kind == "baseline"))
+    assert (2, reason) in compared
+
+    display = next(row for row in api_report(restored)["checks"] if row["id"] == "prefill")
+    run_render_checks(r"""
+const savedCheck = %s, html = renderCheck(savedCheck, report([savedCheck]));
+assert.equal(html.split(%s).length, 3);
+""" % (json.dumps(display), json.dumps(source)))
+    assert write_report_html(tmp_path).status == WRITTEN
+    assert source in rendered_text(tmp_path)
+    assert reason in rendered_text(tmp_path, hash="#results/comparison", selector="#main", checks=False)

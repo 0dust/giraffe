@@ -30,7 +30,7 @@ from .backend_cancellation import server_stop_blocker
 from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
-from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
+from .deployment import REDACTED, deployment_diff, observed_signature, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .fixtures import custom_fixture_checks_active
 from .load_observations import WINDOW_TOLERANCE_MS
@@ -2633,7 +2633,8 @@ PREFILL_RATE_EXCLUSION_LABELS = {
     "prefill_evidence_unavailable": "Prefill evidence unavailable",
     "prefill_evidence_invalid": "Saved prefill evidence is inconsistent",
     "prefill_definition_differs": "Prefill measurement version differs or is unavailable",
-    "prefill_build_differs": "llama.cpp builds differ",
+    "prefill_engine_version_unavailable": "Ollama version not reported or changed during the run",
+    "prefill_build_differs": "Engine builds differ",
     "request_work_differs": "Prompt work or request settings differ",
     "endpoint_traffic_unavailable": "Endpoint traffic evidence unavailable",
     "endpoint_traffic_differs": "Endpoint traffic or routing differs",
@@ -2804,6 +2805,19 @@ def _prefill_saved_positions(run, target, settings):
     return positions, None
 
 
+def _prefill_engine_build(run, target, record):
+    """Identify the source and build behind a rate, or None without one reported Ollama version for the run."""
+    source = record.prefill.source
+    if source == "llamacpp.timings":
+        return source, record.prefill_build_sha256
+    deployment = run.observations.get("targets", {}).get(target, {}).get("deployment") or {}
+    signatures = map(observed_signature, (deployment, *(deployment.get("observed_changes") or ())))
+    versions = [signature["runtime.version"]["value"] for signature in signatures if "runtime.version" in signature]
+    if not versions or not isinstance(versions[0], str) or any(version != versions[0] for version in versions):
+        return None
+    return source, versions[0]
+
+
 def _compare_prefill_rates(report, baseline, target, config, old_config, traffic, *, settings_differ):
     """Describe cold rates only when each planned position has comparable saved evidence."""
     from .prefill import COLD, DEFINITION_ID, condition_summary_matches, prefill_rate
@@ -2825,7 +2839,10 @@ def _compare_prefill_rates(report, baseline, target, config, old_config, traffic
         rate, old_rate = prefill_rate(record), prefill_rate(previous)
         if rate is None or old_rate is None:
             return "prefill_evidence_unavailable", None
-        if record.prefill_build_sha256 != previous.prefill_build_sha256:
+        build, old_build = _prefill_engine_build(report, target, record), _prefill_engine_build(baseline, target, previous)
+        if build is None or old_build is None:
+            return "prefill_engine_version_unavailable", None
+        if build != old_build:
             return "prefill_build_differs", None
         if (_prefill_traffic_key(record) != _prefill_traffic_key(previous)
                 or record.requested_max_tokens != latest.max_tokens
@@ -2867,7 +2884,7 @@ def _compare_prefill_rates(report, baseline, target, config, old_config, traffic
                     matched.append(rates)
             if len(matched) == planned:
                 after, before = (median(side) for side in zip(*matched))
-                one_build = len({record.prefill_build_sha256 for record in current_positions.values()}) == 1
+                one_build = len({_prefill_engine_build(report, target, record) for record in current_positions.values()}) == 1
                 summaries_agree = all(
                     summary.get("state") == states.PREFILL_MEASURED and summary.get("n") == planned
                     and condition_summary_matches(summary, positions.values(), condition=COLD, length=length, planned=planned)

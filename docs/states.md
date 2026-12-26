@@ -731,12 +731,13 @@ measured rates.
 | --- | --- |
 | `no_engine_timing` | The request lacks request-linked engine timing. |
 | `no_engine_build` | The response lacks a well-formed, consistent llama.cpp build fingerprint. |
-| `mixed_engine_builds` | Otherwise eligible rates for the condition report different llama.cpp build fingerprints. |
+| `mixed_engine_builds` | Otherwise eligible rates for the condition come from different engines or llama.cpp build fingerprints. |
 | `inconsistent_timing` | Timing or counts are invalid, timing and usage counts conflict, or prefill time exceeds a measured first generated token, reasoning, answer or completion time beyond the timing tolerance. |
 | `partial_reuse` | Reuse exceeds 10% for a unique prompt or falls below 50% for an exact repeat. |
 | `failed` | The request failed to complete successfully. |
 | `cancelled` | The request was cancelled after sending. |
 | `context_rejected` | The endpoint rejected the request for context length. |
+| `context_truncated` | Ollama counted under 75% of the prepared input tokens, so it shortened the prompt to fit its context window. |
 | `window_exceeded` | The prepared prompt plus output cap exceeds the known context window. |
 | `not_sent` | The planned request was left unsent. |
 
