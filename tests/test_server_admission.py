@@ -199,7 +199,7 @@ async def test_failed_start_releases_starting(tmp_path, monkeypatch, connection_
         values["custom_fixtures"] = "/missing/admission-fixtures.json"
         values["checks"] = ["correctness"]
     elif failure == "storage":
-        def full(*args):
+        def full(*args, **kwargs):
             raise ValueError("disk full")
         monkeypatch.setattr(web, "check_start", full)
         expected = 507

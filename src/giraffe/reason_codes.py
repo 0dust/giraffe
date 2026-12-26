@@ -23,6 +23,7 @@ REQUEST_FAILED = "request_failed"
 TRANSPORT_TIMEOUT = "transport_timeout"
 CONTEXT_LENGTH_REJECTED = "context_length_rejected"
 HTTP_ERROR_STATUS = "http_error_status"
+SERVER_REJECTED = "server_rejected"
 IDENTITY_UNAVAILABLE = "identity_unavailable"
 IDENTITY_CHANGED = "identity_changed"
 # Codes for the other assignment sites.
@@ -66,6 +67,7 @@ REQUEST_ERROR_CODES: frozenset[str] = frozenset(
         TRANSPORT_TIMEOUT,
         CONTEXT_LENGTH_REJECTED,
         HTTP_ERROR_STATUS,
+        SERVER_REJECTED,
         IDENTITY_UNAVAILABLE,
         IDENTITY_CHANGED,
         REQUEST_DEADLINE,
@@ -99,6 +101,12 @@ REQUEST_ERROR_CODES: frozenset[str] = frozenset(
         UNUSABLE_FINISH_REASON,
     }
 )
+
+# Why an answer was not scored, or scored wrong for looping: ``RequestRecord.score_code``.
+ANSWER_TRUNCATED = "truncated"
+ANSWER_REASONING_ONLY = "reasoning_only"
+ANSWER_REPEATED_TEXT = "repeated_text"
+SCORE_CODES: frozenset[str] = frozenset({ANSWER_TRUNCATED, ANSWER_REASONING_ONLY, ANSWER_REPEATED_TEXT})
 
 # Client-setup failures carried as ``.code`` on the ``ValueError`` raised while
 # building a target's credential headers (read instead of the exception text).

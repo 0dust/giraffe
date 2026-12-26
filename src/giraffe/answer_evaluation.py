@@ -15,7 +15,7 @@ from .first_answer import (FIRST_ANSWER_TIMINGS, REASSESSMENT_KEY, TIMING_MEASUR
 from .fixtures import without_answer_excerpts
 from .models import CURRENT_SCHEMA, Limits, Reason, RequestRecord, RunReport
 from .overlap import NEEDS_STREAM, max_evidenced_overlap
-from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_overlap_missing, pack_verdict_text
+from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_error_sentence, pack_overlap_missing, pack_verdict_text
 from .request_outcome import preparation_failure_reason, request_outcome
 from .response_evaluation import ordinary_check_records, ordinary_response_records
 from .stats import cannot_meet_correctness
@@ -153,7 +153,8 @@ def evaluate_pack(target_records, specs, limits, concurrency, delays, *,
         cases.append({"case_id": spec.workload["case_id"], "quiet": {
             "planned": 1, "offered": len(records), "started": len(records),
             "valid": len(valid), "scored": len(scored),
-            "correct": sum(r.score is True for r in scored), "status": status,
+            "correct": sum(r.score is True for r in scored),
+            "errors": sum(outcome in states.REQUEST_OUTCOME_ERRORS for _, outcome in outcomes), "status": status,
             **({"reason": preparation_reason} if preparation_reason and not failed else {}),
         }})
     for case, spec in zip(cases, specs, strict=True):
@@ -165,7 +166,7 @@ def evaluate_pack(target_records, specs, limits, concurrency, delays, *,
         observed = bool(loaded) and all(request_outcome(r) == "ok" and r.score is not None for r in loaded)
         evidenced = max_evidenced_overlap((r for r in loaded if r.score is not None), target_records, delays)
         concurrent = concurrency == 1 or evidenced >= 2
-        case["loaded"] = {**stats, "accuracy": accuracy, "evidenced_overlap": evidenced, "evidenced_overlap_capped_at": 2,
+        case["loaded"] = {**stats, "errors": stats["outcome_counts"]["errors"], "accuracy": accuracy, "evidenced_overlap": evidenced, "evidenced_overlap_capped_at": 2,
                           "configured_concurrency": concurrency,
                           "concurrency_reason": None if concurrent else NEEDS_STREAM
                               if not any(r.stream for r in loaded) else "No streamed responses overlapped outside client scheduling delays.",
@@ -183,6 +184,7 @@ def evaluate_pack(target_records, specs, limits, concurrency, delays, *,
                      else "inconclusive")
     pack = {"control_status": control_status, "loaded_status": loaded_status, "coverage_complete": coverage,
             "all_cases_scored": all_scored, "cases": cases,
+            "errors": sum(case["quiet"]["errors"] + case["loaded"]["errors"] for case in cases),
             "workload_note": CACHE_NOTE,
             "unique_effective_requests": preview["unique_effective_requests"],
             "repeated_requests_per_target": preview["repeated_requests_per_target"]}
@@ -212,6 +214,8 @@ def pack_verdict(status: str, summary: str, pack: dict, why: list[Reason], contr
                else rc.reason("pack_coverage_incomplete", phase="repeat")]
     elif status == "pass":
         summary = pack_verdict_text(pack, "pass")
+    else:
+        summary += pack_error_sentence(pack)
     return status, summary + observed_pack_traffic(pack), why
 
 

@@ -174,7 +174,7 @@ def test_every_request_error_write_carries_a_registered_code_and_class():
         problems += pairing_violations(source, path.name)
         protocol_raises += source.count("raise _ProtocolError(")
     assert problems == []
-    assert protocol_raises == 50
+    assert protocol_raises == 51
 
 
 @pytest.mark.parametrize(("source", "problem"), [
@@ -245,14 +245,14 @@ EXPECTED_REQUEST_ERROR_CODES = [
     "invalid_gateway_usage", "invalid_json", "invalid_request_id", "invalid_text", "invalid_tool_call",
     "load_stage_cancelled", "malformed_stream", "memory_limit", "no_answer_output", "not_prepared",
     "rate_limit_threshold", "reasoning_budget_exhausted", "request_deadline", "request_failed",
-    "response_too_large", "run_duration_limit", "server_shutdown", "transport_timeout", "unexpected_content_encoding",
-    "unexpected_content_type", "unusable_finish_reason", "user_stop",
+    "response_too_large", "run_duration_limit", "server_rejected", "server_shutdown", "transport_timeout",
+    "unexpected_content_encoding", "unexpected_content_type", "unusable_finish_reason", "user_stop",
 ]
 
 
 def test_request_error_codes_are_a_closed_snapshot():
     assert sorted(rc.REQUEST_ERROR_CODES) == EXPECTED_REQUEST_ERROR_CODES
-    assert len(EXPECTED_REQUEST_ERROR_CODES) == 38
+    assert len(EXPECTED_REQUEST_ERROR_CODES) == 39
     assert sorted(rc.CLIENT_SETUP_ERROR_CODES) == ["api_key_env_not_set", "header_env_not_set"]
     assert not rc.CLIENT_SETUP_ERROR_CODES & rc.REQUEST_ERROR_CODES
 
@@ -399,6 +399,8 @@ CLIENT_CASES = [
     (rc.REASONING_BUDGET_EXHAUSTED, _stream(_sse(_delta(finish="length", reasoning_content="thinking"), _DONE)),
      {}, True, "completed"),
     (rc.HTTP_ERROR_STATUS, httpx.Response(503, json={"error": {"message": "busy"}}), {}, True, "failed"),
+    (rc.SERVER_REJECTED, httpx.Response(400, json={"error": {"message": "SECRET"}}),
+     {"workload": {"request_source": "request_pack"}}, True, "failed"),
     (rc.CONTEXT_LENGTH_REJECTED, httpx.Response(400, text="maximum context length exceeded"),
      {"scenario": "context"}, True, "failed"),
 ]

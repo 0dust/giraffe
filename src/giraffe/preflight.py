@@ -17,7 +17,7 @@ from .check_verdicts import FAILURE_ADVICE, LOADING_ADVICE, access_failure_cause
 from .caps import (
     MAX_PREFLIGHT_BODY_BYTES, MAX_PREFLIGHT_HEADER_CHARS,
 )
-from giraffe.client import LLMClient, _headers, models_url
+from giraffe.client import LLMClient, _headers, _mask_reasoning_tags, models_url
 from giraffe.models import Deployment, Model, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 
@@ -324,6 +324,11 @@ async def _check_target(target: Target, config: RunConfig, *,
     if record.http_status in {401, 403}:
         raise PreflightError("Server denied access. Check your authentication: the API key, "
                             "environment variable and header settings.", server_message=server_message)
+    # Empty reasoning tags alone do not show that the model generated anything.
+    if record.error_code == rc.REASONING_BUDGET_EXHAUSTED and (
+            record.reasoning_tokens or _mask_reasoning_tags(record.reasoning + record.output).strip()):
+        return {"status": states.CONNECTION_CONNECTED, "model": target.model, "latency_ms": round(record.elapsed_ms, 1),
+                "message": "The model was still reasoning when the 32-token test ended. Your endpoint is ready for checks."}
     if not record.valid:
         if record.http_status in {400, 404, 422} and record.workload.get("model_not_served"):
             discovery = ModelDiscovery(url=target.url, api_key_env=target.api_key_env,
