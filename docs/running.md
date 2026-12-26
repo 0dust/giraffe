@@ -332,7 +332,8 @@ before printing its request, simultaneous, duration, timeout and output settings
 Those settings appear before suite traffic. **Ctrl+C** stops new requests and
 saves partial results after the suite starts. A blocking preflight failure does
 not produce a run report. Ordinary runs do not restart the service; cold-start
-checks require the explicit cold-start command.
+checks require the explicit cold-start command. `cold-start --first-case ID` makes a
+saved question [the first request after the restart](workloads.md#choosing-the-first-request-after-a-restart).
 
 Ctrl+C during preflight stops before suite traffic. During report export, it lets
 the report and terminal output finish before exiting 130; JSON output remains complete.

@@ -640,6 +640,44 @@ then one inference verifies readiness. Poll observations and the inference probe
 are recorded separately and consume neither the shared request budget nor the
 error allowance.
 
+### Choosing the first request after a restart
+
+The readiness inference is the first one the restarted server receives, so it absorbs
+any model loading. By default it is a short built-in question. To time one of your own
+saved questions instead, name it with `--first-case`, choose it under **First request
+after restart** in the browser, or set `restart_first_case` in the configuration:
+
+```bash
+giraffe cold-start --config giraffe.yaml --restart local --first-case refund-policy
+```
+
+Giraffe then sends that question first, with its own messages, tools, options and
+output cap. No built-in inference, warm-up or capability probe precedes it; health
+polls and metrics reads are GET requests. The report's **First request after restart**
+section names the question and gives its time to first visible answer and completion
+time, separately from the time from restart to ready.
+
+- The request is not scored. The question still runs normally in the checks that use
+  your questions. Like the built-in question, a successful attempt counts for the
+  Endpoint response, Response validity and First answer checks you selected.
+- If the first attempt times out, loses its connection, or gets HTTP 429 or 5xx, the
+  report keeps that outcome and Giraffe sends the question once more, shown as
+  **Retry**, while readiness time remains. Other failures are not sent again. A retry
+  is not a cold measurement: the first attempt may have loaded the model.
+- Readiness time limits both attempts. With the default limits (`readiness_timeout_seconds`
+  180, `request_timeout_seconds` 300) a load that outlasts readiness leaves no time for a
+  retry. Raise `readiness_timeout_seconds` above the slowest load you expect.
+- A reply that spends its whole output cap on reasoning proves the server is ready, but
+  leaves the checks above inconclusive, as it would in any run.
+- The report says whether the model was loaded only when `deployment.discovery: ollama`
+  let Giraffe read that just before the first attempt. Otherwise it is reported as
+  unknown; a restart or a slow first answer does not establish it.
+- The time to first visible answer needs streaming and answer text. It is not observed
+  for a tool-call reply.
+- Test the targets one after another: `overlap_models` with several targets is refused,
+  because another target's requests could reach the restarted server first. Giraffe
+  cannot see requests that other clients send.
+
 ## Streaming generation pace
 
 Generation pace is a client-observed estimate using output token counts at the
@@ -1758,7 +1796,9 @@ gives `unknown`. These observations describe the responding endpoint's inventory
 Establishing a cold start, explaining first-response latency or checking other
 replicas requires additional evidence. A separately requested UI connection test
 may load the model before the run starts. A deliberate restart can change
-residency between observations. [Ollama running-model inventory](https://docs.ollama.com/api/ps)
+residency between observations. When a saved question is
+[the first request after a restart](#choosing-the-first-request-after-a-restart), a third read
+just before it is saved as `restart.first_request.model_residency`. [Ollama running-model inventory](https://docs.ollama.com/api/ps)
 
 ### Model placement
 

@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 from . import states
 from .conditions import condition_display_name, condition_for
 from .display_format import elapsed, memory_size, number
+from .first_request import FIRST_REQUEST_TITLE
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES, PREFILL_SOURCES
@@ -609,7 +610,11 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     return f"Baseline comparison vs {comparison['reference']['name']}", lines
 
 
+def _first_request(lines: list[str], target: str) -> tuple[str, list[SectionLine]]:
+    return titled(FIRST_REQUEST_TITLE, target), [(0, line) for line in lines]
+
+
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
-    "response_warnings": _response_warnings,
+    "first_request": _first_request, "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
     "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}

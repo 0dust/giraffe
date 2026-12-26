@@ -342,10 +342,13 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
                          help="Do not save report.html next to report.json (saved by default)")
         if name == "cold-start":
             run.add_argument("--restart", required=True, help="Name of target with restart_command")
+            run.add_argument("--first-case", dest="restart_first_case", metavar="ID",
+                             help="Saved question to send as the first inference request after the restart, so its "
+                                  "timing includes any model loading (default: the built-in readiness question)")
         common = {"help", "help_all", "config", "url", "model", "api_key_env", "simultaneous_limit",
                   "default_concurrency", "max_requests", "max_duration_seconds", "request_timeout_seconds",
                   "max_output_tokens", "checks", "stream", "baseline", "baseline_name", "output", "output_format", "verbose",
-                  "quiet", "fail_on", "junit", "summary_md", "no_html", "from_run", "skip_preflight", "restart"}
+                  "quiet", "fail_on", "junit", "summary_md", "no_html", "from_run", "skip_preflight", "restart", "restart_first_case"}
         advanced = run.add_argument_group("advanced (shown with --help-all)")
         for action in list(run._actions):
             if action.dest not in common:

@@ -2089,6 +2089,8 @@ class RunConfig(Model):
     ca_bundle: str | None = None
     proxy: str | None = None
     restart_target: str | None = None
+    # ID of the saved question sent as the first inference request after the restart; None sends the built-in one.
+    restart_first_case: str | None = None
     limits: Limits = Field(default_factory=Limits)
     test_options: dict[str, CheckOptions] = Field(default_factory=dict)
 
@@ -2254,6 +2256,17 @@ class RunConfig(Model):
                 raise ValueError("a target cannot be its own parent")
         if self.restart_target and self.restart_target not in names:
             raise ValueError("restart_target must name one configured target")
+        if self.restart_first_case is not None:
+            fields = {"fields": ["restart_first_case"]}
+            cases = self.request_pack.cases if self.request_source == "request_pack" and self.request_pack else []
+            if self.restart_first_case not in {case.fixture_id for case in cases}:
+                raise PydanticCustomError("restart_first_case",
+                    "restart_first_case must be the ID of one of this run's saved questions; none has the ID {case}.",
+                    {"case": repr(self.restart_first_case), **fields})
+            if self.overlap_models and len(names) > 1:
+                raise PydanticCustomError("restart_first_case",
+                    "restart_first_case needs targets tested one after another: with overlap_models, another target's "
+                    "requests could reach the restarted server first.", {**fields, "values": {"overlap_models": True}})
         reserved = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n"}
         if reserved.intersection(self.request_options):
             raise ValueError("request_options cannot override model/messages/stream/token budget/n")

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
-                     RequestPack, RequestSpec, RunConfig)
+                     RequestPack, RequestPackCase, RequestSpec, RunConfig)
 from .pack_results import CACHE_NOTE
 from .question_data import parse_request_pack, read_question_bytes
 from .question_stack import message_chars, tools_chars
@@ -93,6 +93,28 @@ def pack_settings(config: RunConfig) -> dict[str, Any]:
 def pack_specs(config: RunConfig) -> list[RequestSpec]:
     if not active_pack(config):
         return []
+    return _case_specs(config, sorted(config.request_pack.cases, key=lambda case: case.fixture_id))
+
+
+def restart_first_spec(config: RunConfig) -> RequestSpec | None:
+    """The saved question chosen as the first request after a restart, or None for the built-in readiness request.
+
+    It is sent exactly as the question is sent in a test, but it measures the restart: it has no answer check, and
+    its fixture ID lacks the ``pack:`` prefix that scoring and judging select on.
+    """
+    if config.restart_first_case is None:
+        return None
+    case = next(case for case in config.request_pack.cases if case.fixture_id == config.restart_first_case)
+    return _case_specs(config, [case])[0].model_copy(update={
+        "fixture_id": case.fixture_id, "scorer": "none", "expected": None, "expected_provided": False,
+        "rubric": None, "schema_": None, "must_not_contain": None})
+
+
+def sends_restart_first_case(config: RunConfig) -> bool:
+    return config.restart_target is not None and config.restart_first_case is not None
+
+
+def _case_specs(config: RunConfig, cases: list[RequestPackCase]) -> list[RequestSpec]:
     consumer = "load" if "load" in config.checks else "correctness"
     effective = config.effective_check(consumer)
     cap = effective.get("max_output_tokens", config.max_output_tokens)
@@ -100,7 +122,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
     timeout_check = (consumer if consumer != "load" and check_options
                      and check_options.request_timeout_seconds is not None else None)
     specs = []
-    for case in sorted(config.request_pack.cases, key=lambda case: case.fixture_id):
+    for case in cases:
         options = config.request_options | case.options
         if case.tools is not None:
             options["tools"] = case.tools
@@ -241,7 +263,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
     quotas = summary["per_target_request_quota"]
     judging = summary["judging"] | {"identity": judging_identity(config)}
     warnings = pack_warnings(config.request_pack) if config.request_pack else []
-    if config.request_source == "request_pack" and not active:
+    if config.request_source == "request_pack" and not active and not sends_restart_first_case(config):
         warnings.append("Request pack is inactive: select Answer correctness or Load test to exercise it.")
     if active:
         warnings.append(CACHE_NOTE)

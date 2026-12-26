@@ -1,0 +1,354 @@
+"""An operator can choose the first inference request after a cold-start restart (issue 365)."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+from pydantic import ValidationError
+
+from giraffe import runner, states
+from giraffe.ci_output import write_summary_md
+from giraffe.cli_parser import configuration, parser
+from giraffe.dataset_import import try_example_config
+from giraffe.first_request import first_request_lines
+from giraffe.invocation import cli_invocation
+from giraffe.models import ConfigDraft, RunConfig
+from giraffe.planning import request_plan
+from giraffe.request_pack import pack_preview, pack_specs
+from giraffe.run_wire import api_report
+from tests.test_gateway_attribution_review import restart_hook
+from tests.test_server_error_message import mock_http
+from tests.test_ui_question_navigation import navigation_browser
+from tests.test_ux_results import run_render_checks
+from tests.virtual_clock import run_virtual
+
+BUILTIN = "The box label is K7P4. Reply with the box label only."
+QUESTION = "What is the capital of France?"
+TOOLS = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object", "properties": {}}}}]
+PACK = {"version": 1, "cases": [
+    {"fixture_id": "capital", "messages": [{"role": "system", "content": "Be brief."},
+                                           {"role": "user", "content": QUESTION}],
+     "scorer": "contains", "expected": "PARIS", "max_tokens": 33, "options": {"temperature": .3}, "tools": TOOLS},
+    {"fixture_id": "other", "messages": [{"role": "user", "content": "Say ok."}], "scorer": "none"},
+]}
+TARGET = {"name": "local", "url": "http://server", "model": "m", "restart_command": ["restart-hook"]}
+
+
+def configured(**overrides):
+    return RunConfig(**({
+        "targets": [TARGET], "checks": ["access", "correctness"], "request_source": "request_pack",
+        "request_pack": PACK, "restart_target": "local", "restart_first_case": "capital",
+        "request_options": {"seed": 7}, "request_timeout_seconds": 20, "readiness_timeout_seconds": 60,
+        "metrics": False, "samples": 1, "max_duration_seconds": 600} | overrides))
+
+
+def stream(*deltas, finish="stop"):
+    chunks = [{"choices": [{"index": 0, "delta": delta, "finish_reason": None}]} for delta in deltas]
+    chunks.append({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                   "usage": {"prompt_tokens": 5, "completion_tokens": 3}})
+    body = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    return httpx.Response(200, text=body, headers={"content-type": "text/event-stream"})
+
+
+def answer(body, text="Paris."):
+    if body["stream"]:
+        return stream({"content": text})
+    return httpx.Response(200, json={"choices": [{"message": {"content": text}, "finish_reason": "stop"}]})
+
+
+class Server:
+    """Answers the first requests with ``first`` replies, then normally; ``wire`` is every inference sent."""
+
+    def __init__(self, monkeypatch, *first, loaded=None):
+        self.wire, self.first, self.loaded = [], list(first), loaded
+        restart_hook(monkeypatch)
+        mock_http(monkeypatch, self.respond)
+
+    async def respond(self, request):
+        if request.method == "GET":
+            if request.url.path == "/api/ps" and self.loaded is not None:
+                return httpx.Response(200, json={"models": [{"model": name} for name in self.loaded]})
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": "m"}]})
+            return httpx.Response(404)
+        body = json.loads(request.content)
+        self.wire.append(body)
+        reply = self.first.pop(0) if self.first else answer
+        if isinstance(reply, (int, float)) and reply < 100:
+            await asyncio.sleep(reply)
+            reply = answer
+        return reply(body) if callable(reply) else httpx.Response(reply, json={"error": {"message": "loading"}})
+
+
+def run(monkeypatch, config):
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    return report, report.observations["targets"]["local"], first_request_lines(report).get("local")
+
+
+def markdown(report, tmp_path):
+    write_summary_md(report, tmp_path / "summary.md")
+    return (tmp_path / "summary.md").read_text()
+
+
+def prompt(body):
+    return body["messages"][-1]["content"]
+
+
+def test_the_chosen_question_is_the_first_inference_on_the_wire(monkeypatch):
+    server = Server(monkeypatch, 4)
+    report, observed, lines = run(monkeypatch, configured())
+    assert server.wire[0] == {
+        "model": "m", "messages": PACK["cases"][0]["messages"], "stream": True, "max_tokens": 33, "n": 1,
+        "temperature": .3, "seed": 7, "tools": TOOLS, "stream_options": {"include_usage": True}}
+    assert BUILTIN not in map(prompt, server.wire)
+    first = report.requests[0]
+    assert (first.scenario, first.check_ids) == (states.SETUP_PROBE_READINESS, ["access"])
+    assert observed["readiness_requests"] == [first.id]
+    assert report.observations["request_counts"]["budget_exempt_by_reason"] == {"restart_readiness": 1}
+    assert lines == [
+        "Question: capital", "Model before the first attempt: unknown whether it was loaded.",
+        "First attempt: answered. First visible answer after 4s; complete after 4s.",
+        "Restart to ready: 4s, including the restart command, readiness polls and the attempts above."]
+
+
+@pytest.mark.parametrize("checks", [["load"], ["access"], ["json"]])
+def test_nothing_precedes_it_whatever_is_selected(monkeypatch, checks):
+    server = Server(monkeypatch)
+    report, _, lines = run(monkeypatch, configured(checks=checks, max_requests=20))
+    assert prompt(server.wire[0]) == QUESTION and server.wire[0]["max_tokens"] == 33
+    assert lines[0] == "Question: capital"
+    assert report.requests[0].scenario == states.SETUP_PROBE_READINESS
+
+
+def test_it_follows_the_restart_when_an_earlier_target_shares_the_server(monkeypatch):
+    server = Server(monkeypatch)
+    hooks = []
+    actual = runner._restart
+
+    async def hook(run, target):
+        result = await actual(run, target)
+        if target.name == "local":
+            hooks.append(len(server.wire))
+        return result
+    monkeypatch.setattr(runner, "_restart", hook)
+    run(monkeypatch, configured(targets=[TARGET | {"name": "earlier"}, TARGET]))
+    assert hooks[0] > 0 and prompt(server.wire[hooks[0]]) == QUESTION
+
+
+def test_default_mode_keeps_one_built_in_attempt_and_no_new_report_text(monkeypatch, tmp_path):
+    server = Server(monkeypatch, 503)
+    report, observed, lines = run(monkeypatch, configured(restart_first_case=None))
+    assert [prompt(body) for body in server.wire] == [BUILTIN]
+    assert observed["restart"]["status"] == states.RESTART_BLOCKED
+    assert "first_request" not in observed["restart"]
+    assert lines is None and "first_request" not in api_report(report)
+    assert "First request after restart" not in markdown(report, tmp_path)
+
+
+@pytest.mark.parametrize(("failure", "outcome"), [
+    (30, "timed out after 20s."), (503, "failed after 0 ms (Server rejected the request: HTTP 503)."),
+    (429, "failed after 0 ms (HTTP 429).")])
+def test_a_failed_first_attempt_stays_visible_and_the_next_is_a_retry(monkeypatch, failure, outcome):
+    server = Server(monkeypatch, failure)
+    report, observed, lines = run(monkeypatch, configured())
+    assert server.wire[0] == server.wire[1] and prompt(server.wire[0]) == QUESTION
+    assert observed["restart"]["status"] == states.RESTART_READY
+    assert len(observed["readiness_requests"]) == 2
+    failed, retried = lines[2:4]
+    assert failed.startswith("First attempt: ") and failed.removeprefix("First attempt: ").split(" (")[0] == \
+        outcome.split(" (")[0]
+    assert retried.startswith("Retry: answered. First visible answer after ")
+    # The failed attempt is evidence about the restart, not about a check.
+    assert [record.check_ids for record in report.requests[:2]] == [[], ["access"]]
+    assert next(check for check in report.checks if check.id == "access").status == "pass"
+
+
+def test_two_failures_block_the_restart_and_both_are_shown(monkeypatch):
+    server = Server(monkeypatch, 503, 503)
+    _, observed, lines = run(monkeypatch, configured())
+    assert len(server.wire) == 2
+    assert observed["restart"]["status"] == states.RESTART_BLOCKED
+    assert [line.split(":")[0] for line in lines] == [
+        "Question", "Model before the first attempt", "First attempt", "Retry", "Restart to giving up"]
+
+
+def test_a_rejected_question_is_not_sent_again(monkeypatch):
+    server = Server(monkeypatch, 400)
+    _, observed, lines = run(monkeypatch, configured())
+    assert len(server.wire) == 1 and observed["restart"]["status"] == states.RESTART_BLOCKED
+    assert "HTTP 400" in lines[2]
+
+
+def test_a_cut_by_the_readiness_limit_reads_as_a_timeout(monkeypatch):
+    server = Server(monkeypatch, 30)
+    _, observed, lines = run(monkeypatch, configured(readiness_timeout_seconds=5))
+    assert len(server.wire) == 1 and observed["restart"]["status"] == states.RESTART_BLOCKED
+    assert lines[2] == "First attempt: timed out after 5s, when readiness_timeout_seconds ran out."
+
+
+def test_a_reply_that_spends_its_cap_on_reasoning_proves_the_server_ready(monkeypatch):
+    server = Server(monkeypatch, lambda body: stream({"reasoning_content": "Hmm"}, finish="length"))
+    _, observed, lines = run(monkeypatch, configured())
+    assert observed["restart"]["status"] == states.RESTART_READY
+    assert len(observed["readiness_requests"]) == 1 and len(server.wire) > 1
+    assert lines[2] == "First attempt: no visible answer: reasoning used the whole output cap after 0 ms."
+
+
+@pytest.mark.parametrize(("settings", "reply", "why"), [
+    ({"stream": False}, answer, "streaming is off"),
+    ({}, lambda body: stream({"tool_calls": [{"index": 0, "id": "c1", "type": "function",
+                                              "function": {"name": "lookup", "arguments": "{}"}}]},
+                             finish="tool_calls"), "the reply was a tool call")])
+def test_no_visible_answer_time_is_claimed_when_none_was_seen(monkeypatch, settings, reply, why):
+    Server(monkeypatch, reply)
+    _, _, lines = run(monkeypatch, configured(**settings))
+    assert lines[2] == f"First attempt: answered. First visible answer not observed ({why}); complete after 0 ms."
+
+
+@pytest.mark.parametrize(("discovery", "loaded", "claim"), [
+    ("ollama", [], "not loaded, according to the server"),
+    ("ollama", ["m:latest"], "already loaded, according to the server"),
+    ("ollama", None, "unknown whether it was loaded"), ("none", [], "unknown whether it was loaded")])
+def test_the_model_state_is_claimed_only_from_the_server_report(monkeypatch, discovery, loaded, claim):
+    Server(monkeypatch, 4, loaded=loaded)
+    target = TARGET | {"deployment": {"discovery": discovery}}
+    _, _, lines = run(monkeypatch, configured(targets=[target]))
+    assert lines[1] == f"Model before the first attempt: {claim}."
+
+
+def test_the_model_state_is_read_after_the_restart_not_before_it(monkeypatch):
+    server = Server(monkeypatch, loaded=["m:latest"])
+    actual = runner._restart
+
+    async def unloading_hook(run, target):
+        result = await actual(run, target)
+        server.loaded = []
+        return result
+    monkeypatch.setattr(runner, "_restart", unloading_hook)
+    _, _, lines = run(monkeypatch, configured(targets=[TARGET | {"deployment": {"discovery": "ollama"}}]))
+    assert lines[1] == "Model before the first attempt: not loaded, according to the server."
+
+
+def test_it_is_never_scored_judged_or_counted_with_the_saved_questions(monkeypatch):
+    Server(monkeypatch, lambda body: answer(body, "Wrong."), lambda body: answer(body, "1"),
+           *[lambda body: answer(body, "PARIS")] * 20)
+    report, _, _ = run(monkeypatch, configured())
+    first = report.requests[0]
+    assert first.fixture_id == "capital" and first.score is None
+    assert first.fixture_id not in {spec.fixture_id for spec in pack_specs(configured())}
+    correctness = next(check for check in report.checks if check.id == "correctness")
+    assert first.id not in correctness.evidence_ids
+    assert correctness.metrics["request_pack"]["cases"][0]["quiet"]["offered"] == 1
+
+
+def test_every_report_surface_carries_the_same_lines(monkeypatch, tmp_path):
+    Server(monkeypatch, 503)
+    report, _, lines = run(monkeypatch, configured())
+    assert api_report(report)["first_request"] == {"title": "First request after restart", "targets": {"local": lines}}
+    text = markdown(report, tmp_path)
+    assert "First request after restart" in text and "Retry: answered." in text
+
+
+def test_a_stop_before_the_request_reads_as_not_sent(monkeypatch):
+    server = Server(monkeypatch)
+    restart_hook(monkeypatch, status=3)
+    _, _, lines = run(monkeypatch, configured())
+    assert not server.wire
+    assert lines[-1] == "First attempt: not sent. Restart hook exited with status 3."
+
+
+def test_the_first_question_changes_the_traffic_a_baseline_is_matched_on(monkeypatch):
+    from giraffe.reporting import _request_traffic_comparison
+    reports = []
+    for case in ("capital", "other", "capital"):
+        with monkeypatch.context() as patch:
+            Server(patch)
+            reports.append(run(patch, configured(restart_first_case=case))[0])
+    configs = [report.manifest["config"] for report in reports]
+
+    def controls(report):
+        return [record for record in report.requests if record.scenario == "pack_control"]
+
+    def differences(index):
+        reason = _request_traffic_comparison(reports[0], reports[index], configs[0], configs[index], "local")
+        return {reason(new, old) for new, old in zip(controls(reports[0]), controls(reports[index]), strict=True)}
+    assert differences(2) == {None} and None not in differences(1)
+
+
+def test_settings_that_cannot_work_are_refused():
+    with pytest.raises(ValidationError, match="none has the ID 'missing'"):
+        configured(restart_first_case="missing")
+    with pytest.raises(ValidationError, match="none has the ID 'capital'"):
+        configured(request_source="builtin")
+    with pytest.raises(ValidationError, match="overlap_models"):
+        configured(targets=[TARGET, TARGET | {"name": "two"}], overlap_models=True)
+    draft = ConfigDraft.model_validate(configured().model_dump(mode="json"))
+    trial = try_example_config(draft, "other", "local")
+    assert trial.restart_first_case is None
+
+
+def test_the_command_line_offers_it_and_records_it(tmp_path):
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(configured(restart_target=None, restart_first_case=None).model_dump(mode="json")))
+    argv = ["cold-start", "--config", str(path), "--restart", "local", "--first-case", "capital"]
+    assert configuration(parser().parse_args(argv)).restart_first_case == "capital"
+    assert cli_invocation(argv)["argv"][-2:] == ["--first-case", "capital"]
+    with pytest.raises(SystemExit):
+        parser().parse_args(["run", "--config", str(path), "--first-case", "capital"])
+
+
+def test_the_plan_names_the_question_and_does_not_call_its_dataset_unused():
+    config = configured(checks=["access"], max_output_tokens=100, context_limit=128,
+                        request_pack={"version": 1, "cases": [PACK["cases"][0] | {"max_tokens": 128}]})
+    plan = request_plan(config)
+    row = next(row for row in plan["rows"] if row["id"] == "restart_readiness")
+    assert "your question capital as the first request" in row["summary"]
+    warnings = " ".join([*plan["warnings"], *pack_preview(config)["warnings"]])
+    assert "inactive" not in warnings
+    assert "First request after restart: request_pack.cases.0.max_tokens=128 leaves no room" in warnings
+    unused = configured(checks=["access"], restart_first_case=None)
+    assert any("inactive" in warning for warning in request_plan(unused)["warnings"])
+
+
+@pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
+def test_the_browser_offers_the_same_choice_and_never_sends_a_hidden_one():
+    navigation_browser(r"""
+renderNew();
+const form=()=>document.querySelector('#new-run-form'),select=()=>form().elements.restart_first_case;
+const chosen=()=>readForm(true).config.restart_first_case,mode=value=>change(form().elements.mode,value);
+const ids=()=>Array.from(select().querySelectorAll('option'),option=>option.getAttribute('value')).join();
+assert.equal(ids(),',alpha,beta');
+assert.equal(chosen(),null);
+mode('cold-start');assert.equal(document.querySelector('#restart-controls').hidden,false);assert.equal(chosen(),null);
+change(select(),'beta');assert.equal(chosen(),'beta');
+assert.equal(portableConfig(readForm(true)).restart_first_case,'beta');
+// Hidden with the restart controls: nothing is sent, and the choice returns with them.
+mode('normal');assert.equal(chosen(),null);
+mode('cold-start');assert.equal(chosen(),'beta');
+// It survives a redraw of the page.
+captureFormDraft();renderNew();assert.equal(chosen(),'beta');
+// Built-in questions, or removing the chosen one, leave the built-in readiness question.
+state.config.request_source='builtin';updateBounds();assert.equal(ids(),'');assert.equal(chosen(),null);
+state.config.request_source='request_pack';updateBounds();change(select(),'beta');
+state.config.request_pack.cases=state.config.request_pack.cases.filter(item=>item.fixture_id!=='beta');updateBounds();
+assert.equal(ids(),',alpha');assert.equal(chosen(),null);
+// An imported setup restores it; Run again starts from the running server.
+const setup={...structuredClone(config),restart_target:'local',restart_first_case:'alpha'};
+state.jsonDraft=state.jsonBase;await applyConfig(JSON.stringify(setup),{importing:true});
+assert.equal(form().elements.mode.value,'cold-start');assert.equal(chosen(),'alpha');
+state.detail={config:setup};await rerun();renderNew();
+assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
+""")
+
+
+@pytest.mark.realtime(reason="renders the run page in a Node subprocess")
+def test_the_run_page_shows_the_lines_from_the_report():
+    run_render_checks(r"""
+const value=report([check('access','pass')]);
+assert.doesNotMatch(detail(value),/first-request/);
+value.first_request={title:'First request after restart',targets:{local:['Question: <b>','Retry: answered.']}};
+const html=detail(value);
+assert.match(html,/<strong>First request after restart<\/strong>/);
+assert.match(html,/<p>Question: &lt;b&gt;<\/p><p>Retry: answered\.<\/p>/);
+""")

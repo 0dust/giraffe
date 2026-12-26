@@ -77,6 +77,7 @@ from .first_answer import (
     first_answer_preparation_failure,
     first_answer_records,
 )
+from .first_request import MAX_ATTEMPTS, may_retry, server_answered
 from .fixtures import (
     FIXTURE_VERSION,
     custom_fixture_snapshot,
@@ -118,7 +119,7 @@ from .pack_results import (
 from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
-from .request_pack import pack_identity, pack_preview, pack_specs
+from .request_pack import pack_identity, pack_preview, pack_specs, restart_first_spec
 from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
     evaluate_access,
@@ -895,6 +896,8 @@ async def _restart(run: _Run, target: Target) -> bool:
         return True
     observation = {"requested": True, "status": states.RESTART_BLOCKED, "readiness_ms": None,
                    "coverage": "Only this configured hook; individual backend restart unverified"}
+    if run.config.restart_first_case is not None:
+        observation["first_request"] = {"case_id": run.config.restart_first_case, "model_residency": None}
     run.observations[target.name]["restart"] = observation
     if not target.restart_command:
         observation["reason"] = "Explicit restart requires a configured restart_command"
@@ -1150,6 +1153,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     restart["health_polls"] = []
                     ended = "time"  # which exit ended readiness: time, stop, or the probe's record
                     record = None
+                    chosen = restart_first_spec(config)
+                    attempts = 0
                     while clock.monotonic() < ready_deadline:
                         if run.stop_reason(target.name):
                             ended = "stop"
@@ -1162,16 +1167,22 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                         restart["health_polls"].append({"elapsed_seconds": clock.monotonic()-run.start,
                                                         "ready": ready})
                         if ready:
-                            spec = response_specs(config, initial_batch)[0]
+                            if chosen is not None and not attempts:
+                                # The only evidence that the model was unloaded: read just before the first inference.
+                                restart["first_request"]["model_residency"] = await deployment.model_residency(
+                                    target, config, deadline=ready_deadline, stop=run.stop)
+                            attempts += 1
+                            spec = chosen or response_specs(config, initial_batch)[0]
                             probe = _spec(spec, states.SETUP_PROBE_READINESS).model_copy(update={"check_ids": []})
                             record = await run.request(target, client, probe, deadline_override=ready_deadline,
                                                        budget_exemption=states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS)
-                            if record and request_outcome(record) == "ok":
+                            if server_answered(record) if chosen else record and request_outcome(record) == "ok":
                                 record.check_ids = [name for name in ("access", "serving", "first_output")
                                                     if name in enabled]
                                 initial = [record]
-                            ended = "probe"
-                            break
+                            if chosen is None or initial or attempts == MAX_ATTEMPTS or not may_retry(record):
+                                ended = "probe"
+                                break
                         await asyncio.sleep(min(backoff, max(0, ready_deadline-clock.monotonic())))
                         backoff = min(5, backoff * 2)
                     restart["status"] = states.RESTART_READY if initial else states.RESTART_BLOCKED

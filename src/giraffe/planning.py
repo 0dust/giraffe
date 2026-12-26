@@ -26,7 +26,7 @@ from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
-from giraffe.request_pack import active_pack, pack_summary, pack_settings
+from giraffe.request_pack import active_pack, pack_summary, pack_settings, sends_restart_first_case
 from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, prefix_admitted, prefix_history_input_chars, prefix_trial_input_chars
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
@@ -1263,13 +1263,21 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         warn_output_space("Initial connection" if initial else "Restart readiness",
                           preparation_batch.max_output_tokens, config.context_limit,
                           f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
+    first_case = config.restart_first_case if sends_restart_first_case(config) else None
+    if first_case is not None:
+        limit = next(row for row in pack_settings(config)["execution"]["case_output_limits"]
+                     if row["fixture_id"] == first_case)
+        warn_output_space("First request after restart", limit["value"], config.context_limit, limit["source"])
     if initial_batch:
         add("initial", initial_batch.count,
             "One generated request checks the connection. Time to first text uses this same request.",
             title=CHECK_NAMES["access"])
     if config.restart_target:
         add("restart_readiness", None,
-            f"GET readiness polls for {config.restart_target}, then one inference probe outside the request budget.",
+            f"GET readiness polls for {config.restart_target}, then " + (
+                "one inference probe outside the request budget." if first_case is None else
+                f"your question {first_case} as the first request, outside the request budget. It is sent once more "
+                "only if it times out or the server is not ready to answer it."),
             kind="bounded", title="Restart readiness")
     if warm_batch := response.get("warm"):
         add("warm", warm_batch.count, "Repeated connection requests reused to compare response timing and mixed-length requests.",
@@ -1605,7 +1613,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if evaluator["active"]:
         warnings.append("AI judge calls run separately from the target request budget and send cases and generated answers to each judge.")
         warnings.extend(evaluator["readiness_errors"])
-    if config.request_source == "request_pack" and not pack_selected:
+    if config.request_source == "request_pack" and not pack_selected and first_case is None:
         warnings.append("Your dataset is inactive: select Answer correctness or Capacity under load to use it.")
     if config.overlap_models and target_count > 1:
         warnings.append("Models run at the same time and share Max concurrency. Their actual overlap depends on when request slots become free.")

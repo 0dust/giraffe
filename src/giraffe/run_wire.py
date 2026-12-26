@@ -19,6 +19,7 @@ from fastapi import HTTPException
 
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
+from giraffe.first_request import FIRST_REQUEST_TITLE, first_request_lines
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.resources import public_host_memory
@@ -187,6 +188,8 @@ def api_report(report: RunReport) -> dict:
     # The same derivation and lines as the terminal summary (server_errors.py); absent when there are none.
     if groups := server_error_lines(report):
         result["server_errors"] = {target: {**group, "lines": server_error_text(group)} for target, group in groups.items()}
+    if first := first_request_lines(report):
+        result["first_request"] = {"title": FIRST_REQUEST_TITLE, "targets": first}
     result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True),
                              # Standalone exports retain timing for requests outside the full-record cap.

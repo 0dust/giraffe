@@ -736,6 +736,11 @@ Where you see it: `report.json` `observations.targets.*.restart.status`.
 
 An observation starts `blocked`. Hook failures leave it there; only a successful hook enters readiness checking. A final `blocked` result is not retried within that observation.
 
+With `restart_first_case`, readiness sends that saved question and may send it a second time before settling on
+`ready` or `blocked`. A reply that spent its whole output cap on reasoning also counts as `ready`. The observation
+then holds `first_request` with the `case_id` and the `model_residency` read just before the first attempt;
+`readiness_requests` lists the attempts in order.
+
 ## Telemetry snapshot and discovery status
 
 | Value | Meaning | Discovery? |
