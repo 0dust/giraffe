@@ -1320,6 +1320,17 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         cached["progress"].update({key: event[key] for key in (
                             "completed", "max_requests", "planned_total", "elapsed_seconds")
                             if key in event and (event[key] is None or type(event[key]) in (int, float))})
+                        knee = event.get("knee")
+                        if (isinstance(knee, dict) and isinstance(knee.get("target"), str)
+                                and all(type(knee.get(key)) is int for key in ("concurrency", "measurements"))):
+                            rate = knee.get("throughput_rps")
+                            cached["progress"]["knee"] = {
+                                "target": knee["target"], "concurrency": knee["concurrency"],
+                                "measurements": knee["measurements"],
+                                "throughput_rps": rate if type(rate) in (float, int) and math.isfinite(rate) else None,
+                            }
+                        else:
+                            cached["progress"].pop("knee", None)
                         if event.get("event") != "timeout_warning":
                             continue
                         warning = event.get("timeout_warning")
@@ -2788,6 +2799,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         configuration = _bootstrap_config(defaults)
         resolved = ConfigDraft.model_validate(configuration)
         return {**capabilities(resolved, restart_allowed=allow_restart_command), "config": resolved.model_dump(mode="json"),
+                "browser_default_run_limits": defaults is None,
                 "baseline_configs": await run_in_threadpool(setup_baseline_configs),
                 "active_run_id": active.get("id"), "disk_active_id": await run_in_threadpool(disk_active_id), "request_plan": await run_in_threadpool(preview_plan, resolved)}
 

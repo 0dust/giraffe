@@ -2,7 +2,7 @@
 
 [Documentation index](README.md) · [Running and baselines](running.md)
 
-The public catalog has 16 checks. **Load test** combines the former concurrency,
+**Load test** combines the former concurrency,
 capacity and arrival checks. Workloads share configured run-wide request, duration
 and concurrency ceilings; Load test has its own token profile and request timeout.
 Review the [expanded example](../examples/workloads.yaml) and its effective settings
@@ -156,6 +156,53 @@ observation count.
 The planner's `known_total` is the number of known planned requests: charged
 requests it can count in advance across all targets. It excludes exempt probes,
 the optional performance-evidence reserve and adaptive traffic.
+
+## Knee discovery
+
+Select **Knee discovery** under **Speed & load**, or run with `--checks knee`.
+The check estimates where adding concurrent requests yields little more
+throughput. An endpoint may still answer at higher concurrency with longer
+waits. Use [Load test](#load-test) to check acceptance criteria at chosen levels.
+
+The default maximum is 64 concurrent requests for discovery. An explicit
+Simultaneous limit (`concurrency`) replaces it and applies across the run.
+Overlapping endpoints divide the cap evenly, rounding down. If there are
+more endpoints than slots, they take turns. Total time (`max_duration_seconds`)
+and total requests (`max_requests`) are unset by default. Edits in the settings
+sheet change the shared run limits. Reset clears all three overrides.
+A concurrency cap alone does not limit the total number of requests.
+
+Discovery uses the run's model, streaming and request options, output cap and
+request timeout. Each measurement repeats the same built-in short requests,
+custom fixtures or saved request pack. Case-specific caps and fixture timeouts
+still apply. Discovery cycles through every case equally and measures valid
+completions without grading answers or calling judges. Repeated prompts can
+benefit from caching.
+
+Giraffe starts at one concurrent request and doubles up to the cap while
+looking for a plateau. At each level it compares two windows. Each contains
+whole cycles of the workload and at least the larger of `limits.min_samples`
+and four requests per worker. Workers replace completed requests. Throughput
+is the number of valid completions divided by the combined time from first
+dispatch through last completion in each window, including drain.
+
+A candidate must reach 95% of the highest measured throughput, after a gain
+of at least 25% on a measured doubling. Two higher levels must stay in that
+band and the highest must reach at least 1.5 times the candidate concurrency.
+Giraffe probes gaps near the boundary until it has measured the first qualifying
+integer and its lower neighbour. Every new point can move the boundary.
+
+A pass means the measurements support that estimate. Discovery stays
+inconclusive if the range is too short, throughput stays flat or keeps scaling,
+or the curve drops by more than 5% or crosses the boundary repeatedly.
+Each window must reach the requested concurrency and average at least 80% of
+it. Failed requests, unreliable timing, incomplete windows or a greater than
+10% difference between repeated rates prevent an estimate. Stop preserves
+partial measurements. The results and exported `report.json` include
+`metrics.points` in execution order with requested and observed concurrency,
+valid completions per second, p95 latency, error counts and window timings.
+Automatic baseline comparisons leave discovery uncovered because the measured
+concurrency mix can differ between runs.
 
 ## Load test
 

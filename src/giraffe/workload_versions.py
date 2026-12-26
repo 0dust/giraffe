@@ -20,6 +20,7 @@ WORKLOAD_VERSIONS: dict[str, int] = {
     "gateway_policy": 1,
     "scale_down": 1,
     "load_test": 1,
+    "knee": 1,
     "logprob": 1,
     "tool_conversations": 1,
 }

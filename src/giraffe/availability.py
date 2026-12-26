@@ -565,6 +565,9 @@ def owner(check):
         name = CHECK_NAMES[check]
         if check == "load":
             return goodput(key, row, f) if key == "goodput" else load_owned(key, row, f)
+        if check == "knee":
+            return Explanation("too_few_samples", row.get("reason") or "No knee was established within the tested range.",
+                               "Review the measured curve and stop reason in Knee discovery.")
         if check in {"correctness", "json", "tools"}:
             gap = scoring_gap(f, check)
             if gap:
@@ -664,7 +667,7 @@ RULES = {
     "configured_ceiling": lambda k, r, f: Explanation("not_configured", "No Simultaneous limit is set; Giraffe applied no cap on in-flight requests.", "Set Simultaneous limit (config key concurrency) to cap parallel requests."),
     "max_event_loop_delay": event_loop,
     "cached_tokens": cache, "cached_length": cache, "cached_share": cache,
-    "knee": lambda k, r, f: Explanation("not_applicable", "Giraffe does not infer a saturation point; it reports tested rates and acceptance only.", "Compare the tested load stages in the Load test results."),
+    "knee": owner("knee"),
     "websocket_rtt": lambda k, r, f: Explanation("not_applicable", "Giraffe sends HTTP/SSE requests; there is no WebSocket round trip."),
     "persistent_user_delivery": lambda k, r, f: Explanation("data_missing", "Not every planned user has a known shared-window output rate.", "Raise Maximum requests so every planned user completes a request in the common window."),
 }

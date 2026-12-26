@@ -73,6 +73,7 @@ metrics retain the supporting per-case evidence.
 | Check | Example reason | Evidence |
 | --- | --- | --- |
 | Prefix | `prefix_reuse_not_observed` | A majority of planned repeats did not show reuse. Prefix is observational, so a failing evaluation is reported as inconclusive. |
+| Knee discovery | `knee_not_established` | The tested levels did not establish a reliable throughput plateau. See the measured curve and stop reason. |
 | Sessions | `session_concurrency_below_two` | The configured concurrency did not allow two conversations to overlap. |
 | Consistency | `strict_consistency_violated` | Completed answers varied within a level or against the level-1 comparison. |
 | Tools | `tool_fixture_failed` | One or more fixture and delivery-mode cases failed. The reason lists the failed components and counts the cases. |

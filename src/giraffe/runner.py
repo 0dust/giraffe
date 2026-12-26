@@ -90,6 +90,7 @@ from .local_tokenizer import TokenizerUnavailable
 from .models import CHECK_NAMES as PUBLIC_CHECK_NAMES
 from .models import (
     CORE_CHECKS,
+    DEFAULT_KNEE_CAP,
     SHARED_BASELINE_EXCLUDED_WORKLOADS,
     CheckResult,
     Reason,
@@ -208,6 +209,13 @@ def build_workload_identity(config: RunConfig) -> tuple[dict, dict]:
     for name in ("gateway_access", "gateway_policy", "scale_down"):
         if name in config.checks:
             versions[name] = WORKLOAD_VERSIONS[name]
+    if "knee" in config.checks:
+        versions["knee"] = WORKLOAD_VERSIONS["knee"]
+        workload_settings["knee"] = {"cap": config.knee_cap, "min_samples": config.limits.min_samples}
+        if config.request_source == "request_pack":
+            from .knee import requests
+            workload_settings["knee"]["requests_sha256"] = fixture_hash(
+                [spec.model_dump(mode="json") for spec in requests(config, [])])
     if "load" in config.checks:
         versions["load_test"] = WORKLOAD_VERSIONS["load_test"]
     if "consistency" in config.checks and config.consistency and config.consistency.logprobs:
@@ -350,6 +358,12 @@ class _Run:
         self.config = config
         self.response_batches = {batch.scenario: batch for batch in response_batches(config)}
         self.pack_specs = pack_specs(config)
+        self.knee_progress = {}
+        self.knee_results = {}
+        if "knee" in config.checks:
+            # Even when more targets overlap than the default cap permits,
+            # only this workload shares the implicit limit.
+            self.knee_slots = asyncio.Semaphore(config.concurrency or DEFAULT_KNEE_CAP)
         self.progress = progress
         self.stop = stop_event or asyncio.Event()
         self.start = clock.monotonic()
@@ -635,6 +649,8 @@ class _Run:
                 boundaries.append({"event": event, "phase": scenario,
                                    "elapsed_seconds": clock.monotonic()-self.start})
         if self.progress:
+            if target in self.knee_progress:
+                extra["knee"] = self.knee_progress[target]
             self.progress({"event": event, "target": target, "scenario": scenario,
                            "completed": len(self.records),
                            "request_counts": self.request_counts(saved_counts=self.saved_counts),
@@ -1748,13 +1764,13 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
                                     if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
                                     check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
+        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery", "knee"}:
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
             check.summary = check.finding_summary + " " + budget
             check.reasons = rc.lead(rc.reason("budget_limited", minimum=check.remediation["minimum"]), check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_DURATION and check.id not in {"load", "recovery"}:
+        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_DURATION and check.id not in {"load", "recovery", "knee"}:
             if check.id != "gateway_attribution" or check.metrics.get("reason_code") != "time_limited":
                 check.finding_summary = "Run deadline reached before this check finished."
             check.remediation = _deadline_remediation(run.config)
@@ -1767,7 +1783,7 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             check.summary = (check.finding_summary + " Inspect the failed requests, fix the error cause, "
                              "then rerun the unfinished checks.")
             check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
-        elif check.id != "load":
+        elif check.id not in {"load", "knee"}:
             # Section labels describe measured evidence. Guidance uses the verdict's own cause.
             check.summary = prefix + _verdict_summary(check, config, records, budget, remedy_engine(run, target)) + copy_note
         if disconnected:

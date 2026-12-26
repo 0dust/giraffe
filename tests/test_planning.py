@@ -43,6 +43,39 @@ def load_config(*, duration=10, finish=2, rates=None, concurrent=False, poisson=
                    "pass_criteria": {"max_completion_ms": 1000}}, **updates)
 
 
+def test_knee_preview_has_no_fixed_request_or_duration_estimate():
+    from giraffe.conditions import planned_conditions
+
+    settings = config(checks=["knee"])
+    restored = RunConfig.model_validate_json(settings.model_dump_json())
+    assert restored.concurrency is restored.max_requests is restored.max_duration_seconds is None
+    preview = plan(restored)
+    row, = preview["rows"]
+    assert row["id"] == "knee" and row["concurrency_cap"] == 64
+    assert preview["required_concurrency"]["peak"] == 64
+    assert preview["planned_total"] is row["requests_per_target"] is None
+    assert preview["request_count_label"] == "Unknown"
+    assert preview["estimated_seconds"] is preview["budget_high_seconds"] is None
+    assert not preview["has_complete_time_estimate"]
+    assert preview["check_time_summaries"][0]["total_seconds"] is None
+    condition, = planned_conditions(restored)
+    assert condition["check_id"] == "knee" and condition["planned"] is None
+    assert condition["concurrency_description"] == "Adaptive"
+
+
+def test_knee_preview_preserves_known_work_and_shares_the_cap_across_targets():
+    targets = [{"name": name, "url": "http://localhost/v1", "model": name} for name in ("a", "b")]
+    settings = config(checks=["access", "knee"], targets=targets, overlap_models=True,
+                      concurrency=9, max_requests=42, max_duration_seconds=60)
+    preview = plan(settings)
+    assert preview["known_total"] == 2 and preview["planned_total"] is None
+    assert preview["required_concurrency"]["by_check"] == {"access": 1, "knee": 4}
+    assert preview["rows"][-1]["concurrency_cap"] == 4
+    effective = preview["request_settings"]["knee"]
+    assert (effective["concurrency"], effective["max_requests"], effective["max_duration_seconds"]) == (9, 42, 60)
+    assert settings.model_copy(update={"overlap_models": False}).knee_cap == 9
+
+
 def test_prefill_plans_serial_conditions_and_reserves_later_request_budget():
     from giraffe.conditions import planned_conditions
     from giraffe.planning import recovery_later_reserves

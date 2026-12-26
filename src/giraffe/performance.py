@@ -24,7 +24,7 @@ from .stats import PERCENTILES, distribution as sample_distribution, percentile 
 from .traffic import load_rate_text
 
 # Bump whenever a derived metric definition changes: stored summaries of another version are recomputed.
-PERFORMANCE_SCHEMA = 8
+PERFORMANCE_SCHEMA = 9
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -119,7 +119,7 @@ def completion_buckets(records, start_ms, end_ms):
             "partial_bucket_disclosure": "Final bucket uses its actual duration; counts are not requests/s."}
 
 
-_PERFORMANCE_CHECKS = {"load", "sessions", "multi_user"}
+_PERFORMANCE_CHECKS = {"load", "knee", "sessions", "multi_user"}
 
 _FORMER_CHECK_NAMES = {
     "access": ("Endpoint access",), "serving": ("Invalid responses",),
@@ -193,6 +193,9 @@ def _cohort(record):
     """
     from .conditions import condition_for
 
+    if "knee" in record.check_ids:
+        # All adaptive levels form one curve for this target and request mix.
+        return "knee"
     if "multi_user" in record.check_ids and record.workload.get("window_id"):
         return str(record.workload["window_id"])
     point = record.load_point or {}
@@ -226,6 +229,8 @@ def _cohort_label(group, observation):
     point = first.load_point or {}
     check = next((name for name in first.check_ids if name in _PERFORMANCE_CHECKS), first.check_ids[0] if first.check_ids else "serving")
     check_label = CHECK_NAMES.get(check, check.replace("_", " ").capitalize())
+    if check == "knee":
+        return check, check_label
     if check == "multi_user" and first.workload.get("role"):
         return check, condition_for(first.scenario, first.workload)["label"]
     if point:
@@ -704,8 +709,8 @@ def _window_summary(report, target, window, records, series, observation):
             if stage else "Request lifetimes clipped to window; time weighted average",
             samples=sending_occupancy["sample_count"], **occupancy_reason)
     config = report.manifest.get("config", {})
-    put("configured_ceiling", config.get("concurrency"), "Configured ceiling", "requests", "Configuration; never used as intended concurrency",
-        reason=None if config.get("concurrency") is not None else "Not set.", action=None if config.get("concurrency") is not None else "Optionally set Simultaneous limit.")
+    ceiling = by_id.get("knee", {}).get("cap") if window["cohort_id"] == "knee" else config.get("concurrency")
+    put("configured_ceiling", ceiling, "Configured ceiling", "requests", "Configuration; never used as intended concurrency")
     for prefix in ("output", "total"):
         rate = metrics[prefix+"_throughput"]["value"]
         ratio = rate/own_occupancy["average"] if rate is not None and own_occupancy["average"] else None
@@ -897,9 +902,16 @@ def _bind_existing(report, by_id, window, records, observation, points, put, *, 
         cause="data_missing" if phase_goodput_issue else None,
         action=("Set a first-answer or completion latency limit and configure answer scoring to measure correct goodput; throughput and latency remain available."
                 if not available_goodput and not phase_goodput_issue else None))
-    put("knee", None, "Knee / saturation concurrency", "requests", "No adaptive knee evidence in this revision",
-        state="insufficient_evidence", reason="Not established. Sampled concurrency and observed throughput do not establish saturation.",
-        action="Run a supported capacity-discovery workload when available.")
+    discovery = None
+    if cohort == "knee":
+        discovery = next((check for check in report.checks
+                          if check.id == "knee" and check.target == window["target"]), None)
+    measurements = discovery.metrics.get("points", []) if discovery else []
+    estimate = discovery.metrics.get("knee") if discovery and discovery.status == states.CHECK_PASS else None
+    put("knee", estimate, "Throughput knee", "requests", "Knee discovery across the tested concurrency range",
+        samples=sum(bool(row.get("complete")) for row in measurements), eligible=len(measurements),
+        sample_unit="measurements", state="estimated" if estimate is not None else "insufficient_evidence",
+        reason=discovery.metrics.get("stop_reason") if discovery and estimate is None else None)
     if point_groups:
         put("latency_attainment", [{k: g.get(k) for k in ("shape", "valid", "timing_violations", "unattributed_timing_violations", "missing_timing", "timing_quality", "status", "reason")} for g in point_groups],
             "Latency-limit attainment", "responses", "Existing scoped per-response criteria and client-timing qualification; no new acceptance decision", samples=len(point_groups))

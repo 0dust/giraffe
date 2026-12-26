@@ -196,7 +196,7 @@ for(const preset of ['answers','concurrent','arrival','custom']){{
     assert.equal(controls.filter(input=>input.name===name).length,1,preset+': duplicate '+name);
   }}
   assert.deepEqual(controls.filter(input=>input.name==='check').map(input=>input.value).sort(),state.bootstrap.checks.map(check=>check.id).sort());
-  assert.equal(controls.filter(input=>input.name==='check').length,21);
+  assert.equal(controls.filter(input=>input.name==='check').length,22);
   for(const name of ['max_requests','max_duration_seconds'])assert(controls.some(input=>input.name===name));
   if(preset==='concurrent'){{
     assert.equal((markup.match(/id="setup-dataset"/g)||[]).length,1);
@@ -229,6 +229,33 @@ assert.equal(state.config.targets[0].model,'latest-model');
 assert.equal(state.config.checks.join(','),bootstrap.defaults.checks.join(','));
 assert.equal(JSON.stringify(state.config.request_pack),savedPack);
 assert.equal(state.config.max_requests,config.max_requests);
+// Knee overrides only untouched fresh-browser conveniences. The run controls
+// remain the authority for serialization, even when the sheet is closed.
+const defaults={{concurrency:128,max_requests:50000,max_duration_seconds:7200}};
+Object.assign(state.bootstrap.config,defaults);Object.assign(state.config,defaults);
+state.browserLimits=kneeLimits;renderNew();
+const knee=()=>controls.find(input=>input.name==='check'&&input.value==='knee');
+const limits=()=>{{const draft=readForm(true).config;return kneeLimits.map(name=>draft[name]).join(',');}};
+assert.equal(limits(),'128,7200,50000');
+knee().checked=true;captureFormDraft();renderNew();
+assert.equal(limits(),',,');
+assert.equal(form.elements.knee_concurrency.value,'64');
+for(const key of ['max_duration_seconds','max_requests'])assert.equal(form.elements['knee_'+key].value,'');
+knee().checked=false;captureFormDraft();renderNew();
+assert.equal(limits(),'128,7200,50000');
+markLimitEdited('max_requests');
+knee().checked=true;captureFormDraft();renderNew();
+assert.equal(limits(),',,50000');
+form.elements.max_duration_unit.value='min';
+for(const [name,value] of Object.entries({{concurrency:'64',max_duration_seconds:'90',max_requests:'250'}}))setKneeLimit(form,name,value);
+assert.equal(limits(),'64,90,250');
+assert.match(renderReviewScope(readForm(true)),/Custom maximum: 64 concurrent requests/);
+form.elements.max_duration_seconds.value='3';form.elements.max_duration_unit.value='min';
+updateSharedSettingsSummaries(readForm(true).config);
+assert.equal(form.elements.knee_max_duration_seconds.value,180);
+await listeners.click({{target:{{closest:q=>q==='[data-action]'?{{dataset:{{action:'reset-knee'}}}}:null}}}});
+assert.equal(limits(),',,');
+assert.match(renderReviewScope(readForm(true)),/Default maximum: 64 concurrent requests/);
 // A failed comparison cannot prefill a subsequent fresh New run.
 location.hash='#runs/saved';state.detail={{id:'saved',config}};
 state.baselines=[{{id:'failed-baseline',run_id:'saved',name:'Saved baseline'}}];state.prefillBaseline='';
@@ -266,7 +293,7 @@ assert.equal(strict.config.request_source,'builtin');assert.equal(strict.config.
 assert.equal(editable.request_source,'request_pack');assert.equal(state.config.request_source,'request_pack');
 const draft=await validatedSnapshot({{draft:true}});assert.equal(draft.config.request_source,'request_pack');
 // Strict source normalization does not hide a missing dataset from its consumers.
-for(const check of ['correctness','load']){{
+for(const check of ['correctness','load','knee']){{
   state.config={{...structuredClone(config),checks:[check],request_source:'request_pack',request_pack:null}};renderNew('custom');
   const consumer=await validatedSnapshot();assert.equal(consumer.config.request_source,'request_pack');
 }}

@@ -405,6 +405,15 @@ def progress_line(seconds: float, text: str) -> str:
     return f"{_elapsed_column(seconds):>{ProgressLines.TIME_WIDTH}}  {text}"
 
 
+def knee_progress_line(knee: dict) -> str:
+    count = knee["measurements"]
+    noun = "measurement" if count == 1 else "measurements"
+    line = f"{knee['concurrency']} concurrent · {count} {noun}"
+    if knee["throughput_rps"] is not None:
+        line += f" · last {knee['throughput_rps']:.4g} req/s"
+    return line
+
+
 class ProgressLines:
     """Elapsed time, then the stage, once per condition a target starts; a heartbeat while it keeps going.
 
@@ -461,6 +470,10 @@ class ProgressLines:
     def __call__(self, event: dict) -> None:
         target, scenario, kind = event.get("target") or "", event.get("scenario"), event.get("event")
         now, seconds = self.clock(), event.get("elapsed_seconds", 0)
+        if kind == "knee_measured":
+            self._line(seconds, self._where(target) + knee_progress_line(event["knee"]))
+            self.last[target] = now
+            return
         title = instance = None
         if kind in self.STAGE_EVENTS and scenario:
             title = scenario if self.verbose else progress_stage_title(scenario, self.config, preparing=kind == "preparation_started")
@@ -505,6 +518,8 @@ def run_header_lines(config, term: Terminal) -> list[str]:
                       if timeout is not None and timeout != config.request_timeout_seconds]
     requests = number(config.max_requests) if config.max_requests is not None else "not set"
     simultaneous = number(config.concurrency) if config.concurrency is not None else "not set"
+    if "knee" in config.checks and config.concurrency is None:
+        simultaneous = f"{number(config.effective_check('knee')['concurrency'])} for Knee discovery"
     duration = f"{config.max_duration_seconds:,g}s" if config.max_duration_seconds is not None else "not set"
     pairs: list[tuple[str, str | Packed]] = [
         ("Checks", ", ".join(CHECK_NAMES.get(check_id, check_id) for check_id in config.checks)),

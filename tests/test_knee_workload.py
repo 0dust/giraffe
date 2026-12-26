@@ -1,0 +1,223 @@
+"""Exercise adaptive traffic through the real suite, scheduler and request engine."""
+
+import asyncio
+import json
+from collections import Counter
+
+import pytest
+
+from giraffe import runner, states
+from giraffe.models import RunConfig
+from tests.reasons import assert_reasons
+from tests.test_runner import FakeClient, check, load_config
+from tests.virtual_clock import run_virtual
+
+
+TARGET = {"name": "service", "model": "test", "url": "http://localhost:1/v1"}
+
+
+def configured(**options):
+    return RunConfig(**({"targets": [TARGET], "checks": ["knee"], "limits": {"min_samples": 4}} | options))
+
+
+def simulate(monkeypatch, config, *, behavior="plateau"):
+    stop = asyncio.Event()
+    sent, updates = [], []
+
+    class SimulatedClient(FakeClient):
+        active = peak = 0
+        closed = []
+        scenarios = []
+
+        async def execute(self, spec, **kwargs):
+            sent.append(spec)
+            if spec.scenario != "knee":
+                return await super().execute(spec, **kwargs)
+            level = spec.workload["concurrency"]
+            # 8 completions/s per worker, limited to 32 completions/s in aggregate.
+            type(self).delay = .125 * max(1, level / 4)
+            if behavior == "noisy" and level == 2 and spec.workload["window"] == 2:
+                type(self).delay *= 2
+            if behavior == "timeout" and level == 2:
+                type(self).delay = 1
+            if behavior == "stop" and level == 2:
+                stop.set()
+            record = await super().execute(spec, **kwargs)
+            if behavior == "failure" and level == 2:
+                record.status, record.valid, record.http_status = "failed", False, 500
+            return record
+
+    def progress(event):
+        if "knee" in event:
+            updates.append(event["knee"].copy())
+
+    monkeypatch.setattr(runner, "LLMClient", SimulatedClient)
+    report = run_virtual(monkeypatch, runner.run_suite(config, progress=progress, stop_event=stop))
+    assert SimulatedClient.active == 0
+    assert sorted(SimulatedClient.closed) == sorted(target.name for target in config.targets)
+    assert report.observations["request_counts"]["budget_counted"] == len(sent)
+    return report, sent, updates, SimulatedClient.peak
+
+
+def test_discovers_measured_plateau_and_reports_actual_progress(monkeypatch):
+    config = RunConfig.model_validate_json(configured(
+        request_timeout_seconds=3, max_output_tokens=27, request_options={"temperature": .4},
+    ).model_dump_json())
+    report, sent, updates, peak = simulate(monkeypatch, config)
+    result = check(report, "knee")
+    assert result.status == "pass", result.summary
+    metrics = result.metrics
+    assert metrics["knee"] == 4 and metrics["cap"] == 64
+    assert metrics["max_requests"] is metrics["max_duration_seconds"] is None
+    assert metrics["stop_reason"]
+    assert set(result.evidence_ids) == {record.id for record in report.requests}
+    assert all(spec.check_ids == ["knee"] and spec.scenario == "knee" for spec in sent)
+    assert all(spec.request_timeout_seconds == 3 and spec.max_tokens == 27
+               and (config.request_options | spec.options)["temperature"] == .4 for spec in sent)
+    points = metrics["points"]
+    levels = [p["concurrency"] for p in points]
+    assert levels[:3] == [1, 2, 4]
+    assert 3 in levels and len(set(levels)) == len(levels)
+    assert metrics["tested_range"] == [1, peak] and peak == max(levels) < 64
+    for point in points:
+        level = point["concurrency"]
+        assert point["complete"] and point["errors"] == 0
+        assert point["peak_concurrency"] == level
+        assert point["average_concurrency"] == pytest.approx(level)
+        assert point["throughput_rps"] == pytest.approx(8 * min(level, 4))
+        assert point["p95_ms"] == pytest.approx(125 * max(1, level / 4))
+        assert point["completed"] == point["sent"] == 8 * level
+        assert point["seconds"] == pytest.approx(point["completed"] / point["throughput_rps"])
+        fixtures = Counter((s.workload["window"], s.fixture_id) for s in sent if s.workload["concurrency"] == level)
+        assert len(fixtures) == 4 and set(fixtures.values()) == {2 * level}
+    assert updates[-1]["measurements"] == len(points)
+    assert updates[-1]["concurrency"] == levels[-1]
+    assert updates[-1]["target"] == TARGET["name"]
+    assert updates[-1]["throughput_rps"] == pytest.approx(points[-1]["throughput_rps"])
+
+
+@pytest.mark.parametrize("behavior", ["failure", "noisy", "timeout"])
+def test_unreliable_second_measurement_cannot_support_a_knee(monkeypatch, behavior):
+    config = configured(request_timeout_seconds=.2 if behavior == "timeout" else 3)
+    report, _, _, peak = simulate(monkeypatch, config, behavior=behavior)
+    result = check(report, "knee")
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert result.metrics["stop_reason"] and peak == 2
+    first, last = result.metrics["points"]
+    assert first["complete"] and first["errors"] == 0
+    assert (last["errors"] > 0) == (behavior != "noisy")
+    assert_reasons(result, "knee_not_established", sentence="No knee established.")
+
+
+@pytest.mark.parametrize(("behavior", "limits", "cause"), [
+    ("plateau", {"max_requests": 11}, states.STOP_REQUEST_BUDGET),
+    ("plateau", {"max_duration_seconds": 1.06}, states.STOP_MAX_DURATION),
+    # All C2 requests were sent, but the last two are still draining.
+    ("plateau", {"max_duration_seconds": 1.97}, states.STOP_MAX_DURATION),
+    ("stop", {}, states.STOP_CANCELLED_BY_USER),
+])
+def test_interruption_preserves_finished_and_partial_measurements(monkeypatch, behavior, limits, cause):
+    report, sent, _, peak = simulate(monkeypatch, configured(**limits), behavior=behavior)
+    assert report.abort_reason == cause
+    result = check(report, "knee")
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert result.metrics["stop_reason"] == cause and peak <= 2
+    assert result.metrics["max_requests"] == limits.get("max_requests")
+    assert result.metrics["max_duration_seconds"] == limits.get("max_duration_seconds")
+    first, last = result.metrics["points"]
+    assert first["complete"] and first["throughput_rps"] == pytest.approx(8)
+    assert last["concurrency"] == 2 and not last["complete"]
+    assert first["sent"] + last["sent"] == len(sent) == len(report.requests)
+    assert set(result.evidence_ids) == {r.id for r in report.requests}
+    if cause == states.STOP_REQUEST_BUDGET:
+        assert len(sent) == 11
+    else:
+        assert any(r.status == "cancelled" for r in report.requests)
+
+
+def test_overlapping_targets_share_cap_without_combining_evidence(monkeypatch):
+    report, _, _, peak = simulate(monkeypatch, configured(
+        targets=[TARGET, TARGET | {"name": "two"}], overlap_models=True, concurrency=6))
+    assert peak == 6
+    for name in ("service", "two"):
+        result = check(report, "knee", name)
+        assert result.status == "inconclusive" and result.metrics["knee"] is None
+        assert result.metrics["cap"] == 3 and result.metrics["tested_range"] == [1, 3]
+        assert set(result.evidence_ids) == {r.id for r in report.requests if r.target == name}
+
+
+def test_knee_only_repeats_whole_pack_without_judging(monkeypatch):
+    cases = [{"fixture_id": text, "messages": [{"role": "user", "content": text}],
+              "scorer": "judge", "expected": text} for text in ("alpha", "beta", "gamma")]
+    config = configured(request_source="request_pack", request_pack={"version": 1, "cases": cases},
+                        concurrency=2, limits={"min_samples": 7})
+    report, sent, _, _ = simulate(monkeypatch, config)
+    assert check(report, "knee").metrics["tested_range"] == [1, 2]
+    assert all(s.scorer == "none" and s.check_ids == ["knee"] for s in sent)
+    for level in (1, 2):
+        for window in (1, 2):
+            mix = Counter(s.messages[0]["content"] for s in sent
+                          if s.workload["concurrency"] == level and s.workload["window"] == window)
+            assert set(mix) == {"alpha", "beta", "gamma"}
+            assert len(set(mix.values())) == 1 and mix.total() >= 7
+
+
+def test_load_and_knee_keep_separate_pack_traffic_and_deadlines(monkeypatch, local_tokenizer):
+    class Judge(FakeClient):
+        closed = []
+        scenarios = []
+
+        async def execute(self, spec, **kwargs):
+            record = await super().execute(spec, **kwargs)
+            record.output = '{"verdict":true,"reason":"Correct"}'
+            return record
+
+    monkeypatch.setattr("giraffe.judging.LLMClient", Judge)
+    case = {"fixture_id": "a", "messages": [{"role": "user", "content": "Reply with A"}],
+            "scorer": "judge", "expected": "A", "max_tokens": 9}
+    config = load_config(duration=1, rate=4, checks=["load", "knee"], request_source="request_pack",
+                         judging={"judges": [TARGET | {"name": "judge"}]},
+                         request_pack={"version": 1, "cases": [case]}, request_timeout_seconds=3)
+    config.load_test.request_timeout_seconds = 7
+    report, sent, _, _ = simulate(monkeypatch, config)
+    knee = [s for s in sent if s.scenario == "knee"]
+    load = [s for s in sent if s.scenario.startswith("load_")]
+    assert knee and len(load) == len(Judge.scenarios) == 4
+    assert all(s.messages == case["messages"] and s.max_tokens == 9 for s in knee + load)
+    assert all(s.request_timeout_seconds == 3 and s.check_ids == ["knee"] for s in knee)
+    assert all(s.request_timeout_seconds == 7 and "knee" not in s.check_ids for s in load)
+    assert set(check(report, "knee").evidence_ids).isdisjoint(check(report, "load").evidence_ids)
+    assert check(report, "load").status == "pass"
+    assert check(report, "knee").status == "inconclusive"
+
+
+def test_custom_fixture_preserves_its_own_settings(monkeypatch, tmp_path):
+    case = {"fixture_id": "custom", "messages": [{"role": "user", "content": "Example"}],
+            "scorer": "none", "request_timeout_seconds": 7, "max_tokens": 42, "stream": False}
+    path = tmp_path / "custom.json"
+    path.write_text(json.dumps([case]), encoding="utf-8")
+    report, sent, _, _ = simulate(monkeypatch, configured(custom_fixtures=str(path), concurrency=1))
+    assert sent and all(s.messages == case["messages"] and s.max_tokens == 42 and not s.stream
+                        and s.request_timeout_seconds == 7 and s.check_ids == ["knee"] for s in sent)
+    assert check(report, "knee").status == "inconclusive"
+
+
+def test_knee_per_target_quota_explains_partial_measurement(monkeypatch):
+    report, _, _, _ = simulate(monkeypatch, configured(
+        targets=[TARGET, TARGET | {"name": "two"}], max_requests=11))
+    for name, count in (("service", 6), ("two", 5)):
+        result = check(report, "knee", name)
+        assert len(result.evidence_ids) == count
+        assert result.metrics["stop_reason"] == states.STOP_REQUEST_BUDGET
+        assert_reasons(result, "budget_limited", sentence="maximum request budget reached")
+
+
+def test_baseline_does_not_pool_different_concurrency_levels(monkeypatch):
+    from giraffe.reporting import compare_baseline
+
+    report, _, _, _ = simulate(monkeypatch, configured())
+    baseline = report.model_copy(deep=True, update={"run_id": "previous"})
+    compared = check(compare_baseline(report, baseline), "baseline")
+    assert compared.status == "inconclusive"
+    assert_reasons(compared, "baseline_nothing_comparable", missing_checks=["knee"],
+                   sentence="Nothing comparable")

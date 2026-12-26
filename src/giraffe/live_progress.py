@@ -20,7 +20,7 @@ from .conditions import condition_for, request_result_text, request_status
 from .display_format import elapsed, number
 from .models import RequestRecord, RunConfig, RunReport
 from .summary_text import progress_stage_title
-from .terminal_summary import ProgressLines, Terminal
+from .terminal_summary import ProgressLines, Terminal, knee_progress_line
 
 
 @dataclass
@@ -92,6 +92,7 @@ class LiveProgress:
         self.activity = (0, None, None)
         self.active_condition = None
         self.condition_progress = None
+        self.knee_progress = None
         self.request_reasons: dict[tuple[str, str], FailedRequest] = {}
         self.inspection: FailureInspection | None = None
         self.keyboard_enabled = False
@@ -225,6 +226,7 @@ class LiveProgress:
         if kind in {"request_started", "request_completed", "run_finished"}:
             self._track_activity(kind, target, event.get("request_slot"))
         self.completed = event.get("completed", self.completed)
+        self.knee_progress = event.get("knee")
         row = event.get("condition_summary") or {}
         condition_id = event.get("condition_id") or row.get("condition_id")
         condition = (target, condition_id) if condition_id else None
@@ -499,7 +501,9 @@ class LiveProgress:
                 activity += f" · last completion {elapsed(max(0, now - last))} ago"
             lines.append(Text(self.term.render([activity])))
         progress = self.condition_progress
-        if progress:
+        if knee := self.knee_progress:
+            lines.append(Text(self.term.render([knee_progress_line(knee)])))
+        elif progress:
             done, total = progress
             bar = Table.grid(padding=(0, 1))
             bar.add_row(ProgressBar(total=total, completed=done, width=20, complete_style="cyan",

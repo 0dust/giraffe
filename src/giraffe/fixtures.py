@@ -1438,7 +1438,7 @@ def record_answer_difference(record: RequestRecord, scorer: str, expected, *,
 def custom_fixture_checks_active(checks: Iterable[str], *, conversations: bool) -> bool:
     """Whether the selected checks use custom fixtures if a file is configured."""
     selected = set(checks)
-    return bool(selected & {"correctness", "scale_down", "load"}) or ("multi_user" in selected and not conversations)
+    return bool(selected & {"correctness", "scale_down", "load", "knee"}) or ("multi_user" in selected and not conversations)
 
 
 def custom_fixtures_used(config: RunConfig) -> bool:

@@ -79,7 +79,9 @@ def _rate(record: RequestRecord) -> float | None:
 def _groups(records: list[RequestRecord], target: str) -> dict[tuple[str, str], list[RequestRecord]]:
     groups: dict[tuple[str, str], list[RequestRecord]] = defaultdict(list)
     for record in records:
-        if record.identity is not None or "prefill" in record.check_ids:
+        # Adaptive runs can visit different levels. Pooling their requests
+        # would compare different concurrency mixes as if they were identical.
+        if record.identity is not None or "prefill" in record.check_ids or "knee" in record.check_ids:
             continue
         if (record.target == target and (record.traffic_rate_rps is None or "multi_user" in record.check_ids)
                 and record.scenario not in {"client_cancel", "client_deadline", "sglang_cancel", "backend_cancel"}):

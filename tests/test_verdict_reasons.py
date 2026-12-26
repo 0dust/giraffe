@@ -1294,7 +1294,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "answer_variation_not_enforced", "repetition_coverage_insufficient", "cross_level_comparison_unavailable",
         "logprob_consistency_failed", "logprob_comparison_incomplete", "tool_fixture_failed",
         "tool_evaluation_unverified", "tool_coverage_incomplete", "user_criteria_failed", "delivery_fairness_failed",
-        "noisy_neighbor_interference_failed", "multi_user_evidence_incomplete",
+        "noisy_neighbor_interference_failed", "multi_user_evidence_incomplete", "knee_not_established",
         # Load.
         "load_not_delivered", "context_exceeded", "calibration_failed", "incomplete_delivery", "input_not_calibrated",
         "missing_case_coverage", "cached_input", "insufficient_coverage", "input_not_verified",
@@ -1433,7 +1433,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
     }
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu",
-                                            "prefix", "sessions", "consistency", "tools", "multi_user", "load",
+                                            "prefix", "sessions", "consistency", "tools", "multi_user", "load", "knee",
                                             "gateway_access", "gateway_policy", "gateway_attribution"})
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
     assert snapshot["calibration_failed"] == [["fail"], {}, {}, {}]

@@ -198,6 +198,11 @@ Keep the access link private; it permits run control and access to saved reports
 
 ## Test behavior under load
 
+Select [**Knee discovery**](docs/workloads.md#knee-discovery) to find where
+more concurrent requests produce little additional throughput. Giraffe chooses
+the levels and shows how latency changes. The default maximum is 64 concurrent
+requests. You can also limit total time and requests.
+
 Select **Load test** to repeat requests at different concurrency levels or arrival
 rates. Set the traffic and correctness, response-time and error limits for your
 service, then inspect which tested settings pass and which fail. The highest
@@ -260,6 +265,7 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 | Response validity · `serving` | Complete, valid, nonempty responses |
 | First answer · `first_output` | Time to the first useful answer |
 | Generation · `generation` | Answer rate, response time and stream pauses |
+| Knee discovery · `knee` | Find where additional concurrency stops improving throughput |
 | Load test · `load` | Correctness and timing under selected traffic patterns |
 | Context recall · `context` | Recall of known facts across long inputs |
 | Answer correctness · `correctness` | Answers against expected values |
