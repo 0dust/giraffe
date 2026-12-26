@@ -1066,6 +1066,7 @@ class LLMClient:
         conversation = spec.workload.get("selection") == "conversation"
         logprob_collector = LogprobCollector(spec.workload["top_logprobs"], self.logprob_budget) if spec.workload.get("logprobs") and stream else None
         reported_tokens: list[Any] | None = [] if compares_tokens(spec) else None
+        unread_content = False
         assistant_content_present = False
         assistant_extras: dict[str, list[str]] = {}
         answer_observed = False
@@ -1214,7 +1215,7 @@ class LLMClient:
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
-            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
+            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1367,6 +1368,9 @@ class LLMClient:
                 token_data = token_data.get("content") if isinstance(token_data, dict) else None
                 if isinstance(token_data, list):
                     reported_tokens.extend(token_data)
+                # The record keeps none of these, except a refusal sent in place of an answer.
+                unread_content |= bool(content.get("function_call") or content.get("audio")
+                                       or record.refused and content.get("content") and content.get("refusal"))
             if spec.workload.get("logprobs") and not streaming:
                 record.logprob_evidence = self.logprob_budget.collect(choice.get("logprobs"), answer,
                                                           spec.workload["top_logprobs"])
@@ -1944,7 +1948,7 @@ class LLMClient:
                     answer = " ".join(answer.split())
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
             if reported_tokens is not None:
-                record.answer_tokens = answer_tokens(record, payload, reported_tokens)
+                record.answer_tokens = answer_tokens(record, payload, reported_tokens, unread_content)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")

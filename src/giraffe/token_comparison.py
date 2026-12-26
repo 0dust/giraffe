@@ -17,6 +17,8 @@ SIDES = ("baseline", "current")
 CHECKS = frozenset({"correctness", "json", "context"})
 # Options that only ask the server to report more leave the generated tokens unchanged.
 _EVIDENCE_OPTIONS = frozenset({"logprobs", "top_logprobs", "stream_options"})
+# Servers leave out the tokens that mark where reasoning starts and ends. Known formats use at most 10.
+_REASONING_MARKER_TOKENS = 16
 _REPLACEMENT_CHARACTER = "\ufffd".encode()
 
 # Why a prompt has no result, and what to change. A null step means the reason already says it.
@@ -31,7 +33,8 @@ REASONS: dict[str, tuple[str, str | None]] = {
         "The server returned no token data",
         "llama.cpp needs request_options logprobs: true and top_logprobs: 1. "
         "mlx-lm needs stream: false and request_options.logprobs: true."),
-    "token_identity_missing": ("The server returned token text without IDs or exact bytes", None),
+    "token_identity_missing": ("The server did not give every token an ID or exact bytes", None),
+    "token_count_missing": ("The server did not say how many tokens it generated", None),
     "token_data_incomplete": ("The token data does not cover the whole reply", None),
     "identity_differs": ("The runs identify tokens in different ways", None),
     "replies_vary": ("Repeated replies differ within one run", None),
@@ -51,13 +54,15 @@ def _entry(value: Any) -> tuple[int | None, bytes | None]:
     if not isinstance(value, dict):
         return None, None
     # llama.cpp and mlx-lm call it "id". Other servers call it "token_id".
-    token_id = next((value[key] for key in ("id", "token_id") if type(value.get(key)) is int), None)
+    ids = [value[key] for key in ("id", "token_id") if value.get(key) is not None]
+    if any(type(item) is not int or item < 0 or item != ids[0] for item in ids):
+        return None, None
     raw = value.get("bytes")
     try:
         raw = bytes(raw) if isinstance(raw, list) else None
     except (TypeError, ValueError):
         raw = None
-    return token_id, raw
+    return ids[0] if ids else None, raw
 
 
 def _reply_text(record: RequestRecord) -> bytes:
@@ -68,8 +73,30 @@ def _reply_text(record: RequestRecord) -> bytes:
     return text.encode()
 
 
-def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any]) -> AnswerTokens:
-    """Keep what the server reported about this reply's tokens, or why that cannot be compared."""
+def _covers_reply(record: RequestRecord, pieces: list[bytes | None], text: bytes, stop_listed: bool) -> bool:
+    """Whether every token the server counted is listed, or is one that servers are known to leave out."""
+    if (record.reasoning_tokens or 0) > record.completion_tokens:
+        return False  # The count leaves out reasoning, so it cannot show whether the list does too.
+    unlisted = record.completion_tokens - len(pieces) - stop_listed
+    joined = None if None in pieces else b"".join(pieces)
+    if joined != text:
+        # Reasoning markers and stripped spaces keep a complete list from spelling the text exactly.
+        return unlisted == 0 and (joined is None or all(
+            part.strip().encode() in joined for part in (record.reasoning, record.output)))
+    if record.tool_calls or record.finish_reason not in {"stop", "length"}:
+        return False  # The list holds the text only, so nothing shows the call.
+    # One entry can hold a character built from several tokens.
+    merged = sum(len(raw) - 1 for raw in pieces if not raw.isascii())
+    unlisted_stop = record.finish_reason == "stop" and not stop_listed
+    return unlisted <= merged + unlisted_stop + (_REASONING_MARKER_TOKENS if record.reasoning else 0)
+
+
+def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],
+                  unread_content: bool = False) -> AnswerTokens:
+    """Keep what the server reported about this reply's tokens, or why that cannot be compared.
+
+    ``unread_content`` says the reply also held content that the record does not keep.
+    """
     options = {key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}
     request_sha256 = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
 
@@ -82,31 +109,30 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         return unusable("request_failed")
     if not reported:
         return unusable("logprobs_not_returned" if payload.get("logprobs") is True else "logprobs_not_requested")
+    if record.completion_tokens is None:
+        return unusable("token_count_missing")
     entries = [_entry(value) for value in reported]
     text = (record.reasoning + record.output).encode()
     pieces = [raw for _, raw in entries]
-    joined = None if None in pieces else b"".join(pieces)
-    # A tool call, function call or refusal can hold tokens that the text does not show.
-    text_is_whole = record.finish_reason in {"stop", "length"} and not record.tool_calls and not record.refused
     # Servers may list the stop token, which adds no text. Whether they do is not a different reply.
-    if text_is_whole and joined is not None and record.finish_reason == "stop" and b"".join(pieces[:-1]) == text:
+    stop_listed = (record.finish_reason == "stop" and not record.tool_calls and None not in pieces
+                   and b"".join(pieces[:-1]) == text)
+    if stop_listed:
         entries.pop()
-        complete = True
-    elif text_is_whole and joined == text:
-        complete = True
-    else:
-        # Reasoning markers and stripped spaces keep a complete list from spelling the text exactly.
-        complete = record.completion_tokens == len(entries) and (joined is None or all(
-            part.strip().encode() in joined for part in (record.reasoning, record.output)))
-    if all(token_id is not None for token_id, _ in entries):
+        pieces.pop()
+    # An ID or bytes given for only some tokens would hide a difference if it were ignored.
+    has_id, has_bytes = ({entry[part] is not None for entry in entries} for part in (0, 1))
+    if len(has_id) > 1 or len(has_bytes) > 1:
+        return unusable("token_identity_missing")
+    if has_id == {True}:
         # llama.cpp gives a character built from several tokens the last token's ID and all of its bytes.
-        identity = "id+bytes" if all(raw is not None for _, raw in entries) else "id"
-    elif all(raw and _REPLACEMENT_CHARACTER not in raw for _, raw in entries):
+        identity = "id+bytes" if has_bytes == {True} else "id"
+    elif all(raw and _REPLACEMENT_CHARACTER not in raw for raw in pieces):
         identity = "bytes"
     else:
         # vLLM writes a partial character as U+FFFD, so different tokens can look the same.
         return unusable("token_identity_missing")
-    if not complete:
+    if unread_content or not _covers_reply(record, pieces, text, stop_listed):
         return unusable("token_data_incomplete")
     sequence = [f"{token_id}:{raw.hex()}" if identity == "id+bytes" else str(token_id) if identity == "id" else raw.hex()
                 for token_id, raw in entries]
