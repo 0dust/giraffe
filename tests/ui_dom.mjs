@@ -2,6 +2,13 @@
 const encode=value=>String(value).replaceAll('&','&amp;').replaceAll('"','&quot;').replaceAll('<','&lt;');
 const decode=value=>value.replace(/&(amp|lt|gt|quot|#39);/g,(_,name)=>({amp:'&',lt:'<',gt:'>',quot:'"','#39':"'"}[name]));
 const PARSED_SELECTORS=new Map();
+const lineFeeds=text=>String(text).replace(/\r\n?/g,'\n');
+const LINE_INPUTS=['','text','search','url','tel','email','password'];
+// What a browser returns from a control's value: one-line inputs lose line breaks, and textareas use line feeds.
+export function browserValue(node,value){
+  if(node.tagName==='TEXTAREA')return lineFeeds(value);
+  return node.tagName==='INPUT'&&LINE_INPUTS.includes(node.getAttribute('type')||'')?String(value).replace(/[\r\n]/g,''):String(value);
+}
 export function browserDOM(listeners) {
   let document;
   class Node {
@@ -85,7 +92,11 @@ export function browserDOM(listeners) {
         for(const [,name,a,b,c] of token.slice(tag.length+1,-1).matchAll(/([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g))element.setAttribute(name,decode(a ?? b ?? c ?? ''));
         stack.at(-1).insertBefore(element,null);
         if(!token.endsWith('/>')&&!['hr','input','br','img','meta','link'].includes(tag))stack.push(element);
-      }else stack.at(-1).insertBefore(new Node(null,decode(token)),null);
+      }else{
+        // HTML drops one line break right after <textarea>.
+        const text=stack.at(-1).tagName==='TEXTAREA'&&!stack.at(-1).childNodes.length?lineFeeds(token).replace(/^\n/,''):token;
+        stack.at(-1).insertBefore(new Node(null,decode(text)),null);
+      }
     }
   }
   const body=new Node('body');

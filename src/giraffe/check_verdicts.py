@@ -38,6 +38,7 @@ def _percent(value: float) -> str:
 
 
 FORBIDDEN_KIND = "contained forbidden text"
+TOOL_CALL_KIND = "answered with a tool call"
 REPEATED_KIND = "repeated text until the output cap"
 REPEATED_TEXT_STEP = ("check the chat template, stop sequences and sampling settings "
                       "(for example repetition_penalty in request_options)")
@@ -63,6 +64,8 @@ def miss_kind(record: RequestRecord) -> str:
         # Configured texts are not repeated here; the request evidence names them.
         return (f"{FORBIDDEN_KIND} (cut off at the output cap)" if record.finish_reason == "length"
                 else FORBIDDEN_KIND)
+    if record.tool_call_reply:
+        return TOOL_CALL_KIND
     if record.score_code == rc.ANSWER_REPEATED_TEXT:
         return REPEATED_KIND
     answer = final_answer(record.output or "")[0]

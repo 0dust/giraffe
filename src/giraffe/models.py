@@ -25,7 +25,7 @@ from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SI
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
-                   MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
+                   MAX_STORED_TOOL_CALLS, MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
                     MAX_FORBIDDEN_TEXTS, MAX_FORBIDDEN_TEXT_CHARS,
                     MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS, MAX_METRICS_LABEL_CHARS,
                     MAX_SERVER_MESSAGE_CHARS)
@@ -1155,7 +1155,7 @@ REMOVED_LOAD_SETTINGS = {"concurrent_load": "concurrent load", "concurrent_workl
 JUDGE_PROMPT_VERSION = "reference-correctness-v1"
 JUDGE_VOTING_RULE = "complete-panel-strict-majority-v1"
 
-_RESERVED_PACK_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n"}
+_RESERVED_PACK_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completion_tokens", "n", "tools"}
 _CREDENTIAL_OPTION = re.compile(
     r"(?i)(api[ _-]?key|authorization|password|passwd|credential|secret|access[ _-]?token|bearer|cookie)"
 )
@@ -1164,7 +1164,7 @@ _CREDENTIAL_OPTION = re.compile(
 def validate_pack_options(options: dict[str, Any]) -> None:
     """Reject credential fields; leave request text and response schemas untouched."""
     if _RESERVED_PACK_OPTIONS.intersection(options):
-        raise ValueError("options cannot override model/messages/stream/token budget/n")
+        raise ValueError("options cannot override model/messages/tools/stream/token budget/n")
 
     def visit(value: Any) -> None:
         if isinstance(value, dict):
@@ -1220,15 +1220,202 @@ def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,
         raise ValueError("invalid JSON schema, expected value, or local reference; no downloads") from error
 
 
+# Reply fields that captured conversations carry but chat requests do not send.
+_RESPONSE_ONLY_FIELDS = ("refusal", "audio", "function_call", "annotations", "reasoning", "reasoning_content")
+
+
+def _single_text_part(parts: list[Any]) -> str:
+    """The text of a one-part message. Anything else could change the prompt, so it is refused."""
+    if any(not isinstance(part, dict) or part.get("type") != "text" for part in parts) or not parts:
+        raise ValueError("message content parts must be text")
+    if len(parts) > 1:
+        raise ValueError("servers join content parts differently; combine them into one text")
+    if set(parts[0]) != {"type", "text"} or not isinstance(parts[0]["text"], str):
+        raise ValueError('a text content part must be exactly {"type": "text", "text": "..."}')
+    return parts[0]["text"]
+
+
+def _without_call_index(call: Any) -> Any:
+    # Streamed calls carry their position. Requests do not send it.
+    if isinstance(call, dict) and type(call.get("index")) is int:
+        return {key: value for key, value in call.items() if key != "index"}
+    return call
+
+
+def _without_null_tool_fields(tool: Any) -> Any:
+    if not isinstance(tool, dict) or not isinstance(tool.get("function"), dict):
+        return tool
+    return {**tool, "function": {key: value for key, value in tool["function"].items()
+                                 if value is not None or key not in {"description", "strict", "parameters"}}}
+
+
 class RequestPackMessage(Model):
+    """One saved chat message. Tool fields are stored history only."""
+    # Captured messages load as they are. Fields that carry no meaning are dropped. Anything
+    # that can change the prompt is kept and sent.
+    role: Literal["system", "developer", "user", "assistant", "tool"]
+    content: str | None = None
+    name: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_captured_message(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        for key in _RESPONSE_ONLY_FIELDS:
+            if key in data:
+                if data[key] is not None and data[key] != []:
+                    raise ValueError(f"message {key} has a value Giraffe cannot replay; remove it, or save it as text or tool_calls")
+                del data[key]
+        for key in ("name", "tool_calls", "tool_call_id"):
+            if key in data and (data[key] is None or key == "tool_calls" and data[key] == []):
+                del data[key]
+        if isinstance(data.get("tool_calls"), list):
+            data["tool_calls"] = [_without_call_index(call) for call in data["tool_calls"]]
+        if isinstance(data.get("content"), list):
+            data["content"] = _single_text_part(data["content"])
+        return data
+
+    @model_serializer(mode="wrap")
+    def only_set_fields(self, handler):
+        # A plain {role, content} message dumps exactly as before; content: null
+        # is kept when given and an absent content stays absent.
+        value = handler(self)
+        return {key: item for key, item in value.items() if key == "role" or key in self.model_fields_set}
+
+    @model_validator(mode="after")
+    def nonempty_text(self):
+        if self.name is not None and (not self.name.strip() or not self.name.isprintable()):
+            raise ValueError("message name must be printable text")
+        # Tool calls and tool results are checked per stack, where the index is known.
+        if self.role != "tool" and self.tool_calls is None and self.tool_call_id is None and (
+                not isinstance(self.content, str) or not self.content.strip()):
+            raise ValueError("message content must contain text")
+        return self
+
+    @property
+    def uses_tools(self) -> bool:
+        return self.role == "tool" or self.tool_calls is not None or self.tool_call_id is not None
+
+
+class ToolCheckMessage(Model):
+    """A plain message. Tool checks build their own tool turns."""
     role: Literal["system", "user", "assistant"]
     content: str = Field(min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def refuse_tool_messages(cls, data):
+        if isinstance(data, dict) and (data.get("role") == "tool" or {"tool_calls", "tool_call_id"} & data.keys()):
+            raise ValueError("tool check messages cannot contain tool calls or tool results")
+        return data
 
     @model_validator(mode="after")
     def nonempty_text(self):
         if not self.content.strip():
             raise ValueError("message content must contain text")
         return self
+
+
+def validate_tool_definitions(tools: list[dict[str, Any]], *, require_parameters: bool) -> dict[str, dict[str, Any] | None]:
+    """Shared OpenAI function tool shape check; returns each tool's parameters by name."""
+    finite_tool_json(tools)
+    schemas: dict[str, dict[str, Any] | None] = {}
+    for tool in tools:
+        function = tool.get("function") if isinstance(tool, dict) else None
+        if tool.get("type") != "function" or not isinstance(function, dict):
+            raise ValueError("tools require function definitions")
+        if set(tool) - {"type", "function"} or set(function) - {"name", "description", "parameters", "strict"}:
+            raise ValueError("unsupported tool function definition fields")
+        if "description" in function and not isinstance(function["description"], str):
+            raise ValueError("tool descriptions must be text")
+        if "strict" in function and not isinstance(function["strict"], bool):
+            raise ValueError("tool strict must be a boolean")
+        name = function.get("name")
+        if not isinstance(name, str) or (not 1 <= len(name) <= MAX_TOOL_NAME_CHARS or not re.fullmatch(r"[A-Za-z0-9_-]+", name)):
+            raise ValueError("tool function names must contain 1..64 letters, digits, underscores or hyphens")
+        if name in schemas:
+            raise ValueError("tool function names must be unique")
+        schema = function.get("parameters")
+        if (require_parameters or "parameters" in function) and not isinstance(schema, dict):
+            raise ValueError("tool function parameters require a JSON schema object")
+        schemas[name] = schema
+    return schemas
+
+
+def validate_stack(messages: list[RequestPackMessage]) -> None:
+    """Refuse tool history the server could not accept, naming the message index."""
+    # Call IDs need only be unique among calls still waiting for a result; a later
+    # assistant turn may reuse an answered ID (servers often number calls per turn).
+    pending: dict[str, int] = {}
+    answered: set[str] = set()
+
+    def unanswered():
+        call_id, index = next(iter(pending.items()))
+        raise ValueError(f"message [{index}]: tool call {call_id!r} has no tool result")
+
+    for index, message in enumerate(messages):
+        where = f"message [{index}]"
+        if message.tool_calls is not None and message.role != "assistant":
+            raise ValueError(f"{where}: only assistant messages can make tool calls")
+        if message.tool_call_id is not None and message.role != "tool":
+            raise ValueError(f"{where}: only tool results can have tool_call_id")
+        if message.role == "tool":
+            call_id = message.tool_call_id
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ValueError(f"{where}: tool result needs the tool_call_id of the call it answers")
+            if not call_id.isprintable():
+                raise ValueError(f"{where}: tool_call_id must be printable text without control characters")
+            if not isinstance(message.content, str):
+                raise ValueError(f"{where}: tool result content must be text (it may be empty)")
+            if call_id not in pending and call_id in answered:
+                raise ValueError(f"{where}: tool call {call_id!r} already has a tool result")
+            if call_id not in pending:
+                raise ValueError(f"{where}: tool result answers call {call_id!r}, but no earlier tool call has that ID")
+            del pending[call_id]
+            answered.add(call_id)
+            continue
+        if pending:
+            unanswered()
+        if message.tool_calls is None:
+            continue
+        if not 1 <= len(message.tool_calls) <= MAX_STORED_TOOL_CALLS:
+            raise ValueError(f"{where}: tool_calls must list 1 to {MAX_STORED_TOOL_CALLS} calls")
+        for call in message.tool_calls:
+            function = call.get("function")
+            if set(call) != {"id", "type", "function"} or not isinstance(function, dict) or set(function) != {"name", "arguments"}:
+                raise ValueError(f"{where}: each tool call needs exactly id, type and function {{name, arguments}}")
+            call_id = call["id"]
+            if not isinstance(call_id, str) or not call_id.strip():
+                raise ValueError(f"{where}: tool call id must contain text")
+            if not call_id.isprintable():
+                raise ValueError(f"{where}: tool call id must be printable text without control characters")
+            if call["type"] != "function":
+                raise ValueError(f"{where}: tool call type must be \"function\"")
+            if not isinstance(function["name"], str) or not function["name"].strip():
+                raise ValueError(f"{where}: tool call {call_id!r} needs a function name")
+            if not function["name"].isprintable():
+                raise ValueError(f"{where}: tool call {call_id!r} function name must be printable text without control characters")
+            arguments = function["arguments"]
+            try:
+                if not isinstance(arguments, str):
+                    raise TypeError
+                if arguments:  # Servers write "" for a call without inputs.
+                    json.loads(arguments, parse_constant=_refuse_constant)
+            except (TypeError, ValueError, RecursionError):
+                raise ValueError(f"{where}: tool call {call_id!r} arguments must be a JSON text string") from None
+            if call_id in pending:
+                raise ValueError(f"{where}: tool call ID {call_id!r} is used more than once")
+            pending[call_id] = index
+    if pending:
+        unanswered()
+
+
+def _refuse_constant(value: str):
+    raise ValueError(f"non-finite JSON number {value}")
 
 
 class ToolContractModel(Model):
@@ -1301,28 +1488,9 @@ class ToolExpectation(ToolContractModel):
         from jsonschema import ValidationError as SchemaValidationError
         from giraffe.tool_schema import bounded_json_tree, bounded_tool_schema
 
-        finite_tool_json(self.tools)
-        schemas = {}
-        for tool in self.tools:
-            function = tool.get("function")
-            if tool.get("type") != "function" or not isinstance(function, dict):
-                raise ValueError("tools require function definitions")
-            if set(tool) - {"type", "function"} or set(function) - {"name", "description", "parameters", "strict"}:
-                raise ValueError("unsupported tool function definition fields")
-            if "description" in function and not isinstance(function["description"], str):
-                raise ValueError("tool descriptions must be text")
-            if "strict" in function and not isinstance(function["strict"], bool):
-                raise ValueError("tool strict must be a boolean")
-            name = function.get("name")
-            if not isinstance(name, str) or (not 1 <= len(name) <= MAX_TOOL_NAME_CHARS or not re.fullmatch(r"[A-Za-z0-9_-]+", name)):
-                raise ValueError("tool function names must contain 1..64 letters, digits, underscores or hyphens")
-            if name in schemas:
-                raise ValueError("tool function names must be unique")
-            schema = function.get("parameters")
-            if not isinstance(schema, dict):
-                raise ValueError("tool function parameters require a JSON schema object")
+        schemas = validate_tool_definitions(self.tools, require_parameters=True)
+        for schema in schemas.values():
             bounded_tool_schema(schema)
-            schemas[name] = schema
         if self.choice is None and not self.expected_calls:
             raise ValueError("tool fixtures require expected_calls or an explicit choice rule")
         if self.choice:
@@ -1349,7 +1517,7 @@ class ToolExpectation(ToolContractModel):
 
 class ToolFixture(ToolExpectation):
     fixture_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-    messages: list[RequestPackMessage] = Field(min_length=1, max_length=64)
+    messages: list[ToolCheckMessage] = Field(min_length=1, max_length=64)
     options: dict[str, Any] = Field(default_factory=dict)
 
     @model_validator(mode="after")
@@ -1386,7 +1554,7 @@ class ToolConversationStep(ToolContractModel):
 
 class ToolConversationFixture(ToolContractModel):
     fixture_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-    messages: list[RequestPackMessage] = Field(min_length=1, max_length=64)
+    messages: list[ToolCheckMessage] = Field(min_length=1, max_length=64)
     tools: list[dict[str, Any]] = Field(min_length=1, max_length=MAX_TOOL_CALLS)
     steps: list[ToolConversationStep] = Field(min_length=1, max_length=4)
     final_content: list[ToolContentExpectation] = Field(min_length=1, max_length=16)
@@ -1528,7 +1696,14 @@ class RequestPackCase(Model):
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
     options: dict[str, Any] = Field(default_factory=dict)
+    # Tools offered to the model, sent as the request's `tools`; Giraffe never runs them.
+    tools: list[dict[str, Any]] | None = Field(default=None, min_length=1)
     must_not_contain: ForbiddenTexts | None = None
+
+    @field_validator("tools", mode="before")
+    @classmethod
+    def drop_null_tool_fields(cls, tools):
+        return [_without_null_tool_fields(tool) for tool in tools] if isinstance(tools, list) else tools
 
     @property
     def answer_checked(self) -> bool:
@@ -1537,6 +1712,8 @@ class RequestPackCase(Model):
     @model_serializer(mode="wrap")
     def serialize_case(self, handler):
         value = handler(self)
+        if self.tools is None:
+            value.pop("tools", None)
         if self.must_not_contain is None:
             value.pop("must_not_contain", None)
         if "expected" not in self.model_fields_set:
@@ -1567,8 +1744,15 @@ class RequestPackCase(Model):
             if self.scorer != "judge" or not self.rubric.strip():
                 raise ValueError("rubric requires a judge scorer and non-empty text")
         validate_pack_options(self.options)
+        validate_stack(self.messages)
+        if self.tools is not None:
+            validate_tool_definitions(self.tools, require_parameters=False)
         validate_forbidden_texts(self.scorer, self.expected, self.must_not_contain)
         return self
+
+    @property
+    def uses_tools(self) -> bool:
+        return self.tools is not None or any(message.uses_tools for message in self.messages)
 
 
 class RequestPack(Model):
@@ -2613,6 +2797,8 @@ class RequestRecord(PersistedModel):
         result = handler(self)
         if not self.response_warnings:
             result.pop("response_warnings", None)
+        if not self.tool_call_reply:
+            result.pop("tool_call_reply", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
                      "identity", "gateway_evidence",
                      "retry_after_seconds", "sent",
@@ -2722,6 +2908,9 @@ class RequestRecord(PersistedModel):
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
+    # A saved question answered with complete tool calls, with or without text beside them.
+    # The client decides this once. It stays when response bodies are not kept.
+    tool_call_reply: bool = False
     response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
@@ -2891,6 +3080,8 @@ class RequestRecord(PersistedModel):
             return "not_complete", "A valid completed reply is required."
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
+        if self.tool_call_reply:
+            return "tool_call", "Tool-call replies have no answer-token stream to time."
         if self.output_tokens is None:
             if self.completion_tokens is None:
                 return "no_usage", "Reply carried no token counts."
