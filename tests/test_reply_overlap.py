@@ -24,16 +24,21 @@ def delay(start, end):
 
 
 @pytest.mark.parametrize("rows,limit,peak,complete,seen", [
-    (replies(2), 4, 2, True, "At most 2 scored answers overlapped. 4 together were not observed."),
-    (replies(3), 4, 3, True, "At most 3 scored answers overlapped. 4 together were not observed."),
+    (replies(2), 4, 2, True, "At most 2 scored answers overlapped for 1 ms or more. 4 together were not observed."),
+    (replies(3), 4, 3, True, "At most 3 scored answers overlapped for 1 ms or more. 4 together were not observed."),
     (replies(4), 4, 4, True, "4 scored answers overlapped at once, reaching the limit."),
     (replies(3), 3, 3, True, "3 scored answers overlapped at once, reaching the limit."),
-    (replies(2), 3, 2, True, "At most 2 scored answers overlapped. 3 together were not observed."),
-    (replies(1), 4, 1, True, "No scored answers overlapped."),
-    ([record("a", 0), record("b", 10)], 4, 1, True, "No scored answers overlapped."),
+    (replies(2), 3, 2, True, "At most 2 scored answers overlapped for 1 ms or more. 3 together were not observed."),
+    (replies(1), 4, 1, True, "No scored answers overlapped for 1 ms or more."),
+    ([record("a", 0), record("b", 10)], 4, 1, True, "No scored answers overlapped for 1 ms or more."),
     ([record("wide", 0, 0, 100), record("left", 0, 10, 20), record("right", 0, 30, 40)], 3, 2, True,
-     "At most 2 scored answers overlapped. 3 together were not observed."),
-    (replies(2, 2), 4, 2, True, "At most 2 scored answers overlapped. Only 2 were scored, so 4 together could not be observed."),
+     "At most 2 scored answers overlapped for 1 ms or more. 3 together were not observed."),
+    # Three answers end at 20 ms; the fourth overlaps them by less than 1 ms, then by exactly 1 ms.
+    ([*replies(3, 3, first=1), record("brief", first=19.5, last=32)], 4, 3, True,
+     "At most 3 scored answers overlapped for 1 ms or more. 4 together were not observed."),
+    ([*replies(3, 3, first=1), record("just", first=19, last=32)], 4, 4, True,
+     "4 scored answers overlapped at once, reaching the limit."),
+    (replies(2, 2), 4, 2, True, "At most 2 scored answers overlapped for 1 ms or more. Only 2 were scored, so 4 together could not be observed."),
     ([*replies(2, 2), record("c", first=None)], 4, 2, False,
      "At least 2 scored answers overlapped. Only 3 were scored, so 4 together could not be observed."),
     ([*replies(2, 5), record("late", first=None)], 4, 2, False,
@@ -47,7 +52,7 @@ def delay(start, end):
     ([*replies(1, 1, stream=False), record("cut", stream=False, score=None)], 4, 1, False,
      "Only 1 answer was scored, so overlap could not be observed."),
     ([*replies(2), *(record(f"unscored{i}", score=None) for i in range(3))], 4, 2, True,
-     "At most 2 scored answers overlapped. 4 together were not observed."),
+     "At most 2 scored answers overlapped for 1 ms or more. 4 together were not observed."),
 ])
 def test_line_states_the_limit_and_only_what_timing_shows(rows, limit, peak, complete, seen):
     assert reply_overlap(rows, limit, ()) == {
@@ -92,7 +97,7 @@ def test_true_peak_is_reported_beside_the_unchanged_gate(peak):
     assert result.metrics["reply_overlap"]["peak"] == peak and result.caveat is None
 
 
-@pytest.mark.parametrize("stream,seen", [(True, "At most 2 scored answers overlapped."), (False, "Streaming was off")])
+@pytest.mark.parametrize("stream,seen", [(True, "At most 2 scored answers overlapped for 1 ms or more."), (False, "Streaming was off")])
 def test_wrong_answer_keeps_the_line(stream, seen):
     rows = replies(2, stream=stream)
     rows[0].score = False
@@ -116,7 +121,7 @@ PACK = {"request_source": "request_pack", "request_pack": {"version": 1, "cases"
 
 
 @pytest.mark.parametrize("stream,seen", [
-    (True, "At most 2 scored answers overlapped. Only 3 were scored, so 4 together could not be observed."),
+    (True, "At most 2 scored answers overlapped for 1 ms or more. Only 3 were scored, so 4 together could not be observed."),
     (False, "Streaming was off, so whether answers overlapped is unknown.")])
 def test_pack_counts_only_the_loaded_pass(stream, seen):
     pack = {"fixture_id": "pack:case", "stream": stream}
@@ -157,7 +162,7 @@ def test_caveat_distinguishes_serial_answers_from_missing_timing_and_replaces_th
     assert row.overlap == "" and row.caveat
 
 
-@pytest.mark.parametrize("first,seen", [(10, "No scored answers overlapped."),
+@pytest.mark.parametrize("first,seen", [(10, "No scored answers overlapped for 1 ms or more."),
                                         (None, "Whether any scored answers overlapped is unknown.")])
 def test_explicit_limit_without_overlap_has_a_summary_that_agrees_with_the_line(first, seen):
     result = checked(replies(1, first=first))
@@ -177,21 +182,23 @@ def test_text_surfaces_print_the_line_after_the_finding(monkeypatch, tmp_path):
     write_junit(value, tmp_path / "junit.xml")
     output = ET.parse(tmp_path / "junit.xml").getroot().find(".//testcase/system-out").text.split("\n")
     assert output[1:] == [line, "Caveat · Other limit: Kept last."]
+    value.checks[0].metrics["reply_overlap"] = None
+    assert build_run_summary(value).checks[0].overlap == ""
 
 
 @pytest.mark.realtime(reason="renders the finding card in a Node subprocess")
 def test_card_prints_the_line_before_details_with_an_info_button_per_target():
     line = reply_overlap(replies(2), 4, ())["text"]
     run_render_checks(r"""
-const line=%s,row=target=>({...check('correctness','fail',{summary:'Short. Two. Rest.',detail:'Evidence.',metrics:{reply_overlap:{text:line,peak:2}}}),target});
-const value=report([row('a b'),row('c')],{overall:'fail'});
-value.manifest.config.targets=[{name:'a b',model:'m',url:'http://a/v1'},{name:'c',model:'m',url:'http://c/v1'}];
+const line=%s,row=target=>({...check('correctness','fail',{summary:'Short. Two. Rest.',detail:'Evidence.',metrics:{reply_overlap:{text:line,peak:2}},caveat:{label:'Limit',text:'Text.',next_step:'Step.'}}),target});
+const value=report([row('us-east'),row('us.east')],{overall:'fail'});
+value.manifest.config.targets=[{name:'us-east',model:'m',url:'http://a/v1'},{name:'us.east',model:'m',url:'http://c/v1'}];
 const html=detail(value);
 assert.equal(html.split(`<p class="hint finding-check-overlap">${line} `).length,3);
 assert.match(html,/<p class="finding-check-reason">[^<]*<\/p><p class="hint finding-check-overlap">[\s\S]*?<\/p><\/div><\/p><details>/);
-assert(html.includes('id="field-overlap-a-b-correctness-info"')&&html.includes('id="field-overlap-c-correctness-info"'));
+for(const kind of ['overlap','caveat'])assert.equal(new Set([...html.matchAll(new RegExp(`popovertarget="(field-${kind}-[^"]*)"`,'g'))].map(match=>match[1])).size,2);
 assert(html.includes('Reaching the limit is not required to pass.'));
-runViewState.selectedCheck='c:correctness';renderDetail();
+runViewState.selectedCheck='us.east:correctness';renderDetail();
 const open=nodes['#main'].innerHTML;
 assert(open.includes('finding-expanded')&&!open.includes('reply_overlap'));
 assert(!detail(report([check('correctness','pass')])).includes('finding-check-overlap'));

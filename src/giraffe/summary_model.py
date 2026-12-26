@@ -533,7 +533,7 @@ def _check_lines(report: RunReport, targets: list[str], prefill: dict[str, tuple
         rows.append(CheckLine(check.target, check.id, check_name(check), check.status, " ".join(summary.split()),
                               position, " ".join(note.split()), caveat_text(check.caveat),
                               "\n".join(("- " if item else "") + line for item, line in detail_lines(check.detail)),
-                              check.metrics.get("reply_overlap", {}).get("text", "")))
+                              (check.metrics.get("reply_overlap") or {}).get("text", "")))
     return [row for target in targets for row in sorted(
         (row for row in rows if row.target == target), key=lambda row: ATTENTION_ORDER.get(row.status, 3))]
 

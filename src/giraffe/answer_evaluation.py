@@ -14,7 +14,7 @@ from .first_answer import (FIRST_ANSWER_TIMINGS, REASSESSMENT_KEY, TIMING_MEASUR
                            reassessment_health, unique_evidence_ids, validate_user_stop)
 from .fixtures import without_answer_excerpts
 from .models import CURRENT_SCHEMA, Limits, Reason, RequestRecord, RunReport
-from .overlap import NEEDS_STREAM, max_evidenced_overlap, output_timing_complete, peak_evidenced_concurrency
+from .overlap import MIN_OVERLAP_MS, NEEDS_STREAM, max_evidenced_overlap, output_timing_complete, peak_evidenced_concurrency
 from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_error_sentence, pack_overlap_missing, pack_verdict_text
 from .request_outcome import preparation_failure_reason, request_outcome
 from .response_evaluation import ordinary_check_records, ordinary_response_records
@@ -241,6 +241,7 @@ def reply_overlap(records: list[RequestRecord], limit: int, delays) -> dict | No
     if limit == 1:
         text = "Requests were sent one at a time (limit 1)."
     else:
+        measured = f"overlapped for {MIN_OVERLAP_MS} ms or more"  # shorter overlaps are not counted, so do not deny them
         few = f"Only {len(scored)} were scored, so {limit} together could not be observed." if len(scored) < limit else None
         if len(scored) == 1:
             seen = "Only 1 answer was scored, so overlap could not be observed."
@@ -249,9 +250,9 @@ def reply_overlap(records: list[RequestRecord], limit: int, delays) -> dict | No
         elif reached:
             seen = f"{peak} scored answers overlapped at once, reaching the limit."
         elif peak == 1:
-            seen = "No scored answers overlapped." if complete else "Whether any scored answers overlapped is unknown."
+            seen = f"No scored answers {measured}." if complete else "Whether any scored answers overlapped is unknown."
         elif complete:
-            seen = f"At most {peak} scored answers overlapped. {few or f'{limit} together were not observed.'}"
+            seen = f"At most {peak} scored answers {measured}. {few or f'{limit} together were not observed.'}"
         else:
             seen = f"At least {peak} scored answers overlapped. {few or f'Whether {limit} overlapped is unknown.'}"
         text = f"Up to {limit} requests were allowed. {seen}"

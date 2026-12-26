@@ -616,7 +616,7 @@ at least one scored reply observed overlapping any other reply from the same tar
 otherwise they are inconclusive ("not shown to run concurrently"). Effective
 concurrency one measures serial behavior.
 Answer correctness also reports the request limit and how many scored answers were
-seen overlapping at once, or that recorded timing cannot tell. Reaching the limit is
+seen overlapping at once for 1 ms or more, or that recorded timing cannot tell. Reaching the limit is
 not required to pass. When the "Concurrency not tested" caveat appears, it gives this
 information instead. A request pack counts only its second pass, and shows no line when
 Load test is selected.

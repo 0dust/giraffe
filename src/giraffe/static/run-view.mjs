@@ -801,11 +801,11 @@ export function detailBody(text) {
 }
 export function renderCaveat(check,key) {
   const caveat=check.caveat;if(!caveat?.label)return '';
-  return `<p class="hint finding-check-caveat"><strong>Caveat · ${escape(caveat.label)}</strong> ${escape(caveat.text||'')} ${infoHelp(`caveat-${String(key).replace(/[^\w-]/g,'-')}`,caveat.label,caveat.next_step||'')}</p>`;
+  return `<p class="hint finding-check-caveat"><strong>Caveat · ${escape(caveat.label)}</strong> ${escape(caveat.text||'')} ${infoHelp(`caveat-${encodeURIComponent(key)}`,caveat.label,caveat.next_step||'')}</p>`;
 }
 export function renderReplyOverlap(check,key) {
   const text=check.metrics?.reply_overlap?.text;if(!text)return '';
-  return `<p class="hint finding-check-overlap">${escape(text)} ${infoHelp(`overlap-${String(key).replace(/[^\w-]/g,'-')}`,'Overlapping answers','Counts scored answers arriving at the same moment, from first answer output to completion. Reasoning time and moments when Giraffe itself was delayed are not counted. Reaching the limit is not required to pass.')}</p>`;
+  return `<p class="hint finding-check-overlap">${escape(text)} ${infoHelp(`overlap-${encodeURIComponent(key)}`,'Overlapping answers','Counts scored answers arriving at the same moment, from first answer output to completion. Reasoning time and moments when Giraffe itself was delayed are not counted, nor are overlaps under 1 ms. Reaching the limit is not required to pass.')}</p>`;
 }
 export const comparisonSections=[['answers','Answers & correctness'],['timing','Response timing'],['delivery','Request completion'],['gateway-access-decisions','Gateway access decisions'],['gateway-attribution-outcomes','Gateway attribution outcomes'],['gateway-policy-outcomes','Gateway policy outcomes']];
 export function resultActions(report,{completePass=false,savedBaseline=null}={}) {
