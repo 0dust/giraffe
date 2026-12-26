@@ -311,6 +311,13 @@ p95 is effectively the maximum. JSON stores request `load_point` metadata and th
 Load test check's `metrics.points`, with per-shape result groups. Highest accepted
 concurrency/rate means the highest passing setting tested, not an absolute capacity limit.
 
+The terminal and CI summaries list every tested level with its verdict, p95 first answer
+and completion, completed requests and output tokens per second, and valid responses.
+Mixed traffic shows these figures for each input and output size. Response times start at
+the planned arrival for arrival-rate levels and at dispatch for concurrency levels.
+Interference levels show no single response time or throughput, because their responses
+come from two different windows.
+
 The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed` and
 `token_stress` check ids and the `concurrent_load`, `concurrent_workloads`, `buckets`,
 `traffic` and `arrivals` blocks are no longer accepted; validation names the
