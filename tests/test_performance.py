@@ -469,6 +469,35 @@ def test_baseline_rows_reuse_comparable_results_and_preserve_no_baseline_states(
     assert rows["baseline_capacity"]["value"] is None
 
 
+@pytest.mark.parametrize("baseline_hits", [14, 0], ids=["matched-cache-share", "changed-cache-share"])
+def test_schema_6_summary_restores_cache_split_baseline_timing(baseline_hits):
+    from giraffe.reporting import compare_baseline
+    from tests.test_baseline_cache_split import SPLIT, cache_report
+
+    compared = compare_baseline(cache_report(uncached_ms=200), cache_report("baseline", cached=baseline_hits))
+    raw = compared.model_dump(mode="json")
+    raw["performance"]["performance_schema"] = 6
+    target = raw["performance"]["targets"][0]
+    stored = target["summaries"][target["default_window"]]["metrics"]["baseline_timing"]
+    for field in ("value", "evidence"):
+        stored[field] = [row for row in stored[field] if row["metric"] not in SPLIT]
+    stored["sample_count"] = len(stored["value"])
+
+    loaded = RunReport.model_validate_json(json.dumps(raw))
+    timing = summary(loaded)["metrics"]["baseline_timing"]
+    evidence = {row["metric"]: row for row in timing["evidence"]}
+    assert SPLIT <= evidence.keys()
+    uncached = evidence["first_output_uncached_ms"]
+    assert (uncached["baseline"], uncached["current"]) == (100, 200)
+
+    qualified = {row["metric"]: row["status"] for row in timing["value"] if row["metric"] in SPLIT}
+    if baseline_hits:
+        assert qualified == {"first_output_uncached_ms": "fail", "first_output_cached_ms": "pass"}
+    else:
+        assert uncached["status"] == "inconclusive"
+        assert qualified == {}
+
+
 @pytest.mark.parametrize("stored_without_point_id", [False, True])
 def test_load_window_baseline_rows_match_point_shape_and_role(stored_without_point_id):
     from giraffe.reporting import compare_baseline
