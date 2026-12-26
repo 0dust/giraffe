@@ -120,8 +120,11 @@ UNNAMED_REFUSAL = {"error": {"message": "n, logprobs and top_logprobs are not cu
                              "type": "invalid_request_error", "code": "invalid_request_error"}}
 
 
-def probe_then_measure(monkeypatch, respond):
-    """Probe until finished, then send one measured request. Returns the evidence and every request body."""
+def probe_then_measure(monkeypatch, respond, *, request_options=None, records=None):
+    """Probe until finished, then send one measured request. Returns the evidence and every request body.
+
+    Probe records are appended to `records` when given.
+    """
     calls = []
     def handler(request):
         calls.append(json.loads(request.content))
@@ -130,9 +133,13 @@ def probe_then_measure(monkeypatch, respond):
     target = Target(name="test", url="http://runtime/v1", model="model")
 
     async def scenario():
-        async with LLMClient(target, RunConfig(targets=[target])) as client:
+        config = RunConfig(targets=[target], request_options=request_options or {})
+        async with LLMClient(target, config) as client:
             while (probe := client.token_evidence_probe()) is not None:
-                evidence = client.observe_token_evidence_probe(await client.execute(probe))
+                record = await client.execute(probe)
+                if records is not None:
+                    records.append(record)
+                evidence = client.observe_token_evidence_probe(record)
             await client.execute(workload())
         return evidence
 
@@ -175,9 +182,56 @@ def test_refusal_naming_an_unsent_option_is_treated_as_unnamed(monkeypatch):
         if "stream_options" in sent:
             return httpx.Response(400, json={"error": {"param": "top_logprobs"}})
         return completion()
-    evidence, calls = probe_then_measure(monkeypatch, respond)
+    records = []
+    evidence, calls = probe_then_measure(monkeypatch, respond, records=records)
     assert sent_options(calls) == [{"logprobs", "stream_options"}, {"stream_options"}, {"logprobs"}, {"logprobs"}]
+    assert "top_logprobs" not in calls[1]
+    assert "rejected_evidence_field" not in records[1].workload
     assert evidence["logprobs"] == "supported" and evidence["usage"] == "rejected"
+
+
+def test_refusing_configured_top_logprobs_without_logprobs_does_not_rule_out_logprobs(monkeypatch):
+    def respond(sent, _):
+        if "stream_options" not in sent:
+            return completion()
+        if "logprobs" in sent:
+            return httpx.Response(400, text="invalid request")
+        return httpx.Response(400, json={"error": {"param": "top_logprobs"}})
+    records = []
+    evidence, calls = probe_then_measure(monkeypatch, respond, request_options={"top_logprobs": 5}, records=records)
+    assert sent_options(calls) == [{"logprobs", "stream_options"}, {"stream_options"}, {"logprobs"}, {"logprobs"}]
+    assert calls[1]["top_logprobs"] == 5
+    assert records[1].workload["rejected_evidence_field"] == "top_logprobs"
+    assert evidence["logprobs"] == "supported" and evidence["usage"] == "rejected"
+
+
+@pytest.mark.parametrize("request_options,refused,sent,logprobs,usage", [
+    ({"logprobs": True, "top_logprobs": 0}, "stream_options",
+     [{"logprobs", "stream_options"}, {"logprobs"}, {"logprobs"}], "supported", "rejected"),
+    ({"stream_options": {"include_usage": True}}, "stream_options",
+     [{"logprobs", "stream_options"}, {"stream_options"}, {"stream_options"}], "unverified", "unverified"),
+    ({"logprobs": True, "stream_options": {"include_usage": True}}, "logprobs",
+     [{"logprobs", "stream_options"}, {"logprobs", "stream_options"}], "unverified", "unverified"),
+])
+def test_probes_never_claim_to_leave_out_configured_options(
+        monkeypatch, request_options, refused, sent, logprobs, usage):
+    records = []
+    evidence, calls = probe_then_measure(monkeypatch, lambda body, _: (
+        httpx.Response(400, text="invalid request") if refused in body else completion()),
+        request_options=request_options, records=records)
+    assert sent_options(calls) == sent
+    assert [set(record.workload["evidence_fields"]) for record in records] == sent[:-1]
+    assert evidence["logprobs"] == logprobs and evidence["usage"] == usage
+
+
+@pytest.mark.parametrize("refusal", [{"json": {"error": {"param": "top_logprobs"}}}, {"text": "invalid request"}])
+def test_probe_does_not_add_top_logprobs_to_configured_logprobs(monkeypatch, refusal):
+    evidence, calls = probe_then_measure(monkeypatch, lambda sent, _: (
+        httpx.Response(400, **refusal) if "top_logprobs" in sent else completion()),
+        request_options={"logprobs": True})
+    assert sent_options(calls) == [{"logprobs", "stream_options"}] * 2
+    assert all("top_logprobs" not in body for body in calls)
+    assert evidence["logprobs"] == evidence["usage"] == "supported"
 
 
 @pytest.mark.parametrize("second", [{"text": "invalid request"}, {"json": {"error": {"param": "logprobs"}}}])
@@ -217,6 +271,21 @@ def test_incomplete_probe_after_unnamed_refusal_stops_without_blaming_an_option(
     assert evidence["logprobs"] == evidence["usage"] == "unverified"
     assert evidence["reason"].startswith("Endpoint refused a probe with logprobs and stream_options (HTTP 400). "
                                          "Compatibility probe did not complete (")
+
+
+@pytest.mark.parametrize("refused,probed", [
+    (None, [{"logprobs", "stream_options"}]),
+    ("logprobs", [{"logprobs", "stream_options"}, {"stream_options"}]),
+    ("stream_options", [{"logprobs", "stream_options"}, {"stream_options"}, {"logprobs"}]),
+])
+def test_evidence_from_a_stream_cut_before_done_does_not_enable_options(monkeypatch, refused, probed):
+    cut = completion().text.removesuffix("data: [DONE]\n\n")
+    evidence, calls = probe_then_measure(monkeypatch, lambda sent, _: (
+        httpx.Response(400, text="invalid request") if refused in sent
+        else httpx.Response(200, text=cut, headers={"content-type": "text/event-stream"})))
+    assert sent_options(calls) == [*probed, set()]
+    assert evidence["status"] == "unavailable"
+    assert evidence["logprobs"] == evidence["usage"] == "unverified"
 
 
 def test_unnamed_logprobs_refusal_still_measures_output_throughput(monkeypatch):

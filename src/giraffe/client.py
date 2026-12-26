@@ -670,7 +670,12 @@ class LLMClient:
         self.on_response = None
         self.on_sent: Callable[[], None] | None = None
         # Usage feeds more metrics than token boundaries, so it is tried alone first.
-        self._evidence_candidates = [{"logprobs", "stream_options"}, {"stream_options"}, {"logprobs"}]
+        # Options set in request_options go on every request, so no probe can leave them out.
+        explicit = {field for field in ("logprobs", "stream_options") if config.request_options.get(field)}
+        self._evidence_candidates = []
+        for fields in ({"logprobs", "stream_options"}, {"stream_options"}, {"logprobs"}):
+            if fields | explicit not in self._evidence_candidates:
+                self._evidence_candidates.append(fields | explicit)
         self._evidence_probe_attempts = 0
         self._evidence_probe_finished = False
         self.token_evidence = {"status": states.TOKEN_EVIDENCE_NOT_PROBED,
@@ -688,7 +693,7 @@ class LLMClient:
             return None
         fields = self._evidence_candidates[0]
         options = {}
-        if "logprobs" in fields:
+        if "logprobs" in fields and not self.config.request_options.get("logprobs"):
             options.update(logprobs=True, top_logprobs=0)
         if "stream_options" in fields:
             options["stream_options"] = {"include_usage": True}
@@ -728,8 +733,8 @@ class LLMClient:
             returned_usage = record.input_tokens is not None and record.completion_tokens is not None
             for key, available in (("logprobs", returned_tokens), ("usage", returned_usage)):
                 if self.token_evidence[key] != states.TOKEN_EVIDENCE_REJECTED:
-                    self.token_evidence[key] = (states.TOKEN_EVIDENCE_SUPPORTED if available else
-                        states.TOKEN_EVIDENCE_NOT_RETURNED if completed else states.TOKEN_EVIDENCE_UNVERIFIED)
+                    self.token_evidence[key] = (states.TOKEN_EVIDENCE_UNVERIFIED if not completed else
+                        states.TOKEN_EVIDENCE_SUPPORTED if available else states.TOKEN_EVIDENCE_NOT_RETURNED)
             if (completed and self.token_evidence["usage"] != states.TOKEN_EVIDENCE_REJECTED
                     and (record.input_tokens is not None) != (record.completion_tokens is not None)):
                 self.token_evidence["usage"] = states.TOKEN_EVIDENCE_PARTIAL
@@ -1606,7 +1611,7 @@ class LLMClient:
                                 or (self.target.model.lower() in message and missing))
                         if probing and response.status_code in {400, 422}:
                             rejected_field = _rejected_evidence_field(error_body)
-                            if rejected_field:
+                            if rejected_field in payload:
                                 record.workload["rejected_evidence_field"] = rejected_field
                         if spec.workload.get("logprobs"):
                             from giraffe.models import LogprobEvidence

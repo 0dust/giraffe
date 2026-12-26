@@ -20,6 +20,11 @@ async def test_readiness_deadline_at_zero_is_expired(monkeypatch):
     assert calls == []
 
 
+def evidence_probe():
+    return spec(workload={"performance_evidence_probe": True},
+                options={"logprobs": True, "top_logprobs": 0, "stream_options": {"include_usage": True}})
+
+
 @pytest.mark.parametrize(("field", "message", "nested"), [
     ("logprobs", "Unsupported logprobs; echoed secret-request-token", True),
     ("top_logprobs", "Unknown field top_logprobs; echoed secret-request-token", False),
@@ -34,7 +39,7 @@ async def test_free_text_rejection_retains_only_known_field(monkeypatch, field, 
     ))
 
     async with LLMClient(target, RunConfig(targets=[target])) as client:
-        result = await client.execute(spec(workload={"performance_evidence_probe": True}))
+        result = await client.execute(evidence_probe())
 
     assert result.status == "failed" and result.http_status == 400
     assert result.error == "HTTP 400"
@@ -57,7 +62,7 @@ def test_free_text_naming_both_options_attributes_neither(monkeypatch, message):
 
     async def scenario():
         async with LLMClient(target, RunConfig(targets=[target])) as client:
-            return await client.execute(spec(workload={"performance_evidence_probe": True}))
+            return await client.execute(evidence_probe())
 
     result = run_virtual(monkeypatch, scenario())
     assert result.workload == {"performance_evidence_probe": True}

@@ -685,8 +685,8 @@ The probe scheduler stops requesting probes after an observed or unavailable res
 | Value | Meaning |
 | --- | --- |
 | `unverified` | No completed probe establishes support. |
-| `supported` | The probe returned the requested token boundaries or both usage counts. |
-| `partial` | The probe returned only one of the two usage counts. |
+| `supported` | A completed probe returned the requested token boundaries or both usage counts. |
+| `partial` | A completed probe returned only one of the two usage counts. |
 | `not_returned` | A completed probe omitted the requested evidence. |
 | `rejected` | The endpoint named the option when it refused a probe, or it refused a probe with the option and then completed one without it. |
 
