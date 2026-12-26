@@ -195,6 +195,54 @@ def test_a_stop_token_id_from_only_one_run_is_unknown():
     assert (row["status"], row["reason"]) == ("unknown", "token_identity_missing")
 
 
+STOP_OPTIONS = [{"stop": ["!"], "include_stop_str_in_output": True}, {"stop": "!"}, {"stop_token_ids": [4]}]
+
+
+@pytest.mark.parametrize("options", STOP_OPTIONS)
+def test_a_shown_stop_string_does_not_hide_a_merged_character(options):
+    def shown(name, last, merged=True):
+        first = [["😀"], [b"\xf0\x9f", b"\x98\x80"]][not merged]
+        listed = [piece if isinstance(piece, bytes) else piece.encode() for piece in (*first, last, "!")]
+        return reply(name, reported=[{"id": sum(piece), "bytes": list(piece)} for piece in listed], text=f"😀{last}!",
+                     completion_tokens=4, payload={**PAYLOAD, **options})
+
+    # The emoji is two tokens. The answers differ at token 3, or not at all.
+    for before, after in ((shown("a", "A"), shown("b", "B")), (shown("a", "A", merged=False), shown("b", "A"))):
+        row = compare([before], [after])
+        assert (row["status"], row["reason"]) == ("unknown", "token_data_incomplete")
+    row = compare([shown("a", "A", merged=False)], [shown("b", "B", merged=False)])
+    assert (row["status"], row["first_difference"]) == ("different", 3)
+
+
+@pytest.mark.parametrize("options", STOP_OPTIONS)
+def test_a_stop_string_that_only_one_server_shows_is_not_a_difference(options):
+    payload = {**PAYLOAD, **options}
+    shown = reply("a", "4", "!", payload=payload)
+    row = compare([shown], [reply("b", "4", payload=payload)])
+    assert (row["status"], row["reason"]) == ("unknown", "last_token_unclear")
+    row = compare([shown], [reply("b", "5", "!", payload=payload)])
+    assert (row["status"], row["first_difference"]) == ("different", 1)
+    # A reply that was cut off has no stop token.
+    cut_off = [reply(name, "4", last, payload=payload, finish_reason="length") for name, last in (("a", "!"), ("b", "?"))]
+    row = compare(*([record] for record in cut_off))
+    assert (row["status"], row["first_difference"]) == ("different", 2)
+
+
+@pytest.mark.parametrize("options", [{"stop": None}, {"stop": []}, {}])
+def test_text_with_accents_compares_when_no_stop_option_is_set(options):
+    def cafe(name, last):
+        return reply(name, " caf", "é", last, completion_tokens=4, payload={**PAYLOAD, **options})
+
+    assert compare([cafe("a", " 1")], [cafe("b", " 1")])["status"] == "identical"
+    assert compare([cafe("a", " 1")], [cafe("b", " 2")])["first_difference"] == 3
+
+
+@pytest.mark.parametrize("before,after,compared", [(0, 0.0, True), (0, 0.5, False)])
+def test_whole_numbers_match_however_they_are_written(before, after, compared):
+    runs = [[reply("x", *STORY, payload={**PAYLOAD, "top_p": 1, "presence_penalty": value})] for value in (before, after)]
+    assert bool(compare_tokens(*runs)["rows"]) == compared
+
+
 def test_a_saved_reply_without_a_token_count_is_unknown():
     before, after = reply("before", *STORY), reply("after", *STORY)
     after.completion_tokens = None
@@ -256,6 +304,8 @@ REPORTING = {
     "thought_listed": [True, False], "markers_listed": [True, False],
     "thought_counted": [True, False], "thought_tokens_reported": [False, True],
     "merged_character": [False, True], "answer_stripped": [False, True],
+    # Whether the request sets a stop option, and whether the answer then shows what ended it.
+    "stop_option": ["not set", "set", "set and shown"],
 }
 
 
@@ -280,10 +330,13 @@ def reported_reply(thought, answer, stop, habit):
     text = text.strip() if habit["answer_stripped"] else text
     if thought and habit["thought_shown"] == "inside the answer":
         text = "".join(thought) + text
+    if habit["stop_option"] == "set and shown":
+        text += "".join(stop)
+    payload = PAYLOAD if habit["stop_option"] == "not set" else {**PAYLOAD, "stop": list(STOP_TEXTS)}
     shown = {"separate": "".join(thought[1:-1]), "separate, only spaces": "\n\n"}.get(habit["thought_shown"], "") if thought else ""
     truth = tuple(raw(thought + answer + stop))
     return truth, bool(last), reply(
-        "x", reasoning=shown, text=text, reported=[*reported, *last],
+        "x", reasoning=shown, text=text, reported=[*reported, *last], payload=payload,
         completion_tokens=len(truth) - (not habit["thought_counted"]) * len(thought) - (habit["stop"] == "neither") * len(stop),
         reasoning_tokens=len(thought) if habit["thought_tokens_reported"] else None,
         finish_reason="stop" if stop else "length")
@@ -305,9 +358,11 @@ def simulated_replies():
     """Every (true tokens, whether the stop token was listed, reply) that these ways of reporting produce."""
     for thought, answer, stop in itertools.product(THOUGHTS, ANSWERS, [*((stop,) for stop in STOP_TEXTS), ()]):
         # A habit that changes nothing in this reply keeps its first value.
-        applies = {"evidence": True, "stop": stop, "merged_character": len(answer) == 3,
+        applies = {"evidence": True, "stop_option": True, "stop": stop, "merged_character": len(answer) == 3,
                    "answer_stripped": str(answer[0]).startswith(" ")}
         varied = {key: values if applies.get(key, thought) else values[:1] for key, values in REPORTING.items()}
+        if not stop:
+            varied["stop_option"] = varied["stop_option"][:2]
         for values in itertools.product(*varied.values()):
             habit = dict(zip(varied, values, strict=True))
             unlisted = habit["merged_character"] or (
@@ -328,8 +383,9 @@ def test_every_definite_result_matches_the_true_tokens():
     results = set()
     pairs = itertools.combinations_with_replacement(definite.items(), 2)
     for ((first, first_stop, _), before), ((second, second_stop, _), after) in pairs:
-        if before[0].answer_tokens.identity != after[0].answer_tokens.identity:
-            continue  # Always unknown.
+        old, new = before[0].answer_tokens, after[0].answer_tokens
+        if old.identity != new.identity or old.request_sha256 != new.request_sha256:
+            continue  # Always unknown, or never compared.
         # Once retention has removed the replies, only the position may be lost.
         kept, removed = (_compare({"baseline": [old], "current": [new]}) for old, new in zip(before, after))
         assert kept["status"] == removed["status"]
@@ -353,9 +409,10 @@ def test_every_definite_result_matches_the_true_tokens():
 def test_no_result_depends_on_the_order_of_replies_or_runs():
     usable = {}
     for (truth, _, evidence), record in simulated_evidence()[1].items():
-        usable.setdefault(truth, {}).setdefault(evidence, record)
-    others = [next(iter(records.values())) for records in usable.values()]
-    for records in usable.values():
+        usable.setdefault((record.answer_tokens.request_sha256, truth), {}).setdefault(evidence, record)
+    for (request, _), records in usable.items():
+        # Only replies to the same request are ever compared.
+        others = [next(iter(found.values())) for (sent, _), found in usable.items() if sent == request]
         for one, two in itertools.combinations(records.values(), 2):
             row, swapped = (_compare({"baseline": [old], "current": [new]}) for old, new in ((one, two), (two, one)))
             assert {**row, "sides": None} == {**swapped, "sides": None}
@@ -733,6 +790,13 @@ def test_streamed_replies_with_unlisted_content_are_unknown(monkeypatch, local_t
     for before, after in (runs, runs[:1] * 2):
         rows = compare_tokens(after.requests, before.requests)["rows"]
         assert rows and {(row["status"], row["reason"]) for row in rows} == {("unknown", reason)}
+
+
+def test_measured_runs_match_when_only_the_way_zero_is_written_differs(monkeypatch, tmp_path, capsys, local_tokenizer):
+    before = saved(measured_run(monkeypatch, "Once upon a time"), tmp_path / "before")
+    after = saved(measured_run(monkeypatch, "Once upon a time", temperature=0.0), tmp_path / "after")
+    rows = compare_cli(capsys, before, after)[2]["token_comparison"]["local"]["rows"]
+    assert rows and {row["status"] for row in rows} == {"identical"}
 
 
 @pytest.mark.parametrize("changes", [{"prompt": "Tell a joke"}, {"seed": 7}, {"temperature": .5}])

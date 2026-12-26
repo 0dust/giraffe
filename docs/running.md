@@ -606,10 +606,11 @@ their bytes match.
 
 The number of tokens listed has to equal the server's own token count, because one
 missing token makes every later position wrong. The one exception is the final stop
-token: when the reply ends normally and the list is one token short, Giraffe takes
-the missing token to be the stop token. The server does not confirm that. The result
-is therefore unknown when a server lists a character made of several tokens, such as
-some emoji, as one entry. Ollama does this.
+token, which some servers count but do not list. Giraffe accepts one missing token
+when the reply ends normally and the request sets no stop option such as `stop`.
+The result is therefore unknown on Ollama when a request sets `stop`. It is also
+unknown when a server lists a character made of several tokens, such as some emoji,
+as one entry. Ollama does this too.
 
 The listed text also has to equal the answer. Only spaces around it and a final
 stop token can be extra. mlx-lm sends token IDs without text, so there only the
@@ -624,12 +625,12 @@ Only plain answers are compared. A reply with separate reasoning or a tool call 
 unknown, because servers do not show which tokens they leave out around those. To
 compare reasoning, have the server return it inside the answer: start llama.cpp
 with `--reasoning-format none`, or vLLM without `--reasoning-parser`. This does not
-work for mlx-lm.
+work for mlx-lm, or when the server also reports a number of reasoning tokens.
 
 Servers also report the stop token in different ways, so it never decides the
 result on its own. When two replies differ only in a last token that may be the
-stop token, the result is unknown. This mostly happens when the runs use different
-servers.
+stop token, the result is unknown. With a `stop` option, that can be any last token.
+This mostly happens when the runs use different servers.
 
 The result is information only. It never changes a check, the baseline verdict or
 the exit code, because a new quantization or build can change tokens on purpose.

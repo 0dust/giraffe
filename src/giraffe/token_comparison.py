@@ -6,16 +6,19 @@ When a result is definite:
    is unknown, because servers do not show which tokens they leave out around those. The list has to be as long as
    the server's own token count, and it has to be the whole answer:
    - Tokens with bytes, with or without IDs: the listed text equals the answer. Only spaces around it and one
-     last token, which may be the stop token, can be extra. When the text matches exactly and one counted token
-     is not listed, that is taken to be the stop token.
+     last token, which may be the stop token, can be extra. One counted token may be missing from the list when
+     the text matches exactly and the request sets no stop option. Then only the model's own stop token can have
+     ended the reply, so that is the missing one. With a stop option, the answer may already show what ended it,
+     and the missing token could be part of a character that the server lists as one entry.
    - Tokens with IDs only: nothing shows which text an ID stands for, so only the count speaks for the list.
      An answer with reasoning inside is unknown.
    The server's count is trusted. Tokens that it neither shows, counts nor lists cannot be noticed, and neither can
    a count that is too low by as many tokens as the list leaves out or merges.
 2. All replies in one run agree on their tokens, text, token count and finish reason.
-3. Servers report the stop token in different ways, so it never decides a result. When the last listed token may be
-   the stop token, the reply has two readings: with that token and without it. The runs are different only
-   when no reading of one matches a reading of the other.
+3. Servers report the stop token in different ways, so it never decides a result. The last listed token may
+   be the stop token when the answer is complete without it or the request sets a stop option. Then the reply has
+   two readings: with that token and without it. The runs are different only when no reading of one matches a
+   reading of the other.
 4. The runs are identical only when their listed tokens, text, token counts and finish reasons all match.
    When only the finish reasons differ, the result is "same tokens, different ending".
 
@@ -108,7 +111,9 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     and ``earlier_reasoning_tokens`` is a count that the final event may leave out. ``unread_content`` says the
     reply also held content that the record does not keep.
     """
-    options = {key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}
+    # 0 and 0.0 are the same setting.
+    options = json.loads(json.dumps({key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}),
+                         parse_float=lambda text: int(float(text)) if float(text).is_integer() else float(text))
     request_sha256 = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
 
     def unusable(reason: str) -> AnswerTokens:
@@ -153,11 +158,14 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         may_end_with_stop = stopped and len(pieces) > 1
     else:
         answer = record.output.encode()
-        may_end_with_stop = stopped and _spells(pieces[:-1], answer)
-        complete = unlisted == 0 and (may_end_with_stop or _spells(pieces, answer))
+        # Such as stop, stop_token_ids and include_stop_str_in_output.
+        sets_stop = any(value and "stop" in key for key, value in options.items())
+        extra_token = stopped and _spells(pieces[:-1], answer)
+        may_end_with_stop = extra_token or stopped and sets_stop
+        complete = unlisted == 0 and (extra_token or _spells(pieces, answer))
         # Servers count the stop token but may not list it. It comes last, so it moves no position.
         # An entry without text may be the stop token itself, and then something else is missing.
-        complete |= unlisted == 1 and stopped and all(pieces) and b"".join(pieces) == answer
+        complete |= unlisted == 1 and stopped and not sets_stop and all(pieces) and b"".join(pieces) == answer
     if not complete:
         return unusable("token_data_incomplete")
 
