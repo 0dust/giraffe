@@ -78,8 +78,8 @@ def test_readme_quickstart_uses_shared_defaults_and_model_discovery():
 
 
 @pytest.mark.realtime(reason='Runs the README command against a loopback server that answers one request at a time')
-@pytest.mark.parametrize(('total', 'exit_code', 'correct'), [('36', 0, 4), ('$36', 1, 2)], ids=['right', 'wrong'])
-def test_readme_request_pack_example_scores_answers(total, exit_code, correct, tmp_path, monkeypatch):
+@pytest.mark.parametrize(('product', 'exit_code', 'correct'), [('36', 0, 4), ('It is 36', 1, 2)], ids=['right', 'wrong'])
+def test_readme_request_pack_example_scores_answers(product, exit_code, correct, tmp_path, monkeypatch):
     section = README.split('### 3. Test your own prompts\n', 1)[1].split('\n### ', 1)[0]
     assert '(#3-test-your-own-prompts)' in README
     pack = re.search(r'```json\n(.*?)```', section, re.DOTALL).group(1)
@@ -90,7 +90,7 @@ def test_readme_request_pack_example_scores_answers(total, exit_code, correct, t
     monkeypatch.chdir(tmp_path)
     Path(path).write_text(pack)
     # Fixed replies, so a wrong scorer or expected answer in the README fails here.
-    replies = {'An order has 3 items': total, 'Which city is the Eiffel Tower in?': 'The Eiffel Tower is in Paris.'}
+    replies = {'What is 3 times 12?': product, 'Where is the Eiffel Tower?': 'The Eiffel Tower is in Paris.'}
     monkeypatch.setattr(FakeEndpoint, '_answer', staticmethod(
         lambda prompt: next((reply for start, reply in replies.items() if prompt.startswith(start)), 'OK')))
     # One slot: the command must reach a verdict without overlapping responses.

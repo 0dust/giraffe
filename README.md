@@ -101,14 +101,18 @@ Save this example as `prompts.json`:
   "version": 1,
   "cases": [
     {
-      "fixture_id": "order-total",
-      "messages": [{"role": "user", "content": "An order has 3 items at $12 each. What is the total in dollars? Reply with the number only."}],
+      "fixture_id": "multiplication",
+      "messages": [
+        {"role": "user", "content": "What is 3 times 12? Reply with the number only."}
+      ],
       "scorer": "exact",
       "expected": "36"
     },
     {
       "fixture_id": "landmark-city",
-      "messages": [{"role": "user", "content": "Which city is the Eiffel Tower in? Answer in one sentence."}],
+      "messages": [
+        {"role": "user", "content": "Where is the Eiffel Tower? Answer in one sentence."}
+      ],
       "scorer": "contains",
       "expected": "Paris"
     }
