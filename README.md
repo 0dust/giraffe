@@ -266,7 +266,7 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 | Scale-down continuity · `scale_down` | Active responses, backend draining and survivor capacity during one external replica removal |
 | GPU metrics · `gpu` | Available GPU telemetry |
 | Prompt cache evidence · `prefix` | Reported cache reuse against independent controls |
-| Prompt processing speed · `prefill` | Median prompt processing rate by prompt length (llama.cpp timing) |
+| Prompt processing speed · `prefill` | Median prompt processing rate by prompt length (llama.cpp or Ollama timing) |
 | Concurrent conversations · `sessions` | Recall and timing across concurrent conversations |
 | Multi-user · `multi_user` | Persistent users sharing request slots, with individual delivery and timing outcomes |
 | Gateway quotas & priorities · `gateway_policy` | [Opt-in LiteLLM policy observations](https://github.com/0dust/giraffe/blob/main/docs/gateway-policy.md) with separate identities, bounded traffic and continued peer service |
@@ -279,8 +279,9 @@ The catalog includes verdict checks and three server observations: **GPU metrics
 **Prompt cache evidence** and **Prompt processing speed**. GPU hardware faults
 and an exceeded configured GPU temperature limit can fail the run. The prompt
 processing diagnostic measures rates from llama.cpp responses with a well-formed
-build fingerprint, usable timing and token counts. Baseline comparisons describe
-changes in matched cold rates on the same build.
+build fingerprint, or streamed Ollama responses, when timing and token counts are
+usable. Baseline comparisons describe changes in matched cold rates on the same
+llama.cpp build or reported Ollama version.
 See [Prompt processing speed](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#prompt-processing-speed).
 
 For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)

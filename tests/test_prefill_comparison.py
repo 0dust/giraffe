@@ -4,8 +4,8 @@ import pytest
 
 from giraffe import reporting
 from giraffe.reporting import compare_baseline, comparison_target_for_display
-from tests.fake_endpoint import FakeEndpoint
-from tests.test_prefill import LLAMACPP, check, lengths, plan, runs
+from tests.fake_endpoint import FakeEndpoint, _Scenario
+from tests.test_prefill import LLAMACPP, OLLAMA, check, lengths, plan, runs
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -257,6 +257,49 @@ def test_valid_measurements_from_distinct_builds_cannot_be_compared(monkeypatch)
     for row in rates(compare_baseline(saved(current), saved(old))).values():
         assert row["tokens_per_second"] is None
         assert row["exclusions"] == {"prefill_build_differs": 3}
+
+
+def ollama_plan(version="0.40.17", target=None):
+    return plan(timings={**OLLAMA, "version": version}, settings={"input_tokens": [1024]}, stream=True,
+                target={"deployment": {"discovery": "ollama"}} if target is None else target)
+
+
+CONFIGURED_ONLY = {"deployment": {"runtime": {"engine": "ollama", "version": "0.40.17"}}}
+
+
+@pytest.mark.parametrize(("before", "after", "reason"), [
+    (ollama_plan(), ollama_plan(), None),
+    (ollama_plan(), ollama_plan("0.40.26"), "prefill_build_differs"),
+    (ollama_plan(target={}), ollama_plan(target={}), "prefill_engine_version_unavailable"),
+    (ollama_plan(target=CONFIGURED_ONLY), ollama_plan(target=CONFIGURED_ONLY), "prefill_engine_version_unavailable"),
+    (plan(settings={"input_tokens": [1024]}, stream=True), ollama_plan(target={}), "prefill_engine_version_unavailable"),
+    (plan(settings={"input_tokens": [1024]}, stream=True), ollama_plan(), "prefill_build_differs"),
+], ids=["same", "different", "unreported", "configured", "llamacpp-unreported", "llamacpp-reported"])
+def test_ollama_rates_compare_only_on_one_reported_version(monkeypatch, before, after, reason):
+    set_prefill_nonces(monkeypatch, 6)
+    old, current = runs(monkeypatch, before, after)
+    assert all(lengths(report)[1024]["conditions"]["cold"]["n"] == 3 for report in (old, current))
+    row = rates(compare_baseline(saved(current), saved(old)))[1024]
+    assert row["exclusions"] == ({reason: 3} if reason else {})
+    assert (row["tokens_per_second"] is None) is (reason is not None)
+
+
+def test_ollama_version_changed_during_a_run_withholds_the_comparison(monkeypatch):
+    original = _Scenario.get
+
+    def upgraded_after_traffic(self, path):
+        if path == "/api/version" and self.endpoint.requests:
+            yield from self._json(200, {"version": "0.40.26"})
+        else:
+            yield from original(self, path)
+
+    set_prefill_nonces(monkeypatch, 6)
+    old, = runs(monkeypatch, ollama_plan())
+    monkeypatch.setattr(_Scenario, "get", upgraded_after_traffic)
+    current, = runs(monkeypatch, ollama_plan())
+    row = rates(compare_baseline(saved(current), saved(old)))[1024]
+    assert row["tokens_per_second"] is None
+    assert row["exclusions"] == {"prefill_engine_version_unavailable": 3}
 
 
 def test_identical_per_position_builds_do_not_make_a_mixed_build_cohort_comparable(monkeypatch):

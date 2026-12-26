@@ -32,21 +32,23 @@ PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
 CONDITION_LABELS = {COLD: "Cold", CACHE_HIT: "Cache hit"}
 PLANNED_LABELS = {COLD: "Unique prompt", CACHE_HIT: "Exact repeat"}
 DEFINITION_ID = "prefill-v4"
-PREFILL_SOURCE = "llamacpp.timings"
 PREFILL_SCOPE = "per_request"
 THRESHOLDS = {"cold_max_cached_fraction": .10, "cache_hit_min_cached_fraction": .50}
 INPUT_TOKEN_TOLERANCE = .1
+# Ollama keeps about half its context window when it shortens a prompt; complete prompts stay near the prepared count.
+MIN_COMPLETE_INPUT_FRACTION = .75
 _NONCE_OPENING = re.compile(nonce_pattern(r"[0-9]{32}"))
 
 EXCLUSION_TEXT = {
     "no_engine_timing": "no request-attributed engine timing",
     "no_engine_build": "no qualifying llama.cpp build reported",
-    "mixed_engine_builds": "different llama.cpp builds",
+    "mixed_engine_builds": "different engines or builds",
     "cancelled": "cancelled after sending",
     "inconsistent_timing": "invalid or inconsistent engine timing",
     "partial_reuse": "cache reuse outside the condition",
     "failed": "request failed",
     "context_rejected": "rejected for context length",
+    "context_truncated": "input shortened to fit the context window",
     "window_exceeded": "exceeds the context window",
     "not_sent": "not sent",
 }
@@ -210,6 +212,14 @@ def cache_matches(planned, processed, cached):
     return planned == "repeat" and fraction >= THRESHOLDS["cache_hit_min_cached_fraction"]
 
 
+def context_truncated(record: RequestRecord) -> bool:
+    """Whether Ollama silently shortened the prompt, which it still answers with HTTP 200."""
+    received, prepared = record.input_tokens, record.workload.get("local_input_tokens")
+    return (record.prefill is not None and record.prefill.source == "ollama.timings"
+            and type(received) is int and type(prepared) is int
+            and received < prepared * MIN_COMPLETE_INPUT_FRACTION)
+
+
 def _rate_observation(record: RequestRecord) -> tuple[float | None, str | None]:
     if context_rejection(record):
         return None, "context_rejected"
@@ -221,15 +231,17 @@ def _rate_observation(record: RequestRecord) -> tuple[float | None, str | None]:
         return None, "failed"
     if record.prefill is None:
         return None, "no_engine_timing"
-    if (record.check_ids != ["prefill"] or record.prefill_build is None
-            or record.prefill_build_sha256 != record.prefill_build.binding_sha256):
+    if context_truncated(record):
+        return None, "context_truncated"
+    if record.check_ids != ["prefill"] or (record.prefill.source == "llamacpp.timings" and (
+            record.prefill_build is None or record.prefill_build_sha256 != record.prefill_build.binding_sha256)):
         return None, "no_engine_build"
     counts = prompt_work(record, allow_budget_exhausted=True)
     duration, elapsed = record.prefill.duration_ms, record.elapsed_ms
     if (record.workload.get("prefill_definition") != DEFINITION_ID or counts is None
             or not math.isfinite(elapsed) or elapsed <= 0 or duration > elapsed + WINDOW_TOLERANCE_MS):
         return None, "inconsistent_timing"
-    # llama.cpp ends its prompt timer when it produces the first generated token.
+    # Both engines end their prompt timer by the time they produce the first generated token.
     marks = (record.first_token_ms, record.first_reasoning_ms, record.first_output_ms)
     if any(not qualified_token_mark(mark, elapsed) or duration > mark + WINDOW_TOLERANCE_MS
            for mark in marks if mark is not None):
@@ -250,7 +262,7 @@ def prefill_rate(record: RequestRecord) -> float | None:
 def _first_answer_cache(record):
     """Whether a possible first answer matches the plan, and whether cache counts verify it."""
     if (record.sent is not True or record.http_status != 200 or record.status != states.REQUEST_COMPLETED
-            or request_outcome(record) != "ok" or not qualified_first_output(record)):
+            or request_outcome(record) != "ok" or not qualified_first_output(record) or context_truncated(record)):
         return False, False
     planned = record.workload.get("planned_cache")
     counts = consistent_prompt_counts(record)
@@ -301,17 +313,20 @@ def _condition(rows, condition, planned, entry):
     notes = [f"Excluded: {counts}."] if samples and counts else []
     if input_median is not None and abs(input_median - requested) > requested * INPUT_TOKEN_TOLERANCE:
         notes.append(f"The engine counted a median of {input_median:,.0f} input tokens for a {requested:,}-token request.")
+    prompt_ms = median(e.duration_ms for e in samples)
+    if samples and samples[0].source == "ollama.timings" and prompt_ms < 100:
+        notes.append(f"Ollama reports whole milliseconds, so this rate may be overstated by up to {100 / prompt_ms:.0f}%.")
     reason = None
     if not samples:
         reason = (entry.get("reason") if not rows else None) or counts
     return {
         "state": states.PREFILL_MEASURED if samples else states.PREFILL_UNAVAILABLE,
         "median_tokens_per_second": median(rates), "n": len(samples), "planned": planned,
-        "source": PREFILL_SOURCE if samples else None, "scope": PREFILL_SCOPE if samples else None,
+        "source": samples[0].source if samples else None, "scope": PREFILL_SCOPE if samples else None,
         "input_tokens_median": input_median,
         "processed_tokens_median": median(e.processed_tokens for e in samples),
         "cached_tokens_median": median(e.cached_tokens for e in samples),
-        "prompt_ms_median": median(e.duration_ms for e in samples),
+        "prompt_ms_median": prompt_ms,
         "first_output_median_ms": median(first_answers), "first_output_n": len(first_answers),
         "first_output_verified_n": verified,
         "first_output_text": f"First answer over {len(first_answers):,} {sent_description}; {verified:,} confirmed by cache counts.",

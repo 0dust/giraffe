@@ -18,10 +18,10 @@ from . import reason_codes as rc, states
 from .conditions import condition_labels
 from .deployment import placement_visible, redact_url
 from .check_verdicts import caveat_text
-from .models import CHECK_NAMES, CheckResult, RequestRecord, ResponseWarning, RunReport, known_request_counts
+from .models import CHECK_NAMES, PREFILL_SOURCES, CheckResult, RequestRecord, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
 from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
-                      PREFILL_SCOPE, PREFILL_SOURCE, THRESHOLDS, saved_settings,
+                      PREFILL_SCOPE, THRESHOLDS, saved_settings,
                       summary_text as prefill_summary_text, validated_condition_summary)
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 from .server_errors import server_error_lines
@@ -52,7 +52,7 @@ def _prefill_measurement(candidate: Any, condition: str, length: int, planned: i
     if measured:
         if not known_definition:
             reason = "The saved prefill measurement definition is missing or incompatible. Rerun the check."
-        elif row.get("source") != PREFILL_SOURCE or row.get("scope") != PREFILL_SCOPE:
+        elif row.get("source") not in tuple(PREFILL_SOURCES) or row.get("scope") != PREFILL_SCOPE:
             reason = "The saved prefill measurement source is missing or incompatible. Rerun the check."
         elif not rate_fields_match:
             reason = _PREFILL_INCONSISTENT

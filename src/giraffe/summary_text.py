@@ -16,7 +16,7 @@ from .conditions import condition_display_name, condition_for
 from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
-from .models import CHECK_NAMES
+from .models import CHECK_NAMES, PREFILL_SOURCES
 from .reporting import PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
 
 if TYPE_CHECKING:  # annotations only
@@ -422,7 +422,7 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
                           f"(new {number(row.get('processed_tokens_median'))}"
                           f" / cached {number(row.get('cached_tokens_median'))})")
                 measurement = f"{rate} · " if condition == "cold" else ""
-                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · llama.cpp timings · per request"))
+                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · {PREFILL_SOURCES[row['source']]} timings · per request"))
                 if condition == "cache_hit":
                     prompt_ms = row.get("prompt_ms_median")
                     time = f" · prompt time {number(prompt_ms, 1)} ms" if prompt_ms is not None else ""

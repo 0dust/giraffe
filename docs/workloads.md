@@ -680,13 +680,26 @@ diagnostics do not change run acceptance or baseline verdicts.
 ## Prompt processing speed
 
 Select `prefill` to measure the median prompt processing rate at each prompt
-length. Giraffe evaluates the build fingerprint, timing and counts reported by
-each response. The `system_fingerprint` must consistently report a llama.cpp
+length on llama.cpp and Ollama. Giraffe evaluates the fingerprint, timing and
+counts reported by each response.
+
+For llama.cpp, the `system_fingerprint` must consistently report a
 build in the form `b<build>-<revision>`, with a positive decimal build number
 and a lowercase hexadecimal Git revision. Compatible future builds can supply
 rates without a Giraffe update. The fingerprint is self-reported.
 See the [llama.cpp response format](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-task.cpp)
 and [timing fields](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-common.cpp).
+
+For Ollama, the `system_fingerprint` is `fp_ollama`. Rates need Ollama 0.35.0 or
+later and streamed responses with usage, because Ollama sends `timings` only there. Its
+`timings.prompt_n` counts the whole prompt, so Giraffe subtracts
+`usage.prompt_tokens_details.cached_tokens`. Ollama reports whole milliseconds,
+so a condition with a median prompt time under 100 ms notes how much its rate
+may be overstated. Ollama can silently shorten a prompt that does not fit its
+context window. When a response with timings counts under 75% of the prepared
+tokens, Giraffe reports the input as shortened and withholds the rate and
+first-answer sample. Without timings, shortening is not detected and the first
+answer still appears.
 
 Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
 adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
@@ -716,11 +729,13 @@ also exclude the first-answer sample from the affected Prefill condition.
 The report shows the eligible sample count and median rate for each length
 and condition. Requests with missing, invalid or inconsistent rate evidence
 are excluded. A condition's rate is unavailable if no samples qualify or
-otherwise eligible samples report different builds.
+otherwise eligible samples come from different engines or builds.
 
 A baseline comparison shows descriptive differences for cold rates at matching
 workload positions on the same reported build with comparable token counts,
-request settings, routing and traffic. Compare saved runs with
+request settings, routing and traffic. Ollama responses carry no version, so
+both runs need `deployment: {discovery: ollama}` and must report the same,
+unchanged Ollama version. Compare saved runs with
 `giraffe compare runs/after --baseline runs/before` to see the rates, matched
 sample counts, and reasons for unavailable comparisons. Rerun older Prefill
 baselines with the v4 measurement definition before comparing rates.
