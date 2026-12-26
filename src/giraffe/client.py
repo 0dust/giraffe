@@ -29,7 +29,7 @@ from pydantic import ValidationError
 
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
-from .deployment import REDACTED, sanitize
+from .deployment import REDACTED, SERVER_ID_HEADERS, sanitize
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
@@ -57,6 +57,7 @@ _REASONING_TAG_PREFIXES = {tag[:size] for name in _REASONING_TAG_NAMES
 _REASONING_TAG_PREFIX = re.compile("|".join(sorted(_REASONING_TAG_PREFIXES)), re.IGNORECASE)
 _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
+MAX_NAMES_PER_REPLY = 16  # a reply should name one model and server; more only proves a conflict
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
 _SERVER_MESSAGE_SCAN_CHARS = 8192
@@ -1083,6 +1084,11 @@ class LLMClient:
                     stream_terminated=record.stream_terminated if terminal else None,
                     termination_reason=record.termination_reason if terminal else None))
 
+        def note_name(source, name):
+            names = record._named.setdefault(source, set())
+            if len(names) < MAX_NAMES_PER_REPLY:
+                names.add(name)
+
         def observe_attribution():
             nonlocal lifecycle_attribution
             current = (record.backend_id, record.server_request_id)
@@ -1223,6 +1229,7 @@ class LLMClient:
             model = data.get("model")
             if isinstance(model, str) and model:
                 record.observed_model = model
+                note_name("model", model)
             fingerprint = data.get("system_fingerprint")
             if isinstance(fingerprint, str) and fingerprint:
                 if len(fingerprint) > MAX_SERVER_ID_CHARS:
@@ -1252,6 +1259,7 @@ class LLMClient:
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend
+                note_name("backend_id", backend)
             observe_attribution()
             usage = data.get("usage")
             completion_tokens = reasoning_tokens = None
@@ -1565,6 +1573,9 @@ class LLMClient:
                     record.backend_id = response.headers.get("x-backend-id") or response.headers.get(
                         "x-replica-id",
                     )
+                    for header in SERVER_ID_HEADERS:
+                        if response.headers.get(header):
+                            note_name(header, response.headers[header])
                     observe_attribution()
                     if not 200 <= response.status_code < 300:
                         error_body = await _limited_body(response, on_body=body_received)

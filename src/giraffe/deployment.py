@@ -602,6 +602,7 @@ async def model_residency(target, config, *, deadline=None, stop=None):
     return result
 
 
+SERVER_ID_HEADERS = ("x-backend-id", "x-replica-id")
 PLACEMENT_RUNTIMES = {"ollama": "/api/ps", "llamacpp": "/models", "sglang": "/get_server_info"}
 _PLACEMENT_UNREPORTED = {
     "vllm": "vLLM reports KV-cache usage only as a fraction, not where it loaded the model.",
@@ -670,7 +671,7 @@ def _ollama_placement(payload, target):
     return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
             **({"digest": sanitize(digest)} if isinstance(digest, str) else {}),
             "placement": placement, "gpu_share": vram / size, "share_basis": "total_allocation",
-            "model": sanitize(entry.get("model", entry.get("name"))),
+            "model": entry.get("model", entry.get("name")),
             "memory": [{"measure": "total_allocation", "device": None, "location": None, "bytes": size},
                        {"measure": "gpu_allocation", "device": None, "location": "gpu", "bytes": vram}]}
 
@@ -717,7 +718,7 @@ def _llamacpp_placement(payload, target):
     placement = "gpu" if host == 0 else "cpu" if gpu == 0 else "mixed"
     return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
             "placement": placement, "gpu_share": gpu / (gpu + host), "share_basis": "weights",
-            "model": sanitize(item["id"]), "memory": rows}
+            "model": item["id"], "memory": rows}
 
 
 _SGLANG_GPU_DEVICES = {"cuda", "xpu", "musa", "mps"}
@@ -758,14 +759,19 @@ def _sglang_placement(payload, target):
     return {"state": "partial", "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
             "scope": "configured endpoint; one reading per data-parallel rank in reply order, ranks not identified, "
                      "each measured on that rank's first tensor-parallel device; other replicas unverified",
-            "model": sanitize(payload["served_model_name"]), "memory": rows}
+            "model": payload["served_model_name"], "memory": rows}
 
 
 _PLACEMENT_PARSERS = {"ollama": _ollama_placement, "llamacpp": _llamacpp_placement, "sglang": _sglang_placement}
 
 
-async def model_placement(target, config, *, deadline=None, stop=None):
-    """Observe where the runtime loaded the tested model, once, without an inference request."""
+async def model_placement(target, config, *, deadline=None, stop=None, named=None):
+    """Observe where the runtime loaded the tested model, once, without an inference request.
+
+    ``named``, given for a declared expectation, receives the model and server names behind the reading as the
+    runtime sent them. They are compared with those in the responses and stay out of the report: redaction can make
+    different names equal.
+    """
     discovery = target.deployment.discovery
     if discovery == "none":
         return unknown_placement(target, "Runtime discovery is not enabled.")
@@ -779,18 +785,18 @@ async def model_placement(target, config, *, deadline=None, stop=None):
         payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop,
                                             limit=MAX_PLACEMENT_BODY_BYTES, headers=headers)
         result["collected_at"] = now()
-        if target.deployment.expected_placement:
-            # A verdict needs a reading of the server that answered, taken now.
-            backend, age = headers.get("x-backend-id") or headers.get("x-replica-id"), headers.get("age", "")
-            if backend:
-                result["backend_id"] = sanitize(backend)
+        if named is not None:
+            named.update({header: {headers[header]} for header in SERVER_ID_HEADERS if headers.get(header)})
+            age = headers.get("age", "")
             if age.isdigit() and age.strip("0"):
                 raise _PlacementUnavailable(_PLACEMENT_CACHED)
         try:
             parsed = _PLACEMENT_PARSERS[discovery](payload, target)
         except (TypeError, AttributeError, KeyError):
             raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES) from None
-        result.update(parsed)
+        if named is not None:
+            named["model"] = {parsed["model"]}
+        result.update(parsed, model=sanitize(parsed["model"]))
     except _RunStopped:
         result.update(source=None, reason="Run stopped before placement could be observed.")
     except _PlacementUnavailable as error:

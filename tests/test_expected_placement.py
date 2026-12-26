@@ -1,6 +1,7 @@
 """``deployment.expected_placement``: an observed placement becomes a verdict only for targets that declare one."""
 
 import asyncio
+import itertools
 import json
 from types import SimpleNamespace
 
@@ -54,12 +55,13 @@ def reported(value, at=AFTER):
     return {"value": value, "provenance": "runtime-reported", "collected_at": at}
 
 
-def evaluate(record, cfg=None, *, declared=None, end=None, records=()):
+def evaluate(record, cfg=None, *, declared=None, end=None, records=(), read=None):
     cfg = cfg or config()
     fields = {} if declared is None else {"model.digest": {"configured": {"value": declared}}}
     observation = {"deployment": {"fields": fields, "model_placement": record},
                    "deployment_history": [] if end is None else [{"runtime_reported": end}]}
-    return evaluate_placement(cfg, cfg.targets[0], observation, records)
+    return evaluate_placement(cfg, cfg.targets[0], observation, records,
+                              {"model": {record["model"]}} if read is None else read)
 
 
 def assert_unverified(check, cause, why, expected="gpu"):
@@ -141,48 +143,75 @@ def test_missing_evidence_is_never_a_placement(reason, expected):
                                          {"deployment": {"fields": {}}}])
 def test_a_target_without_a_placement_record_is_unverified(observation):
     cfg = config()
-    check = evaluate_placement(cfg, cfg.targets[0], observation, [])
+    check = evaluate_placement(cfg, cfg.targets[0], observation, [], {})
     assert_unverified(check, "not_observed", "Placement was not read for this target.")
 
 
-def responses(*backends, target="local", model=None):
-    return [SimpleNamespace(target=target, backend_id=backend, observed_model=model) for backend in backends]
+def response(target="local", named=None):
+    """A reply that carried these names, by where it named them."""
+    return SimpleNamespace(target=target, _named=named or {})
 
 
 def test_one_reading_cannot_cover_several_servers():
     behind = {"name": "replica", "model": "tiny", "url": "http://replica/v1", "route": "replica", "parent": "local"}
     for cfg, records in [(config(route="gateway"), ()), (config(others=[behind]), ()),
-                         (config(), responses("a", "b"))]:
+                         (config(), [response(named=ids("a")), response(named=ids("b"))])]:
         assert_unverified(evaluate(reading("cpu"), cfg, records=records), "replicas_unresolved", REPLICAS)
     # One backend, or another target's backends, leave this endpoint a single server.
-    records = [*responses("a", None, "a"), *responses("b", target="other")]
+    records = [response(named=ids("a")), response(), response("other", ids("b"))]
     assert evaluate(reading("gpu"), records=records).status == "pass"
 
 
-@pytest.mark.parametrize(("answered", "read", "passes"), [
-    ("a", "b", False), ("a", "a", True), ("a", None, True), (None, "b", True)])
-def test_reading_must_come_from_the_server_that_answered(answered, read, passes):
-    check = evaluate(reading("gpu", **({"backend_id": read} if read else {})), records=responses(answered))
-    if passes:
+def ids(backend=None, replica=None, body=None):
+    named = {"x-backend-id": backend, "x-replica-id": replica, "backend_id": body}
+    return {source: {name} for source, name in named.items() if name}
+
+
+@pytest.mark.parametrize(("answers", "read", "one_server"), [
+    ([ids("a")], ids("a"), True), ([ids("a")], ids("b"), False),
+    # Servers that name themselves in only some places are not in conflict.
+    ([ids("a")], {}, True), ([], ids("b"), True), ([{}, ids("a")], ids("a"), True),
+    # A shared pool name does not make two replicas one server.
+    ([ids("pool", "a")], ids("pool", "a"), True), ([ids("pool", "a")], ids("pool", "b"), False),
+    ([ids("pool", "a"), ids("pool", "b")], {}, False), ([ids("pool", "a")], ids("pool"), True),
+    # Names from different sources compare only by value.
+    ([ids(replica="a")], ids("a"), True), ([ids(replica="a")], ids("b"), False), ([ids("a"), ids(replica="b")], {}, False),
+    ([ids("node", body="worker")], ids("node"), True), ([ids(body="worker")], ids("node"), False),
+    ([{"backend_id": {"a", "b"}}], {}, False),
+    # Different names that redaction would make equal.
+    ([ids("sk-worker-1"), ids("sk-worker-2")], {}, False), ([ids("sk-worker-1")], ids("sk-worker-2"), False)])
+def test_reading_must_come_from_the_server_that_answered(answers, read, one_server):
+    records = [response(named=named) for named in answers]
+    check = evaluate(reading("gpu"), records=records, read=read)
+    if one_server:
         assert check.status == "pass"
     else:
         assert_unverified(check, "replicas_unresolved", REPLICAS)
+        assert "sk-" not in check.model_dump_json()
 
 
-@pytest.mark.parametrize(("named", "runtime", "matches"), [
+@pytest.mark.parametrize(("names", "runtime", "matches"), [
     # Ollama repeats the requested name; llama.cpp's router answers with the canonical one it listed.
-    (None, "ollama", True), ("tiny", "ollama", True), ("library/Tiny:latest", "ollama", True),
-    ("tiny:latest", "llamacpp", True), ("other", "ollama", False), ("tiny:1b", "ollama", False),
-    ("TINY", "llamacpp", False)])
-def test_responses_must_name_the_model_whose_placement_was_read(named, runtime, matches):
-    records = [*responses(None, model=named), *responses(None, target="other", model="unrelated")]
+    ((), "ollama", True), (("tiny",), "ollama", True), (("library/Tiny:latest", "tiny"), "ollama", True),
+    (("tiny:latest",), "llamacpp", True), (("other",), "ollama", False), (("tiny:1b",), "ollama", False),
+    (("TINY",), "llamacpp", False), (("other", "tiny"), "ollama", False)])
+def test_responses_must_name_the_model_whose_placement_was_read(names, runtime, matches):
+    records = [response(named={"model": set(names)}), response(target="other", named={"model": {"unrelated"}})]
     check = evaluate(reading("gpu", runtime=runtime), records=records)
     if matches:
         assert check.status == "pass" and "Model named in responses" not in check.detail
     else:
         assert_unverified(check, "identity_mismatch",
                           "responses named a different model than the one whose placement was read.")
-        assert f"Model named in responses: {named!r}" in check.detail
+        assert f"Model named in responses: {names[0]!r}" in check.detail
+
+
+def test_model_names_are_compared_before_redaction():
+    record = reading("gpu", runtime="llamacpp", model="[redacted]")
+    check = evaluate(record, records=[response(named={"model": {"sk-model-b"}})], read={"model": {"sk-model-a"}})
+    assert_unverified(check, "identity_mismatch",
+                      "responses named a different model than the one whose placement was read.")
+    assert "Model named in responses: '[redacted]'" in check.detail
 
 
 @pytest.mark.parametrize(("declared", "matches"), [
@@ -418,21 +447,41 @@ def test_cached_reading_is_stale(monkeypatch, headers, cached):
 
 
 @RUN
-def test_reading_from_another_backend_is_unverified(monkeypatch):
-    from giraffe.runner import _Run
-    server, observe = ollama_server(), _Run._observe_placement
+@pytest.mark.parametrize(("answered", "read", "passes"), [
+    ([ids("a")], ids("b"), False), ([ids("a")], ids("a"), True),
+    ([ids("sk-worker-1"), ids("sk-worker-2")], {}, False), ([ids("sk-worker-1")], ids("sk-worker-2"), False),
+    ([ids("pool", "a")], ids("pool", "b"), False), ([ids("pool", "a")], ids("pool", "a"), True)])
+def test_run_compares_the_servers_that_named_themselves(monkeypatch, answered, read, passes):
+    from tests import fake_endpoint
+    server, head, turns = ollama_server(), fake_endpoint._head, itertools.cycle(answered)
+
+    def headers(named):
+        return [(source, name) for source, names in named.items() for name in names]
+    monkeypatch.setattr(fake_endpoint, "_head", lambda status, sent: head(status, [*sent, *headers(next(turns))]))
 
     async def respond(request, endpoint):
         response = await server(request, endpoint)
-        response.headers["X-Backend-Id"] = "b"
+        response.headers.update(headers(read))
         return response
-
-    def answered_by_a(self, target, record):
-        record.backend_id = "a"
-        return observe(self, target, record)
-    monkeypatch.setattr(_Run, "_observe_placement", answered_by_a)
     report, _, _ = run(monkeypatch, respond)
-    assert_unverified(row(report), "replicas_unresolved", REPLICAS)
+    if passes:
+        assert row(report).status == "pass"
+    else:
+        assert_unverified(row(report), "replicas_unresolved", REPLICAS)
+    assert "_named" not in report.model_dump_json()
+
+
+@RUN
+@pytest.mark.parametrize(("opening", "passes"), [("other-model", False), ("fake-model:latest", True)])
+def test_model_named_only_by_an_early_chunk_still_counts(monkeypatch, opening, passes):
+    report, _, _ = run(monkeypatch, ollama_server(),
+                       endpoint_kwargs={"initial_completion_metadata": {"model": opening}})
+    assert {r.observed_model for r in report.requests if r.stream} == {"fake-model"}
+    if passes:
+        assert row(report).status == "pass"
+    else:
+        assert_unverified(row(report), "identity_mismatch",
+                          "responses named a different model than the one whose placement was read.")
 
 
 @RUN

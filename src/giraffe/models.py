@@ -2650,6 +2650,9 @@ class RequestRecord(PersistedModel):
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
+    # In-memory only: every model and server name the reply carried, unredacted and keyed by where it was
+    # named; ``observed_model`` and ``backend_id`` keep one each.
+    _named: dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _prefill_build_invalid: bool = PrivateAttr(default=False)
     _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)

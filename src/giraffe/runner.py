@@ -423,6 +423,7 @@ class _Run:
             self.quotas = {t.name: base + (i < extra) for i, t in enumerate(config.targets)}
         self.preparation_residency = {}
         self.placement_tasks: dict[str, asyncio.Task | None] = {}
+        self.placement_named: dict[str, dict[str, set[str]]] = {}
         self.unfinished = defaultdict(set)
         self.session_stop_codes: dict[str, str] = {}
         self.observations = {t.name: {
@@ -865,7 +866,9 @@ class _Run:
             return
         from .deployment import model_placement
         self.placement_tasks[target.name] = asyncio.create_task(
-            model_placement(target, self.config, deadline=self.deadline, stop=self.stop))
+            model_placement(target, self.config, deadline=self.deadline, stop=self.stop,
+                            **({"named": self.placement_named.setdefault(target.name, {})}
+                               if target.deployment.expected_placement else {})))
 
     async def request(self, target, client, spec, event=None, on_start=None, timeout_override=None,
                       *, slot_reserved=False, budget_reserved=False, deadline_override=None,
@@ -2490,7 +2493,8 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     apply_interruptions(run, checks, target_abort_reasons)
     if any(target.deployment.expected_placement for target in config.targets):
         from .placement_check import evaluate_placement
-        checks.extend(evaluate_placement(config, target, run.observations[target.name], run.records)
+        checks.extend(evaluate_placement(config, target, run.observations[target.name], run.records,
+                                         run.placement_named.get(target.name, {}))
                       for target in config.targets if target.deployment.expected_placement)
     gateway_conditions = []
     for check in checks:

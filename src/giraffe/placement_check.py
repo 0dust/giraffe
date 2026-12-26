@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from itertools import combinations
 
 from . import reason_codes as rc, states
-from .deployment import _same_ollama_model, sanitize, unknown_placement
+from .deployment import SERVER_ID_HEADERS, _same_ollama_model, sanitize, unknown_placement
 from .models import CheckResult
 from .summary_text import _placement_time, placement_memory, placement_text, titled
 
@@ -36,23 +37,33 @@ def _collected_after(fact: dict, record: dict) -> bool:
         return False
 
 
-def _several_servers(config, target, record, records) -> bool:
-    backends = {sanitize(r.backend_id) for r in records if r.target == target.name and r.backend_id}
-    return (target.route == "gateway" or target.gateway is not None
-            or any(other.parent == target.name for other in config.targets)
-            or len(backends | ({record["backend_id"]} if record.get("backend_id") else set())) > 1)
+def _server_ids(named: dict) -> frozenset:
+    return frozenset((source, name) for source in (*SERVER_ID_HEADERS, "backend_id") for name in named.get(source, ()))
 
 
-def _other_models(target, record, records) -> list[str]:
+def _several_servers(config, target, answers, read) -> bool:
+    if (target.route == "gateway" or target.gateway is not None
+            or any(other.parent == target.name for other in config.targets)):
+        return True
+    seen = {ids for ids in map(_server_ids, (*answers, read)) if ids}
+    sources = [source for source, _ in frozenset().union(*seen)]
+    # One server keeps one name per source, and every reply that names a server shares a name with the others.
+    return len(sources) > len(set(sources)) or any(
+        {name for _, name in one}.isdisjoint(name for _, name in other) for one, other in combinations(seen, 2))
+
+
+def _other_models(target, runtime, answers, read) -> list[str]:
     """Models named by responses that are neither the requested one nor the one whose placement was read."""
-    known = (record.get("requested_model"), record.get("model"))
-    names = {sanitize(r.observed_model) for r in records if r.target == target.name and r.observed_model}
-    return sorted(name for name in names if name not in known and not (
-        record.get("runtime") == "ollama" and _same_ollama_model(name, target.model)))
+    known = {target.model, *read.get("model", ())}
+    names = set().union(*(named.get("model", ()) for named in answers)) - known
+    return sorted(name for name in names if not (runtime == "ollama" and _same_ollama_model(name, target.model)))
 
 
-def evaluate_placement(config, target, observation: dict, records) -> CheckResult:
-    """The verdict on ``deployment.expected_placement``, from the target's one placement reading."""
+def evaluate_placement(config, target, observation: dict, records, read: dict) -> CheckResult:
+    """The verdict on ``deployment.expected_placement``, from the target's one placement reading.
+
+    ``read`` holds the model and server names behind that reading, as ``RequestRecord._named`` does for a reply.
+    """
     expected = target.deployment.expected_placement
     deployment = observation.get("deployment") or {}
     end = (observation.get("deployment_history") or [{}])[-1]
@@ -65,11 +76,12 @@ def evaluate_placement(config, target, observation: dict, records) -> CheckResul
     # The end reading names a server restarted during the run; a run out of time never takes it.
     version = (_runtime_fact(end, "runtime.version") or _runtime_fact(deployment, "runtime.version")).get("value")
 
-    others = _other_models(target, record, records)
+    answers = [r._named for r in records if r.target == target.name]
+    others = _other_models(target, record.get("runtime"), answers, read)
     cause = why = None
     if record.get("state") != "observed":
         cause, why = "not_observed", record.get("reason")
-    elif _several_servers(config, target, record, records):
+    elif _several_servers(config, target, answers, read):
         cause, why = "replicas_unresolved", ("this route can reach several servers and one reading covers only one of "
                                              "them. Test each server as its own target.")
     elif others:
@@ -104,7 +116,7 @@ def evaluate_placement(config, target, observation: dict, records) -> CheckResul
         f"Expected: {EXPECTED[expected]}",
         f"Observed: {placement_text({**record, 'source': None, 'collected_at': None})}",
         f"Model: {name}, " + (f"digest {record['digest']}" if loaded else "digest not reported"),
-        *([f"Model named in responses: {', '.join(repr(other[:256]) for other in others[:8])}"] if others else []),
+        *([f"Model named in responses: {', '.join(repr(sanitize(other)[:256]) for other in others[:8])}"] if others else []),
         *([f"Declared digest: {declared}"] if declared else []),
         *([f"Digest after the reading: {later}"] if later and later != loaded else []),
         f"Runtime: {record.get('runtime')}, " + (f"version {version}" if version else "version not reported"),

@@ -1737,9 +1737,10 @@ The result is inconclusive, never a CPU verdict, when:
 
 - Placement was not observed: any unavailable or memory-only reading described above.
 - The target can reach several servers: a gateway route, a target that another target
-  names as `parent`, or more than one backend ID across the responses and the placement
-  reading. Test each server as its own target.
-- Responses name a model that is neither the requested one nor the one whose placement was read.
+  names as `parent`, or responses and the placement reading that carry different
+  `X-Backend-Id`, `X-Replica-Id` or body `backend_id` values. Test each server as its own target.
+- A response, or any part of a stream, names a model that is neither the requested one nor the
+  one whose placement was read. Names a server does not send are not a mismatch.
 - The placement reading came from an HTTP cache (a positive `Age` header).
 - The loaded model's digest differs from a declared `deployment.model.digest`, or from the
   one the runtime reports at the end of the run. Case and a `sha256:` prefix are ignored,
