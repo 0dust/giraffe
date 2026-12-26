@@ -92,6 +92,10 @@ class _Task(NamedTuple):
     def place(self) -> tuple:
         return self[:4]
 
+    @property
+    def asked(self) -> tuple:
+        return self.fixture, self.source, self.question
+
 
 class _Attempt(NamedTuple):
     record: RequestRecord
@@ -108,8 +112,14 @@ class _Side:
     tasks: dict[_Task, dict[tuple | None, list[_Attempt]]] = field(
         default_factory=lambda: defaultdict(lambda: defaultdict(list)))
     unmatched: Counter = field(default_factory=Counter)
+    left_over: set[tuple] = field(default_factory=set)
     scorable: int = 0
     covered: bool = True
+
+    def leave(self, reason: str, question: tuple, attempts: int = 1) -> None:
+        self.unmatched[reason] += attempts
+        if attempts and question[-1] is not None:
+            self.left_over.add(question)
 
 
 def _scored(record: RequestRecord) -> bool | None:
@@ -140,19 +150,18 @@ def _collect(records: list[RequestRecord], run: SavedAnswers) -> _Side:
         if not run.revisions or (question is None and constraints is None):
             side.unmatched["missing_identity"] += 1
             continue
-        position = None
+        source, position = record.workload.get("request_source", "builtin"), None
         tool_turns = "tools" in record.check_ids and record.workload.get("selection") == "conversation"
         if None not in (question, constraints) and not tool_turns:
             position = answer_position(record, run.phases)
         if position is None:
-            side.unmatched["unidentified"] += 1
+            side.leave("unidentified", (record.fixture_id, source, question))
             continue
         evidence = record.evaluation
         grading = (evidence.scorer, run.revisions.get(evidence.scorer, 1),
                    None if evidence.must_not_contain is None else run.revisions.get("none", 1),
                    run.judging if evidence.scorer == "judge" else None)
-        task = _Task(record.workload.get("request_source", "builtin"), logical_scope(record), record.fixture_id,
-                     position.role, question, constraints, grading)
+        task = _Task(source, logical_scope(record), record.fixture_id, position.role, question, constraints, grading)
         side.tasks[task][position.trial].append(_Attempt(record, position))
     return side
 
@@ -245,12 +254,10 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
         return None
     old_unique, new_unique = _unique_tasks(before.tasks), _unique_tasks(after.tasks)
     questions: dict[tuple, list] = defaultdict(list)
-    partial = set()
     attempts = Counter()
     # A run that lost requests cannot show how many interchangeable repeats it made.
     complete = baseline_run.complete and current_run.complete
     for task in before.tasks.keys() | after.tasks.keys():
-        question = (task.fixture, task.source, task.question)
         old_trials, new_trials = before.tasks.get(task, {}), after.tasks.get(task, {})
         counterpart: dict[tuple | None, list[_Attempt]] = {}
         difference = "only_in_one_run"
@@ -263,25 +270,23 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
             old, new = old_trials.get(trial, []), new_trials.get(trial, [])
             pairs = _pairs(old, new, trial is not None) if old and new and (complete or trial is not None) else None
             if pairs is None:
-                if old and new:
-                    partial.add(question)
                 reason = ("repeated_unpaired" if old and new else
                           difference if trial in counterpart else "only_in_one_run")
-                before.unmatched[reason] += len(old)
-                after.unmatched[reason] += len(new)
+                before.leave(reason, task.asked, len(old))
+                after.leave(reason, task.asked, len(new))
                 continue
-            before.unmatched["extra_repeats"] += len(old) - len(pairs)
-            after.unmatched["extra_repeats"] += len(new) - len(pairs)
+            before.leave("extra_repeats", task.asked, len(old) - len(pairs))
+            after.leave("extra_repeats", task.asked, len(new) - len(pairs))
             for previous, latest in pairs:
                 if _judges_differ(previous, latest):
-                    before.unmatched["grading_changed"] += 1
-                    after.unmatched["grading_changed"] += 1
-                    partial.add(question)
+                    before.leave("grading_changed", task.asked)
+                    after.leave("grading_changed", task.asked)
                     continue
                 change = _change(previous, latest)
                 attempts.update(("paired", change))
-                questions[question].append((previous, latest, change, max(len(old), len(new)) > 1))
+                questions[task.asked].append((previous, latest, change, max(len(old), len(new)) > 1))
 
+    partial = before.left_over & after.left_over
     counts = Counter()
     changes: dict[str, list[dict[str, Any]]] = {direction: [] for direction in CHANGED}
     for question in sorted(questions.keys() | partial):

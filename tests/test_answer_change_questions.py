@@ -314,3 +314,4 @@ async def test_tool_conversation_turns_are_never_paired(tmp_path):
     turns = sum(row.workload.get("selection") == "conversation" for row in current.requests)
     changes = changes_between(current, baseline)
     assert turns and reasons(changes) == {"unidentified": (turns, turns)}
+    assert changes["counts"]["not_fully_compared"] and not changes["counts"]["unchanged"]

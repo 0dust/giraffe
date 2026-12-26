@@ -125,6 +125,26 @@ def test_attempts_pair_only_at_shared_positions(tmp_path, monkeypatch, key, base
     assert not any(attempt.get("representative") for attempt in changed_attempts(changes))
 
 
+@pytest.mark.parametrize("gap, duration, wrong_from, counts, left_over", [
+    (.5, 1, 500, {"correct_to_incorrect": 1}, (0, 0)),
+    (.6, 1, 500, {"not_fully_compared": 1}, (2, 2)),
+    (.5, 2, 1000, {"unchanged": 1}, (0, 4)),
+])
+def test_a_question_left_over_in_both_runs_is_not_unchanged(
+        tmp_path, monkeypatch, gap, duration, wrong_from, counts, left_over):
+    settings = bursts(gap)
+    settings["load_test"]["schedule"]["duration_seconds"] = duration
+    baseline = run_virtual(monkeypatch, saved_run(tmp_path / "baseline", bursts(.5)))
+    current = run_virtual(monkeypatch, saved_run(tmp_path / "current", settings))
+    wrong = {row.id for row in by_offer(current).values() if row.scheduled_offset_ms >= wrong_from}
+    assert wrong
+    current.requests = [row.model_copy(update={"score": False}) if row.id in wrong else row
+                        for row in current.requests]
+    changes = changes_between(current, baseline)
+    assert {key: value for key, value in changes["counts"].items() if value} == counts
+    assert unmatched(changes) == left_over
+
+
 def test_warmup_does_not_shift_measured_offers(tmp_path, monkeypatch):
     settings = multi_user("arrivals", warmup_seconds=.2, arrivals={"requests_per_second": 5})
     baseline = run_virtual(monkeypatch, saved_run(tmp_path / "baseline", settings, first_token_delay=.032))

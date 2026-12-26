@@ -265,8 +265,7 @@ def test_judged_answers_pair_only_under_the_same_judging_rules(options, judged):
                               judged_report("baseline", True, observed="served-a"))
     assert questions(changes) == (1 + (judged == "lost"), 0, 0, 0, judged == "unscored")
     assert reasons(changes) == ({"grading_changed": (1, 1)} if judged == "withheld" else {})
-    # Another configured judge is another task. The same judge served by another model leaves a gap.
-    assert changes["counts"]["not_fully_compared"] == (options == {"observed": "served-b"})
+    assert changes["counts"]["not_fully_compared"] == (judged == "withheld")
 
 
 def test_judging_rules_include_the_credential_that_was_sent(tmp_path, monkeypatch):
