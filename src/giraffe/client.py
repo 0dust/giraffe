@@ -495,9 +495,10 @@ def _rejected_evidence_field(body: bytes) -> str | None:
                     return field
     message = error.get("message") if isinstance(error, dict) else error
     if isinstance(message, str) and any(word in message.lower() for word in ("not support", "unsupported", "unknown field")):
-        for field in sorted(allowed):
-            if re.search(r"\b" + field + r"\b", message):
-                return field
+        named = [field for field in sorted(allowed) if re.search(r"\b" + field + r"\b", message)]
+        # Text naming both options does not say which one was refused.
+        if named and ("stream_options" not in named or len(named) == 1):
+            return named[0]
     return None
 
 
@@ -668,7 +669,8 @@ class LLMClient:
         self._stream_drains: set[asyncio.Task[None]] = set()
         self.on_response = None
         self.on_sent: Callable[[], None] | None = None
-        self._evidence_fields = {"logprobs", "stream_options"}
+        # Usage feeds more metrics than token boundaries, so it is tried alone first.
+        self._evidence_candidates = [{"logprobs", "stream_options"}, {"stream_options"}, {"logprobs"}]
         self._evidence_probe_attempts = 0
         self._evidence_probe_finished = False
         self.token_evidence = {"status": states.TOKEN_EVIDENCE_NOT_PROBED,
@@ -678,16 +680,17 @@ class LLMClient:
     def token_evidence_probe(self) -> RequestSpec | None:
         """Return bounded setup traffic; callers account for it outside timed workloads.
 
-        Only an explicit optional-field rejection permits another setup probe.
+        Only a refused probe (HTTP 400 or 422) permits another, with a different option set.
         Measured requests are never retried or used to discover compatibility.
         """
         if (self._evidence_probe_finished or self._evidence_probe_attempts >= MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS
                 or not self.config.stream):
             return None
+        fields = self._evidence_candidates[0]
         options = {}
-        if "logprobs" in self._evidence_fields:
+        if "logprobs" in fields:
             options.update(logprobs=True, top_logprobs=0)
-        if "stream_options" in self._evidence_fields:
+        if "stream_options" in fields:
             options["stream_options"] = {"include_usage": True}
         # A single token can be a hidden reasoning delimiter. Give the bounded
         # probe room to observe visible output, without waiting for a full answer.
@@ -695,22 +698,32 @@ class LLMClient:
             check_ids=[], messages=probe_messages("performance-evidence"), max_tokens=16,
             request_timeout_seconds=self.config.request_timeout_seconds, options=options,
             workload={"performance_evidence_probe": True, "role": "setup", "phase": "preparation",
-                      "evidence_fields": sorted(self._evidence_fields)})
+                      "evidence_fields": sorted(fields)})
 
     def observe_token_evidence_probe(self, record: RequestRecord) -> dict:
         previous = self.token_evidence["status"]
-        rejected = record.workload.get("rejected_evidence_field")
-        if rejected in {"logprobs", "top_logprobs", "stream_options"}:
+        tried = self._evidence_candidates.pop(0)
+        if record.http_status in {400, 422}:
+            rejected = record.workload.get("rejected_evidence_field")
             field = "logprobs" if rejected == "top_logprobs" else rejected
-            self._evidence_fields.discard(field)
-            self.token_evidence["logprobs" if field == "logprobs" else "usage"] = states.TOKEN_EVIDENCE_REJECTED
-            self.token_evidence.update(status=states.TOKEN_EVIDENCE_PROBING,
-                reason=f"Endpoint rejected {rejected} (HTTP {record.http_status}).")
-            self._evidence_probe_finished = (not self._evidence_fields
-                                            or self._evidence_probe_attempts >= MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS)
+            if field in tried:
+                self._evidence_candidates = [fields for fields in self._evidence_candidates if field not in fields]
+                self.token_evidence["logprobs" if field == "logprobs" else "usage"] = states.TOKEN_EVIDENCE_REJECTED
+                reason = f"Endpoint rejected {rejected} (HTTP {record.http_status})."
+            else:
+                reason = f"Endpoint refused a probe with {' and '.join(sorted(tried))} (HTTP {record.http_status})."
+            if previous == states.TOKEN_EVIDENCE_PROBING:
+                reason = f"{self.token_evidence['reason']} {reason}"
+            self.token_evidence.update(status=states.TOKEN_EVIDENCE_PROBING, reason=reason)
+            self._evidence_probe_finished = not self._evidence_candidates
         else:
             self._evidence_probe_finished = True
             completed = record.http_status == 200 and record.stream_terminated
+            if completed:
+                # An option is left out only after a refusal, so completing without it pins the refusal on it.
+                for key, field in (("logprobs", "logprobs"), ("usage", "stream_options")):
+                    if field not in tried:
+                        self.token_evidence[key] = states.TOKEN_EVIDENCE_REJECTED
             returned_tokens = any(event.get("token_count") is not None for event in record.output_events)
             returned_usage = record.input_tokens is not None and record.completion_tokens is not None
             for key, available in (("logprobs", returned_tokens), ("usage", returned_usage)):

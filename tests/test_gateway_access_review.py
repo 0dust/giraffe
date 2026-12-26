@@ -308,7 +308,7 @@ def test_access_plan_attribution_limit_covers_target_scoped_compatibility(
                   and payload["messages"] == [{"role": "user", "content": "Reply with 1."}]):
                 compatibility[request.url.host] += 1
                 if compatibility[request.url.host] <= 2:
-                    return httpx.Response(400, json={"error": {"param": "logprobs"}})
+                    return httpx.Response(400, json={"error": {"message": "invalid request"}})
             elif request.headers.get("authorization") == "Bearer deny-secret":
                 return httpx.Response(401, json={"error": {"type": "token_not_found_in_db"}})
             if payload["stream"]:

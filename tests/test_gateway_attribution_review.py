@@ -124,8 +124,8 @@ def streamed_gateway(monkeypatch, *, rejected_attempts=0, reject_marked_logprobs
               and body["messages"] == [{"role": "user", "content": "Reply with 1."}]):
             compatibility_attempts += 1
             if compatibility_attempts <= rejected_attempts:
-                # A gateway can repeatedly reject a known parameter after its first rejection.
-                return httpx.Response(400, json={"error": {"param": "logprobs"}})
+                # A gateway can refuse several probes without naming a parameter.
+                return httpx.Response(400, json={"error": {"message": "invalid request"}})
         tail = ("data: " + json.dumps({"choices": [{"delta": post_finish_delta}]}) + "\n\n"
                 if post_finish_delta is not None else "")
         return httpx.Response(200, text=(
