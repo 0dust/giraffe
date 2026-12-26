@@ -610,6 +610,164 @@ def test_all_unfinished_default_verdicts_offer_a_remedy(monkeypatch, client):
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize(("outcome", "status", "load_count"), [
+    ("pass", "pass", 4),
+    ("fail", "fail", 4),
+    ("stop", "inconclusive", 1),
+])
+def test_mixed_serving_and_load_keeps_reasons_and_evidence_on_disk(monkeypatch, client, tmp_path, outcome, status, load_count):
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+
+    async def scenario():
+        stop = asyncio.Event()
+        if outcome == "stop":
+            original = client.execute
+
+            async def stop_on_load(self, spec, **kwargs):
+                if spec.load_point and not spec.scenario.startswith("load_calibration_"):
+                    stop.set()
+                return await original(self, spec, **kwargs)
+
+            monkeypatch.setattr(client, "execute", stop_on_load)
+        criteria = {"max_completion_ms": 1} if outcome == "fail" else None
+        configured = load_config(checks=["serving", "load"], criteria=criteria)
+        report = await runner.run_suite(configured, stop_event=stop)
+        serving = check(report, "serving")
+        result = check(report, "load")
+
+        load_scenario = "load_primary_combinations_short_short_constant_r40"
+        planned_scenarios = ["initial", "warm", "warm", *([load_scenario] * load_count)]
+        assert client.scenarios == [("service", name) for name in planned_scenarios]
+        assert [record.scenario for record in report.requests] == planned_scenarios
+        assert [record.check_ids for record in report.requests] == [["serving"]] * 3 + [["load"]] * load_count
+        assert serving.evidence_ids == [record.id for record in report.requests[:3]]
+        assert result.evidence_ids == [record.id for record in report.requests[3:]]
+        assert serving.status == "pass" and serving.reasons == []
+        assert result.status == status
+        if outcome == "stop":
+            assert report.requests[-1].status == "cancelled"
+            assert_reasons(result, "run_stopped_by_user", sentence="Stopped by you after 4 of 7 planned requests.",
+                           sent=4, planned=7)
+        elif outcome == "fail":
+            assert_reasons(result, "timing_limit_exceeded", sentence="response timing limit exceeded.")
+        else:
+            assert result.reasons == []
+
+        path = write_report(report, tmp_path)
+        saved = load_report(path)
+        assert [record.id for record in saved.requests] == [record.id for record in report.requests]
+        raw_checks = {row["id"]: row for row in json.loads(path.read_bytes())["checks"]}
+        for before in (serving, result):
+            after = check(saved, before.id)
+            assert (after.status, after.reasons, after.evidence_ids) == (before.status, before.reasons, before.evidence_ids)
+            if before.status == "pass":
+                assert "reasons" not in raw_checks[before.id]
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("stop_peer", [False, True], ids=["healthy-peer", "user-stops-peer"])
+def test_load_keeps_a_targets_watchdog_stop_separate_from_its_peer(monkeypatch, client, tmp_path, stop_peer):
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+
+    async def scenario():
+        stop = asyncio.Event()
+
+        class WatchdogClient(client):
+            async def execute(self, spec, **kwargs):
+                if self.target.name == "local":
+                    # Two separate connection failures cross both watchdog limits.
+                    await asyncio.sleep(.084)
+                    return RequestRecord(id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
+                        scenario=spec.scenario, check_ids=spec.check_ids, started_at="now", status="failed",
+                        valid=False, error="connect error", error_code=rc.REQUEST_FAILED, exception_class="ConnectError")
+                record = await super().execute(spec, **kwargs)
+                if stop_peer:
+                    stop.set()
+                return record
+
+        monkeypatch.setattr(runner, "LLMClient", WatchdogClient)
+        configured = load_config(
+            targets=[Target(name=name, model="model", url="http://localhost:1234") for name in ("local", "peer")],
+            rate=10, duration=1, criteria={"max_error_percent": 100},
+            unresponsive_for_seconds=.1, unresponsive_after_failures=2, stop_after_errors=50, overlap_models=False,
+        )
+        configured.load_test.workloads.combinations.selected = ["short_short", "long_short", "medium_short"]
+        report = await runner.run_suite(configured, stop_event=stop)
+        local, peer = (check(report, "load", name) for name in ("local", "peer"))
+        assert local.status == "inconclusive"
+        target_aborts = report.observations["target_abort_reasons"]
+        assert list(target_aborts) == ["local"]
+        assert "after 2 consecutive failed requests" in target_aborts["local"]
+        assert [record.status for record in report.requests if record.target == "local"] == ["failed"] * 2
+        assert [record.status for record in report.requests if record.target == "peer"] == ["completed"] * (1 if stop_peer else 30)
+
+        endpoint_stop = local.reasons[-1]
+        assert endpoint_stop.code == "endpoint_unresponsive"
+        assert endpoint_stop.params["consecutive_failures"] == 2 and endpoint_stop.params["silence_seconds"] >= .1
+        if stop_peer:
+            assert_reasons(local, "run_stopped_by_user", sentence="Stopped by you after 3 of 60 planned requests.",
+                           sent=3, planned=60)
+            assert local.reasons[1:] == [rc.reason("run_stopped_by_user"), endpoint_stop]
+            assert peer.status == "inconclusive"
+            assert_reasons(peer, "run_stopped_by_user", sentence="unfinished: stopped by you.")
+            assert peer.reasons == [rc.reason("run_stopped_by_user")]
+        else:
+            assert_reasons(local, "endpoint_unavailable", sentence="no checks could run", error_classes=["ConnectError"])
+            assert local.reasons[1:] == [endpoint_stop]
+            assert peer.status == "pass" and peer.reasons == []
+
+        saved = load_report(write_report(report, tmp_path))
+        for result in (local, peer):
+            assert check(saved, "load", result.target).reasons == result.reasons
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("name", ["local", "budget-gpu", "deadline", "duration-test"])
+@pytest.mark.parametrize("stop", ["endpoint", "request_budget", "duration"])
+def test_load_stop_cause_does_not_depend_on_the_target_name(monkeypatch, client, name, stop):
+    class StoppingClient(client):
+        sent = 0
+
+        async def execute(self, spec, **kwargs):
+            type(self).sent += 1
+            if stop != "endpoint" or self.sent == 1:
+                return await super().execute(spec, **kwargs)
+            await asyncio.sleep(.084)
+            return RequestRecord(id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
+                scenario=spec.scenario, check_ids=spec.check_ids, started_at="now", status="failed",
+                valid=False, error="connect error", error_code=rc.REQUEST_FAILED, exception_class="ConnectError")
+
+    monkeypatch.setattr(runner, "LLMClient", StoppingClient)
+    limits = {"endpoint": {"max_requests": 100, "max_duration_seconds": 5}, "request_budget": {"max_requests": 3},
+              "duration": {"max_requests": None, "max_duration_seconds": .5}}[stop]
+    configured = load_config(
+        targets=[Target(name=name, model="model", url="http://localhost:1234")], duration=1,
+        criteria={"max_error_percent": 100}, unresponsive_for_seconds=.1, unresponsive_after_failures=2,
+        stop_after_errors=50, **limits)
+    # Maintained concurrency records the endpoint's abort text, which names the target.
+    configured.load_test.patterns.constant.enabled = False
+    configured.load_test.patterns.concurrent.enabled = True
+    configured.load_test.patterns.concurrent.levels = [1]
+    report = run_virtual(monkeypatch, runner.run_suite(configured))
+    result = check(report, "load", name)
+    point = load_point(report, name)
+    assert result.status == "inconclusive" and len(result.reasons) == 1
+    if stop == "endpoint":
+        assert name in point["window_reason"]
+        assert point["reason_code"] == "run_stopped"
+        assert_reasons(result, "endpoint_unresponsive", sentence="run stopped before sufficient evidence was collected")
+    elif stop == "request_budget":
+        assert point["reason_code"] == "budget_limited"
+        assert_reasons(result, "budget_limited", sentence="request budget reached")
+    else:
+        assert point["reason_code"] == "time_limited"
+        assert_reasons(result, "time_limited", sentence="run deadline reached")
+
+
 def test_load_minimum_valid_gate_preserves_duration_window(monkeypatch, client):
     async def scenario():
         report = await runner.run_suite(load_config(criteria={"min_valid_responses": 5}))
@@ -3248,6 +3406,9 @@ def test_rare_case_missing_loaded_evidence_blocks_full_pack_claim(monkeypatch, s
         assert group["case_coverage"]["beta"] == 0
         assert check(report, "load").status == "inconclusive"
         assert check(report, "load").metrics["highest_accepted"] == []
+        if scorer == "exact":
+            assert_reasons(check(report, "load"), "missing_case_coverage",
+                           sentence="unfinished: saved questions lack scored responses.", count=1)
 
     run_virtual(monkeypatch, scenario())
 

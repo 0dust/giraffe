@@ -49,8 +49,18 @@ def load_check(monkeypatch, *, combinations=True, mixed=True, interference="shor
                 comparison.get("slowdown"), config.load_test.workloads.interference.max_slowdown,
             )
             point["interference"] = comparison
-    run.observations[config.targets[0].name]["load_test"] = {"points": points}
-    monkeypatch.setattr(load_test, "assess_point", lambda *args: None)
+    target = config.targets[0]
+    run.observations[target.name]["load_test"] = {"points": points, "context_windows": {target.name: 4096}}
+
+    def assessed_reason_params(_run, _target, settings, point, _rows):
+        if point["reason_code"] == "comparison":
+            return {"causes": ["interference_not_exercised"]}
+        if point["reason_code"] == "interference_slowdown":
+            return {"slowdown": point["interference"]["slowdown"],
+                    "max_slowdown": settings.workloads.interference.max_slowdown}
+        return {}
+
+    monkeypatch.setattr(load_test, "_assess_point", assessed_reason_params)
     monkeypatch.setattr(load_test, "publish_point", lambda *args: None)
     return load_test.result(run, config.targets[0])
 
