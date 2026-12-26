@@ -1,0 +1,53 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "return-window",
+      "messages": [
+        {
+          "role": "user",
+          "content": "The returns policy accepts unopened items within 30 days of delivery. How many days is the return window? Reply with the number only."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "30",
+      "max_tokens": 16,
+      "options": {"temperature": 0}
+    },
+    {
+      "fixture_id": "order-status",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Order A-104 has shipped. Return a JSON object with only the keys order_id and status. Use lowercase for the status."
+        }
+      ],
+      "scorer": "json",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "order_id": {"type": "string"},
+          "status": {"type": "string"}
+        },
+        "required": ["order_id", "status"],
+        "additionalProperties": false
+      },
+      "expected": {"order_id": "A-104", "status": "shipped"},
+      "max_tokens": 64,
+      "options": {"temperature": 0}
+    },
+    {
+      "fixture_id": "shipment-template",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy this shipment update exactly, without quotes or any introduction: Your order has shipped. You can track the shipment from your orders page. You can return unopened items within 30 days of delivery."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "Your order has shipped. You can track the shipment from your orders page. You can return unopened items within 30 days of delivery.",
+      "max_tokens": 64,
+      "options": {"temperature": 0}
+    }
+  ]
+}

@@ -106,7 +106,7 @@ detail(value);
 assert.match($('#failing-requests').textContent,/GPU 7: XID changed during observation \(value 79.0\)/);
 runViewState.selectedCheck='test:gpu';renderDetail();
 const gpuDetails=$('.check-detail');
-assert.match(gpuDetails.textContent,/DCGM_FI_DEV_XID_ERRORS/);
+assert.match(gpuDetails.textContent,/DCGM_FI_DEV_XID_ERROR/);
 assert.match(gpuDetails.textContent,/79/);
 chooseReportTab('performance');
 const server=$('#performance-server');
@@ -114,4 +114,44 @@ const errors=server.querySelectorAll('tr').find(row=>row.textContent.startsWith(
 assert(errors);assert.match(errors.textContent,/79 code/);
 assert.match(server.textContent,/Speculative decoding acceptance rate/);
 assert(!$('#report-performance').hidden);
+''', dom=True)
+
+
+@pytest.mark.realtime(reason="renders the GPU check in a Node subprocess")
+def test_gpu_snapshot_rows_keep_raw_units_device_labels_and_clock_limitations():
+    run_render_checks(r''';
+const snapshots=[
+ {phase:'start',samples:[
+  {name:'DCGM_FI_DEV_GPU_UTIL_RATIO',value:.42,unit:'ratio',labels:{UUID:'GPU-7',gpu:'7'}},
+  {name:'DCGM_FI_DEV_FB_USED_BYTES',value:1048576,unit:'bytes',stale:true},
+  {name:'DCGM_FI_DEV_GPU_TEMP_CELSIUS',value:9223372036854775794,unit:'celsius',invalid_value:true,age_seconds:1},
+  {name:'DCGM_FI_DEV_XID_ERROR',value:0,unit:'code'}
+ ]},
+ {phase:'end',unavailable:['memory','utilization'],gpu_clock_counts:[
+  {name:'DCGM_EXP_CLOCK_EVENTS_COUNT',value:0,labels:{gpu:'7',window_size_in_ms:'300000'}},
+  {name:'DCGM_EXP_CLOCK_EVENTS_COUNT',value:2,stale:true,
+   labels:{gpu:'7',clock_event:'hw_thermal',window_size_in_ms:'300000'}},
+  {name:'DCGM_EXP_CLOCK_EVENTS_COUNT',value:9223372036854775794,invalid_value:true,stale:true,
+   labels:{gpu:'7',clock_event:'hw_slowdown',window_size_in_ms:'300000'}},
+  {name:'DCGM_EXP_CLOCK_EVENTS_COUNT',value:0,
+   labels:{gpu:'7',clock_event:'hw_power_brake',window_size_in_ms:'300000'}}
+ ]}
+];
+detail(report([check('gpu','inconclusive',{summary:'The final GPU scrape has no fresh measurements.',
+ metrics:{snapshots,completed:1,attempted:2}})]));
+runViewState.selectedCheck='local:gpu';renderDetail();
+const [start,end]=$('.check-detail').querySelectorAll('.metric-table');
+assert.match(start.textContent,/UUID=GPU-7 · gpu=7/);
+assert.match(start.textContent,/0\.42 ratioScrape only/);
+assert.match(start.textContent,/1048576 bytesStale/);
+assert.match(start.textContent,/DCGM_FI_DEV_GPU_TEMP_CELSIUSUnavailable1 s old/);
+assert.match(start.textContent,/DCGM_FI_DEV_XID_ERROR0 codeScrape only/);
+assert.doesNotMatch(start.textContent,/922337/);
+assert.match(end.textContent,/Unavailable: Memory, Utilization/);
+assert.match(end.textContent,/Count unavailableExporter placeholder/);
+assert.match(end.textContent,/2 samplesStale · Rolling count over 300 s/);
+assert.match(end.textContent,/window_size_in_ms=300000Count unavailableStale · Rolling count over 300 s/);
+assert.match(end.textContent,/window_size_in_ms=3000000 samplesRolling count over 300 s/);
+assert.doesNotMatch(end.textContent,/922337/);
+assert.match($('.metrics-grid').textContent,/Telemetry snapshots1 \/ 2/);
 ''', dom=True)

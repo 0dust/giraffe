@@ -385,3 +385,23 @@ assert.equal(state.detail.id,'previous/run');assert.equal(opened[0],'bad/id');
 assert.equal(runViewState.reportView.tab,'results');
 `);
 """)
+
+
+def test_history_key_changes_only_when_must_not_contain_is_set():
+    from giraffe.correctness_history import fixture_keys
+
+    # Keys computed on origin/main before must_not_contain existed.
+    assert fixture_keys(config())["pack:question"]["key"] == (
+        "d7954ae6b6b5f706e6702714870cebcd6ae52c905499fb1a5517a9ef49deae5b")
+    assert fixture_keys(config(builtin=True))["correctness.arithmetic.v1"]["key"] == (
+        "8b7f363cc8ac37da591ebefbffe2af3dfc78b7cf069f8282eb17c17f22975b80")
+    values = config().model_dump(mode="json")
+    values["request_pack"]["cases"][0]["must_not_contain"] = ["PWNED"]
+    forbidding = RunConfig.model_validate(values)
+    assert fixture_keys(forbidding)["pack:question"]["key"] != fixture_keys(config())["pack:question"]["key"]
+    values["request_pack"]["cases"][0].update(scorer="none", expected=None)
+    del values["request_pack"]["cases"][0]["expected"]
+    only = fixture_keys(RunConfig.model_validate(values))
+    assert set(only) == {"pack:question"} and only["pack:question"]["scorer"] == "none"
+    del values["request_pack"]["cases"][0]["must_not_contain"]
+    assert fixture_keys(RunConfig.model_validate(values)) == {}

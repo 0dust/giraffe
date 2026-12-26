@@ -89,8 +89,10 @@ def _assets() -> tuple[str, str, str]:
 
 @lru_cache(maxsize=1)
 def _renderer_version() -> str:
-    """Identify the static content actually embedded in a cached standalone report."""
-    digest = hashlib.sha256()
+    """Identify the UI assets and derived measurements embedded in a cached report."""
+    from giraffe.performance import PERFORMANCE_SCHEMA
+
+    digest = hashlib.sha256(f"performance:{PERFORMANCE_SCHEMA}\0".encode("ascii"))
     for asset in _assets():
         digest.update(asset.encode("utf-8"))
         digest.update(b"\0")

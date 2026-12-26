@@ -123,6 +123,164 @@ def test_export_of_a_failing_load_run(runs):
 await fire('click',$('#tab-results'));
 assert.equal($('#main h1').textContent,'Load test failed');
 assert($$('.finding-check.fail').length>=1);
+// Each Load test workload under its own heading, with the saved verdict, finding and key results (#235).
+const load=report.checks.find(c=>c.id==='load'),workloads=load.metrics.workloads;
+assert(workloads.length>=1);
+await fire('click',$('.finding-check.fail [data-check]'));
+const sections=$$('section.load-workload');
+assert.deepEqual(sections.map(node=>node.getAttribute('data-load-workload')),workloads.map(w=>w.id));
+for(const [index,section] of sections.entries()){
+  const entry=workloads[index];
+  assert.equal(section.querySelector('h3').textContent,entry.title);
+  assert.equal(section.querySelector('.load-workload-head .status').getAttribute('data-state'),entry.status);
+  assert.equal(section.querySelector('.load-workload-head > p').textContent,entry.reason);
+  assert.equal(section.querySelectorAll('.highest-accepted').length,entry.key_results.length);
+  assert.equal(section.querySelectorAll('[data-load-point]').length,load.metrics.points.filter(p=>p.type===entry.id).length);
+}
+''')
+
+
+@pytest.mark.realtime(reason="mounts the saved report in a Node subprocess")
+def test_saved_load_workload_headings_keep_their_own_counts_and_drain(monkeypatch, tmp_path, local_tokenizer):
+    from giraffe import runner
+    from giraffe.models import RunConfig
+    from giraffe.reporting import write_report
+    from tests.test_load_test_phase_a import values
+    from tests.test_runner import FakeClient
+    from tests.virtual_clock import run_virtual
+
+    class StagedClient(FakeClient):
+        delay = .125
+        scenarios = []
+        closed = []
+
+        async def execute(self, spec, **kwargs):
+            record = await super().execute(spec, **kwargs)
+            extra = {"combinations": .25, "mixed": .5}.get((spec.load_point or {}).get("type"), 0)
+            if extra:
+                await asyncio.sleep(extra)
+                record.elapsed_ms += extra * 1000
+                record.stream_end_ms = record.elapsed_ms
+            return record
+
+    data = values()
+    data["checks"] = ["serving", "load"]
+    settings = data["load_test"]
+    settings["workloads"]["mixed"] = {"enabled": True, "selected": ["short_short", "long_short"]}
+    settings["patterns"]["poisson"] = {"seed": 1}
+    settings["pass_criteria"]["max_completion_ms"] = 500
+    monkeypatch.setattr(runner, "LLMClient", StagedClient)
+    directory = tmp_path / "load-stages"
+    report = run_virtual(monkeypatch, runner.run_suite(RunConfig.model_validate(data)))
+    write_report(report, directory)
+
+    saved = load_report(directory)
+    load = next(check for check in saved.checks if check.id == "load")
+    serving = next(check for check in saved.checks if check.id == "serving")
+    assert serving.status == "pass" and serving.evidence_ids
+    assert load.status == "fail"
+    combinations, mixed = load.metrics["workloads"]
+    assert (combinations["id"], combinations["status"], combinations["reason"]) == (
+        "combinations", "pass", "1 of 1 load conditions passed.",
+    )
+    assert (mixed["id"], mixed["status"], mixed["reason"]) == (
+        "mixed", "fail", "1 of 1 load conditions fail: response timing limit exceeded.",
+    )
+    first, second = load.metrics["points"]
+    assert [point["id"] for point in (first, second)] == [
+        "load_primary_combinations_short_short_concurrent_c1",
+        "load_primary_mixed_mixed_concurrent_c1",
+    ]
+    cohorts = {}
+    for point, completed, drain, group_counts in (
+        (first, 3, .125, {"short_short": (3, 1)}),
+        (second, 2, .25, {"short_short": (1, 0), "long_short": (1, 1)}),
+    ):
+        records = [record for record in saved.requests if (record.load_point or {}).get("point_id") == point["id"]]
+        assert len(records) == completed
+        assert point["request_ids"] == [record.id for record in records]
+        assert set(point["request_ids"]).isdisjoint(serving.evidence_ids)
+        assert max(record.completed_ms for record in records) == pytest.approx(point["sending_end_ms"] + drain * 1000)
+        assert point["delivered_window_seconds"] == pytest.approx(1)
+        assert point["drain_seconds"] == pytest.approx(drain)
+        assert point["observation_seconds"] == pytest.approx(1 + drain)
+        assert {group["shape"]: (group["completed"], group["completed_during_finish"])
+                for group in point["groups"]} == group_counts
+        for group in point["groups"]:
+            assert group["throughput_window_seconds"] == pytest.approx(1 + drain)
+            assert group["completed_requests_per_second"] == pytest.approx(group["completed"] / (1 + drain))
+            ids = frozenset(record.id for record in records if record.load_point["shape"] == group["shape"])
+            assert len(ids) == group["completed"]
+            cohorts[ids] = (point, drain)
+    assert first["sending_end_ms"] + 125 <= second["sending_start_ms"] + 1e-6
+
+    detail = asyncio.run(api_detail(tmp_path, directory.name))
+    api_load = next(check for check in detail["report"]["checks"] if check["id"] == "load")
+    assert api_load["metrics"]["points"] == load.metrics["points"]
+    target, = saved.performance["targets"]
+    windows = target["windows"]
+    stages = [window for window in windows if window["kind"] == "stage"]
+    assert [window["label"] for window in stages] == ["C1", "C1", "C1"]
+    assert detail["report"]["performance"]["targets"][0]["windows"] == windows
+    assert write_report_html(directory).status == WRITTEN
+    embedded = page_payload((directory / "report.html").read_text())["performance"]
+    for stage in stages:
+        window_id = stage["id"]
+        selection = asyncio.run(api_detail(tmp_path, directory.name, window=window_id))
+        selected, = selection["targets"]
+        summary = selected["summaries"][window_id]
+        series = selected["request_series"]
+        ids = frozenset(series[index]["request_id"] for index in summary["request_row_indices"])
+        assert ids.isdisjoint(serving.evidence_ids)
+        point, drain = cohorts.pop(ids)
+        assert summary["window"] == stage
+        assert stage["stage_id"] == point["id"]
+        assert stage["request_count"] == stage["completion_count"] == len(ids)
+        assert stage["sending_end_ms"] == pytest.approx(point["sending_end_ms"])
+        assert stage["drain_s"] == pytest.approx(drain)
+        assert stage["duration_s"] == pytest.approx(1 + drain)
+        assert summary["metrics"]["request_throughput"]["value"] == pytest.approx(len(ids) / (1 + drain))
+        key = f"{selected['target']}|{window_id}"
+        assert embedded["values"][embedded["keys"][key]]["targets"][0]["summaries"][window_id] == summary
+        assert embedded["series"][selected["target"]] == series
+    assert not cohorts
+    mount(directory / "report.html", r'''
+await fire('click',$('#tab-results'));
+await fire('click',$('.finding-check [data-check="local:load"]'));
+const summaries=payload.detail.report.checks.find(check=>check.id==='load').metrics.workloads;
+const sections=$$('section.load-workload');
+assert.deepEqual(sections.map(section=>section.getAttribute('data-load-workload')),['combinations','mixed']);
+const expectations=[
+  ['Input → output combinations','load_primary_combinations_short_short_concurrent_c1','0.1','1.1',
+    [['Short input → Short output','3 / 3 / 1','2.67',1,2]]],
+  ['Mixed traffic','load_primary_mixed_mixed_concurrent_c1','0.3','1.3',
+    [['Short input → Short output','1 / 1 / 1','0.8',0,1],['Long input → Short output','1 / 1 / 1','0.8',1,0]]],
+];
+for(const [index,section] of sections.entries()){
+  const [heading,id,drain,observation,groups]=expectations[index];
+  assert.equal(section.querySelector('h3').textContent,heading);
+  assert.equal(section.querySelector('.load-workload-head .status').getAttribute('data-state'),summaries[index].status);
+  assert.equal(section.querySelector('.load-workload-head > p').textContent,summaries[index].reason);
+  const [point,...otherPoints]=section.querySelectorAll('[data-load-point]');
+  assert.equal(otherPoints.length,0);
+  assert.equal(point.getAttribute('data-load-point'),id);
+  assert(point.querySelector('p.hint').textContent.includes(
+    `Sending window: 1 seconds delivered · 1 seconds configured per window · finish: ${drain} seconds`));
+  const rows=label=>point.querySelectorAll('[aria-label]').find(table=>table.getAttribute('aria-label')===label)
+    .querySelectorAll('tbody tr');
+  const counts=rows('Load test result groups'),throughput=rows('Token coverage and throughput');
+  assert.deepEqual(counts.map(row=>[row.querySelector('th').textContent,row.querySelectorAll('td')[2].textContent]),
+    groups.map(([shape,count])=>[shape,count]));
+  assert.equal(throughput.length,groups.length);
+  for(const [i,row] of throughput.entries()){
+    const [shape,,rate,after,during]=groups[i];
+    assert.equal(row.querySelector('th').textContent,shape);
+    assert.equal(row.querySelectorAll('td')[4].textContent,rate);
+    assert(row.querySelectorAll('td')[7].textContent.startsWith(`${observation} s observation / 1 s sending`));
+    assert.match(row.querySelectorAll('td')[7].querySelector('small').textContent,
+      new RegExp(`^${after} completions after sending stops; ${during} during sending\\.`));
+  }
+}
 ''')
 
 
@@ -384,11 +542,14 @@ assert.equal(page.$('[data-copy-fallback]').textContent,'Press ⌘C / Ctrl+C to 
     assert result.returncode == 0, result.stderr[-3000:]
 
 
-async def api_detail(root: Path, identifier: str) -> dict:
+async def api_detail(root: Path, identifier: str, *, window: str | None = None) -> dict:
     app = create_app(root)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:8787") as client:
-            response = await client.get(f"/api/runs/{identifier}")
+            path = f"/api/runs/{identifier}"
+            response = await client.get(path) if window is None else await client.get(
+                f"{path}/performance", params={"window": window},
+            )
             assert response.status_code == 200
             return response.json()
 

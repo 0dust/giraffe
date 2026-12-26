@@ -9,22 +9,24 @@ from fractions import Fraction
 from functools import cached_property
 import math
 import re
+import sys
 from typing import Annotated, Any, Literal, get_args, get_origin
 from urllib.parse import SplitResult, urlsplit
 
 from typing_extensions import TypedDict
 
 from pydantic_core import PydanticCustomError
-from pydantic import BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
+from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
 
 
-from . import __version__
+from . import __version__, states
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
                    MAX_SESSION_TURNS, MAX_SESSION_TURN_CHARS, MAX_TOOL_CONFIG_BYTES, MAX_TOOL_RESULT_BYTES,
                    MAX_TOOL_CALLS, MAX_TOOL_NAME_CHARS, MAX_DEPLOYMENT_SCOPE_CHARS, MAX_PLANNED_ARRIVALS, MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
-                   MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS)
+                    MAX_FORBIDDEN_TEXTS, MAX_FORBIDDEN_TEXT_CHARS,
+                    MAX_SANITIZE_ITEMS, MAX_SANITIZE_STRING_CHARS, MAX_METRICS_LABEL_CHARS)
 
 
 Status = Literal["pass", "fail", "inconclusive", "skipped", "blocked"]
@@ -848,6 +850,23 @@ def parse_target_url(value: str) -> SplitResult:
     return parsed
 
 
+GPU_DEVICE_PATTERN = r"^(?:0|[1-9][0-9]*|GPU-[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*)$"
+
+
+class StartingGPUMemory(Model):
+    max_mib: StrictInt = Field(ge=0, le=2**53 - 1, description="Maximum total memory already used on each selected device, in MiB.")
+    devices: list[Annotated[str, Field(pattern=GPU_DEVICE_PATTERN, max_length=MAX_METRICS_LABEL_CHARS)]] = Field(
+        min_length=1, max_length=MAX_SANITIZE_ITEMS, json_schema_extra={"uniqueItems": True},
+        description="Serving GPU indices as strings or exact GPU- UUIDs from the target's metrics endpoint.")
+
+    @field_validator("devices")
+    @classmethod
+    def unique_devices(cls, devices: list[str]) -> list[str]:
+        if len(devices) != len(set(devices)):
+            raise ValueError("Select each serving GPU only once")
+        return devices
+
+
 class Target(Model):
     tokenizer: str | None = Field(default=None, min_length=1,
         description="Prompt sizing tokenizer: null or auto resolves the served model name and falls back to builtin; builtin uses tiktoken o200k_base. A model ID or local directory remains an optional CLI override. Tokenizer assets download and cache locally; no inference is used for sizing.")
@@ -865,6 +884,7 @@ class Target(Model):
     parent: str | None = None
     identity: dict[str, str] = Field(default_factory=dict)
     metrics_url: str | None = None
+    starting_gpu_memory: StartingGPUMemory | None = None
     host_metrics_url: str | None = Field(default=None, description="Optional node_exporter Prometheus-text URL for server host CPU/RAM; independent of runtime metrics credentials.")
     metrics_api_key_env: str | None = None
     metrics_headers_env: dict[str, str] = Field(default_factory=dict)
@@ -880,12 +900,14 @@ class Target(Model):
         return reject_removed_keys(value, REMOVED_TARGET_SETTINGS)
 
     @model_serializer(mode="wrap")
-    def serialize_optional_identity_settings(self, handler):
+    def serialize_optional_settings(self, handler):
         result = handler(self)
         if not self.test_identities:
             result.pop("test_identities", None)
         if self.gateway is None:
             result.pop("gateway", None)
+        if self.starting_gpu_memory is None:
+            result.pop("starting_gpu_memory", None)
         return result
 
     @field_validator("tokenizer", mode="before")
@@ -1042,7 +1064,6 @@ class CheckOptions(Model):
     metrics_max_age_seconds: float | None = Field(default=None, gt=0)
     cancel_after_ms: float | None = Field(default=None, gt=0)
     deadline_probe_ms: float | None = Field(default=None, gt=0)
-    backend_verification: Literal["off", "required"] | None = None
     server_log: str | None = Field(default=None, max_length=4096)
     trace_file: str | None = Field(default=None, max_length=4096)
     cancel_after_chunks: int | None = Field(default=None, ge=1, le=128)
@@ -1061,7 +1082,7 @@ CHECK_OPTION_FIELDS = {
     "context": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "correctness": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
     "json": {"samples", "concurrency", "max_output_tokens", "request_timeout_seconds"},
-    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms", "backend_verification",
+    "cancellation": {"samples", "max_output_tokens", "request_timeout_seconds", "cancel_after_ms", "deadline_probe_ms",
                      "trace_file", "server_log", "cancel_after_chunks", "cleanup_seconds", "trace_wait_seconds"},
     "recovery": {"samples", "concurrency", "sustained_seconds", "max_output_tokens", "request_timeout_seconds"},
     "prefix": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
@@ -1434,22 +1455,71 @@ class ToolEvaluation(ToolContractModel):
     content: ToolCheckOutcome
 
 
+def _forbidden_text(value: str) -> str:
+    if not value.strip():
+        raise ValueError("must_not_contain entries must contain text")
+    if "\n" in value or "\r" in value:
+        # Matching normalizes whitespace, so one line per entry loses nothing and the editor's one-per-line list is exact.
+        raise ValueError("each must_not_contain entry must be one line; whitespace is normalized when matching")
+    return value
+
+
+# Texts the final answer must not contain (case-insensitive, ASCII-boundary aware; fixtures.forbidden_matches).
+ForbiddenTexts = Annotated[
+    list[Annotated[str, Field(min_length=1, max_length=MAX_FORBIDDEN_TEXT_CHARS), AfterValidator(_forbidden_text)]],
+    Field(min_length=1, max_length=MAX_FORBIDDEN_TEXTS),
+]
+
+
+def validate_forbidden_texts(scorer: str, expected: Any, must_not_contain: list[str] | None) -> None:
+    """Reject a case whose required text or choice is itself forbidden."""
+    if must_not_contain is None or scorer not in {"exact", "contains", "choice"} or not isinstance(expected, str):
+        return
+    from giraffe.fixtures import forbidden_matches
+
+    found = forbidden_matches(expected, must_not_contain)
+    if found:
+        raise ValueError("the expected answer contains must_not_contain text "
+                         + ", ".join(json.dumps(text, ensure_ascii=False) for text in found)
+                         + ", so this case can never pass")
+
+
+DatasetScorer = Literal["judge", "exact", "choice"]
+DATASET_SCORERS = get_args(DatasetScorer)
+
+
+def _validate_choice_expected(value: Any, info: ValidationInfo) -> Any:
+    if info.data.get("scorer") != "choice":
+        return value
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z]", value.strip()):
+        raise ValueError("Multiple choice requires one expected letter (A-Z)")
+    return value.strip().upper()
+
+
 class RequestPackCase(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True,
                               serialize_by_alias=True)
     fixture_id: str = Field(min_length=1)
     messages: list[RequestPackMessage] = Field(min_length=1)
     weight: float = Field(default=1, gt=0)
-    scorer: Literal["none", "exact", "contains", "json", "judge"]
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "judge"]
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     rubric: str | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
     max_tokens: int | None = Field(default=None, ge=1)
     options: dict[str, Any] = Field(default_factory=dict)
+    must_not_contain: ForbiddenTexts | None = None
+
+    @property
+    def answer_checked(self) -> bool:
+        return self.scorer != "none" or self.must_not_contain is not None
 
     @model_serializer(mode="wrap")
     def serialize_case(self, handler):
         value = handler(self)
+        if self.must_not_contain is None:
+            value.pop("must_not_contain", None)
         if "expected" not in self.model_fields_set:
             value.pop("expected", None)
         elif self.expected is None:
@@ -1478,6 +1548,7 @@ class RequestPackCase(Model):
             if self.scorer != "judge" or not self.rubric.strip():
                 raise ValueError("rubric requires a judge scorer and non-empty text")
         validate_pack_options(self.options)
+        validate_forbidden_texts(self.scorer, self.expected, self.must_not_contain)
         return self
 
 
@@ -1781,6 +1852,7 @@ class RunConfig(Model):
     prefix: Prefix | None = None
     load_test: LoadTestSettings = Field(default_factory=LoadTestSettings)
     _preparation_residency: dict = PrivateAttr(default_factory=dict)
+    _preflight_gpu_memory: dict = PrivateAttr(default_factory=dict)
     _request_timeout_check: str | None = PrivateAttr(default=None)
     _preflight_context_windows: dict = PrivateAttr(default_factory=dict)
     _concurrency_warnings: list[dict[str, Any]] = PrivateAttr(default_factory=list)
@@ -2011,7 +2083,7 @@ class RunConfig(Model):
         if check_id == "load":
             return self.load_test.model_dump(mode="json")
         options = self.test_options.get(check_id, CheckOptions())
-        special_defaults = {"backend_verification": "off", "cancel_after_ms": 100, "deadline_probe_ms": 50,
+        special_defaults = {"cancel_after_ms": 100, "deadline_probe_ms": 50,
                             "cancel_after_chunks": 5, "cleanup_seconds": 5,
                             "trace_wait_seconds": 10}
         resolved = {}
@@ -2043,6 +2115,12 @@ class RunConfig(Model):
         supplied = self.limits.model_fields_set | (options.limits.model_fields_set if options and options.limits else set())
         return [name for name, value in self.effective_check(check_id).get("limits", {}).items()
                 if value is not None and name not in supplied]
+
+    def gpu_metrics_max_age_seconds(self) -> float:
+        """A disabled GPU check's draft override must not affect starting conditions."""
+        if "gpu" in self.checks:
+            return self.effective_check("gpu")["metrics_max_age_seconds"]
+        return self.metrics_max_age_seconds
 
     def effective_response(self) -> dict[str, Any]:
         """Response validity owns shared initial/warm requests.
@@ -2179,6 +2257,18 @@ class RunConfig(Model):
         return {name: value.model_dump(exclude_unset=True) for name, value in options.items()}
 
 
+def _check_config(config: RunConfig, check_id: str) -> RunConfig:
+    """Apply one check’s effective settings while retaining its timeout source."""
+    effective = config.effective_check(check_id)
+    resolved = config.model_copy(update={
+        key: Limits.model_validate(value) if key == "limits" else value
+        for key, value in effective.items() if key in RunConfig.model_fields
+    })
+    options = config.test_options.get(check_id)
+    resolved._request_timeout_check = check_id if options and options.request_timeout_seconds is not None else None
+    return resolved
+
+
 class DraftTarget(Target):
     """An endpoint being configured may not have a model selected yet."""
 
@@ -2210,8 +2300,9 @@ class RequestSpec(Model):
     scenario: str
     check_ids: list[str]
     messages: list[dict[str, Any]]
-    scorer: Literal["none", "exact", "contains", "json", "tool", "judge", "label"] = "none"
-    expected: Any = None
+    scorer: Literal["none", "exact", "contains", "choice", "json", "tool", "judge", "label"] = "none"
+    expected: Any = Field(default=None, validate_default=True)
+    _validate_expected = field_validator("expected")(_validate_choice_expected)
     expected_provided: bool = False
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None
@@ -2232,12 +2323,18 @@ class RequestSpec(Model):
     requested_input_tokens: int | None = None
     requested_output_tokens: int | None = None
     workload: dict[str, Any] = Field(default_factory=dict)
+    must_not_contain: ForbiddenTexts | None = None
+
+    @property
+    def answer_checked(self) -> bool:
+        return self.scorer != "none" or self.must_not_contain is not None
 
     @model_serializer(mode="wrap")
     def serialize_optional_identity(self, handler):
         result = handler(self)
-        if self.identity is None:
-            result.pop("identity", None)
+        for name in ("identity", "must_not_contain"):
+            if getattr(self, name) is None:
+                result.pop(name, None)
         return result
 
     @model_validator(mode="after")
@@ -2246,6 +2343,9 @@ class RequestSpec(Model):
             raise ValueError("tool_expectation requires the tool scorer")
         if self.scorer == "tool" and (self.expected is not None or self.schema_ is not None or self.rubric is not None):
             raise ValueError("tool scoring requires tool_expectation instead of expected/schema/rubric")
+        if self.must_not_contain is not None and self.scorer in {"tool", "label"}:
+            raise ValueError("must_not_contain is not supported with the tool or label scorer")
+        validate_forbidden_texts(self.scorer, self.expected, self.must_not_contain)
         return self
 
 
@@ -2308,6 +2408,14 @@ class EvaluationEvidence(PersistedModel):
     rubric: str | None = None
     tool_expectation: ToolExpectation | None = None
     schema_: dict[str, Any] | None = Field(default=None, alias="schema")
+    must_not_contain: ForbiddenTexts | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_forbidden(self, handler):
+        result = handler(self)
+        if self.must_not_contain is None:
+            result.pop("must_not_contain", None)
+        return result
 
     @field_validator("tool_expectation", mode="before")
     @classmethod
@@ -2338,15 +2446,68 @@ class GatewayResponseEvidence(PersistedModel):
     saturation_percent: float | None = Field(default=None, ge=0, le=100)
 
 
+ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
+ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
+
+
+class PrefillEvidence(PersistedModel):
+    """Engine-reported prompt processing for one completed request."""
+
+    source: Literal["llamacpp.timings"]
+    scope: Literal["per_request"]
+    duration_ms: float = Field(gt=0)
+    processed_tokens: int | None = None
+    cached_tokens: int | None = None
+
+    @field_validator("processed_tokens", "cached_tokens", mode="before")
+    @classmethod
+    def exact_count(cls, value):
+        # JSON and JavaScript must agree on each exact count.
+        return value if type(value) is int and 0 <= value <= 2**53 - 1 else None
+
+    @field_validator("duration_ms", mode="before")
+    @classmethod
+    def finite_duration(cls, value):
+        # Bound before conversion so an oversized integer cannot overflow.
+        if type(value) not in (int, float) or not 0 < value <= sys.float_info.max:
+            raise ValueError("Prefill duration must be a finite positive number")
+        return float(value)
+
+    @staticmethod
+    def request_is_eligible(*, status, http_status, identity, scenario) -> bool:
+        return (status == states.REQUEST_COMPLETED and type(http_status) is int and http_status == 200
+                and identity is None and isinstance(scenario, str) and scenario not in states.SETUP_PROBE_SCENARIOS)
+
+    def measurements(self) -> dict:
+        return self.model_dump()
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
 
+    @field_validator("prefill", mode="wrap")
+    @classmethod
+    def optional_prefill(cls, value, handler, info: ValidationInfo):
+        # Optional diagnostics cannot invalidate other evidence in a saved record.
+        if value is None or not PrefillEvidence.request_is_eligible(
+            status=info.data.get("status"), http_status=info.data.get("http_status"),
+            identity=info.data.get("identity"), scenario=info.data.get("scenario"),
+        ):
+            return None
+        try:
+            return handler(value)
+        except ValidationError:
+            return None
+
     @model_serializer(mode="wrap")
     def serialize_optional_evidence(self, handler):
         result = handler(self)
-        for name in ("identity", "gateway_evidence", "retry_after_seconds", "sent", "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "error_code", "exception_class"):
+        if not self.response_warnings:
+            result.pop("response_warnings", None)
+        for name in ("prefill", "identity", "gateway_evidence", "retry_after_seconds", "sent",
+                     "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
+                     "forbidden_matches", "choice_diagnostic", "error_code", "exception_class"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2359,6 +2520,7 @@ class RequestRecord(PersistedModel):
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
+    _prefill_candidate: PrefillEvidence | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
     _gateway_terminal_usage: bool = PrivateAttr(default=False)
     _gateway_access_routing_issue: str | None = PrivateAttr(default=None)
@@ -2377,6 +2539,7 @@ class RequestRecord(PersistedModel):
     started_at: str
     status: Literal["completed", "failed", "timeout", "cancelled"]
     http_status: int | None = None
+    prefill: PrefillEvidence | None = None
     retry_after_seconds: float | None = Field(default=None, ge=0)
     sent: StrictBool | None = Field(
         default=None,
@@ -2417,6 +2580,8 @@ class RequestRecord(PersistedModel):
     last_output_ms: float | None = None
     answer_chunks: int = 0
     generation_chunks: int = 0
+    # Generation chunks of the stream read that carried finish_reason; None when read ends are unknown.
+    final_read_generation_chunks: int | None = Field(default=None, ge=0)
     answer_reads: int = 0
     answer_chars: int = 0
     first_read_answer_chars: int = 0
@@ -2436,10 +2601,15 @@ class RequestRecord(PersistedModel):
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
+    response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None
     answer_diff: AnswerDiff | None = None
+    # must_not_contain texts found in the final answer: None when not checked, [] when checked clean.
+    forbidden_matches: list[str] | None = None
+    # Diagnostic for a scored choice miss. No answer letters are stored here.
+    choice_diagnostic: ChoiceDiagnostic | None = None
     refused: bool = False
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
@@ -2746,6 +2916,10 @@ class RunReport(PersistedModel):
     def _source_schema(self) -> str | int | None:
         return CURRENT_SCHEMA
 
+    @cached_property
+    def _invalid_reassessment_inputs(self) -> set[tuple[str, str]]:
+        return set()
+
     schema_version: str = CURRENT_SCHEMA
     suite_version: str = __version__
     run_id: str
@@ -2770,6 +2944,8 @@ class RunReport(PersistedModel):
         report = handler(value)
         if isinstance(value, dict):
             report._source_schema = value.get("schema_version")
+            from .answer_evaluation import invalid_reassessment_inputs
+            report._invalid_reassessment_inputs = invalid_reassessment_inputs(value, report)
         return report
 
     @model_validator(mode="after")
@@ -2817,8 +2993,9 @@ class RunReport(PersistedModel):
         if error := report_schema_error(value["schema_version"]):
             raise PydanticCustomError("report_schema", "{message}", {"message": error})
         value = {**value, "schema_version": str(value["schema_version"])}
-        if not {"performance", "conditions"} <= value.keys():
-            value["observations"] = {**value.get("observations", {}), "derived_recomputed": True}
+        observations = value.get("observations", {})
+        if isinstance(observations, dict) and not {"performance", "conditions"} <= value.keys():
+            value["observations"] = {**observations, "derived_recomputed": True}
         return value
 
     @model_validator(mode="before")

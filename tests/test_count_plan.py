@@ -8,7 +8,7 @@ import pytest
 
 from giraffe import planning, runner
 from giraffe.models import Limits, RunConfig, Target
-from tests.test_runner import FakeClient
+from tests.test_runner import FakeClient, stop_verified
 from tests.virtual_clock import run_virtual
 
 
@@ -91,6 +91,7 @@ def test_runner_does_not_run_estimator(monkeypatch, estimator_calls):
 
     async def scenario():
         return await runner.run_suite(whole_run)
+    stop_verified(monkeypatch)  # Every check can pass only with server stop confirmed.
     report = run_virtual(monkeypatch, scenario())
     assert {check.id for check in report.checks} >= set(RUN_CHECKS)
     assert not any(check.metrics.get("reason_code") in {"unfinished", "cancelled", "run_stopped",

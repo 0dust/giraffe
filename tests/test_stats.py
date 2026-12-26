@@ -32,7 +32,7 @@ def point():
 
 
 def run(rows):
-    return SimpleNamespace(records=rows, max_lag_ms=0, config=SimpleNamespace(stream=True), load_point_reasons={})
+    return SimpleNamespace(records=rows, max_lag_ms=0, config=SimpleNamespace(stream=True))
 
 
 def test_shared_statistics_golden_and_empty_samples():

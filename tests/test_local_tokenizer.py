@@ -338,7 +338,7 @@ async def test_context_sizing_converges_near_full_coverage_boundary(limit, offse
     from collections import defaultdict
     from giraffe.fixtures import builtin_fixtures
     from giraffe.models import RunConfig
-    from giraffe.runner import _context_fixtures
+    from giraffe.context_workload import prepare_context_fixtures
 
     output = limit - (math.ceil(limit * .8) + offset)
     config = RunConfig.model_validate({
@@ -347,7 +347,7 @@ async def test_context_sizing_converges_near_full_coverage_boundary(limit, offse
     run = SimpleNamespace(config=config, deadline=time.monotonic() + 60, preparation=lambda *a, **kw: None,
                           observations=defaultdict(dict), mark_unfinished=lambda *a, **kw: None,
                           stop_reason=lambda name: None)
-    prepared = await _context_fixtures(run, config.targets[0], None, builtin_fixtures(config))
+    prepared = await prepare_context_fixtures(run, config.targets[0], config, builtin_fixtures(config)["context"])
     assert len(prepared) == 6, run.observations["local"]["context_calibration"]
     for spec in prepared:
         if spec.fixture_id.startswith("context.long."):
@@ -390,7 +390,7 @@ def _context_run(limit, output):
 async def test_context_variant_retry_runs_only_for_a_sizing_gap(monkeypatch, extra):
     from giraffe import local_tokenizer
     from giraffe.fixtures import builtin_fixtures
-    from giraffe.runner import _context_fixtures
+    from giraffe.context_workload import prepare_context_fixtures
 
     config, run = _context_run(2048, 409)
     calls = []
@@ -401,7 +401,7 @@ async def test_context_variant_retry_runs_only_for_a_sizing_gap(monkeypatch, ext
                    filler_chars=0, request_ids=[], method="local_tokenizer", tokenizer="builtin", **extra)
 
     monkeypatch.setattr(local_tokenizer, "prepare_messages", unavailable)
-    assert await _context_fixtures(run, config.targets[0], None, builtin_fixtures(config)) == []
+    assert await prepare_context_fixtures(run, config.targets[0], config, builtin_fixtures(config)["context"]) == []
     calibration = run.observations["local"]["context_calibration"]
     assert calibration["reason"] == "stub"
     assert len(calls) == (2 if extra else 1)
@@ -413,11 +413,11 @@ async def test_context_variant_retry_runs_only_for_a_sizing_gap(monkeypatch, ext
 
 async def test_context_fallback_prompt_is_recorded_and_normal_prompt_is_unchanged():
     from giraffe.fixtures import builtin_fixtures
-    from giraffe.runner import _context_fixtures
+    from giraffe.context_workload import prepare_context_fixtures
 
     config, run = _context_run(2048, 409)  # a single-token range; the builtin counts skip it for long.middle
-    prepared = {spec.fixture_id: spec for spec in await _context_fixtures(
-        run, config.targets[0], None, builtin_fixtures(config))}
+    prepared = {spec.fixture_id: spec for spec in await prepare_context_fixtures(
+        run, config.targets[0], config, builtin_fixtures(config)["context"])}
     evidence = run.observations["local"]["context_calibration"]["preparations"]
     variants = {spec.fixture_id for spec in prepared.values() if "prompt_variant" in spec.workload}
     assert variants and all(spec.fixture_id.startswith("context.long.") for spec in prepared.values()
@@ -437,12 +437,12 @@ async def test_fallback_run_does_not_change_planning_profile_text_or_fixture_ide
     from giraffe.deployment import fixture_hash
     from giraffe.fixtures import CONTEXT_SIZING_VERSION, FIXTURE_VERSION, builtin_fixtures
     from giraffe.latency import calibrated_context_fixtures
-    from giraffe.runner import _context_fixtures
+    from giraffe.context_workload import prepare_context_fixtures
 
     config, run = _context_run(2048, 409)
     stock = builtin_fixtures(config)
     before = fixture_hash({key: [spec.model_dump() for spec in specs] for key, specs in stock.items()})
-    prepared = await _context_fixtures(run, config.targets[0], None, stock)
+    prepared = await prepare_context_fixtures(run, config.targets[0], config, stock["context"])
     assert any("prompt_variant" in spec.workload for spec in prepared)
     # Manifest fixture identity derives from the unsized fixtures, so it is the same with or without fallback.
     assert fixture_hash({key: [spec.model_dump() for spec in specs] for key, specs in stock.items()}) == before

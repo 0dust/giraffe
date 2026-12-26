@@ -257,7 +257,7 @@ def _mixed_points():
 def test_mixed_causes_short_verdict_and_each_condition_once_in_detail():
     # Before (live): "2 of 12 load conditions fail: response timing limit exceeded."
     run, config, points = _mixed_points()
-    summary, finding, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
+    summary, finding, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == (
         "3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (1 of 3): response timing limit "
         "exceeded. Reduce the offered load or adjust load_test.pass_criteria to the required service target.")
@@ -288,7 +288,7 @@ def test_failed_criterion_leads_over_queueing_it_did_not_cause():
     for point in points:
         if not point["id"].endswith("short_long_concurrent_c4"):
             point.update(status="pass", reason_code="criteria_met")
-    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
+    summary, _, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == ("1 of 12 load conditions fail; leading cause (1 of 1): the model answered wrong under load; it "
                        "was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail.split("\n", 2)[2]
@@ -299,7 +299,7 @@ def test_visible_card_text_is_the_two_sentence_verdict():
     import subprocess
     from pathlib import Path
     run, config, points = _mixed_points()
-    summary, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
+    summary, _, _, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
     script = f"import {{shortReason}} from {json.dumps(module)}; console.log(JSON.stringify(shortReason({json.dumps(summary)})))"
     shown = json.loads(subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True,
@@ -312,7 +312,7 @@ def test_terminal_shows_detail_only_with_verbose():
     from giraffe.summary_model import CheckLine
     from giraffe import terminal_summary
     run, config, points = _mixed_points()
-    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
+    summary, _, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     line = CheckLine("local", "load", "Load test", "fail", summary, 0, detail=detail)
     import io
     term = terminal_summary.Terminal(io.StringIO(), {"NO_COLOR": "1"})
@@ -351,7 +351,7 @@ def test_failed_criteria_lead_over_queueing_of_unfinished_conditions():
     run, config, points = _mixed_points()
     by_id = {p["id"].removeprefix("load_primary_combinations_"): p for p in points}
     by_id["long_short_constant_r2"].update(status="fail", reason_code="correctness")
-    summary, _, detail = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)[:3]
+    summary, _, detail, _ = load_test._result_text(run, config.targets[0], points, "fail", config.load_test)
     assert summary == ("3 of 12 load conditions did not pass (2 fail, 1 unfinished); leading cause (2 of 3): the model "
                        "answered wrong under load; it was not checked at 1 concurrent. Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun.")
     assert "did not run requests in parallel" in detail and "Raise the parallel request limit" in detail
@@ -637,6 +637,29 @@ def test_refusals_count_only_in_the_conditions_the_cause_names():
             "to tie the misses to load, so the cause is open; model refusals accounted for 1 of 1 wrong "
             "answers:\n- Short input / long output · 2 req/s · Constant") in detail
     assert "refusal messages" in summary and "batching" not in summary
+
+
+def test_forbidden_breakdown_includes_loaded_misses_when_only_the_baseline_is_named():
+    run, config, points, by_id = _clean_points()
+    base, loaded = by_id["short_long_concurrent_c1"], by_id["short_long_concurrent_c4"]
+    _wrong(base, "case-a", wrong=2)
+    _wrong(loaded, "case-a", wrong=2)
+    loaded["groups"][0]["fixtures"][0]["forbidden"] = 2
+    summary, _, _ = _summary(run, config, points)
+    assert "forbidden text appeared in 2 of 4 wrong answers" in summary
+    assert "must_not_contain" in summary and REMEDY in summary
+
+
+def test_forbidden_and_refused_misses_get_separate_counts_and_guidance():
+    run, config, points, by_id = _clean_points()
+    run.config.retention = "none"
+    point = by_id["short_long_concurrent_c4"]
+    _wrong(point, "case-a", wrong=3, refused=1)
+    point["groups"][0]["fixtures"][0]["forbidden"] = 2
+    summary, _, _ = _summary(run, config, points)
+    assert "model refusals accounted for 1 of 3 wrong answers" in summary
+    assert "forbidden text appeared in 2 of 3 wrong answers" in summary
+    assert "must_not_contain" in summary and "response retention" in summary
 
 
 def test_load_label_handles_conditions_without_a_rate():

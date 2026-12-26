@@ -120,6 +120,20 @@ def test_losing_accepted_rate_fails_baseline_without_bootstrap_sample_minimum():
     assert next(check for check in compared.checks if check.id == "baseline").evidence_ids == point["request_ids"]
 
 
+@pytest.mark.parametrize("pooled_current", [False, True])
+def test_pooled_arrival_rates_cannot_establish_an_acceptance_gain_or_loss(pooled_current):
+    clean = arrival_report(count=5)
+    pooled = clean.model_copy(deep=True)
+    point = lose_rate(pooled)
+    # Older rounded point IDs could link a failed point to both rates' requests.
+    point.update(request_ids=[r.id for r in pooled.requests], dispatched=len(pooled.requests))
+
+    compared = compare_baseline(pooled, clean) if pooled_current else compare_baseline(clean, pooled)
+    load = compared.baseline["targets"][0]["load_test"]
+    assert [row["acceptance_change"] for row in load["points"]] == ["unchanged_accepted", "work_changed"]
+    assert load["points"][1]["status"] == "inconclusive"
+
+
 def test_load_acceptance_qualifies_only_the_point_with_changed_stream_options():
     baseline = arrival_report(count=5)
     baseline.manifest["config"]["limits"]["min_samples"] = 2
@@ -267,6 +281,39 @@ def test_same_config_with_changed_or_missing_actual_request_work_cannot_establis
                                   "input_chars": "Requested work differs: input identities.",
                                   "requested_max_tokens": "Requested work differs: requested output caps."}[change]
     assert not next(check for check in compared.checks if check.id == "baseline").evidence_ids
+
+
+@pytest.mark.parametrize("change", ["intact", "changed_input", "missing_record", "wrong_count",
+                                    "duplicate_reference", "duplicate_record"])
+def test_load_comparison_retains_unsent_evidence_separately_from_dispatch_count(change):
+    old = arrival_report(count=3)
+    current = old.model_copy(deep=True)
+    point = lose_rate(current, status="inconclusive")
+    point.update(dispatched=2, not_sent=1, reason_code="not_dispatched",
+                 reason="A request could not be prepared locally.")
+    unsent = current.requests[-1]
+    unsent.status, unsent.valid, unsent.score = "failed", False, None
+    unsent.sent, unsent.not_dispatched = False, True
+    if change == "changed_input":
+        unsent.input_chars += 1
+    elif change == "missing_record":
+        current.requests.remove(unsent)
+    elif change == "wrong_count":
+        point["dispatched"] = 3
+    elif change == "duplicate_reference":
+        point["request_ids"].append(unsent.id)
+    elif change == "duplicate_record":
+        current.requests[-2].id = current.requests[-3].id
+
+    row = compare_baseline(current, old).baseline["targets"][0]["load_test"]["points"][1]
+    if change == "intact":
+        assert row["acceptance_change"] == "not_established_in_current"
+        assert row["current"]["valid"] == row["current"]["dispatched"] == 2
+        assert row["evidence_ids"] == point["request_ids"]
+    else:
+        assert row["acceptance_change"] == "work_changed"
+        assert row["reason"] == ("Requested work differs: input identities." if change == "changed_input"
+                                 else "Dispatched request metadata is incomplete.")
 
 
 def test_observed_mixed_share_variation_does_not_change_work_within_each_shape():

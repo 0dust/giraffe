@@ -536,6 +536,27 @@ def test_sse_handles_fragmented_utf8_crlf_and_multiline_json(monkeypatch):
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("tail,final_chunks", [
+    ([event("<th"), event("ing", finish="stop")], 1),
+    ([event("<th") + event("ing", finish="stop")], 2),
+    ([event("<"), event("th"), event(finish="stop")], 0),
+    ([event("<th"), event("ing", reasoning="hm", finish="stop")], 1),
+    ([event("<th", reasoning="hm"), event("ing", finish="stop")], 1),
+    ([event("<th"), event("ink>hm</th"), event("ink>ok", finish="stop")], 1),
+])
+def test_finishing_read_counts_generated_chunks_where_they_arrived(monkeypatch, tail, final_chunks):
+    async def scenario():
+        client, _, _ = setup_client(monkeypatch, [
+            event("1 "), event("2 "), event("3 "), *tail, b"data: [DONE]\n\n",
+        ])
+        async with client:
+            return await client.execute(spec(cancel_after_chunks=5))
+
+    record = run_virtual(monkeypatch, scenario())
+    assert record.status == "completed" and record.generation_chunks == 5
+    assert record.final_read_generation_chunks == final_chunks
+
+
 def test_first_answer_waits_for_reasoning_and_excludes_trailing_stall(monkeypatch):
     async def scenario():
         import asyncio

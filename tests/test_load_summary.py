@@ -4,13 +4,13 @@ from copy import deepcopy
 
 import pytest
 
-from giraffe import load_test, reason_codes as rc
+from giraffe import load_test
 from giraffe.models import RunConfig
 from giraffe.runner import _Run
 from tests.test_load_test_phase_a import values
 
 
-def summary(monkeypatch, *, causes, pattern="constant", budget=3, targets=1, reason=None, label=None):
+def summary(monkeypatch, *, causes, pattern="constant", budget=3, targets=1, reason=None):
     data = values()
     data["max_requests"] = budget
     data["max_duration_seconds"] = 300
@@ -35,11 +35,12 @@ def summary(monkeypatch, *, causes, pattern="constant", budget=3, targets=1, rea
                      dispatched=budget // targets if index == 0 else 0,
                      groups=[{"valid": budget // targets if index == 0 else 0}])
         points.append(point)
-        # Hand-built condition: the label assess_point would keep for the branch that decided its code.
-        run.load_point_reasons[(config.targets[0].name, point["id"])] = label
     run.observations[config.targets[0].name]["load_test"] = {"points": points}
     # Result aggregation must preserve the executor's complete condition records.
-    monkeypatch.setattr(load_test, "assess_point", lambda *args: None)
+    params = {"missing_case_coverage": {"count": 1},
+              "incomplete_delivery": {"not_sent": 2, "local_drops": 2, "late_arrivals": 0, "not_offered": 0}}
+    monkeypatch.setattr(load_test, "_assess_point", lambda _run, _target, _settings, point, _rows:
+                        params.get(point["reason_code"], {}))
     monkeypatch.setattr(load_test, "publish_point", lambda *args: None)
     return load_test.result(run, config.targets[0]), run
 
@@ -178,7 +179,7 @@ def test_default_twelve_duration_conditions_never_advertise_a_request_minimum(mo
         point.update(status='inconclusive', reason_code='budget_limited',
                      reason='Request budget reached', groups=[])
     run.observations['local']['load_test'] = {'points': points}
-    monkeypatch.setattr(load_test, 'assess_point', lambda *args: None)
+    monkeypatch.setattr(load_test, '_assess_point', lambda *args: {})
     monkeypatch.setattr(load_test, 'publish_point', lambda *args: None)
     check = load_test.result(run, config.targets[0])
     assert check.summary.startswith('12 of 12 load conditions unfinished: request budget reached.')
@@ -222,18 +223,17 @@ def test_seeded_poisson_budget_admits_all_arrivals_and_fixed_work_for_each_targe
     assert rerun.budget_used == advised == actual * len(config.targets)
 
 
-@pytest.mark.parametrize(("reason_code", "cause", "remedy", "label"), [
+@pytest.mark.parametrize(("reason_code", "cause", "remedy"), [
     ("missing_case_coverage", "saved questions lack scored responses",
-     "Lengthen load_test.schedule.duration_seconds", rc.reason("missing_case_coverage", count=1)),
+     "Lengthen load_test.schedule.duration_seconds"),
     ("incomplete_delivery", "scheduled requests were not delivered",
-     "Reduce the offered rates or raise --simultaneous-limit",
-     rc.reason("incomplete_delivery", not_sent=2, local_drops=2, late_arrivals=0, not_offered=0)),
+     "Reduce the offered rates or raise --simultaneous-limit"),
 ])
 def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(
-        monkeypatch, reason_code, cause, remedy, label):
+        monkeypatch, reason_code, cause, remedy):
     # Summary policy consumes recorded conditions; it must not depend on whether
     # a busy test runner can deliver every offer in a 50 ms traffic window.
-    _, run = summary(monkeypatch, causes=[reason_code], budget=6, label=label)
+    _, run = summary(monkeypatch, causes=[reason_code], budget=6)
     run.config.max_requests = None
     criteria = run.config.load_test.pass_criteria
     criteria.max_first_answer_ms = criteria.max_completion_ms = None
@@ -253,7 +253,6 @@ def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(
     assert "configure scorers for unscored answers" in result.summary
     assert len(result.summary.split(". ")) == 2
     assert detail not in result.summary
-    assert result.reasons == [label]
     recorded = result.metrics["points"][0]
     assert recorded["reason_code"] == reason_code
     assert recorded["reason"] == detail

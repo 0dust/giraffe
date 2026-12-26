@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 import pytest
 
 from giraffe import clock, runner, states
+from giraffe import reason_codes as rc
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
 from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
@@ -116,6 +117,29 @@ def client(monkeypatch, local_tokenizer):
     from giraffe.client import LLMClient
     monkeypatch.setattr(LLMClient, "token_evidence_probe", lambda self: None)
     return FakeClient
+
+
+def after_parts(summary):
+    """The verdict sentence after the five cancellation statuses every cancellation summary starts with."""
+    assert summary.startswith("Client cancelled: "), summary
+    return summary.split("answer check: ", 1)[1].split(". ", 1)[1]
+
+
+def stopped_evidence():
+    """Server-stop evidence of one probe whose native abort was verified."""
+    return {"status": "pass", "attempted": 1, "completed": 1, "planned": 1, "runtime": "vllm",
+            "probes": [{"status": "pass", "followup_id": "followup", "followup_valid": True,
+                        "server_stop": {"status": "pass", "reason": "stopped", "summary": "Aborted."}}]}
+
+
+def stop_verified(monkeypatch):
+    """Server stop passes, so a test judges the rest of the cancellation check (no trace setup needed)."""
+    import giraffe.backend_cancellation
+
+    async def verified(run, target, client, fixtures):
+        run.observations[target.name]["backend_cancellation"] = stopped_evidence()
+
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", verified)
 
 
 def config(**kwargs):
@@ -586,6 +610,166 @@ def test_all_unfinished_default_verdicts_offer_a_remedy(monkeypatch, client):
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize(("outcome", "status", "load_count"), [
+    ("pass", "pass", 4),
+    ("fail", "fail", 4),
+    ("stop", "inconclusive", 1),
+])
+def test_mixed_serving_and_load_keeps_reasons_and_evidence_on_disk(monkeypatch, client, tmp_path, outcome, status, load_count):
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+
+    async def scenario():
+        stop = asyncio.Event()
+        if outcome == "stop":
+            original = client.execute
+
+            async def stop_on_load(self, spec, **kwargs):
+                if spec.load_point and not spec.scenario.startswith("load_calibration_"):
+                    stop.set()
+                return await original(self, spec, **kwargs)
+
+            monkeypatch.setattr(client, "execute", stop_on_load)
+        criteria = {"max_completion_ms": 1} if outcome == "fail" else None
+        configured = load_config(checks=["serving", "load"], criteria=criteria)
+        report = await runner.run_suite(configured, stop_event=stop)
+        serving = check(report, "serving")
+        result = check(report, "load")
+
+        load_scenario = "load_primary_combinations_short_short_constant_r40"
+        planned_scenarios = ["initial", "warm", "warm", *([load_scenario] * load_count)]
+        assert client.scenarios == [("service", name) for name in planned_scenarios]
+        assert [record.scenario for record in report.requests] == planned_scenarios
+        assert [record.check_ids for record in report.requests] == [["serving"]] * 3 + [["load"]] * load_count
+        assert serving.evidence_ids == [record.id for record in report.requests[:3]]
+        assert result.evidence_ids == [record.id for record in report.requests[3:]]
+        assert serving.status == "pass" and serving.reasons == []
+        assert result.status == status
+        if outcome == "stop":
+            assert report.requests[-1].status == "cancelled"
+            assert_reasons(result, "run_stopped_by_user", sentence="Stopped by you after 4 of 7 planned requests.",
+                           sent=4, planned=7)
+        elif outcome == "fail":
+            assert_reasons(result, "timing_limit_exceeded", sentence="response timing limit exceeded.")
+        else:
+            assert result.reasons == []
+
+        path = write_report(report, tmp_path)
+        saved = load_report(path)
+        assert [record.id for record in saved.requests] == [record.id for record in report.requests]
+        raw_checks = {row["id"]: row for row in json.loads(path.read_bytes())["checks"]}
+        for before in (serving, result):
+            after = check(saved, before.id)
+            assert (after.status, after.reasons, after.evidence_ids) == (before.status, before.reasons, before.evidence_ids)
+            if before.status == "pass":
+                assert "reasons" not in raw_checks[before.id]
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("stop_peer", [False, True], ids=["healthy-peer", "user-stops-peer"])
+def test_load_keeps_a_targets_watchdog_stop_separate_from_its_peer(monkeypatch, client, tmp_path, stop_peer):
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+
+    async def scenario():
+        stop = asyncio.Event()
+
+        class WatchdogClient(client):
+            async def execute(self, spec, **kwargs):
+                if self.target.name == "local":
+                    # Two separate connection failures cross both watchdog limits.
+                    await asyncio.sleep(.084)
+                    return RequestRecord(id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
+                        scenario=spec.scenario, check_ids=spec.check_ids, started_at="now", status="failed",
+                        valid=False, error="connect error", error_code=rc.REQUEST_FAILED, exception_class="ConnectError")
+                record = await super().execute(spec, **kwargs)
+                if stop_peer:
+                    stop.set()
+                return record
+
+        monkeypatch.setattr(runner, "LLMClient", WatchdogClient)
+        configured = load_config(
+            targets=[Target(name=name, model="model", url="http://localhost:1234") for name in ("local", "peer")],
+            rate=10, duration=1, criteria={"max_error_percent": 100},
+            unresponsive_for_seconds=.1, unresponsive_after_failures=2, stop_after_errors=50, overlap_models=False,
+        )
+        configured.load_test.workloads.combinations.selected = ["short_short", "long_short", "medium_short"]
+        report = await runner.run_suite(configured, stop_event=stop)
+        local, peer = (check(report, "load", name) for name in ("local", "peer"))
+        assert local.status == "inconclusive"
+        target_aborts = report.observations["target_abort_reasons"]
+        assert list(target_aborts) == ["local"]
+        assert "after 2 consecutive failed requests" in target_aborts["local"]
+        assert [record.status for record in report.requests if record.target == "local"] == ["failed"] * 2
+        assert [record.status for record in report.requests if record.target == "peer"] == ["completed"] * (1 if stop_peer else 30)
+
+        endpoint_stop = local.reasons[-1]
+        assert endpoint_stop.code == "endpoint_unresponsive"
+        assert endpoint_stop.params["consecutive_failures"] == 2 and endpoint_stop.params["silence_seconds"] >= .1
+        if stop_peer:
+            assert_reasons(local, "run_stopped_by_user", sentence="Stopped by you after 3 of 60 planned requests.",
+                           sent=3, planned=60)
+            assert local.reasons[1:] == [rc.reason("run_stopped_by_user"), endpoint_stop]
+            assert peer.status == "inconclusive"
+            assert_reasons(peer, "run_stopped_by_user", sentence="unfinished: stopped by you.")
+            assert peer.reasons == [rc.reason("run_stopped_by_user")]
+        else:
+            assert_reasons(local, "endpoint_unavailable", sentence="no checks could run", error_classes=["ConnectError"])
+            assert local.reasons[1:] == [endpoint_stop]
+            assert peer.status == "pass" and peer.reasons == []
+
+        saved = load_report(write_report(report, tmp_path))
+        for result in (local, peer):
+            assert check(saved, "load", result.target).reasons == result.reasons
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("name", ["local", "budget-gpu", "deadline", "duration-test"])
+@pytest.mark.parametrize("stop", ["endpoint", "request_budget", "duration"])
+def test_load_stop_cause_does_not_depend_on_the_target_name(monkeypatch, client, name, stop):
+    class StoppingClient(client):
+        sent = 0
+
+        async def execute(self, spec, **kwargs):
+            type(self).sent += 1
+            if stop != "endpoint" or self.sent == 1:
+                return await super().execute(spec, **kwargs)
+            # Two quick failures, then a request still open when the watchdog aborts the endpoint.
+            # Without one in flight, the event order decides whether the abort text is recorded.
+            await asyncio.sleep(.01 if self.sent <= 3 else 60)
+            return RequestRecord(id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
+                scenario=spec.scenario, check_ids=spec.check_ids, started_at="now", status="failed",
+                valid=False, error="connect error", error_code=rc.REQUEST_FAILED, exception_class="ConnectError")
+
+    monkeypatch.setattr(runner, "LLMClient", StoppingClient)
+    limits = {"endpoint": {"max_requests": 100, "max_duration_seconds": 5}, "request_budget": {"max_requests": 3},
+              "duration": {"max_requests": None, "max_duration_seconds": .5}}[stop]
+    configured = load_config(
+        targets=[Target(name=name, model="model", url="http://localhost:1234")], duration=1,
+        criteria={"max_error_percent": 100}, unresponsive_for_seconds=.1, unresponsive_after_failures=2,
+        stop_after_errors=50, **limits)
+    # Maintained concurrency records the endpoint's abort text, which names the target.
+    configured.load_test.patterns.constant.enabled = False
+    configured.load_test.patterns.concurrent.enabled = True
+    configured.load_test.patterns.concurrent.levels = [1]
+    report = run_virtual(monkeypatch, runner.run_suite(configured))
+    result = check(report, "load", name)
+    point = load_point(report, name)
+    assert result.status == "inconclusive" and len(result.reasons) == 1
+    if stop == "endpoint":
+        assert name in point["window_reason"]
+        assert point["reason_code"] == "run_stopped"
+        assert_reasons(result, "endpoint_unresponsive", sentence="run stopped before sufficient evidence was collected")
+    elif stop == "request_budget":
+        assert point["reason_code"] == "budget_limited"
+        assert_reasons(result, "budget_limited", sentence="request budget reached")
+    else:
+        assert point["reason_code"] == "time_limited"
+        assert_reasons(result, "time_limited", sentence="run deadline reached")
+
+
 def test_load_minimum_valid_gate_preserves_duration_window(monkeypatch, client):
     async def scenario():
         report = await runner.run_suite(load_config(criteria={"min_valid_responses": 5}))
@@ -996,8 +1180,12 @@ def test_deliberate_deadline_and_cancellation_not_serving_failures(monkeypatch):
         deadline = next(r for r in report.requests if r.scenario == "client_deadline")
         assert deadline.status == "timeout"
         result = check(report, "cancellation")
-        assert result.status == "pass"
-        assert result.metrics["backend_cancellation"]["status"] == "unverified"
+        # Every part passed except server stop, which this undeclared engine cannot show (issue #222).
+        assert result.status == "inconclusive"
+        assert result.metrics["mechanism_cause"] == "server_runtime_undeclared"
+        assert {key: section["status"] for key, section in result.metrics["cancellation_results"].items()} == {
+            "client_cancelled": "pass", "output_limits": "pass", "followup": "pass",
+            "server_stopped": "inconclusive", "answer": "pass"}
         assert deadline.id in result.evidence_ids
 
     run_virtual(monkeypatch, scenario())
@@ -1224,16 +1412,24 @@ def test_answer_failure_summary_identifies_fixture_and_warmup_failure(client, mo
             latency_ms=100, min_samples=2,
         )))
         result = check(report, check_id)
+        if check_id == "cancellation":
+            # short.copy.v2 runs only after cancellation: nothing shows cancellation caused the miss, so it
+            # stays on the answer row and in the detail instead of failing the check.
+            answer = result.metrics["cancellation_results"]["answer"]
+            assert result.status == "inconclusive" and "answer_verdict" not in result.metrics
+            assert_reasons(result, "backend_unverified", backend_cause="runtime_unconfirmed",
+                           sentence="server-side stop inconclusive")
+            assert answer["copy_cause"] == "uncontrolled" and answer["status"] == "pass"
+            assert failed_fixture in answer["summary"] and failed_fixture in result.detail
+            return
         assert result.status == "fail"
         assert failed_fixture in result.summary
         failure = next(f for f in result.metrics["answer_failures"]
                        if f["fixture_id"] == failed_fixture)
         assert failure["failed"] > 0
-        # short.copy.v2 runs only after cancellation, so nothing shows the model alone is at fault;
         # sustained.copy.v3 is equally wrong in the baseline before any sustained traffic.
-        expected = {"cancellation": "uncontrolled", "recovery": "model"}[check_id]
-        assert result.metrics["answer_verdict"]["kind"] == expected
-        assert ("the model answered" in result.summary) == (expected == "model")
+        assert result.metrics["answer_verdict"]["kind"] == "model"
+        assert "the model answered" in result.summary
 
     run_virtual(monkeypatch, scenario())
 
@@ -1252,6 +1448,10 @@ def test_misses_confined_to_the_baseline_never_blame_the_model_regardless_of_the
         monkeypatch.setattr(client, "execute", wrong_baseline)
         report = await runner.run_suite(config(checks=[check_id]))
         result = check(report, check_id)
+        if check_id == "cancellation":  # Misses only before cancellation never fail it.
+            assert result.status == "inconclusive" and "answer_verdict" not in result.metrics
+            assert result.metrics["cancellation_results"]["answer"]["copy_cause"] is None
+            return
         assert result.status == "fail"
         assert result.metrics["answer_verdict"]["kind"] == "baseline"
         assert_reasons(result, "correctness_below_limit", sentence="only before any", answer_kind="baseline",
@@ -1300,7 +1500,7 @@ def test_answer_failure_details_preserve_other_cancellation_failures(client, mon
         async def failed_limit_and_wrong_answer(self, spec, **kwargs):
             result = await original(self, spec, **kwargs)
             if spec.fixture_id == "short.copy.v2":
-                result.output = "Wrong answer"
+                result.output = "Wrong warm reply" if spec.scenario == "warm" else "Wrong follow-up reply"
             if spec.fixture_id == "limits.output_cap.v1":
                 if fault == "request":
                     result.status, result.valid = "failed", False
@@ -1309,11 +1509,15 @@ def test_answer_failure_details_preserve_other_cancellation_failures(client, mon
             return result
 
         monkeypatch.setattr(client, "execute", failed_limit_and_wrong_answer)
-        report = await runner.run_suite(config(checks=["cancellation"]))
+        report = await runner.run_suite(config(checks=["serving", "cancellation"]))
         result = check(report, "cancellation")
         assert result.status == "fail"
-        assert result.summary.startswith(message)
+        assert after_parts(result.summary).startswith(message)
         assert "short.copy.v2" in result.summary and "model" not in result.summary.lower()
+        warm_copy = next(r for r in report.requests if r.scenario == "warm" and r.fixture_id == "short.copy.v2")
+        assert warm_copy.score is False and warm_copy.id in result.evidence_ids
+        assert "Wrong follow-up reply" in result.detail
+        assert "Wrong warm reply" not in result.detail
 
     run_virtual(monkeypatch, scenario())
 
@@ -1408,14 +1612,41 @@ def test_answers_right_before_cancellation_but_wrong_after_point_at_the_server(c
         assert row["control_scored"] and not row["control_failed"]
         assert result.metrics["answer_verdict"]["kind"] == "condition"
         assert_reasons(result, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
-                       sentence="Cancellation checks passed; answers went wrong only with cancellation")
-        assert result.summary.startswith("Cancellation checks passed; answers went wrong only with cancellation: "
-                                         "short.code.v2 wrong in")
+                       sentence="Cancellation not fully verified (server stop inconclusive); answers went wrong only with cancellation")
+        assert after_parts(result.summary).startswith(
+            "Cancellation not fully verified (server stop inconclusive); answers went wrong only with cancellation: "
+            "short.code.v2 wrong in")
+        assert "checks passed" not in result.summary
         assert "but right before it" in result.summary
         assert "reuses state from cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
+        sections = result.metrics["cancellation_results"]
+        assert sections["followup"]["status"] == "pass"
+        assert sections["answer"]["status"] == "fail" and sections["answer"]["copy_cause"] == "condition"
 
     run_virtual(monkeypatch, scenario())
+
+
+def test_budget_stop_preserves_a_wrong_followup_answer(client, monkeypatch):
+    original = client.execute
+
+    async def wrong_after_cancel(self, spec, **kwargs):
+        result = await original(self, spec, **kwargs)
+        if spec.scenario == "cancellation_probe":
+            result.output = "Wrong answer"
+        return result
+
+    monkeypatch.setattr(client, "execute", wrong_after_cancel)
+    report = run_virtual(monkeypatch, runner.run_suite(config(checks=["cancellation"], max_requests=6)))
+    result = check(report, "cancellation")
+    sections = result.metrics["cancellation_results"]
+    assert len(report.requests) == 6
+    assert result.status == "fail"
+    assert sections["followup"]["status"] == "inconclusive"
+    assert sections["answer"]["status"] == "fail"
+    assert result.metrics.get("reason_code") != "unfinished"
+    assert_reasons(result, "correctness_below_limit", answer_kind="mechanism", phase="after_cancellation",
+                   sentence="answers were also wrong")
 
 
 def test_recovery_baseline_failure_gets_its_own_next_step(client, monkeypatch):
@@ -1494,30 +1725,69 @@ def test_fixture_wrong_with_and_without_load_blames_the_model(client, monkeypatc
     run_virtual(monkeypatch, scenario())
 
 
-def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch):
+@pytest.mark.parametrize("wrong", ["short.code.v2", "short.copy.v2"])
+def test_inconclusive_cancellation_leads_over_wrong_answers(client, monkeypatch, wrong):
     async def scenario():
         original = client.execute
 
-        async def unproven_stop_and_wrong_copy(self, spec, **kwargs):
+        async def unproven_stop_and_wrong_probe(self, spec, **kwargs):
             result = await original(self, spec, **kwargs)
             if spec.fixture_id == "limits.stop_control.v1":
                 result.output = "unrelated"
-            if spec.fixture_id == "short.copy.v2":
+            if spec.scenario == "cancellation_probe" and spec.fixture_id == wrong:
                 result.output = "Wrong answer"
             return result
 
-        monkeypatch.setattr(client, "execute", unproven_stop_and_wrong_copy)
+        monkeypatch.setattr(client, "execute", unproven_stop_and_wrong_probe)
         report = await runner.run_suite(config(checks=["cancellation"]))
         result = check(report, "cancellation")
+        if wrong == "short.copy.v2":  # Never ran without cancellation: the miss cannot fail the check.
+            assert result.status == "inconclusive" and "answer_verdict" not in result.metrics
+            assert result.metrics["cancellation_results"]["answer"]["copy_cause"] == "uncontrolled"
+            return
+        # short.code.v2 was right in the baseline before cancellation, so cancellation caused the miss.
         assert result.status == "fail"
         verdict = result.metrics["answer_verdict"]
         assert verdict["kind"] == "mechanism" and verdict["mechanism"]["status"] == "inconclusive"
-        assert result.summary.startswith("Cancellation inconclusive: server stop enforcement")
-        assert "answers were also wrong: short.copy.v2" in result.summary
+        assert after_parts(result.summary).startswith("Cancellation inconclusive: server stop enforcement")
+        assert "answers were also wrong: short.code.v2" in result.summary
         assert "honours the stop parameter" in result.summary
         assert "worked" not in result.summary + result.detail
 
     run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("scenario_name", ["cancellation_baseline", "cancellation_probe"])
+def test_unscored_cancellation_answer_cannot_pass(client, monkeypatch, scenario_name):
+    stop_verified(monkeypatch)
+    original = client.execute
+
+    async def truncate(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        if spec.scenario == scenario_name:
+            record.output = "Incomplete answer"
+            record.finish_reason = "length"
+        return record
+
+    monkeypatch.setattr(client, "execute", truncate)
+    settings = config(checks=["cancellation"], samples=3, test_options={"cancellation": {"samples": 1}})
+    report = run_virtual(monkeypatch, runner.run_suite(settings))
+    record, = [r for r in report.requests if r.scenario == scenario_name]
+    assert record.valid and record.score is None
+    assert record.score_message == "truncated before a complete answer"
+
+    result = check(report, "cancellation")
+    sections = result.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    assert sections["server_stopped"]["status"] == "pass"
+    assert sections["answer"]["status"] == result.status == "inconclusive"
+    assert (sections["answer"]["attempted"], sections["answer"]["scored"]) == (2, 1)
+    assert record.id in result.evidence_ids
+    assert (record.id in sections["answer"]["evidence_ids"]) == (scenario_name == "cancellation_probe")
+    scored, attempted = (0, 1) if scenario_name == "cancellation_probe" else (1, 2)
+    assert_reasons(result, "missing_judgments", scored=scored, attempted=attempted,
+                   sentence="Some completed answer fixtures could not be scored.")
+    assert result.metrics["mechanism_cause"] == "unscored_answers"
 
 
 def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
@@ -1533,20 +1803,543 @@ def test_failed_server_stop_leads_over_wrong_answers(client, monkeypatch):
         async def failed_backend(run, target, client, fixtures):
             run.observations[target.name]["backend_cancellation"] = {
                 "status": "fail", "summary": "A cancelled request kept generating.", "attempted": 1,
-                "planned": 1, "probes": [{"server_stop": {"status": "fail"}}]}
+                "planned": 1, "probes": [{"status": "fail", "followup_id": "f", "followup_valid": True, "server_stop": {
+                    "status": "fail", "reason": "kept_running", "summary": "Kept running."}}]}
 
         import giraffe.backend_cancellation
         monkeypatch.setattr(giraffe.backend_cancellation, "exercise", failed_backend)
         monkeypatch.setattr(client, "execute", wrong_copy)
-        report = await runner.run_suite(config(
-            checks=["cancellation"], test_options={"cancellation": {"backend_verification": "required"}}))
+        report = await runner.run_suite(config(checks=["cancellation"]))
         result = check(report, "cancellation")
         assert result.status == "fail"
         assert result.metrics["cancellation_results"]["server_stopped"]["status"] == "fail"
+        assert result.metrics["cancellation_results"]["followup"]["status"] == "pass"
         assert result.metrics["answer_verdict"]["kind"] == "mechanism"
-        assert result.summary.startswith("Backend cancellation or follow-up inference failed; answers were also wrong:")
+        assert result.metrics["answer_verdict"]["mechanism"]["cause"] == "server_failed"
+        assert_reasons(result, "server_stop_failed", sentence="the server kept generating a cancelled request")
+        assert result.reasons[1:] == [rc.reason("correctness_below_limit", answer_kind="mechanism", phase="after_cancellation")]
+        assert after_parts(result.summary).startswith(
+            "Cancellation failed: the server kept generating a cancelled request; answers were also wrong:")
         assert "aborts cancelled requests" in result.summary
         assert "model" not in result.summary.lower()
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize(("warm_correct", "status", "copy_cause"), [
+    (False, "pass", "model"), (True, "fail", "condition"),
+])
+def test_cancellation_followup_links_the_scored_warm_control(
+    client, monkeypatch, tmp_path, warm_correct, status, copy_cause,
+):
+    """Issue #221: the same wrong follow-up has a different verdict when the matching warm reply was right."""
+    from giraffe.cli_parser import load_report
+    from giraffe.reporting import write_report
+    stop_verified(monkeypatch)
+
+    async def scenario():
+        original = client.execute
+        paraphrase = "The fox jumped over a lazy dog."
+
+        async def paraphrased_copy(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.fixture_id == "short.copy.v2" and (spec.scenario != "warm" or not warm_correct):
+                result.output = paraphrase
+                result.output_chars = len(paraphrase)
+            return result
+
+        monkeypatch.setattr(client, "execute", paraphrased_copy)
+        report = await runner.run_suite(config(checks=["serving", "cancellation"], retention="none"))
+        assert [scenario for _, scenario in client.scenarios] == [
+            "initial", "warm", "warm", "stop_control", "limits", "limits",
+            "cancellation_baseline", "client_cancel", "cancellation_probe", "cancellation_probe", "client_deadline",
+        ]
+        copies = [r for r in report.requests if r.fixture_id == "short.copy.v2"]
+        assert [r.scenario for r in copies] == ["warm", "cancellation_probe"]
+        warm, probe = copies
+        assert warm.valid and warm.score is warm_correct
+        assert probe.valid and probe.score is False and probe.output == paraphrase
+        result = check(report, "cancellation")
+        assert result.status == status
+        outcomes = result.metrics["cancellation_results"]
+        assert {key: row["status"] for key, row in outcomes.items()} == {
+            "client_cancelled": "pass", "output_limits": "pass", "followup": "pass",
+            "server_stopped": "pass", "answer": status}
+        answer = outcomes["answer"]
+        assert answer["grading_version"] == 2
+        assert answer["label"] == "Reply received, copy score failed"
+        assert answer["copy_cause"] == copy_cause
+        assert answer["replies_received"] == answer["replies_attempted"] == 2
+        assert (answer["copy_correct"], answer["copy_scored"]) == (1, 2)
+        followup_ids = [r.id for r in report.requests if r.scenario == "cancellation_probe"]
+        assert answer["evidence_ids"] == followup_ids
+        cancellation_requests = [r for r in report.requests if "cancellation" in r.check_ids]
+        assert set(result.evidence_ids) == {r.id for r in cancellation_requests} | {warm.id}
+        assert result.metrics["attempted"] == len(cancellation_requests)
+        assert result.metrics["scored"] == sum(r.score is not None for r in cancellation_requests)
+        assert result.metrics["correct"] == sum(r.score is True for r in cancellation_requests)
+        if warm_correct:
+            assert result.metrics["answer_verdict"]["kind"] == "condition"
+            assert_reasons(result, "correctness_below_limit", sentence="but right before it",
+                           answer_kind="condition", phase="after_cancellation")
+        else:
+            assert result.reasons == []
+            assert "Follow-up answer: reply received, copy score failed." in after_parts(result.summary)
+            assert "also before any cancellation" in answer["summary"]
+            assert "short.copy.v2" in result.detail and "also before any cancellation" in result.detail
+
+        path = write_report(report, tmp_path)
+        saved = load_report(path)
+        saved_result = check(saved, "cancellation")
+        assert saved_result.status == result.status
+        assert saved_result.reasons == result.reasons
+        assert saved_result.evidence_ids == result.evidence_ids
+        assert any(r.id == warm.id and r.score is warm_correct for r in saved.requests)
+        assert saved_result.metrics["cancellation_results"] == outcomes
+        assert {r.id for r in saved.requests if r.scenario == "cancellation_probe"} == set(followup_ids)
+        assert all(not r.output for r in saved.requests)
+        assert paraphrase not in path.read_text()
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("fixture_id", ["short.code.v2", "short.copy.v2"])
+def test_warmup_sent_with_another_output_cap_is_no_control_for_the_followups(client, monkeypatch, fixture_id):
+    """Only short.code has a same-cap baseline. Both fixtures ran in warm-up with a different cap."""
+    stop_verified(monkeypatch)
+    async def scenario():
+        original = client.execute
+
+        async def short_warmup_and_wrong_followup(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario in {"warm", "cancellation_probe"} and spec.fixture_id == fixture_id:
+                result.output = "Wrong answer"
+            return result
+
+        monkeypatch.setattr(client, "execute", short_warmup_and_wrong_followup)
+        report = await runner.run_suite(config(checks=["serving", "cancellation"], test_options={
+            "serving": {"max_output_tokens": 1}, "cancellation": {"max_output_tokens": 128}}))
+        caps = {r.scenario: r.requested_max_tokens for r in report.requests if r.fixture_id == fixture_id}
+        assert caps["warm"] != caps["cancellation_probe"]
+        result = check(report, "cancellation")
+        assert all(r.id not in result.evidence_ids for r in report.requests if r.scenario == "warm")
+        if fixture_id == "short.code.v2":
+            assert caps["cancellation_probe"] == caps["cancellation_baseline"]
+            row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == fixture_id)
+            assert row["control_scored"] and not row["control_failed"]
+            assert result.status == "fail" and result.metrics["answer_verdict"]["kind"] == "condition"
+        else:
+            assert "cancellation_baseline" not in caps
+            answer = result.metrics["cancellation_results"]["answer"]
+            assert result.status == "pass" and answer["copy_cause"] == "uncontrolled"
+            assert "short.copy.v2 wrong in 1 of 1, no comparable scored answer before cancellation" in answer["summary"]
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("fault", ["timeout", "invalid"])
+@pytest.mark.parametrize("warm_cap", [12, 128])
+def test_failed_cancellation_probe_still_defines_the_warm_control_settings(client, monkeypatch, fault, warm_cap):
+    async def scenario():
+        original = client.execute
+
+        async def broken_followup(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.fixture_id == "short.code.v2":
+                if spec.scenario == "cancellation_baseline":
+                    result.output = "Wrong answer"
+                elif spec.scenario == "cancellation_probe":
+                    result.valid = False
+                    if fault == "timeout":
+                        result.status = "timeout"
+            return result
+
+        monkeypatch.setattr(client, "execute", broken_followup)
+        report = await runner.run_suite(config(checks=["serving", "cancellation"], test_options={
+            "serving": {"max_output_tokens": warm_cap}, "cancellation": {"max_output_tokens": 128}}))
+        codes = {r.scenario: r for r in report.requests if r.fixture_id == "short.code.v2"}
+        warm, baseline, probe = (codes[name] for name in ("warm", "cancellation_baseline", "cancellation_probe"))
+        assert warm.score is True and warm.requested_max_tokens == warm_cap
+        assert baseline.score is False and baseline.requested_max_tokens == 128
+        assert probe.outcome == fault and probe.score is None and probe.requested_max_tokens == 128
+
+        result = check(report, "cancellation")
+        assert result.status == "fail" and result.metrics["mechanism_cause"] == "followup_failed"
+        row = next(row for row in result.metrics["answer_failures"] if row["fixture_id"] == probe.fixture_id)
+        assert row["control_failed"] == 1 and row["condition_scored"] == 0
+        matched = warm_cap == 128
+        assert row["control_scored"] == (2 if matched else 1)
+        assert (warm.id in result.evidence_ids) == matched
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("fault", ["timeout", "invalid"])
+def test_followup_request_failure_fails_cancellation(client, monkeypatch, fault):
+    async def scenario():
+        original = client.execute
+
+        async def broken_followup(self, spec, **kwargs):
+            result = await original(self, spec, **kwargs)
+            if spec.scenario == "cancellation_probe":
+                result.valid = False
+                if fault == "timeout":
+                    result.status = "timeout"
+            return result
+
+        monkeypatch.setattr(client, "execute", broken_followup)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        sections = result.metrics["cancellation_results"]
+        followup, answer = sections["followup"], sections["answer"]
+        assert result.status == "fail" and result.metrics["mechanism_cause"] == "followup_failed"
+        assert followup["status"] == "fail" and followup["reason"] == "followup_failed"
+        assert_reasons(result, "followup_failed", sentence="follow-up requests failed after client cancellation")
+        assert answer["label"] == "Follow-up request failed, no scored answer"
+        assert (answer["replies_received"], answer["replies_attempted"]) == (0, 2)
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("first,second,replies", [
+    ("local", "local", (0, 0)), ("local", "ok", (1, 1)), ("ok", "local", (1, 1)),
+    ("timeout", "local", (0, 1)), ("wrong", "local", (1, 1)),
+])
+def test_followup_preparation_failures_are_evidence_but_not_attempts(client, monkeypatch, first, second, replies):
+    stop_verified(monkeypatch)
+
+    async def scenario():
+        original = client.execute
+        outcomes = iter((first, second))
+
+        async def prepare(self, spec, *, _before_send, _wait_to_send, _on_http_status, **kwargs):
+            outcome = next(outcomes) if spec.scenario == "cancellation_probe" else "ok"
+            if outcome == "local":
+                raise ValueError("could not prepare request")
+            _before_send()
+            record = await original(self, spec, **kwargs)
+            if outcome == "timeout":
+                return record.model_copy(update={"status": "timeout", "valid": False, "output": ""})
+            if outcome == "wrong":
+                return record.model_copy(update={"output": "Wrong answer"})
+            return record
+
+        monkeypatch.setattr(client, "_supports_rate_limit_control", True, raising=False)
+        monkeypatch.setattr(client, "execute", prepare)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        sections = result.metrics["cancellation_results"]
+        followup, answer = sections["followup"], sections["answer"]
+        probes = [r for r in report.requests if r.scenario == "cancellation_probe"]
+        assert [r.not_dispatched for r in probes] == [first == "local", second == "local"]
+        assert answer["evidence_ids"] == [r.id for r in probes]
+        assert (answer["replies_received"], answer["replies_attempted"]) == replies
+        assert answer["replies_attempted"] == sum(r.sent for r in probes)
+        if first == "timeout":
+            assert result.status == followup["status"] == "fail"
+            assert_reasons(result, "followup_failed", sentence="follow-up requests failed after client cancellation")
+        elif first == "wrong":
+            assert result.status == answer["status"] == "fail"
+            assert followup["status"] == "inconclusive" and answer["copy_cause"] == "condition"
+            assert_reasons(result, "correctness_below_limit", phase="after_cancellation", sentence="answers were also wrong")
+        else:
+            assert result.status == followup["status"] == answer["status"] == "inconclusive"
+            assert answer["label"] == ("Some follow-ups not completed, copy score passed"
+                                       if "ok" in (first, second) else "No follow-up sent")
+            assert_reasons(result, "not_dispatched", sentence="prepared locally")
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_reasoning_budget_followup_is_a_reply_without_a_scored_answer(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def reasoning_only_probe(self, spec, **kwargs):
+            record = await original(self, spec, **kwargs)
+            if spec.scenario != "cancellation_probe":
+                return record
+            return record.model_copy(update={"output": "", "reasoning": "still thinking",
+                "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
+                "valid": False, "finish_reason": "length",
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
+
+        monkeypatch.setattr(client, "execute", reasoning_only_probe)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        sections = result.metrics["cancellation_results"]
+        followup, answer = sections["followup"], sections["answer"]
+        assert result.status == "inconclusive"
+        assert followup["reason"] == "reasoning_budget" and followup["status"] == "inconclusive"
+        assert answer["label"] == "Reply received, no scored answer" and answer["status"] == "inconclusive"
+        assert answer["replies_received"] == answer["replies_attempted"] == 2 and answer["copy_scored"] == 0
+        assert_reasons(result, "reasoning_budget_exhausted", fixture="followup",
+                       sentence="Reasoning exhausted the follow-up output budget before an answer")
+        assert answer["summary"] == "2 of 2 follow-ups ran out of output budget before an answer."
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_budget_exhausted_followup_never_hides_a_cancellation_caused_miss(client, monkeypatch):
+    async def scenario():
+        original = client.execute
+
+        async def wrong_code_and_reasoning_only_copy(self, spec, **kwargs):
+            record = await original(self, spec, **kwargs)
+            if spec.scenario != "cancellation_probe":
+                return record
+            if spec.fixture_id == "short.code.v2":  # Right in the baseline before cancellation.
+                record.output = "Wrong answer"
+                return record
+            return record.model_copy(update={"output": "", "reasoning": "still thinking",
+                "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
+                "valid": False, "finish_reason": "length",
+                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
+
+        monkeypatch.setattr(client, "execute", wrong_code_and_reasoning_only_copy)
+        report = await runner.run_suite(config(checks=["cancellation"]))
+        result = check(report, "cancellation")
+        sections = result.metrics["cancellation_results"]
+        followup, answer = sections["followup"], sections["answer"]
+        assert any(r.scenario == "cancellation_probe" and r.outcome == "budget_exhausted" for r in report.requests)
+        assert result.status == "fail"
+        assert followup["status"] == "inconclusive" and followup["reason"] == "reasoning_budget"
+        assert answer["label"] == "Reply received, copy score failed" and answer["status"] == "fail"
+        assert answer["copy_cause"] == "condition"
+        assert result.reasons[0].code == "correctness_below_limit"
+        assert result.reasons[1] == rc.reason("reasoning_budget_exhausted", fixture="followup")
+
+    run_virtual(monkeypatch, scenario())
+
+
+def _reasoning_only(record):
+    return record.model_copy(update={"output": "", "reasoning": "still thinking", "valid": False, "score": None,
+        "finish_reason": "length", "status": "completed", "error_code": "reasoning_budget_exhausted",
+        "error": "reasoning exhausted the output budget before an answer"})
+
+
+# Each fault owns a probe, timing record, or backend stage. Pair them to check
+# that inference health, stop verification and copy grading stay independent.
+FOLLOWUP_FAULTS = (
+    "client_error", "backend_error", "cancel_caused_miss", "client_unsent", "backend_unsent",
+    "incomplete", "probe_budget", "backend_budget", "unscored", "delayed", "no_compare",
+    "baseline_budget", "other_miss", "no_stream",
+)
+# Delay requires comparable timing. A causal miss requires a scored baseline.
+IMPOSSIBLE = {frozenset(pair) for pair in [
+    ("delayed", "no_compare"), ("delayed", "baseline_budget"), ("cancel_caused_miss", "baseline_budget"),
+]}
+
+
+def _apply_fact(state, fact):
+    records, backend = state.records, state.observations["service"]["backend_cancellation"]
+    probes = [r for r in records if r.scenario == "cancellation_probe"]
+    sent = [r for r in records if r.scenario == "backend_cancel_followup"]
+    baseline = next(r for r in records if r.scenario == "cancellation_baseline")
+    replace = {}
+    if fact == "client_error":
+        replace[probes[3].id] = probes[3].model_copy(update={"status": "timeout", "valid": False, "score": None})
+    elif fact == "incomplete":
+        replace[probes[4].id] = probes[4].model_copy(update={"status": "cancelled", "valid": False, "score": None,
+                                                             "finish_reason": None})
+    elif fact == "probe_budget":
+        replace[probes[5].id] = _reasoning_only(probes[5])
+    elif fact == "unscored":
+        replace[probes[6].id] = probes[6].model_copy(update={"score": None})
+    elif fact == "delayed":
+        replace[probes[0].id] = probes[0].model_copy(update={"first_output_ms": 5000})
+    elif fact == "cancel_caused_miss":  # short.code.v2, right in the baseline before cancellation.
+        replace[probes[2].id] = probes[2].model_copy(update={"output": "Wrong answer", "score": False})
+    elif fact == "other_miss":  # short.copy.v2 never ran without cancellation.
+        replace[probes[1].id] = probes[1].model_copy(update={"output": "Wrong answer", "score": False})
+    elif fact == "client_unsent":  # The run budget stopped the last probe.
+        replace[probes[9].id] = None
+        state.unfinished["service"].add("cancellation")
+    elif fact == "no_compare":
+        replace[baseline.id] = baseline.model_copy(update={"first_output_ms": None})
+    elif fact == "baseline_budget":
+        replace[baseline.id] = _reasoning_only(baseline)
+    elif fact == "backend_error":
+        replace[sent[0].id] = sent[0].model_copy(update={"status": "failed", "valid": False})
+        backend["probes"][0].update(failure="followup", followup_valid=False)
+    elif fact == "backend_budget":
+        replace[sent[1].id] = _reasoning_only(sent[1])
+        backend["probes"][1].update(budget="followup", followup_valid=False)
+    elif fact == "backend_unsent":
+        replace[sent[2].id] = None
+        backend["probes"][2].update(followup_id=None, followup_valid=False)
+    elif fact == "no_stream":
+        state.config = state.config.model_copy(update={"stream": False})
+    state.records = [replace.get(r.id, r) for r in records if replace.get(r.id, r) is not None]
+
+
+def _expected_followup(case):
+    for faults, status, reason, phrase in [
+        ({"client_error"}, "fail", "followup_failed", "failed after client cancellation"),
+        ({"backend_error"}, "fail", "followup_failed", "probe's follow-up request failed"),
+        ({"backend_unsent"}, "inconclusive", "followup_not_run", "probe's follow-up did not complete"),
+        ({"backend_budget"}, "inconclusive", "reasoning_budget", "probe's follow-up request exhausted"),
+        ({"probe_budget", "baseline_budget"}, "inconclusive", "reasoning_budget", "output budget before an answer"),
+        ({"client_unsent", "incomplete"}, "inconclusive", "followup_not_run", "before all planned follow-ups"),
+        ({"delayed"}, "inconclusive", "followup_delayed", "delayed after cancellation"),
+        ({"no_compare"}, "inconclusive", "no_baseline_compare", "could not be compared"),
+    ]:
+        if case & faults:
+            return status, reason, phrase
+    return "pass", "completed", "completed without delay"
+
+
+def test_followup_row_and_check_agree_for_every_fact_and_pair(client, monkeypatch):
+    """Keep the three evidence sections independent under competing faults."""
+    import copy
+    import itertools
+
+    async def scenario():
+        async def three_backend_followups(run, target, client, fixtures):
+            spec = fixtures["short"][0].model_copy(update={
+                "fixture_id": "limits.backend_cancel.followup", "scenario": "backend_cancel_followup",
+                "check_ids": ["cancellation"], "scorer": "none",
+            })
+            followups = [await run.request(target, client, spec) for _ in range(3)]
+            evidence = stopped_evidence()
+            evidence.update(attempted=3, completed=3, planned=3, probes=[
+                evidence["probes"][0] | {"followup_id": r.id} for r in followups])
+            run.observations[target.name]["backend_cancellation"] = evidence
+
+        captured = []
+        original_checks = runner._checks
+        monkeypatch.setattr(runner, "_checks", lambda run, target: captured.append(run) or original_checks(run, target))
+        monkeypatch.setattr("giraffe.backend_cancellation.exercise", three_backend_followups)
+        await runner.run_suite(config(checks=["cancellation"], test_options={"cancellation": {"samples": 10}}))
+        return captured[0]
+
+    run = run_virtual(monkeypatch, scenario())
+    target = run.config.targets[0]
+    pristine = copy.deepcopy((run.records, run.observations, run.unfinished, run.config))
+    cases = [frozenset(), *(frozenset([fact]) for fact in FOLLOWUP_FAULTS), *(
+        frozenset(pair) for pair in itertools.combinations(FOLLOWUP_FAULTS, 2) if frozenset(pair) not in IMPOSSIBLE)]
+    problems = []
+    for case in cases:
+        run.records, run.observations, run.unfinished, run.config = copy.deepcopy(pristine)
+        for fact in sorted(case):
+            _apply_fact(run, fact)
+        result = next(c for c in runner._checks(run, target) if c.id == "cancellation")
+        sections = result.metrics["cancellation_results"]
+        health, answer = sections["followup"], sections["answer"]
+        status, reason, phrase = _expected_followup(case)
+        causal_miss = "cancel_caused_miss" in case and "no_stream" not in case
+        copy_miss = case & {"cancel_caused_miss", "other_miss"}
+        recorded = [r for r in run.records if r.scenario in {"cancellation_probe", "backend_cancel_followup"}]
+        scored = [r for r in recorded if r.scenario == "cancellation_probe" and r.score is not None]
+        check_status = ("fail" if status == "fail" or causal_miss else
+                        "inconclusive" if status == "inconclusive" or case & {"no_stream", "unscored"} else "pass")
+        checks = {
+            "health status and reason": (health["status"], health["reason"]) == (status, reason),
+            "health finding": health["summary"].count(phrase) == 1,
+            "backend stop stays verified": sections["server_stopped"]["status"] == "pass",
+            "copy score": (answer["copy_correct"], answer["copy_scored"]) == (
+                sum(r.score is True for r in scored), len(scored)),
+            "copy miss visible": ("copy score failed" in answer["label"]) == bool(copy_miss),
+            "answer fails only with causal evidence": (answer["status"] == "fail") == ("cancel_caused_miss" in case),
+            "causal fixture named": ("but right before it" in answer["summary"]) == ("cancel_caused_miss" in case),
+            "uncontrolled fixture named": ("no comparable scored answer before cancellation" in answer["summary"])
+            == ("other_miss" in case),
+            "reply counts": (answer["replies_attempted"], answer["replies_received"]) == (
+                len(recorded), sum(r.status == "completed" and (r.valid or r.error_code == "reasoning_budget_exhausted")
+                                   for r in recorded)),
+            "answer evidence IDs": answer["evidence_ids"] == [r.id for r in recorded],
+            "check status": result.status == check_status,
+            "typed reasons": (not result.reasons) == (check_status == "pass"),
+        }
+        if failed := [name for name, ok in checks.items() if not ok]:
+            problems.append((sorted(case), failed, health, answer, result.status, result.reasons))
+    assert not problems, "\n".join(map(str, problems))
+
+
+@pytest.mark.parametrize("fault", ["partial_budget", "probes_timeout", "baseline_budget", "stop_budget",
+                                   "cond_miss_truncated", "baseline_wrong", "no_probe_sent", "probe_unsent"])
+def test_followup_row_names_each_fault_once_and_only_its_own(client, monkeypatch, fault):
+    async def scenario():
+        original = client.execute
+
+        async def faulty(self, spec, **kwargs):
+            record = await original(self, spec, **kwargs)
+            if fault == "partial_budget" and spec.scenario == "cancellation_probe" and spec.fixture_id == "short.copy.v2":
+                return _reasoning_only(record)
+            if fault == "probes_timeout" and spec.scenario == "cancellation_probe":
+                return record.model_copy(update={"status": "timeout", "valid": False, "output": ""})
+            if (fault == "baseline_budget" and spec.scenario == "cancellation_baseline"
+                    or fault == "stop_budget" and spec.fixture_id.startswith("limits.stop.")):
+                return _reasoning_only(record)
+            if fault == "cond_miss_truncated" and spec.scenario == "cancellation_probe":
+                update = ({"output": "Wrong answer"} if spec.fixture_id == "short.code.v2" else
+                          {"output": "The quick", "finish_reason": "length"})
+                return record.model_copy(update=update)
+            if fault == "baseline_wrong" and spec.scenario == "cancellation_baseline":
+                return record.model_copy(update={"output": "Wrong answer"})
+            return record
+
+        monkeypatch.setattr(client, "execute", faulty)
+        # Five requests run everything before the follow-ups; the sixth sends only the first of two.
+        cap = {"no_probe_sent": 5, "probe_unsent": 6}.get(fault, 100)
+        result = check(await runner.run_suite(config(checks=["cancellation"], max_requests=cap)), "cancellation")
+        sections = result.metrics["cancellation_results"]
+        health, answer = sections["followup"], sections["answer"]
+        if fault == "partial_budget":
+            assert health["status"] == "inconclusive" and health["reason"] == "reasoning_budget"
+            assert answer["label"] == "Reply received, copy score incomplete" and answer["status"] == "inconclusive"
+            assert (answer["copy_correct"], answer["copy_scored"]) == (1, 1)
+            assert_reasons(result, "reasoning_budget_exhausted", fixture="followup",
+                           sentence="Reasoning exhausted the follow-up output budget")
+            assert answer["summary"].count("output budget") == 1
+        if fault == "probes_timeout":
+            assert health["status"] == "fail" and health["reason"] == "followup_failed"
+            assert answer["label"] == "Follow-up request failed, no scored answer"
+            assert answer["summary"].count("failed after client cancellation") == 1
+            assert "compared" not in answer["summary"]
+            assert result.status == "fail"
+            assert_reasons(result, "followup_failed", sentence="follow-up requests failed after client cancellation")
+        if fault == "baseline_budget":
+            assert health["status"] == "inconclusive" and health["reason"] == "reasoning_budget"
+            assert answer["label"] == "Reply received, copy score passed"
+            assert (answer["copy_correct"], answer["copy_scored"]) == (2, 2)
+            assert (answer["replies_received"], answer["replies_attempted"]) == (2, 2)
+            sentence = "pre-cancellation baseline's output budget"
+            assert sentence in health["summary"] and sentence in answer["summary"]
+            assert_reasons(result, "reasoning_budget_exhausted", phase="baseline",
+                           sentence="pre-cancellation baseline's output budget")
+        if fault == "cond_miss_truncated":  # A missing judgment never hides a verified causal miss.
+            assert health["status"] == "pass"
+            assert result.status == answer["status"] == "fail"
+            assert_reasons(result, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                           sentence="answers went wrong only with cancellation")
+            assert answer["summary"].startswith("short.code.v2 wrong in 1 of 1, but right before it")
+            assert "answers could not be scored" in answer["summary"]
+        if fault == "baseline_wrong":
+            assert health["status"] == answer["status"] == "pass"
+            assert answer["copy_cause"] is None and answer["facts"] == ["other_miss"]
+            assert answer["label"] == "Reply received, copy score passed"
+            assert answer["summary"] == ("Follow-up replies received; short.code.v2 wrong 1 of 1 only before any "
+                                         "cancellation, right with it (1 of 1).")
+        if fault == "no_probe_sent":
+            assert result.status == health["status"] == answer["status"] == "inconclusive"
+            assert health["reason"] == "not_run"
+            assert answer["label"] == "No follow-up sent"
+            assert "compared" not in answer["summary"]
+            assert (answer["replies_received"], answer["replies_attempted"]) == (0, 0)
+        if fault == "probe_unsent":
+            assert result.status == health["status"] == answer["status"] == "inconclusive"
+            assert health["reason"] == "followup_not_run" and health["not_run"] == 1
+            assert answer["label"] == "Some follow-ups not completed, copy score passed"
+            assert (answer["replies_received"], answer["replies_attempted"]) == (1, 1)
+            assert_reasons(result, "budget_limited", minimum=8,
+                           sentence="Request budget reached before this check finished.")
+            assert rc.reason("followup_not_run") in result.reasons
+        if fault == "stop_budget":
+            assert health["status"] == answer["status"] == "pass"
+            assert sections["output_limits"]["status"] == result.status == "inconclusive"
+            assert_reasons(result, "reasoning_budget_exhausted", fixture="stop",
+                           sentence="stop fixture's output budget")
 
     run_virtual(monkeypatch, scenario())
 
@@ -1638,6 +2431,8 @@ def test_failed_limit_response_cannot_pass_cancellation(client, monkeypatch):
 
 
 def test_one_sample_still_exercises_both_output_and_stop_limits(monkeypatch):
+    stop_verified(monkeypatch)
+
     async def scenario():
         report = await runner.run_suite(config(checks=["cancellation"], samples=1))
         assert {r.fixture_id for r in report.requests if r.scenario in {"limits", "stop_control"}} == {
@@ -1680,7 +2475,7 @@ async def test_metrics_never_inherits_inference_credentials(monkeypatch, same_or
 
     def respond(request):
         seen.append(request)
-        return httpx.Response(200, text="DCGM_FI_DEV_GPU_UTIL 10\n")
+        return httpx.Response(200, text="DCGM_FI_DEV_GPU_UTIL_RATIO 0.1\n")
 
     def mock_client(**kwargs):
         return actual_client(**kwargs, transport=httpx.MockTransport(respond))
@@ -1693,7 +2488,345 @@ async def test_metrics_never_inherits_inference_credentials(monkeypatch, same_or
     assert 2 <= len(seen) <= 256
     assert all("Authorization" not in request.headers for request in seen)
     assert "local-test-key" not in report.model_dump_json()
-    assert check(report, "gpu").status == "inconclusive"  # Four missing observation families.
+    assert check(report, "gpu").status == "inconclusive"  # Three missing required families.
+
+
+def test_pre_4_9_exporter_names_reach_the_gpu_summary(monkeypatch):
+    async def scenario():
+        import httpx
+
+        actual_client = httpx.AsyncClient
+        text = "\n".join(f'{name}{{gpu="0",UUID="GPU-0"}} {value}' for name, value in (
+            ("DCGM_FI_DEV_FB_USED", 100), ("DCGM_FI_DEV_GPU_UTIL", 30), ("DCGM_FI_DEV_GPU_TEMP", 45),
+            ("DCGM_FI_DEV_CLOCK_THROTTLE_REASONS", 0), ("DCGM_FI_DEV_XID_ERRORS", 0)))
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+            **kwargs, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=text))))
+        target = Target(name="service", model="local", url="http://localhost:1234",
+                        metrics_url="http://localhost:1234/metrics")
+        report = await runner.run_suite(config(targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=0))
+        result = check(report, "gpu")
+        assert result.status == "inconclusive"
+        assert [s["status"] for s in result.metrics["snapshots"]] and not result.metrics["devices"], result.summary
+        assert "4.9.0" in result.summary and "DCGM_FI_DEV_FB_USED_BYTES" in result.summary
+
+    run_virtual(monkeypatch, scenario(), exporter=True)
+
+
+def _gpu_clock_run(monkeypatch, clock_rows):
+    """A 30 s GPU observation whose nth exporter response carries clock_rows[min(n, last)]."""
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        rows = clock_rows[min(len(served), len(clock_rows) - 1)]
+        served.append(rows)
+        stamp = int(time.time() * 1000)
+        text = "\n".join([f"{name}{{{labels}}} {value} {stamp}" for name, value in (
+            ("DCGM_FI_DEV_FB_USED_BYTES", 100), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+            ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] + [
+            f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="{window}"{extra}}} {value} {stamp}'
+            for window, extra, value in rows])
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=30,
+        max_duration_seconds=60)), exporter=True)
+    window = report.observations["targets"]["service"]["gpu_observation_window"]
+    assert len(served) == 2 and window["complete"] and window["elapsed_seconds"] < 60
+    return check(report, "gpu")
+
+
+def test_gpu_unlabeled_zero_clock_rows_are_not_coverage(monkeypatch):
+    # Review 4892549433: this one row means both no clock events and no usable samples.
+    result = _gpu_clock_run(monkeypatch, [[("300000", "", 0)]])
+    assert result.status == "pass", result.summary
+    assert "clock_events_covered" not in result.metrics and result.metrics["clock_events_published"] is True
+    assert "rolling DCGM clock-event counts cannot prove none occurred" in result.summary
+
+
+def test_gpu_unlabeled_zero_is_not_a_baseline_for_later_clock_events(monkeypatch):
+    result = _gpu_clock_run(monkeypatch, [[("60000", "", 0)], [("60000", ',clock_event="hw_slowdown"', 3)]])
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert result.summary.startswith("Adverse clock events predate observation")
+    assert [w["clock_event"] for w in result.metrics["warnings"] if w.get("clock_history_unknown")] == ["hw_slowdown"]
+
+
+PLACEHOLDER = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h"} 0'
+
+
+def _gpu_paced_run(monkeypatch, scrapes, *, explicit_exporter=True):
+    """Untimestamped GPU scrapes at 0 s (start and sampler), 15 s and 30 s (sampler) and 33 s (end).
+
+    Each entry is (normal GPU series?, extra exposition lines). Three 11 s requests keep
+    the 15 s sampler running, and the end scrape follows them.
+    """
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    labels = 'gpu="0",UUID="GPU-0",hostname="h"'
+    served = []
+
+    def respond(request):
+        assert (request.method, request.url.path) == ("GET", "/metrics")
+        normal, extra = scrapes[len(served)]
+        served.append(clock.monotonic())
+        # An unmapped DCGM row keeps every body a recognized exposition, with or without the placeholder.
+        text = "\n".join([f"DCGM_FI_DEV_SM_CLOCK{{{labels}}} 1410"] + ([
+            f"{name}{{{labels}}} {value}" for name, value in (
+                ("DCGM_FI_DEV_FB_USED_BYTES", 100 + len(served)), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+                ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))] if normal else []) + extra)
+        return httpx.Response(200, text=text)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    monkeypatch.setattr(FakeClient, "delay", 11)
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics" if explicit_exporter else None)
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu", "serving"], metrics=True, gpu_min_observation_seconds=15,
+        metrics_interval_seconds=15, concurrency=1, max_duration_seconds=120, request_timeout_seconds=60)),
+        exporter=True)
+    assert [round(at - served[0]) for at in served] == [0, 0, 15, 30, 33]
+    return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
+
+
+@pytest.mark.parametrize("second_gpu", [False, True])
+def test_gpu_clock_only_middle_scrape_keeps_in_run_events(monkeypatch, second_gpu):
+    # The 10 s window at t=15 is inside the run and expires before the next measurement.
+    slowdown = 'DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h",' \
+               'window_size_in_ms="10000",clock_event="hw_slowdown"} 3'
+    scrapes = [(i != 2, ([slowdown] if i == 2 else []) + (_dcgm_device("1", "fresh", i) if second_gpu else []))
+               for i in range(5)]
+    window, result = _gpu_paced_run(monkeypatch, scrapes)
+    assert window["complete"] and window["elapsed_seconds"] == 33
+    assert result.metrics["completed"] == (5 if second_gpu else 4)
+    assert result.status == "fail", result.summary
+    alert, = result.metrics["alerts"]
+    assert (alert["gpu"], alert["clock_event"], alert["value"], alert["snapshots"]) == ("0", "hw_slowdown", 3, [2])
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_only_end_scrape_is_not_fresh(monkeypatch, placeholder):
+    # dcgm-exporter 4.10 emits the unlabeled zero whenever its clock-event counts are empty.
+    # Review 4893049877: a placeholder-only end scrape once read as fresh and passed.
+    window, result = _gpu_paced_run(monkeypatch, [(True, [])] * 4 + [(False, [PLACEHOLDER] if placeholder else [])])
+    assert result.status == "inconclusive", result.summary
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.summary.startswith("GPU end scrape did not return fresh device samples")
+    # The placeholder proves the clock-event gauge is published, so it is not unavailable.
+    assert result.metrics["unavailable_families"] == ([] if placeholder else ["throttling"])
+    assert result.metrics["devices"][0]["disappeared_at_snapshot"] is None
+
+
+def test_gpu_blank_measurement_cannot_close_observation_window(monkeypatch):
+    blank = 'DCGM_FI_DEV_FB_USED_BYTES{gpu="0",UUID="GPU-0",hostname="h"} 9223372036854775792'
+    window, result = _gpu_paced_run(monkeypatch, [(True, [])] * 4 + [(False, [blank, PLACEHOLDER])])
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.status == "inconclusive"
+    assert_reasons(result, "gpu_observation_window_incomplete",
+                   sentence="GPU end scrape did not return fresh device samples", end_scrape_fresh=False)
+    assert "memory" in result.metrics["snapshots"][-1]["unavailable"]
+
+
+def test_discovered_gpu_exporter_keeps_sampling_after_clock_only_middle_scrape(monkeypatch):
+    scrapes = [(False, [PLACEHOLDER]) if index == 2 else
+               (True, _dcgm_device("1", "fresh", index)) for index in range(5)]
+    window, result = _gpu_paced_run(monkeypatch, scrapes, explicit_exporter=False)
+    assert FakeClient.scenarios == [("service", "initial"), ("service", "warm"), ("service", "warm")]
+    assert window["complete"] and window["end_scrape_fresh"]
+    assert result.status == "pass", result.summary
+    assert result.metrics["completed"] == 4
+    assert result.metrics["observed_gpu_count"] == 2
+    assert all(device["disappeared_at_snapshot"] is None for device in result.metrics["devices"])
+
+
+@pytest.mark.parametrize("placeholder", [True, False])
+def test_gpu_placeholder_does_not_start_the_clock_event_window(monkeypatch, placeholder):
+    slowdown = ['DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",UUID="GPU-0",hostname="h",'
+                'window_size_in_ms="30000",clock_event="hw_slowdown"} 3']
+    start = (False, [PLACEHOLDER] if placeholder else [])
+    window, result = _gpu_paced_run(monkeypatch, [start, start, (True, slowdown), (True, slowdown), (True, slowdown)])
+    # Only 18 s separate the usable scrapes, so the 30 s count may predate the observation.
+    assert result.status == "inconclusive" and not result.metrics["alerts"], result.summary
+    assert window["complete"] and window["elapsed_seconds"] == 18
+    assert result.summary.startswith("Adverse clock events predate observation")
+
+
+def _gpu_listing_run(monkeypatch, bodies, *, gpu_min_observation_seconds=30):
+    """A runner GPU observation whose nth exporter response is bodies[min(n, last)](n)."""
+    import httpx
+
+    actual_client = httpx.AsyncClient
+    served = []
+
+    def respond(request):
+        body = bodies[min(len(served), len(bodies) - 1)](len(served))
+        served.append(body)
+        return httpx.Response(200, text=body)
+
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
+        **kwargs, transport=httpx.MockTransport(respond)))
+    target = Target(name="service", model="local", url="http://localhost:1234",
+                    metrics_url="http://localhost:1234/metrics")
+    report = run_virtual(monkeypatch, runner.run_suite(config(
+        targets=[target], checks=["gpu"], metrics=True, gpu_min_observation_seconds=gpu_min_observation_seconds,
+        max_duration_seconds=60)), exporter=True)
+    return report.observations["targets"]["service"]["gpu_observation_window"], check(report, "gpu")
+
+
+def _dcgm_device(gpu, state, n, *, clock=None):
+    """Untimestamped dcgm-exporter rows for one device; memory changes per scrape n."""
+    labels = f'gpu="{gpu}",UUID="GPU-{gpu}",hostname="h"'
+    if state == "placeholder":
+        return [f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000"}} 0']
+    if state == "labeled":
+        # A GPU off the bus: dcgm-exporter 4.10 keeps its windowed rolling counts for up to W.
+        return [f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000",clock_event="{event}"}} {count}'
+                for event, count in (("gpu_idle", 280 - n), ("power_cap", 40 + n))]
+    if state == "absent":
+        return []
+    stamp = f" {int((time.time() - 600) * 1000)}" if state == "stale" else ""
+    lines = [f"{name}{{{labels}}} {value}{stamp}" for name, value in (
+        ("DCGM_FI_DEV_FB_USED_BYTES", 100 + n), ("DCGM_FI_DEV_GPU_UTIL_RATIO", .3),
+        ("DCGM_FI_DEV_GPU_TEMP_CELSIUS", 45), ("DCGM_FI_DEV_XID_ERROR", 0))]
+    return lines + ([f'DCGM_EXP_CLOCK_EVENTS_COUNT{{{labels},window_size_in_ms="300000",clock_event="{clock[0]}"}} '
+                     f'{clock[1]}'] if clock else [])
+
+
+def _dcgm_body(devices, *, clock=None):
+    """devices: [(gpu, state)] in exposition order."""
+    return lambda n: "\n".join(['DCGM_FI_DEV_SM_CLOCK{gpu="9"} 1410'] + [
+        line for gpu, state in devices for line in _dcgm_device(gpu, state, n, clock=clock)])
+
+
+@pytest.mark.parametrize("order", [("0", "1"), ("1", "0")])
+@pytest.mark.parametrize("final,verdict", [("placeholder", "inconclusive"), ("labeled", "inconclusive"),
+                                           ("stale", "inconclusive"), ("absent", "fail")])
+def test_gpu_final_placeholder_keeps_the_device_listed(monkeypatch, order, final, verdict):
+    # Review 4897166061 (F1): GPU 0 has only the unlabeled clock-event zero in the final scrape.
+    start = _dcgm_body([(gpu, "fresh") for gpu in order])
+    end = _dcgm_body([(gpu, final if gpu == "0" else "fresh") for gpu in order])
+    window, result = _gpu_listing_run(monkeypatch, [start, end])
+    assert window["complete"] and window["end_scrape_fresh"]
+    assert result.status == verdict, result.summary
+    rows = {row["gpu"]: row for row in result.metrics["devices"]}
+    assert sorted(rows) == ["0", "1"]
+    assert (rows["0"]["disappeared_at_snapshot"] is not None) == (final == "absent")
+    assert rows["1"]["disappeared_at_snapshot"] is None
+    if verdict == "inconclusive":
+        assert result.summary.startswith("GPU device samples are stale or missing in the first or last")
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_gpu_end_scrape_with_only_labeled_counts_is_not_fresh(monkeypatch, devices):
+    # Review V4-1: every GPU lost at the end while the exporter keeps its labeled rolling counts.
+    gpus = [str(gpu) for gpu in range(devices)]
+    start = _dcgm_body([(gpu, "fresh") for gpu in gpus], clock=("gpu_idle", 280))
+    end = _dcgm_body([(gpu, "labeled") for gpu in gpus])
+    window, result = _gpu_listing_run(monkeypatch, [start, end])
+    assert window["end_scrape_fresh"] is False and window["complete"] is False
+    assert result.status == "inconclusive", result.summary
+    assert result.summary.startswith("GPU end scrape did not return fresh device samples")
+    assert all(row["disappeared_at_snapshot"] is None and not row["fresh_in_first_and_last_snapshot"]
+               for row in result.metrics["devices"])
+    assert result.metrics["completed"] == 1
+    assert all("throttling" not in snap["unavailable"] for snap in result.metrics["snapshots"])
+
+
+def test_gpu_constant_rolling_clock_count_is_not_coverage(monkeypatch):
+    # Review 4897166068 (F2): two scrapes 30 s apart, the same gpu_idle=3 in a 300 s window.
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_body([("0", "fresh")], clock=("gpu_idle", 3))])
+    assert window["complete"] and window["elapsed_seconds"] == 30
+    assert result.status == "pass", result.summary
+    assert "clock_events_covered" not in result.metrics and result.metrics["clock_events_published"] is True
+    assert ("no new XID, configured temperature violation or repeated in-run adverse clock events were observed; "
+            "rolling DCGM clock-event counts cannot prove none occurred;") in result.summary
+
+
+@pytest.mark.parametrize("devices", [1, 2])
+def test_gpu_placeholders_only_keep_their_own_summary_through_the_runner(monkeypatch, devices):
+    body = _dcgm_body([(str(gpu), "placeholder") for gpu in range(devices)])
+    window, result = _gpu_listing_run(monkeypatch, [body])
+    assert window["complete"] is False and window["end_scrape_fresh"] is False
+    assert result.status == "inconclusive"
+    assert result.metrics["gpu_samples_seen"] is False and len(result.metrics["devices"]) == devices
+    assert_reasons(result, "gpu_clock_rows_only",
+                   sentence="GPU device(s) via DCGM_EXP_CLOCK_EVENTS_COUNT but publishes no GPU measurements",
+                   device_count=devices)
+
+
+def test_gpu_incomplete_window_override_still_applies_with_samples(monkeypatch):
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_body([("0", "fresh")])], gpu_min_observation_seconds=120)
+    assert window["complete"] is False and result.metrics["gpu_samples_seen"] is True
+    assert result.status == "inconclusive"
+    assert result.summary.startswith("GPU observation window shorter than exporter refresh.")
+
+
+def test_gpu_snapshot_view_marks_clock_counts_as_rolling(monkeypatch):
+    import json
+    import subprocess
+    from pathlib import Path
+
+    body = _dcgm_body([("0", "fresh"), ("1", "placeholder")], clock=("hw_slowdown", 2))
+    _, result = _gpu_listing_run(monkeypatch, [body])
+    snapshots = result.metrics["snapshots"]
+    assert all("throttling" not in snap["unavailable"] for snap in snapshots)
+    module = (Path(__file__).parents[1] / "src/giraffe/static/run-view.mjs").as_uri()
+    script = (f"import {{renderGpuSnapshots}} from {json.dumps(module)}; "
+              f"console.log(renderGpuSnapshots({json.dumps(snapshots[-1:])}))")
+    html = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True,
+                          check=True).stdout
+    assert "Unavailable: " not in html and "DCGM_FI_DEV_FB_USED_BYTES" in html
+    assert html.count("Rolling count over 300 s") == 1
+    assert "Exporter placeholder" in html and "Count unavailable" in html
+    row = next(part for part in html.split("<tr>") if "Rolling count" in part)
+    assert '<td class="mono">2 samples</td>' in row
+
+
+def _dcgm_4_10_body(*, drop_measurements=()):
+    """The 4.10.0 default fixture plus the exporter's real unlabeled clock-event row for each GPU."""
+    import re
+    from pathlib import Path
+
+    fixture = (Path(__file__).parent / "fixtures" / "dcgm_exporter_4.10.0_default.prom").read_text()
+
+    def body(n):
+        lines = []
+        for line in fixture.splitlines():
+            if line.startswith("DCGM_FI_DEV_FB_USED_BYTES{"):
+                line = re.sub(r" \S+$", f" {72031739904 + n}", line)
+            if any(f'gpu="{gpu}"' in line for gpu in drop_measurements) and not line.startswith("#"):
+                continue
+            lines.append(line)
+        for gpu, uuid_, bus in (("0", "GPU-5f1c2a3e-0b7d-4c6e-9a10-1f2e3d4c5b60", "00000000:18:00.0"),
+                                ("1", "GPU-8a9b0c1d-2e3f-4a5b-8c7d-6e5f4a3b2c10", "00000000:2A:00.0")):
+            lines.append(f'DCGM_EXP_CLOCK_EVENTS_COUNT{{gpu="{gpu}",UUID="{uuid_}",pci_bus_id="{bus}",'
+                         f'device="nvidia{gpu}",modelName="NVIDIA H100 80GB HBM3",hostname="gpu-node-01",'
+                         'window_size_in_ms="300000"} 0')
+        return "\n".join(lines)
+    return body
+
+
+@pytest.mark.parametrize("final_drop,verdict", [((), "pass"), (("0",), "inconclusive")])
+def test_gpu_dcgm_exporter_4_10_clock_event_rows_through_the_runner(monkeypatch, final_drop, verdict):
+    window, result = _gpu_listing_run(monkeypatch, [_dcgm_4_10_body(), _dcgm_4_10_body(drop_measurements=final_drop)])
+    assert window["complete"], window
+    assert result.status == verdict, result.summary
+    assert result.metrics["clock_events_published"] is True and len(result.metrics["devices"]) == 2
+    assert all(row["disappeared_at_snapshot"] is None for row in result.metrics["devices"])
+    listed = [row["labels"] for row in result.metrics["snapshots"][0]["gpu_clock_counts"]]
+    assert [entry["gpu"] for entry in listed] == ["0", "1"]
+    assert set(listed[0]) == {"gpu", "UUID", "pci_bus_id", "device", "modelName", "hostname", "window_size_in_ms"}
+    assert all("throttling" not in snap["unavailable"] for snap in result.metrics["snapshots"])
+    assert all(not sample["stale"] and sample["sample_timestamp_ms"] is None
+               for snap in result.metrics["snapshots"] for sample in snap["samples"])
 
 
 def test_stale_gpu_samples_are_unavailable(monkeypatch):
@@ -1703,8 +2836,8 @@ def test_stale_gpu_samples_are_unavailable(monkeypatch):
         actual_client = httpx.AsyncClient
         timestamp = int((time.time()-300)*1000)
         text = "\n".join(f"{name} 1 {timestamp}" for name in [
-            "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
-            "DCGM_FI_DEV_CLOCKS_EVENT_REASONS", "DCGM_FI_DEV_XID_ERRORS"])
+            "DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+            "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_FI_DEV_XID_ERROR"])
 
         def mock_client(**kwargs):
             return actual_client(**kwargs, transport=httpx.MockTransport(lambda req: httpx.Response(200, text=text)))
@@ -2048,7 +3181,7 @@ def test_metrics_trickle_has_a_total_deadline(monkeypatch):
                 for index in range(1000):
                     await asyncio.sleep(.003)
                     chunks.append(index)
-                    yield b"DCGM_FI_DEV_GPU_UTIL 1\n"
+                    yield b"DCGM_FI_DEV_GPU_UTIL_RATIO 1\n"
 
         def mock_client(**kwargs):
             return actual_client(**kwargs, transport=httpx.MockTransport(
@@ -2095,8 +3228,8 @@ def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch
     # samples stay 30 s old under the virtual run, which spends no real seconds.
     timestamp = int((time.time() - 30) * 1000)
     metrics = "\n".join(f"{name} 1 {timestamp}" for name in [
-        "DCGM_FI_DEV_FB_USED", "DCGM_FI_DEV_GPU_UTIL", "DCGM_FI_DEV_GPU_TEMP",
-        "DCGM_FI_DEV_CLOCKS_EVENT_REASONS", "DCGM_FI_DEV_XID_ERRORS",
+        "DCGM_FI_DEV_FB_USED_BYTES", "DCGM_FI_DEV_GPU_UTIL_RATIO", "DCGM_FI_DEV_GPU_TEMP_CELSIUS",
+        "DCGM_EXP_CLOCK_EVENTS_COUNT", "DCGM_FI_DEV_XID_ERROR",
     ])
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: actual_client(
         **kwargs, transport=httpx.MockTransport(lambda _: httpx.Response(200, text=metrics))))
@@ -2114,7 +3247,9 @@ def test_gpu_freshness_override_survives_shared_telemetry_collection(monkeypatch
     assert check(baseline, "gpu").status == "inconclusive"
     assert check(baseline, "gpu").metrics["warnings"][0]["historical_xid"] == 1
     assert check(strict, "gpu").status == "inconclusive"
-    assert len(check(strict, "gpu").metrics["unavailable_families"]) == 5
+    # The unlabeled clock-event row is a placeholder listing: it proves the gauge is published.
+    assert check(strict, "gpu").metrics["unavailable_families"] == ["device_errors", "memory", "temperature",
+                                                                    "utilization"]
     assert strict.observations["targets"]["service"]["serving_telemetry"]["snapshots"]
 
 
@@ -2274,7 +3409,8 @@ def test_rare_case_missing_loaded_evidence_blocks_full_pack_claim(monkeypatch, s
         assert check(report, "load").status == "inconclusive"
         assert check(report, "load").metrics["highest_accepted"] == []
         if scorer == "exact":
-            assert_reasons(check(report, "load"), "missing_case_coverage", sentence="unfinished: saved questions lack scored responses.", count=1)
+            assert_reasons(check(report, "load"), "missing_case_coverage",
+                           sentence="unfinished: saved questions lack scored responses.", count=1)
 
     run_virtual(monkeypatch, scenario())
 
@@ -3486,3 +4622,54 @@ def test_concurrency_attribution_computes_overlap_once_per_target(monkeypatch):
     records = [_timed(f"f{i % 50}", i * 50, score=i % 3 == 0) for i in range(800)]
     runner._concurrency_role(_NoDelays(), {}, records, [], records)
     assert calls <= 3 * len(records)  # near-linear: never one sweep over every record per answer
+
+
+def test_load_run_fingerprint_follows_its_custom_fixture_file(monkeypatch, tmp_path):
+    from giraffe.reporting import _settings_reasons
+
+    path = tmp_path / "fixtures.json"
+    entry = {"fixture_id": "inject", "scorer": "contains", "expected": "Bonjour",
+             "messages": [{"role": "user", "content": "Say hello in French."}]}
+
+    async def run(forbidden):
+        path.write_text(json.dumps([entry | ({"must_not_contain": forbidden} if forbidden else {})]))
+        return await runner.run_suite(load_config(custom_fixtures=str(path)))
+
+    async def scenario():
+        before = await run(None)
+        after = await run(["PWNED"])
+        assert before.manifest["fixture_pack"]["custom_sha256"] is not None
+        assert before.manifest["fixture_pack"]["custom_sha256"] != after.manifest["fixture_pack"]["custom_sha256"]
+        assert _settings_reasons(after, before)
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("check_id", ["load", "multi_user"])
+def test_custom_fixtures_scored_from_the_fingerprinted_snapshot(monkeypatch, tmp_path, check_id):
+    import hashlib
+
+    path = tmp_path / "fixtures.json"
+    entry = {"fixture_id": "inject", "scorer": "none", "must_not_contain": ["1"],
+             "messages": [{"role": "user", "content": "Count to two."}]}
+    original = (json.dumps([entry], indent=2) + "\r\n").encode()
+    path.write_bytes(original)
+    read_bytes = type(path).read_bytes
+    reads = []
+
+    def replace_after_read(source):
+        data = read_bytes(source)
+        if source == path:
+            reads.append(data)
+            path.write_text(json.dumps([entry | {"must_not_contain": ["3"]}]))
+        return data
+
+    monkeypatch.setattr(type(path), "read_bytes", replace_after_read)
+    cfg = (load_config(rate=2, duration=1, custom_fixtures=str(path)) if check_id == "load" else
+           config(checks=["multi_user"], multi_user={"levels": [1], "duration_seconds": .1},
+                  custom_fixtures=str(path)))
+    report = run_virtual(monkeypatch, runner.run_suite(cfg))
+    assert reads == [original]
+    assert report.manifest["fixture_pack"]["custom_sha256"] == hashlib.sha256(original).hexdigest()
+    replies = [r for r in report.requests if check_id in r.check_ids]
+    assert replies and all(r.score is False and r.forbidden_matches == ["1"] for r in replies)

@@ -1,14 +1,18 @@
-"""Verdict reasons of the workload checks (``workloads.results``) through the production ladder."""
+"""Verdict reasons for bounded workloads through shared evaluation and finalization."""
 from __future__ import annotations
 
 import asyncio
 
 import pytest
 
-from giraffe import runner, timing
+from giraffe import runner, states, timing
+from giraffe.cli_parser import load_report
 from giraffe.models import Limits, RequestRecord
+from giraffe.reporting import write_report
+from tests.fake_endpoint import FakeEndpoint
 from tests.reasons import assert_reasons
 from tests.test_runner import config
+from tests.test_workloads import config as endpoint_config
 
 
 def workload(check_id, records=(), *, run_setup=None, **settings):
@@ -235,8 +239,7 @@ def third_session_second_turn(**fields):
     (None, {"max_requests": 5}, "run_limit"),
 ])
 def test_sessions_stopped_early_names_each_stop(change, values, stop, monkeypatch):
-    run, check = executed(monkeypatch, "sessions", change, **values)
-    assert run.session_stop_codes == {"local:fixed:2": stop}
+    _, check = executed(monkeypatch, "sessions", change, **values)
     assert_reasons(check, "sessions_stopped_early",
                    sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
                    session_stops=[stop], sessions_stopped=1)
@@ -247,14 +250,14 @@ def test_sessions_stopped_when_live_history_outgrows_the_context(monkeypatch):
         if spec.workload.get("turn_id") == 0 and spec.workload["session_id"].endswith(":2"):
             return {"output": f"Session_0002_live{' ' * 400}"}
         return {}
-    run, check = executed(monkeypatch, "sessions", long_first_answer, context_limit=500, sessions={"modes": ["live"]})
-    assert run.session_stop_codes == {"local:live:2": "history_over_context"}
+    _, check = executed(monkeypatch, "sessions", long_first_answer, context_limit=500, sessions={"modes": ["live"]})
     assert_reasons(check, "sessions_stopped_early",
                    sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
                    session_stops=["history_over_context"], sessions_stopped=1)
 
 
-def test_sessions_stopped_when_the_workload_is_cancelled_mid_session(monkeypatch):
+@pytest.mark.parametrize("during_send", [False, True], ids=["turn-pause", "final-send"])
+def test_sessions_stopped_when_the_workload_is_cancelled_mid_session(monkeypatch, during_send):
     from giraffe import workloads
     from giraffe.models import RunConfig
     from tests.virtual_clock import run_virtual
@@ -266,19 +269,40 @@ def test_sessions_stopped_when_the_workload_is_cancelled_mid_session(monkeypatch
                      "turns": ["Remember the name.", "Repeat the name."]}})
 
     async def body():
+        sending_last_turn = asyncio.Event()
+
+        class InterruptedClient(Client):
+            async def execute(self, spec, first_output_event=None):
+                if during_send and spec.workload["turn_id"] == 1 and spec.workload["session_id"].endswith(":2"):
+                    sending_last_turn.set()
+                    await asyncio.Future()
+                return await super().execute(spec, first_output_event=first_output_event)
+
         run = runner._Run(configured, None, None)
         target = configured.targets[0]
-        task = asyncio.ensure_future(workloads.sessions(run, target, Client()))
-        await asyncio.sleep(15)  # the third conversation is in its turn pause
+        task = asyncio.create_task(workloads.sessions(run, target, InterruptedClient()))
+        if during_send:
+            await sending_last_turn.wait()
+        else:
+            await asyncio.sleep(15)  # the third conversation is in its turn pause
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
         return run, next(check for check in runner._checks(run, target) if check.id == "sessions")
+
     run, check = run_virtual(monkeypatch, body())
-    assert run.session_stop_codes == {"local:fixed:2": "interrupted"}
-    assert_reasons(check, "sessions_stopped_early",
-                   sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
-                   session_stops=["interrupted"], sessions_stopped=1)
+    if during_send:
+        assert [record.status for record in run.records] == ["completed"] * 5 + ["cancelled"]
+        final_session = check.metrics["sessions"]["sessions"][-1]
+        assert final_session["completed_turns"] == final_session["planned_turns"] == 2
+        assert final_session["stop_reason"] is None
+        assert_reasons(check, "unfinished", sentence="Requested workload coverage unfinished within shared budgets.",
+                       no_records=False)
+    else:
+        assert [record.status for record in run.records] == ["completed"] * 5
+        assert_reasons(check, "sessions_stopped_early",
+                       sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
+                       session_stops=["interrupted"], sessions_stopped=1)
 
 
 def test_sessions_stopped_when_a_sampled_input_cannot_be_prepared(monkeypatch):
@@ -290,12 +314,11 @@ def test_sessions_stopped_when_a_sampled_input_cannot_be_prepared(monkeypatch):
             return {"status": "unavailable", "reason": "requested input length could not be prepared"}
         return {"status": "calibrated", "messages": [{"role": "user", "content": prompt}], "input_tokens": tokens}
     monkeypatch.setattr(session_sampling, "prepare_session_input", prepare)
-    run, check = executed(monkeypatch, "sessions", sessions={
+    _, check = executed(monkeypatch, "sessions", sessions={
         "profile": "performance", "modes": ["live"], "sessions": 3, "concurrency": 3,
         "workloads": [{"name": "chat", "turns": ["Say hello", "Say goodbye"]}],
         # Seed 3 samples one 200-token input, in the third conversation only.
         "sampling": {"seed": 3, "input_tokens": {"values": [100, 200], "weights": [5, 1]}}})
-    assert run.session_stop_codes == {"local:live:2": "input_not_prepared"}
     assert_reasons(check, "sessions_stopped_early",
                    sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
                    session_stops=["input_not_prepared"], sessions_stopped=1)
@@ -303,8 +326,7 @@ def test_sessions_stopped_when_a_sampled_input_cannot_be_prepared(monkeypatch):
 
 def test_sessions_with_too_few_completed_conversations_per_mode(monkeypatch):
     # Every conversation stops at its second turn: the per-mode count rewrites the stop sentence.
-    run, check = executed(monkeypatch, "sessions", context_limit=230)
-    assert set(run.session_stop_codes.values()) == {"history_over_context"}
+    _, check = executed(monkeypatch, "sessions", context_limit=230)
     assert_reasons(check, "too_few_samples", sentence="Insufficient completed independent sessions per mode.",
                    mode="fixed", completed=0, required=2)
     _, check = executed(monkeypatch, "sessions", lambda count, spec: {"finish_reason": "length"} if (
@@ -449,12 +471,31 @@ def test_logprob_comparison_incomplete_names_its_coverage_gaps(change, priming, 
 ])
 def test_logprob_coverage_gaps_follow_the_sample_count_branch(stream, gap, sentence, monkeypatch):
     # Here the repetition coverage code leads; the gap labels still follow the coverage sentence's branch.
-    from giraffe.workloads import logprob_coverage_gaps
+    from giraffe.logprob_workload import assess_logprobs
     run, check = executed(monkeypatch, "consistency", lambda count, spec: logprobs()(count, spec) | {"stream": stream},
                           consistency={"levels": [1, 2], "logprobs": {"tolerance": .01, "top_logprobs": 0,
                                                                      "priming_rounds": 0, "strict": False}})
     assert sentence in check.summary and check.reasons[0].code == "repetition_coverage_insufficient"
-    assert logprob_coverage_gaps(check.metrics["logprobs"], run.records, 2) == [gap, "too_few_positions"]
+    _, comparison_reason = assess_logprobs(run.records, run.config.consistency, min_samples=2)
+    assert comparison_reason.params["coverage_gaps"] == [gap, "too_few_positions"]
+
+
+def test_logprob_budget_stop_does_not_infer_delivery_from_zero_samples(monkeypatch):
+    run, check = executed(
+        monkeypatch,
+        "consistency",
+        logprobs(),
+        max_requests=4,
+        consistency={"levels": [1, 2], "logprobs": {"response_mode": "stream", "top_logprobs": 0}},
+    )
+    assert [record.workload["level"] for record in run.records] == [1] * 4
+    assert check.status == "inconclusive"
+    assert_reasons(
+        check,
+        "logprob_comparison_incomplete",
+        sentence="Token probability consistency or capability expectation is not satisfied",
+        coverage_gaps=["too_few_positions"],
+    )
 
 
 # --- tools ---------------------------------------------------------------------------------------
@@ -511,12 +552,12 @@ def tool_check(monkeypatch, change=None, **values):
 
 
 def test_tool_components_match_the_evaluation_model():
-    from giraffe import reason_codes as rc, workloads
+    from giraffe import interaction_evaluation, reason_codes as rc
     from giraffe.models import ToolEvaluation
-    assert set(workloads.TOOL_COMPONENTS) == {
+    assert set(interaction_evaluation.TOOL_EVALUATION_COMPONENTS) == {
         name for name, field in ToolEvaluation.model_fields.items() if name != "support"}
-    assert rc.VERDICT_REASONS["tool_fixture_failed"].values["failed_components"] == frozenset(
-        {*workloads.TOOL_COMPONENTS, "request_error", "conversation"})
+    assert rc._allowed(rc.VERDICT_REASONS["tool_fixture_failed"].values["failed_components"]) == frozenset(
+        {*interaction_evaluation.TOOL_EVALUATION_COMPONENTS, "request_error", "conversation"})
 
 
 def test_tool_fixture_failed_names_the_failed_components(monkeypatch):
@@ -528,10 +569,9 @@ def test_tool_fixture_failed_names_the_failed_components(monkeypatch):
 
 
 def test_tool_fixture_failed_names_semantic_components_and_conversation_reasons(monkeypatch):
-    """Hand-built: a failed choice, arguments or conversation scores its request False, so on the live
-    path the shared limits rewrite the verdict. The reason is built here from a real run's evidence."""
+    """The shared limits supersede the tool finding when its request scores False."""
     import json
-    from giraffe import reason_codes as rc, workloads
+    from giraffe import interaction_evaluation, workloads
     from giraffe.models import CheckResult, RunConfig
     from tests.virtual_clock import run_virtual
 
@@ -558,19 +598,13 @@ def test_tool_fixture_failed_names_semantic_components_and_conversation_reasons(
         return run, next(check for check in runner._checks(run, configured.targets[0]) if check.id == "tools")
     run, live = run_virtual(monkeypatch, body())
     assert live.reasons[0].code == "workload_limits_violated"
-    failing = [r for r in run.records if r.workload.get("selection") in {"automatic", "contract"} and r.score is False]
-    failed = [session for session in run.observations["local"]["tool_conversations"] if session["status"] == "fail"]
-    components = workloads.tool_failed_components(failing, failed)
-    assert {"choice", "arguments", "conversation"} <= set(components), components
-    reasons = list(dict.fromkeys(session["reason"] for session in failed))
-    check = CheckResult(id="tools", target="local", title="Tools", status="fail",
-                        summary="Required tool fixture failed; declared choice, text and calls must pass. "
-                                "No tools were executed.",
-                        reasons=[rc.reason("tool_fixture_failed", failed_components=components, count=3,
-                                           conversation_reasons=reasons)])
-    assert reasons
+    status, summary, reason = interaction_evaluation._evaluate_tools(
+        run.records, run.observations["local"]["tool_conversations"], configured, {}
+    )
+    check = CheckResult(id="tools", target="local", title="Tools", status=status, summary=summary, reasons=[reason])
     assert_reasons(check, "tool_fixture_failed", sentence="Required tool fixture failed;",
-                   failed_components=components, conversation_reasons=reasons)
+                   count=3, conversation_reasons=["invalid_call"])
+    assert {"choice", "arguments", "conversation"} <= set(reason.params["failed_components"])
 
 
 def test_tool_task_failure_is_rewritten_by_the_shared_limits(monkeypatch):
@@ -618,3 +652,124 @@ def test_tool_timing_violations_under_client_delay(monkeypatch):
     assert_reasons(check, "client_delayed",
                    sentence="Client scheduling delay prevents attributing timing violations to the endpoint.",
                    violations=2)
+
+
+@pytest.mark.realtime(reason="The workload sends actual HTTP requests to a loopback fake endpoint.")
+@pytest.mark.parametrize("mode", ["variable_correct", "healthy"])
+async def test_mixed_workload_reasons_survive_report_round_trip(mode, tmp_path, local_tokenizer):
+    stop = asyncio.Event()
+
+    def progress(event):
+        if event["event"] == "request_completed" and "tools" in event["request"]["check_ids"]:
+            stop.set()
+
+    with FakeEndpoint(mode=mode) as endpoint:
+        report = await runner.run_suite(
+            endpoint_config(
+                endpoint,
+                checks=["serving", "consistency", "tools"],
+                consistency={"strict": True, "levels": [1], "repetitions": 2, "shapes": ["short"]},
+                tool_calling=True,
+                tool_checks={"modes": ["complete", "stream"]},
+                retention="none",
+            ),
+            stop_event=stop,
+            progress=progress,
+        )
+        sent = len(endpoint.requests)
+
+    write_report(report, tmp_path)
+    saved = load_report(tmp_path)
+    assert len(report.requests) == len(saved.requests) == sent == 11
+    selected = {result.id: result for result in report.checks}
+    restored = {result.id: result for result in saved.checks}
+    for check_id in ("serving", "consistency", "tools"):
+        live, stored = selected[check_id], restored[check_id]
+        assert stored.status == live.status
+        assert stored.reasons == live.reasons
+        assert stored.evidence_ids == live.evidence_ids
+        assert live.evidence_ids == [r.id for r in report.requests if check_id in r.check_ids]
+    assert restored["serving"].status == "pass"
+    assert restored["serving"].reasons == []
+    assert [len(restored[check_id].evidence_ids) for check_id in ("serving", "consistency", "tools")] == [3, 6, 1]
+    assert [record.scenario for record in saved.requests] == [
+        "initial", "performance_evidence_probe", "warm", "warm",
+        "consistency_c1_short_p0", "consistency_c1_short_p0",
+        "consistency_c1_short_p1", "consistency_c1_short_p1",
+        "consistency_c1_short_p2", "consistency_c1_short_p2",
+        "tools_auto_complete",
+    ]
+    assert restored["tools"].status == "inconclusive"
+    assert_reasons(
+        restored["tools"],
+        "tool_coverage_incomplete",
+        sentence="Tool fixture coverage unfinished.",
+        count=1,
+    )
+    assert runner.stop_kind_of(saved) == states.STOP_KIND_USER
+    assert saved.observations["request_counts"]["sent"] == sent
+    if mode == "variable_correct":
+        assert restored["consistency"].status == "fail"
+        assert_reasons(
+            restored["consistency"],
+            "strict_consistency_violated",
+            sentence="Configured strict consistency violated; correctness is reported independently.",
+            scope="within_level",
+            scenario="consistency_c1_short_p2",
+            distinct_answers=2,
+            level=1,
+            agreement_rate=0.5,
+        )
+    else:
+        assert restored["consistency"].status == "pass"
+        assert restored["consistency"].reasons == []
+
+    assert all(not record.output for record in saved.requests)
+
+
+def test_session_stop_reason_survives_without_private_bookkeeping(monkeypatch, tmp_path, local_tokenizer):
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    async def body():
+        stop = asyncio.Event()
+        completed_by_turn = {"session_fixed_turn0": 0, "session_fixed_turn1": 0}
+
+        def progress(event):
+            if event["event"] != "request_completed" or event["scenario"] not in completed_by_turn:
+                return
+            completed_by_turn[event["scenario"]] += 1
+            if list(completed_by_turn.values()) == [3, 2]:
+                asyncio.get_running_loop().call_soon(stop.set)
+
+        with SimEndpoint() as endpoint:
+            report = await runner.run_suite(
+                endpoint_config(
+                    endpoint,
+                    checks=["sessions"],
+                    sessions={"sessions": 3, "concurrency": 2, "modes": ["fixed"], "delay_seconds": .1},
+                    retention="none",
+                ),
+                progress=progress,
+                stop_event=stop,
+            )
+            return report, len(endpoint.requests)
+
+    report, sent = run_virtual(monkeypatch, body())
+    path = write_report(report, tmp_path)
+    saved = load_report(tmp_path)
+    sessions = next(check for check in saved.checks if check.id == "sessions")
+    assert sessions.status == "inconclusive"
+    assert_reasons(
+        sessions,
+        "sessions_stopped_early",
+        sentence="Sessions stopped at a failure or budget; complete conversation coverage not established.",
+        session_stops=["interrupted"],
+        sessions_stopped=1,
+    )
+    assert sessions.evidence_ids == [record.id for record in saved.requests if "sessions" in record.check_ids]
+    assert len(sessions.evidence_ids) == 5
+    assert saved.observations["request_counts"]["sent"] == sent == 6
+    assert runner.stop_kind_of(saved) == states.STOP_KIND_USER
+    assert "session_stop_codes" not in path.read_text()
+    assert all(not record.output for record in saved.requests)

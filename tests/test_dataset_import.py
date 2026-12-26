@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from giraffe.dataset_import import preview_dataset, try_example_config
-from giraffe.models import ConfigDraft, RunConfig
+from giraffe.models import ConfigDraft, RequestPackCase, RequestSpec, RunConfig
 from giraffe.request_pack import pack_specs
 from tests.test_judge_interfaces import judged_config
 
@@ -116,3 +116,81 @@ def test_try_example_does_not_collect_host_telemetry():
     selected = try_example_config(draft, draft.request_pack.cases[0].fixture_id, draft.targets[0].name)
     assert selected.targets[0].host_metrics_url is None
     assert draft.targets[0].host_metrics_url == "http://host/metrics"
+
+
+@pytest.mark.parametrize("text,format", [
+    ('question,answer,must_not_contain\nHello,Bonjour,PWNED\n', "csv"),
+    (json.dumps([{"question": "Hello", "answer": "Bonjour"},
+                 {"question": "Hi", "answer": "Salut", "must_not_contain": ["PWNED"]}]), "json"),
+])
+def test_row_import_rejects_must_not_contain_instead_of_dropping_it(text, format):
+    for mapping in ({}, {"input_field": "question", "expected_field": "answer"}):
+        result = preview_dataset(text, format, **mapping)
+        assert result["request_pack"] is None
+        error, = result["errors"]
+        assert error["field"] == "must_not_contain" and error["row"] == (1 if format == "csv" else 2)
+        assert "request-pack JSON" in error["message"] and '{"version": 1, "cases": [...]}' in error["message"]
+    pack = {"version": 1, "cases": [{"fixture_id": "a", "messages": [{"role": "user", "content": "Hi"}],
+                                     "scorer": "contains", "expected": "Salut", "must_not_contain": ["PWNED"]}]}
+    imported = preview_dataset(json.dumps(pack), "json")
+    assert not imported["errors"] and imported["request_pack"]["cases"][0]["must_not_contain"] == ["PWNED"]
+
+
+@pytest.mark.parametrize("text,format", [
+    ("question,answer\nPick A or B, b \n", "csv"),
+    ('[{"question":"Pick A or B","answer":" b "}]', "json"),
+])
+def test_choice_import_roundtrips_through_saved_questions(text, format):
+    imported = preview_dataset(text, format, input_field="question", expected_field="answer",
+                               scorer="choice")
+    assert not imported["errors"] and not imported["warnings"]
+    case, = imported["request_pack"]["cases"]
+    assert case["scorer"] == "choice" and case["expected"] == "B"
+    assert case["messages"] == [{"role": "user", "content": "Pick A or B"}]
+    saved = preview_dataset(json.dumps(imported["request_pack"]), "json")
+    assert saved["request_pack"] == imported["request_pack"]
+
+
+def test_request_pack_import_validates_forbidden_text_with_choice():
+    case = {"fixture_id": "item", "messages": [{"role": "user", "content": "Pick one"}],
+            "scorer": "choice", "expected": " a ", "must_not_contain": ["PWNED"]}
+
+    def preview():
+        return preview_dataset(json.dumps({"version": 1, "cases": [case]}), "json")
+
+    result = preview()
+    assert not result["errors"]
+    imported, = result["request_pack"]["cases"]
+    assert (imported["scorer"], imported["expected"], imported["must_not_contain"]) == ("choice", "A", ["PWNED"])
+
+    case["must_not_contain"] = ["a"]
+    result = preview()
+    assert result["request_pack"] is None
+    error, = result["errors"]
+    assert error["row"] == 1 and "this case can never pass" in error["message"]
+
+
+@pytest.mark.parametrize("text,format", [
+    ("q,key\nx,A\ny,private-answer", "csv"),
+    ('[{"q":"x","key":"A"},{"q":"y","key":"private-answer"}]', "json"),
+])
+def test_choice_import_identifies_invalid_row_without_echoing_input(text, format):
+    result = preview_dataset(text, format, input_field="q", expected_field="key", scorer="choice")
+    assert result["request_pack"] is None
+    error, = result["errors"]
+    assert (error["row"], error["field"]) == (2, "key")
+    assert "A-Z" in error["message"] and "private-answer" not in error["message"]
+
+
+@pytest.mark.parametrize("model,extra", [
+    (RequestPackCase, {}),
+    (RequestSpec, {"scenario": "request_pack", "check_ids": ["correctness"]}),
+])
+def test_choice_case_and_request_require_one_ascii_letter(model, extra):
+    data = dict(fixture_id="item", scorer="choice", messages=[{"role": "user", "content": "Pick"}])
+    assert model(**data, **extra, expected=" b ").expected == "B"
+    with pytest.raises(ValidationError, match="A-Z"):
+        model(**data, **extra)
+    for value in (None, "", " ", "A,B", "AB", "(B)", "1", "ı", "ſ", 2, ["B"]):
+        with pytest.raises(ValidationError, match="A-Z"):
+            model(**data, **extra, expected=value)

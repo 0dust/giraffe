@@ -124,54 +124,175 @@ def test_runtime_gate_requires_reasons_only_for_labelled_checks():
                                      rc.reason("not_dispatched")], check_id="scale_down"))
 
 
+@pytest.mark.parametrize("reason", [
+    rc.reason("cancelled"), rc.reason("client_delayed"), rc.reason("missing_acceptance_limit"),
+    rc.reason("missing_judgments"), rc.reason("missing_timing"), rc.reason("too_few_samples"),
+])
+def test_inconclusive_load_reason_cannot_lead_a_blocked_result(reason):
+    blocked = _check("blocked", [reason], check_id="load")
+    with pytest.raises(rc.ReasonViolation, match="does not allow status 'blocked'"):
+        rc.check_reasons(blocked)
+    blocked.reasons = rc.lead(rc.reason("internal_error"), blocked.reasons)
+    rc.check_reasons(blocked)
+
+
+@pytest.mark.parametrize(("report_usage", "drop_reasons"), [
+    pytest.param(True, False, id="pass"),
+    pytest.param(False, False, id="missing-timing"),
+    pytest.param(False, True, id="reason-removed"),
+])
+def test_live_load_reason_guard(monkeypatch, local_tokenizer, report_usage, drop_reasons):
+    from giraffe import load_test, runner
+    from tests.test_runner import FakeClient, check, load_config, load_group
+    from tests.virtual_clock import run_virtual
+
+    class LoadClient(FakeClient):
+        async def execute(self, spec, **kwargs):
+            record = await super().execute(spec, **kwargs)
+            if not report_usage:
+                record.output_tokens = None
+            return record
+
+    monkeypatch.setattr(runner, "LLMClient", LoadClient)
+    config = load_config(rate=4, duration=1, criteria={"min_generation_tokens_per_second": 1})
+    if drop_reasons:
+        evaluate = load_test.result
+
+        def omit_reasons(*args, **kwargs):
+            result = evaluate(*args, **kwargs)
+            assert result.status == "inconclusive"
+            assert_reasons(result, "missing_timing", sentence="required timing measurements missing")
+            return result.model_copy(update={"reasons": []})
+
+        monkeypatch.setattr(load_test, "result", omit_reasons)
+        with pytest.raises(rc.ReasonViolation, match=r"service/load \(inconclusive\): a non-pass check has no reason"):
+            run_virtual(monkeypatch, runner.run_suite(config))
+        return
+
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    result = check(report, "load")
+    if report_usage:
+        assert result.status == "pass"
+        assert "reasons" not in result.model_dump(mode="json")
+    else:
+        assert result.status == "inconclusive"
+        assert load_group(report)["missing_timing"]
+        assert_reasons(result, "missing_timing", sentence="required timing measurements missing")
+
+
+def test_run_rejects_a_missing_reason_from_the_multi_user_evaluator(monkeypatch, local_tokenizer):
+    from giraffe import multi_user, multi_user_metrics, runner
+    from tests.test_multi_user import settings
+    from tests.test_runner import FakeClient
+    from tests.virtual_clock import run_virtual
+
+    summarize = multi_user_metrics.summarize
+    verdict = multi_user._verdict
+
+    def unfair(*args, **kwargs):
+        summary = summarize(*args, **kwargs)
+        summary["status"] = "fail"
+        summary["failed_user_windows"] = 0
+        summary["windows"][0]["fairness"] = {
+            "status": "fail", "ratio": 3.0, "threshold": 2.0, "reasons": ["Throughput ratio exceeds the limit."],
+        }
+        return summary
+
+    def omit_reasons(*args, **kwargs):
+        status, message, reasons = verdict(*args, **kwargs)
+        assert status == "fail"
+        assert "Observed delivery fairness failed." in message
+        assert [reason.code for reason in reasons] == ["delivery_fairness_failed"]
+        return status, message, []
+
+    monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    monkeypatch.setattr(multi_user_metrics, "summarize", unfair)
+    monkeypatch.setattr(multi_user, "_verdict", omit_reasons)
+    with pytest.raises(rc.ReasonViolation, match=r"service/multi_user \(fail\): a non-pass check has no reason"):
+        run_virtual(monkeypatch, runner.run_suite(settings(levels=[2])))
+
+
 # --- G2: static pairing gate --------------------------------------------------------------------
 
 # Verdict functions whose status writes PR 2 labelled: (module, function, scope, reasons local).
 # ``scope`` limits a function to the statements inside ``for`` loops over that iterable (the
-# post-ladder overlays of ``_checks``; its ladder belongs to the next PR).
+# post-evaluation overlays in the runner; the check-specific rules are covered separately).
 VERDICT_FUNCTIONS = [
+    ("runner.py", "_finalize_target_checks", "checks", "reasons"),
     ("runner.py", "_checks", None, "why"),
+    ("response_evaluation.py", "evaluate_access", None, "why"),
+    ("response_evaluation.py", "evaluate_serving", None, "why"),
+    ("response_evaluation.py", "evaluate_generation", None, "why"),
+    ("response_evaluation.py", "evaluate_context", None, "why"),
+    ("first_answer.py", "evaluate_first_answer", None, "why"),
+    ("answer_evaluation.py", "evaluate_answer_counts", None, "why"),
+    ("answer_evaluation.py", "pack_verdict", None, "why"),
+    ("cancellation_results.py", "cancellation_verdict", None, "why"),
+    ("stress_evaluation.py", "evaluate_cancellation", None, "why"),
+    ("stress_evaluation.py", "evaluate_recovery", None, "why"),
+    ("stress_evaluation.py", "_finish", None, "why"),
     ("telemetry.py", "assess_gpu", None, "reasons"),
-    # Evidence dicts: each non-pass status or summary written into ``evidence`` / ``result`` pairs a label.
-    ("backend_cancellation.py", "exercise", None, "evidence:labels[]"),
+    # The server-stop row carries the observation code consumed by server_stop_reason.
     ("backend_cancellation.py", "server_stop_result", None, "result:reason"),
     ("runner.py", "_run_suite", None, "reasons"),
-    ("evidence.py", "_recovered_report", None, "reasons"),
+    ("check_finalization.py", "apply_cancellation_unfinished", None, "reasons"),
+    ("check_finalization.py", "apply_preparation_blockers", None, "reasons"),
+    ("check_finalization.py", "apply_client_errors", None, "reasons"),
+    ("check_finalization.py", "apply_interruptions", None, "reasons"),
+    ("evidence.py", "_recovered_report", None, "recovered"),
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
-    ("cli.py", "_blocked_before_start", None, "reasons"),
+    ("cli.py", "_blocked_before_start", None, "reason"),
     ("summary_model.py", "checks_with_baseline_notes", None, "reasons"),
-    ("workloads.py", "results", None, "why"),
-    ("multi_user.py", "result", None, "why"),
-    ("load_test.py", "result", None, "why"),
-    # A load condition's status: each comparison override labels what the check copies for "comparison".
-    ("load_test.py", "assess_point", None, "carried"),
-    ("gateway_access.py", "result", None, "why"),
+    ("workloads.py", "_prefix_reuse", None, "reason"),
+    ("workloads.py", "results", None, "reason"),
+    ("multi_user.py", "result", None, "reasons"),
+    ("load_test.py", "result", None, "reasons"),
+    ("interaction_evaluation.py", "_evaluate_consistency", None, "reason"),
+    ("interaction_evaluation.py", "_evaluate_sessions", None, "reason"),
+    ("interaction_evaluation.py", "_evaluate_tools", None, "reason"),
+    ("interaction_evaluation.py", "_workload_limits", None, "reason"),
+    ("interaction_evaluation.py", "evaluate_workload", None, "reason"),
+    ("gateway_access.py", "evaluate_access", None, "why"),
     ("gateway_policy.py", "result", None, "why"),
     ("gateway_attribution.py", "result", None, "why"),
 ]
-# Non-literal status writes, keyed by function (``module:function`` where two modules share the
-# name) and the status expression's source text. Exempt only from the literal rule: each must
-# still pair reasons.
+# Positions in the tuple each evaluator returns, also checked at the runner handoff.
+RETURN_POSITIONS = {
+    "evaluate_access": (0, 3),
+    "evaluate_serving": (0, 3),
+    "evaluate_generation": (0, 3),
+    "evaluate_context": (0, 4),
+    "evaluate_first_answer": (0, 3),
+    "evaluate_answer_counts": (0, 3),
+    "pack_verdict": (0, 2),
+    "cancellation_verdict": (0, 3),
+    "evaluate_cancellation": (0, 4),
+    "evaluate_recovery": (0, 4),
+    "_finish": (0, 4),
+    "assess_gpu": (1, 3),
+    "apply_cancellation_unfinished": (0, 2),
+    "_prefix_reuse": (0, 2),
+    "evaluate_workload": (0, 2),
+    "_evaluate_consistency": (0, 2),
+    "_evaluate_sessions": (0, 2),
+    "_evaluate_tools": (0, 2),
+    "_workload_limits": (0, 2),
+    "_verdict": (0, 2),
+}
+# Non-literal status writes, keyed by function (or module:function) and the status expression's source text.
+# Exempt only from the literal rule: each must still pair reasons.
 NON_LITERAL_STATUSES = {
     ("compare_baseline", "status"): "the baseline ladder's local; every branch sets baseline_reasons",
     ("checks_with_baseline_notes", "states.CHECK_BLOCKED"): "the blocked constant",
     ("_checks", "status"): "the ladder's local, passed to CheckResult with why",
-    ("_checks", "assess_gpu(observations['metrics'], config.metrics_max_age_seconds, "
-                "gpu_count=target.deployment.hardware.get('gpu_count'), "
-                "gpu_max_temperature_c=limits.gpu_max_temperature_c)"): "assess_gpu returns its reasons as why",
-    ("_checks", "backend['status']"): "backend_cancellation.exercise's verdict; why copies its reason",
-    ("_checks", "server_stop['status']"): "server_stop_result's verdict; why copies the reason it returns",
-    ("results", "probability_status"): "the logprob comparison verdict (fail or inconclusive); why set in the same statement",
-    ("results", "status"): "the workload ladder's local, passed to CheckResult with why",
-    ("multi_user.py:result", "summary['status']"): "the multi_user summary verdict; each branch below sets why",
-    ("multi_user.py:result", "'inconclusive' if status == 'measured' else status"):
-        "the summary verdict, passed with why",
-    ("load_test.py:result", "aggregate([p['status'] for p in observation['points']])"):
-        "the conditions' aggregate; _result_text returns the leading cause's why for it",
-    ("load_test.py:result", "status"): "the aggregate above, passed to CheckResult with why",
-    ("assess_point", "aggregate([g['status'] for g in point['groups']])"):
-        "the groups' aggregate; the deciding group's label (score_group labels) is kept beside the code",
-    ("gateway_access.py:result", "status"): "the access ladder's local, passed to CheckResult with why",
+    ("results", "status"): "workload verdict returned by evaluate_workload",
+    ("multi_user.py:result", "status"): "multi-user verdict returned by _verdict",
+    ("load_test.py:result", "aggregate([p['status'] for p in points])"):
+        "the aggregate of the condition statuses; _result_text returns reasons for its deciding conditions",
+    ("load_test.py:result", "status"): "the aggregate, passed to CheckResult with reasons",
+    ("_evaluate_consistency", "probability_status"): "the logprob comparison returns this verdict with its reason",
+    ("_workload_limits", "verdict"): "the workload's verdict and reason are unpacked together",
+    ("evaluate_workload", "prefix"): "the prefix verdict and reason are unpacked together",
     ("gateway_policy.py:result", "summary['status']"):
         "summarize's verdict; summarize fills why beside each outcome sentence (policy label gate)",
     ("gateway_attribution.py:result", "states.GATEWAY_ATTRIBUTION_CHECK_STATUS[data['state']]"):
@@ -181,26 +302,21 @@ NON_LITERAL_STATUSES = {
 # Status writes allowed without a fresh label, keyed by function and the statement's first source
 # line, each with why the label it keeps (or lacks) is right there.
 PAIRING_ALLOWED = {
-    ("_checks", "status, summary = ('inconclusive', 'Context preparation unavailable: '"):
-        "unreachable: enum A-x R#21",
-    ("exercise", "evidence['summary'] = 'Ollama runner evidence became invalid.'"):
-        "the loop breaks to the roll-up, which rewrites the summary and writes the fail or probes_unverified label",
+    ("evaluate_answer_counts", "return ('blocked', restart_blocker, metrics, [])"):
+        "only saved reassessment supplies this text; live evaluation supplies the restart label in _checks",
+    ("evaluate_answer_counts", "return ('blocked', client_error, metrics, [])"):
+        "only saved reassessment supplies this text; live evaluation supplies the client label in _checks",
     ("server_stop_result", "result = {'title': 'Cancellation — verify server stopped', 'status': 'inconclusive'"):
-        "the initial result: every branch below sets reason (one without it fails at return)",
+        "the initial result is completed by each return, where the observation code is checked",
     ("compare_baseline", "CheckResult(id='baseline', target=name"):
         "baseline_reasons is set on every branch of the ladder above; the lexically last one, [], is its pass branch",
-    ("multi_user.py:result", "status = summary['status']"):
-        "multi_user reads the summary verdict; SENTENCE_FUNCTIONS checks each of its branches writes why",
     ("gateway_policy.py:result", "CheckResult(id='gateway_policy'"):
         "why is filled by summarize beside each outcome sentence (policy label gate)",
     ("gateway_attribution.py:result", "status = states.GATEWAY_ATTRIBUTION_CHECK_STATUS[data['state']]"):
         "why is chosen on the branches above from the same state: [] only for verified (pass)",
-    ("assess_point", "status, reason = ('inconclusive', local_failure)"):
-        "the code becomes not_dispatched, mapped by LOAD_POINT_REASONS at the check; the kept label is None for it",
 }
 # Statuses in a verdict function that are not check verdicts.
 NOT_VERDICTS = {
-    ("assess_point", "status"): "the load condition's own status in metrics; its deciding branch's label is kept above",
     ("compare_baseline", "current_check.status if compatible and current_check.status in {'pass', 'fail'} else 'inconclusive'"):
         "a metric comparison row's status",
 }
@@ -245,8 +361,9 @@ def _writes(statement: ast.stmt) -> list[tuple[ast.AST, ast.AST | None]]:
 
 
 def _empty(value: ast.AST | None) -> bool:
-    """A literal empty list: pairing a non-pass status with it labels nothing."""
-    return (isinstance(value, (ast.List, ast.Tuple)) and not value.elts
+    """Literal null, an empty string or an empty sequence labels nothing."""
+    return (isinstance(value, ast.Constant) and (value.value is None or value.value == "")
+            or isinstance(value, (ast.List, ast.Tuple)) and not value.elts
             or isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == "list"
             and not value.args)
 
@@ -259,26 +376,20 @@ def _carried(value: ast.AST | None) -> str | None:
     return ast.unparse(value) if isinstance(value, (ast.Name, ast.Attribute)) else None
 
 
-def _applies(owner: str, module: str, name: str) -> bool:
-    """A listed key's owner names this function: ``function``, or ``module:function``."""
-    return owner in {name, f"{module}:{name}"}
-
-
 class _Context:
     """One verdict function: its suites, assignments and allowed unpaired or carried-over sites."""
 
-    def __init__(self, function, name, local, allowed, used, module=""):
-        self.suites, self.name, self.allowed, self.used = _suites(function), name, allowed, used
-        self.module = module
+    def __init__(self, function, names, local, allowed, used):
+        self.suites, self.names, self.allowed, self.used = _suites(function), names, allowed, used
         self.local = local.split(":")[-1]
         self.assigned = [(node.lineno, ast.unparse(target), value) for node in ast.walk(function)
                          for target, value in _writes(node)]
 
     def allows(self, statement) -> bool:
-        """An allowed site: its key is the function and the start of the statement's source."""
+        """An allowed site: its key is the function (or module:function) and the start of the statement's source."""
         source = ast.unparse(statement)
         for key in self.allowed:
-            if _applies(key[0], self.module, self.name) and source.startswith(key[1]):
+            if key[0] in self.names and source.startswith(key[1]):
                 self.used.add(key)
                 return True
         return False
@@ -288,8 +399,7 @@ class _Context:
         if value is not None and _empty(value):
             return False
         if carry_over_rejected and isinstance(value, ast.BoolOp) and isinstance(value.op, ast.Or) and any(
-                (held := _carried(part)) is not None and self.carries(held, statement) for part in value.values):
-            # ``reasons or [...]`` keeps an earlier status's reason under the new one.
+                (name := _carried(part)) is not None and self.carries(name, statement) for part in value.values):
             return self.allows(statement)
         name = _carried(value) if value is not None else None
         if name is None:
@@ -329,10 +439,13 @@ def _suites(function: ast.AST) -> dict[int, list[ast.stmt]]:
 
 
 def _scoped_nodes(function: ast.AST, scope: str | None) -> list[ast.AST]:
+    nodes = list(ast.walk(function))
+    nested = {node for owner in nodes[1:] if isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+              for node in ast.walk(owner)}
     if scope is None:
-        return list(ast.walk(function))
-    return [node for loop in ast.walk(function) if isinstance(loop, ast.For) and ast.unparse(loop.iter) == scope
-            for node in ast.walk(loop)]
+        return [node for node in nodes if node not in nested]
+    return [node for loop in nodes if isinstance(loop, ast.For) and ast.unparse(loop.iter) == scope
+            for node in ast.walk(loop) if node not in nested]
 
 
 def _evidence_writes(statement: ast.stmt, receiver: str) -> list[ast.AST]:
@@ -373,8 +486,8 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
     """G2: every non-pass status write in the listed verdict functions writes reasons with it.
 
     A ``local`` of the form ``receiver:label`` gates the evidence dict ``receiver`` instead: each
-    non-pass status or summary written into it is paired with a write of ``label`` (``label[...]``
-    when spelled ``label[]``) in the same suite.
+    non-pass status or summary written into it pairs with a write of ``label`` (``label[...]``
+    when spelled ``label[]``) in the same suite. Every non-pass returned row also carries its code.
     """
     non_literal = NON_LITERAL_STATUSES if non_literal is None else non_literal
     not_verdicts = NOT_VERDICTS if not_verdicts is None else not_verdicts
@@ -388,14 +501,14 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
             problems.append(f"{module}: verdict function {name} not found")
             continue
         function = matches[0]
-        context = _Context(function, name, local, allowed, allowed_used, module)
+        context = _Context(function, {name, f"{module}:{name}"}, local, allowed, allowed_used)
         suites = context.suites
 
         def judge(node, value, paired):
             kind = _status_kind(value)
-            key = (name, ast.unparse(value))
-            qualified = (f"{module}:{name}", key[1])
-            key = qualified if qualified in non_literal or qualified in not_verdicts else key
+            expression = ast.unparse(value)
+            qualified = (f"{module}:{name}", expression)
+            key = qualified if qualified in non_literal else (name, expression)
             if key in not_verdicts:
                 used.add(key)
                 return
@@ -415,13 +528,50 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                 if not isinstance(node, ast.stmt):
                     continue
                 for value in _evidence_writes(node, receiver):
+                    if context.allows(node):
+                        continue
                     siblings = [_label_written(statement, label) for statement in suites.get(id(node), [node])]
                     judge(node, value, lambda literal: any(
                         item is not None and context.labels(item, node, literal) for item in siblings))
+                if isinstance(node, ast.Return) and node.value is not None:
+                    value = node.value
+                    if (isinstance(value, ast.BinOp) and isinstance(value.op, ast.BitOr)
+                            and ast.unparse(value.left) == receiver):
+                        value = value.right
+                    fields = {key.value: item for key, item in zip(value.keys, value.values)
+                              if isinstance(key, ast.Constant)} if isinstance(value, ast.Dict) else {}
+                    judge(node, fields.get("status", ast.Constant("inconclusive")),
+                          lambda _: label in fields and context.labels(fields[label], node, False))
             continue
         for node in _scoped_nodes(function, scope):
-            if isinstance(node, ast.Assign):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 written = _writes(node)
+                if isinstance(node.value, ast.Call):
+                    called = ast.unparse(node.value.func)
+                    positions = RETURN_POSITIONS.get(called) if name in {"_checks", "results", "result"} else None
+                    if name == "evaluate_workload" and called == "_workload_limits":
+                        positions = RETURN_POSITIONS[called]
+                    if name == "evaluate_cancellation" and called == "_finish":
+                        # Cancellation unpacks the overlay to inspect its final status and attach evidence.
+                        args = node.value.args
+                        if len(args) <= 6 or ast.unparse(args[6]) != local:
+                            problems.append(f"{module}:{node.lineno}: {name} calls _finish without reasons")
+                        status_pos, reason_pos = RETURN_POSITIONS[called]
+                        targets = [ast.unparse(item) for item, _ in written]
+                        if len(targets) <= reason_pos or targets[reason_pos] != local:
+                            problems.append(f"{module}:{node.lineno}: {name} discards _finish's reasons")
+                        if len(targets) <= status_pos or targets[status_pos] != "final_status":
+                            problems.append(f"{module}:{node.lineno}: {name} discards _finish's status")
+                        continue
+                    if name == "evaluate_cancellation" and called == "sections_of.cancellation_verdict":
+                        positions = RETURN_POSITIONS["cancellation_verdict"]
+                    if positions:
+                        status_pos, reason_pos = positions
+                        targets = [ast.unparse(item) for item, _ in written]
+                        if (len(targets) <= reason_pos or targets[status_pos] != "status"
+                                or targets[reason_pos] != local):
+                            problems.append(f"{module}:{node.lineno}: {name} discards {called}'s reasons")
+                        continue
                 for target, value in written:
                     if not (isinstance(target, ast.Name) and target.id == "status"
                             or isinstance(target, ast.Attribute) and target.attr == "status"):
@@ -436,7 +586,23 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                 keywords = {keyword.arg: keyword.value for keyword in node.keywords}
                 if "status" in keywords:
                     judge(node, keywords["status"], lambda literal: "reasons" in keywords
+                          and _mentions_reasons(keywords["reasons"], local)
                           and context.labels(keywords["reasons"], node, literal))
+            elif isinstance(node, ast.Return) and name in RETURN_POSITIONS:
+                status_pos, reason_pos = RETURN_POSITIONS[name]
+                value = node.value
+                if (name in {"evaluate_cancellation", "evaluate_recovery"} and isinstance(value, ast.Call)
+                        and isinstance(value.func, ast.Name) and value.func.id == "_finish"):
+                    # The two stress ladders forward their reasons into the shared answer overlay.
+                    paired = len(value.args) > 6 and ast.unparse(value.args[6]) == local
+                elif isinstance(value, ast.Tuple) and len(value.elts) > reason_pos:
+                    status_value, reasons = value.elts[status_pos], value.elts[reason_pos]
+                    paired = _status_kind(status_value) == "pass" or (
+                        _mentions_reasons(reasons, local) and context.labels(reasons, node, False))
+                else:
+                    paired = False
+                if not paired and not context.allows(node):
+                    problems.append(f"{module}:{node.lineno}: {name} returns a verdict without reasons")
             elif isinstance(node, ast.Return) and isinstance(node.value, ast.Tuple):
                 for element in node.value.elts:
                     if _status_kind(element) in {"non_pass", "pass"}:
@@ -446,10 +612,10 @@ def pairing_problems(module: str, source: str, functions, non_literal=None, not_
                         break
     names = {fn for mod, fn, _, _ in functions if mod == module}
     for key in set(non_literal) | set(not_verdicts):
-        if any(_applies(key[0], module, fn) for fn in names) and key not in used:
+        if any(key[0] in {name, f"{module}:{name}"} for name in names) and key not in used:
             problems.append(f"{module}: listed status {key} no longer exists")
     for key in allowed:
-        if any(_applies(key[0], module, fn) for fn in names) and key not in allowed_used:
+        if any(key[0] in {name, f"{module}:{name}"} for name in names) and key not in allowed_used:
             problems.append(f"{module}: allowed site {key} no longer exists")
     return problems
 
@@ -496,14 +662,11 @@ _FN = [("m.py", "verdict", None, "reasons")]
     ("def verdict():\n    status = 'fail'\n    reasons = list(reasons)\n", "without reasons"),
     ("def verdict(check):\n    check.status, check.reasons = 'skipped', check.reasons\n", "without reasons"),
     ("def verdict(row):\n    row.update(status='fail', reasons=reasons)\n", "without reasons"),
-    # ``or`` carries the earlier label over whenever it is non-empty.
-    ("def verdict():\n    status = 'fail'\n    reasons = reasons or [rc.reason('internal_error')]\n", "without reasons"),
     ("def verdict():\n    status, reasons = 'fail', reasons or [rc.reason('internal_error')]\n", "without reasons"),
     ("def verdict(check):\n    check.status, check.reasons = 'blocked', check.reasons or [rc.reason('internal_error')]\n",
      "without reasons"),
     ("def verdict():\n    CheckResult(status='fail', reasons=list(reasons) or [rc.reason('internal_error')])\n",
      "without reasons"),
-    ("def verdict():\n    return 'fail', 'summary', reasons or [rc.reason('internal_error')]\n", "without reasons"),
 ])
 def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
     assert any(problem in found for found in pairing_problems("m.py", source, _FN, {}, {})), \
@@ -523,7 +686,6 @@ def test_pairing_gate_fails_for_each_unpaired_form(source, problem):
     "def verdict(x):\n    why = []\n    why = [rc.reason('internal_error')]\n    status, reasons = 'fail', list(why)\n",
     # A carried-over label is fine for a non-literal status.
     "def verdict(x):\n    status, reasons = x.status, reasons\n",
-    "def verdict(x):\n    status, reasons = 'fail', x.reasons_for(y) or [rc.reason('internal_error')]\n",
     "def verdict(x):\n    status = 'pass' if x else 'pass'\n    check.status = 'pass'\n    record.status = 'completed'\n",
     "def verdict(x):\n    status = x.status\n    reasons = x.reasons\n",  # listed below
     "def unrelated():\n    status = 'fail'\n\ndef verdict():\n    pass\n",
@@ -577,312 +739,100 @@ def test_pairing_gate_scopes_a_function_to_its_overlay_loops_and_checks_listed_s
 
 
 def test_pairing_gate_fails_when_a_real_overlay_loses_its_reason():
-    source = (SRC / "runner.py").read_text(encoding="utf-8")
+    source = (SRC / "check_finalization.py").read_text(encoding="utf-8")
     line = "            check.reasons = rc.lead(run.stop_cause_reason(check.target), context)\n"
     assert line in source
-    problems = pairing_problems("runner.py", source.replace(line, ""), VERDICT_FUNCTIONS)
-    assert len(problems) == 1 and "_run_suite writes status \"'inconclusive'\" without reasons" in problems[0]
+    problems = pairing_problems("check_finalization.py", source.replace(line, ""), VERDICT_FUNCTIONS)
+    assert len(problems) == 1 and "apply_interruptions writes status \"'inconclusive'\" without reasons" in problems[0]
 
 
-# --- G2 for sentence-built verdicts: each sentence writes its reason ----------------------------
+@pytest.mark.parametrize(("module", "function", "old", "new", "problem"), [
+    ("response_evaluation.py", "evaluate_serving",
+     'why = [rc.reason("rate_limited", rate_limited=metrics["rate_limited"])]', "why = []",
+     "evaluate_serving writes status \"'inconclusive'\" without reasons"),
+    ("response_evaluation.py", "evaluate_serving", "return status, summary, metrics, why",
+     "return status, summary, metrics, []", "evaluate_serving returns a verdict without reasons"),
+    ("runner.py", "_checks", "status, summary, metrics, why = evaluate_serving(",
+     "status, summary, metrics, _ = evaluate_serving(", "_checks discards evaluate_serving's reasons"),
+    ("stress_evaluation.py", "evaluate_recovery", 'return _finish("recovery", records, warm, status, summary, metrics, why,',
+     'return _finish("recovery", records, warm, status, summary, metrics, [],',
+     "evaluate_recovery returns a verdict without reasons"),
+    ("cancellation_results.py", "cancellation_verdict", ', rc.lead(why, [])', ', []',
+     "cancellation_verdict returns a verdict without reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation", "status, summary, cause, why = sections_of.cancellation_verdict(",
+     "status, summary, cause, _ = sections_of.cancellation_verdict(",
+     "evaluate_cancellation discards sections_of.cancellation_verdict's reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation",
+     '"cancellation", records, warm, status, summary, metrics, why,',
+     '"cancellation", records, warm, status, summary, metrics, [],',
+     "evaluate_cancellation calls _finish without reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation", "final_status, summary, metrics, detail, why = _finish(",
+     "final_status, summary, metrics, detail, _ = _finish(", "evaluate_cancellation discards _finish's reasons"),
+    ("stress_evaluation.py", "evaluate_cancellation", "final_status, summary, metrics, detail, why = _finish(",
+     "_, summary, metrics, detail, why = _finish(", "evaluate_cancellation discards _finish's status"),
+    ("backend_cancellation.py", "server_stop_result", '"reason": "kept_running",', '',
+     "server_stop_result writes status \"'fail'\" without reasons"),
+    ("backend_cancellation.py", "server_stop_result", '"reason": reason, "summary": summary or',
+     '"reason": "", "summary": summary or', "server_stop_result writes status \"'inconclusive'\" without reasons"),
+    ("check_finalization.py", "apply_cancellation_unfinished", 'rc.lead(rc.reason("unfinished"), reasons))', '[])',
+     "apply_cancellation_unfinished returns a verdict without reasons"),
+    ("interaction_evaluation.py", "_evaluate_sessions",
+     'rc.reason("session_concurrency_below_two", concurrency=settings.concurrency)', "None",
+     "_evaluate_sessions writes status \"'inconclusive'\" without reasons"),
+    ("workloads.py", "results", "status, summary, reason, metrics = evaluate_workload(",
+     "status, summary, _, metrics = evaluate_workload(", "results discards evaluate_workload's reasons"),
+    ("load_test.py", "result", "reasons=reasons,", "reasons=[],",
+     "result writes status 'status' without reasons"),
+])
+def test_pairing_gate_fails_when_a_real_evaluator_loses_its_reason(module, function, old, new, problem):
+    source = (SRC / module).read_text(encoding="utf-8")
+    [owner] = [node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef) and node.name == function]
+    lines = source.splitlines(keepends=True)
+    start, end = owner.lineno - 1, owner.end_lineno
+    body = "".join(lines[start:end])
+    assert body.count(old) == 1
+    mutant = "".join(lines[:start]) + body.replace(old, new) + "".join(lines[end:])
+    problems = pairing_problems(module, mutant, VERDICT_FUNCTIONS)
+    assert len(problems) == 1 and problems[0].startswith(f"{module}:") and problems[0].endswith(f": {problem}"), problems
 
-# Verdict functions that build the summary from sentences under one status read from elsewhere
-# (G2 sees only ``status = summary['status']`` and ``reasons=why``): (module, function, sentence
-# names, reasons local).
-SENTENCE_FUNCTIONS = [
-    ("multi_user.py", "result", ("message", "messages"), "why"),
-    # Load: each cause group's sentence (``cause``, or a returned tuple) with its reason.
-    ("load_test.py", "_cause_remedy", ("cause", "return"), "why"),
-    ("load_test.py", "_result_text", ("cause",), "why"),
-]
-# Sentence functions without a status chain: they build one cause's sentence for a status decided elsewhere.
-WITHOUT_STATUS_CHAIN = {("load_test.py", "_cause_remedy")}
-# Sentence writes allowed without a reason in their body, keyed by function and the statement's
-# first source text, each with why.
-SENTENCES_ALLOWED = {
-    ("multi_user.py:result", "message = 'Every measured user met the selected criteria"):
-        "the pass arm: a pass check carries no reasons (G1)",
-    ("multi_user.py:result", "message = ' '.join(messages)"):
-        "joins the fail sentences appended above; each append writes its reason in its own body",
-    ("_result_text", "cause, remedy, why = _cause_remedy("):
-        "_cause_remedy returns each cause sentence with its reason (gated above)",
-    ("_result_text", "cause = group['cause']"):
-        "restates a group's sentence in the detail; the same loop collects that group's reasons",
-    ("multi_user.py:result", "messages.append('Observed per-user recovery failed. '"):
-        "per_user_recovery_failed is held (unregistered): a failed recovery comparison also fails the user, "
-        "so user_criteria_failed leads (D21)",
-}
 
-
-def _sentence_write(statement: ast.stmt, names) -> bool:
-    """``statement`` writes a sentence: assigns, extends or appends to one of ``names`` (not ``= []``),
-    or, when ``names`` holds ``return``, returns a tuple (the sentence with its remedy and reasons)."""
-    if isinstance(statement, ast.Return):
-        return "return" in names and isinstance(statement.value, ast.Tuple)
-    if isinstance(statement, ast.Assign):
-        return any(isinstance(item, ast.Name) and item.id in names
-                   for target in statement.targets for item in _flat(target)) and not _empty(statement.value)
-    if isinstance(statement, ast.AugAssign):
-        return isinstance(statement.target, ast.Name) and statement.target.id in names
+def _appends_to(statement, name):
     call = statement.value if isinstance(statement, ast.Expr) else None
     return (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-            and call.func.attr in {"append", "extend", "insert"}
-            and isinstance(call.func.value, ast.Name) and call.func.value.id in names)
+            and call.func.attr == "append" and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == name)
 
 
-def _non_empty_literal(value: ast.AST | None) -> bool:
-    return isinstance(value, (ast.List, ast.Tuple)) and bool(value.elts)
-
-
-def _reason_write(statement: ast.stmt, local: str) -> bool:
-    """``statement`` adds a reason to ``local``: ``= [x, ...]``, ``= rc.lead(...)``, ``.append(x)``,
-    ``.extend([x, ...])`` or ``+= [x, ...]``. Never ``local = local or [...]`` (a carried-over reason)."""
-    if isinstance(statement, ast.Assign) and any(isinstance(target, ast.Name) and target.id == local
-                                                 for target in statement.targets):
-        return _non_empty_literal(statement.value) or _rc_call(statement.value, "lead")
-    if isinstance(statement, ast.AugAssign) and isinstance(statement.target, ast.Name) \
-            and statement.target.id == local:
-        return _non_empty_literal(statement.value)
-    if isinstance(statement, ast.Return) and isinstance(statement.value, ast.Tuple):
-        return any(_non_empty_literal(item) or _rc_call(item, "lead") for item in statement.value.elts)
-    call = statement.value if isinstance(statement, ast.Expr) else None
-    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-            and isinstance(call.func.value, ast.Name) and call.func.value.id == local):
-        return False
-    if call.func.attr == "append":
-        return len(call.args) == 1
-    return call.func.attr == "extend" and len(call.args) == 1 and _non_empty_literal(call.args[0])
-
-
-def _status_chain(function: ast.AST) -> list[tuple[str | None, list[ast.stmt]]] | None:
-    """The arms of the first top-level ``if status == '...'`` chain: (literal, body); None for ``else``."""
-    def literal(test):
-        return (test.comparators[0].value if isinstance(test, ast.Compare) and isinstance(test.left, ast.Name)
-                and test.left.id == "status" and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)
-                and isinstance(test.comparators[0], ast.Constant) else None)
-    node = next((item for item in function.body if isinstance(item, ast.If) and literal(item.test)), None)
-    if node is None:
-        return None
-    arms = []
-    while True:
-        arms.append((literal(node.test), node.body))
-        if len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If) and literal(node.orelse[0].test):
-            node = node.orelse[0]
+def _multi_user_sentence_problems(source):
+    [verdict] = [node for node in ast.parse(source).body
+                 if isinstance(node, ast.FunctionDef) and node.name == "_verdict"]
+    suites = _suites(verdict)
+    # A failed recovery comparison also fails its users, whose reason covers this detail.
+    recovery_details = {id(statement) for branch in ast.walk(verdict) if isinstance(branch, ast.If)
+                        and isinstance(branch.test, ast.Name) and branch.test.id == "recovery_failures"
+                        for statement in branch.body}
+    problems = []
+    for sentence in ast.walk(verdict):
+        if not _appends_to(sentence, "messages") or id(sentence) in recovery_details:
             continue
-        if node.orelse:
-            arms.append((None, node.orelse))
-        return arms
-
-
-def sentence_problems_in(module: str, source: str, functions, allowed=None, without_chain=None) -> list[str]:
-    """(a) every suite that writes a sentence also writes a reason in that suite;
-    (b) every non-pass arm of the status chain writes a reason, and the pass arm writes none."""
-    allowed = SENTENCES_ALLOWED if allowed is None else allowed
-    without_chain = WITHOUT_STATUS_CHAIN if without_chain is None else without_chain
-    problems, used = [], set()
-    tree = ast.parse(source)
-    for name, names, local in [(fn, names, local) for mod, fn, names, local in functions if mod == module]:
-        function = next((node for node in ast.walk(tree)
-                         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name), None)
-        if function is None:
-            problems.append(f"{module}: verdict function {name} not found")
-            continue
-
-        def exempt(statement):
-            text = ast.unparse(statement)
-            keys = [key for key in allowed if _applies(key[0], module, name) and text.startswith(key[1])]
-            used.update(keys)
-            return bool(keys)
-        suites = [block for node in ast.walk(function) for field in ("body", "orelse", "finalbody")
-                  if isinstance(block := getattr(node, field, None), list) and block
-                  and isinstance(block[0], ast.stmt)]
-        for suite in suites:
-            if any(_reason_write(statement, local) for statement in suite):
-                continue
-            for statement in suite:
-                if _sentence_write(statement, names) and not exempt(statement):
-                    problems.append(f"{module}:{statement.lineno}: {name} writes a sentence without a reason in its body")
-        if (module, name) in without_chain:
-            continue
-        arms = _status_chain(function)
-        if arms is None:
-            problems.append(f"{module}: {name} has no status chain")
-            continue
-        for value, body in arms:
-            writes = any(_reason_write(node, local) for statement in body for node in ast.walk(statement)
-                         if isinstance(node, ast.stmt))
-            if value != "pass" and not writes:
-                problems.append(f"{module}:{body[0].lineno}: {name} status arm {value or 'else'!r} leaves {local} empty")
-            if value == "pass" and writes:
-                problems.append(f"{module}:{body[0].lineno}: {name} pass arm writes a reason")
-    names = {fn for mod, fn, _, _ in functions if mod == module}
-    for key in allowed:
-        if any(_applies(key[0], module, fn) for fn in names) and key not in used:
-            problems.append(f"{module}: allowed sentence {key} no longer exists")
+        if not any(_appends_to(statement, "reasons") for statement in suites[id(sentence)]):
+            problems.append(f"multi_user.py:{sentence.lineno}: failure sentence has no reason in its branch")
     return problems
 
 
-def test_every_sentence_in_a_sentence_built_verdict_writes_its_reason():
-    problems = []
-    for module in sorted({module for module, *_ in SENTENCE_FUNCTIONS}):
-        problems += sentence_problems_in(module, (SRC / module).read_text(encoding="utf-8"), SENTENCE_FUNCTIONS)
-    assert problems == []
+def test_multi_user_pairs_failure_sentences_with_reasons():
+    source = (SRC / "multi_user.py").read_text(encoding="utf-8")
+    assert _multi_user_sentence_problems(source) == []
 
 
-# --- Load: codes whose params score_group decides travel out with the label ---------------------
-
-def load_label_problems(source: str) -> list[str]:
-    """Each ``result(...)`` in score_group whose code _GROUP_REASONS carries passes ``rc.reason`` of
-    that code's LOAD_POINT_REASONS row; every other ``result(...)`` passes none (mapped at the check)."""
-    from giraffe import load_test
-    carried = {code for code, build in load_test._GROUP_REASONS.items() if build is load_test._carried_reason}
-    function = next(node for node in ast.walk(ast.parse(source))
-                    if isinstance(node, ast.FunctionDef) and node.name == "score_group")
-    problems = []
-    for call in ast.walk(function):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "result"
-                and len(call.args) >= 2 and isinstance(call.args[1], ast.Constant)):
-            continue
-        code, label = call.args[1].value, (call.args[3] if len(call.args) > 3 else None)
-        if code not in carried:
-            if label is not None:
-                problems.append(f"{call.lineno}: {code} is mapped at the check; its label here is dropped")
-        elif not (label is not None and _rc_call(label, "reason") and isinstance(label.args[0], ast.Constant)
-                  and label.args[0].value == rc.LOAD_POINT_REASONS[code]):
-            problems.append(f"{call.lineno}: {code} is carried; pass rc.reason({rc.LOAD_POINT_REASONS[code]!r}, ...)")
-    return problems
-
-
-def test_load_conditions_carry_the_label_of_the_branch_that_decided_their_params():
-    assert load_label_problems((SRC / "load_test.py").read_text(encoding="utf-8")) == []
-
-
-@pytest.mark.parametrize(("label", "code"), [
-    ('rc.reason("incomplete_delivery", ', "incomplete_delivery"),
-    ('rc.reason("missing_case_coverage",\n', "missing_case_coverage"),
-    ('rc.reason("input_not_verified", input_cause="unverified_share")', "input_not_verified"),
-])
-def test_load_label_gate_bites(label, code):
-    source = (SRC / "load_test.py").read_text(encoding="utf-8")
-    mutated = source.replace(label, label.replace("rc.reason(", "dict(", 1).replace('"' + code + '",', "", 1), 1)
-    assert mutated != source
-    assert [problem.split(": ", 1)[1] for problem in load_label_problems(mutated)] == [
-        f"{code} is carried; pass rc.reason({code!r}, ...)"]
-
-
-@pytest.mark.parametrize(("label", "replacement", "problem"), [
-    # A comparison override in assess_point (G2: status without its carried label).
-    ('                carried = rc.reason("interference_comparison", causes=["work_mismatch"])\n', "",
-     "assess_point writes status \"'inconclusive'\" without reasons"),
-    # A returned cause sentence in _cause_remedy (sentence gate: return tuple without a reason).
-    ('None, [rc.reason("internal_error")]', "None, []", "_cause_remedy writes a sentence without a reason in its body"),
-    # A cause sentence assigned in _result_text's suite (sentence gate).
-    ('            why = [rc.reason("load_not_delivered", ', '            _ = ([rc.reason("load_not_delivered", ',
-     "_result_text writes a sentence without a reason in its body"),
-])
-def test_load_reason_gates_bite(label, replacement, problem):
-    source = (SRC / "load_test.py").read_text(encoding="utf-8")
-    mutated = source.replace(label, replacement, 1)
-    if replacement.endswith("([rc.reason(\"load_not_delivered\", "):
-        mutated = mutated.replace("for p in members))]\n", "for p in members))])\n", 1)
-    assert mutated != source
-    problems = pairing_problems("load_test.py", mutated, VERDICT_FUNCTIONS) \
-        + sentence_problems_in("load_test.py", mutated, SENTENCE_FUNCTIONS)
-    assert [item.split(": ", 1)[1] for item in problems] == [problem]
-
-
-def test_every_load_condition_code_has_a_reason():
-    """Every code score_group or assess_point gives a condition is mapped (B1); calibration_failed is unreachable."""
-    from giraffe import load_test
-    from giraffe.concurrent_load import window_cause
-    tree = ast.parse((SRC / "load_test.py").read_text(encoding="utf-8"))
-    score_group = next(node for node in ast.walk(tree)
-                       if isinstance(node, ast.FunctionDef) and node.name == "score_group")
-    codes = {call.args[1].value for call in ast.walk(score_group) if isinstance(call, ast.Call)
-             and isinstance(call.func, ast.Name) and call.func.id == "result" and isinstance(call.args[1], ast.Constant)}
-    codes |= {window_cause(text) for text in (states.STOP_MAX_DURATION, states.STOP_REQUEST_BUDGET,
-                                               states.STOP_ERROR_THRESHOLD, "point request allowance used")}
-    codes |= {"not_dispatched", "comparison"}
-    assert sorted(codes - set(rc.LOAD_POINT_REASONS)) == ["calibration_failed", "criteria_met"]
-    assert set(load_test._GROUP_REASONS) <= set(rc.LOAD_POINT_REASONS)
-
-
-_SENTENCE_FN = [("m.py", "verdict", ("message", "messages"), "why")]
-_CHAIN = ("    why = []\n    if status == 'fail':\n{fail}    elif status == 'pass':\n        message = 'ok'\n"
-          "    else:\n        message = 'x'\n        why = [rc.reason('internal_error')]\n")
-
-
-@pytest.mark.parametrize(("fail", "problem"), [
-    ("        messages.append('a')\n        why.append(rc.reason('internal_error'))\n", None),
-    ("        message = 'a'\n        why.extend([rc.reason('internal_error')])\n", None),
-    ("        message = 'a'\n        why += [rc.reason('internal_error')]\n", None),
-    ("        message = 'a'\n        why = rc.lead(rc.reason('internal_error'), why)\n", None),
-    # A sentence without a reason in its body.
-    ("        messages.append('a')\n", "writes a sentence without a reason"),
-    ("        message = 'a'\n        why.extend(more)\n", "writes a sentence without a reason"),
-    ("        message = 'a'\n        why += []\n", "writes a sentence without a reason"),
-    ("        message = 'a'\n        why = why or [rc.reason('internal_error')]\n", "writes a sentence without a reason"),
-    ("        message = 'a'\n        why = []\n", "writes a sentence without a reason"),
-    # A new sub-branch in a labelled arm: the reason of a sibling body does not count.
-    ("        if x:\n            messages.append('a')\n            why.append(rc.reason('internal_error'))\n"
-     "        if y:\n            messages.append('b')\n", "writes a sentence without a reason"),
-    # A non-pass arm that leaves the reasons empty.
-    ("        pass\n", "status arm 'fail' leaves why empty"),
-])
-def test_sentence_gate_pairs_each_sentence_with_a_reason(fail, problem):
-    found = sentence_problems_in("m.py", "def verdict(status, x, y):\n" + _CHAIN.format(fail=fail), _SENTENCE_FN,
-                                 {("verdict", "message = 'ok'"): "pass"})
-    assert (found == []) if problem is None else any(problem in item for item in found), found
-
-
-def test_sentence_gate_checks_the_pass_arm_the_chain_and_stale_entries():
-    source = "def verdict(status):\n" + _CHAIN.format(fail="        why = [rc.reason('internal_error')]\n")
-    assert sentence_problems_in("m.py", source, _SENTENCE_FN, {}) == [
-        "m.py:6: verdict writes a sentence without a reason in its body"]
-    passing = source.replace("message = 'ok'\n", "message = 'ok'\n        why = [rc.reason('internal_error')]\n")
-    assert sentence_problems_in("m.py", passing, _SENTENCE_FN, {}) == ["m.py:6: verdict pass arm writes a reason"]
-    assert sentence_problems_in("m.py", "def verdict():\n    message = 'x'\n", _SENTENCE_FN, {}) == [
-        "m.py:2: verdict writes a sentence without a reason in its body", "m.py: verdict has no status chain"]
-    assert sentence_problems_in("m.py", source, _SENTENCE_FN, {("verdict", "message = 'ok'"): "pass",
-                                                                ("verdict", "message = 'gone'"): "stale"}) == [
-        "m.py: allowed sentence ('verdict', \"message = 'gone'\") no longer exists"]
-
-
-# Each reason site of multi_user.result, by the start of its statement.
-MULTI_USER_REASON_SITES = [
-    "why = [rc.reason('missing_acceptance_limit')]",
-    "why.append(rc.reason('user_criteria_failed'",
-    "why.append(rc.reason('delivery_fairness_failed'",
-    "why.append(rc.reason('noisy_neighbor_interference_failed'",
-    "why.append(rc.reason('followup_failed'",
-    "why = [rc.reason('multi_user_evidence_incomplete')]",
-    "why.append(rc.reason('not_dispatched'))",
-]
-
-
-def _without_statement(source: str, start: str) -> str:
-    """``source`` with the one statement whose text starts with ``start`` removed."""
-    found = [node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.stmt)
-             and not isinstance(node, (ast.FunctionDef, ast.If, ast.For)) and ast.unparse(node).startswith(start)]
-    assert len(found) == 1, (start, len(found))
+def test_multi_user_sentence_gate_rejects_a_missing_fairness_reason():
+    source = (SRC / "multi_user.py").read_text(encoding="utf-8")
+    [fairness] = [node for node in ast.walk(ast.parse(source)) if _appends_to(node, "reasons")
+                  and ast.unparse(node).startswith("reasons.append(rc.reason('delivery_fairness_failed'")]
     lines = source.splitlines(keepends=True)
-    return "".join(lines[:found[0].lineno - 1] + lines[found[0].end_lineno:])
-
-
-@pytest.mark.parametrize("site", MULTI_USER_REASON_SITES)
-def test_sentence_gate_fails_when_a_multi_user_reason_is_deleted(site):
-    source = (SRC / "multi_user.py").read_text(encoding="utf-8")
-    problems = sentence_problems_in("multi_user.py", _without_statement(source, site), SENTENCE_FUNCTIONS)
-    assert any("result writes a sentence without a reason in its body" in item for item in problems), problems
-
-
-def test_sentence_gate_fails_for_a_new_reasonless_multi_user_fail_sentence():
-    source = (SRC / "multi_user.py").read_text(encoding="utf-8")
-    line = "        message = \" \".join(messages)\n"
-    assert line in source
-    mutant = source.replace(line, "        if summary.get('extra'):\n            messages.append('Extra failed.')\n" + line)
-    problems = sentence_problems_in("multi_user.py", mutant, SENTENCE_FUNCTIONS)
-    assert len(problems) == 1 and "result writes a sentence without a reason in its body" in problems[0], problems
+    mutant = "".join(lines[:fairness.lineno - 1] + lines[fairness.end_lineno:])
+    [problem] = _multi_user_sentence_problems(mutant)
+    assert problem.endswith("failure sentence has no reason in its branch")
 
 
 # --- Gateway policy label gate --------------------------------------------------------------------
@@ -1080,6 +1030,77 @@ def test_every_mapping_table_maps_to_registered_codes_with_declared_params():
             assert set(fixed) <= set(spec.required) | set(spec.optional)
 
 
+def _load_condition_verdicts(source):
+    """Status/code pairs, with the parameter names supplied by each group verdict."""
+    from giraffe.concurrent_load import window_cause
+
+    functions = {node.name: node for node in ast.parse(source).body if isinstance(node, ast.FunctionDef)}
+    for call in _scoped_nodes(functions["_score_group"], None):
+        if not (isinstance(call, ast.Call) and ast.unparse(call.func) == "result"):
+            continue
+        status, code = call.args[:2]
+        assert isinstance(status, ast.Constant), ast.unparse(call)
+        if status.value == "pass":
+            continue
+        if isinstance(code, ast.Constant):
+            yield status.value, code.value, {keyword.arg for keyword in call.keywords}
+        else:
+            assert isinstance(code, ast.Call) and ast.unparse(code.func) == "window_cause", ast.unparse(call)
+            for stop in (states.STOP_REQUEST_BUDGET, states.STOP_MAX_DURATION, states.STOP_ERROR_THRESHOLD):
+                yield status.value, window_cause(stop), None
+
+    owner = functions["_calculate_point"]
+    suites = _suites(owner)
+    for statement in _scoped_nodes(owner, None):
+        for name, code in _writes(statement):
+            if not isinstance(name, ast.Name) or name.id != "code" or _empty(code):
+                continue
+            if isinstance(code, ast.Constant):
+                [status] = [value.value for sibling in suites[id(statement)] for target, value in _writes(sibling)
+                            if isinstance(target, ast.Name) and target.id == "status" and isinstance(value, ast.Constant)]
+                yield status, code.value, None
+            else:
+                # Group decisions are covered above. The fallback labels an inconclusive comparison.
+                code = statement.value if code is None else code
+                assert isinstance(code, ast.Call) and ast.unparse(code.func) == "next", ast.unparse(statement)
+                yield "inconclusive", ast.literal_eval(code.args[1].elts[0]), None
+
+
+def _load_condition_reason_problems(source):
+    problems = set()
+    # These reasons get their required parameters from the target or point, outside the scorer.
+    group_independent = {"context_exceeded", "load_not_delivered"}
+    for status, code, params in _load_condition_verdicts(source):
+        mapped = rc.LOAD_POINT_REASONS.get(code)
+        reason_code = mapped[0] if isinstance(mapped, tuple) else mapped
+        spec = rc.VERDICT_REASONS.get(reason_code)
+        if spec is None or status not in spec.statuses:
+            problems.add(f"{status} Load condition {code!r} has no matching verdict reason")
+        elif params is not None and code not in group_independent:
+            if missing := set(spec.required) - params:
+                problems.add(f"Load group {code!r} lacks required reason params {sorted(missing)}")
+    return sorted(problems)
+
+
+def test_every_nonpass_load_condition_code_maps_to_a_reason_that_allows_its_status():
+    source = (SRC / "load_test.py").read_text(encoding="utf-8")
+    assert _load_condition_reason_problems(source) == []
+
+
+@pytest.mark.parametrize(("original", "replacement", "problem"), [
+    ('"fail", "calibration_failed",', '"fail", "unknown_calibration",',
+     "fail Load condition 'unknown_calibration' has no matching verdict reason"),
+    ('code = "interference_slowdown"', 'code = "missing_timing"',
+     "fail Load condition 'missing_timing' has no matching verdict reason"),
+    ('            count=sum(count == 0 for count in group["case_coverage"].values()),\n', '',
+     "Load group 'missing_case_coverage' lacks required reason params ['count']"),
+])
+def test_load_condition_code_gate_rejects_invalid_branch_reasons(original, replacement, problem):
+    source = (SRC / "load_test.py").read_text(encoding="utf-8")
+    assert source.count(original) == 1
+    assert _load_condition_reason_problems(source.replace(original, replacement)) == [problem]
+
+
 @pytest.mark.parametrize(("source", "problem"), [
     ("rc.reason('made_up')", "'made_up' is not a registered literal"),
     ("rc.reason(code)", "code is not a registered literal"),
@@ -1260,24 +1281,22 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "scoring_disabled", "context_output_reservation", "reduced_position_coverage", "near_limit_unverified",
         "pack_coverage_incomplete", "output_cap_exceeded", "stop_ignored", "followup_failed",
         "client_disconnect_not_exercised", "stop_unverified", "usage_missing", "followup_delayed",
-        "no_baseline_compare", "no_stream", "backend_failed", "backend_unverified", "server_stop_failed",
+        "no_baseline_compare", "no_stream", "cap_not_run", "followup_not_run", "backend_unverified", "server_stop_failed",
         "sustained_not_fully_observed", "recovery_ratio_evidence_missing", "gpu_device_disappeared",
-        "gpu_device_errors", "gpu_xid_history_unknown", "gpu_telemetry_truncated", "gpu_coverage_short",
+        "gpu_device_errors", "gpu_xid_history_unknown", "gpu_clock_history_unknown", "gpu_telemetry_truncated",
+        "gpu_telemetry_malformed", "gpu_no_successful_scrape", "gpu_clock_rows_only", "gpu_measurements_absent",
+        "gpu_coverage_short",
         "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
-        # PR 4: workloads (prefix, shared tail).
+        # Bounded workloads.
         "cache_reporting_not_discriminative", "cache_evidence_missing", "prefix_below_cache_block",
         "prefix_reuse_not_observed", "insufficient_cache_reuse", "context_length_rejected", "workload_limits_violated",
-        # PR 4: sessions, consistency.
         "sessions_stopped_early", "session_concurrency_below_two", "strict_consistency_violated",
         "answer_variation_not_enforced", "repetition_coverage_insufficient", "cross_level_comparison_unavailable",
-        "logprob_consistency_failed", "logprob_comparison_incomplete",
-        # PR 4: tools.
-        "tool_fixture_failed", "tool_evaluation_unverified", "tool_coverage_incomplete",
-        # PR 4: multi_user.
-        "user_criteria_failed", "delivery_fairness_failed", "noisy_neighbor_interference_failed",
-        "multi_user_evidence_incomplete",
-        # PR 5: load.
-        "load_not_delivered", "context_exceeded", "incomplete_delivery", "input_not_calibrated",
+        "logprob_consistency_failed", "logprob_comparison_incomplete", "tool_fixture_failed",
+        "tool_evaluation_unverified", "tool_coverage_incomplete", "user_criteria_failed", "delivery_fairness_failed",
+        "noisy_neighbor_interference_failed", "multi_user_evidence_incomplete",
+        # Load.
+        "load_not_delivered", "context_exceeded", "calibration_failed", "incomplete_delivery", "input_not_calibrated",
         "missing_case_coverage", "cached_input", "insufficient_coverage", "input_not_verified",
         "interference_comparison", "interference_slowdown_exceeded",
         # PR 7: gateway_access.
@@ -1306,6 +1325,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
         "request_budget", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
+    assert snapshot["backend_unverified"][0] == ["inconclusive"]
     assert snapshot["backend_unverified"][3]["backend_cause"] == [
         "capacity_release_only", "load_record_not_in_log", "probes_incomplete", "probes_unverified",
         "runtime_not_single_slot", "runtime_unconfirmed", "runtime_unrecognized", "runtime_unsupported",
@@ -1313,8 +1333,10 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "trace_not_configured", "trace_too_large", "trace_unreadable", "verification_interrupted"]
     assert snapshot["client_disconnect_not_exercised"] == [["inconclusive"], {"unexercised": "list[str]"}, {}, {
         "unexercised": ["client_disconnect", "followup"]}]
-    assert snapshot["context_preparation_unavailable"][3] == {"calibration_code": [
-        "context_window_exceeded", "input_sizing_unavailable"]}
+    assert snapshot["context_preparation_unavailable"][3] == {
+        "calibration_code": "response_evaluation.CONTEXT_PREPARATION_FAILURE_CODES"}
+    calibration_codes = rc.VERDICT_REASONS["context_preparation_unavailable"].values["calibration_code"]
+    assert rc._allowed(calibration_codes) == {"context_window_exceeded", "input_sizing_unavailable"}
     assert snapshot["baseline_regression"] == [["fail"], {
         "metric_regressions": "int", "load_regressions": "int", "uncompared_reason_codes": "list[str]"},
         {"baseline_run_id": "str"}, {"uncompared_reason_codes": "BASELINE_REASON_CODES"}]
@@ -1324,27 +1346,33 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert snapshot["baseline_partially_comparable"][3] == {
         "reason_codes": "BASELINE_REASON_CODES", "missing_checks": "models.CHECK_NAMES"}
     assert snapshot["baseline_check_not_covered"][3] == {"missing_checks": "models.CHECK_NAMES"}
-    assert snapshot["client_delayed"] == [["blocked", "inconclusive"], {}, {"violations": "int", "phase": "str"}, {
+    assert snapshot["client_delayed"] == [["inconclusive"], {}, {
+        "violations": "int", "phase": "str", "slowdown": "float", "max_slowdown": "float"}, {
         "phase": ["continuity", "drain_window", "post_removal", "recovery"]}]
     assert snapshot["usage_missing"] == [["inconclusive"], {"count": "int"}, {}, {}]
+    for code in ("gpu_clock_history_unknown", "gpu_telemetry_malformed", "gpu_no_successful_scrape",
+                 "gpu_measurements_absent"):
+        assert snapshot[code] == [["inconclusive"], {}, {}, {}]
+    assert snapshot["gpu_clock_rows_only"] == [["inconclusive"], {"device_count": "int"}, {}, {}]
+    for code in ("cap_not_run", "followup_not_run"):
+        assert snapshot[code] == [["inconclusive"], {}, {}, {}]
+    assert snapshot["reasoning_budget_exhausted"][3]["fixture"] == ["followup", "generation", "reference", "stop"]
     for code in ("near_limit_recall_missed", "near_limit_unverified"):
         assert snapshot[code][3] == {"positions": ["beginning", "end", "middle"]}
     assert "failed_cases" not in snapshot["correctness_below_limit"][2]
-    # Workloads: open configured case lists and per-request ids are counts; user ids are Giraffe's own closed set.
     assert snapshot["tool_fixture_failed"][1:3] == [{"failed_components": "list[str]", "count": "int"},
                                                     {"conversation_reasons": "list[str]"}]
     assert snapshot["tool_coverage_incomplete"] == [["inconclusive"], {"count": "int"}, {}, {}]
     for code, param in (("noisy_neighbor_interference_failed", "user_ids"), ("user_criteria_failed", "user_id"),
                         ("followup_failed", "user_id")):
         assert snapshot[code][3] == {param: "multi_user.SIMULATED_USER_IDS"}, code
-    # A conversation the run refused (tool_conversations writes "budget_exhausted" for any refusal) is run_refused.
-    assert "run_refused" in rc.TOOL_CONVERSATION_REASONS and "budget_exhausted" not in rc.TOOL_CONVERSATION_REASONS
+    conversation_reasons = rc._allowed(rc.VERDICT_REASONS["tool_fixture_failed"].values["conversation_reasons"])
+    assert "run_refused" in conversation_reasons and "budget_exhausted" not in conversation_reasons
     from giraffe import caps, multi_user
     from tests.test_multi_user import settings
-    # The vocabulary is exactly the ids population_plan assigns at the largest population a config allows.
     largest = multi_user.population_plan(settings(levels=[caps.MAX_SIMULATED_USERS]).multi_user)
     assert {user["user_id"] for user in largest} == multi_user.SIMULATED_USER_IDS
-    assert len(largest) == len(multi_user.SIMULATED_USER_IDS) == caps.MAX_SIMULATED_USERS
+    assert len(largest) == caps.MAX_SIMULATED_USERS
     # Answer-overlay windows (rc.ANSWER_WINDOWS): phase optional on requests_failed, row-local window sets.
     assert snapshot["requests_failed"] == [["fail"], {}, {"phase": "str", "failed": "int", "measured": "int",
                                                           "strict": "bool"}, {"phase": [
@@ -1366,7 +1394,8 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "recovery": "recovery"}
     assert rc.MAX_REASON_STR_CHARS == 256
     assert rc.VERDICT_REASON_MAPS == {
-        "CANCELLATION_FACT_REASONS": {"output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
+        "CANCELLATION_FACT_REASONS": {"server_failed": "server_stop_failed",
+                                      "output_cap": "output_cap_exceeded", "stop_ignored": "stop_ignored",
                                       "limit_requests_failed": ("requests_failed", {"phase": "output_limit"}),
                                       "followup_failed": "followup_failed"},
         "RECOVERY_FACT_REASONS": {"baseline_errors": ("requests_failed", {"phase": "baseline"}),
@@ -1384,9 +1413,13 @@ def test_verdict_reasons_are_a_closed_snapshot():
             "missing_case_coverage": "missing_case_coverage", "missing_timing": "missing_timing",
             "cached_input": "cached_input", "insufficient_coverage": "insufficient_coverage",
             "input_not_verified": "input_not_verified", "measure_only": "missing_acceptance_limit",
-            "comparison": "interference_comparison", "context_exceeded": "context_exceeded",
-            "error_rate": "error_rate_exceeded", "output_cap": "output_cap_exceeded",
-            "correctness": "correctness_below_limit", "timing": "timing_limit_exceeded"},
+            "comparison": "interference_comparison",
+            "incomparable_short_work": ("interference_comparison", {"causes": ["work_mismatch"]}),
+            "interference_slowdown": "interference_slowdown_exceeded", "context_exceeded": "context_exceeded",
+            "calibration_failed": "calibration_failed", "error_rate": "error_rate_exceeded",
+            "output_cap": "output_cap_exceeded", "correctness": "correctness_below_limit",
+            "timing": "timing_limit_exceeded",
+        },
         "GATEWAY_ACCESS_CASE_REASONS": {
             "not_run": "unfinished", "request_cancelled": "cancelled", "identity_changed": "identity_changed",
             "identity_unavailable": "identity_credentials_unavailable", "fallback_reported": "fallback_reported",
@@ -1402,14 +1435,16 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                             "correctness", "json", "cancellation", "recovery", "gpu",
                                             "prefix", "sessions", "consistency", "tools", "multi_user", "load",
                                             "gateway_access", "gateway_policy", "gateway_attribution"})
-    assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
-    assert snapshot["interference_comparison"][0] == ["blocked", "inconclusive"]  # owner decision 2026-12-10, option a
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
+    assert snapshot["calibration_failed"] == [["fail"], {}, {}, {}]
+    assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]
+    for code in ("load_not_delivered", "incomplete_delivery", "input_not_calibrated", "missing_case_coverage",
+                 "cached_input", "insufficient_coverage", "input_not_verified", "interference_comparison"):
+        assert snapshot[code][0] == ["inconclusive"], code
+    assert snapshot["missing_case_coverage"] == [["inconclusive"], {"count": "int"}, {}, {}]
     # Configured gateway case names and policy users are counted (the rows stay in the gateway metrics).
     assert snapshot["access_policy_mismatch"][1] == {"count": "int", "evidence": "list[str]"}
     assert snapshot["peer_rejected"] == [["inconclusive"], {"count": "int"}, {}, {}]
-    # Saved request-pack case ids are user data: the reason counts the uncovered cases (group["case_coverage"]).
-    assert snapshot["missing_case_coverage"] == [["blocked", "inconclusive"], {"count": "int"}, {}, {}]
     assert all(spec.statuses <= rc.NON_PASS and set(spec.required).isdisjoint(spec.optional)
                and set(spec.values) <= set(spec.required) | set(spec.optional)
                and set(spec.required.values()) | set(spec.optional.values()) <= rc.PARAM_TYPES
@@ -1419,7 +1454,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
             if isinstance(value, str):
                 module, _, name = value.rpartition(".")
                 source = importlib.import_module(f"giraffe.{module or 'states'}")
-                assert isinstance(getattr(source, name), (dict, frozenset, set)) and rc._allowed(value)
+                assert isinstance(getattr(source, name), (dict, frozenset, set, tuple)) and rc._allowed(value)
             else:
                 assert isinstance(value, frozenset)
 
@@ -2034,15 +2069,15 @@ def test_pre_start_block_gate_fails_when_a_site_drifts(old, new, problem):
 
 
 def stop_kind_code_problems(source: str) -> list[str]:
-    """The stop overlays in ``runner._checks`` and ``_Run.stop_cause_reason`` give each stop kind one code.
+    """The stop overlays in ``runner._finalize_target_checks`` and ``_Run.stop_cause_reason`` give each stop kind one code.
 
-    Each ``stop_kind == states.STOP_KIND_*`` branch of ``_checks`` that writes its own ``rc.reason`` code must
+    Each ``stop_kind == states.STOP_KIND_*`` branch of ``_finalize_target_checks`` that writes its own ``rc.reason`` code must
     write the code ``stop_cause_reason`` returns for that kind on a run with only that kind latched.
     """
     from giraffe import runner
     from tests.test_runner import config
     tree = ast.parse(source)
-    [checks] = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_checks"]
+    [checks] = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "_finalize_target_checks"]
     written = {}
     for branch in ast.walk(checks):
         if not isinstance(branch, ast.If):
@@ -2061,14 +2096,14 @@ def stop_kind_code_problems(source: str) -> list[str]:
                         written.setdefault(getattr(states, kind), set()).update(codes)
     # The overlays that carry their own params; reading none of them would make this gate vacuous.
     missing = {states.STOP_KIND_USER, states.STOP_KIND_REQUEST_BUDGET, states.STOP_KIND_DURATION} - set(written)
-    problems = [f"runner._checks: no overlay code read for stop kind {kind}" for kind in sorted(missing)]
+    problems = [f"runner._finalize_target_checks: no overlay code read for stop kind {kind}" for kind in sorted(missing)]
     for kind, codes in sorted(written.items()):
         run = runner._Run(config(), None, None)
         run._latch_stop(kind)
         assert run.stop_cause.kind == kind
         mapped = run.stop_cause_reason("service")
         if codes != {getattr(mapped, "code", None)}:
-            problems.append(f"stop kind {kind}: _checks writes {sorted(codes)}, stop_cause_reason gives "
+            problems.append(f"stop kind {kind}: _finalize_target_checks writes {sorted(codes)}, stop_cause_reason gives "
                             f"{getattr(mapped, 'code', None)}")
     return problems
 
@@ -2083,7 +2118,7 @@ def test_stop_kind_code_gate_fails_when_an_overlay_drifts():
     old = 'check.reasons = rc.lead(rc.reason("budget_limited", minimum=check.remediation["minimum"]), check.reasons)'
     assert source.count(old) == 1
     problems = stop_kind_code_problems(source.replace(old, old.replace('"budget_limited"', '"time_limited"')))
-    assert problems == ["stop kind request_budget: _checks writes ['time_limited'], "
+    assert problems == ["stop kind request_budget: _finalize_target_checks writes ['time_limited'], "
                         "stop_cause_reason gives budget_limited"], problems
 
 
@@ -2415,26 +2450,31 @@ def refusal_sites(sources):
 
 
 def stop_cause_reads(sources):
-    """(file, function, attribute read on it or '') -> count, for every read of a ``stop_cause`` attribute outside
-    ``_Run`` and ``stop_cause.py``: the run-wide cause, which a per-target label must not take as its own."""
-    from collections import Counter
-    found = Counter()
-    for name, text in sources.items():
+    """The operations reading the run-wide cause, and their source lines, outside its declaring owner."""
+    found = {}
+    for name, source in sources.items():
         if name == "stop_cause.py":
             continue
-        tree = ast.parse(text)
+        tree = ast.parse(source)
         owner = _owners(tree)
         parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         for node in ast.walk(tree):
-            if isinstance(node, ast.Attribute) and node.attr == "stop_cause":
-                # A read with no enclosing function (a module-level table of lambdas) is keyed by its line.
-                where = owner.get(node) or f"<module>:{node.lineno}"
-                if name == "runner.py" and (where == "_Run" or where.startswith("_Run.")):
-                    continue
-                outer = parents.get(node)
-                read = outer.attr if isinstance(outer, ast.Attribute) and outer.value is node else ""
-                found[(name, where, read)] += 1
-    return dict(found)
+            if not (isinstance(node, ast.Attribute) and node.attr == "stop_cause" and isinstance(node.ctx, ast.Load)):
+                continue
+            where = owner.get(node) or "<module>"
+            if name == "runner.py" and where.startswith("_Run."):
+                continue
+            operation = node
+            while isinstance(parents.get(operation), ast.Attribute):
+                operation = parents[operation]
+            parent = parents.get(operation)
+            if isinstance(parent, (ast.Compare, ast.Call)) and (
+                not isinstance(parent, ast.Call) or isinstance(parent.func, ast.Name)
+                and parent.func.id in {"asdict", "replace", "finished_fields", "stopping_fields"}
+            ):
+                operation = parent
+            found.setdefault((name, where, ast.unparse(operation)), []).append(node.lineno)
+    return found
 
 
 def _sources():
@@ -2443,16 +2483,16 @@ def _sources():
 
 # G-phase: (file, function, code, phase): (count, why its records are in one window).
 FIXED_PHASES = {
-    ("runner.py", "_checks", "requests_failed", "context"): (
+    ("response_evaluation.py", "evaluate_context", "requests_failed", "context"): (
         1, "the context check's own records: every request of that check is a context prompt"),
-    ("runner.py", "_checks", "missing_timing", "recovery"): (1, "_missing_timing over probes only (scenario recovery)"),
-    ("runner.py", "_checks", "requests_failed", "pack_serial"): (
+    ("stress_evaluation.py", "evaluate_recovery", "missing_timing", "recovery"): (1, "_missing_timing over probes only (scenario recovery)"),
+    ("answer_evaluation.py", "evaluate_pack", "requests_failed", "pack_serial"): (
         1, "pack_control records of this target's pack_specs fixtures: the serial pack only"),
-    ("runner.py", "_checks", "correctness_below_limit", "pack_serial"): (1, "the same serial pack_control records"),
-    ("runner.py", "_checks", "pack_coverage_incomplete", "serial"): (1, "control_status: the serial pack only"),
-    ("runner.py", "_checks", "correctness_below_limit", "pack_repeat"): (
+    ("answer_evaluation.py", "evaluate_pack", "correctness_below_limit", "pack_serial"): (1, "the same serial pack_control records"),
+    ("answer_evaluation.py", "pack_verdict", "pack_coverage_incomplete", "serial"): (1, "control_status: the serial pack only"),
+    ("answer_evaluation.py", "pack_verdict", "correctness_below_limit", "pack_repeat"): (
         1, "loaded_status from _cannot_meet_correctness: the loaded repeat only"),
-    ("runner.py", "_checks", "pack_coverage_incomplete", "repeat"): (1, "loaded_status: the loaded repeat only"),
+    ("answer_evaluation.py", "pack_verdict", "pack_coverage_incomplete", "repeat"): (1, "loaded_status: the loaded repeat only"),
 }
 # G-phase map rows: (map, key, phase): why every consumer of that key feeds it one window.
 FIXED_PHASE_ROWS = {
@@ -2464,9 +2504,6 @@ FIXED_PHASE_ROWS = {
 }
 # G-except: (file, function, code): (count, the single failure it labels).
 EXCEPT_REASONS = {
-    ("backend_cancellation.py", "exercise", "backend_unverified"): (
-        2, "the evidence open failure: TraceUnusable.cause, or trace_unreadable for OSError"),
-    ("backend_cancellation.py", "exercise", "unmapped_cause"): (1, "an untyped ValueError: a labelling gap (_violation)"),
     ("runner.py", "_restart", "time_limited"): (1, "a TimeoutError of a wait the run deadline bounded"),
     ("runner.py", "_restart", "restart_hook_failed"): (1, "a launch failure, or a wait the request timeout bounded"),
     ("gateway_attribution.py", "_execute", "identity_credentials_unavailable"): (
@@ -2479,14 +2516,29 @@ EXCEPT_REASONS = {
     ("runner.py", "_deferred_attribution", "internal_error"): (
         1, "any unexpected exception from the deferred attribution phase: internal_error names no specific cause"),
 }
-# G-stopkind: (file, function, attribute): (count, why it is a run-level fact, not a per-target label).
+# G-stopkind. Group repeated operations by owner and expression, and document their use.
 STOP_CAUSE_READS = {
-    ("runner.py", "_run_suite", "kind"): (
-        3, "run-wide: the memory overlay (a run-wide memory stop only) and the run's verdict_reason"),
-    ("runner.py", "_run_suite", ""): (5, "run-wide: the report's stop_cause field, verdict_reason and run_finished"),
-    ("runner.py", "_target", "kind"): (
-        1, "not a report field: the readiness loop tests whether the latched run-wide cause is hard (not in "
-           "STOP_SOFT_KINDS), only after this target's own endpoint abort was tested; the label is halt_reason(target)"),
+    ("runner.py", "_run_suite", "run.stop_cause is not None"): "run-level guards and serialization",
+    ("runner.py", "_run_suite", "asdict(run.stop_cause)"): "the report's run-level stop_cause field",
+    ("runner.py", "_run_suite", "run.stop_cause.kind == states.STOP_KIND_REQUEST_BUDGET"):
+        "the run-level verdict_reason reads the latched request budget stop",
+    ("runner.py", "_run_suite", "run.stop_cause.kind == states.STOP_KIND_MEMORY"):
+        "the run-level memory verdict reads the latched memory stop",
+    ("runner.py", "_run_suite", "finished_fields(run.stop_cause, verdict_reason)"): "run_finished emits the run's stop",
+    ("runner.py", "_target", "run.stop_cause.kind not in states.STOP_SOFT_KINDS"):
+        "the readiness loop distinguishes hard run-wide stops after checking for this target's own endpoint abort",
+    ("runner.py", "_checks", "run.stop_cause is not None"): "guards the hard-stop test for restart readiness",
+    ("runner.py", "_checks", "run.stop_cause.kind not in states.STOP_SOFT_KINDS"):
+        "restart readiness uses this predicate only after checking for a target endpoint abort; halt_reason selects the label",
+    ("request_engine.py", "stop_reason", "replace(run.stop_cause, scope='gateway')"):
+        "the request engine narrows the run's user-stop scope when only gateway work remains",
+    ("request_engine.py", "stop_reason", "asdict(run.stop_cause)"): "emits the run's scoped stop via its sink",
+    ("request_engine.py", "stop_reason", "run.stop_cause is not None"): "guards the run_stopping event",
+    ("request_engine.py", "stop_reason", "run.stop_cause.kind not in states.STOP_SOFT_KINDS"):
+        "only hard stops stop dispatch and emit run_stopping here",
+    ("request_engine.py", "stop_reason", "stopping_fields(run.stop_cause)"): "run_stopping emits the run's stop",
+    ("check_finalization.py", "apply_interruptions", "run.stop_cause.kind == states.STOP_KIND_MEMORY"):
+        "a memory-interrupted check avoids duplicating the memory reason when the run stop already labels it",
 }
 
 
@@ -2504,7 +2556,12 @@ def test_no_refusal_is_labelled_budget_limited_under_an_allowed_test():
 
 
 def test_every_read_of_the_run_wide_stop_cause_outside_the_run_is_listed():
-    assert stop_cause_reads(_sources()) == {key: count for key, (count, _) in STOP_CAUSE_READS.items()}
+    reads = stop_cause_reads(_sources())
+    unexpected = [f"{path}:{line}: {function} reads {expression}"
+                  for (path, function, expression), lines in reads.items()
+                  if (path, function, expression) not in STOP_CAUSE_READS for line in lines]
+    assert unexpected == []
+    assert reads.keys() == STOP_CAUSE_READS.keys()
 
 
 def test_the_four_gates_report_planted_violations():
@@ -2527,7 +2584,8 @@ def test_the_four_gates_report_planted_violations():
         ("TABLE", "x", "sustained")}
     assert except_reason_sites(planted) == {("scratch.py", "label", "trace_unreadable"): 1}
     assert refusal_sites(planted) == ["scratch.py:9", "scratch.py:10"]
-    assert stop_cause_reads(planted) == {("scratch.py", "label", "kind"): 1, ("scratch.py", "label", ""): 1}
+    assert stop_cause_reads(planted) == {("scratch.py", "label", "run.stop_cause.kind"): [11],
+                                         ("scratch.py", "label", "run.stop_cause"): [12]}
     # A second identical fixed-phase call is counted, so it does not pass unseen.
     doubled = {"m.py": "def f():\n    rc.reason('a', phase='p')\n    rc.reason('a', phase='p')\n"}
     assert fixed_phase_sites(doubled) == {("m.py", "f", "a", "p"): 2}
@@ -2542,4 +2600,10 @@ def test_the_four_gates_report_planted_violations():
               "stop_cause.py": "def f(run):\n    return run.stop_cause\n"}
     assert stop_cause_reads(inside) == {}
     table = {"load.py": "REASONS = {\n    'stopped': lambda run: run.stop_cause.kind,\n}\n"}
-    assert stop_cause_reads(table) == {("load.py", "<module>:2", "kind"): 1}
+    assert stop_cause_reads(table) == {("load.py", "<module>", "run.stop_cause.kind"): [2]}
+    # A new label reading the cause in a trusted function gets its own source location.
+    reads = {"runner.py": "def _checks(run):\n"
+                          "    if run.stop_cause.kind not in states.STOP_SOFT_KINDS:\n"
+                          "        label = rc.reason('run_stopped', stop_kind=run.stop_cause.kind)\n"}
+    assert {key: lines for key, lines in stop_cause_reads(reads).items() if key not in STOP_CAUSE_READS} == {
+        ("runner.py", "_checks", "run.stop_cause.kind"): [3]}

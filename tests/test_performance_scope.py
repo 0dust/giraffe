@@ -26,8 +26,8 @@ def test_synthetic_full_workload_default_and_own_stage_windows():
     assert len(data['request_row_indices']) == 1000
     assert sum(bucket['count'] for bucket in data['completion_buckets']['buckets']) == 1000
     stages = [window for window in target['windows'] if window['kind'] == 'stage']
-    assert [window['label'] for window in stages] == ['C4', 'C8', 'C16', 'C32', 'C16', 'C8', 'Drain']
-    assert [window['request_count'] for window in stages[:-1]] == [80, 140, 200, 300, 180, 100]
+    assert [window['label'] for window in stages] == ['C4', 'C8', 'C16', 'C32', 'C16', 'C8']
+    assert [window['request_count'] for window in stages] == [80, 140, 200, 300, 180, 100]
     assert [row['intended_concurrency'] for row in data['intended_concurrency']] == [4, 8, 16, 32, 16, 8, 0]
     assert data['window']['stage_count'] == 6
     assert 'six changing concurrency stages' in data['window']['description']

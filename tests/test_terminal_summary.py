@@ -1,4 +1,5 @@
 """The terminal, Markdown and JUnit views of a run come from one summary model."""
+import html
 import json
 import os
 import re
@@ -10,18 +11,20 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
 from giraffe import states
 from giraffe.ci_output import write_junit, write_summary_md
 from giraffe.cli import _print_result, _say, _warn, main
 from giraffe.display_format import display_width, elapsed, number
 from giraffe.models import CHECK_NAMES, CheckResult, RunConfig, RunReport
-from giraffe.summary_model import build_run_summary, run_headline
+from giraffe.summary_model import build_run_summary, headline_detail, run_headline
 from giraffe.terminal_summary import (Console, ProgressLines, Terminal, aligned_rows, run_header_lines,
                                       summary_lines, wrap)
 from tests.fake_endpoint import FakeEndpoint
 from tests.summary_fixtures import (Stream, baseline_regression_report, check, full_report, render_summary, report,
                                     with_unavailable_probe)
+from tests.test_report_export import page_payload
 from tests.test_ux_results import run_render_checks
 
 ESCAPE = "\x1b"
@@ -883,12 +886,18 @@ def parity_reports():
         report([check("access", "pass"), check("json", "skipped", "Not selected.")], selected=["access"]),
         report([check("correctness", "fail", metrics={"scored": 5, "correct": 3})], overall="fail"),
         report([check("correctness", "fail")], overall="fail"),
+        report([check("correctness", "fail", "An incorrect answer."),
+                CheckResult(target="other", id="serving", title="Response validity", status="fail",
+                            summary="A response was invalid."),
+                check("first_output", "inconclusive", "The test window ended.",
+                      metrics={"reason_code": "time_limited"})],
+               targets=("local", "other"), overall="fail", abort_reason="maximum run duration reached"),
         report([check("access", "inconclusive")], overall="inconclusive"),
         report([check("serving", "blocked")], overall="blocked"),
         report([check("access", "pass")], overall="inconclusive", abort_reason="cancelled by user"),
         report([check("access", "pass")], abort_reason="maximum run duration reached"),
         report([check("access", "pass")], abort_reason="run cancelled"),
-        report([check("access", "pass")], overall="fail", baseline={"status": "fail"}),
+        baseline_regression_report(),
         report([check("access", "pass")], overall="inconclusive", baseline={"status": "inconclusive"}),
         report([check("access", "pass"), check("serving", "skipped")], selected=["access", "serving"], overall="inconclusive"),
         report([check("access", "skipped"), check("serving", "skipped")], selected=["access", "serving"], overall="inconclusive"),
@@ -899,12 +908,114 @@ def parity_reports():
 
 
 def test_headline_matches_the_run_detail_page():
-    cases = [{"report": value.model_dump(mode="json"), "expected": run_headline(value)} for value in parity_reports()]
-    assert len({case["expected"] for case in cases}) >= 10
+    from giraffe.run_wire import api_report
+
+    cases = [{"wire": api_report(value), "legacy": value.model_dump(mode="json"),
+              "headline": run_headline(value), "detail": headline_detail(value)} for value in parity_reports()]
+    assert len({case["headline"] for case in cases}) >= 10
     run_render_checks(f"""
 const cases={json.dumps(cases)};
-for(const item of cases)assert.equal(mainFinding(item.report),item.expected);
+for(const item of cases){{
+  assert.equal(mainFinding(item.wire),item.headline);
+  assert.equal(headlineDetail(item.wire),item.detail);
+  assert.equal(mainFinding(item.legacy),item.headline);
+}}
+const wire=cases.find(item=>item.detail).wire;
+assert.notEqual(headlineDetail(wire),'');
+assert.equal(headlineDetail({{...wire,finding:{{...wire.finding,detail:''}}}}),'');
 """)
+
+
+@pytest.mark.parametrize("value", parity_reports(), ids=lambda value: run_headline(value))
+def test_saved_report_verdict_parity_across_interfaces(value, tmp_path, monkeypatch, capsys):
+    from giraffe.web import create_app
+
+    folder = tmp_path / "report-folder"
+    markdown, junit = tmp_path / "summary.md", tmp_path / "junit.xml"
+
+    async def run(*args, **kwargs):
+        return value.model_copy(deep=True)
+
+    async def prepare(*args):
+        pass
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    monkeypatch.setattr("giraffe.local_tokenizer.ensure_tokenizers", prepare)
+    exit_code = main(["run", "--url", "http://local/v1", "--model", "tiny", "--checks", "access",
+                      "--skip-preflight", "--output", str(folder), "--json", "--fail-on", "never",
+                      "--summary-md", str(markdown), "--junit", str(junit)])
+    compact = json.loads(capsys.readouterr().out)
+    expected_exit = states.EXIT_CODE_BLOCKED if any(
+        check.required and check.status == "blocked" for check in value.checks) else 0
+    assert exit_code == compact["exit_code"] == expected_exit
+    assert compact["run_id"] == value.run_id and compact["outcome"] == value.overall
+    assert compact.get("abort_reason") == value.abort_reason
+
+    report_json = Path(compact["report_paths"]["json"])
+    standalone = Path(compact["report_paths"]["html"]).read_text()
+    saved = RunReport.model_validate_json(report_json.read_bytes())
+    assert [(row.target, row.id, row.status, row.summary) for row in saved.checks] == [
+        (row.target, row.id, row.status, row.summary) for row in value.checks]
+
+    client = TestClient(create_app(tmp_path), base_url="http://localhost")
+    response = client.get(f"/api/runs/{folder.name}")
+    client.close()
+    assert response.status_code == 200, response.text
+    wire = response.json()["report"]
+    assert wire["run_id"] == saved.run_id and wire["overall"] == saved.overall
+    assert wire["abort_reason"] == value.abort_reason
+    heading, detail = run_headline(value), headline_detail(value)
+    assert wire["finding"] == {"headline": heading, "detail": detail}
+    assert wire["request_counts"] == compact["request_counts"] is None
+    assert [(row["target"], row["id"], row["status"], row["summary"]) for row in wire["checks"]] == [
+        (row.target, row.id, row.status, row.summary) for row in saved.checks]
+
+    embedded = page_payload(standalone)["detail"]["report"]
+    for key in ("run_id", "finding", "checks", "overall", "abort_reason", "request_counts", "comparison_summary"):
+        assert embedded[key] == wire[key], key
+    fallback = standalone.split('<noscript><main class="export-noscript">', 1)[1]
+    assert fallback.startswith(f"<h1>{html.escape(heading)}</h1>")
+    if detail:
+        assert fallback.startswith(f"<h1>{html.escape(heading)}</h1><p>{html.escape(detail)}</p>")
+
+    assert main(["report", str(folder), "--verbose"]) == 0
+    terminal = capsys.readouterr().out
+    md = html.unescape(markdown.read_text())
+    assert terminal.splitlines()[0].endswith(heading)
+    assert md.splitlines()[0] == f"## {value.overall.upper()} · {heading}"
+    if detail:
+        assert detail in " ".join(terminal.split())
+        assert detail in md
+    assert "Requests: not recorded for this report" in terminal and "Requests: not recorded for this report" in md
+
+    comparison = wire["comparison_summary"]
+    if comparison["comparison_status"] != "absent":
+        from giraffe.summary_text import comparison_verdict_label
+
+        label = comparison_verdict_label(comparison["comparison_status"])
+        assert f"Baseline comparison: {label}" in fallback
+        comparison_text = f"{label} · current acceptance: {comparison['current_acceptance']}"
+        assert comparison_text in " ".join(terminal.split())
+        assert comparison_text in md
+    if any(check.id == "baseline" for check in value.checks):
+        assert comparison["current_acceptance"] == "pass" and comparison["comparison_status"] == "fail"
+
+    suites = ET.parse(junit)
+    cases = {(case.get("classname"), case.get("name")): case for case in suites.findall(".//testcase")}
+    expected = {(check.target, check.id): check for check in value.checks
+                if check.id == "baseline" or check.id in value.manifest["config"]["checks"]}
+    assert cases.keys() == expected.keys()
+    for key, row in expected.items():
+        case = cases[key]
+        tags = {"fail": "failure", "blocked": "error", "skipped": "skipped", "inconclusive": "skipped"}
+        assert [child.tag for child in case if child.tag != "system-out"] == (
+            [tags[row.status]] if row.status in tags else [])
+        prop = suites.find(f".//testsuite[@name='{row.target}']/properties/property[@name='requests.available']")
+        assert prop.get("value") == "false"
+
+    if value.abort_reason and value.abort_reason != "cancelled by user":
+        assert value.abort_reason.casefold() in " ".join(terminal.split()).casefold()
+        assert value.abort_reason.casefold() in md.casefold()
 
 
 def test_check_names_match_the_run_detail_page():
@@ -1295,6 +1406,32 @@ def test_model_placement_block_matches_the_run_page(monkeypatch, tmp_path):
         assert f"### Model placement\n\n- {PLACEMENT_TEXT[engine]}" in markdown.read_text()
     value.observations["targets"]["local"]["deployment"]["model_placement"] = PLACEMENTS["disabled"]
     assert "Model placement" not in render_summary(value, monkeypatch=monkeypatch)[0]
+
+
+def test_baseline_section_shows_host_memory_like_the_comparison_page(monkeypatch, tmp_path):
+    from giraffe.ci_output import write_summary_md
+    from giraffe.summary_text import host_memory_comparison_lines
+    from tests.test_ui_report_additions import (HOST_MEMORY_COMPARISON, HOST_MEMORY_COMPARISON_LINES,
+                                                HOST_MEMORY_OVERLAP_SOURCE_LINES, HOST_MEMORY_UNMEASURED,
+                                                HOST_MEMORY_UNMEASURED_LINES)
+    current = HOST_MEMORY_COMPARISON["current"]
+    overlapped = {**HOST_MEMORY_COMPARISON, "current": {**current, "window": {**current["window"], "overlapping_targets": True}}}
+    assert host_memory_comparison_lines(overlapped)[-2:] == HOST_MEMORY_OVERLAP_SOURCE_LINES
+    value = baseline_regression_report()
+    value.baseline["targets"][0].pop("configuration_diff")
+    value.baseline["targets"][0]["host_memory"] = HOST_MEMORY_COMPARISON
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    section = text.split("Baseline comparison vs before\n")[1].split("\n\n")[0]
+    # Long lines wrap at the terminal width; the words and their order are what must match.
+    assert " ".join(HOST_MEMORY_COMPARISON_LINES) in " ".join(section.split())
+    assert f"\n    {HOST_MEMORY_COMPARISON_LINES[0][:40]}" in section
+    markdown = tmp_path / "summary.md"
+    write_summary_md(value, markdown, tmp_path / "report.json")
+    assert all(line in markdown.read_text() for line in HOST_MEMORY_COMPARISON_LINES)
+    value.baseline["targets"][0]["host_memory"] = HOST_MEMORY_UNMEASURED
+    text, _ = render_summary(value, monkeypatch=monkeypatch, width=120)
+    assert HOST_MEMORY_UNMEASURED_LINES[0] in " ".join(text.split())
+    assert f"    {HOST_MEMORY_UNMEASURED_LINES[0][:40]}" in text
 
 
 def test_baseline_section_shows_both_placements_like_the_comparison_page(monkeypatch):

@@ -1238,6 +1238,85 @@ const requests=document.querySelector('.all-requests');assert(requests.open);ass
 """, dom=True)
 
 
+@pytest.mark.realtime(reason="executes report interaction tests in a Node subprocess")
+def test_response_warning_filter_and_inspection_with_compact_records():
+    run_render_checks(r"""
+(async()=>{
+const ordinary={id:'ordinary',target:'local',scenario:'generation',status:'completed',valid:true,finish_reason:'stop',elapsed_ms:5};
+const saved=report([check('generation','pass'),check('first_output','fail')],{
+  requests:[ordinary],requests_compact:true,overall:'fail',
+  finding:{headline:'First answer failed',detail:'Recorded p95 exceeded the limit.'}
+});
+saved.manifest.config.retention='none';
+location.hash='#runs/saved-run';
+const analysis=document.createElement('dialog');
+analysis.id='saved-analysis-dialog';document.body.insertBefore(analysis,null);
+detail(saved);
+assert.equal(document.querySelector('[data-action="show-response-warnings"]'),null);
+const repeated={...ordinary,id:'repeated',response_warnings:['repeated_tail'],output_chars:288};
+const mixed={...ordinary,id:'mixed',response_warnings:['repeated_tail','excessive_whitespace'],finish_reason:'length',score:true};
+saved.requests.push(repeated,mixed);
+chooseReportTab('performance');
+assert.equal(document.querySelector('[data-action="show-response-warnings"]'),null);
+saved.response_warning_summary={count:2,observed:['excessive_whitespace','repeated_tail']};
+api=async (path,options)=>{
+  if(path.endsWith('/requests/repeated'))return {...repeated,output:''};
+  if(path==='/api/runs/saved-run/recheck'){
+    assert.equal(options.method,'POST');
+    assert.deepEqual(JSON.parse(options.body),{target:'local',first_output_ms:800});
+    return {run_id:'saved-run',target:'local',check_id:'first_output',
+      original:{limit_ms:500,p95_ms:620,eligible_count:5,status:'fail',reason:'Recorded p95 exceeded the limit.'},
+      revised:{limit_ms:800,p95_ms:620,eligible_count:5,status:'pass',reason:'Recorded p95 met the revised limit.'}};
+  }
+  throw Error('Full record is in report.json');
+};
+chooseReportTab('performance');
+const show=document.querySelector('[data-action="show-response-warnings"]');
+assert.match(show.closest('section').textContent,/2 requests with response warnings/);
+runViewState.mosaicPage=2;
+await listeners.click({target:show,preventDefault(){}});
+assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.mosaicPage,0);
+const filter=document.querySelector('#all-requests-filter');
+assert.equal(filter.value,'response_warnings');assert.equal(document.activeElement,filter);
+assert(document.querySelector('.all-requests').open);
+assert.equal(document.querySelectorAll('.all-requests .request-spot').length,2);
+assert.equal(document.querySelector('.all-requests [data-request-id="ordinary"]'),null);
+assert.equal(document.querySelector('.page-heading h1').textContent,'First answer failed');
+const recheck=document.querySelector('[data-action="saved-recheck"]');
+await listeners.click({target:recheck,preventDefault(){}});
+assert(analysis.open);
+const form=analysis.querySelector('#saved-analysis-form');
+form.querySelector('[name="target"]').value='local';
+form.querySelector('[name="first_output_ms"]').value='800';
+await submitSavedAnalysis({target:form,preventDefault(){}});
+assert.match(analysis.querySelector('#analysis-output').textContent,/Recorded p95 met the revised limit/);
+closeSavedAnalysis();
+assert.equal(document.querySelector('#all-requests-filter').value,'response_warnings');
+assert.equal(document.querySelector('.page-heading h1').textContent,'First answer failed');
+const spot=document.querySelector('.all-requests [data-request-id="repeated"]');
+assert.match(spot.getAttribute('aria-label'),/Request 2 of 3.*Repeated text/);
+assert.equal(spot.getAttribute('data-state'),'inconclusive');
+assert.equal(document.querySelector('.all-requests [data-request-id="mixed"]').getAttribute('data-state'),'pass');
+const dialog=document.querySelector('#request-dialog');
+await openRequest('repeated');
+assert.match(dialog.textContent,/Request 2 of 3/);
+assert.match(dialog.textContent,/Repeated text/);assert.doesNotMatch(dialog.textContent,/Excessive whitespace/);
+assert.match(dialog.textContent,/Body not retained/);assert.match(dialog.textContent,/Answer unscored/);
+await openRequest('mixed');
+assert.equal(dialog.querySelector('#request-title').textContent,'Request summary');
+assert.equal(dialog.querySelector('.request-sent'),null);
+assert.match(dialog.textContent,/Full record is in report.json/);
+assert.match(dialog.textContent,/mixed/);assert.match(dialog.textContent,/completed/);assert.match(dialog.textContent,/length/);
+assert.match(dialog.textContent,/Repeated text/);assert.match(dialog.textContent,/Excessive whitespace/);
+dialog.close();
+filter.value='unscored';listeners.change({target:filter});
+assert.equal(document.querySelectorAll('.all-requests .request-spot').length,2);
+assert(document.querySelector('.all-requests [data-request-id="ordinary"]'));
+assert(document.querySelector('.all-requests [data-request-id="repeated"]'));
+})();
+""", dom=True)
+
+
 def test_old_reports_without_timeout_warning_observations_render_no_notice():
     run_render_checks(r"""
 for(const observations of [undefined,{}, {targets:{local:{}}}, {targets:{local:{timeout_warnings:[]}}}]){

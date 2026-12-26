@@ -338,3 +338,24 @@ for(const edit of cases){
   assert(!html.includes('undefined')&&!html.includes('answer-diff-mark'),String(edit));assert.match(html,/Expected:/);
 }
 """)
+
+
+@NODE
+def test_multiple_choice_evidence_shows_only_the_saved_grading_decision():
+    wrong = _scored("B", "A\nB is incorrect.", scorer="choice")
+    records = [wrong, _scored("B", "B or C", scorer="choice"),
+               _scored("B", "B\nThis is correct.", scorer="choice"),
+               wrong.model_copy(update={"output": "", "output_chars": len(wrong.output),
+                                        "score_message": _without_answer_excerpts(wrong.score_message)})]
+    run_render_checks("const records=" + json.dumps([r.model_dump(mode="json") for r in records]) + r""";
+nodes['#request-dialog']={innerHTML:'',showModal(){}};
+for(const r of records){
+  state.detail={report:report([],{requests:[r]})};openRequest(r.id);
+  const dialog=nodes['#request-dialog'].innerHTML;
+  assert.match(dialog,/Multiple choice/);assert.match(dialog,/Expected answer<\/h3>.*<pre>B<\/pre>/);
+  for(const html of [dialog,runView.requestAnswerDifference(r)]){
+    assert(html.includes(escape(r.score_message)),html);
+    if(!r.output)assert(!html.includes('received:'),'Hidden answers must not be reconstructed');
+  }
+}
+""")

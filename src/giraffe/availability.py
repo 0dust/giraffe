@@ -82,9 +82,6 @@ class WindowFacts:
         self.owned_checks = self.identity.owned_checks
         self.d = len(self.dispatched)
         self.c_in = len(self.population)
-        end = self.window.get("end_ms")
-        self.late = [r for r in self.dispatched if r.completed_ms is not None and end is not None
-                     and (r.completed_ms > end if self.window.get("end_inclusive") else r.completed_ms >= end)]
         self.in_flight = [r for r in self.dispatched if r.completed_ms is None]
         self.config = self.report.manifest.get("config", {})
         target = self.window.get("target") or (self.cohort[0].target if self.cohort else None)
@@ -93,7 +90,7 @@ class WindowFacts:
         self.judging_stop = self.evidence.judging_stop
         # A cohort identifies workload ownership, never interruption of a stage.
         # Only this window's dispatches/completions can establish that it stopped.
-        own = [*self.dispatched, *self.late, *self.in_flight, *self.population]
+        own = [*self.dispatched, *self.in_flight, *self.population]
         interrupted = any(cancelled_by_stop(r) or (r.completed_ms is None and not r.intentional
                           and r.status != states.REQUEST_COMPLETED and r.dispatch_ms is not None) for r in own)
         start = self.window.get("start_ms")
@@ -286,19 +283,6 @@ def failed_reply_summary(f):
         failures[label] += 1
     label, count = f.dominant(failures)
     return f"; most common: {label}, {count} of {f.n_failed}" if label else ""
-
-
-def window_gap(rule, f):
-    if "replies" not in rule.dependencies or f.c_in or not f.d or f.window.get("kind") != "stage":
-        return None
-    duration = f"{f.duration:g} s " if f.duration else ""
-    outcome = (f"{len(f.late)} finished after it ended (during drain)." if f.late else
-               f"{len(f.in_flight)} had not finished when the run ended.")
-    reason = f"This {duration}stage dispatched {f.d} request(s), but none completed inside its measurement interval; {outcome}"
-    action = ("Lengthen the stage so replies finish inside it: raise load_test.schedule.duration_seconds, or lower the output cap (--max-output-tokens)."
-              if f.ran("load") else
-              "Choose the Drain window or the full run in the Measurement menu to see these replies.")
-    return Explanation("too_few_samples", reason, action)
 
 
 def precondition(rule, f):
@@ -545,7 +529,9 @@ def load_owned(key, row, f):
         if f.interference_enabled:
             return Explanation("not_applicable", "This window has no matched short/long interference comparison; enabling interference alone does not create a comparison here.",
                                "Choose an interference comparison in the Measurement menu.")
-        label = "Short request during an active long answer" if f.interference_mode == "short_during_long" else "Long input during an active short stream"
+        from .load_test import workload_title
+
+        label = workload_title("interference", f.interference_mode)
         return Explanation("not_configured", "Interference is not enabled for this Load test window.",
                            f"Enable {label} (workloads.interference.enabled) in Load test settings.")
     if key == "sampled_concurrency":
@@ -555,7 +541,7 @@ def load_owned(key, row, f):
         return Explanation("data_missing", "No intended-concurrency transitions were recorded for this Load test window.",
                            "Rerun with the current Giraffe to record the concurrency schedule.")
     if key == "workload_occupancy":
-        return Explanation("data_missing", "Per-workload occupancy and share accounting was not recorded for this Load test window.",
+        return Explanation("data_missing", "No reliable per-workload occupancy and share accounting is available for this Load test window.",
                            "Open the load-point results and check workload delivery and occupancy accounting.")
     if key == "highest_acceptable_rate":
         if not f.latency_limits:
@@ -564,10 +550,10 @@ def load_owned(key, row, f):
             gap = scoring_gap(f, "load")
             if gap:
                 return gap
-        return Explanation("data_missing", "No tested arrival rate met the recorded acceptance criteria in this window.",
-                           "Open the arrival-rate load-point results and resolve their failed acceptance criteria.")
+        return Explanation("data_missing", "The available evidence does not establish an accepted arrival rate in this window.",
+                           "Check the arrival-rate results for delivery gaps and failed acceptance criteria.")
     if key == "drops":
-        return Explanation("data_missing", "The scheduled-arrival ledger was not recorded for this Load test window; local drops cannot be distinguished from unsent work.",
+        return Explanation("data_missing", "No reliable scheduled-arrival ledger is available for this Load test window. Local drops cannot be distinguished from unsent work.",
                            "Rerun with the current Giraffe to record scheduled, dispatched and unsent requests.")
     return Explanation("data_missing", "No intended arrival-rate transitions were recorded for this Load test window.",
                        "Rerun with the current Giraffe to record the arrival schedule.")
@@ -740,7 +726,7 @@ def with_stop(explanation, rule, f):
 def explain_window(metrics, distributions, facts):
     """Apply shared preconditions, then specific causes; never alter measured rows."""
     common_rule = Rule(None, frozenset({"replies", "timing", "streaming"}), stop_sensitive=True)
-    common = applicability(common_rule, facts) or window_gap(common_rule, facts) or precondition(common_rule, facts)
+    common = applicability(common_rule, facts) or precondition(common_rule, facts)
     common = with_stop(common, common_rule, facts)
     availability = ({name: getattr(common, name) for name in ("cause", "reason", "action")}
                     if common else None)
@@ -756,7 +742,7 @@ def explain_window(metrics, distributions, facts):
         if rule is None:
             rule = next((rule for prefix, rule in FAMILY_RULES if key.startswith(prefix)), Rule(unknown_rule))
         if row.get("cause") is None:
-            explanation = applicability(rule, facts) or window_gap(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
+            explanation = applicability(rule, facts) or precondition(rule, facts) or rule.explain(key, row, facts)
             explanation = with_stop(explanation, rule, facts)
             state = explanation.state or {
                 "not_applicable": "not_applicable", "endpoint_unsupported": "not_supported",

@@ -737,7 +737,9 @@ async def test_job_lifecycle_reads_retained_artifacts(tmp_path, fake_runner):
         assert saved.json()["requests"][0] == evidence.json()
         assert {k: v for k, v in saved.json().items() if k != "requests"} == {
             k: v for k, v in detail["report"].items()
-            if k not in {"requests", "request_counts", "requests_compact", "comparison_summary", "scenario_measurements"}}
+            if k not in {"requests", "request_counts", "requests_compact", "comparison_summary", "scenario_measurements", "finding"}}
+        assert detail["report"]["finding"] == {"headline": "Selected acceptance checks passed", "detail": ""}
+        assert "finding" not in saved.json()
         assert detail["report"]["comparison_summary"]["comparison_status"] == "absent"
         assert "comparison_summary" not in saved.json()
         html = await client.get(f"/api/runs/{identifier}/report.html")

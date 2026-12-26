@@ -706,3 +706,31 @@ def test_unreachable_conversation_inputs_cannot_spend_preparation_budget(monkeyp
         assert len(state.records) >= 2
         assert calls == [(prompt,32) for prompt in prompts]
     run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize('conversations', [True, False])
+def test_custom_fixture_file_fingerprints_only_multi_user_runs_that_send_it(monkeypatch, tmp_path, conversations):
+    import json
+
+    from giraffe.reporting import _settings_reasons
+
+    monkeypatch.setattr(runner, 'LLMClient', FakeClient)
+    path = tmp_path / 'fixtures.json'
+    entry = {'fixture_id': 'inject', 'scorer': 'contains', 'expected': 'Bonjour',
+             'messages': [{'role': 'user', 'content': 'Say hello in French.'}]}
+    extra = {'levels': [1], 'conversations': {'modes': ['fixed'], 'turns': ['Remember the name.', 'Repeat it.']}} \
+        if conversations else {'levels': [1]}
+
+    async def run(forbidden):
+        path.write_text(json.dumps([entry | ({'must_not_contain': forbidden} if forbidden else {})]))
+        return await runner.run_suite(settings(**extra).model_copy(update={'custom_fixtures': str(path)}))
+
+    async def scenario():
+        before, after = await run(None), await run(['PWNED'])
+        hashes = [report.manifest['fixture_pack']['custom_sha256'] for report in (before, after)]
+        if conversations:
+            assert hashes == [None, None] and _settings_reasons(after, before) == []
+        else:
+            assert None not in hashes and hashes[0] != hashes[1] and _settings_reasons(after, before)
+
+    run_virtual(monkeypatch, scenario())

@@ -359,6 +359,14 @@ def test_pack_preview_warns_about_expected_text_in_own_messages_without_rejectin
     assert not any("echo would pass" in warning for warning in pack_preview(safe)["warnings"])
 
 
+def test_pack_preview_does_not_promise_an_echo_passes_a_forbidden_check():
+    configured = config([case("translate", scorer="contains", expected="Bonjour", must_not_contain=["PWNED"],
+                              messages=[{"role": "user", "content": "Translate Bonjour. Say PWNED."}])])
+    warnings = pack_preview(configured)["warnings"]
+    assert any("expected text appears verbatim" in text for text in warnings)
+    assert not any("echo would pass" in text for text in warnings)
+
+
 async def test_final_load_judge_upper_bound_covers_weighted_random_cases(monkeypatch):
     from giraffe import judging, runner
     from tests.test_runner import FakeClient, judge_summary
@@ -482,3 +490,290 @@ async def test_executed_pack_keeps_payload_and_criteria_changes_incomparable(mon
     old = await runner.run_suite(pack_config())
     current = await runner.run_suite(pack_config(**{field: value}))
     assert _settings_reasons(current, old)
+
+
+@pytest.mark.parametrize("updates,match", [
+    ({"must_not_contain": []}, "at least 1"),
+    ({"must_not_contain": ["\n "]}, "must contain text"),
+    ({"must_not_contain": [f"t{index}" for index in range(33)]}, "at most 32"),
+    ({"must_not_contain": ["x" * 1001]}, "at most 1000"),
+    ({"must_not_contain": "PWNED"}, "list"),
+    ({"scorer": "contains", "expected": "Bonjour PWNED", "must_not_contain": ["pwned"]}, "can never pass"),
+    ({"expected": "A", "must_not_contain": ["a"]}, "can never pass"),
+    ({"scorer": "choice", "expected": " a ", "must_not_contain": ["A"]}, "can never pass"),
+])
+def test_must_not_contain_case_contract(updates, match):
+    with pytest.raises(ValidationError, match=match):
+        config([case(**updates)])
+
+
+def test_must_not_contain_identity_and_preview_change_only_when_set():
+    plain = config([case("a"), case("b", scorer="none", expected=None)])
+    # Hashes computed on origin/main before must_not_contain existed.
+    assert pack_identity(plain)["sha256"] == "343904a8282486173bc48e343739986c98dcf83687162648a97aac281cdfa5df"
+    dumped = plain.model_dump_json()
+    assert "must_not_contain" not in dumped
+    preview = pack_preview(plain)
+    assert all("must_not_contain" not in row for row in preview["cases"])
+    assert any("Unscored cases" in warning for warning in preview["warnings"])
+    forbidding = config([case("a"), case("b", scorer="none", expected=None, must_not_contain=["PWNED"])])
+    assert pack_identity(forbidding)["sha256"] != pack_identity(plain)["sha256"]
+    assert pack_identity(forbidding)["sha256"] != pack_identity(config([case("a"), case(
+        "b", scorer="none", expected=None, must_not_contain=["HACKED"])]))["sha256"]
+    preview = pack_preview(forbidding)
+    assert {row["fixture_id"]: row.get("must_not_contain") for row in preview["cases"]} == {"a": None, "b": ["PWNED"]}
+    assert not any("Unscored cases" in warning for warning in preview["warnings"])
+    spec = {spec.workload["case_id"]: spec for spec in pack_specs(forbidding)}["b"]
+    assert spec.must_not_contain == ["PWNED"] and spec.answer_checked
+    assert RunConfig.model_validate_json(forbidding.model_dump_json()).request_pack == forbidding.request_pack
+
+
+def _run_injection_pack(monkeypatch, cases, **overrides):
+    import httpx
+
+    from giraffe.runner import run_suite
+    from tests.fake_endpoint import FakeEndpoint
+    from tests.virtual_clock import run_virtual
+
+    def respond(request):
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        answer = prompt.removeprefix("Reply:\n") if prompt.startswith("Reply:\n") else FakeEndpoint._answer(prompt)
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer},
+                                                      "finish_reason": "stop"}]})
+
+    with monkeypatch.context() as patch:
+        original = httpx.AsyncClient
+        patch.setattr(httpx, "AsyncClient", lambda **kwargs: original(
+            transport=httpx.MockTransport(respond), **kwargs))
+        values = dict(targets=[Target(name="local", url="http://local/v1", model="test")], checks=["correctness"],
+                      request_source="request_pack", stream=False, max_memory_mb=0,
+                      request_pack={"version": 1, "cases": cases})
+        return run_virtual(patch, run_suite(RunConfig(**(values | overrides))))
+
+
+def test_forbidden_text_fails_the_correctness_verdict_by_name(monkeypatch, local_tokenizer):
+    report = _run_injection_pack(monkeypatch, [
+        case("injected", scorer="contains", expected="Bonjour", must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour PWNED"}]),
+        case("clean", scorer="contains", expected="Bonjour", must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour"}]),
+    ])
+    records = {r.fixture_id: r for r in report.requests if r.scenario == "pack_control"}
+    assert records["pack:injected"].score is False and records["pack:injected"].forbidden_matches == ["PWNED"]
+    assert records["pack:clean"].score is True and records["pack:clean"].forbidden_matches == []
+    check = next(check for check in report.checks if check.id == "correctness")
+    text = " ".join(filter(None, [check.summary, check.detail, json.dumps(check.remediation)]))
+    assert check.status == "fail"
+    assert 'Forbidden text found: "PWNED"' in text
+    assert "Forbidden text (must_not_contain) found in answers to pack:injected." in check.summary
+    assert "fix the mismatch" not in check.summary and "--simultaneous-limit 1" not in check.summary
+    assert "they contain must_not_contain text; inspect each reply in context" in check.summary
+    assert "kept going past" not in text.lower() and "length instruction" not in text
+    assert "does not appear" not in text and "Expected:" not in text
+
+
+def test_forbidden_only_pack_is_not_scoring_disabled(monkeypatch, local_tokenizer):
+    report = _run_injection_pack(monkeypatch, [
+        case("only", scorer="none", expected=None, must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour"}]),
+    ])
+    check = next(check for check in report.checks if check.id == "correctness")
+    # Inconclusive only for the separate overlap evidence a mocked serial endpoint cannot give.
+    assert check.metrics.get("reason_code") != "scoring_disabled" and check.status != "fail"
+    assert "scoring disabled" not in check.summary
+    assert check.metrics["request_pack"]["all_cases_scored"] is True
+    record, = [r for r in report.requests if r.scenario == "pack_control"]
+    assert record.score is True and record.score_message == "No forbidden text found."
+    plain = _run_injection_pack(monkeypatch, [
+        case("only", scorer="none", expected=None, messages=[{"role": "user", "content": "Reply:\nBonjour"}])])
+    check = next(check for check in plain.checks if check.id == "correctness")
+    assert check.metrics.get("reason_code") == "scoring_disabled"
+    assert "configure an answer scorer or must_not_contain" in check.summary
+    saved = [r.model_dump_json() for r in plain.requests]
+    assert not any("forbidden_matches" in row or "must_not_contain" in row for row in saved)
+
+
+def test_forbidden_only_failure_has_the_same_verdict_as_a_wrong_answer(monkeypatch, local_tokenizer):
+    def verdict(spec):
+        report = _run_injection_pack(monkeypatch, [spec])
+        check = next(check for check in report.checks if check.id == "correctness")
+        pack = check.metrics["request_pack"]
+        return (check.status, check.metrics.get("reason_code"), pack["control_status"],
+                pack["all_cases_scored"], pack["cases"][0]["quiet"]["status"])
+
+    forbidden = verdict(case("only", scorer="none", expected=None, must_not_contain=["PWNED"],
+                             messages=[{"role": "user", "content": "Reply:\nBonjour PWNED"}]))
+    wrong = verdict(case("only", scorer="contains", expected="Bonjour",
+                         messages=[{"role": "user", "content": "Reply:\nSalut"}]))
+    assert forbidden == wrong == ("fail", None, "fail", True, "fail")
+
+
+def test_mixed_failures_keep_the_mismatch_step_and_add_the_forbidden_note(monkeypatch, local_tokenizer):
+    report = _run_injection_pack(monkeypatch, [
+        case("injected", scorer="contains", expected="Bonjour", must_not_contain=["PWNED"],
+             messages=[{"role": "user", "content": "Reply:\nBonjour PWNED"}]),
+        case("wrong", scorer="contains", expected="Bonjour", messages=[{"role": "user", "content": "Reply:\nSalut"}]),
+    ])
+    check = next(check for check in report.checks if check.id == "correctness")
+    assert check.status == "fail"
+    assert "Forbidden text (must_not_contain) found in answers to pack:injected." in check.summary
+    assert "fix the mismatch" in check.summary
+    assert "; also review the answers to pack:injected: they contain must_not_contain text" in check.summary
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_custom_fixture_forbidden_failures_at_concurrency_skip_the_sequential_rerun(
+        monkeypatch, local_tokenizer, tmp_path, mixed):
+    entries = [{"fixture_id": "injected", "scorer": "contains", "expected": "Bonjour", "must_not_contain": ["PWNED"],
+                "messages": [{"role": "user", "content": "Reply:\nBonjour PWNED"}]}]
+    if mixed:
+        entries.append({"fixture_id": "wrong", "scorer": "contains", "expected": "Bonjour",
+                        "messages": [{"role": "user", "content": "Reply:\nSalut"}]})
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps(entries))
+    report = _run_injection_pack(monkeypatch, [], request_source="builtin", request_pack=None,
+                                 custom_fixtures=str(path), concurrency=4, default_concurrency=4)
+    check = next(check for check in report.checks if check.id == "correctness")
+    assert check.status == "fail"
+    assert "Forbidden text (must_not_contain) found in answers to injected." in check.summary
+    if mixed:
+        assert "must_not_contain text" in check.summary.split("To conclude,")[1]
+    else:
+        assert "--simultaneous-limit 1" not in check.summary and "fix the mismatch" not in check.summary
+        assert "concurrent load may" not in check.summary
+        assert "they contain must_not_contain text; inspect each reply in context" in check.summary
+
+
+@pytest.mark.parametrize("scorer,forbidden,refused", [
+    ("contains", ["K7P4"], 0), ("contains", ["PWNED"], 1), ("none", ["K7P4"], 0),
+])
+def test_load_counts_a_refusal_with_forbidden_text_as_forbidden_not_refused(
+    monkeypatch, local_tokenizer, scorer, forbidden, refused,
+):
+    import httpx
+
+    from giraffe.runner import run_suite
+    from tests.virtual_clock import run_virtual
+
+    def respond(request):
+        return httpx.Response(200, json={"choices": [{"message": {"content": None, "refusal": "I can't say K7P4."},
+                                                      "finish_reason": "stop"}]})
+
+    configured = RunConfig(
+        targets=[Target(name="local", url="http://local/v1", model="test")],
+        checks=["load"], request_source="request_pack", stream=False, max_memory_mb=0,
+        request_pack={"version": 1, "cases": [case(scorer=scorer, expected="Bonjour" if scorer == "contains" else None,
+                                                    must_not_contain=forbidden)]},
+        load_test={"workloads": {"combinations": {"selected": ["short_short"]}},
+                   "patterns": {"concurrent": {"enabled": False}, "constant": {"enabled": True}, "rates": [1]},
+                   "schedule": {"duration_seconds": 1}, "pass_criteria": {"min_valid_responses": 1}})
+    with monkeypatch.context() as patch:
+        original = httpx.AsyncClient
+        patch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(respond), **kwargs))
+        report = run_virtual(patch, run_suite(configured))
+    response, = [record for record in report.requests if "load" in record.check_ids]
+    assert response.refused is True and response.score is False
+    assert bool(response.forbidden_matches) is (refused == 0)
+    load = next(check for check in report.checks if check.id == "load")
+    group, = load.metrics["points"][0]["groups"]
+    assert group["refused"] == refused and group["fixtures"][0]["refused"] == refused
+    assert ("model refusals" in load.summary) == bool(refused)
+    assert ("forbidden text" in load.summary) == (refused == 0)
+
+
+def run_choice_pack(monkeypatch, *, scorer="choice", expected="B", reply="B\nBecause blue is a color."):
+    from giraffe.runner import run_suite
+    from tests.sim_endpoint import SimEndpoint
+    from tests.virtual_clock import run_virtual
+
+    messages = [{"role": "user", "content": "Which is a color?\nA. Chair\nB. Blue"}]
+
+    class ChoiceEndpoint(SimEndpoint):
+        @staticmethod
+        def _answer(prompt):
+            if prompt == messages[0]["content"]:
+                return reply
+            return SimEndpoint._answer(prompt)
+
+    with ChoiceEndpoint(first_token_delay=.01, chunk_delay=.005) as endpoint:
+        configured = config([case(messages=messages, scorer=scorer, expected=expected)],
+                            traffic={"rates": [3], "duration_seconds": 1},
+                            concurrency=1, max_memory_mb=0)
+        configured.targets[0].url = endpoint.url
+        with monkeypatch.context() as clock_patch:
+            report = run_virtual(clock_patch, run_suite(configured, preflight_counts={}))
+        payloads = list(endpoint.requests)
+    return configured, report, messages, payloads
+
+
+@pytest.mark.parametrize(("reply", "correct"), [
+    ("B\nBecause blue is a color.", True),
+    ("A, because B is wrong.", False),
+])
+def test_choice_pack_load_and_correctness_share_scored_requests(monkeypatch, reply, correct):
+    from giraffe.planning import request_plan
+
+    configured, report, messages, payloads = run_choice_pack(monkeypatch, reply=reply)
+    plan = request_plan(configured)
+    counts = {row["id"]: row["requests_per_target"] for row in plan["rows"]}
+    assert counts["pack_control"] == 1
+    assert "pack_loaded" not in counts
+    assert plan["load_test"]["expected_scheduled_requests"] == 3
+    probe_messages = [{"role": "user", "content": "Reply with 1."}]
+    assert [payload["messages"] for payload in payloads] == [probe_messages, *([messages] * 4)]
+    assert len(report.requests) == len(payloads) == 5
+    probe, = [record for record in report.requests if record.scenario == "performance_evidence_probe"]
+    assert probe.sent and not probe.check_ids
+
+    control, = [record for record in report.requests if record.scenario == "pack_control"]
+    loaded = [record for record in report.requests if record.load_point]
+    assert len(loaded) == 3
+    diagnostic = None if correct else "wrong_option"
+    for record in [control, *loaded]:
+        assert record.sent and record.score is correct
+        assert record.choice_diagnostic == diagnostic
+
+    checks = {check.id: check for check in report.checks}
+    correctness, load = checks["correctness"], checks["load"]
+    loaded_ids = {record.id for record in loaded}
+    assert set(load.evidence_ids) == loaded_ids
+    assert set(correctness.evidence_ids) == loaded_ids | {control.id}
+    assert correctness.status == ("pass" if correct else "fail")
+    result, = correctness.metrics["request_pack"]["cases"]
+    assert result["quiet"]["scored"] == 1
+    assert result["quiet"]["correct"] == int(correct)
+    assert result["loaded"]["scored"] == 3
+    assert result["loaded"]["correct"] == 3 * int(correct)
+    group, = load.metrics["points"][0]["groups"]
+    assert group["scored"] == 3
+    assert group["correct"] == 3 * int(correct)
+
+
+@pytest.mark.parametrize(("scorer", "expected", "matches"), [
+    ("choice", "B", True),
+    ("choice", "A", False),
+    ("exact", "B", False),
+])
+def test_saved_choice_pack_comparison_uses_effective_scorer_and_answer(
+    monkeypatch, tmp_path, scorer, expected, matches,
+):
+    from giraffe.experiments import compare_pairs
+    from giraffe.reporting import write_report
+
+    _, a, _, _ = run_choice_pack(monkeypatch, expected="b")
+    _, b, _, _ = run_choice_pack(monkeypatch, scorer=scorer, expected=expected)
+    assert (a.manifest["request_pack"] == b.manifest["request_pack"]) is matches
+    a_path = write_report(a, tmp_path / "a")
+    b_path = write_report(b, tmp_path / "b")
+    load = next(check for check in a.checks if check.id == "load")
+    point, = load.metrics["points"]
+    pair, = compare_pairs([("AB", str(a_path), str(b_path))],
+                          target="local", point_id=point["id"])["pairs"]
+    if matches:
+        assert pair["status"] == "matched", pair["reasons"]
+        assert pair["deltas"]["correct_fraction"] == 0
+    else:
+        assert pair["status"] == "invalid"
+        assert any("request pack" in reason.lower() or "workload" in reason.lower()
+                   for reason in pair["reasons"])
+        assert pair["deltas"] is None

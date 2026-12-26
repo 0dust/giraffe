@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from giraffe.caps import MAX_DATASET_PREVIEW_ROWS
 
 from giraffe.models import (MAX_REQUEST_PACK_BYTES, MAX_REQUEST_PACK_CASES,
-                            ConfigDraft, RequestPack, RunConfig)
+                            DATASET_SCORERS, ConfigDraft, RequestPack, RunConfig)
 from giraffe.request_pack import pack_warnings
 
 
@@ -45,11 +45,24 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
     def error(field, message, row=None):
         result["errors"].append({"row": row, "field": field, "message": message})
 
+    def set_pack(data, *, mapped=False):
+        try:
+            pack = RequestPack.model_validate(data)
+        except ValidationError as exc:
+            for item in exc.errors(include_input=False, include_context=False):
+                loc = item["loc"]
+                row = loc[1] + 1 if len(loc) > 1 and loc[0] == "cases" and isinstance(loc[1], int) else None
+                field = ".".join(map(str, loc[2:] if row else loc)) or "dataset"
+                error(expected_field if mapped and field == "expected" else field, item["msg"], row)
+            return
+        result["request_pack"] = pack.model_dump(mode="json")
+        result["warnings"] = pack_warnings(pack)
+
     try:
         if len(text.encode("utf-8")) > MAX_REQUEST_PACK_BYTES:
             raise ValueError("Dataset exceeds 1 MiB")
-        if scorer not in {"judge", "exact"}:
-            raise ValueError("Choose judge or exact scoring")
+        if scorer not in DATASET_SCORERS:
+            raise ValueError("Choose a scoring method from " + ", ".join(DATASET_SCORERS))
         if format == "json":
             parsed = json.loads(text.lstrip("\ufeff"), object_pairs_hook=_unique_object)
             # Reject non-finite numbers and lone surrogates before echoing raw
@@ -59,17 +72,9 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
             except (ValueError, UnicodeError) as exc:
                 raise ValueError("JSON must contain finite numbers and valid Unicode text") from exc
             if isinstance(parsed, dict):
-                try:
-                    pack = RequestPack.model_validate(parsed)
-                except ValidationError as exc:
-                    for item in exc.errors(include_input=False, include_context=False):
-                        loc = item["loc"]
-                        row = loc[1] + 1 if len(loc) > 1 and loc[0] == "cases" and isinstance(loc[1], int) else None
-                        field = ".".join(map(str, loc[2:] if row else loc)) or "dataset"
-                        error(field, item["msg"], row)
+                set_pack(parsed)
+                if result["errors"]:
                     return result
-                result["request_pack"] = pack.model_dump(mode="json")
-                result["warnings"] = pack_warnings(pack)
                 result["preview_rows"] = result["request_pack"]["cases"][:MAX_DATASET_PREVIEW_ROWS]
                 return result
             if not isinstance(parsed, list):
@@ -108,6 +113,10 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
         for number, row in enumerate(rows, 1):
             if not isinstance(row, dict):
                 error("row", "Each JSON row must be an object", number)
+            elif "must_not_contain" in row:
+                # Row import maps only a question and an expected answer; never drop an answer check silently.
+                error("must_not_contain", 'Row import does not support must_not_contain. Import a request-pack JSON '
+                      '({"version": 1, "cases": [...]}) to use must_not_contain.', number)
         if result["needs_mapping"] or result["errors"]:
             return result
         cases = []
@@ -122,9 +131,7 @@ def preview_dataset(text: str, format: str, *, input_field: str | None = None,
                               "messages": [{"role": "user", "content": row[input_field]}],
                               "scorer": scorer, "expected": row[expected_field]})
         if not result["errors"]:
-            pack = RequestPack(version=1, cases=cases)
-            result["request_pack"] = pack.model_dump(mode="json")
-            result["warnings"] = pack_warnings(pack)
+            set_pack({"version": 1, "cases": cases}, mapped=True)
     except (ValueError, UnicodeError, csv.Error, RecursionError) as exc:
         message = "Invalid JSON; check the file syntax" if isinstance(exc, json.JSONDecodeError) else str(exc)
         error("dataset", message)
@@ -147,7 +154,12 @@ def try_example_config(draft: ConfigDraft, fixture_id: str, target_name: str) ->
     effective = draft.effective_check(consumer)
     values = draft.model_dump(mode="json")
     selected_target = target.model_dump(mode="json")
-    selected_target.update(parent=None, restart_command=None, metrics_url=None, host_metrics_url=None)
+    selected_target.update(parent=None, restart_command=None, host_metrics_url=None)
+    if target.starting_gpu_memory is None:
+        selected_target["metrics_url"] = None
+    else:
+        # Project the selected GPU freshness setting before clearing test_options.
+        values["metrics_max_age_seconds"] = draft.gpu_metrics_max_age_seconds()
     selected_target["deployment"].update(discovery="none", collector_url=None, metadata_file=None)
     values.update(targets=[selected_target], checks=["correctness"], max_requests=1,
                   restart_target=None, custom_fixtures=None, overlap_models=False,

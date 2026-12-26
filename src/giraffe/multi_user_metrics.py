@@ -12,7 +12,11 @@ from .overlap import _delays, _overlap, answer_window, max_evidenced_overlap
 from .stats import distribution, median
 from .timing import qualify, threshold
 from .request_outcome import count_outcomes, preparation_failure_reason, request_outcome
-from .states import REQUEST_OUTCOME_ERRORS
+from .states import (
+    REQUEST_OUTCOME_ERRORS,
+    TOKENIZER_CALIBRATION_CALIBRATED,
+    TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH,
+)
 
 
 SUMMARY_VERSION = 1
@@ -349,8 +353,8 @@ def _length_mix_differs(samples: list[list[int | None]], tolerance: float) -> bo
 def _input_shape_floors(observation, output):
     variant = "short_answer" if output == "short" else "long_output"
     return {item["size"]: item["input_tokens"] for item in observation.get("calibrations", [])
-            if item.get("variant") == variant and item.get("status") == "calibrated"
-            and item.get("reason_code") == "minimum_prompt_length"
+            if item.get("variant") == variant and item.get("status") == TOKENIZER_CALIBRATION_CALIBRATED
+            and item.get("reason_code") == TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH
             and item.get("token_count_scope") != "builtin_reference" and item.get("input_tokens") is not None}
 
 

@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from giraffe import reason_codes as rc
+from giraffe import reason_codes as rc, states
 from giraffe.client import LLMClient
 from giraffe.models import RequestRecord, RunConfig
 from giraffe.runner import _Run, run_suite
@@ -297,19 +297,8 @@ def test_a_passed_matrix_with_an_unprepared_access_request_is_not_dispatched():
 
 def test_the_access_case_table_covers_every_unverified_case_reason():
     """Every reason an unverified case row can hold is mapped (table B2); evidence literals never are."""
-    import ast
-    from pathlib import Path
-    import giraffe
-    source = (Path(giraffe.__file__).parent / "gateway_access.py").read_text(encoding="utf-8")
-    literals = {node.value for node in ast.walk(ast.parse(source))
-                if isinstance(node, ast.Constant) and isinstance(node.value, str)}
-    unverified = {"not_run", "request_cancelled", "fallback_reported", "model_group_mismatch",
-                  "incomplete_or_unsupported_response", "auth_header_unverified", "identity_conflict",
-                  "unsupported_profile", "run_deadline", "run_stopped", "request_budget_exhausted",
-                  "request_not_dispatched"}
-    assert unverified <= literals
-    assert set(rc.GATEWAY_ACCESS_CASE_REASONS) == unverified | {rc.IDENTITY_CHANGED, rc.IDENTITY_UNAVAILABLE}
-    assert not set(rc.GATEWAY_ACCESS_CASE_REASONS) & rc.GATEWAY_ACCESS_EVIDENCE
+    assert rc.GATEWAY_ACCESS_EVIDENCE < set(states.GATEWAY_ACCESS_REASONS)
+    assert set(rc.GATEWAY_ACCESS_CASE_REASONS) == set(states.GATEWAY_ACCESS_REASONS) - rc.GATEWAY_ACCESS_EVIDENCE
 
 
 # --- gateway_policy ---------------------------------------------------------------------------------

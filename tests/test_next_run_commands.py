@@ -151,7 +151,8 @@ def test_from_errors_and_partial_runs(tmp_path, capsys):
 def from_values(tmp_path):
     """A saved run folder for --from: defaults, plus limits a no-limit flag can clear."""
     directory = tmp_path / "saved"
-    report = saved({"targets": [TARGET], "checks": ["access"], "concurrency": 8, "max_requests": 50,
+    target = TARGET | {"starting_gpu_memory": {"max_mib": 1024, "devices": ["0"]}}
+    report = saved({"targets": [target], "checks": ["access"], "concurrency": 8, "max_requests": 50,
                     "max_duration_seconds": 60})
     directory.mkdir()
     (directory / "report.json").write_text(report.model_dump_json())
@@ -170,7 +171,7 @@ def override_value(action, tmp_path):
         name, text = files[action.dest]
         (tmp_path / name).write_text(text)
         return [str(tmp_path / name)]
-    special = {"checks": "access,json", "custom_fixtures": str(tmp_path / "fixtures.json"),
+    special = {"gpu_devices": "0,1", "checks": "access,json", "custom_fixtures": str(tmp_path / "fixtures.json"),
                "metrics_url": "http://metrics.invalid/metrics", "host_metrics_url": "http://node.invalid:9100/metrics",
                "metrics_api_key_env": "METRICS_TOKEN", "ca_bundle": str(tmp_path / "ca.pem"),
                "proxy": "http://proxy.invalid:3128", "max_error_rate": "0.25", "min_correctness": "0.5",

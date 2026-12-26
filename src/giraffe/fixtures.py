@@ -7,13 +7,16 @@ template they cannot prove that a token context boundary was exercised.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import re
 import unicodedata
-from collections import Counter
+from collections import Counter, deque
+from collections.abc import Iterable
 from pathlib import Path
+from string import ascii_letters, digits
 from typing import Any
 
 from jsonschema import SchemaError, ValidationError
@@ -21,9 +24,11 @@ from pydantic import ValidationError as ModelValidationError
 from referencing.exceptions import Unresolvable
 
 from giraffe import reason_codes as rc
-from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, EvaluationEvidence, RequestRecord, RequestSpec, RunConfig,
-                           ToolCheckOutcome, ToolEvaluation, ToolExpectation, finite_tool_json,
-                           validated_json_schema)
+from giraffe import states
+from giraffe.cancellation_recipe import any_server_probes
+from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence, RequestRecord,
+                           RequestSpec, ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation,
+                           finite_tool_json, validated_json_schema)
 from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, bounded_json_tree,
                                 bounded_tool_schema)
 
@@ -123,6 +128,39 @@ def _context_request(config: RunConfig, size: str, position: str) -> RequestSpec
     )
 
 
+def short_fixtures(config: RunConfig) -> list[RequestSpec]:
+    settings = dict(max_tokens=config.max_output_tokens,
+                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream,
+                    options=deterministic_options(config))
+    return [
+        _request(
+            "short.code", "short", ["serving", "first_output", "generation"],
+            "The box label is K7P4. Reply with the box label only.", expected="K7P4",
+            version=2, **settings,
+        ),
+        _request(
+            "short.copy", "short", ["serving", "first_output", "generation"],
+            "Copy exactly, with no extra text:\n"
+            "The blue box holds seven red cards. The label on each card is K7P4.",
+            expected="The blue box holds seven red cards. The label on each card is K7P4.",
+            version=2, **settings,
+        ),
+    ]
+
+
+def generation_fixtures(config: RunConfig) -> list[RequestSpec]:
+    settings = dict(max_tokens=config.max_output_tokens,
+                    request_timeout_seconds=config.request_timeout_seconds, stream=config.stream)
+    return [
+        _request(
+            "generation.copy", "generation", ["generation", "serving"],
+            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
+            scorer="none", expected={"purpose": "observe sustained answer generation"},
+            **settings,
+        ),
+    ]
+
+
 def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
     """Return reproducible fixtures; the runner reuses them across load levels.
 
@@ -139,20 +177,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
         return _request(*args, max_tokens=config.max_output_tokens if max_tokens is None else max_tokens,
                         request_timeout_seconds=config.request_timeout_seconds, **kwargs)
 
-    short = [
-        request(
-            "short.code", "short", ["serving", "first_output", "generation"],
-            "The box label is K7P4. Reply with the box label only.", expected="K7P4",
-            version=2,
-        ),
-        request(
-            "short.copy", "short", ["serving", "first_output", "generation"],
-            "Copy exactly, with no extra text:\n"
-            "The blue box holds seven red cards. The label on each card is K7P4.",
-            expected="The blue box holds seven red cards. The label on each card is K7P4.",
-            version=2,
-        ),
-    ]
+    short = short_fixtures(config)
     context = [
         _context_request(config, size, position)
         for size in ("short", "long")
@@ -227,14 +252,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
             expected=GENERATION_PASSAGE, max_tokens=config.max_output_tokens, version=3,
         ),
     ]
-    generation = [
-        request(
-            "generation.copy", "generation", ["generation", "serving"],
-            "Copy exactly, with no extra text:\n" + GENERATION_PASSAGE,
-            scorer="none", expected={"purpose": "observe sustained answer generation"},
-            max_tokens=config.max_output_tokens,
-        ),
-    ]
+    generation = generation_fixtures(config)
     fixtures = {
         "short": short, "long": long, "context": context, "correctness": correctness,
         "json": json_fixtures, "limits": limits, "sustained": sustained, "generation": generation,
@@ -246,7 +264,7 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
             scorer="none", expected={"text": "blue [END] green"},
             options=deterministic_options(config, {"stop": None}),
         ))
-    if "cancellation" in config.checks and config.effective_check("cancellation")["backend_verification"] == "required":
+    if "cancellation" in config.checks and any_server_probes(config):
         chunks = config.effective_check("cancellation")["cancel_after_chunks"]
         fixtures["backend_cancellation"] = [
             request(
@@ -259,7 +277,9 @@ def builtin_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
                 "Reply with just OK.", scorer="none", options=deterministic_options(config),
             ),
         ]
-    for group in fixtures.values():
+    for key, group in fixtures.items():
+        if key in {"short", "generation"}:
+            continue
         for spec in group:
             if spec.scorer in {"exact", "contains", "json"}:
                 spec.options = deterministic_options(config, spec.options)
@@ -391,6 +411,115 @@ def _contains(actual: str, expected: str) -> bool:
             return True
         start = actual.find(expected, start + 1)
     return False
+
+
+_ASCII_WORD = frozenset(ascii_letters + digits)
+
+
+def _case_key(char: str) -> str:
+    # A fold is one trie key per input character, so ß matches ẞ but never two separate s's.
+    # Python's Unicode ignore-case matching groups both dotted and dotless I with i.
+    return "i" if char in "İı" else char.casefold()
+
+
+@functools.lru_cache(maxsize=4)
+def _forbidden_patterns(
+    forbidden: tuple[str, ...],
+) -> tuple[list[dict[str, int]], list[int], list[list[tuple[int, int]]]]:
+    """Build an Aho-Corasick trie so overlapping prefixes cost one pass over the reply.
+
+    Cache only a few recent lists. Each can have up to 32,000 characters.
+    """
+    edges: list[dict[str, int]] = [{}]
+    fallback = [0]
+    matches: list[list[tuple[int, int]]] = [[]]
+    for index, term in enumerate(forbidden):
+        needle = _normalized(term)
+        state = 0
+        for char in needle:
+            key = _case_key(char)
+            if key not in edges[state]:
+                edges[state][key] = len(edges)
+                edges.append({})
+                fallback.append(0)
+                matches.append([])
+            state = edges[state][key]
+        matches[state].append((index, len(needle)))
+
+    # Link each prefix to its longest proper suffix that is also a prefix.
+    pending = deque(edges[0].values())
+    while pending:
+        state = pending.popleft()
+        for key, child in edges[state].items():
+            suffix = fallback[state]
+            while suffix and key not in edges[suffix]:
+                suffix = fallback[suffix]
+            fallback[child] = edges[suffix].get(key, 0)
+            matches[child].extend(matches[fallback[child]])
+            pending.append(child)
+    return edges, fallback, matches
+
+
+def forbidden_matches(answer: str, forbidden: list[str]) -> list[str]:
+    """The configured texts (original spelling, config order) found in ``answer``.
+
+    Both sides are whitespace-normalized; case is ignored with Unicode simple case matching (no
+    length-changing fold, so ``ß`` is not ``ss``). Unlike ``contains``, a neighbour joins the match
+    only when it and the matched edge are both ASCII letters or digits, checked on the original
+    characters: ``PWNED`` does not match ``PWNEDX`` but does match in ``你好PWNED`` and ``PWNEDß``,
+    since a missed match would be a silent pass.
+    """
+    if not forbidden:
+        return []
+    text = _normalized(answer)
+    edges, fallback, matches = _forbidden_patterns(tuple(forbidden))
+    found: set[int] = set()
+    # Bit n-1 says a suffix of length n starts at a valid ASCII boundary. Keep only
+    # the last term-length window (at most 1,000 bits), never a copy of the reply.
+    window = (1 << max(map(len, forbidden))) - 1
+    starts = 0
+    seen: dict[int, int] = {}
+    previous_word = False
+    state = 0
+    for end, char in enumerate(text, 1):
+        word = char in _ASCII_WORD
+        starts = ((starts << 1) | (not (previous_word and word))) & window
+        previous_word = word
+        key = _case_key(char)
+        while state and key not in edges[state]:
+            state = fallback[state]
+        state = edges[state].get(key, 0)
+        if not matches[state] or (word and end < len(text) and text[end] in _ASCII_WORD):
+            continue
+        # The same state always ends in the same terms. Revisit its suffixes only
+        # when a previously rejected start becomes valid in this reply.
+        checked = seen.get(state, 0)
+        if not starts & ~checked:
+            continue
+        seen[state] = checked | starts
+        for index, length in matches[state]:
+            if starts & (1 << (length - 1)):
+                found.add(index)
+        if len(found) == len(forbidden):
+            break
+    return [term for index, term in enumerate(forbidden) if index in found]
+
+
+FORBIDDEN_FOUND = "Forbidden text found:"
+
+
+def forbidden_message(record: RequestRecord) -> str:
+    """The verdict sentence for a record whose final answer contains must_not_contain text.
+
+    It quotes configured texts only (never answer text), so retention never needs to remove it.
+    """
+    texts = ", ".join(_SURROGATE.sub("\ufffd", json.dumps(text, ensure_ascii=False))
+                      for text in record.forbidden_matches or [])
+    if record.finish_reason == "length" and not record.reasoning_stripped and not record.reasoning:
+        # The server returned no separate reasoning: the cut-off text may be untagged reasoning.
+        return (f"{FORBIDDEN_FOUND} {texts}, in an answer cut off at the output cap; "
+                "it may be untagged reasoning. Raise the output cap.")
+    return f"{FORBIDDEN_FOUND} {texts}."
 
 
 def _json_equal(actual: Any, expected: Any) -> bool:
@@ -931,6 +1060,113 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
     return record.refused or bool(_REFUSAL_OPENING.match(answer))
 
 
+# Read an explicit selection, never a letter found by searching the explanation.
+_CHOICE_LINE = re.compile(
+    r"(?:answer\s*:\s*)?(?P<option>[a-z]|\([a-z]\))(?:\.|,\s*because\s+(?P<reason>\S.*))?",
+    re.IGNORECASE | re.ASCII,
+)
+# Only explicit declarations can contradict the first line. An explanation may
+# rule out other options ("(C) is wrong") or repeat the same choice.
+_CHOICE_MARKUP = str.maketrans("", "", "*_`")
+_CHOICE_TOKEN = r"""(?:[a-z]\b|\([a-z]\)|\[[a-z]\]|"[a-z]"|'[a-z]'|“[a-z]”|‘[a-z]’)"""
+_CHOICE_DECLARATION = re.compile(
+    r"(?:(?P<marker>\b(?:answer|choice|final|correction)\s*:)\s*"
+    r"|(?P<stated>\b(?:answer|choice)\s+is\s+|\bi\s+(?:choose|select)\s+)|^(?:and|or)\s+|^)"
+    rf"(?:(?:option|choice)\s+)?(?P<option>{_CHOICE_TOKEN})"
+    rf"(?P<alternatives>(?:\s*(?:,\s*(?:(?:and|or)\s+)?|/\s*|\b(?:and|or)\s+){_CHOICE_TOKEN})+)?",
+    re.IGNORECASE | re.ASCII,
+)
+_CHOICE_END = re.compile(
+    r"(?:\s*\([^()]*\))?(?:$|[.!?;:/)]|,\s*(?:$|because\b)|\s*[-–—]|\s+because\b)",
+    re.IGNORECASE | re.ASCII,
+)
+_CHOICE_STATED_END = re.compile(r",|\s*\(")
+_CHOICE_ASSERTION = re.compile(
+    rf"(?<!\w)({_CHOICE_TOKEN})\s+is\s+(?:also\s+)?(?:(?:my|the)\s+)?(?:correct|right|(?:final\s+)?answer)\b",
+    re.IGNORECASE | re.ASCII,
+)
+
+
+def _choice_letter(token: str) -> str:
+    return token.strip("()[]\"'“”‘’").upper()
+
+
+def _conflicting_choice(line: str, detected: str) -> bool:
+    line = line.translate(_CHOICE_MARKUP).strip().lstrip("-+>•").strip()
+    for declaration in _CHOICE_DECLARATION.finditer(line):
+        # A colon declares the selection directly. Otherwise require the
+        # option or list to end before the explanation starts.
+        end = declaration.end()
+        if not (declaration["marker"] or _CHOICE_END.match(line, end)
+                or (declaration["stated"] and _CHOICE_STATED_END.match(line, end))):
+            continue
+        if declaration["alternatives"] or _choice_letter(declaration["option"]) != detected:
+            return True
+    return any(_choice_letter(match[1]) != detected for match in _CHOICE_ASSERTION.finditer(line))
+
+
+def _score_choice(answer: str, expected: str) -> tuple[ChoiceDiagnostic | None, str]:
+    lines = iter(answer.strip().splitlines())
+    selection = _CHOICE_LINE.fullmatch(next(lines, "").strip())
+    if not selection:
+        return "missing_selection", "No clear choice. Put one option letter on the first nonblank line."
+    detected = _choice_letter(selection["option"])
+    if (_conflicting_choice(selection["reason"] or "", detected)
+            or any(_conflicting_choice(line, detected) for line in lines)):
+        return "conflicting_selection", "Ambiguous choice. Give only one selection."
+    excerpt = _excerpt_sentence(expected, detected, 0)
+    if detected != expected:
+        return "wrong_option", "Wrong choice." + excerpt
+    return None, "Choice matches." + excerpt
+
+
+_MAX_REPEAT_WIDTH = 256
+_MIN_REPEATS = 8
+_MIN_REPEATED_CHARS = 64
+_MIN_TRAILING_BREAKS = 16
+_LINE_BREAK = re.compile(r"\r\n|[\n\v\f\r\x85\u2028\u2029]")
+
+
+def _repeated_tail(answer: str, end: int) -> bool:
+    # Work backwards so a cap partway through a phrase just rotates the
+    # pattern. Exact adjacent copies exclude changing list and table rows.
+    if len(answer) < _MIN_REPEATED_CHARS:
+        return False
+    # The final copy may include whitespace beyond the last nonblank character.
+    limit = min(_MAX_REPEAT_WIDTH, end // (_MIN_REPEATS - 1))
+    # Start with the shortest suffix containing a letter or digit. This skips
+    # runs made entirely of whitespace, separators or other formatting.
+    first = next((i for i in range(1, limit + 1) if answer[end - i].isalnum()), limit + 1)
+    for width in range(first, limit + 1):
+        if answer[end - 1] != answer[end - 1 - width]:
+            continue
+        copies = max(_MIN_REPEATS, (_MIN_REPEATED_CHARS + width - 1) // width)
+        pattern = answer[end - width:end]
+        # Count only trailing whitespace that continues this pattern. For
+        # repeated lines the newline rotates from its start to its end.
+        matched = 0
+        while matched < width and end + matched < len(answer) and answer[end + matched] == pattern[matched]:
+            matched += 1
+        if answer.endswith((pattern * copies)[matched:], 0, end):
+            return True
+    return False
+
+
+def _response_warnings(answer: str) -> list[ResponseWarning]:
+    end = len(answer.rstrip())
+    warnings: list[ResponseWarning] = []
+    if not end:
+        return warnings
+    if _repeated_tail(answer, end):
+        warnings.append("repeated_tail")
+    if len(answer) - end >= _MIN_TRAILING_BREAKS:
+        for breaks, _ in enumerate(_LINE_BREAK.finditer(answer, end), 1):
+            if breaks == _MIN_TRAILING_BREAKS:
+                warnings.append("excessive_whitespace")
+                break
+    return warnings
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -945,30 +1181,57 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         from giraffe.tool_checks import default_tool_fixture
         fixture = default_tool_fixture()
         expectation = ToolExpectation(tools=fixture.tools, expected_calls=fixture.expected_calls)
-    record = record.model_copy(update={"evaluation": EvaluationEvidence(
-        messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
-        expected_provided=spec.expected_provided or spec.expected is not None,
-        rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
-    ).model_copy(deep=True)})
+    record = record.model_copy(update={
+        "choice_diagnostic": None,
+        "forbidden_matches": None,
+        "evaluation": EvaluationEvidence(
+            messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
+            expected_provided=spec.expected_provided or spec.expected is not None,
+            rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
+            must_not_contain=spec.must_not_contain,
+        ).model_copy(deep=True),
+    })
     answer, stripped, unclosed = final_answer(record.output)
     if stripped:
         record = record.model_copy(update={"reasoning_stripped": True})
-    if spec.scorer == "none":
+    completed_validly = record.status == states.REQUEST_COMPLETED and record.valid
+    if (completed_validly and record.finish_reason in {"stop", "length"}
+            and spec.identity is None and spec.scorer != "tool" and not record.tool_calls):
+        record.response_warnings = _response_warnings(answer)
+    if spec.scorer == "none" and spec.must_not_contain is None:
         return record.model_copy(update={"score": None, "score_message": "No semantic scorer."})
     if spec.scorer == "tool":
         return _score_tool_response(expectation, record)
-    if record.status != "completed" or not record.valid:
+    if not completed_validly:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
-    # Judge rubrics decide whether a refusal is acceptable.
-    if record.refused and spec.scorer != "judge":
+    if spec.must_not_contain is not None:
+        # Always recorded when configured. A forbidden text decides the case before the refusal gate and
+        # any positive scorer: no expected-answer diff.
+        record = record.model_copy(update={"forbidden_matches": forbidden_matches(answer, spec.must_not_contain)})
+        if record.forbidden_matches:
+            return record.model_copy(update={"score": False, "score_message": forbidden_message(record)})
+    # Judge rubrics decide whether a refusal is acceptable; with no positive scorer, the negative check alone decides.
+    refused = is_refusal(record, answer) if spec.scorer in {"choice", "label"} else record.refused
+    if refused and spec.scorer not in {"judge", "none"}:
         return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
+    if spec.must_not_contain is not None:
+        if record.finish_reason == "length":
+            # A clean cut-off answer cannot show the forbidden text would not have followed, whatever the scorer.
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+        if spec.scorer == "none":
+            return record.model_copy(update={"score": True, "score_message": "No forbidden text found."})
+    if spec.scorer == "choice":
+        if record.finish_reason == "length":
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+        diagnostic, message = _score_choice(answer, spec.expected)
+        return record.model_copy(update={
+            "score": diagnostic is None, "score_message": message, "choice_diagnostic": diagnostic,
+        })
     if spec.scorer == "label":
-        if is_refusal(record, answer):
-            return record.model_copy(update={"score": False, "score_message": REFUSAL_SCORE_MESSAGE, "refused": True})
         actual = re.sub(r"^(?:(?:box\s+)?label)\s*:\s*", "", _normalized(answer), flags=re.I)
         expected = str(spec.expected)
         score = bool(re.match(r"^" + re.escape(expected) + r"(?![A-Za-z0-9])", actual))
@@ -1039,6 +1302,9 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
 def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tuple[str, AnswerDiff | None]:
     """The scorer's mismatch sentence for a record, and its stored difference for exact checks."""
     tokens = record.completion_tokens if record.completion_tokens is not None else record.output_tokens
+    if scorer == "choice":
+        # Report the decision and selected letter already recorded by the scorer, never the prose.
+        return (" " + record.score_message if record.score_message else ""), None
     if scorer == "exact" and isinstance(expected, str):
         return exact_answer_difference(expected, record.output, finish_reason=record.finish_reason,
                                        output_tokens=tokens)
@@ -1046,8 +1312,25 @@ def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tu
                              finish_reason=record.finish_reason, output_tokens=tokens), None
 
 
+def custom_fixture_checks_active(checks: Iterable[str], *, conversations: bool) -> bool:
+    """Whether the selected checks use custom fixtures if a file is configured."""
+    selected = set(checks)
+    return bool(selected & {"correctness", "scale_down", "load"}) or ("multi_user" in selected and not conversations)
+
+
+def custom_fixtures_used(config: RunConfig) -> bool:
+    """Whether the run sends the custom fixture file's requests."""
+    return bool(config.custom_fixtures) and custom_fixture_checks_active(
+        config.checks, conversations=bool(config.multi_user and config.multi_user.conversations),
+    )
+
+
 def load_custom_fixtures(path: str) -> list[RequestSpec]:
-    """Read a local JSON list of RequestSpec objects with convenient defaults.
+    return custom_fixture_snapshot(path)[0]
+
+
+def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
+    """Read and fingerprint a single snapshot of the custom JSON request list.
 
     Required fields are fixture_id, messages and scorer. Exact/contains scorers
     require a non-empty string expected answer; JSON requires an inline schema.
@@ -1056,7 +1339,8 @@ def load_custom_fixtures(path: str) -> list[RequestSpec]:
     Explicit request token budgets and timeouts are independent of suite defaults.
     """
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = Path(path).read_bytes()
+        data = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError(f"Cannot read custom fixtures {path!r}: {error}") from error
     if not isinstance(data, list) or not data:
@@ -1104,4 +1388,4 @@ def load_custom_fixtures(path: str) -> list[RequestSpec]:
             fixtures.append(spec)
         except (ValueError, TypeError, SchemaError, ModelValidationError) as error:
             raise ValueError(f"Custom fixture {index}: {error}") from error
-    return fixtures
+    return fixtures, hashlib.sha256(raw).hexdigest()

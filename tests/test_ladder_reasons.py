@@ -1,4 +1,4 @@
-"""Verdict reasons of the runner ladder (``runner._checks``): each branch through the production ladder."""
+"""Verdict reasons from the integrated check evaluators and run finalization."""
 from __future__ import annotations
 
 import pytest
@@ -6,7 +6,7 @@ import pytest
 from giraffe import reason_codes as rc, runner
 from giraffe.models import Limits, RequestRecord, Target
 from tests.reasons import assert_reasons
-from tests.test_runner import client as client, config
+from tests.test_runner import client as client, config, stop_verified, stopped_evidence
 
 
 def record(index, check="serving", scenario="warm", **fields):
@@ -26,7 +26,7 @@ def budget_spent(index, check="serving", scenario="warm", **fields):
 
 
 def ladder(check_id, records=(), *, run_setup=None, **settings):
-    """The check ``_checks`` returns for ``records`` (the overlays after the ladder included)."""
+    """Evaluate the selected check through the same runner entry point used for live runs."""
     run = runner._Run(config(checks=[check_id], **settings), None, None)
     run.records = list(records)
     if run_setup:
@@ -224,6 +224,22 @@ def test_refused_restart_carries_the_refusal_cause(monkeypatch, name):
         assert expected.code == "endpoint_unresponsive" and expected.params["consecutive_failures"] == 2
 
 
+HALT_KINDS = {
+    "user": "user",
+    "time_limit": "duration",
+    "memory": "memory",
+    "error_threshold": "error_threshold",
+    "rate_limit": "rate_limit",
+    "cancelled": "cancelled",
+    "endpoint": "endpoints_unresponsive",
+    "endpoint_then_user": "endpoints_unresponsive",
+    "request_budget": "request_budget",
+    "target_quota": "none",
+    "budget_then_user": "user",
+    "nothing": "none",
+}
+
+
 @pytest.mark.parametrize("name", [*REFUSALS, "nothing"])
 def test_refusal_and_halt_reasons_match_allowed_and_stop_reason(monkeypatch, name):
     """allowed(t) is false iff refusal_reason(t) is not None (read after allowed(), which latches the budget stop);
@@ -239,38 +255,14 @@ def test_refusal_and_halt_reasons_match_allowed_and_stop_reason(monkeypatch, nam
         refusal = run.refusal_reason("service")
         halted = run.stop_reason("service")
         halt = run.halt_reason("service")
-        return allowed, refusal, halted, halt
-    allowed, refusal, halted, halt = run_virtual(monkeypatch, scenario())
+        return allowed, refusal, halted, halt, run.halt_kind("service")
+    allowed, refusal, halted, halt, kind = run_virtual(monkeypatch, scenario())
     assert (not allowed) == (refusal is not None), (name, allowed, refusal)
     assert bool(halted) == (halt is not None), (name, halted, halt)
     assert (name == "nothing") == allowed
     assert (name in {"nothing", "target_quota"}) == (halt is None)
-
-
-HALT_KINDS = {"user": "user", "time_limit": "duration", "memory": "memory", "error_threshold": "error_threshold",
-              "rate_limit": "rate_limit", "cancelled": "cancelled", "endpoint": "endpoints_unresponsive",
-              "endpoint_then_user": "endpoints_unresponsive", "request_budget": "request_budget",
-              "target_quota": "none", "nothing": "none"}
-
-
-@pytest.mark.parametrize("name", list(HALT_KINDS))
-def test_halt_kind_is_this_targets_endpoint_abort_else_the_latched_kind_else_none(monkeypatch, name):
-    """The stop-kind form of halt_reason: none exactly when halt_reason is None; this target's own endpoint abort
-    wins over a run-wide cause latched after it (endpoint_then_user: the run-wide kind is user)."""
-    from tests.virtual_clock import run_virtual
-    latch, settings, targets, _ = REFUSALS.get(name, (_latch_nothing, {}, [], None))
-
-    async def scenario():
-        run = runner._Run(config(targets=[Target(name="service", model="local", url="http://localhost:1234"),
-                                          *targets], checks=["access"], **settings), None, None)
-        await latch(run)
-        run.allowed("service")
-        return run, run.halt_kind("service"), run.halt_reason("service")
-    run, kind, halt = run_virtual(monkeypatch, scenario())
-    assert kind == HALT_KINDS[name], (name, kind)
+    assert kind == HALT_KINDS[name]
     assert (kind == "none") == (halt is None)
-    if name == "endpoint_then_user":
-        assert run.stop_cause.kind == "user"
 
 
 def test_restart_hook_wait_cut_by_the_run_deadline_is_the_time_limit(monkeypatch):
@@ -546,9 +538,13 @@ def timing(local_tokenizer):
 
 def test_first_output_qualified_violation_and_client_delay():
     from tests.test_first_output_p95 import assess
-    assert_reasons(assess(2, 0), "timing_limit_exceeded",
-                   sentence="Observed request timing exceeded a configured limit without overlapping client scheduling delay.",
-                   violations=2, qualified=True)
+    for delayed_slow in (0, 1):
+        check = assess(2, delayed_slow)
+        assert check.status == "fail"
+        assert check.metrics["violations"] == ["19", "20"]
+        assert_reasons(check, "timing_limit_exceeded",
+                       sentence="Observed request timing exceeded a configured limit without overlapping client scheduling delay.",
+                       violations=2, qualified=True)
     assert_reasons(assess(1, 1), "client_delayed",
                    sentence="Client scheduling delay prevents attributing observed timing violations to the endpoint.",
                    violations=2)
@@ -697,6 +693,27 @@ def test_context_rejection_below_and_without_size_evidence():
                    sentence="server rejected a context prompt without calibrated size evidence below the safety margin")
 
 
+@pytest.mark.parametrize("tokens,scope,proves_failure", [
+    (700, "chat_template", True),
+    (701, "chat_template", False),
+    (700, "message_content", False),
+    (700, "builtin_reference", False),
+])
+def test_context_rejection_uses_calibrated_scope_and_safety_margin(tokens, scope, proves_failure):
+    rejection = record(1, "context", scenario="context", status="failed", valid=False, http_status=400,
+                       error_code="context_length_rejected",
+                       workload={"calibrated_input_tokens": tokens, "token_count_scope": scope})
+    check = ladder("context", [rejection], context_limit=1000)
+    if proves_failure:
+        assert check.status == "fail"
+        assert_reasons(check, "context_rejected_below_limit", rejected_tokens=tokens, context_limit=1000,
+                       sentence="Server rejected a prompt sized at 700 tokens, below the safety margin")
+    else:
+        assert check.status == "inconclusive"
+        assert_reasons(check, "context_rejection_unverified", rejected=1,
+                       sentence="server rejected a context prompt without calibrated size evidence below the safety margin")
+
+
 def test_context_correctness_and_near_limit_recall():
     from giraffe.models import Limits
     assert_reasons(context(wrong=(0,)), "correctness_below_limit", sentence="5 of 6 answers correct",
@@ -747,8 +764,8 @@ def test_wrong_answers_below_the_correctness_limit(check_id):
 
 
 def test_repeat_labels_are_the_request_pack_names():
-    from giraffe.pack_results import LOAD_PASS, repeat_pass_label
-    assert rc.REPEAT_LABELS == {repeat_pass_label(concurrency) for concurrency in (None, 1, 2)} | {LOAD_PASS}
+    from giraffe.pack_results import repeat_pass_label
+    assert rc.REPEAT_LABELS == {repeat_pass_label(concurrency) for concurrency in (None, 1, 2)}
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
@@ -925,6 +942,15 @@ def test_cancellation_mechanism_reasons(monkeypatch, client, change, code, param
     assert_reasons(suite(monkeypatch, client, "cancellation", change), code, sentence=sentence, **params)
 
 
+@pytest.mark.parametrize("check_id", ["cancellation", "recovery"])
+def test_clean_stress_check_passes_without_reasons(monkeypatch, client, check_id):
+    if check_id == "cancellation":
+        stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, check_id)
+    assert check.status == "pass"
+    assert check.reasons == []
+
+
 def test_cancellation_reports_both_output_cap_and_ignored_stop(monkeypatch, client):
     def change(spec, result):
         reply("limits.output_cap.v1", output_tokens=9)(spec, result)
@@ -937,11 +963,11 @@ def test_cancellation_reports_both_output_cap_and_ignored_stop(monkeypatch, clie
     assert check.reasons == [rc.reason("output_cap_exceeded"), rc.reason("stop_ignored")]
 
 
-def _without_followups(monkeypatch):
+def _without_cancellation_records(monkeypatch, excluded):
     checks = runner._checks
 
     def without(run, target, *args, **kwargs):
-        run.records[:] = [r for r in run.records if r.scenario != "cancellation_probe"]
+        run.records[:] = [r for r in run.records if not excluded(r)]
         return checks(run, target, *args, **kwargs)
     monkeypatch.setattr(runner, "_checks", without)
 
@@ -954,13 +980,18 @@ def _without_followups(monkeypatch):
 def test_unexercised_cancellation_names_each_condition_that_held(monkeypatch, client, disconnect, followup,
                                                                  unexercised):
     if followup:
-        _without_followups(monkeypatch)
+        _without_cancellation_records(monkeypatch, lambda record: record.scenario == "cancellation_probe")
     change = reply("client_cancel", status="completed", valid=True) if disconnect else None
     check = suite(monkeypatch, client, "cancellation", change)
     assert check.status == "inconclusive"
     assert_reasons(check, "client_disconnect_not_exercised", unexercised=unexercised,
                    sentence="Client disconnect or follow-up inference could not be exercised.")
     assert check.reasons[0].params == {"unexercised": unexercised}
+    if followup:
+        answer = check.metrics["cancellation_results"]["answer"]
+        assert answer["status"] == "inconclusive"
+        assert (answer["replies_attempted"], answer["copy_scored"]) == (0, 0)
+        assert answer["label"] == "No follow-up sent"
 
 
 def test_cancellation_usage_missing_counts_the_requests(monkeypatch, client):
@@ -972,58 +1003,82 @@ def test_cancellation_usage_missing_counts_the_requests(monkeypatch, client):
     assert check.reasons[0].params == {"count": 1}
 
 
+def test_cancellation_cap_that_never_ran_is_unverified(monkeypatch, client):
+    _without_cancellation_records(monkeypatch, lambda record: record.fixture_id == "limits.output_cap.v1")
+    check = suite(monkeypatch, client, "cancellation")
+    assert check.status == "inconclusive"
+    assert check.metrics["cancellation_results"]["output_limits"]["output_cap"] == "inconclusive"
+    assert_reasons(check, "cap_not_run", sentence="No output-cap request ran, so output cap compliance is unverified.")
+
+
 def test_cancellation_without_streaming(monkeypatch, client):
     assert_reasons(suite(monkeypatch, client, "cancellation", stream=False), "no_stream",
                    sentence="client cancellation requires streaming")
 
 
-def test_cancellation_unscored_answers(monkeypatch, client):
-    unscored(monkeypatch, "cancellation_probe")
-    assert_reasons(suite(monkeypatch, client, "cancellation"), "missing_judgments", scored=1, attempted=3,
+@pytest.mark.parametrize("scenario,scored,attempted,copy_scored", [
+    ("cancellation_probe", 0, 2, 0),
+    ("cancellation_baseline", 2, 3, 2),
+])
+def test_cancellation_unscored_answers(monkeypatch, client, scenario, scored, attempted, copy_scored):
+    stop_verified(monkeypatch)
+    unscored(monkeypatch, scenario)
+    check = suite(monkeypatch, client, "cancellation")
+    assert check.status == "inconclusive"
+    answer = check.metrics["cancellation_results"]["answer"]
+    assert answer["status"] == "inconclusive"
+    assert (answer["copy_scored"], answer["copy_attempted"]) == (copy_scored, 2)
+    assert_reasons(check, "missing_judgments", scored=scored, attempted=attempted,
                    sentence="Some completed answer fixtures could not be scored.")
 
 
-@pytest.mark.parametrize("target,options,status,params,sentence", [
-    ({"metrics_profile": "mlx-lm"}, {}, "inconclusive", {"backend_cause": "runtime_unsupported", "runtime": "mlx-lm"},
-     "Native per-request termination verification is unavailable for mlx-lm"),
-    ({}, {}, "blocked", {"backend_cause": "runtime_unconfirmed"},
-     "Requires unambiguous runtime metadata and a same-host target (shared clock)."),
-    ({"metrics_profile": "sglang", "url": "http://remote:1234"}, {}, "blocked",
+@pytest.mark.parametrize("target,options,section_reason,params,sentence", [
+    ({"metrics_profile": "mlx-lm"}, {}, "runtime_unsupported",
+     {"backend_cause": "runtime_unsupported", "runtime": "mlx-lm"},
+     "server stop cannot be confirmed for mlx-lm"),
+    ({}, {}, "runtime_undeclared", {"backend_cause": "runtime_unconfirmed"},
+     "the serving engine is not declared"),
+    ({"metrics_profile": "sglang", "url": "http://remote:1234"}, {}, "remote_target",
      {"backend_cause": "target_not_same_host", "runtime": "sglang"},
-     "Requires unambiguous runtime metadata and a same-host target (shared clock)."),
-    ({"metrics_profile": "sglang"}, {}, "inconclusive", {"backend_cause": "trace_not_configured"},
-     "Runtime evidence is required; client close alone is insufficient."),
-    ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, "inconclusive",
-     {"backend_cause": "trace_unreadable"}, "Backend evidence is unavailable or its runtime prerequisites were not met."),
+     "the target is not on this machine"),
+    ({"metrics_profile": "sglang"}, {}, "no_trace_configured", {"backend_cause": "trace_not_configured"},
+     "no SGLang trace_file is configured"),
+    ({"metrics_profile": "sglang"}, {"trace_file": "/missing/traces"}, "trace_unavailable",
+     {"backend_cause": "trace_unreadable"}, "the configured server trace or log could not be read"),
 ])
-def test_backend_cancellation_unverified_causes(monkeypatch, client, target, options, status, params, sentence):
-    from giraffe.models import Target
+def test_backend_cancellation_unverified_causes(monkeypatch, client, target, options, section_reason, params, sentence):
     service = Target(**{"name": "service", "model": "local", "url": "http://localhost:1234"} | target)
-    check = suite(monkeypatch, client, "cancellation", targets=[service], test_options={
-        "cancellation": {"backend_verification": "required"} | options})
-    assert check.status == status
-    assert check.metrics["backend_cancellation"]["summary"].startswith(sentence)
+    check = suite(monkeypatch, client, "cancellation", targets=[service], test_options={"cancellation": options})
+    assert check.status == "inconclusive"
+    server = check.metrics["cancellation_results"]["server_stopped"]
+    assert (server["status"], server["reason"], server["attempted"]) == ("inconclusive", section_reason, 0)
     assert_reasons(check, "backend_unverified", sentence=sentence, **params)
 
 
-@pytest.mark.parametrize("runtime,verdicts,code,params,sentence", [
-    ("sglang", ["fail"], "server_stop_failed", {},
-     "A matching backend request outlived the cleanup deadline or generated its full output budget"),
-    ("sglang", ["inconclusive"], "backend_unverified", {"backend_cause": "termination_unconfirmed"},
-     "No sufficient per-request termination evidence was recorded."),
-    ("ollama", ["inconclusive"], "backend_unverified", {"backend_cause": "capacity_release_only"},
-     "Ollama slot reuse is capacity-release evidence"),
+@pytest.mark.parametrize("runtime,status,section_reason,code,params,sentence", [
+    ("sglang", "fail", "kept_running", "server_stop_failed", {},
+     "the server kept generating a cancelled request"),
+    ("sglang", "inconclusive", "natural_completion_race", "backend_unverified",
+     {"backend_cause": "termination_unconfirmed"}, "the server finished the reply naturally after Giraffe cancelled"),
+    ("ollama", "inconclusive", "capacity_only", "backend_unverified", {"backend_cause": "capacity_release_only"},
+     "ollama slot reuse is capacity-release evidence"),
 ])
-def test_server_stop_reasons(monkeypatch, client, runtime, verdicts, code, params, sentence):
+def test_server_stop_reasons(monkeypatch, client, runtime, status, section_reason, code, params, sentence):
     import giraffe.backend_cancellation
 
-    async def passed_backend(run, target, client, fixtures):
-        run.observations[target.name]["backend_cancellation"] = {
-            "status": "pass", "summary": "Backend evidence passed.", "runtime": runtime, "attempted": 1,
-            "planned": 1, "probes": [{"server_stop": {"status": verdict}} for verdict in verdicts]}
-    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", passed_backend)
-    check = suite(monkeypatch, client, "cancellation",
-                  test_options={"cancellation": {"backend_verification": "required"}})
+    async def recorded(run, target, client, fixtures):
+        evidence = stopped_evidence()
+        evidence["runtime"] = runtime
+        probe = evidence["probes"][0]
+        summary = giraffe.backend_cancellation.SUMMARIES.get(section_reason, "Server kept generating.")
+        probe["status"] = evidence["status"] = "pass" if runtime == "ollama" else status
+        probe["server_stop"] = {"status": status, "reason": section_reason, "summary": summary}
+        run.observations[target.name]["backend_cancellation"] = evidence
+
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", recorded)
+    check = suite(monkeypatch, client, "cancellation")
+    assert check.status == status
+    assert check.metrics["cancellation_results"]["server_stopped"]["reason"] == section_reason
     assert_reasons(check, code, sentence=sentence, **params)
 
 
@@ -1034,32 +1089,36 @@ def test_backend_verification_interrupted_before_any_branch(monkeypatch, client)
     exercise = giraffe.backend_cancellation.exercise
 
     def cancelled(url):
-        raise asyncio.CancelledError  # as if the run's monitor cancelled the task right after the evidence init
+        raise asyncio.CancelledError
 
     async def interrupted(run, target, client, fixtures):
-        monkeypatch.setattr(giraffe.backend_cancellation, "urlsplit", cancelled)
-        with pytest.raises(asyncio.CancelledError):
-            await exercise(run, target, client, fixtures)
+        with monkeypatch.context() as patch:
+            patch.setattr(giraffe.backend_cancellation, "urlsplit", cancelled)
+            with pytest.raises(asyncio.CancelledError):
+                await exercise(run, target, client, fixtures)
+
     monkeypatch.setattr(giraffe.backend_cancellation, "exercise", interrupted)
     service = Target(name="service", model="local", url="http://localhost:1234", metrics_profile="sglang")
     check = suite(monkeypatch, client, "cancellation", targets=[service],
-                  test_options={"cancellation": {"backend_verification": "required", "trace_file": "/tmp/x"}})
-    assert check.metrics["backend_cancellation"]["summary"] == (
-        "Runtime evidence is required; client close alone is insufficient.")
+                  test_options={"cancellation": {"trace_file": "/tmp/x"}})
+    assert check.metrics["cancellation_results"]["server_stopped"]["reason"] == "not_run"
     assert_reasons(check, "backend_unverified", backend_cause="verification_interrupted",
-                   sentence="Runtime evidence is required; client close alone is insufficient.")
+                   sentence="server stop verification did not run before the run stopped")
 
 
-def test_backend_failure(monkeypatch, client):
+def test_backend_followup_failure_leaves_native_stop_verified(monkeypatch, client):
     import giraffe.backend_cancellation
 
-    async def failed_backend(run, target, client, fixtures):
-        run.observations[target.name]["backend_cancellation"] = {
-            "status": "fail", "summary": "A follow-up failed.", "attempted": 1, "planned": 1, "probes": []}
-    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", failed_backend)
-    check = suite(monkeypatch, client, "cancellation",
-                  test_options={"cancellation": {"backend_verification": "required"}})
-    assert_reasons(check, "backend_failed", sentence="Backend cancellation or follow-up inference failed.")
+    async def recorded(run, target, client, fixtures):
+        evidence = stopped_evidence()
+        evidence["probes"][0].update(followup_valid=False, failure="followup")
+        run.observations[target.name]["backend_cancellation"] = evidence
+
+    monkeypatch.setattr(giraffe.backend_cancellation, "exercise", recorded)
+    check = suite(monkeypatch, client, "cancellation")
+    assert check.status == "fail"
+    assert check.metrics["cancellation_results"]["server_stopped"]["status"] == "pass"
+    assert_reasons(check, "followup_failed", sentence="the server-stop probe's follow-up request failed.")
 
 
 # --- recovery -----------------------------------------------------------------------------------
@@ -1143,29 +1202,66 @@ def test_wrong_answers_name_their_cause(monkeypatch, client):
     check = suite(monkeypatch, client, "recovery", wrong("sustained"))
     assert_reasons(check, "correctness_below_limit", answer_kind="uncontrolled", phase="sustained",
                    sentence="so the cause (model or sustained traffic) is unknown")
-    check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
-    assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
-                   sentence="Cancellation checks passed; answers went wrong with cancellation")
 
 
-def test_failed_mechanism_leads_wrong_answers(monkeypatch, client):
+def test_copy_miss_without_a_matching_control_stays_visible(monkeypatch, client):
     def change(spec, result):
-        wrong("short.copy.v2")(spec, result)
+        if spec.fixture_id == "short.copy.v2":
+            wrong("cancellation_probe")(spec, result)
+
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "pass" and check.reasons == []
+    sections = check.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    answer = sections["answer"]
+    assert answer["status"] == "pass" and answer["copy_cause"] == "uncontrolled"
+    assert answer["label"] == "Reply received, copy score failed"
+    assert (answer["copy_correct"], answer["copy_scored"]) == (1, 2)
+    assert "short.copy.v2 wrong in 1 of 1" in answer["summary"]
+
+
+@pytest.mark.parametrize("scenarios,phase", [
+    (("cancellation_probe",), "after_cancellation"),
+    (("cancellation_baseline",), "baseline"),
+    (("cancellation_baseline", "cancellation_probe"), None),
+])
+def test_failed_mechanism_leads_wrong_answers(monkeypatch, client, scenarios, phase):
+    def change(spec, result):
+        wrong_in(*scenarios)(spec, result)
         reply("limits.output_cap.v1", **FAILED)(spec, result)
     check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "fail"
     assert_reasons(check, "requests_failed", phase="output_limit",
                    sentence="Cancellation failed: output-limit requests failed; answers were also wrong")
-    assert check.reasons[1] == rc.reason("correctness_below_limit", answer_kind="mechanism", phase="after_cancellation")
+    params = {"phase": phase} if phase else {}
+    assert check.reasons[1:] == [rc.reason("correctness_below_limit", answer_kind="mechanism", **params)]
 
 
 def test_unverified_mechanism_follows_wrong_answers(monkeypatch, client):
     def change(spec, result):
-        wrong("cancellation_probe")(spec, result)
+        wrong_after_matching_baseline(spec, result)
         reply("cancellation_baseline", first_output_ms=None)(spec, result)
     check = suite(monkeypatch, client, "cancellation", change)
     assert_reasons(check, "correctness_below_limit", answer_kind="mechanism", phase="after_cancellation",
                    sentence="Cancellation inconclusive: follow-up first output could not be compared")
     assert check.reasons[1:] == [rc.reason("no_baseline_compare")]
+
+
+def test_wrong_answer_fails_without_server_stop_evidence(monkeypatch, client):
+    check = suite(monkeypatch, client, "cancellation", wrong_after_matching_baseline)
+    assert check.status == "fail"
+    sections = check.metrics["cancellation_results"]
+    assert (sections["server_stopped"]["status"], sections["server_stopped"]["reason"]) == (
+        "inconclusive", "runtime_undeclared",
+    )
+    assert sections["answer"]["status"] == "fail"
+    assert_reasons(check, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                   sentence="Cancellation not fully verified (server stop inconclusive)")
+    assert check.reasons == [
+        rc.reason("correctness_below_limit", answer_kind="condition", phase="after_cancellation"),
+        rc.reason("backend_unverified", backend_cause="runtime_unconfirmed"),
+    ]
 
 
 def test_wrong_answers_after_a_passed_mechanism_name_other_faults_first(monkeypatch, client):
@@ -1198,12 +1294,6 @@ def wrong_in(*scenarios):
 
 
 @pytest.mark.parametrize("check_id,scenarios,phase,sentence", [
-    ("cancellation", ("cancellation_baseline",), "baseline",
-     "Cancellation checks passed; short.code.v2 wrong 1 of 1 only before any cancellation, right with it (1 of 1)."),
-    ("cancellation", ("cancellation_probe",), "after_cancellation",
-     "Cancellation checks passed; answers went wrong with cancellation: short.code.v2 wrong in 1 of 1"),
-    ("cancellation", ("cancellation_baseline", "cancellation_probe"), None,
-     "Cancellation checks passed; answers went wrong with cancellation: the model answered short.code.v2 wrong"),
     ("recovery", ("recovery_baseline",), "baseline",
      "Recovery worked; sustained.copy.v3 wrong 2 of 2 only before any sustained traffic, right with it (2 of 2)."),
     ("recovery", ("sustained",), "sustained",
@@ -1222,21 +1312,78 @@ def test_answer_phase_is_the_window_of_the_wrong_answers(monkeypatch, client, ch
         assert_reasons(check, "correctness_below_limit", phase=phase, sentence=sentence)
 
 
-def test_answer_phase_reads_the_wrong_answers_not_the_warm_up_controls(monkeypatch, client):
-    """A warm-up miss is a control, not one of the check's answers: only the probe misses set the phase."""
+def wrong_after_matching_baseline(spec, result):
+    if spec.fixture_id == "short.code.v2":
+        wrong("cancellation_probe")(spec, result)
+
+
+def test_cancellation_mismatch_with_its_control_has_the_followup_phase(monkeypatch, client):
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", wrong_after_matching_baseline)
+    assert check.status == "fail"
+    assert_reasons(check, "correctness_below_limit", answer_kind="condition", phase="after_cancellation",
+                   sentence="Cancellation worked; answers went wrong only with cancellation: "
+                            "short.code.v2 wrong in 1 of 1")
+
+
+def test_cancellation_retains_uncontrolled_miss_when_a_controlled_miss_fails(monkeypatch, client):
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", wrong("cancellation_probe"))
+    assert check.status == "fail"
+    answer = check.metrics["cancellation_results"]["answer"]
+    assert answer["status"] == "fail" and answer["copy_cause"] == "mixed"
+    assert (answer["copy_correct"], answer["copy_scored"]) == (0, 2)
+    assert "short.code.v2 wrong in 1 of 1, but right before it (1 of 1)" in answer["summary"]
+    assert "short.copy.v2 wrong in 1 of 1" in answer["summary"]
+    assert_reasons(check, "correctness_below_limit", answer_kind="mixed", phase="after_cancellation",
+                   sentence="Cancellation worked; answers went wrong with cancellation")
+
+
+@pytest.mark.parametrize("scenarios,cause,sentence", [
+    (("cancellation_baseline",), None,
+     "short.code.v2 wrong 1 of 1 only before any cancellation, right with it (1 of 1)"),
+    (("cancellation_baseline", "cancellation_probe"), "model",
+     "the model answered short.code.v2 wrong in 1 of 1, and also before any cancellation (1 of 1)"),
+])
+def test_cancellation_misses_already_seen_at_baseline_remain_visible(monkeypatch, client, scenarios, cause, sentence):
+    def change(spec, result):
+        if spec.fixture_id == "short.code.v2":
+            wrong_in(*scenarios)(spec, result)
+    stop_verified(monkeypatch)
+    check = suite(monkeypatch, client, "cancellation", change)
+    assert check.status == "pass" and check.reasons == []
+    sections = check.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    answer = sections["answer"]
+    assert answer["status"] == "pass" and answer["copy_cause"] == cause
+    assert sentence in answer["summary"]
+
+
+def test_matching_warm_up_control_keeps_the_copy_miss_visible_without_a_verdict_reason(monkeypatch, client):
     from tests.test_runner import check as check_of
     from tests.virtual_clock import run_virtual
     execute = client.execute
 
     async def changed(self, spec, **kwargs):
         result = await execute(self, spec, **kwargs)
-        wrong_in("warm", "cancellation_probe")(spec, result)
+        if spec.fixture_id == "short.copy.v2":
+            wrong_in("warm", "cancellation_probe")(spec, result)
         return result
     monkeypatch.setattr(client, "execute", changed)
+    stop_verified(monkeypatch)
     report = run_virtual(monkeypatch, runner.run_suite(config(checks=["serving", "cancellation"])))
-    assert_reasons(check_of(report, "cancellation"), "correctness_below_limit", answer_kind="model",
-                   phase="after_cancellation",
-                   sentence="Cancellation checks passed; the model answered short.code.v2 wrong in 1 of 1")
+    check = check_of(report, "cancellation")
+    assert check.status == "pass" and check.reasons == []
+    sections = check.metrics["cancellation_results"]
+    assert sections["followup"]["status"] == "pass"
+    answer = sections["answer"]
+    assert answer["status"] == "pass" and answer["copy_cause"] == "model"
+    assert answer["label"] == "Reply received, copy score failed"
+    assert "short.copy.v2 wrong in 1 of 1, and also before any cancellation (1 of 1)" in answer["summary"]
+    probes = {r.id for r in report.requests if r.scenario == "cancellation_probe"}
+    warm_control, = [r.id for r in report.requests if r.scenario == "warm" and r.fixture_id == "short.copy.v2"]
+    assert set(answer["evidence_ids"]) == probes
+    assert warm_control in check.evidence_ids
 
 
 def slow_in(*scenarios):
@@ -1340,10 +1487,10 @@ def test_answer_windows_cover_every_answered_scenario_and_each_fed_row_allows_th
     # fixture as "backend_cancel_control"; the fake client above runs no backend verification.
     target = Target(name="local", url="http://127.0.0.1:1/v1", model="tiny", metrics_profile="sglang")
     configured = RunConfig(targets=[target], checks=["cancellation"],
-                           test_options={"cancellation": {"backend_verification": "required"}})
+                           test_options={"cancellation": {"trace_file": "trace.jsonl"}})
     answered["cancellation"] |= {"backend_cancel_control",
                                  *(spec.scenario for spec in builtin_fixtures(configured)["backend_cancellation"])}
-    # runner._checks never reads these as answers (they are excluded from ``answered``).
+    # The cancellation evaluator excludes these probes from answer scoring.
     answered["cancellation"] -= {"client_cancel", "client_deadline", "backend_cancel"}
     assert answered["cancellation"] == {"cancellation_baseline", "cancellation_probe", "limits", "stop_control",
                                         "backend_cancel_control", "backend_cancel_followup"}
@@ -1359,16 +1506,17 @@ def test_answer_windows_cover_every_answered_scenario_and_each_fed_row_allows_th
 
 def test_window_phase_reports_a_scenario_without_a_window_and_an_empty_list(monkeypatch):
     from giraffe import states
+    from giraffe.stress_evaluation import _window_phase
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", True)
-    assert runner._window_phase([record(1, "recovery", "sustained"), record(2, "recovery", "sustained")]) == "sustained"
-    assert runner._window_phase([record(1, "recovery", "sustained"), record(2, "recovery", "recovery")]) is None
+    assert _window_phase([record(1, "recovery", "sustained"), record(2, "recovery", "sustained")]) == "sustained"
+    assert _window_phase([record(1, "recovery", "sustained"), record(2, "recovery", "recovery")]) is None
     with pytest.raises(AssertionError, match="no answer window"):
-        runner._window_phase([record(1, "cancellation", "warm")])
+        _window_phase([record(1, "cancellation", "warm")])
     with pytest.raises(AssertionError, match="no records"):
-        runner._window_phase([])
+        _window_phase([])
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
-    assert runner._window_phase([record(1, "cancellation", "warm"), record(2, "cancellation", "limits")]) is None
-    assert runner._window_phase([]) is None
+    assert _window_phase([record(1, "cancellation", "warm"), record(2, "cancellation", "limits")]) is None
+    assert _window_phase([]) is None
 
 
 # --- gpu ----------------------------------------------------------------------------------------
@@ -1393,25 +1541,25 @@ def fresh(devices=None, elapsed=0, age=0):
     return snapshot(devices, timestamp=(time.time() - age) * 1000, elapsed=elapsed)
 
 
-HEALTHY = [100, 30, 45, 0, 0]
+HEALTHY = [100, 0.3, 45, 0, 0]
 
 
 def test_gpu_failures():
     check = gpu([fresh({"0": HEALTHY, "1": HEALTHY}), fresh({"0": HEALTHY, "1": HEALTHY}, 1), fresh({"0": HEALTHY}, 2)])
     assert_reasons(check, "gpu_device_disappeared", sentence="GPU device disappeared during the run")
-    check = gpu([fresh(), fresh({"0": [100, 30, 45, 0, 79]}, 1)])
+    check = gpu([fresh(), fresh({"0": [100, 0.3, 45, 0, 79]}, 1)])
     assert_reasons(check, "gpu_device_errors", alerts=["device_errors"],
-                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
-    hot = {"0": [100, 30, 95, 0, 0]}
-    check = gpu([fresh(hot), fresh(hot, 1), fresh({"0": [100, 30, 95, 0, 79]}, 2)],
+                   sentence="GPU telemetry reports a new XID, repeated adverse clock events or configured temperature violation")
+    hot = {"0": [100, 0.3, 95, 0, 0]}
+    check = gpu([fresh(hot), fresh(hot, 1), fresh({"0": [100, 0.3, 95, 0, 79]}, 2)],
                 limits={"gpu_max_temperature_c": 90})
     assert_reasons(check, "gpu_device_errors", alerts=["device_errors", "temperature"],
-                   sentence="GPU telemetry reports a new XID, repeated adverse slowdown or configured temperature violation")
+                   sentence="GPU telemetry reports a new XID, repeated adverse clock events or configured temperature violation")
 
 
 def test_gpu_unverified_coverage():
     from tests.test_gpu_reliability import combined_snapshot, snapshot
-    xid = {"0": [100, 30, 45, 0, 31]}
+    xid = {"0": [100, 0.3, 45, 0, 31]}
     assert_reasons(gpu([fresh(xid, age=600), fresh(xid, 1)]), "gpu_xid_history_unknown",
                    sentence="Initial XID history is unknown; cannot distinguish a historical XID from a new error")
     snap, _ = combined_snapshot(engines=1, devices=1, limit=1)
@@ -1423,6 +1571,77 @@ def test_gpu_unverified_coverage():
                    sentence="GPU device samples are stale or missing in the first or last successful scrape")
     assert_reasons(gpu([snapshot(), snapshot(elapsed=1)]), "gpu_coverage_unverified",
                    sentence="GPU observations lack per-device coverage or freshness evidence")
+
+
+def test_gpu_clock_event_verdicts():
+    from tests.test_gpu_reliability import snapshot
+
+    before = snapshot()
+    after = snapshot({"0": [101, 0.3, 45, (2, "hw_slowdown"), 0]}, elapsed=1)
+    check = gpu([before, after])
+    assert check.status == "fail"
+    assert_reasons(check, "gpu_device_errors", alerts=["throttling"],
+                   sentence="GPU telemetry reports a new XID, repeated adverse clock events or configured temperature violation")
+    assert check.reasons[0].params == {"alerts": ["throttling"]}
+
+    before = snapshot({"0": [100, 0.3, 45, (2, "hw_slowdown"), 0]})
+    check = gpu([before, after])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_clock_history_unknown",
+                   sentence="Adverse clock events predate observation or a gap in clock-event telemetry")
+    assert check.reasons[0].params == {}
+
+
+def test_gpu_missing_scrape_and_measurement_reasons():
+    from giraffe.models import RunConfig
+    from giraffe.telemetry import parse
+
+    target = Target(name="test", model="model", url="http://localhost:1234")
+    configured = RunConfig(targets=[target], checks=["gpu"])
+
+    check = gpu([])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_no_successful_scrape", sentence="No GPU telemetry scrape succeeded")
+    assert check.reasons[0].params == {}
+
+    scrape = parse("vllm:num_requests_running 1", target, configured)
+    check = gpu([scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_measurements_absent", sentence="No dcgm-exporter GPU series found")
+    assert check.reasons[0].params == {}
+
+    scrape = parse('DCGM_FI_DEV_GPU_TEMP_CELSIUS{gpu="0",broken} 42', target, configured)
+    check = gpu([scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_telemetry_malformed",
+                   sentence="Malformed GPU telemetry rows prevent establishing complete coverage")
+    assert check.reasons[0].params == {}
+
+    scrape = parse('DCGM_EXP_CLOCK_EVENTS_COUNT{gpu="0",window_size_in_ms="300000"} 0', target, configured)
+    check = gpu([scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_clock_rows_only", device_count=1,
+                   sentence="dcgm-exporter lists 1 GPU device(s) via DCGM_EXP_CLOCK_EVENTS_COUNT "
+                            "but publishes no GPU measurements")
+    assert check.reasons[0].params == {"device_count": 1}
+
+    check = gpu([fresh(), scrape])
+    assert check.status == "inconclusive"
+    assert_reasons(check, "gpu_samples_stale",
+                   sentence="GPU device samples are stale or missing in the first or last successful scrape")
+    assert check.reasons[0].params == {}
+
+
+def test_gpu_4_10_default_metrics_pass_without_verdict_reasons():
+    from tests.test_gpu_reliability import snapshot
+
+    before = snapshot({"0": [100, 0.3, 45, None, 0], "1": [120, 0.4, 50, None, 0]})
+    after = snapshot({"0": [101, 0.3, 45, None, 0], "1": [121, 0.4, 50, None, 0]}, elapsed=1)
+    check = gpu([before, after], gpu_count=2)
+    assert check.status == "pass"
+    assert check.reasons == []
+    assert check.metrics["observed_gpu_count"] == 2
+    assert check.metrics["clock_events_published"] is False
 
 
 def test_gpu_observation_window_incomplete():

@@ -186,8 +186,12 @@ def test_effective_fixture_resolution_carries_provenance_without_value_compariso
     cfg = config(checks=["access", "serving", "first_output", "json"], request_timeout_seconds=2,
                  test_options={"first_output": {"request_timeout_seconds": 2},
                                "json": {"request_timeout_seconds": 2}})
-    initial = runner.builtin_fixtures(runner._response_config(cfg, initial=True))["short"][0]
-    warm = runner.builtin_fixtures(runner._response_config(cfg))["short"][0]
+    from giraffe.response_plan import response_batches
+    from giraffe.response_workload import response_specs
+
+    initial_batch, warm_batch = response_batches(cfg)
+    initial = response_specs(cfg, initial_batch)[0]
+    warm = response_specs(cfg, warm_batch)[0]
     check = runner.builtin_fixtures(runner._check_config(cfg, "json"))["json"][0]
     assert initial.deadline_source == "run" and initial.timeout_check is None
     assert warm.deadline_source == "check" and warm.timeout_check == "first_output"

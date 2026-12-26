@@ -8,11 +8,22 @@ import re
 from datetime import datetime
 from urllib.parse import urlsplit
 
-from giraffe.sglang_traces import TraceTail, TraceUnusable
 from giraffe.caps import MAX_OLLAMA_HEADER_BYTES
+from giraffe.sglang_traces import TraceTail, TraceUnusable
+
+
+ISOLATION_PREREQUISITE = "Ollama needs the target to declare deployment.serving parallelism: 1 and exclusive: true"
+
+
+def isolation_declared(target) -> bool:
+    """The target's config declares an isolated single-slot Ollama; ``server_stop_blocker`` reads it."""
+    serving = target.deployment.serving
+    return serving.get("parallelism") == 1 and serving.get("exclusive") is True
 
 
 class OllamaLogTail(TraceTail):
+    """The log's own content must show one native slot on this target's port; config declarations are the blocker's."""
+
     def __init__(self, path, target):
         super().__init__(path)
         with self.path.open("rb") as source:
@@ -20,9 +31,9 @@ class OllamaLogTail(TraceTail):
         try:
             port = urlsplit(target.url).port or 80
         except ValueError as exc:  # an out-of-range port: that address cannot be in the log
-            raise TraceUnusable("target_address_not_in_log", str(exc)) from exc
+            raise TraceUnusable("target_address_not_in_log", "Ollama target has an invalid port") from exc
         parallelism = re.findall(r"\bmsg=load\b.*\bOperation:commit\b.*\bParallel:(\d+)\b", header)
-        message = "Ollama requires native single-slot startup logs, parallelism=1 and exclusive=true"
+        message = "Ollama requires native single-slot startup logs (Parallel:1) for this target's port"
         # Checked in this order; the first unmet condition names the cause.
         if not parallelism:
             raise TraceUnusable("load_record_not_in_log", message)
@@ -30,9 +41,6 @@ class OllamaLogTail(TraceTail):
             raise TraceUnusable("runtime_not_single_slot", message)
         if f"127.0.0.1:{port}" not in header:
             raise TraceUnusable("target_address_not_in_log", message)
-        if (target.deployment.serving.get("parallelism") != 1
-                or target.deployment.serving.get("exclusive") is not True):
-            raise TraceUnusable("single_slot_not_declared", message)
 
     def decode(self, lines):
         rows = []
