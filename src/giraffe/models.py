@@ -752,13 +752,22 @@ class LogprobEvidence(PersistedModel):
 class AnswerTokens(PersistedModel):
     """Which tokens the server reported for one reply; token_comparison.py defines the values."""
     request_sha256: str = Field(description="Digest of the messages and the options that can change the reply.")
-    reason: str | None = Field(default=None, description="Why the tokens cannot be compared.")
+    reason: Literal["temperature_not_zero", "request_failed", "logprobs_not_requested", "logprobs_not_returned",
+                    "token_identity_missing", "token_data_incomplete"] | None = Field(
+        default=None, description="Why the tokens cannot be compared.")
     identity: Literal["id+bytes", "id", "bytes"] | None = None
     count: int | None = None
     sha256: str | None = None
     text_sha256: str | None = Field(default=None, description="Digest of the reasoning and answer text.")
     sequence: list[str] | None = Field(default=None, repr=False,
                                        description="Token identities in order. Kept only with the response text.")
+
+    @model_validator(mode="after")
+    def evidence_or_reason(self):
+        evidence = (self.identity, self.count, self.sha256, self.text_sha256)
+        if (None in evidence) if self.reason is None else (evidence != (None,) * 4 or self.sequence is not None):
+            raise ValueError("answer_tokens needs either the complete token evidence or the reason it is missing")
+        return self
 
 
 DEFAULT_CONSISTENCY_OUTPUT_TOKENS = 192

@@ -50,12 +50,22 @@ def compares_tokens(request: RequestSpec | RequestRecord) -> bool:
 def _entry(value: Any) -> tuple[int | None, bytes | None]:
     if not isinstance(value, dict):
         return None, None
-    token_id, raw = value.get("id"), value.get("bytes")
+    # llama.cpp and mlx-lm call it "id". Other servers call it "token_id".
+    token_id = next((value[key] for key in ("id", "token_id") if type(value.get(key)) is int), None)
+    raw = value.get("bytes")
     try:
         raw = bytes(raw) if isinstance(raw, list) else None
     except (TypeError, ValueError):
         raw = None
-    return token_id if type(token_id) is int else None, raw
+    return token_id, raw
+
+
+def _reply_text(record: RequestRecord) -> bytes:
+    """What the reply said, without the call IDs a server makes up for each reply."""
+    text = record.reasoning + record.output
+    if record.tool_calls:
+        text += json.dumps([call["function"] for call in record.tool_calls], sort_keys=True)
+    return text.encode()
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any]) -> AnswerTokens:
@@ -74,17 +84,20 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         return unusable("logprobs_not_returned" if payload.get("logprobs") is True else "logprobs_not_requested")
     entries = [_entry(value) for value in reported]
     text = (record.reasoning + record.output).encode()
-    stopped = record.finish_reason == "stop"
     pieces = [raw for _, raw in entries]
-    readable = None not in pieces
+    joined = None if None in pieces else b"".join(pieces)
+    # A tool call, function call or refusal can hold tokens that the text does not show.
+    text_is_whole = record.finish_reason in {"stop", "length"} and not record.tool_calls and not record.refused
     # Servers may list the stop token, which adds no text. Whether they do is not a different reply.
-    if readable and stopped and b"".join(pieces[:-1]) == text:
+    if text_is_whole and joined is not None and record.finish_reason == "stop" and b"".join(pieces[:-1]) == text:
         entries.pop()
         complete = True
+    elif text_is_whole and joined == text:
+        complete = True
     else:
-        complete = ((readable and b"".join(pieces) == text)
-                    or (record.completion_tokens is not None
-                        and record.completion_tokens - len(entries) in ({0, 1} if stopped else {0})))
+        # Reasoning markers and stripped spaces keep a complete list from spelling the text exactly.
+        complete = record.completion_tokens == len(entries) and (joined is None or all(
+            part.strip().encode() in joined for part in (record.reasoning, record.output)))
     if all(token_id is not None for token_id, _ in entries):
         # llama.cpp gives a character built from several tokens the last token's ID and all of its bytes.
         identity = "id+bytes" if all(raw is not None for _, raw in entries) else "id"
@@ -99,7 +112,7 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
                 for token_id, raw in entries]
     return AnswerTokens(request_sha256=request_sha256, identity=identity, count=len(sequence), sequence=sequence,
                         sha256=hashlib.sha256("\n".join(sequence).encode()).hexdigest(),
-                        text_sha256=hashlib.sha256(text).hexdigest())
+                        text_sha256=hashlib.sha256(_reply_text(record)).hexdigest())
 
 
 def _first_difference(old: list[str], new: list[str]) -> int:
@@ -128,7 +141,7 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
         return result(DIFFERENT, position=_first_difference(sequences["baseline"], sequences["current"]))
     if old.answer_tokens.text_sha256 != new.answer_tokens.text_sha256:
         return result(UNKNOWN, "text_differs")
-    if None not in (old.completion_tokens, new.completion_tokens) and old.completion_tokens != new.completion_tokens:
+    if len({reply.completion_tokens for side in SIDES for reply in replies[side]} - {None}) > 1:
         return result(UNKNOWN, "token_counts_differ")
     if old.finish_reason != new.finish_reason:
         return result(DIFFERENT, FINISH_REASON_DIFFERS)

@@ -1,16 +1,18 @@
 """Exact token comparison between two runs at temperature 0."""
 
 import json
+from typing import get_args
 
 import pytest
 
 from giraffe.cli import main
-from giraffe.models import RequestRecord
+from giraffe.models import AnswerTokens, RequestRecord
 from giraffe.report_html import WRITTEN, write_report_html
 from giraffe.reporting import _has_response, _retained, _without_response, compare_baseline, write_report
 from giraffe.run_wire import api_report
 from giraffe.runner import run_suite
-from giraffe.token_comparison import answer_tokens, compare_tokens, describe_token_comparison
+from giraffe.token_comparison import REASONS, answer_tokens, compare_tokens, describe_token_comparison
+from tests.fake_endpoint import _Scenario
 from tests.sim_endpoint import SimEndpoint
 from tests.test_report_export import page_payload
 from tests.test_reporting import make_report
@@ -133,6 +135,68 @@ def test_ids_without_text_need_a_matching_token_count():
     assert row["status"] == "identical"
     assert reply("x", *STORY, reported=reported).answer_tokens.reason == "token_data_incomplete"
     assert reply("x", *STORY, reported=reported, completion_tokens=9).answer_tokens.reason == "token_data_incomplete"
+
+
+@pytest.mark.parametrize("listed,counted", [
+    (("Once", " a", " time"), 4), ((*STORY[:2], " time"), 4), (("Once", " a", " time", "<|im_end|>"), 4), (STORY[1:], 4),
+])
+def test_a_token_missing_from_the_list_is_unknown(listed, counted):
+    whole, gap = (reply(name, *STORY, reported=entries(*pieces), completion_tokens=counted)
+                  for name, pieces in (("whole", STORY), ("gap", listed)))
+    for before, after, sides in ((whole, gap, ["current"]), (gap, whole, ["baseline"]), (gap, gap, ["baseline", "current"])):
+        row = compare([before], [after])
+        assert (row["status"], row["reason"], row["sides"]) == ("unknown", "token_data_incomplete", sides)
+
+
+def test_reasoning_markers_do_not_make_the_list_incomplete():
+    pieces = ("<think>", "two", "</think>", " 4", "<|im_end|>")
+    record = reply("marked", reported=entries(*pieces), reasoning="two", text="4", completion_tokens=5)
+    assert (record.answer_tokens.reason, record.answer_tokens.count) == (None, 5)
+
+
+def test_token_id_field_decides_over_equal_bytes():
+    def numbered(name, last):
+        reported = [{**entry, "token_id": value} for entry, value in zip(entries(*STORY), (1, 2, 3, last))]
+        return reply(name, *STORY, reported=reported)
+
+    row = compare([numbered("before", 42)], [numbered("after", 84)])
+    assert (row["status"], row["first_difference"]) == ("different", 4)
+    assert compare([numbered("before", 42)], [numbered("after", 42)])["status"] == "identical"
+
+
+def tool_reply(name, city, **changes):
+    call = {"id": name, "type": "function", "function": {"name": "weather", "arguments": json.dumps({"city": city})}}
+    return reply(name, "Checking", **{"finish_reason": "tool_calls", "tool_calls": [call], "completion_tokens": 9, **changes})
+
+
+@pytest.mark.parametrize("finish", ["tool_calls", "stop", "length"])
+def test_text_beside_a_tool_call_does_not_prove_the_call(finish):
+    for city in ("Oslo", "Rome"):
+        row = compare([tool_reply("before", "Rome", finish_reason=finish)], [tool_reply("after", city, finish_reason=finish)])
+        assert (row["status"], row["reason"]) == ("unknown", "token_data_incomplete")
+
+
+def test_tool_call_covered_by_the_token_list():
+    covered = {"reported": entries("Checking", "<call>", "weather"), "completion_tokens": 3}
+    before = tool_reply("before", "Rome", **covered)
+    assert compare([before], [tool_reply("after", "Rome", **covered)])["status"] == "identical"
+    row = compare([before], [tool_reply("after", "Oslo", **covered)])
+    assert (row["status"], row["reason"]) == ("unknown", "text_differs")
+
+
+@pytest.mark.parametrize("changes", [{"finish_reason": "function_call"}, {"refused": True}])
+def test_text_beside_a_function_call_or_refusal_does_not_prove_the_reply(changes):
+    record = reply("other", *STORY, completion_tokens=9, **changes)
+    assert record.answer_tokens.reason == "token_data_incomplete"
+
+
+@pytest.mark.parametrize("counts", [(4, 5), (5, 4), (None, 5, 4)])
+def test_every_reply_count_is_checked(counts):
+    varied = [reply(f"r{index}", *STORY, completion_tokens=count) for index, count in enumerate(counts)]
+    steady = [reply("steady", *STORY, completion_tokens=4)]
+    for before, after in ((steady, varied), (varied, steady)):
+        row = compare(before, after)
+        assert (row["status"], row["reason"]) == ("unknown", "token_counts_differ")
 
 
 def test_reasoning_tokens_are_part_of_the_sequence():
@@ -300,6 +364,50 @@ def test_server_without_token_data_is_unknown(monkeypatch, tmp_path, capsys, loc
     rows = result["token_comparison"]["local"]["rows"]
     assert {(row["status"], row["reason"], *row["sides"]) for row in rows} == {("unknown", reason, "current")}
     assert "0 different" in text and "0 identical" in text
+
+
+@pytest.mark.parametrize("damaged", [
+    {"request_sha256": "x"}, {"request_sha256": "x", "reason": "unheard_of"},
+    {"request_sha256": "x", "reason": "request_failed", "count": 3},
+])
+def test_damaged_token_evidence_is_a_clear_error(tmp_path, capsys, damaged):
+    path = write_report(token_report("before", *STORY), tmp_path / "before")
+    after = saved(token_report("after", *STORY), tmp_path / "after")
+    raw = json.loads(path.read_text())
+    raw["requests"][0]["answer_tokens"] = damaged
+    path.write_text(json.dumps(raw))
+    assert main(["compare", after, "--baseline", str(path)]) not in (0, 1, 2)
+    assert "answer_tokens" in capsys.readouterr().err
+
+
+def test_every_saved_reason_has_wording():
+    saved_reasons = get_args(get_args(AnswerTokens.model_fields["reason"].annotation)[0])
+    assert saved_reasons and set(saved_reasons) <= REASONS.keys()
+
+
+def test_streamed_tool_calls_are_not_compared_by_their_text(monkeypatch, local_tokenizer):
+    def run(city):
+        def tool_call(self, payload, mode, output):
+            def event(delta, tokens=None, finish=None):
+                choice = {"index": 0, "delta": delta, "finish_reason": finish,
+                          "logprobs": tokens and {"content": entries(*tokens)}}
+                return "data", f"data: {json.dumps({'choices': [choice]})}\n\n".encode()
+
+            yield "head", 200, [("Content-Type", "text/event-stream"), ("Connection", "close")]
+            yield event({"content": "Checking"}, ["Checking"])
+            if output == "Once upon a time":
+                yield event({"tool_calls": [{"index": 0, "id": f"call-{city}", "type": "function", "function": {
+                    "name": "weather", "arguments": json.dumps({"city": city})}}]})
+            yield event({}, finish="tool_calls" if output == "Once upon a time" else "stop")
+            yield "data", b"data: [DONE]\n\n"
+
+        monkeypatch.setattr(_Scenario, "_logprobs", tool_call)
+        return measured_run(monkeypatch, "Once upon a time")
+
+    before, after = run("Rome"), run("Oslo")
+    assert any(record.tool_calls for record in after.requests)
+    rows = compare_tokens(after.requests, before.requests)["rows"]
+    assert rows and {(row["status"], row["reason"]) for row in rows} == {("unknown", "token_data_incomplete")}
 
 
 @pytest.mark.parametrize("changes", [{"prompt": "Tell a joke"}, {"seed": 7}, {"temperature": .5}])

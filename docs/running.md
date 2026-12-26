@@ -602,7 +602,8 @@ concurrency are the same in both runs. The rest are counted as not compared.
 Matching text is not proof of matching tokens, because different tokens can spell
 the same text. Without token IDs or exact token bytes covering the whole reply,
 the result is unknown. When a server returns only token bytes, tokens match when
-their bytes match.
+their bytes match. A reply with a tool call is compared only when the token data
+also covers the call, which the server's own token count has to confirm.
 
 The result is information only. It never changes a check, the baseline verdict or
 the exit code, because a new quantization or build can change tokens on purpose.
