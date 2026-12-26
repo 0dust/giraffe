@@ -620,6 +620,8 @@ Giraffe uses the first source available for a response and records it as
    automatically. Each entry is one generated token, so the count at a read is
    the number of answer logprob entries received up to it. Setting `logprobs`
    explicitly in `request_options` disables the automatic request.
+   If the endpoint refuses the first probe with HTTP 400 or 422, Giraffe
+   probes again with fewer options to find which ones it accepts.
 
 Some servers, including Ollama, count the end-of-sequence token in
 `completion_tokens` without streaming it. When a response finished with `stop`
@@ -687,13 +689,25 @@ diagnostics do not change run acceptance or baseline verdicts.
 ## Prompt processing speed
 
 Select `prefill` to measure the median prompt processing rate at each prompt
-length. Giraffe evaluates the build fingerprint, timing and counts reported by
-each response. The `system_fingerprint` must consistently report a llama.cpp
+length on llama.cpp and Ollama. Giraffe evaluates the fingerprint, timing and
+counts reported by each response.
+
+For llama.cpp, the `system_fingerprint` must consistently report a
 build in the form `b<build>-<revision>`, with a positive decimal build number
 and a lowercase hexadecimal Git revision. Compatible future builds can supply
 rates without a Giraffe update. The fingerprint is self-reported.
 See the [llama.cpp response format](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-task.cpp)
 and [timing fields](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-common.cpp).
+
+For Ollama, the `system_fingerprint` is `fp_ollama`. Rates need Ollama 0.35.0 or
+later and streamed responses with usage, because Ollama sends `timings` only there. Its
+`timings.prompt_n` counts the whole prompt, so Giraffe subtracts
+`usage.prompt_tokens_details.cached_tokens`. Ollama reports whole milliseconds,
+so a condition notes when its rate could be overstated by more than 1%.
+Ollama can silently shorten a prompt that does not fit its context window. When
+usage counts under 75% of the prepared tokens, Giraffe reports the input as
+shortened and withholds the rate and first-answer sample, even without timings.
+A response without token usage gives no rate, and shortening is not detected.
 
 Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
 adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
@@ -723,11 +737,15 @@ also exclude the first-answer sample from the affected Prefill condition.
 The report shows the eligible sample count and median rate for each length
 and condition. Requests with missing, invalid or inconsistent rate evidence
 are excluded. A condition's rate is unavailable if no samples qualify or
-otherwise eligible samples report different builds.
+otherwise eligible samples come from different engines or builds.
 
 A baseline comparison shows descriptive differences for cold rates at matching
 workload positions on the same reported build with comparable token counts,
-request settings, routing and traffic. Compare saved runs with
+request settings, routing and traffic. Ollama responses carry no version, so
+both runs need `deployment: {discovery: ollama}` and Ollama itself must report the
+same, unchanged version. A configured or collector-supplied version does not
+qualify. Discovery must read the version at both the start and end of the run,
+and measured Ollama rows then show it. Compare saved runs with
 `giraffe compare runs/after --baseline runs/before` to see the rates, matched
 sample counts, and reasons for unavailable comparisons. Rerun older Prefill
 baselines with the v4 measurement definition before comparing rates.

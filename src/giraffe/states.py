@@ -618,7 +618,7 @@ PREFILL_UNAVAILABLE: Final = "unavailable"
 PREFILL_STATES: Final = (PREFILL_MEASURED, PREFILL_UNAVAILABLE)
 # Why a request is excluded from a condition's measured cohort.
 PREFILL_EXCLUSIONS: Final = ("no_engine_timing", "inconsistent_timing", "partial_reuse",
-                             "failed", "context_rejected", "window_exceeded", "not_sent")
+                             "failed", "context_rejected", "context_truncated", "window_exceeded", "not_sent")
 
 # Condition aggregate: report conditions and condition_summary.aggregate_status.
 CONDITION_AGGREGATE_WAITING: Final = "waiting"

@@ -406,6 +406,10 @@ class _Run:
         self.client_error_reasons = {}
         # Store the restart cause alongside its observation.
         self.restart_reasons = {}
+        # The labels of the gateway policy stop sentence (credential issue or request limit), by target,
+        # and of the gateway attribution sentence last written, by target.
+        self.gateway_policy_reasons = {}
+        self.gateway_attribution_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -790,6 +794,11 @@ class _Run:
         if self.endpoint_health[target]["abort_reason"]:
             return states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
         return self.stop_cause.kind if self.stop_cause is not None else "none"
+
+    def failed_restart_reasons(self, target: str) -> list:
+        """restart_not_ready, then the recorded cause; empty unless this target's restart failed."""
+        cause = self.restart_reasons.get(target)
+        return rc.lead(rc.reason("restart_not_ready"), [cause]) if cause is not None else []
 
     def refusal_reason(self, target: str):
         """The reason form of ``not allowed(target)``, read after ``allowed()`` (which latches the budget stop)."""
@@ -1412,6 +1421,8 @@ async def _deferred_attribution(run, target, *, deferred=True):
     restart = observations["restart"]
     if run.config.restart_target == target.name and (not restart or restart["status"] != states.RESTART_READY):
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution did not run because restart readiness was not established.")
+        run.gateway_attribution_reasons[target.name] = (
+            run.failed_restart_reasons(target.name) or [rc.reason("restart_not_ready")])
         run.finish_checks(target.name, {CHECK})
         return
     run.emit("scenario_started", target.name, CHECK)
@@ -1425,6 +1436,7 @@ async def _deferred_attribution(run, target, *, deferred=True):
         # Identity transport failures must not replace completed shared checks.
         logger.error("Internal gateway attribution error (%s)", type(exc).__name__)
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution could not complete.")
+        run.gateway_attribution_reasons[target.name] = [rc.reason("internal_error")]
     finally:
         run.finish_checks(target.name, {CHECK})
         run.emit("scenario_finished", target.name, CHECK)
