@@ -1367,17 +1367,18 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
                 if (grouping := row.get("grouping")) and grouping["multi_token_arrivals"]:
                     note.append(f"about {grouping['tokens_per_arrival_mean']:.1f} tokens/arrival")
                 rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (f" ({'; '.join(note)})" if note else "")))
-            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
+            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "full_reason", "action")):
                 shared.append(row)
             else:
-                group = (_state_text(row["state"]), row.get("reason"), row.get("action"), _saved_commands(row))
+                group = (_state_text(row["state"]), row.get("full_reason") or row.get("reason"), row.get("action"), _saved_commands(row))
                 groups.setdefault(group, []).append(row["label"])
         unavailable = [UnavailableKpis(state, labels, reason, action, commands=commands)
                        for (state, reason, action, commands), labels in groups.items()]
         if shared:
             row_states = {row["state"] for row in shared}
             state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
-            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared], availability.get("reason"),
+            unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared],
+                                                  availability.get("full_reason") or availability.get("reason"),
                                                   availability.get("action"), shared=True,
                                                   commands=_saved_commands(availability)))
         entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))

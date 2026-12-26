@@ -64,6 +64,7 @@ def record_engine_reasons(record: RequestRecord) -> None:
 
 
 def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = False,
+                          reasoning_usage_seen: bool = False,
                           reasoning_reads_truncated: bool = False) -> None:
     """Finish a client observation while read limits and parsed content are still known."""
     from . import states
@@ -86,7 +87,8 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
         missing["output_tokens"] = missing.get("completion_tokens", "reasoning_unseparated")
     if record.cached_prompt_tokens is None:
         missing["cached_prompt_tokens"] = "no_cached_tokens"
-    reasoning = bool(record.reasoning.strip() or record.reasoning_stripped or record.reasoning_tokens
+    # A positive intermediate count establishes presence, never the final total.
+    reasoning = bool(reasoning_usage_seen or record.reasoning.strip() or record.reasoning_stripped or record.reasoning_tokens
                      or record.first_reasoning_ms is not None or record.reasoning_read_timestamps_ms)
     if record.reasoning_tokens is None:
         missing["reasoning_tokens"] = "no_reasoning_tokens" if reasoning else "no_reasoning"
@@ -111,8 +113,10 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
     # explain a missing interval when the other series never had two reads.
     if reads_truncated or (record.read_timestamps_truncated and record.answer_reads >= 2):
         missing["read_gaps_ms"] = "read_timestamps_capped"
-    elif record.answer_reads < 2:
-        missing["read_gaps_ms"] = missing.get("last_output_ms", "single_answer_read")
+    elif record.answer_reads == 0:
+        missing["read_gaps_ms"] = "tool_only_reply" if tool_only else "no_answer_text"
+    elif record.answer_reads == 1:
+        missing["read_gaps_ms"] = "single_answer_read"
     if reasoning_reads_truncated or (record.read_timestamps_truncated and len(record.reasoning_read_timestamps_ms) >= 2):
         missing["reasoning_read_gaps_ms"] = "read_timestamps_capped"
     elif len(record.reasoning_read_timestamps_ms) < 2:

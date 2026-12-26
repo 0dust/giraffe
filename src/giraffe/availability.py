@@ -40,6 +40,7 @@ class Explanation:
     detail: str | None = None
     state: str | None = None
     phase: str = "requests"
+    full_reason: str | None = None
 
 
 def window_check_ids(window, cohort):
@@ -213,7 +214,7 @@ REASONS = {
     "no_prompt_tokens": Explanation("data_missing", "The endpoint returned no usage.prompt_tokens.", "Check for usage.prompt_tokens."),
     "no_cached_tokens": Explanation("data_missing", "The reply had no usage.prompt_tokens_details.cached_tokens.",
                                     "Check for usage.prompt_tokens_details.cached_tokens."),
-    "no_reasoning_tokens": Explanation("data_missing", "The reply had no usage.completion_tokens_details.reasoning_tokens.",
+    "no_reasoning_tokens": Explanation("data_missing", "Final usage omitted usage.completion_tokens_details.reasoning_tokens.",
                                        "Use an endpoint that reports usage.completion_tokens_details.reasoning_tokens."),
     "usage_rejected": Explanation("endpoint_unsupported", "The endpoint rejected stream_options.include_usage for token counts (usage.prompt_tokens and usage.completion_tokens).",
                                   "Use an endpoint that supports stream_options.include_usage."),
@@ -296,9 +297,9 @@ def _counted(key, records, fields, f):
         actions[0] = run_stop_action(f.run_stop[0])
     reason = " ".join(reasons)
     detail = None
+    full_reason = None
     if len(reason) > LIMITS["reason"]:
-        detail = reason
-        reason = reasons[0] + " See details for all counts."
+        full_reason, reason = reason, reasons[0]
 
     # Keep the complete action for the most frequent reason if the combined
     # guidance won't fit. Never truncate a command or count.
@@ -314,11 +315,16 @@ def _counted(key, records, fields, f):
     elif code == "no_cached_tokens" and len(counts) == 1 and not f.ran("prefix"):
         action += f" To test prefix caching add Prompt cache evidence: {f.add_check('prefix')}."
     elif counts.keys() <= {"no_usage_counts", "no_prompt_tokens"}:
-        detail = detail or reason
+        detail = reason
         if key in RATE_FIELDS and not f.ran("load"):
             action += f" Separately, to compare rates under traffic add Load test: {f.add_check('load')}."
     state = ("not_measured" if key in RATE_FIELDS and counts.keys() <= {"no_usage_counts", "no_prompt_tokens"} else None)
-    return Explanation(primary.cause if primary else "data_missing", reason, action, detail, state)
+    cause = primary.cause if primary else "data_missing"
+    # The TTFT summary treats an inapplicable first-reasoning time as evidence
+    # that no request in this window produced reasoning.
+    if key == "first_reasoning" and cause == "not_applicable" and set(counts) != {"no_reasoning"}:
+        cause = "data_missing"
+    return Explanation(cause, reason, action, detail, state, full_reason=full_reason)
 
 
 def no_replies(f):
@@ -541,6 +547,8 @@ def explain_window(metrics, distributions, facts):
     common = no_replies(facts)
     availability = ({name: getattr(common, name) for name in ("cause", "reason", "action")}
                     if common else None)
+    if common and common.full_reason:
+        availability["full_reason"] = common.full_reason
 
     def issued():
         return facts.__dict__.get("issued_commands", ())
@@ -569,11 +577,13 @@ def explain_window(metrics, distributions, facts):
             }.get(explanation.cause, row["state"])
             row.update(cause=explanation.cause, reason=explanation.reason, action=explanation.action,
                        detail=explanation.detail, state=state)
+            if explanation.full_reason:
+                row["full_reason"] = explanation.full_reason
         if row.get("action") and "action_commands" not in row and (commands := action_commands(row["action"], issued())):
             row["action_commands"] = commands
         if key in distributions and distributions[key]["value"] is None:
             distributions[key].update({field: row[field] for field in
-                                       ("cause", "reason", "action", "action_commands", "detail", "state") if field in row})
+                                       ("cause", "reason", "full_reason", "action", "action_commands", "detail", "state") if field in row})
     if availability and (commands := action_commands(availability["action"], issued())):
         availability["action_commands"] = commands
 

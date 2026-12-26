@@ -5,26 +5,69 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from giraffe.models import RequestRecord, RunConfig, Target
+from giraffe.models import RequestRecord, RunConfig, RunReport, Target
+from giraffe.performance import same_value_as
 from giraffe.runner import _Run
 from tests.test_client import spec
 from tests.test_event_timing import sse, streamed
+from tests.test_performance import report, summary
 from tests.virtual_clock import run_virtual
 
 
-def test_tool_only_and_mixed_content_are_distinct(monkeypatch):
+@pytest.mark.parametrize("whitespace_after", [False, True])
+def test_tool_only_and_mixed_content_are_distinct(monkeypatch, whitespace_after):
     tool = {"tool_calls": [{"index": 0, "id": "call", "type": "function",
                            "function": {"name": "test", "arguments": "{}"}}]}
     reply = [(.2, sse(tool)), (.3, sse(finish="tool_calls", usage={"completion_tokens": 10})),
              (.4, b"data: [DONE]\n\n")]
-    record = streamed(monkeypatch, [(.1, sse({"content": " "})), *reply], scorer="tool")
+    events = [reply[0], (.25, sse({"content": " "})), *reply[1:]] if whitespace_after else [
+        (.1, sse({"content": " "})), *reply]
+    record = streamed(monkeypatch, events, scorer="tool")
     assert record.valid and record.first_output_ms == 200
     assert record.answer_reads == 0 and record.missing_reasons["generation_pace"] == "tool_only_reply"
-    assert record.missing_reasons["last_output_ms"] == "tool_only_reply"
+    if not whitespace_after:
+        assert record.missing_reasons["last_output_ms"] == "tool_only_reply"
     assert record.missing_reasons["read_gaps_ms"] == "tool_only_reply"
+    rows = summary(report([record], config={"targets": [{"name": "fake"}]}))["metrics"]
+    for key in ("answer_read_gap", "longest_stream_pause", "generation_pace"):
+        assert "Tool-call replies had no answer text" in rows[key]["reason"]
     mixed = streamed(monkeypatch, [(.1, sse({"content": "answer"})), *reply], scorer="tool")
     assert mixed.valid and mixed.last_output_ms == 100
     assert "tool_only_reply" not in mixed.missing_reasons.values()
+    assert mixed.missing_reasons["read_gaps_ms"] == "single_answer_read"
+
+
+@pytest.mark.parametrize("intermediate", [{"completion_tokens": 2}, {}])
+def test_intermediate_reasoning_usage_survives_missing_final_breakdown(monkeypatch, intermediate):
+    def reply(count):
+        usage = {**intermediate, "completion_tokens_details": {"reasoning_tokens": count}}
+        return streamed(monkeypatch, [(.1, sse({"content": "A"}, usage=usage)),
+            (.2, sse({"content": "B"})), (.3, sse(finish="stop", usage={"completion_tokens": 3})),
+            (.4, b"data: [DONE]\n\n")])
+
+    observed = reply(1)
+    assert observed.valid and observed.reasoning_tokens is None
+    if "completion_tokens" in intermediate:
+        assert observed.output_tokens is None
+        assert observed.missing_reasons["output_tokens"] == "reasoning_unseparated"
+    else:
+        # Partial usage is evidence of reasoning but does not qualify for
+        # cumulative usage accounting. Preserve the existing measured total.
+        assert observed.output_tokens == 3
+    assert observed.missing_reasons["reasoning_tokens"] == "no_reasoning_tokens"
+    assert observed.missing_reasons["first_reasoning_ms"] == "reasoning_untimed"
+    assert observed.missing_reasons["reasoning_read_gaps_ms"] == "reasoning_untimed"
+    config = {"targets": [{"name": "fake"}]}
+    saved = RunReport.model_validate_json(report([observed], config=config).model_dump_json())
+    for key in ("first_reasoning", "reasoning_read_gap", "reasoning_tokens", "reasoning_length"):
+        row = summary(saved)["metrics"][key]
+        assert row["cause"] == "data_missing" and "no reasoning content" not in row["reason"]
+
+    plain = [reply(0), reply(0)]
+    assert same_value_as(summary(report(plain, config=config))["metrics"], "client_ttft")
+    mixed = summary(report([*plain, observed], config=config))["metrics"]
+    assert mixed["first_reasoning"]["cause"] == "data_missing"
+    assert same_value_as(mixed, "client_ttft") is None
 
 
 def test_streaming_timing_and_usage_have_separate_reasons(monkeypatch):

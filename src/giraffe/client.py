@@ -1051,6 +1051,7 @@ class LLMClient:
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
         usage_consistent = True
+        reasoning_usage_seen = False
         fingerprint_conflict = False
         prefill_candidate = None
         observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
@@ -1216,6 +1217,7 @@ class LLMClient:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
+            nonlocal reasoning_usage_seen
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1285,6 +1287,9 @@ class LLMClient:
                     if cached_tokens is not None:
                         record.cache_source = "usage.prompt_tokens_details.cached_tokens"
                 record.reasoning_tokens = reasoning_tokens
+                # Even a partial usage event can establish that reasoning occurred.
+                if reasoning_tokens:
+                    reasoning_usage_seen = True
                 if record.output_tokens is not None and reasoning_tokens is not None:
                     record.output_tokens = max(0, record.output_tokens - reasoning_tokens)
                 if completion_tokens is None:
@@ -1943,6 +1948,7 @@ class LLMClient:
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             record_client_reasons(record, reads_truncated=reads_truncated,
+                                  reasoning_usage_seen=reasoning_usage_seen,
                                   reasoning_reads_truncated=reasoning_reads_truncated)
             observe("terminal")
             if spec.identity is not None:
