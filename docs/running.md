@@ -529,9 +529,10 @@ Repeats sent in different numbers pair only when each run graded them all alike.
 
 Models can answer the same question differently from run to run. Giraffe runs
 an exact sign test on the questions lost and gained, and says when random
-variation could explain the split, unless some repeats were left out. To
-separate a real change from chance, ask each question several times or set
-temperature to 0.
+variation could explain the split. It omits this note when interchangeable
+(concurrent) repeats were left out. Extra scheduled repeats that only one run
+made do not affect it. To separate a real change from chance, ask each question
+several times or set temperature to 0.
 
 Reports from older versions lack the identity needed for pairing. Giraffe
 names the run to repeat. Baseline evidence opens from the named snapshot, or

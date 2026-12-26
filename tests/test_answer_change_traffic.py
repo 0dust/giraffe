@@ -6,7 +6,7 @@ from itertools import count
 
 import pytest
 
-from giraffe.answer_changes import GAINED, LOST
+from giraffe.answer_changes import GAINED, LOST, describe_answer_changes
 from giraffe.reporting import compare_baseline
 from giraffe.workloads import consistency_text
 from tests.answer_change_runs import (
@@ -363,6 +363,15 @@ def test_three_broken_pack_questions_count_as_three(tmp_path, monkeypatch):
     assert attempts(changes) == (6, 0, 2, 0)
     assert all(question["baseline"] == {"correct": 2, "total": 2} and question["current"] == {"correct": 0, "total": 2}
                for question in changes["changes"][LOST])
+
+
+def test_extra_scheduled_cycles_keep_the_chance_line(tmp_path, monkeypatch):
+    names = "ABCDEF"
+    baseline = pack_run(monkeypatch, tmp_path / "baseline", names, concurrency=6)
+    current = pack_run(monkeypatch, tmp_path / "current", names, {(name, i) for name in names for i in range(3)}, 12)
+    changes = changes_between(current, baseline)
+    assert questions(changes) == (6, 0, 0, 0, 0) and reasons(changes) == {"only_in_one_run": (0, 6)}
+    assert describe_answer_changes(changes)["chance_text"].startswith("More questions were lost than random variation")
 
 
 def test_a_failure_only_under_load_shows_a_partial_fraction(tmp_path, monkeypatch):

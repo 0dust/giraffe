@@ -325,7 +325,7 @@ def chance_text(changes: dict[str, Any]) -> str:
     """Say whether random variation could explain how the changed questions split."""
     lost, gained = changes["counts"][LOST], changes["counts"][GAINED]
     p_value, reasons = changes.get("split_p_value"), changes["unmatched"]["reasons"]
-    # The test assumes that every repeat had the same chance to be compared.
+    # Which interchangeable repeats are left out depends on their grades. Scheduled ones are left out by position.
     if p_value is None or any((*reasons["extra_repeats"].values(), *reasons["repeated_unpaired"].values())):
         return ""
     if p_value < 0.05:
