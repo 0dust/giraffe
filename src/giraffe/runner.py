@@ -1176,7 +1176,9 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                             probe = _spec(spec, states.SETUP_PROBE_READINESS).model_copy(update={"check_ids": []})
                             record = await run.request(target, client, probe, deadline_override=ready_deadline,
                                                        budget_exemption=states.REQUEST_BUDGET_EXEMPTION_RESTART_READINESS)
-                            if server_answered(record) if chosen else record and request_outcome(record) == "ok":
+                            answered = (server_answered(record) if chosen is not None
+                                        else record is not None and request_outcome(record) == "ok")
+                            if answered:
                                 record.check_ids = [name for name in ("access", "serving", "first_output")
                                                     if name in enabled]
                                 initial = [record]
