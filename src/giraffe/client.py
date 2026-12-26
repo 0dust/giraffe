@@ -671,7 +671,12 @@ class LLMClient:
         self.on_sent: Callable[[], None] | None = None
         # Usage feeds more metrics than token boundaries, so it is tried alone first.
         # Options set in request_options go on every request, so no probe can leave them out.
-        explicit = {field for field in ("logprobs", "stream_options") if config.request_options.get(field)}
+        explicit = {"logprobs"} if config.request_options.get("logprobs") else set()
+        configured = config.request_options.get("stream_options")
+        # Continuous usage implies include_usage unless the caller disables it.
+        if (isinstance(configured, dict)
+                and configured.get("include_usage", configured.get("continuous_usage_stats")) is True):
+            explicit.add("stream_options")
         self._evidence_candidates = []
         for fields in ({"logprobs", "stream_options"}, {"stream_options"}, {"logprobs"}):
             if fields | explicit not in self._evidence_candidates:
@@ -723,7 +728,9 @@ class LLMClient:
             self._evidence_probe_finished = not self._evidence_candidates
         else:
             self._evidence_probe_finished = True
-            completed = record.http_status == 200 and record.stream_terminated
+            # The probe judges the options, so a finished response without visible output still counts.
+            completed = (record.http_status == 200 and record.stream_terminated
+                         and (record.status == "completed" or record.error_code == rc.NO_ANSWER_OUTPUT))
             if completed:
                 # An option is left out only after a refusal, so completing without it pins the refusal on it.
                 for key, field in (("logprobs", "logprobs"), ("usage", "stream_options")):
