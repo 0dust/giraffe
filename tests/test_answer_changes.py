@@ -143,17 +143,30 @@ def test_interchangeable_repeats_pair_only_when_one_side_agrees():
     def report(run_id, grades):
         return versioned_report(run_id, [answer(run_id, index, grade == "1") for index, grade in enumerate(grades)])
 
-    current, baseline = report("current", "1110"), report("baseline", "11111")
+    current, baseline = report("current", "1110"), report("baseline", "1111")
     changes = changes_between(current, baseline)
     assert attempts(changes) == (1, 0, 3, 0)
-    assert reasons(changes) == {"extra_repeats": (1, 0)}
+    assert reasons(changes) == {}
     assert changed_attempts(changes)[0]["representative"] is True
     current.requests.reverse()
     baseline.requests.reverse()
     assert changes_between(current, baseline) == changes
-    for ambiguous in ("11110", "11"):
+    for ambiguous in ("11110", "11", "11111"):
         changes = changes_between(current, report("baseline", ambiguous))
         assert reasons(changes) == {"repeated_unpaired": (len(ambiguous), 4)}
+
+
+def test_leftover_repeats_withhold_the_chance_line():
+    def report(run_id, repeats, grade):
+        return versioned_report(run_id, [answer(run_id, f"{number}-{index}", grade, fixture_id=f"question-{number}")
+                                         for number in range(6) for index in range(repeats)])
+
+    current = report("current", 1, False)
+    assert "More questions were lost" in describe_answer_changes(
+        changes_between(current, report("baseline", 1, True)))["chance_text"]
+    changes = changes_between(current, report("baseline", 2, True))
+    assert questions(changes)[0] == 6 and reasons(changes) == {"extra_repeats": (6, 0)}
+    assert describe_answer_changes(changes)["chance_text"] == ""
 
 
 def test_targets_are_separate_and_probes_are_excluded():

@@ -174,9 +174,10 @@ def _task_difference(old: _Task, new: _Task) -> str:
 def _pairs(old: list[_Attempt], new: list[_Attempt], ordered: bool) -> list[tuple[_Attempt, _Attempt]] | None:
     if ordered:
         return [(old[0], new[0])] if len(old) == len(new) == 1 else None
-    # Any alignment gives the same totals when the larger side has a single grade.
-    if any(len(uniform) >= len(other) and len({attempt.score for attempt in uniform}) == 1
-           for uniform, other in ((old, new), (new, old))):
+    # Any alignment gives the same totals when one side has a single grade. With unequal counts, keeping
+    # only the pairs where the larger side is uniform would favor the run that sent fewer requests.
+    uniform = [len({attempt.score for attempt in side}) == 1 for side in (old, new)]
+    if all(uniform) or any(uniform) and len(old) == len(new):
         return list(zip(*(sorted(side, key=lambda attempt: attempt.record.id) for side in (old, new))))
     return None
 
@@ -310,8 +311,9 @@ def _rerun(sides: list[str], evidence: str) -> str:
 def chance_text(changes: dict[str, Any]) -> str:
     """Say whether random variation could explain how the changed questions split."""
     lost, gained = changes["counts"][LOST], changes["counts"][GAINED]
-    p_value = changes.get("split_p_value")
-    if p_value is None:
+    p_value, reasons = changes.get("split_p_value"), changes["unmatched"]["reasons"]
+    # The test assumes that every repeat had the same chance to be compared.
+    if p_value is None or any((*reasons["extra_repeats"].values(), *reasons["repeated_unpaired"].values())):
         return ""
     if p_value < 0.05:
         split = (f"lost than random variation would usually explain ({lost:,} lost, {gained:,} gained)" if lost > gained
