@@ -259,6 +259,13 @@ assert.match(missing,/Answered with a tool call<small class="tool-call-reply">Re
 assert.doesNotMatch(missing,/Empty response|No response recorded/);
 const both=requestAnswerDifference(texted);
 assert.match(both,/Answered with a tool call<small class="tool-call-reply">get_order\(\{\}\)<\/small><small>Let me look that up.<\/small>/);
+// The scorer's reason follows a choice or recall answer, but does not repeat the tool-call label.
+const reason=/<small class="answer-diff-summary">/,choice={...texted,evaluation:{scorer:'choice',expected:'B',expected_provided:true}};
+assert.doesNotMatch(requestAnswerDifference(choice),reason);
+const plain={...choice,tool_call_reply:undefined,tool_calls:[],score_message:'No single choice found'};
+assert.match(requestAnswerDifference(plain),/<small class="answer-diff-summary">No single choice found<\/small>/);
+assert.doesNotMatch(requestAnswerDifference({...plain,evaluation:texted.evaluation}),reason);
+assert.match(requestAnswerDifference({...plain,evaluation:texted.evaluation,recall_diagnostic:{code:'extra_text'}}),reason);
 """)
     browser_logic(r"""
 nodes['#request-dialog']={showModal(){this.shown=true;}};
