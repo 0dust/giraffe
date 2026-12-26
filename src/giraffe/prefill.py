@@ -26,7 +26,7 @@ from giraffe.request_measurements import (
 from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection
 from giraffe.stats import median
-from giraffe.telemetry import read_vllm_prefill, vllm_prefill_interval
+from giraffe.telemetry import read_vllm_prefill, vllm_prefill_intervals
 
 COLD, CACHE_HIT = "cold", "cache_hit"
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
@@ -165,7 +165,8 @@ async def execute(run, target, client):
     observation = run.observations[target.name]
     entries = observation["prefill"] = {}
     server_wide = observation.setdefault("prefill_server_wide", {}) if _reports_vllm(run, target) else None
-    failed_read = None
+    # Saved reports turn keys into strings; use them here too so both read alike.
+    reads, failed_read = {}, None
     window, window_source = _context_window(run.config, target, observation)
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
@@ -208,8 +209,7 @@ async def execute(run, target, client):
                                            token_count_scope=entry["token_count_scope"]):
                 if before is not None and request.workload["planned_cache"] == PLANNED_CACHE[CACHE_HIT]:
                     after = before if "reason" in before else await read_vllm_prefill(run, target)
-                    # Saved reports turn keys into strings; use them here too so both read alike.
-                    server_wide[str(length)] = vllm_prefill_interval(before, after)
+                    reads[str(length)] = before, after
                     if "reason" in after and failed_read is None:
                         failed_read = {"reason": f"Giraffe stopped reading vLLM's metrics after a failed read. {after['reason']}"}
                 record = await run.request(target, client, request)
@@ -221,6 +221,8 @@ async def execute(run, target, client):
                     entry.update(exclusion="context_rejected", reason="The server rejected this prompt for context length.")
                     return
     finally:
+        if server_wide is not None:
+            server_wide.update(vllm_prefill_intervals(reads))
         for length in settings.input_tokens:
             for condition in PLANNED_CACHE:
                 run.finish_condition(target.name, scenario(condition, length))

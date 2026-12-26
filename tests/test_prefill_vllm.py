@@ -231,24 +231,51 @@ def test_unusable_series_are_unavailable(monkeypatch, render, reason):
         assert row["reason"].endswith(reason)
 
 
-def declared_without_samples(endpoint, text):
-    return "# TYPE vllm:prompt_tokens_by_source_total counter\n" + without_source_counter(endpoint, text)
+UNVERIFIED = ("vLLM's count of locally computed prompt tokens is missing from a metrics read, "
+              "so its token histogram cannot be checked.")
+
+
+def with_line(line):
+    return lambda endpoint, text: f"{line}\n" + without_source_counter(endpoint, text)
 
 
 @pytest.mark.parametrize("render", [
-    lines(lambda line: None if 'source="local_compute"' in line else line), declared_without_samples])
+    lines(lambda line: None if 'source="local_compute"' in line else line),
+    with_line("# TYPE vllm:prompt_tokens_by_source_total counter"),
+    # OpenMetrics declares the family without the sample's suffix.
+    with_line("# TYPE vllm:prompt_tokens_by_source counter"),
+    with_line("# HELP vllm:prompt_tokens_by_source"),
+])
 def test_a_decode_worker_cannot_hide_behind_a_missing_local_counter(monkeypatch, render):
     for row in rows(run(monkeypatch, add=decode_worker, render=render)).values():
-        assert row["reason"].endswith("counts prompt tokens by source without the locally computed ones.")
+        assert row["reason"] == UNVERIFIED
 
 
-def test_a_source_counter_that_disappears_is_unavailable(monkeypatch):
+@pytest.mark.parametrize("line", [
+    "# HELP vllm:other See vllm:prompt_tokens_by_source_total for sources.",
+    'other_metric{note="vllm:prompt_tokens_by_source_total"} 1',
+    "# TYPE vllm:prompt_tokens_by_source_and_tier counter",
+])
+def test_mentioning_the_source_counter_does_not_require_it(monkeypatch, line):
+    assert {row["state"] for row in rows(run(monkeypatch, render=with_line(line))).values()} == {"measured"}
+
+
+# With three prompts per length, 5,000 tokens is inside the second length and 4,500 is between the two.
+@pytest.mark.parametrize("threshold", [4500, 5000])
+def test_a_source_counter_that_disappears_withholds_the_later_length(monkeypatch, threshold):
     def vanishing(endpoint, text):
-        return text if endpoint.totals["tokens"] < 5000 else without_source_counter(endpoint, text)
+        return text if endpoint.totals["tokens"] < threshold else without_source_counter(endpoint, text)
 
     server_wide = rows(run(monkeypatch, render=vanishing))
     assert server_wide[1024]["state"] == "measured"
-    assert server_wide[2048]["reason"] == DIFFERENT_ENGINES
+    assert server_wide[2048]["reason"] == UNVERIFIED
+
+
+def test_a_source_counter_that_appears_later_withholds_the_earlier_length(monkeypatch):
+    def appearing(endpoint, text):
+        return text if endpoint.totals["tokens"] >= 5000 else without_source_counter(endpoint, text)
+
+    assert {row["reason"] for row in rows(run(monkeypatch, render=appearing)).values()} == {UNVERIFIED}
 
 
 def second_engine(endpoint, text, tokens=0, requests=0, seconds=0):
