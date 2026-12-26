@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .live_progress import LiveProgress
+    from .summary_model import TaskResult
 
 from . import reason_codes as rc, states
 
@@ -873,10 +874,13 @@ def _main(argv: list[str] | None = None) -> int:
                     print("\nGiraffe UI stopped.")
             return 0
         if args.command == "report":
+            from .summary_model import user_task_results
+
             if args.output and not args.html:
                 raise ValueError("--output requires --html")
             deferred: list[OSError] = []
             report = _report_for_render(args.run_dir, deferred)
+            tasks = user_task_results(report, args.task_result) if args.task_result else ()
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             html_path = None
             from giraffe.report_html import (INTERRUPTED, companion_html, default_html_path, output_collision,
@@ -913,8 +917,8 @@ def _main(argv: list[str] | None = None) -> int:
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
             if html_path is None and args.run_dir.is_dir():
                 html_path = companion_html(json_path)
-            _ci_outputs(report, args, json_path, html_path, directory)
-            _print_result(report, json_path, html_path, {}, directory=directory, verbose=args.verbose)
+            _ci_outputs(report, args, json_path, html_path, directory, task_results=tasks)
+            _print_result(report, json_path, html_path, {}, directory=directory, verbose=args.verbose, task_results=tasks)
             if deferred:
                 raise deferred[0]  # exit 4 after every output above was written
             return 0
@@ -1472,24 +1476,26 @@ def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory
 
 
 def _ci_outputs(report: RunReport, args: argparse.Namespace, json_path: Path | None, html_path: Path | None,
-                directory: Path | None) -> None:
+                directory: Path | None, *, task_results: tuple[TaskResult, ...] = ()) -> None:
     from giraffe.ci_output import write_junit, write_summary_md
     if getattr(args, "junit", None):
         write_junit(report, args.junit)
     if getattr(args, "summary_md", None):
-        write_summary_md(report, args.summary_md, json_path, html_path=html_path, directory=directory)
+        write_summary_md(report, args.summary_md, json_path, html_path=html_path, directory=directory,
+                         task_results=task_results)
 
 
 def _print_result(report: RunReport, json_path: Path, html_path: Path | None, resources: dict, *,
                   directory: Path | None = None, verbose: bool = False, quiet: bool = False,
-                  after_progress: bool = False) -> None:
+                  after_progress: bool = False, task_results: tuple[TaskResult, ...] = ()) -> None:
     """``after_progress``: the run printed its header and progress on stderr. The blank line that separates them
     from the summary goes there too, so stdout still starts with the verdict line."""
     from .terminal_summary import print_run_summary
 
     if after_progress and not quiet:
         _console().write([""])
-    print_run_summary(report, json_path, html_path, directory=directory, verbose=verbose, quiet=quiet)
+    print_run_summary(report, json_path, html_path, directory=directory, verbose=verbose, quiet=quiet,
+                      task_results=task_results)
     if verbose and not quiet:
         _print_memory(resources)
 

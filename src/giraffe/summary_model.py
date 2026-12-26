@@ -167,6 +167,14 @@ class CheckLine:
 
 
 @dataclass(frozen=True)
+class TaskResult:
+    target: str
+    task_id: str
+    status: str
+    cause: str = ""
+
+
+@dataclass(frozen=True)
 class OptionalItem:
     target: str
     name: str
@@ -204,6 +212,7 @@ class RunSummary:
     abort_reason: str | None
     note: str
     checks: list[CheckLine] = field(default_factory=list)  # attention first within each target
+    task_results: tuple[TaskResult, ...] = ()
     optional: list[OptionalItem] = field(default_factory=list)
     performance: list[PerformanceBlock] = field(default_factory=list)
     sections: list[ExtraSection] = field(default_factory=list)
@@ -460,6 +469,28 @@ def target_names(report: RunReport) -> list[str]:
     return [name for name in configured if name] or list(dict.fromkeys(check.target for check in report.checks))
 
 
+def user_task_results(report: RunReport, entries: list[list[str]]) -> tuple[TaskResult, ...]:
+    """Bind external outcomes to this summary without creating endpoint checks."""
+    targets = target_names(report)
+    results = {}
+    for target, task_id, outcome in entries:
+        if targets.count(target) != 1:
+            raise ValueError("--task-result TARGET must match exactly one target in the report.")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", task_id):
+            raise ValueError("--task-result TASK_ID must start with a letter or digit and contain "
+                             "1–64 ASCII letters, digits, dots, underscores or hyphens.")
+        if (target, task_id) in results:
+            raise ValueError("--task-result requires a unique TASK_ID per target.")
+        if outcome in (states.CHECK_PASS, states.CHECK_FAIL):
+            result = TaskResult(target, task_id, outcome)
+        elif outcome in ("error", "timeout"):
+            result = TaskResult(target, task_id, states.CHECK_INCONCLUSIVE, outcome)
+        else:
+            raise ValueError("--task-result OUTCOME must be pass, fail, error or timeout.")
+        results[target, task_id] = result
+    return tuple(results.values())
+
+
 def _duration_seconds(report: RunReport) -> float | None:
     try:
         seconds = (datetime.fromisoformat(report.finished_at) - datetime.fromisoformat(report.started_at)).total_seconds()
@@ -601,7 +632,7 @@ def _load_workloads(report: RunReport) -> dict[str, list[dict]]:
 
 
 def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_path: Path | None = None,
-                      directory: Path | None = None) -> RunSummary:
+                      directory: Path | None = None, task_results: tuple[TaskResult, ...] = ()) -> RunSummary:
     targets = target_names(report)
     target = next((item for item in _config(report).get("targets") or [] if isinstance(item, dict)), {})
     unselected = {check.id: check_name(check) for check in report.checks if unselected_check(check, report)}
@@ -619,4 +650,4 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         performance=_performance(report), sections=_sections(report, prefill), load_workloads=_load_workloads(report), telemetry=_telemetry(report, targets),
         placement=_placement(report, targets), server_errors=server_error_lines(report),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
-        directory=directory)
+        directory=directory, task_results=task_results)

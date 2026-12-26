@@ -23,8 +23,9 @@ from .display_format import display_width, elapsed, number, pad
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
 from .server_errors import server_error_text
-from .summary_model import PerformanceBlock, RunSummary, build_run_summary, detail_lines
+from .summary_model import PerformanceBlock, RunSummary, TaskResult, build_run_summary, detail_lines
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
+                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label,
                            Hint, check_status_label, key_result_items, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows,
                            unselected_hint)
@@ -330,6 +331,9 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
     blocks = [_headline_block(term, summary, verbose=verbose)]
     for name in summary.targets:
         blocks += [_checks_block(term, summary, name, verbose=verbose), _load_workloads_block(term, summary, name)]
+    if summary.task_results:
+        rows = [(f"{task.target} · {task.task_id}", task_result_label(task)) for task in summary.task_results]
+        blocks.append(section(term, TASK_RESULTS_TITLE, [*aligned_rows(term, rows), f"  {TASK_RESULTS_NOTE}"]))
     blocks += [_optional_block(term, summary, name) for name in summary.targets]
     blocks += [_performance_block(term, summary, block, verbose=verbose) for block in summary.performance]
     blocks += [_extra_block(term, summary, extra) for extra in summary.sections]
@@ -350,7 +354,8 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
 
 
 def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None, *, directory: Path | None = None,
-                      verbose: bool = False, quiet: bool = False, stream: TextIO | None = None) -> None:
+                      verbose: bool = False, quiet: bool = False, stream: TextIO | None = None,
+                      task_results: tuple[TaskResult, ...] = ()) -> None:
     """Print the summary; its first line is always the verdict line scripts read.
 
     ``json_path`` is the report file actually written or read and ``html_path`` the HTML actually written;
@@ -367,7 +372,7 @@ def print_run_summary(report: RunReport, json_path: Path, html_path: Path | None
         lines = [f"{report.overall.upper()}  {passed} checks passed{sent} · report: {html_path or json_path}",
                  *request_count_lines(report, grouped=False)]
     else:
-        summary = build_run_summary(report, json_path=json_path, html_path=html_path,
+        summary = build_run_summary(report, json_path=json_path, html_path=html_path, task_results=task_results,
                                     directory=Path(json_path).parent if directory is None else directory)
         lines = summary_lines(summary, term, verbose=verbose)
     print(term.render(lines), file=stream)

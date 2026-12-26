@@ -20,7 +20,7 @@ from .models import CHECK_NAMES, PREFILL_SOURCES
 from .reporting import _CACHE_SPLIT_METRICS, PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
 
 if TYPE_CHECKING:  # annotations only
-    from .summary_model import ExtraSection, PerformanceBlock, RunSummary
+    from .summary_model import ExtraSection, PerformanceBlock, RunSummary, TaskResult
 
 SectionLine = tuple[int, str]
 OPTIONAL_NOTE = "Unsupported measurements stay unknown; this does not establish a workload failure."
@@ -274,6 +274,15 @@ CHECK_STATUS_LABELS = {states.CHECK_PASS: "Passed", states.CHECK_FAIL: "Failed",
 
 def check_status_label(status: str) -> str:
     return CHECK_STATUS_LABELS.get(status) or status.replace("_", " ").capitalize()
+
+
+TASK_RESULTS_TITLE = "User-supplied task results"
+TASK_RESULTS_NOTE = "These results do not affect the endpoint verdict."
+
+
+def task_result_label(result: TaskResult) -> str:
+    label = check_status_label(result.status)
+    return f"{label} (verifier {result.cause})" if result.cause else label
 
 
 def unselected_hint(summary: RunSummary) -> Hint:

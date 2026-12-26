@@ -366,6 +366,44 @@ giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+### Include results from your own task verifier
+
+If an agent wrote a patch, run your tests separately in an environment you
+trust. Then add the outcome to the saved run's terminal summary. Use
+`--summary-md` to keep a report with both endpoint checks and task results.
+
+```sh
+giraffe report runs/before \
+  --task-result local fix-parser pass \
+  --task-result local update-index timeout \
+  --summary-md results/combined.md
+```
+
+Repeat `--task-result TARGET TASK_ID OUTCOME` once per task and target.
+Use the exact target name from the run (`local` for `giraffe run --url`).
+The CLI cannot accept option-like names such as `-prod` here.
+Choose a public task ID of 1–64 ASCII letters, digits, dots, underscores or
+hyphens, starting with a letter or digit. Keep secrets and test logs out
+of command arguments.
+
+| Outcome | Result shown |
+| --- | --- |
+| `pass` | Passed |
+| `fail` | Failed |
+| `error` | Inconclusive (verifier error) |
+| `timeout` | Inconclusive (verifier timeout) |
+
+Use `fail` only when the verifier established a task failure. For example,
+if pytest collected no tests or its setup broke, use `error`. A nonzero
+[pytest exit code](https://docs.pytest.org/en/stable/reference/exit-codes.html)
+alone cannot establish that the patch failed.
+
+Giraffe runs no verifier or agent code and reads no task files. It trusts
+you to check the verifier and match its outcome to the right run, target
+and task. These results appear only in this terminal and Markdown summary.
+They leave the endpoint verdict, exit policy, `report.json`, HTML and JUnit
+unchanged. Supply the outcomes again to include them in a later summary.
+
 ### Response warnings
 
 If the run summary shows response warnings, select **Show flagged requests**
