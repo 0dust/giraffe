@@ -529,14 +529,14 @@ Answer lengths are observations, not better/worse judgments.
 
 A measurement is marked **Improvement detected** when its whole 95% interval is
 better than the baseline by at least the regression threshold. This is the
-regression rule in the other direction, so small samples, noisy results and
-measurements with warnings never qualify. A load level also qualifies when it
+regression rule in the other direction, so fewer than `limits.min_samples` responses, noisy
+results and measurements with warnings never qualify. A load level also qualifies when it
 failed in the baseline after sending requests and is now accepted.
 
 The summary names one improvement, choosing correct answers first, then response
 time, then first output, and says whether other measurements also improved. If
 correct answers, valid responses or request errors got worse in the same traffic,
-and that change is a regression or inconclusive, the summary adds it to the same sentence.
+and that change is a regression or inconclusive, the summary names it next to the improvement.
 Timing covers valid responses only, so losing slow requests can look like a speedup.
 
 An improvement never changes the comparison verdict or exit code. It compares the

@@ -119,6 +119,64 @@ def test_drop_with_too_few_scored_answers_is_still_named():
     assert "In the same scope, Correct answers: 100.0% → 50.0% (Inconclusive)." in improvement
 
 
+def test_correctness_and_delivery_drops_are_both_named():
+    current = run_with(around(FAST, 16))
+    lose(current.requests[-3:])
+    current.requests[0].score = False
+    improvement = comparison_summary(compared(current, 16))["improvement"]
+    assert ("In the same scope, Correct answers: 100.0% → 92.3% (Inconclusive); "
+            "Completed valid responses: 100.0% → 81.2% (Inconclusive).") in improvement
+    assert "Request errors" not in improvement and "other scopes" not in improvement
+
+
+def test_drops_beyond_the_named_scope_are_disclosed():
+    def two_scopes(latency, run_id):
+        report = run_with(around(latency, 16), run_id)
+        for record in report.requests[8:]:
+            record.scenario = "z_other"
+        return report
+
+    current = two_scopes(FAST, "current")
+    lose([*current.requests[6:8], *current.requests[-2:]])
+    improvement = comparison_summary(compare_baseline(current, two_scopes(STEADY, "before")))["improvement"]
+    assert "In the same scope, Completed valid responses: 100.0% → 75.0% (Inconclusive)." in improvement
+    assert "Correct answers or valid responses also dropped in other scopes." in improvement
+
+
+def test_single_request_access_recovery_is_not_an_improvement():
+    def access(run_id, ok):
+        report = make_report(run_id, count=1)
+        report.manifest["config"]["checks"] = ["access"]
+        report.checks[0].id = "access"
+        report.requests[0].check_ids = ["access"]
+        if not ok:
+            lose(report.requests)
+        return report
+
+    result = compare_baseline(access("current", True), access("before", False))
+    rows = {row["metric"]: row for row in result.baseline["targets"][0]["comparisons"]}
+    assert rows["valid_completion_rate"]["worsening_interval_95"] == [-100, -100]
+    summary = comparison_summary(result)
+    assert summary["comparison_status"] == "pass" and "improvement" not in summary
+    assert "Improvement detected" not in {row["verdict"] for row in summary["rows"]}
+    assert not any("improved" in row for row in api_report(result)["baseline"]["targets"][0]["comparisons"])
+
+
+def test_newly_accepted_load_names_a_correctness_regression_at_that_level():
+    before, current = concurrent_report(), concurrent_report()
+    point = before.checks[0].metrics["points"][1]
+    point["status"] = point["groups"][0]["status"] = "fail"
+    level = [record for record in current.requests if record.id in set(point["request_ids"])]
+    for index, record in enumerate(level):
+        record.score = index % 3 != 0
+    summary = comparison_summary(compare_baseline(current, before))
+    assert summary["comparison_status"] == "fail"
+    gain, drop = summary["improvement"].split(" In ")
+    assert gain.startswith("Improvement: Load acceptance: ") and "concurrency 4" in gain
+    assert drop == ("Load test · Short input → Short output · maintained concurrency 4, "
+                    "Correct answers: 100.0% → 66.7% (Regression detected).")
+
+
 def test_one_sample_shared_by_two_checks_is_one_improvement():
     report = make_report()
     row = {"scenario": "warm", "metric": "latency_ms", "aggregation": "median", "baseline": 200, "current": 100,

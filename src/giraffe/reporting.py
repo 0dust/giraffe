@@ -4275,7 +4275,7 @@ def _comparison_outputs(target):
     return outputs
 
 
-def _baseline_verdict(row: dict[str, Any]) -> tuple[str, str]:
+def _baseline_verdict(row: dict[str, Any], min_samples: int) -> tuple[str, str]:
     if row.get("descriptive"):
         return "Observed result", "muted"
     if row.get("status") == "fail":
@@ -4286,6 +4286,9 @@ def _baseline_verdict(row: dict[str, Any]) -> tuple[str, str]:
         return "Not comparable", "inconclusive"
     if row.get("acceptance_improved"):
         return "Better", "pass"
+    # Access can fail on one request, but one request cannot establish an improvement.
+    if min(row.get(side) or 0 for side in ("current_samples", "baseline_samples")) < min_samples:
+        return "No material change", "muted"
     interval = row.get("worsening_interval_95") or []
     threshold = row.get("threshold")
     if (len(interval) == 2 and interval[1] is not None and threshold is not None
@@ -4311,7 +4314,7 @@ def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> 
                              current=point.get("current_acceptance", after.get("status", "Unknown")), check="load",
                              baseline_samples=before.get("dispatched"), current_samples=after.get("dispatched"),
                              sample_basis="dispatched",
-                             scenario=point_label(after or before),
+                             scenario=point_label(after or before), point_id=(after or before).get("id"),
                              # A level that failed before sending anything was never measured.
                              acceptance_improved=bool(before.get("dispatched")) and (
                                  point.get("acceptance_change") == states.LOAD_ACCEPTANCE_GAINED
@@ -4470,9 +4473,6 @@ def comparison_target_for_display(target: dict) -> dict:
             target["prefill_rates"] = rates
     if "host_memory" in target:
         target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
-    if any(_baseline_verdict(row)[0] == "Better" for row in target.get("comparisons", [])):
-        target = {**target, "comparisons": [{**row, "improved": True} if _baseline_verdict(row)[0] == "Better" else row
-                                            for row in target["comparisons"]]}
     old = "Target url differs or is unknown."
     if old not in target.get("reasons", []):
         return target
@@ -4494,6 +4494,15 @@ def comparison_target_for_display(target: dict) -> dict:
     return result
 
 
+def mark_improvements(baseline: dict) -> list[dict]:
+    """The comparison targets with each established improvement flagged for the full comparison table."""
+    def improved(row):
+        return _baseline_verdict(row, baseline.get("min_samples") or 0)[0] == "Better"
+
+    return [{**target, "comparisons": [{**row, "improved": True} if improved(row) else row
+                                       for row in target.get("comparisons", [])]} for target in baseline["targets"]]
+
+
 def _comparison_blockers(targets: list[dict]) -> str:
     blockers = []
     for target in targets:
@@ -4513,15 +4522,23 @@ def _comparison_blockers(targets: list[dict]) -> str:
 
 
 def _improvement_sentence(entries: list[tuple], shown: list[dict], *, multi_target: bool) -> str | None:
-    """Name one established improvement, and any drop in delivery or correctness it could distract from.
+    """Name one established improvement, and the drops in delivery or correctness it could distract from.
 
     ``entries`` are all (display, recorded) rows in priority order; ``shown`` are those left after merging."""
     improved = [(display, row) for display, row in entries if display["verdict"] == "Improvement detected"]
     if not improved:
         return None
 
-    def scope_key(display, row):
+    def scope_key(entry):
+        display, row = entry
         return display["target"], display["check"], row.get("scenario")
+
+    def covers(gain, entry):
+        """Whether both rows describe the same traffic. Load acceptance covers every request shape at its level."""
+        if point_id := gain[1].get("point_id"):
+            return (gain[0]["target"] == entry[0]["target"]
+                    and (entry[1].get("load_point") or {}).get("point_id") == point_id)
+        return scope_key(gain) == scope_key(entry)
 
     def dropped(row):
         before, after = row.get("baseline"), row.get("current")
@@ -4537,13 +4554,19 @@ def _improvement_sentence(entries: list[tuple], shown: list[dict], *, multi_targ
     text = (f"Improvement: {display['label']}{f' ({scope})' if scope else ''}: {display['baseline']} → "
             f"{display['current']} ({display['change']}; {display['samples']}).")
     # Timing covers valid responses only, so losing slow requests can look like a speedup.
-    scopes = {scope_key(*entry) for entry in improved}
-    drops = [entry for entry in entries if entry[0]["status"] != "pass" and scope_key(*entry) in scopes and dropped(entry[1])]
+    drops = [entry for entry in entries if entry[0]["status"] != "pass" and dropped(entry[1])
+             and any(covers(gain, entry) for gain in improved)]
     if drops:
-        drop = min(drops, key=lambda entry: scope_key(*entry) != scope_key(*named))
-        where = "the same scope" if scope_key(*drop) == scope_key(*named) else drop[0]["scope"]
-        text += (f" In {where}, {drop[0]['label']}: {drop[0]['baseline']} → {drop[0]['current']} "
-                 f"({drop[0]['verdict']}).")
+        first = min(drops, key=lambda entry: not covers(named, entry))
+        together = {row["metric"]: row for row, _ in (entry for entry in drops if scope_key(entry) == scope_key(first))}
+        if "valid_completion_rate" in together:
+            together.pop("error_rate", None)  # The same lost requests, counted the other way.
+        where = "the same scope" if scope_key(first) == scope_key(named) else first[0]["scope"]
+        text += f" In {where}, " + "; ".join(
+            f"{row['label']}: {row['baseline']} → {row['current']} ({row['verdict']})" for row in together.values()) + "."
+        # Checks that reuse one request sample record the same drop.
+        if any(entry[1].get("evidence_ids") != first[1].get("evidence_ids") for entry in drops):
+            text += " Correct answers or valid responses also dropped in other scopes."
     if sum(row["verdict"] == "Improvement detected" for row in shown) > 1:
         text += " Other measurements also improved."
     return text
@@ -4623,7 +4646,8 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                          "status": row_status,
                          "verdict": {"Observed result": "Observed result", "Worse": "Regression detected",
                              "Interpretation limited": "Interpretation limited", "Better": "Improvement detected",
-                             "No material change": "No material regression"}.get(_baseline_verdict(row)[0], "Inconclusive"),
+                             "No material change": "No material regression"}.get(
+                                 _baseline_verdict(row, baseline.get("min_samples") or 0)[0], "Inconclusive"),
                          "reason": row_reason, "samples": " · ".join(
                              (f"{side.capitalize()} {row[side + '_samples']} dispatched" if row.get("sample_basis") == "dispatched"
                               else f"{side.capitalize()} n={row[side + '_samples']}"
