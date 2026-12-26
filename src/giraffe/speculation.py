@@ -1,0 +1,126 @@
+"""Compare the speculative decoding requested at launch with what the server's metrics show."""
+
+from .launch_settings import requested_speculation
+from .telemetry import OPTIONAL_SPEC_DECODE, _families_truncated, derive_server_metrics
+
+SCOPE_NOTE = "Server-wide; attribution to the selected request window is not established."
+NOT_COMPARED = "Speculative decoding could not be compared with the launch request."
+SHARED_TRAFFIC = "Server-wide metrics can include other traffic."
+RECORD_REQUEST = ('targets[].deployment.extension.requested_speculative_config: '
+                  '{"method": "eagle3", "num_speculative_tokens": 3}')
+_FAMILIES = {family for family, _, _ in OPTIONAL_SPEC_DECODE.values()}
+_DRAFTS, _SGLANG = "spec_decode_drafts", "spec_decode_sglang_acceptance_length"
+
+
+def _text(value, digits=2):
+    text = f"{value:,.{digits}f}"
+    return text.rstrip("0").rstrip(".") if "." in text else text
+
+
+def _tokens(value):
+    return f"{_text(value)} token{'' if _text(value) == '1' else 's'}"
+
+
+def _result(reason, *, value=None, cause=None, action=None, detail=None, state=None, samples=0, eligible=0,
+            unit="metrics scrapes", note=SCOPE_NOTE, partial=False, summary=True):
+    if value is not None:
+        reason = f"{reason} {SHARED_TRAFFIC}"
+    text = reason if value is not None else " ".join(
+        filter(None, (NOT_COMPARED, reason, action and f"Next: {action}")))
+    return {"value": value, "state": state or ("measured" if value is not None else "insufficient_evidence"),
+            "cause": cause, "reason": reason, "action": action, "detail": detail,
+            "sample_count": samples, "eligible_count": eligible, "sample_unit": unit,
+            "display_note": note, "partial": partial, "summary": text if summary else None}
+
+
+def _drafts_changed(snapshots):
+    """Whether any drafts series moved between fresh scrapes, including outside the usable intervals."""
+    seen = {}
+    return any(seen.setdefault(str(sorted(sample.get("labels", {}).items())), sample.get("value")) != sample.get("value")
+               for snap in snapshots for sample in snap.get("samples", [])
+               if sample.get("family") == _DRAFTS and not sample.get("stale"))
+
+
+def _proposals(request, derived):
+    """The observed proposal length and acceptance rate as a value and its sentences."""
+    asked, ngram = request["num_speculative_tokens"], request["method"] == "ngram"
+    length = derived["spec_decode_proposal_length"]["value"]
+    acceptance = derived["spec_decode_acceptance_ratio"]["value"]
+    matches = _text(length) == _text(asked)
+    differs = length - asked >= .5 or (not ngram and asked - length >= .5)
+    text = f"The server proposed {_tokens(length)} per draft on average"
+    text += (", which matches the request." if matches else ", which does not match the request." if differs else ".")
+    if length < asked and not matches:
+        text += (" A short n-gram match, structured output and token limits can shorten proposals." if ngram
+                 else " Structured output and token limits can shorten proposals.")
+    if acceptance is not None:
+        text += (f" It accepted {_text(100 * acceptance, 1)}% of proposed tokens."
+                 " A low acceptance rate limits any speed-up.")
+    return "Proposal length differs" if differs else "Active", text
+
+
+def observe_speculation(observation, derived=None):
+    """Judge one target's recorded request against its saved telemetry, without inferring a cause."""
+    request, unreadable = requested_speculation(observation.get("deployment"))
+    if request is None:
+        return _result(
+            "A speculative-decoding option is recorded for this server, but it has no single readable value, so the request is unknown."
+            if unreadable else "No readable speculative-decoding request is recorded for this server.",
+            state="not_collected", cause="not_configured", summary=unreadable,
+            action=f"{'Record' if unreadable else 'If speculation is on, record'} the request as {RECORD_REQUEST}")
+    telemetry = observation.get("serving_telemetry") or {}
+    snapshots = telemetry.get("snapshots", [])
+    derived = derived or telemetry.get("derived") or {}
+    if not {_DRAFTS, _SGLANG, "spec_decode_proposal_length", "spec_decode_acceptance_ratio"} <= derived.keys():
+        derived = {**derive_server_metrics(telemetry), **derived}
+    drafts, gauge = derived[_DRAFTS], derived[_SGLANG]
+    setup = f"{request['method']}, {_tokens(request['num_speculative_tokens'])} per draft"
+    requested = f"Speculative decoding was requested at launch ({setup}), but the server"
+
+    # Without a note, the caller words the interval coverage exactly as on the other counter rows.
+    intervals = dict(samples=drafts["sample_count"], eligible=drafts["eligible_count"], unit="telemetry intervals",
+                     note=None, partial=bool(drafts["details"].get("partial_coverage")))
+    latest = dict(eligible=min(1, len(snapshots)), note=f"Latest metrics scrape · {SCOPE_NOTE}")
+
+    if drafts["value"] is not None:
+        if drafts["value"]:
+            value, text = _proposals(request, derived)
+            return _result(f"Requested at launch: {setup}. {text}", value=value, **intervals)
+        if _drafts_changed(snapshots):
+            return _result("No drafts were counted in the usable intervals, but the drafts counter changed outside them, "
+                           "so Giraffe cannot tell whether speculation was idle.", cause="data_missing",
+                           action="Rerun with uninterrupted metrics collection and no server restart.", **intervals)
+        generated = drafts["details"].get("generated_tokens")
+        if not generated:
+            return _result("No drafts were counted, but Giraffe has no recorded token generation for the same intervals, "
+                           "so it cannot tell whether speculation was idle.", cause="data_missing",
+                           action="Rerun with traffic during metrics collection.", **intervals)
+        return _result(f"{requested} proposed no drafts while it generated {_tokens(generated)}.",
+                       value="No drafts proposed", **intervals)
+
+    if gauge["value"] is not None:
+        lengths = [series["acceptance_length"] for series in gauge["details"]["series"]]
+        if not any(lengths):
+            return _result("SGLang reported an acceptance length of zero, which does not distinguish speculation that is off "
+                           "from speculation that has not reported yet.", cause="data_missing",
+                           action="Rerun with longer answers so SGLang reports during metrics collection.", samples=1, **latest)
+        return _result(f"Requested at launch: {setup}. SGLang reported an acceptance length of "
+                       f"{'up to ' if len(lengths) > 1 else ''}{_tokens(max(lengths))} per forward pass, including the bonus token. "
+                       "This latest value may predate this run.", value="Activity reported", samples=1, **latest)
+
+    # vLLM creates these counters at startup only when speculation is configured, so their absence beside the engine's
+    # own token counter is evidence. A router can publish running requests without any engine counters.
+    readable = sum(snap.get("profile") == "vllm-v1" and any(
+        sample.get("family") == "generated_tokens" and not sample.get("stale") for sample in snap.get("samples", []))
+        for snap in snapshots)
+    if readable and not any(
+            _families_truncated(snap, _FAMILIES) or _FAMILIES.intersection(snap.get("invalid_families", []))
+            or any(sample.get("family") in _FAMILIES for sample in snap.get("samples", [])) for snap in snapshots):
+        return _result(f"{requested} reported no speculative activity.", value="No activity reported",
+                       samples=readable, eligible=len(snapshots),
+                       note=f"{readable} / {len(snapshots)} metrics scrapes · {SCOPE_NOTE}")
+
+    sglang = any(snap.get("profile") == "sglang" for snap in snapshots)
+    row, counts = (gauge, latest) if sglang else (drafts, intervals)
+    return _result(row["reason"], cause=row["cause"], action=row["action"], detail=row["detail"], state=row["state"],
+                   **counts)

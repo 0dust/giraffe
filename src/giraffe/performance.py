@@ -24,7 +24,7 @@ from .stats import PERCENTILES, distribution as sample_distribution, percentile 
 from .traffic import load_rate_text
 
 # Bump whenever a derived metric definition changes: stored summaries of another version are recomputed.
-PERFORMANCE_SCHEMA = 8
+PERFORMANCE_SCHEMA = 9
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -759,7 +759,7 @@ def _window_summary(report, target, window, records, series, observation):
         "token_accounting": ("input_tokens", "answer_tokens", "completion_tokens", "total_tokens", "cached_tokens", "cached_share", "reasoning_tokens", "missing_usage"),
         "throughput_capacity": ("input_throughput", "completion_throughput", "total_throughput", "output_rate", "output_per_in_flight", "total_per_in_flight", "goodput", "knee", "highest_acceptable_rate"),
         "conversations": ("turn_latency", "turn_generation", "conversation_completion", "user_fairness", "workload_occupancy", "decode_interference", "response_interference", "recovery_ratios", "cancel_followup"),
-        "server": ("gpu_utilization", "gpu_memory", "gpu_temperature", "gpu_errors", "throttling", "server_running", "server_waiting", "kv_cache", "prefix_cache", "prefix_hit_rate", "preemptions", "server_retractions_per_second", "server_queue", "server_inference", "server_prompt_tokens_per_second", "server_tokens", "host_cpu", "host_ram", "websocket_rtt")
+        "server": ("gpu_utilization", "gpu_memory", "gpu_temperature", "gpu_errors", "throttling", "server_running", "server_waiting", "kv_cache", "prefix_cache", "prefix_hit_rate", "preemptions", "server_retractions_per_second", "server_queue", "server_inference", "server_prompt_tokens_per_second", "server_tokens", "host_cpu", "host_ram", "websocket_rtt", "spec_decode_request")
                   + tuple(key for key, _, _ in SPEC_DECODE_ROWS)
                   + (("spec_decode_accepted_by_position",) if "spec_decode_accepted_by_position" in metrics else ())
                   + tuple(key for key in metrics if key.startswith("mtplx_latest_")),
@@ -974,6 +974,7 @@ def _counter_coverage(details):
 
 
 def _server_rows(report, target, window, observation, put, metrics):
+    from .speculation import observe_speculation
     from .telemetry import PROMPT_SOURCES, derive_server_metrics
 
     telemetry = observation.get("serving_telemetry", {})
@@ -1041,6 +1042,13 @@ def _server_rows(report, target, window, observation, put, metrics):
             family = {"server_ttft": "server_ttft", "server_queue": "server_queue", "server_inference": "server_inference"}[key]
             metrics[key]["statistic"] = "counter-delta mean; not a request median"
             metrics[key]["histogram_percentiles"] = {q: derived.get(f"{family}_{q}_ms") for q in ("p95", "p99")}
+    row = observe_speculation(observation, derived)
+    put("spec_decode_request", row["value"], "Speculative decoding, requested and observed",
+        source="Recorded launch request and server-wide metrics", samples=row["sample_count"], eligible=row["eligible_count"],
+        **{key: row[key] for key in ("state", "reason", "action", "cause", "detail", "sample_unit", "partial")},
+        display_note=row["display_note"] or _counter_coverage(derived["spec_decode_drafts"]["details"]),
+        scope="server-wide", collection_window="telemetry sample interval; may extend beyond selected request window",
+        details={"selected_window_attribution": "not established"})
     for key, row in derived.items():
         if key in {derived_key for _, derived_key, _, _ in mapping}:
             continue

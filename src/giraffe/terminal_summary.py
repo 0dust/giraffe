@@ -266,8 +266,10 @@ def _performance_block(term: Terminal, summary: RunSummary, block: PerformanceBl
 def _telemetry_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
     if target not in summary.telemetry:
         return []
-    return section(term, telemetry_title(summary, target),
-                   wrap(" ".join(telemetry_sentences(summary.telemetry[target])), term.width, "  "))
+    lines = wrap(" ".join(telemetry_sentences(summary.telemetry[target])), term.width, "  ")
+    if text := summary.speculation.get(target):
+        lines += wrap(text, term.width, "  ")
+    return section(term, telemetry_title(summary, target), lines)
 
 
 def _placement_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:

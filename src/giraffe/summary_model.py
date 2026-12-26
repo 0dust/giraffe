@@ -25,6 +25,7 @@ from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_
                       summary_text as prefill_summary_text, validated_condition_summary)
 from .reporting import comparison_summary, request_count_breakdown, request_count_summary
 from .server_errors import server_error_lines
+from .speculation import observe_speculation
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
     states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE, states.CHECK_SKIPPED, states.CHECK_PASS))}
@@ -205,6 +206,7 @@ class RunSummary:
     sections: list[ExtraSection] = field(default_factory=list)
     load_workloads: dict[str, list[dict]] = field(default_factory=dict)  # target -> Load test workload summaries
     telemetry: dict[str, list[str]] = field(default_factory=dict)  # target -> snapshot statuses
+    speculation: dict[str, str] = field(default_factory=dict)  # target -> requested against observed, when requested
     placement: dict[str, dict] = field(default_factory=dict)  # target -> model_placement record, when shown
     # target -> server_errors.server_error_lines group; terminal only, never CI output (not check text).
     server_errors: dict[str, dict] = field(default_factory=dict)
@@ -548,6 +550,11 @@ def _telemetry(report: RunReport, targets: list[str]) -> dict[str, list[str]]:
     return found
 
 
+def _speculation(report: RunReport, targets: list[str]) -> dict[str, str]:
+    rows = {target: observe_speculation(report.observations.get("targets", {}).get(target, {})) for target in targets}
+    return {target: row["summary"] for target, row in rows.items() if row["summary"]}
+
+
 def _placement(report: RunReport, targets: list[str]) -> dict[str, dict]:
     found = {}
     for target in targets:
@@ -613,6 +620,7 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         optional=[OptionalItem(target_name, name, reason) for target_name in targets
                   for name, reason in _optional_measurements(report, target_name)],
         performance=_performance(report), sections=_sections(report, prefill), load_workloads=_load_workloads(report), telemetry=_telemetry(report, targets),
+        speculation=_speculation(report, targets),
         placement=_placement(report, targets), server_errors=server_error_lines(report),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
         directory=directory)

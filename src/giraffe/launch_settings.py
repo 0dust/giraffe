@@ -213,6 +213,38 @@ def _sources(snapshot, field):
     return {key: value for key, value in row.items() if isinstance(value, dict)}
 
 
+def requested_speculation(deployment):
+    """Return the one readable recorded request, and whether an option is recorded without one."""
+    snapshot, recorded, readable = deployment or {}, False, []
+
+    def read(value, **kwargs):
+        try:
+            readable.append(_speculation(value, **kwargs))
+        except (ValueError, TypeError, RecursionError):
+            pass
+
+    for row in _sources(snapshot, SETTING_FIELDS["--speculative-config"]).values():
+        if row.get("value") is not None:
+            recorded = True
+            read(row["value"], metadata=True)
+    for row in _sources(snapshot, LAUNCH_FIELD).values():
+        args = row.get("value")
+        try:
+            args = shlex.split(args) if isinstance(args, str) else args
+        except ValueError:
+            recorded = True
+            continue
+        for arg in args if isinstance(args, list) else []:
+            name, _, value = str(arg).partition("=")
+            name = name.replace("_", "-")
+            if name.startswith(("--speculative-", "--spec-")):
+                recorded = True
+                if name == "--speculative-config":
+                    read(value)
+    request = readable[0] if readable and all(value == readable[0] for value in readable) else None
+    return request, recorded and request is None
+
+
 def _same_context(before, after, *, allow_metadata_file_provenance=False):
     provenance = (before.get("provenance"), after.get("provenance"))
     user_declared_provenances = ("user-supplied", "user-supplied metadata file")
