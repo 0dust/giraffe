@@ -402,7 +402,7 @@ a tool result must answer a call from the assistant message directly before it
 unique within an assistant message (a later turn may reuse an answered ID), and
 arguments must be JSON text or empty. One message can hold up to 128 calls.
 
-Messages captured from an API can be pasted as they are:
+Messages captured from an API load with these changes:
 
 - Fields without meaning are dropped: `refusal`, `audio`, `function_call` and
   `annotations` when null or `[]`, a null `name`, an empty `tool_calls`, the `index` of
