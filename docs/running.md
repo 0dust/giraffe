@@ -596,7 +596,6 @@ concurrency are the same in both runs. The rest are counted as not compared.
 | Identical | Every reply in both runs has the same tokens. |
 | First difference at token N | The first N − 1 tokens match. N counts from 1. When one reply is the start of the other, N is the first extra token. |
 | Different · position not saved | The tokens differ, but a run did not keep them. |
-| Same tokens, different stop token at token N | The replies match, but both servers listed a stop token and those differ. |
 | Same tokens, different ending | The tokens match, but the finish reasons do not. |
 | Unknown | The evidence cannot settle it. The reason follows, and names the run it applies to. |
 
@@ -612,7 +611,9 @@ token short, Giraffe takes the missing token to be the stop token. The server do
 not confirm that. The result is therefore unknown when a server hides reasoning,
 leaves out the markers around it, lists a character made of several tokens (such
 as some emoji) as one entry, or does not list the tokens of a tool call. Ollama
-does the second and third, so its reasoning replies are unknown.
+does the second and third, so its reasoning replies are unknown. It is also
+unknown when two replies match but only one run lists the stop token, which can
+happen when the runs use different servers.
 
 The result is information only. It never changes a check, the baseline verdict or
 the exit code, because a new quantization or build can change tokens on purpose.

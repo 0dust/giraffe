@@ -130,10 +130,44 @@ def test_ids_decide_over_equal_bytes_and_bytes_over_equal_ids():
     assert (row["status"], row["first_difference"]) == ("different", 2)
 
 
-@pytest.mark.parametrize("ending", ["", "<|im_end|>"])
-def test_listing_the_stop_token_is_not_a_difference(ending):
-    listed = reply("after", *STORY, reported=entries(*STORY, ending), completion_tokens=5)
-    assert compare([reply("before", *STORY, completion_tokens=5)], [listed])["status"] == "identical"
+def ends(name, *stop, text="4", **changes):
+    return reply(name, text, *stop, text=text, **{"completion_tokens": 2, **changes})
+
+
+def test_the_stop_token_counts_when_both_runs_list_it():
+    row = compare([ends("before", "<|end|>")], [ends("after", "<|eot|>")])
+    assert (row["status"], row["first_difference"]) == ("different", 2)
+    assert compare([ends("before", "<|end|>")], [ends("after", "<|end|>")])["status"] == "identical"
+    assert compare([ends("before")], [ends("after")])["status"] == "identical"
+
+
+def test_a_stop_token_that_only_one_run_lists_is_unknown():
+    def result(before, after):
+        row = compare([before], [after])
+        return row["status"], row["reason"], row["sides"], row["first_difference"]
+
+    listed, unlisted = ends("listed", "<|end|>"), ends("unlisted")
+    assert result(listed, unlisted) == ("unknown", "token_data_incomplete", ["current"], None)
+    assert result(unlisted, listed) == ("unknown", "token_data_incomplete", ["baseline"], None)
+    assert result(_without_response(listed), unlisted) == ("unknown", "token_data_incomplete", ["current"], None)
+    # An earlier difference does not depend on the stop token, and neither does a longer reply.
+    assert result(ends("before", "<|end|>", text="5"), unlisted) == ("different", None, [], 1)
+    assert result(unlisted, reply("longer", "4", "2", "<|end|>", text="42")) == ("different", None, [], 2)
+    assert result(unlisted, reply("cut off", "4", "2", finish_reason="length")) == ("different", None, [], 2)
+
+
+def test_a_stop_token_id_from_only_one_run_is_unknown():
+    with_id = reply("before", reported=[*entries("OK"), *entries("<eos>", ids=[2])], text="OK")
+    row = compare([with_id], [reply("after", "OK", "<eos>", text="OK")])
+    assert (row["status"], row["reason"]) == ("unknown", "token_identity_missing")
+
+
+def test_token_evidence_does_not_keep_the_reply():
+    # The answer also appears inside the reasoning marker.
+    record = reply("x", reported=entries("<think>", "why", "</think>", "think"), reasoning="why", text="think")
+    assert record.answer_tokens.count == 4
+    saved = _without_response(record).answer_tokens.model_dump(exclude_none=True)
+    assert set(saved) == {"request_sha256", "identity", "count", "sha256", "text_sha256"}
 
 
 def test_ids_without_text_need_a_matching_token_count():
@@ -159,7 +193,7 @@ def test_a_token_missing_from_the_list_is_unknown(listed, counted):
 def test_reasoning_markers_do_not_make_the_list_incomplete():
     pieces = ("<think>", "two", "</think>", " 4", "<|im_end|>")
     record = reply("marked", reported=entries(*pieces), reasoning="two", text="4", completion_tokens=5)
-    assert (record.answer_tokens.reason, record.answer_tokens.count) == (None, 4)
+    assert (record.answer_tokens.reason, record.answer_tokens.count) == (None, 5)
 
 
 def test_token_id_field_decides_over_equal_bytes():
@@ -174,9 +208,9 @@ def test_token_id_field_decides_over_equal_bytes():
 
 def simulated_replies():
     """Every (true tokens, whether the stop token was listed, reply) that these server habits produce."""
-    stops = [("<|end|>",), ("<|eot|>",), ()]
+    stops = [("<|end|>",), ("<|eot|>",), ("",), ()]
     thoughts = [(), ("<think>", "two", "</think>"), ("<think>", "4", "</think>"), ("<think>", "two", " two", "</think>")]
-    answers = [(" 4",), ("4",), (" 4", " 2"), (" 42",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B")]
+    answers = [(" 4",), ("4",), (" 4", " 2"), ("think",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B")]
     calls = [(), ("<call>", "weather", "(Rome)"), ("<call>", "weather", "(Oslo)")]
     numbers = {}
 
@@ -185,23 +219,26 @@ def simulated_replies():
 
     for thought, answer, call, stop in itertools.product(thoughts, answers, calls, stops):
         truth = tuple(raw(thought + answer + call + stop))
-        for habits in itertools.product([True, False], repeat=10):
+        for *habits, ids in itertools.product(*[[True, False]] * 9, ["all", "none", "reply", "stop"]):
             (show_thought, list_thought, list_markers, list_call, list_stop, merge, strip, count_thought,
-             report_thought, use_ids) = habits
+             report_thought) = habits
             # A habit that changes nothing here would only repeat a reply.
             if (not thought and not all((show_thought, list_thought, list_markers, count_thought, report_thought))
-                    or not call and not list_call or not stop and not list_stop or merge and b"\xf0\x9f" not in answer):
+                    or not call and not list_call or not stop and not list_stop or merge and b"\xf0\x9f" not in answer
+                    or ids in {"reply", "stop"} and not (stop and list_stop)):
                 continue
             # Nothing in such a reply shows that reasoning took place.
             if thought and not (show_thought or count_thought or report_thought):
                 continue
             listed = [piece for piece in raw(thought) if (list_markers if piece[:1] == b"<" else list_thought)]
             listed += [b"\xf0\x9f\x98\x80", b"A" if "A" in answer else b"B"] if merge else raw(answer)
-            listed += raw(call) * list_call + raw(stop) * list_stop
+            listed += raw(call) * list_call
+            with_id = [ids in {"all", "reply"}] * len(listed) + [ids in {"all", "stop"}] * len(stop) * list_stop
+            listed += raw(stop) * list_stop
             text = b"".join(raw(answer)).decode()
             record = reply("x", reasoning="".join(thought[1:-1]) if show_thought else "", text=text.strip() if strip else text,
-                           reported=[{"bytes": list(piece), **({"id": numbers.setdefault(piece, len(numbers))} if use_ids else {})}
-                                     for piece in listed],
+                           reported=[{"bytes": list(piece), **({"id": numbers.setdefault(piece, len(numbers))} if named else {})}
+                                     for piece, named in zip(listed, with_id, strict=True)],
                            completion_tokens=len(truth) - (0 if count_thought else len(thought)),
                            reasoning_tokens=len(thought) if report_thought else None,
                            finish_reason="tool_calls" if call else "stop" if stop else "length",
@@ -216,43 +253,30 @@ def test_every_definite_result_matches_the_true_tokens():
     for truth, stop_listed, record in simulated_replies():
         if record.answer_tokens.reason is None:
             evidence = record.answer_tokens.model_dump_json(), record.finish_reason, record.completion_tokens
-            definite.setdefault((truth, stop_listed, evidence), record)
+            definite.setdefault((truth, stop_listed, evidence), (record, _without_response(record)))
     results = set()
     pairs = itertools.combinations_with_replacement(definite.items(), 2)
     for ((first, first_stop, _), before), ((second, second_stop, _), after) in pairs:
-        row = _compare({"baseline": [before], "current": [after]})
-        results.add(row["status"])
-        if row["status"] == "identical":
-            # A stop token that a server does not list is taken to match, as the docs say.
-            shown = None if first_stop and second_stop or before.finish_reason != "stop" else -1
-            assert first[:shown] == second[:shown], (first, second)
-        elif row["status"] == "different":
-            assert first != second
-            if row["first_difference"] is not None:
-                position = row["first_difference"] - 1
-                assert first[:position] == second[:position], (first, second)
-                assert first[position:position + 1] != second[position:position + 1], (first, second)
+        if before[0].answer_tokens.identity != after[0].answer_tokens.identity:
+            continue  # Always unknown.
+        # Once retention has removed the replies, the evidence may say less but never something else.
+        for old, new in zip(before, after):
+            row = _compare({"baseline": [old], "current": [new]})
+            results.add(row["status"])
+            if row["status"] == "identical":
+                # A stop token that neither server lists is taken to match, as the docs say.
+                shown = -1 if old.finish_reason == "stop" and not (first_stop or second_stop) else None
+                assert first[:shown] == second[:shown], (first, second)
+            elif row["status"] == "different":
+                assert first != second
+                if row["first_difference"] is not None:
+                    position = row["first_difference"] - 1
+                    assert first[:position] == second[:position], (first, second)
+                    assert first[position:position + 1] != second[position:position + 1], (first, second)
     assert results == {"identical", "different", "unknown"}
     # The rule must still accept complete lists, or this test would prove nothing.
     truths = {truth for truth, _, _ in simulated_replies()}
     assert {truth for truth, _, _ in definite} == truths
-
-
-def test_a_different_stop_token_is_a_difference():
-    def ends(name, *stop):
-        return reply(name, "4", *stop, text="4", completion_tokens=2)
-
-    row = compare([ends("before", "<|end|>")], [ends("after", "<|eot|>")])
-    assert (row["status"], row["reason"], row["first_difference"]) == ("different", "stop_token_differs", 2)
-    # Some servers list the stop token and some do not. That alone is not a different reply.
-    assert compare([ends("before", "<|end|>")], [ends("after")])["status"] == "identical"
-    varied = compare([ends("a", "<|end|>"), ends("b", "<|eot|>")], [ends("c", "<|end|>"), ends("d", "<|end|>")])
-    assert (varied["status"], varied["reason"], varied["sides"]) == ("unknown", "replies_vary", ["baseline"])
-
-
-def test_a_stripped_space_at_the_end_is_not_the_stop_token():
-    row = compare([reply("before", "4", "\n", text="4")], [reply("after", "4", text="4", completion_tokens=2)])
-    assert (row["status"], row["first_difference"]) == ("different", 2)
 
 
 def tool_reply(name, city, **changes):
@@ -328,6 +352,12 @@ def test_conflicting_ids_and_partial_bytes_are_unknown():
     ({"pieces": (" 4",), "text": "4", "completion_tokens": 1, "reasoning_tokens": 1}, False),
     ({"pieces": ("4",), "text": " 4", "completion_tokens": 1, "reasoning_tokens": 1}, False),
     ({"pieces": (" 4",), "text": "4", "completion_tokens": 1, "reasoning_tokens": 0}, True),
+    # The stop token is listed without text, so the missing token is another one.
+    ({"pieces": (), "reported": entries("😀", "", ids=[7, 8]), "text": "😀", "completion_tokens": 3}, False),
+    # An empty stop token is not the marker that ends reasoning.
+    ({"pieces": (), "reported": entries("why", "4", "", ids=[7, 8, 9]), "reasoning": "why", "text": "4"}, False),
+    # The reasoning and the answer can be the same text.
+    ({"pieces": ("4", "</think>", "4"), "reasoning": "4", "text": "4"}, True),
     # Only the listed text can show whether the missing token is the stop token.
     ({"pieces": ("two", "</think>", "4"), "text": "4", "completion_tokens": 4}, False),
     # The server counts more reasoning than the whole reply. IDs alone cannot show what the list leaves out.
