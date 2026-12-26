@@ -315,7 +315,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--fixtures", dest="custom_fixtures", help="Optional custom fixture JSON")
         run.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
                          help="Import local request-pack JSON into the portable configuration")
-        run.add_argument("--retention", choices=["all", "failures", "none"], help="Keep response text for all requests, failures only, or none; request metadata (timings, status, scores) is always saved. Retention does not cap disk usage; storage limits do")
+        run.add_argument("--retention", choices=["all", "failures", "none"], help="Keep response text for all requests, failures only, or none. Finding the first different token between two runs needs all in both. Request metadata (timings, status, scores) is always saved. Retention does not cap disk usage; storage limits do")
         run.add_argument("--ca-bundle", help="TLS CA certificate bundle path")
         run.add_argument("--proxy", help="HTTP proxy URL")
         for option in ("first-output-ms", "latency-ms", "stream-gap-ms",

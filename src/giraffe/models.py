@@ -749,6 +749,18 @@ class LogprobEvidence(PersistedModel):
     tokens: list[LogprobToken] = Field(default_factory=list)
 
 
+class AnswerTokens(PersistedModel):
+    """Which tokens the server reported for one reply; token_comparison.py defines the values."""
+    request_sha256: str = Field(description="Digest of the messages and the options that can change the reply.")
+    reason: str | None = Field(default=None, description="Why the tokens cannot be compared.")
+    identity: Literal["id+bytes", "id", "bytes"] | None = None
+    count: int | None = None
+    sha256: str | None = None
+    text_sha256: str | None = Field(default=None, description="Digest of the reasoning and answer text.")
+    sequence: list[str] | None = Field(default=None, repr=False,
+                                       description="Token identities in order. Kept only with the response text.")
+
+
 DEFAULT_CONSISTENCY_OUTPUT_TOKENS = 192
 
 
@@ -2804,7 +2816,7 @@ class RequestRecord(PersistedModel):
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message"):
+                     "error_code", "exception_class", "server_message", "answer_tokens"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2928,6 +2940,7 @@ class RequestRecord(PersistedModel):
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
     logprob_evidence: LogprobEvidence | None = None
+    answer_tokens: AnswerTokens | None = None
     tool_evaluation: ToolEvaluation | None = None
     tool_request_options: dict[str, Any] | None = None
     assistant_message: dict[str, Any] | None = None

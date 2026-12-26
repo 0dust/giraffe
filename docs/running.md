@@ -570,6 +570,55 @@ incompatible evidence remains unknown. The standalone HTML export follows the
 same separation. Historical reports show the evidence they recorded; newly
 computed comparisons include separate acceptance and structured warning fields.
 
+### Compare exact tokens
+
+At temperature 0, a run and its baseline show whether each prompt produced the
+same tokens and, if not, the first token that differs. Use it to check whether a
+new engine build, quantization or setting changed what the model generates.
+
+```sh
+giraffe run --config examples/local.yaml --request-pack prompts.json --checks correctness --retention all --output runs/before
+giraffe run --config examples/local.yaml --request-pack prompts.json --checks correctness --retention all --output runs/after
+giraffe compare runs/after --baseline runs/before
+```
+
+Set `temperature: 0` in `request_options` or in each question's `options`. Keep
+`--retention all` for both runs: with other settings, Giraffe can still tell
+whether successful replies match, but not where they first differ.
+
+The comparison covers the correctness, JSON and context checks. It uses the token
+data returned with the replies those checks already request, so it sends nothing
+extra. A prompt is compared only when its messages, request options and
+concurrency are the same in both runs. The rest are counted as not compared.
+
+| Result | Meaning |
+|---|---|
+| Identical | Every reply in both runs has the same tokens. |
+| First difference at token N | The first N − 1 tokens match. N counts from 1. When one reply is the start of the other, N is the first extra token. |
+| Different · position not saved | The tokens differ, but a run did not keep them. |
+| Same tokens, different ending | The tokens match, but the finish reasons do not. |
+| Unknown | The evidence cannot settle it. The reason follows, and names the run it applies to. |
+
+Matching text is not proof of matching tokens, because different tokens can spell
+the same text. Without token IDs or exact token bytes covering the whole reply,
+the result is unknown. When a server returns only token bytes, tokens match when
+their bytes match.
+
+The result is information only. It never changes a check, the baseline verdict or
+the exit code, because a new quantization or build can change tokens on purpose.
+Servers can also vary at temperature 0 when requests run together, so compare two
+runs of the same build first to see how much the results vary on their own. When
+replies to one prompt differ within a run, that prompt is unknown.
+
+Servers that stream token data (`logprobs`), such as vLLM, SGLang and Ollama, need
+no extra options for plain-text requests. Set these `request_options` for others:
+
+| Server or request | Options |
+|---|---|
+| llama.cpp | `logprobs: true`, `top_logprobs: 1` |
+| mlx-lm | `logprobs: true`, with `stream: false` in the run configuration |
+| Structured output, tools, or `stream: false` | `logprobs: true` |
+
 ## Previous wrong answers
 
 Planning warns about recent failed scores for matching built-in correctness fixtures

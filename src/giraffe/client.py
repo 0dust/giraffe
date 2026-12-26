@@ -37,6 +37,7 @@ from .caps import (
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
+from giraffe.token_comparison import answer_tokens, compares_tokens
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
@@ -1064,6 +1065,7 @@ class LLMClient:
         pending_live_chunks = 0
         conversation = spec.workload.get("selection") == "conversation"
         logprob_collector = LogprobCollector(spec.workload["top_logprobs"], self.logprob_budget) if spec.workload.get("logprobs") and stream else None
+        reported_tokens: list[Any] | None = [] if compares_tokens(spec) else None
         assistant_content_present = False
         assistant_extras: dict[str, list[str]] = {}
         answer_observed = False
@@ -1360,6 +1362,11 @@ class LLMClient:
                         answer = _text(refusal)
             if logprob_collector is not None:
                 logprob_collector.add(choice.get("logprobs"))
+            if reported_tokens is not None:
+                token_data = choice.get("logprobs")
+                token_data = token_data.get("content") if isinstance(token_data, dict) else None
+                if isinstance(token_data, list):
+                    reported_tokens.extend(token_data)
             if spec.workload.get("logprobs") and not streaming:
                 record.logprob_evidence = self.logprob_budget.collect(choice.get("logprobs"), answer,
                                                           spec.workload["top_logprobs"])
@@ -1936,6 +1943,8 @@ class LLMClient:
                 if record.workload.get("equality") == "whitespace":
                     answer = " ".join(answer.split())
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
+            if reported_tokens is not None:
+                record.answer_tokens = answer_tokens(record, payload, reported_tokens)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")

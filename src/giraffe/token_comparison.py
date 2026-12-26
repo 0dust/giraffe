@@ -1,0 +1,226 @@
+"""Compare the exact tokens two runs generated for the same prompt at temperature 0."""
+from __future__ import annotations
+
+from collections import defaultdict
+from collections.abc import Iterable
+import hashlib
+import json
+from typing import Any
+
+from . import states
+from .conditions import condition_for
+from .models import AnswerTokens, RequestRecord, RequestSpec
+
+IDENTICAL, DIFFERENT, UNKNOWN = "identical", "different", "unknown"
+SIDES = ("baseline", "current")
+# These checks ask the same prompts in every run. Load and multi-user tests vary what runs together.
+CHECKS = frozenset({"correctness", "json", "context"})
+# Options that only ask the server to report more leave the generated tokens unchanged.
+_EVIDENCE_OPTIONS = frozenset({"logprobs", "top_logprobs", "stream_options"})
+_REPLACEMENT_CHARACTER = "\ufffd".encode()
+
+# Why a prompt has no result, and what to change. A null step means the reason already says it.
+REASONS: dict[str, tuple[str, str | None]] = {
+    "temperature_not_zero": ("Temperature was not 0", "Set request_options.temperature to 0."),
+    "request_failed": ("A request did not complete", None),
+    "logprobs_not_requested": (
+        "The request did not ask for token data",
+        "Set request_options.logprobs to true. Giraffe adds it on its own only to streamed plain-text requests "
+        "when the server returns token data."),
+    "logprobs_not_returned": (
+        "The server returned no token data",
+        "llama.cpp needs request_options logprobs: true and top_logprobs: 1. "
+        "mlx-lm needs stream: false and request_options.logprobs: true."),
+    "token_identity_missing": ("The server returned token text without IDs or exact bytes", None),
+    "token_data_incomplete": ("The token data does not cover the whole reply", None),
+    "identity_differs": ("The runs identify tokens in different ways", None),
+    "replies_vary": ("Repeated replies differ within one run", None),
+    "text_differs": ("The reported tokens match but the reply text differs", None),
+    "token_counts_differ": ("The reported tokens match but the server's token counts differ", None),
+}
+SEQUENCE_NOT_SAVED = "sequence_not_saved"
+FINISH_REASON_DIFFERS = "finish_reason_differs"
+
+
+def compares_tokens(request: RequestSpec | RequestRecord) -> bool:
+    return (request.identity is None and request.scenario not in states.SETUP_PROBE_SCENARIOS
+            and not CHECKS.isdisjoint(request.check_ids))
+
+
+def _entry(value: Any) -> tuple[int | None, bytes | None]:
+    if not isinstance(value, dict):
+        return None, None
+    token_id, raw = value.get("id"), value.get("bytes")
+    try:
+        raw = bytes(raw) if isinstance(raw, list) else None
+    except (TypeError, ValueError):
+        raw = None
+    return token_id if type(token_id) is int else None, raw
+
+
+def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any]) -> AnswerTokens:
+    """Keep what the server reported about this reply's tokens, or why that cannot be compared."""
+    options = {key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}
+    request_sha256 = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
+
+    def unusable(reason: str) -> AnswerTokens:
+        return AnswerTokens(request_sha256=request_sha256, reason=reason)
+
+    if payload.get("temperature") != 0:
+        return unusable("temperature_not_zero")
+    if record.status != "completed":
+        return unusable("request_failed")
+    if not reported:
+        return unusable("logprobs_not_returned" if payload.get("logprobs") is True else "logprobs_not_requested")
+    entries = [_entry(value) for value in reported]
+    text = (record.reasoning + record.output).encode()
+    stopped = record.finish_reason == "stop"
+    pieces = [raw for _, raw in entries]
+    readable = None not in pieces
+    # Servers may list the stop token, which adds no text. Whether they do is not a different reply.
+    if readable and stopped and b"".join(pieces[:-1]) == text:
+        entries.pop()
+        complete = True
+    else:
+        complete = ((readable and b"".join(pieces) == text)
+                    or (record.completion_tokens is not None
+                        and record.completion_tokens - len(entries) in ({0, 1} if stopped else {0})))
+    if all(token_id is not None for token_id, _ in entries):
+        # llama.cpp gives a character built from several tokens the last token's ID and all of its bytes.
+        identity = "id+bytes" if all(raw is not None for _, raw in entries) else "id"
+    elif all(raw and _REPLACEMENT_CHARACTER not in raw for _, raw in entries):
+        identity = "bytes"
+    else:
+        # vLLM writes a partial character as U+FFFD, so different tokens can look the same.
+        return unusable("token_identity_missing")
+    if not complete:
+        return unusable("token_data_incomplete")
+    sequence = [f"{token_id}:{raw.hex()}" if identity == "id+bytes" else str(token_id) if identity == "id" else raw.hex()
+                for token_id, raw in entries]
+    return AnswerTokens(request_sha256=request_sha256, identity=identity, count=len(sequence), sequence=sequence,
+                        sha256=hashlib.sha256("\n".join(sequence).encode()).hexdigest(),
+                        text_sha256=hashlib.sha256(text).hexdigest())
+
+
+def _first_difference(old: list[str], new: list[str]) -> int:
+    return next((position for position, (left, right) in enumerate(zip(old, new), 1) if left != right),
+                min(len(old), len(new)) + 1)
+
+
+def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
+    def result(status: str, reason: str | None = None, sides: Iterable[str] = (), position: int | None = None):
+        return {"status": status, "reason": reason, "sides": list(sides), "first_difference": position}
+
+    for reason in REASONS:
+        if sides := [side for side in SIDES if any(reply.answer_tokens.reason == reason for reply in replies[side])]:
+            return result(UNKNOWN, reason, sides)
+    if len({reply.answer_tokens.identity for side in SIDES for reply in replies[side]}) > 1:
+        return result(UNKNOWN, "identity_differs")
+    if sides := [side for side in SIDES if len({(reply.answer_tokens.sha256, reply.answer_tokens.text_sha256,
+                                                 reply.finish_reason) for reply in replies[side]}) > 1]:
+        return result(UNKNOWN, "replies_vary", sides)
+    old, new = (replies[side][0] for side in SIDES)
+    if old.answer_tokens.sha256 != new.answer_tokens.sha256:
+        sequences = {side: next((reply.answer_tokens.sequence for reply in replies[side]
+                                 if reply.answer_tokens.sequence is not None), None) for side in SIDES}
+        if missing := [side for side in SIDES if sequences[side] is None]:
+            return result(DIFFERENT, SEQUENCE_NOT_SAVED, missing)
+        return result(DIFFERENT, position=_first_difference(sequences["baseline"], sequences["current"]))
+    if old.answer_tokens.text_sha256 != new.answer_tokens.text_sha256:
+        return result(UNKNOWN, "text_differs")
+    if None not in (old.completion_tokens, new.completion_tokens) and old.completion_tokens != new.completion_tokens:
+        return result(UNKNOWN, "token_counts_differ")
+    if old.finish_reason != new.finish_reason:
+        return result(DIFFERENT, FINISH_REASON_DIFFERS)
+    return result(IDENTICAL)
+
+
+def _scope(record: RequestRecord) -> str:
+    label = condition_for(record.scenario)["label"]
+    concurrency = record.workload.get("concurrency")
+    return f"{label} · {concurrency} at once" if concurrency else label
+
+
+def compare_tokens(current: list[RequestRecord], baseline: list[RequestRecord]) -> dict[str, Any] | None:
+    """Compare one target's replies. Repeats of a prompt must agree within a run before the runs are compared."""
+    prompts: dict[tuple, dict[str, list[RequestRecord]]] = defaultdict(lambda: {side: [] for side in SIDES})
+    not_recorded = dict.fromkeys(SIDES, 0)
+    for side, records in zip(SIDES, (baseline, current)):
+        for record in records:
+            if not compares_tokens(record) or record.sent is False:
+                continue
+            if record.answer_tokens is None:
+                not_recorded[side] += 1
+                continue
+            key = record.scenario, record.workload.get("concurrency"), record.answer_tokens.request_sha256
+            prompts[key][side].append(record)
+    if not not_recorded["current"] and not any(replies["current"] for replies in prompts.values()):
+        return None
+    rows, unmatched = [], dict.fromkeys(SIDES, 0)
+    for replies in prompts.values():
+        if missing := [side for side in SIDES if not replies[side]]:
+            unmatched["current" if missing == ["baseline"] else "baseline"] += 1
+            continue
+        sample = replies["current"][0]
+        rows.append({"prompt": sample.workload.get("case_id") or sample.fixture_id, "scope": _scope(sample),
+                     "scenario": sample.scenario, **_compare(replies),
+                     **{side: {"request_id": replies[side][0].id, "replies": len(replies[side]),
+                               "length": replies[side][0].answer_tokens.count,
+                               "finish_reason": replies[side][0].finish_reason} for side in SIDES}})
+    order = (DIFFERENT, UNKNOWN, IDENTICAL)
+    rows.sort(key=lambda row: (order.index(row["status"]), row["prompt"], row["scenario"], row["scope"]))
+    counts = {status: sum(row["status"] == status for row in rows) for status in order}
+    return {"status": next((status for status in order if counts[status]), UNKNOWN), "counts": counts, "rows": rows,
+            "unmatched": unmatched, "not_recorded": not_recorded}
+
+
+def _count(number: int, noun: str) -> str:
+    return f"{number:,} {noun}{'' if number == 1 else 's'}"
+
+
+def _runs(sides: list[str]) -> str:
+    return "both runs" if len(sides) == 2 else f"the {sides[0]} run"
+
+
+def _result_text(row: dict[str, Any]) -> str:
+    old, new = (row[side] for side in SIDES)
+    lengths = f"{old['length']:,} → {_count(new['length'], 'token')}" if None not in (old["length"], new["length"]) else ""
+    if row["status"] == IDENTICAL:
+        return f"Identical · {_count(new['length'], 'token')}"
+    if row["reason"] == FINISH_REASON_DIFFERS:
+        return f"Same tokens, different ending · {old['finish_reason'] or 'unknown'} → {new['finish_reason'] or 'unknown'}"
+    if row["status"] == DIFFERENT:
+        position = (f"First difference at token {row['first_difference']:,}" if row["first_difference"] is not None
+                    else "Different · position not saved")
+        return f"{position} · {lengths}"
+    reason = REASONS[row["reason"]][0]
+    return f"Unknown · {reason}" + (f" ({_runs(row['sides'])})" if row["sides"] else "")
+
+
+def describe_token_comparison(comparison: dict[str, Any]) -> dict[str, Any]:
+    """Add the wording shared by the terminal, browser and exported report."""
+    rows, counts = comparison["rows"], comparison["counts"]
+    notes = []
+    if unsaved := {side for row in rows if row["reason"] == SEQUENCE_NOT_SAVED for side in row["sides"]}:
+        sides = [side for side in SIDES if side in unsaved]
+        notes.append(f"The first different token is unavailable because {_runs(sides)} did not keep every reply. "
+                     f"Rerun {'them' if len(sides) == 2 else 'it'} keeping response text for all requests (--retention all).")
+    if any(row["status"] == DIFFERENT and 1 in (row[side]["replies"] for side in SIDES) for row in rows):
+        notes.append("Some prompts that differ were sent once in a run, so normal variation between replies was not measured. "
+                     "Requests sent at the same time can change tokens even at temperature 0.")
+    notes.extend(REASONS[reason][1] for reason in dict.fromkeys(row["reason"] for row in rows)
+                 if reason in REASONS and REASONS[reason][1])
+    # Without a record on the other side, nothing shows whether that run asked the prompt.
+    if only := [f"{comparison['unmatched'][side]:,} only in the {side} run" for side, other in zip(SIDES, reversed(SIDES))
+                if comparison["unmatched"][side] and not comparison["not_recorded"][other]]:
+        notes.append(f"Prompts not compared: {', '.join(only)}. The prompt, request settings or concurrency differ.")
+    if sides := [side for side in SIDES if comparison["not_recorded"][side]]:
+        notes.append(f"Token data was not recorded in {_runs(sides)}. Rerun {'them' if len(sides) == 2 else 'it'} "
+                     "with this Giraffe version.")
+    return {**comparison, "title": "Token comparison at temperature 0",
+            "headline": f"{counts[DIFFERENT]:,} different, {counts[UNKNOWN]:,} unknown, {counts[IDENTICAL]:,} identical"
+                        if rows else "No prompts could be compared",
+            "rows": [{**row, "result": _result_text(row),
+                      "replies": f"{row['baseline']['replies']:,} → {row['current']['replies']:,}"}
+                     for row in rows],
+            "notes": notes}
