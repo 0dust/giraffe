@@ -549,3 +549,34 @@ assert.match(form.outerHTML,/Each call ID must be unique within one assistant me
 assert.doesNotMatch(form.outerHTML,/unique within the question/);
 assert.equal(form.elements.offered_tool_0_description.tagName,'TEXTAREA');
 """, tool_config())
+
+
+@pytest.mark.parametrize("structural_edit", ["add", "remove"])
+def test_an_unfinished_tool_schema_survives_adding_or_removing_a_tool(structural_edit):
+    edit = ("await click('add-offered-tool');type(editor().elements.offered_tool_3_name,'fourth');" if structural_edit == "add" else
+            "await listeners.click({target:document.querySelectorAll('[data-action=\"remove-offered-tool\"]')[1],preventDefault(){}});")
+    saved = tool_editor("""
+const form=await openQuestion('unusual'),unfinished='{"type":"object", "properties":';
+type(form.elements.offered_tool_0_parameters,unfinished);
+""" + edit + """
+assert.equal(editor().elements.offered_tool_0_parameters.value,unfinished,'The typed text is redrawn as it was');
+await submit(editor());
+assert.equal(state.setupWorkspace?.view,'question-editor','Unfinished JSON is not saved');
+assert.match(document.querySelector('#dataset-error').textContent,/Tool get_order: inputs must be a JSON schema object/);
+type(editor().elements.offered_tool_0_parameters,unfinished+' {}}');await save();
+console.log(JSON.stringify(state.config.request_pack.cases[0].tools));
+""", questions_config(UNUSUAL))
+    assert saved[0]["function"]["parameters"] == {"type": "object", "properties": {}}
+    assert [tool["function"]["name"] for tool in saved] == (
+        ["get_order", "blank", "bare", "fourth"] if structural_edit == "add" else ["get_order", "bare"])
+
+
+def test_a_schema_number_the_browser_would_change_is_refused():
+    run_render_checks(r"""
+const tools=raw=>toolsFromValues({},new Map(Object.entries({offered_tool_count:'1',offered_tool_0_name:'find',offered_tool_0_parameters:raw})));
+for(const number of ['1234567890123456789','-9007199254740993','9223372036854775807','1e999'])
+ assert.throws(()=>tools(`{"enum":["a \\" 1",${number}]}`),error=>error.message.startsWith(`Tool find: the browser cannot store ${number} exactly.`));
+// Exact numbers, and digits inside text or names, are kept.
+const kept={type:'object','1234567890123456789':{enum:[9007199254740991,-9007199254740991,0.1,1e21,'1234567890123456789','\\" 12345678901234567890']}};
+assert.deepEqual(tools(JSON.stringify(kept,null,2))[0].function.parameters,kept);
+""")

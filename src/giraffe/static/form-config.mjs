@@ -494,6 +494,8 @@ export const MESSAGE_TYPE_LABELS = {system:'System', developer:'Developer', user
 export const EDITOR_ORIGIN = Symbol('editor origin');
 // Identity of a tool call while its question is open: a call's own, or that of the call a result answers.
 export const EDITOR_CALL = Symbol('editor call');
+// Schema text of an offered tool as typed, so rebuilding the form never loses or rewrites it.
+export const EDITOR_SCHEMA = Symbol('editor schema');
 const STACK_OPENING = 60;
 const codePoints = value => Array.from(value).length;
 export function messageType(message) {
@@ -631,6 +633,15 @@ export function messagesFromValues(previous, values, {strict = true, keepOrigins
   });
 }
 
+// The first number in valid JSON text that a browser would change: JavaScript keeps whole numbers
+// exact only up to Number.MAX_SAFE_INTEGER. Strings are matched first, so their digits are skipped.
+function inexactNumber(text) {
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token[0] === '"') continue;
+    if (/^-?\d+$/.test(token) ? !Number.isSafeInteger(Number(token)) : !Number.isFinite(Number(token))) return token;
+  }
+}
+
 // Rebuild offered tools (OpenAI shape) from the question editor; unchanged schemas keep their stored value.
 export function toolsFromValues(previous, values, {strict = true, keepOrigins = false} = {}) {
   const sources = previous?.tools || [];
@@ -647,9 +658,11 @@ export function toolsFromValues(previous, values, {strict = true, keepOrigins = 
       catch {
         if (strict) throw new Error(`Tool ${name || index + 1}: inputs must be a JSON schema object, such as {"type": "object", "properties": {}}.`);
       }
+      const inexact = strict ? inexactNumber(raw) : undefined;
+      if (inexact) throw new Error(`Tool ${name || index + 1}: the browser cannot store ${inexact} exactly. Use a number from -${Number.MAX_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER}, or run this question from its file with the CLI.`);
     }
     const tool = {...structuredClone(source || {}), type: source?.type ?? 'function', function: fn};
-    if (keepOrigins) tool[EDITOR_ORIGIN] = at;
+    if (keepOrigins) Object.assign(tool, {[EDITOR_ORIGIN]: at, [EDITOR_SCHEMA]: raw});
     return tool;
   });
 }

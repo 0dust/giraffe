@@ -529,8 +529,10 @@ def test_tool_call_reply_has_its_own_pace_reason_before_the_read_counts(monkeypa
 
 # --- Whole runs against a simulated server -----------------------------------------------------
 
-def tool_server(monkeypatch, *, text="", spread=True):
-    """Answer requests that offer tools with a call, over several network reads or in one."""
+def tool_server(monkeypatch, *, text="", spread=True, late_usage=False):
+    """Answer requests that offer tools with a call, over several network reads or in one.
+
+    With ``late_usage`` the token usage and [DONE] follow 50 ms after the rest."""
     from tests.fake_endpoint import _head, _Scenario
 
     def reply(self, payload, mode):
@@ -545,6 +547,11 @@ def tool_server(monkeypatch, *, text="", spread=True):
                      "usage": {"prompt_tokens": 20, "completion_tokens": 12}})
         events = [f"data: {json.dumps(row)}\n\n".encode() for row in rows]
         events[-1] += b"data: [DONE]\n\n"
+        if late_usage:
+            yield ("data", b"".join(events[:-1]))
+            yield ("wait", .05)
+            yield ("data", events[-1])
+            return
         if not spread:
             yield ("data", b"".join(events))
             return
@@ -556,19 +563,19 @@ def tool_server(monkeypatch, *, text="", spread=True):
     monkeypatch.setattr(_Scenario, "_tools", reply)
 
 
-def simulate(monkeypatch, cases, **updates):
+def simulate(monkeypatch, cases, *, service_slots=None, **updates):
     from giraffe.runner import run_suite
     from tests.sim_endpoint import SimEndpoint
 
-    with SimEndpoint(first_token_delay=.02, chunk_delay=.02) as endpoint:
+    with SimEndpoint(first_token_delay=.02, chunk_delay=.02, service_slots=service_slots) as endpoint:
         config = pack_config(cases, max_memory_mb=0, **updates)
         config.targets[0].url, config.targets[0].model = endpoint.url, "fake-model"
         with monkeypatch.context() as clock:
             return run_virtual(clock, run_suite(config, preflight_counts={}))
 
 
-def load_report_for(monkeypatch, cases, *, level=2):
-    report = simulate(monkeypatch, cases, checks=["load"], load_test={
+def load_report_for(monkeypatch, cases, *, level=2, service_slots=None):
+    report = simulate(monkeypatch, cases, service_slots=service_slots, checks=["load"], load_test={
         "workloads": {"combinations": {"selected": ["short_short"]}},
         "patterns": {"concurrent": {"enabled": True, "levels": [level]}, "constant": {"enabled": False}},
         "schedule": {"duration_seconds": 5}, "pass_criteria": {"min_correct_percent": 0}})
@@ -595,6 +602,15 @@ def test_load_test_stays_inconclusive_when_each_call_arrives_in_one_read(monkeyp
     tool_server(monkeypatch, spread=False)
     _, check = load_report_for(monkeypatch, [case()])
     assert check.status == "inconclusive" and "overlap" in f"{check.summary} {check.detail}".lower(), check.summary
+
+
+@pytest.mark.parametrize("service_slots,status", [(None, "pass"), (1, "inconclusive")])
+def test_late_usage_shows_overlap_only_when_the_server_holds_both_responses(monkeypatch, service_slots, status):
+    # Overlap runs to the end of the response, so late usage counts. A server that
+    # finishes one response before it starts the next still never passes.
+    tool_server(monkeypatch, late_usage=True)
+    _, check = load_report_for(monkeypatch, [case()], service_slots=service_slots)
+    assert check.status == status, check.summary
 
 
 def test_correctness_verdict_and_unavailable_measures_name_the_tool_call(monkeypatch):

@@ -427,8 +427,10 @@ these replies too. Three limits remain:
 
 - A pace or pause limit cannot be judged on a reply that only makes tool calls. The
   result stays inconclusive.
-- A call that arrives in one network read has no time span to compare. It cannot show
-  that responses overlapped, so results at concurrency 2 or more stay inconclusive.
+- Overlap is measured from the first output to the end of the response, as for text. A
+  reply that arrives whole in one network read, its end included, has no time span to
+  compare. It cannot show that responses overlapped, so results at concurrency 2 or more
+  stay inconclusive.
 - Non-streamed replies have no such time span either.
 
 When the server answers with an HTTP error, the request shows "Server rejected the
