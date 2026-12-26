@@ -34,7 +34,7 @@ async def test_plain_requests_keep_empty_workloads_and_live_record_contract():
                 "completed_ms", "timing_start_ms", "timing_schema", "first_token_ms", "first_reasoning_ms",
                 "last_output_ms", "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",
                 "first_read_answer_chars", "first_read_output_tokens", "last_read_output_tokens",
-                "read_output_tokens_source",
+                "read_output_tokens_source", "missing_reasons",
                 "max_stream_gap_ms", "input_tokens", "output_tokens",
                 "completion_tokens", "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
                 "request_timeout_seconds", "termination_reason", "termination_limit_seconds", "sent", "not_dispatched", "outcome"}
@@ -46,7 +46,9 @@ async def test_plain_requests_keep_empty_workloads_and_live_record_contract():
             assert event["request"]["not_dispatched"] is False
             assert not {"output", "reasoning", "tool_calls", "assistant_message", "evaluation",
                         "logprob_evidence", "content_reads", "reasoning_reads", "output_events"} & event["request"].keys()
-            assert all(not isinstance(value, (dict, list)) for key, value in event["request"].items() if key != "check_ids")
+            assert event["request"]["missing_reasons"] == {"scheduled_ms": "not_scheduled"}
+            assert all(not isinstance(value, (dict, list)) for key, value in event["request"].items()
+                       if key not in {"check_ids", "missing_reasons"})
     parameters = run.observations["local"]["conditions"][0]["condition"]["parameters"]
     assert parameters["input_chars"] == [5, 6]
     assert parameters["output_tokens"] == 24
