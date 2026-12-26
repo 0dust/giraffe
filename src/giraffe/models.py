@@ -57,6 +57,15 @@ CHECK_NAMES = {
     "tools": "Tool-call correctness",
 }
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
+PLACEMENT_TITLE = "Expected placement"
+
+
+def planned_results(checks, expected_placement) -> dict[str, str]:
+    """ID and title of every result a target owes: its checks, then the placement it declares."""
+    names = {check: CHECK_NAMES.get(check, check) for check in checks}
+    return names | {states.CHECK_ID_PLACEMENT: PLACEMENT_TITLE} if expected_placement else names
+
+
 # These checks compare their own declared workload and evidence.
 SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attribution", "gateway_policy"})
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
@@ -2650,8 +2659,8 @@ class RequestRecord(PersistedModel):
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
-    # In-memory only: every model and server name the reply carried, unredacted and keyed by where it was
-    # named; ``observed_model`` and ``backend_id`` keep one each.
+    # In-memory only, unredacted: the reply's server ID headers, and every model name it carried under "model"
+    # (``observed_model`` keeps the last).
     _named: dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _prefill_build_invalid: bool = PrivateAttr(default=False)
     _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)

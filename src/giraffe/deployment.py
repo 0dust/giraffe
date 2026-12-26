@@ -787,8 +787,8 @@ async def model_placement(target, config, *, deadline=None, stop=None, named=Non
         result["collected_at"] = now()
         if named is not None:
             named.update({header: {headers[header]} for header in SERVER_ID_HEADERS if headers.get(header)})
-            age = headers.get("age", "")
-            if age.isdigit() and age.strip("0"):
+            # Only a cache sends Age, and zero means it just fetched the answer.
+            if headers.get("age", "").strip("0, "):
                 raise _PlacementUnavailable(_PLACEMENT_CACHED)
         try:
             parsed = _PLACEMENT_PARSERS[discovery](payload, target)

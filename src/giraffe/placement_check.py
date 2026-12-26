@@ -7,7 +7,7 @@ from datetime import datetime
 
 from . import reason_codes as rc, states
 from .deployment import SERVER_ID_HEADERS, _same_ollama_model, sanitize, unknown_placement
-from .models import CheckResult
+from .models import PLACEMENT_TITLE, CheckResult
 from .summary_text import _placement_time, placement_memory, placement_text, titled
 
 EXPECTED = {"gpu": "full GPU placement", "partial": "at least partial GPU placement", "cpu": "CPU-only placement"}
@@ -37,7 +37,7 @@ def _collected_after(fact: dict, record: dict) -> bool:
 
 
 def _server_ids(named: dict) -> set:
-    return {(source, name) for source in (*SERVER_ID_HEADERS, "backend_id") for name in named.get(source, ())}
+    return {(source, name) for source in SERVER_ID_HEADERS for name in named.get(source, ())}
 
 
 def _another_server(config, target, records, read) -> bool:
@@ -131,6 +131,6 @@ def evaluate_placement(config, target, observation: dict, records, read: dict) -
     facts = {"expected": expected, "observed": observed, "runtime_version": version,
              **{key: record.get(key) for key in
                 ("gpu_share", "share_basis", "model", "digest", "runtime", "source", "collected_at")}}
-    return CheckResult(id=states.CHECK_ID_PLACEMENT, target=target.name, title="Expected placement", status=status,
+    return CheckResult(id=states.CHECK_ID_PLACEMENT, target=target.name, title=PLACEMENT_TITLE, status=status,
                        summary=summary, detail="\n".join(detail), reasons=reasons,
                        metrics={key: value for key, value in facts.items() if value is not None})

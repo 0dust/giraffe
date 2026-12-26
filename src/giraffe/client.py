@@ -1256,7 +1256,6 @@ class LLMClient:
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
                 record.backend_id = backend
-                note_name("backend_id", backend)
             observe_attribution()
             usage = data.get("usage")
             completion_tokens = reasoning_tokens = None

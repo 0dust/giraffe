@@ -18,6 +18,7 @@ from giraffe.deployment import unknown_placement
 from giraffe.invocation import cli_invocation
 from giraffe.models import ConfigDraft, Deployment, RunConfig
 from giraffe.placement_check import evaluate_placement
+from giraffe.preflight import PreflightError
 from tests.reasons import assert_reasons
 from tests.test_judge_interfaces import judged_config
 from tests.test_model_placement import (
@@ -151,8 +152,8 @@ def response(target="local", named=None, status=200):
     return SimpleNamespace(target=target, _named=named or {}, http_status=status)
 
 
-def ids(backend=None, replica=None, body=None):
-    named = {"x-backend-id": backend, "x-replica-id": replica, "backend_id": body}
+def ids(backend=None, replica=None):
+    named = {"x-backend-id": backend, "x-replica-id": replica}
     return {source: {name} for source, name in named.items() if name}
 
 
@@ -170,16 +171,16 @@ def test_one_reading_cannot_cover_several_servers():
     # No reply and no reading names a server: Ollama and llama.cpp reached directly.
     ({}, {}, True),
     # Only one side names a server.
-    (ids("a"), {}, False), (ids(replica="a"), {}, False), (ids(body="a"), {}, False),
+    (ids("a"), {}, False), (ids(replica="a"), {}, False),
     ({}, ids("a"), False), ({}, ids(replica="a"), False),
     # Both name one, in the same place.
     (ids("a"), ids("a"), True), (ids("a"), ids("b"), False),
     (ids(replica="a"), ids(replica="a"), True), (ids(replica="a"), ids(replica="b"), False),
     # Both name one, in different places.
-    (ids(replica="a"), ids("a"), False), (ids(body="a"), ids("a"), False),
+    (ids(replica="a"), ids("a"), False),
     # A shared proxy or pool ID says nothing about an ID that only one side carries.
     (ids("worker", "edge"), ids(replica="edge"), False), (ids("pool", "a"), ids("pool"), False),
-    (ids(replica="edge"), ids("worker", "edge"), False), (ids("node", body="worker"), ids("node"), False),
+    (ids(replica="edge"), ids("worker", "edge"), False),
     # Two IDs on both sides.
     (ids("pool", "a"), ids("pool", "a"), True), (ids("pool", "a"), ids("pool", "b"), False),
     (ids("a", "edge"), ids("b", "edge"), False),
@@ -197,8 +198,7 @@ def test_reply_and_reading_must_carry_the_same_server_ids(reply, read, tied):
 @pytest.mark.parametrize(("other", "tied"), [
     (response(named=ids("a")), True), (response(named=ids("b")), False), (response(), False),
     # A proxy can answer an error, or nothing at all, without reaching a server.
-    (response(status=503), True), (response(status=None), True), (response(named=ids("b"), status=503), False),
-    (response(named={"x-backend-id": {"a"}, "backend_id": {"a", "b"}}), False)])
+    (response(status=503), True), (response(status=None), True), (response(named=ids("b"), status=503), False)])
 def test_every_reply_must_come_from_the_server_behind_the_reading(other, tied):
     check = evaluate(reading("gpu"), records=[response(named=ids("a")), other], read=ids("a"))
     if tied:
@@ -447,7 +447,8 @@ def test_collector_metadata_never_stands_in_for_the_runtime_identity(monkeypatch
 
 @RUN
 @pytest.mark.parametrize(("headers", "cached"), [
-    ({"Age": "86400", "Cache-Control": "max-age=60"}, True), ({"Age": "0"}, False), ({"Age": "soon"}, False)])
+    ({"Age": "86400", "Cache-Control": "max-age=60"}, True), ({"Age": "86400, 60"}, True),
+    ({"Age": "0"}, False), ({"Age": "0, 0"}, False), ({}, False)])
 def test_cached_reading_is_stale(monkeypatch, headers, cached):
     server = ollama_server()
 
@@ -620,6 +621,40 @@ def test_run_stopped_before_it_started_still_reports(monkeypatch):
         stop.set()
         return await runner.run_suite(config(), stop_event=stop)
     assert_unverified(row(run_virtual(monkeypatch, scenario())), "not_observed", "Placement was not read for this target.")
+
+
+def test_run_blocked_before_traffic_still_lists_the_expectation():
+    from giraffe.check_finalization import blocked_before_checks
+    plain = {"name": "plain", "model": "tiny", "url": "http://other/v1"}
+    rows = blocked_before_checks(config(others=[plain]), "GPU memory was in use.")
+    assert [(check.target, check.id, check.title, check.status) for check in rows] == [
+        ("local", "correctness", "Answer correctness", "blocked"), ("local", "placement", "Expected placement", "blocked"),
+        ("plain", "correctness", "Answer correctness", "blocked")]
+
+
+def test_cli_blocked_by_its_connection_check_still_lists_the_expectation(tmp_path, monkeypatch):
+    async def unreachable(target, config):
+        raise PreflightError("Could not reach the model.")
+    monkeypatch.setattr("giraffe.preflight.check_target", unreachable)
+
+    async def no_residency(config):
+        return {}
+    monkeypatch.setattr("giraffe.deployment.preparation_residency", no_residency)
+    junit = tmp_path / "junit.xml"
+    assert main(["run", "--url", "http://127.0.0.1:9/v1", "--model", "tiny", "--checks", "access", "--runtime-discovery",
+                 "ollama", "--expected-placement", "gpu", "--output", str(tmp_path / "run"), "--junit", str(junit)]) == 3
+    assert "Expected placement" in junit.read_text()
+
+
+def test_recovered_run_still_lists_the_expectation(tmp_path):
+    from giraffe.evidence import recover_evidence
+    from giraffe.models import CURRENT_SCHEMA
+    manifest = {"config": config().model_dump(mode="json")}
+    (tmp_path / "evidence.jsonl").write_text(json.dumps(
+        {"type": "header", "schema_version": CURRENT_SCHEMA, "run_id": "killed", "manifest": manifest}) + "\n")
+    report = recover_evidence(tmp_path, {"manifest": manifest})
+    assert (row(report).title, row(report).status) == ("Expected placement", "inconclusive")
+    assert "Giraffe stopped before this run finished" in row(report).summary
 
 
 # --- Reports, baselines and the command line ----------------------------------------------------

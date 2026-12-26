@@ -1737,13 +1737,13 @@ The result is inconclusive, never a CPU verdict, when:
 
 - Placement was not observed: any unavailable or memory-only reading described above.
 - The reading cannot be tied to the server that answered: a gateway route, a target that another
-  target names as `parent`, or a response whose server IDs differ from the reading's. The IDs
-  are `X-Backend-Id`, `X-Replica-Id` and, in a response, a body `backend_id`. Both sides must
-  carry exactly the same ones, or none; an error response without IDs is ignored. Test each
-  server as its own target.
+  target names as `parent`, or a response in the run whose `X-Backend-Id` and `X-Replica-Id`
+  headers differ from the reading's. Both sides must carry exactly the same ones, or none; an
+  error response without them is ignored. The connection check before the run is not compared.
+  Test each server as its own target.
 - A response, or any part of a stream, names a model that is neither the requested one nor the
   one whose placement was read. A model name a server does not send is not a mismatch.
-- The placement reading came from an HTTP cache (a positive `Age` header).
+- The placement reading came from an HTTP cache (an `Age` header other than zero).
 - The loaded model's digest differs from a declared `deployment.model.digest`, or from the
   one the runtime reports at the end of the run. Case and a `sha256:` prefix are ignored,
   and 12 or more declared hex characters match as a prefix. A missing digest is not a mismatch,
