@@ -7,6 +7,7 @@ from typing import NamedTuple
 
 from .conditions import condition_display_name, condition_for
 from .models import CheckResult, RequestRecord
+from .pack_results import SERIAL_PASS, repeat_pass_label
 
 _PHASES = {
     "baseline": "Baseline phase", "probe": "Probe phase", "measurement": "Measurement",
@@ -63,7 +64,14 @@ def answer_position(record: RequestRecord, phases: dict[str, str]) -> AnswerPosi
         return position((work.get("mode"),), None)
     if occurrence is None:
         return position((), None, _rate(record.traffic_rate_rps))
-    return position((), (occurrence,), attempt=occurrence + 1)
+    labels = ()
+    if scenario == "pack_control":
+        labels = (SERIAL_PASS,)
+    elif scenario == "pack_loaded":
+        labels = (repeat_pass_label(work["concurrency"]), _concurrency(work["concurrency"]))
+    elif level := re.fullmatch(r"(?:correctness|json)_c([0-9]+)", scenario):
+        labels = (_concurrency(int(level[1])),)
+    return position((), (occurrence,), *labels, attempt=occurrence + 1)
 
 
 def _position(scenario: str, role: tuple, trial: tuple | None, *labels: str | None, **numbers: int) -> AnswerPosition:
@@ -75,11 +83,14 @@ def _rate(rate: float | None) -> str | None:
     return f"{rate:g} requests/s" if rate else None
 
 
+def _concurrency(level: int | None) -> str | None:
+    return f"Concurrency {level:,}" if level else None
+
+
 def _load_position(record: RequestRecord) -> AnswerPosition | None:
     point, position = record.load_point or {}, partial(_position, record.scenario)
     role = tuple(point.get(key) for key in ("type", "workload", "interference_mode", "shape", "role", "pattern", "phase"))
-    level = point.get("level")
-    labels = (_PHASES.get(point.get("phase")), _rate(point.get("rate")), f"Concurrency {level:,}" if level else None)
+    labels = (_PHASES.get(point.get("phase")), _rate(point.get("rate")), _concurrency(point.get("level")))
     if point.get("pattern") in ("concurrent", "interference"):
         return position(role, None, *labels)
     if record.answer_occurrence is None:

@@ -211,7 +211,10 @@ def test_a_miss_that_moves_between_repeats_is_mixed(tmp_path, monkeypatch, selec
         current.requests.reverse()
         changes = changes_between(current, baseline)
         assert attempts(changes) == (1, 1, 4, 0) and unmatched(changes) == (0, 0)
-        assert {attempt["current_id"] for attempt in changed_attempts(changes, LOST)} == {miss(current).id}
+        lost, = changed_attempts(changes, LOST)
+        assert lost["current_id"] == miss(current).id
+        if selected != "first_output":
+            assert lost["label"] == f"Concurrency {1 if current is moved else 4} · Attempt 2"
         assert {attempt["baseline_id"] for attempt in changed_attempts(changes, GAINED)} == {miss(baseline).id}
     question, = changes_between(moved, baseline)["changes"]["mixed"]
     assert question["fixture_id"] == miss(baseline).fixture_id
@@ -341,7 +344,7 @@ def test_a_failure_only_under_load_shows_a_partial_fraction(tmp_path, monkeypatc
     question, = changes_between(current, baseline)["changes"][LOST]
     assert question["baseline"] == {"correct": 2, "total": 2} and question["current"] == {"correct": 1, "total": 2}
     attempt, = question["attempts"]
-    assert attempt["scenario"] == "pack_loaded"
+    assert attempt["label"] == "Concurrent requests · Concurrency 2 · Attempt 1"
 
 
 def test_pack_attempts_keep_their_cycle_when_questions_are_added(tmp_path, monkeypatch):
