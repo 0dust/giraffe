@@ -130,8 +130,22 @@ def test_storage_start_limits_refuse_before_network(tmp_path, monkeypatch, capsy
     assert main(["run", "--url", "http://localhost", "--model", "tiny", "--output", str(root / "new"),
                  *flags]) == 4
     error = capsys.readouterr().err
-    assert "cleanup" in error and "bytes" in error
+    if constraint == "total":
+        assert "cleanup" in error and "bytes" in error
+    else:
+        assert f"in {root.resolve()}: 1 B free, 10 B required" in error
     assert not (root / "new").exists()
+
+
+def test_first_run_on_low_disk_explains_how_to_start(tmp_path, monkeypatch, capsys):
+    usage = namedtuple("usage", "total used free")
+    monkeypatch.setattr("giraffe.storage.shutil.disk_usage", lambda *a: usage(1000, 999, 1))
+    monkeypatch.setattr("giraffe.cli._run", lambda *a: pytest.fail("Run started"))
+    assert main(["run", "--url", "http://localhost", "--model", "tiny", "--output", str(tmp_path / "runs" / "new"),
+                 "--min-free-disk", "1GiB"]) == 4
+    error = capsys.readouterr().err
+    assert f"in {(tmp_path / 'runs').resolve()}: 1 B free, 1 GiB required" in error
+    assert "--output" in error and "--min-free-disk" in error and "cleanup" not in error
 
 
 def test_disk_full_export_saves_summary_and_error_metadata(tmp_path, monkeypatch, capsys, local_tokenizer):
