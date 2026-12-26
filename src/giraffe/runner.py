@@ -43,11 +43,14 @@ from .check_finalization import (
     blocked_before_checks,
 )
 from .check_verdicts import (
+    REPEATED_TEXT_STEP,
     access_remedy,
     answer_failures,
     answer_remedy,
     cancellation_inconclusive_remedy,
     cancellation_section_prefix,
+    capped_sentence,
+    capped_unscored,
     concurrency_caveat,
     forbidden_fixtures,
     forbidden_sentence,
@@ -78,7 +81,6 @@ from .first_answer import (
 )
 from .fixtures import (
     FIXTURE_VERSION,
-    TRUNCATED_ANSWER,
     custom_fixture_snapshot,
     custom_fixtures_used,
     reasoning_budget,
@@ -408,6 +410,10 @@ class _Run:
         self.client_error_reasons = {}
         # Store the restart cause alongside its observation.
         self.restart_reasons = {}
+        # The labels of the gateway policy stop sentence (credential issue or request limit), by target,
+        # and of the gateway attribution sentence last written, by target.
+        self.gateway_policy_reasons = {}
+        self.gateway_attribution_reasons = {}
         self._check_phases: MappingProxyType[tuple[str, str], str] = MappingProxyType({
             (target.name, check): states.CHECK_PHASE_INFERENCE
             for target in config.targets for check in config.checks
@@ -792,6 +798,11 @@ class _Run:
         if self.endpoint_health[target]["abort_reason"]:
             return states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
         return self.stop_cause.kind if self.stop_cause is not None else "none"
+
+    def failed_restart_reasons(self, target: str) -> list:
+        """restart_not_ready, then the recorded cause; empty unless this target's restart failed."""
+        cause = self.restart_reasons.get(target)
+        return rc.lead(rc.reason("restart_not_ready"), [cause]) if cause is not None else []
 
     def refusal_reason(self, target: str):
         """The reason form of ``not allowed(target)``, read after ``allowed()`` (which latches the budget stop)."""
@@ -1414,6 +1425,8 @@ async def _deferred_attribution(run, target, *, deferred=True):
     restart = observations["restart"]
     if run.config.restart_target == target.name and (not restart or restart["status"] != states.RESTART_READY):
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution did not run because restart readiness was not established.")
+        run.gateway_attribution_reasons[target.name] = (
+            run.failed_restart_reasons(target.name) or [rc.reason("restart_not_ready")])
         run.finish_checks(target.name, {CHECK})
         return
     run.emit("scenario_started", target.name, CHECK)
@@ -1427,6 +1440,7 @@ async def _deferred_attribution(run, target, *, deferred=True):
         # Identity transport failures must not replace completed shared checks.
         logger.error("Internal gateway attribution error (%s)", type(exc).__name__)
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution could not complete.")
+        run.gateway_attribution_reasons[target.name] = [rc.reason("internal_error")]
     finally:
         run.finish_checks(target.name, {CHECK})
         run.emit("scenario_finished", target.name, CHECK)
@@ -1633,7 +1647,9 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             metrics["fixtures"] = sorted({r.fixture_id for r in records})
             if status == "fail":
                 metrics["answer_misses"] = misses(records)
-                summary = summary.removesuffix(".") + "; " + misses_text(metrics["answer_misses"]) + "."
+                # capped_sentence counts the cut-off replies; naming them here too would repeat it.
+                shown = misses([r for r in records if not capped_unscored(r)])
+                summary = summary.removesuffix(".") + "; " + misses_text(shown) + "."
                 detail = "" if pack_active else _concurrency_role(run, metrics, records, warm, all_records)
             if "concurrency_evidence" in metrics:
                 caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target), overlap=replies)
@@ -1665,6 +1681,8 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             pack, control_reasons = _pack_results(run, target)
             metrics["request_pack"] = pack
             status, summary, why = pack_verdict(status, summary, pack, why, control_reasons, stream=config.stream)
+        if family in {"answers", "context"} and status in {"fail", "inconclusive"}:
+            summary += capped_sentence(records)
         unfinished = check_id in run.unfinished[target.name]
         if check_id == "cancellation":
             if unfinished and "cancellation_results" in metrics:
@@ -1833,6 +1851,13 @@ def _budget_guidance(config, check_id=None):
 
 
 def _output_budget_guidance(config, records, check_id):
+    unscored = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length" and r.score is None]
+    looped = [r for r in unscored if r.score_code == rc.ANSWER_REPEATED_TEXT]
+    if looped:
+        if len(looped) == len(unscored):
+            return REPEATED_TEXT_STEP + ", then rerun"
+        others = [r for r in records if r.score_code != rc.ANSWER_REPEATED_TEXT]
+        return _output_budget_guidance(config, others, check_id) + "; for replies that repeated text, " + REPEATED_TEXT_STEP
     capped = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length"]
     owner = check_id
     value = config.max_output_tokens
@@ -1874,6 +1899,15 @@ def _output_budget_guidance(config, records, check_id):
 _READ_COUNT_GUIDANCE = ("enable streamed logprobs or cumulative completion token usage alongside streamed content "
                         "(request_options.stream_options.continuous_usage_stats: true on a compatible server); "
                         "final-only usage cannot establish generation pace")
+
+
+def _repeated_text_failure(check, records) -> bool:
+    """Wrong answers alone failed the check, and every one repeated text until the output cap."""
+    codes = {reason.code for reason in check.reasons}
+    wrong = [r for r in records if r.score is False]
+    return (bool(check.metrics.get("answer_misses") or codes & {"correctness_below_limit", "near_limit_recall_missed"})
+            and "requests_failed" not in codes and bool(wrong)
+            and all(r.score_code == rc.ANSWER_REPEATED_TEXT for r in wrong))
 
 
 def _verdict_summary(check, config, records, budget, engine=None):
@@ -1962,10 +1996,13 @@ def _verdict_summary(check, config, records, budget, engine=None):
                 break
         if metrics.get("stop_enforcement", {}).get("status") == "fail":
             details.append("stop output contained text at or after the configured [END] stop string")
-        if not details:
-            failed = next((r for r in records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS), None)
-            if failed:
-                details.append(f"{failed.fixture_id}: {failed.error or ('HTTP ' + str(failed.http_status) if failed.http_status else 'invalid or unfinished response')}")
+        errors = [r for r in records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
+        # A server rejection is shown even beside other observations, and before other errors.
+        failed = next((r for r in errors if r.error_code == rc.SERVER_REJECTED), None)
+        if failed is None and not details:
+            failed = next(iter(errors), None)
+        if failed:
+            details.append(f"{failed.fixture_id}: {failed.error or ('HTTP ' + str(failed.http_status) if failed.http_status else 'invalid or unfinished response')}")
         if details:
             observed = " Observed: " + "; ".join(details[:4]) + "."
             if check.detail is not None:  # Short verdict: evidence goes to the detail layer, one fact per line.
@@ -2030,6 +2067,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
     elif check.status == "fail" and metrics.get("concurrency_role") == "suspected":
         remedy = ("check how the server handles concurrent requests (batching, cache reuse, sampling settings), "
                   "since the same fixtures were right when sent alone, then rerun")
+    elif check.status == "fail" and _repeated_text_failure(check, records):
+        remedy = REPEATED_TEXT_STEP + ", then rerun the same cases"
     elif reason == "missing_concurrent_answers":
         summary += (" Plain words: answers could not be checked under concurrent load. "
                     "The recorded streaming/client timing did not expose overlapping answers; server concurrency is unverified."
@@ -2048,7 +2087,8 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = "verify the endpoint or gateway request quota and rerun within that allowance"
     elif check.status == "inconclusive" and metrics.get("reasoning_budget_exhausted"):
         remedy = _output_budget_guidance(config, records, check.id)
-    elif check.status == "inconclusive" and any(r.score is None and r.score_message == TRUNCATED_ANSWER for r in records):
+    elif check.status == "inconclusive" and any(
+            r.score is None and r.score_code in {rc.ANSWER_TRUNCATED, rc.ANSWER_REPEATED_TEXT} for r in records):
         remedy = _output_budget_guidance(config, records, check.id)
     elif check.id == "access" and check.status == "inconclusive" and (advice := access_remedy(records)):
         remedy = advice + ", then rerun"
@@ -2067,6 +2107,11 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = f"set {option} to your service's acceptance target and rerun"
     elif reason == "scoring_disabled":
         remedy = "configure an answer scorer or must_not_contain for each unscored request-pack case, then complete both passes; performance measurements remain available without answer scoring"
+    elif metrics.get("request_pack") and check.status == "inconclusive" and (
+            unscored := [r for r in records if request_outcome(r) == "ok" and r.score is None]) and all(
+            r.tool_call_reply for r in unscored):
+        remedy = ("add an answer check to each question the model answered with a tool call, or change the question so "
+                  "that it answers in text; Must not contain alone cannot check a tool call")
     elif metrics.get("request_pack") and check.status == "inconclusive" and (
             not metrics["request_pack"]["coverage_complete"] or not metrics["request_pack"]["all_cases_scored"]):
         remedy = ("finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; "
@@ -2203,7 +2248,7 @@ async def _stop_judging(evaluation, run):
         evaluation.add_done_callback(lambda task: None if task.cancelled() else task.exception())
     judged = {spec.fixture_id for spec in run.pack_specs if spec.scorer == "judge"}
     records = [record for record in run.records if record.fixture_id in judged
-               and not record.forbidden_matches and request_outcome(record) == "ok"]
+               and not record.forbidden_matches and not record.tool_call_reply and request_outcome(record) == "ok"]
     votes = [vote for record in records if record.judgement for vote in record.judgement.votes]
     stop_reason = states.JUDGING_STOP_CANCELLED
     states.check_judging_stop_reason(stop_reason)
@@ -2226,7 +2271,8 @@ def _base_manifest(config: RunConfig) -> dict:
     return {"config": config_values,
             "invocation": {"source": "python_api", "argv": None},
             "timing_measurement_version": TIMING_MEASUREMENT_VERSION,
-            "outcome_counting_version": states.OUTCOME_COUNTING_VERSION}
+            "outcome_counting_version": states.OUTCOME_COUNTING_VERSION,
+            "answer_scoring_version": states.ANSWER_SCORING_VERSION}
 
 
 def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: RunConfig) -> RunReport:

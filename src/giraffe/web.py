@@ -1272,7 +1272,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                                     "answer_reads", "answer_chunks", "answer_chars", "first_read_answer_chars",
                                     "first_read_output_tokens", "last_read_output_tokens", "read_output_tokens_source",
                                     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
-                                    "reasoning_tokens", "cached_prompt_tokens", "finish_reason",
+                                    "reasoning_tokens", "cached_prompt_tokens", "finish_reason", "tool_call_reply",
                                     "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
                                 if isinstance(record.get("prefill"), dict) and PrefillEvidence.request_is_eligible(
                                         status=record.get("status"), http_status=record.get("http_status"),
