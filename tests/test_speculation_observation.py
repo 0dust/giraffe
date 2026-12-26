@@ -144,6 +144,7 @@ async def test_measured_outcomes(command, snapshots, value, needles):
 
 BAD = 'vllm:spec_decode_num_drafts_total{engine="0"} nope\n'
 STALE = spec(0, 0, 0, start=1000)
+DUPLICATE = 'vllm:generation_tokens_total{engine="0"} 7\n'
 GPU = 'DCGM_FI_DEV_GPU_UTIL{gpu="0"} 5\n'
 ROUTER = 'vllm:current_qps{server="http://a"} 3\n'  # beside running requests, but no engine counters
 LEGACY = 'vllm:gpu_cache_usage_perc{engine="0"} 0.5\n'
@@ -163,6 +164,15 @@ ABSENT = "Metrics endpoint http://localhost:8000/metrics returned HTTP 404."
     ([scrape(0, ZERO), scrape(1, ZERO), failed("connection_failure", index=2), scrape(3, spec(9, 27, 9)),
       scrape(4, spec(9, 27, 9))], "insufficient_evidence", "changed outside them"),
     ([scrape(0, spec(9, 27, 9)), scrape(1, ZERO), scrape(2, ZERO)], "insufficient_evidence", "changed outside them"),
+    ([scrape(0, ZERO), scrape(1, ZERO), *(scrape(index, ZERO + engine_one(500, spec(9, 27, 9))) for index in (2, 3))],
+     "insufficient_evidence", "changed outside them"),
+    ([scrape(0, ZERO + engine_one(0, ZERO)), scrape(1, ZERO + engine_one(.5, ZERO), generated=.5)],
+     "insufficient_evidence", NO_GENERATION),
+    ([scrape(index, ZERO, generated=count) for index, count in enumerate((0, .5, 1))],
+     "insufficient_evidence", NO_GENERATION),
+    (scrapes("", "", generated=.5), "insufficient_evidence", "No fresh coherent"),
+    (scrapes("", "", generated=-5), "insufficient_evidence", "No fresh coherent"),
+    (scrapes(DUPLICATE, DUPLICATE), "insufficient_evidence", "No fresh coherent"),
     (scrapes(ZERO), "insufficient_evidence", "No fresh coherent"),
     (scrapes(BAD, BAD), "insufficient_evidence", "No fresh coherent"),
     (scrapes(STALE, STALE), "insufficient_evidence", ""),
@@ -186,6 +196,9 @@ async def test_evidence_that_cannot_answer_is_never_called_inactive(snapshots, s
 
 
 READABLE = launch("eagle3")
+SHORT = ["-sc", READABLE[4]]
+OTHER = ["-sc", launch("eagle3", 1)[4]]
+DOCKER = ["docker", "run", "vllm/vllm-openai", "--model", "m"]
 HUGE = 10**310
 QUOTED = "vllm serve m --speculative-config '{\"method\": \"ngram\", \"num_speculative_tokens\": 3}'"
 
@@ -204,6 +217,13 @@ QUOTED = "vllm serve m --speculative-config '{\"method\": \"ngram\", \"num_specu
     (REDACTED + READABLE[3:], {}, None, UNREADABLE),
     (READABLE + ["--speculative-config.num_speculative_tokens", "1"], {}, None, UNREADABLE),
     (READABLE + ["--speculative_config.num_speculative_tokens=1"], {}, None, UNREADABLE),
+    (READABLE + OTHER, {}, None, UNREADABLE),
+    (READABLE + ["--speculative", OTHER[1]], {}, None, UNREADABLE),
+    (READABLE[:3] + OTHER + READABLE[3:], {}, None, UNREADABLE),
+    (READABLE + ["=".join(OTHER)], {}, None, UNREADABLE),
+    (READABLE + ["-sc.num_speculative_tokens", "3"], {}, None, UNREADABLE),
+    (DOCKER + READABLE[3:] + OTHER, {}, None, UNREADABLE),
+    (READABLE[:3] + ["-sc", REDACTED[4]], {}, None, UNREADABLE),
     (launch("eagle3", HUGE), {}, None, UNREADABLE),
     (None, {"extension": {"requested_speculative_config": {"method": "eagle3", "num_speculative_tokens": HUGE}}},
      None, UNREADABLE),
@@ -212,6 +232,9 @@ QUOTED = "vllm serve m --speculative-config '{\"method\": \"ngram\", \"num_specu
     (launch("ngram") + ["--speculative-config.method", "eagle3"], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
     (launch("ngram") + ["--speculative_config.method=eagle3"], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
     (READABLE + READABLE[3:], {}, "No activity reported", "eagle3, 3 tokens"),
+    (READABLE[:3] + SHORT, {}, "No activity reported", "eagle3, 3 tokens"),
+    (READABLE[:3] + ["--enforce-eager"] + SHORT, {}, "No activity reported", "eagle3, 3 tokens"),
+    (READABLE + SHORT, {}, "No activity reported", "eagle3, 3 tokens"),
     (READABLE + ["--spec-model", "X"], {}, "No activity reported", "eagle3, 3 tokens"),
     (REDACTED, EXTENSION, "No activity reported", "eagle3, 3 tokens"),
     (None, EXTENSION, "No activity reported", "eagle3, 3 tokens"),
@@ -223,7 +246,7 @@ async def test_only_one_readable_request_is_compared(command, metadata, value, n
     result = saved(await saved_deployment(command, **metadata), scrapes("", ""))
     row = observed(result)
     assert row["value"] == value and needle in row["reason"]
-    assert "/models/draft" not in json.dumps(result.performance)
+    assert "/models/draft" not in json.dumps([result.performance, result.observations])
     if value is None:
         assert (row["state"], row["cause"]) == ("not_collected", "not_configured")
         assert RECORD_REQUEST in row["action"]
@@ -238,14 +261,29 @@ async def test_missing_activity_is_partial_when_a_scrape_failed():
         assert (row["value"], row["partial"]) == ("No activity reported", partial)
 
 
+@pytest.mark.parametrize("snapshots,samples,covered", [
+    ([scrape(0, ZERO), scrape(1, ZERO), scrape(2, ZERO, generated=False)], 1, "10 s covered"),
+    (scrapes(ZERO, ZERO, ZERO, generated=7), 2, "20 s covered"),
+])
+async def test_missing_generation_shows_the_coverage_of_the_generated_tokens(snapshots, samples, covered):
+    row = observed(saved(await saved_deployment(launch()), snapshots))
+    assert NO_GENERATION in row["reason"]
+    assert (row["sample_count"], row["eligible_count"], row["partial"]) == (samples, 2, samples < 2)
+    assert row["display_note"].startswith(f"{samples} / 2 telemetry intervals") and covered in row["display_note"]
+
+
 async def test_saved_drafts_without_generated_tokens_need_a_rerun():
     snapshots = scrapes(ZERO, ZERO)
     derived = telemetry.derive_server_metrics({"snapshots": snapshots})
     assert derived["spec_decode_drafts"]["details"].pop("generated_tokens") == 500
+    del derived["spec_decode_drafts"]["details"]["generation_coverage"]
     value = saved(await saved_deployment(launch()), snapshots)
     value.observations["targets"]["t"]["serving_telemetry"]["derived"] = derived
     refresh_performance(value, force=True)
-    assert observed(value)["value"] is None
+    row = observed(value)
+    assert row["value"] is None
+    assert (row["sample_count"], row["eligible_count"], row["partial"]) == (0, 1, True)
+    assert row["display_note"].startswith("0 / 1 telemetry intervals")
     assert NO_GENERATION in spoken(value)
 
 

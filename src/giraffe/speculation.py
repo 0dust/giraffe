@@ -1,7 +1,7 @@
 """Compare the speculative decoding requested at launch with what the server's metrics show."""
 
 from .launch_settings import SPECULATIVE_METHODS, requested_speculation
-from .telemetry import OPTIONAL_SPEC_DECODE, _families_truncated, derive_server_metrics
+from .telemetry import OPTIONAL_SPEC_DECODE, _families_truncated, _fresh_families, _whole_counters, derive_server_metrics
 
 SCOPE_NOTE = "Server-wide; attribution to the selected request window is not established."
 NOT_COMPARED = "Speculative decoding could not be compared with the launch request."
@@ -22,7 +22,7 @@ def _tokens(value):
 
 
 def _result(reason, *, value=None, cause=None, action=None, detail=None, state=None, samples=0, eligible=0,
-            unit="metrics scrapes", note=SCOPE_NOTE, partial=False, summary=True):
+            unit="metrics scrapes", note=SCOPE_NOTE, partial=False, coverage=None, summary=True):
     if value is not None:
         reason = f"{reason} {SHARED_TRAFFIC}"
     text = reason if value is not None else " ".join(
@@ -30,15 +30,20 @@ def _result(reason, *, value=None, cause=None, action=None, detail=None, state=N
     return {"value": value, "state": state or ("measured" if value is not None else "insufficient_evidence"),
             "cause": cause, "reason": reason, "action": action, "detail": detail,
             "sample_count": samples, "eligible_count": eligible, "sample_unit": unit,
-            "display_note": note, "partial": partial, "summary": text if summary else None}
+            "display_note": note, "partial": partial, "coverage": coverage, "summary": text if summary else None}
 
 
 def _drafts_changed(snapshots):
     """Whether any drafts series moved between fresh scrapes, including outside the usable intervals."""
     seen = {}
-    return any(seen.setdefault(str(sorted(sample.get("labels", {}).items())), sample.get("value")) != sample.get("value")
-               for snap in snapshots for sample in snap.get("samples", [])
-               if sample.get("family") == _DRAFTS and not sample.get("stale"))
+    for snap in snapshots:
+        fresh = {str(sorted(sample.get("labels", {}).items())): sample.get("value") for sample in snap.get("samples", [])
+                 if sample.get("family") == _DRAFTS and not sample.get("stale")}
+        # An engine that first appears after the others started from zero.
+        if seen and any(seen.get(labels, 0) != value for labels, value in fresh.items()):
+            return True
+        seen.update(fresh)
+    return False
 
 
 def _proposals(request, derived):
@@ -93,6 +98,10 @@ def observe_speculation(observation, derived=None):
                            action="Rerun with uninterrupted metrics collection and no server restart.", **intervals)
         generated = drafts["details"].get("generated_tokens")
         if not generated:
+            # This result rests on the token intervals. Derivations saved without their coverage prove none.
+            coverage = drafts["details"].get("generation_coverage") or {
+                "observed_intervals": 0, "excluded_intervals": drafts["eligible_count"], "partial_coverage": True}
+            intervals.update(samples=coverage["observed_intervals"], partial=coverage["partial_coverage"], coverage=coverage)
             return _result("No drafts were counted, but Giraffe has no usable record of the same engines generating tokens in "
                            "the same intervals, so it cannot tell whether speculation was idle.", cause="data_missing",
                            action="Rerun with traffic, uninterrupted metrics collection and no server restart.", **intervals)
@@ -111,9 +120,9 @@ def observe_speculation(observation, derived=None):
 
     # vLLM creates these counters at startup only when speculation is configured, so their absence beside the engine's
     # own token counter is evidence. A router can publish running requests without any engine counters.
-    readable = sum(snap.get("profile") == "vllm-v1" and any(
-        sample.get("family") == "generated_tokens" and not sample.get("stale") for sample in snap.get("samples", []))
-        for snap in snapshots)
+    tokens = ["generated_tokens"]
+    readable = sum(snap.get("profile") == "vllm-v1" and bool(_fresh_families(snap, tokens))
+                   and _whole_counters([snap], tokens) for snap in snapshots)
     if readable and not any(
             _families_truncated(snap, _FAMILIES) or _FAMILIES.intersection(snap.get("invalid_families", []))
             or any(sample.get("family") in _FAMILIES for sample in snap.get("samples", [])) for snap in snapshots):

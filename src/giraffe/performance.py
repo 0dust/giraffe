@@ -1046,7 +1046,7 @@ def _server_rows(report, target, window, observation, put, metrics):
     put("spec_decode_request", row["value"], "Speculative decoding, requested and observed",
         source="Recorded launch request and server-wide metrics", samples=row["sample_count"], eligible=row["eligible_count"],
         **{key: row[key] for key in ("state", "reason", "action", "cause", "detail", "sample_unit", "partial")},
-        display_note=row["display_note"] or _counter_coverage(derived["spec_decode_drafts"]["details"]),
+        display_note=row["display_note"] or _counter_coverage(row["coverage"] or derived["spec_decode_drafts"]["details"]),
         scope="server-wide", collection_window="telemetry sample interval; may extend beyond selected request window",
         details={"selected_window_attribution": "not established"})
     for key, row in derived.items():

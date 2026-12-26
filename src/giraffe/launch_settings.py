@@ -25,6 +25,7 @@ REDACTED_MODEL_WARNING = "The launch model operand is redacted; its equivalence 
 REDACTED_POSITIONAL_WARNING = "Additional launch arguments are redacted; their equivalence is unverified."
 TENSOR_PARALLEL_FLAG = "--tensor-parallel-size"
 _TENSOR_PARALLEL_ALIAS = "-tp"
+_SPECULATIVE_ALIAS = re.compile(r"^-sc(?=[.=]|$)")
 _OPTION_NAME = re.compile(r"--[a-zA-Z0-9][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9_-]*)*")
 BOOLEAN_FLAGS = {"--enable-prefix-caching", "--no-enable-prefix-caching", "--enforce-eager"}
 SPECULATIVE_METHODS = {"eagle", "eagle3", "ngram", "mtp", "draft_model"}
@@ -34,6 +35,7 @@ def launch_option_name(name, *, vllm):
     """Return a safe option name, allowing vLLM's documented nested JSON keys."""
     if vllm and name == _TENSOR_PARALLEL_ALIAS:
         return TENSOR_PARALLEL_FLAG
+    name = _SPECULATIVE_ALIAS.sub("--speculative-config", name)
     option = name.removesuffix("+") if vllm and "." in name else name
     if len(name) <= MAX_SANITIZE_KEY_CHARS and _OPTION_NAME.fullmatch(option):
         return name
@@ -42,7 +44,7 @@ def launch_option_name(name, *, vllm):
 
 def looks_like_launch_option(token, *, vllm):
     # Keep malformed option-like arguments separate so they cannot become another flag's value.
-    return token.lstrip().startswith("--") or (
+    return token.lstrip().startswith("--") or bool(_SPECULATIVE_ALIAS.match(token)) or (
         vllm and (token == _TENSOR_PARALLEL_ALIAS or token.startswith(_TENSOR_PARALLEL_ALIAS + "=")))
 
 
@@ -238,10 +240,11 @@ def requested_speculation(deployment):
         for arg in args if isinstance(args, list) else []:
             name, _, value = str(arg).partition("=")
             name = name.replace("_", "-")
-            if name.startswith(("--speculative-", "--spec-")):
+            # "--specu" also covers the shortened forms of --speculative-config that vLLM's parser accepts.
+            if name.startswith(("--specu", "--spec-")):
                 recorded = True
                 # vLLM rejects a --spec-* option that repeats a config key, so only these can override the config.
-                if name.startswith("--speculative-"):
+                if name.startswith("--specu"):
                     launched.append(read(value) if name == "--speculative-config" else None)
     # One unreadable option may override the readable ones, so only the declared request can settle the command.
     readable = [value for value in declared + ([] if None in launched else launched) if value]
