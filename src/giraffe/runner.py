@@ -1838,9 +1838,11 @@ def _output_budget_guidance(config, records, check_id):
         # They also count requests sent by the checks below, which use that check's own cap.
         # config already carries this check's cap, so read the sender's cap from its requests.
         own_checks = ("correctness", "json", "generation")
-        own = [r for r in capped if r.workload.get("request_source") != "custom_fixtures"]
+        # A good answer that ended at its cap did not cause this result.
+        unanswered = [r for r in capped if _reasoning_budget(r)] or [r for r in capped if r.score is None]
+        own = [r for r in unanswered if r.workload.get("request_source") != "custom_fixtures"]
         if own and all(r.workload.get("request_source") != "request_pack"
-                       and any(name in r.check_ids for name in own_checks) for r in capped):
+                       and any(name in r.check_ids for name in own_checks) for r in unanswered):
             owner = next(name for name in own_checks if any(name in r.check_ids for r in own))
             value = max(r.requested_max_tokens for r in own if owner in r.check_ids)
     options = config.test_options.get(owner)

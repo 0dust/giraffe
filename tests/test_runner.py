@@ -540,6 +540,32 @@ def test_each_check_names_its_own_cap_when_every_request_is_exhausted(client, mo
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("exhausted,answered,field,allowance", [
+    ("generation", "correctness", SUITE_CAP, 128),
+    ("json", "correctness", SUITE_CAP, 128),
+    ("correctness", "generation", "test_options.correctness.max_output_tokens", 16),
+])
+def test_good_answers_that_end_at_their_cap_do_not_choose_the_remedy(client, monkeypatch, exhausted, answered,
+                                                                    field, allowance):
+    async def scenario():
+        exhaust_reasoning(client, monkeypatch, lambda spec: exhausted in spec.check_ids)
+        reply = client.execute
+
+        async def ends_at_cap(self, spec, **kwargs):
+            record = await reply(self, spec, **kwargs)
+            return record.model_copy(update={"finish_reason": "length"}) if answered in spec.check_ids else record
+
+        monkeypatch.setattr(client, "execute", ends_at_cap)
+        report = await runner.run_suite(config(
+            checks=["serving", exhausted, answered], max_output_tokens=128,
+            test_options={"correctness": {"max_output_tokens": 16}}))
+        assert any(record.finish_reason == "length" and record.valid and answered in record.check_ids
+                   for record in report.requests)
+        assert f"raise {field} above {allowance} " in check(report, "serving").summary
+
+    run_virtual(monkeypatch, scenario())
+
+
 def capped_record(source, cap, **workload):
     return RequestRecord(id=uuid.uuid4().hex, target="service", fixture_id="answer", scenario="correctness",
                          check_ids=["serving", "correctness"], started_at="now", status="completed",
