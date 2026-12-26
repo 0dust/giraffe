@@ -186,6 +186,12 @@ and four requests per worker. Workers replace completed requests. Throughput
 is the number of valid completions divided by the combined time from first
 dispatch through last completion in each window, including drain.
 
+A partially filled final batch can lower measured throughput even when the
+server is stable. Giraffe adds the fewest whole workload cycles needed to
+keep that loss within 5% for any fixed number of equal-speed workers up to
+the requested concurrency. Higher levels can therefore require more requests.
+Variable service times can still affect the estimate.
+
 A candidate must reach 95% of the highest measured throughput, after a gain
 of at least 25% on a measured doubling. Two higher levels must stay in that
 band and the highest must reach at least 1.5 times the candidate concurrency.

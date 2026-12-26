@@ -1,7 +1,5 @@
 """Adaptive throughput discovery from repeated, closed-loop request groups."""
 
-from math import lcm
-
 from . import reason_codes as rc, states
 from .fixtures import short_fixtures
 from .knee_search import choose
@@ -35,11 +33,12 @@ def window_size(config, level, width):
     # Every window contains the same mix, with enough work for repeated refills.
     minimum = max(config.limits.min_samples, 4 * level)
     count = (minimum + width - 1) // width * width
-    # Avoid a thin last wave skewing the drain, without multiplying the
-    # request count for large, relatively prime corpora and worker pools.
-    cycle = lcm(width, level)
-    balanced = (minimum + cycle - 1) // cycle * cycle
-    return balanced if balanced <= 2 * count else count
+    # With k equal-time service slots, the last batch wastes (-count % k)
+    # slots. Keep count / (count + waste) >= 95% for every possible k.
+    # At 19 * (level - 1) requests even the worst remainder fits.
+    while any(19 * (-count % k) > count for k in range(level, 1, -1)):
+        count += width
+    return count
 
 
 def _window(records):

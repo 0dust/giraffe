@@ -3729,6 +3729,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         covered.difference_update(row["check"] for row in rows
                                   if row["check"] in SHARED_BASELINE_EXCLUDED_WORKLOADS
                                   and row["status"] == "inconclusive")
+        if "knee" in selected_checks:
+            selected_checks.remove("knee")
+            _comparison_reason(target_reasons, target_details,
+                               "Knee discovery is excluded from baseline comparisons because "
+                               "adaptive runs can measure different concurrency levels.",
+                               "knee_unsupported")
         missing_checks = sorted(selected_checks - covered)
         load_failures = [row for row in (load_tests or {}).get("points", []) if row["status"] == "fail"]
         point_count = sum(row["status"] in {"pass", "fail"}

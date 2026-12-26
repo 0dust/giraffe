@@ -3,10 +3,12 @@
 import asyncio
 import json
 from collections import Counter
+from math import ceil
 
 import pytest
 
-from giraffe import runner, states
+from giraffe import clock, runner, states
+from giraffe.knee import window_size
 from giraffe.models import RunConfig
 from tests.reasons import assert_reasons
 from tests.test_runner import FakeClient, check, load_config
@@ -20,8 +22,9 @@ def configured(**options):
     return RunConfig(**({"targets": [TARGET], "checks": ["knee"], "limits": {"min_samples": 4}} | options))
 
 
-def simulate(monkeypatch, config, *, behavior="plateau"):
+def simulate(monkeypatch, config, *, behavior="plateau", capacity=None):
     stop = asyncio.Event()
+    workers = asyncio.Semaphore(capacity) if capacity else None
     sent, updates = [], []
 
     class SimulatedClient(FakeClient):
@@ -33,6 +36,13 @@ def simulate(monkeypatch, config, *, behavior="plateau"):
             sent.append(spec)
             if spec.scenario != "knee":
                 return await super().execute(spec, **kwargs)
+            if workers:
+                type(self).delay = .125
+                start = clock.monotonic()
+                async with workers:
+                    record = await super().execute(spec, **kwargs)
+                record.elapsed_ms = (clock.monotonic() - start) * 1000
+                return record
             level = spec.workload["concurrency"]
             # 8 completions/s per worker, limited to 32 completions/s in aggregate.
             type(self).delay = .125 * max(1, level / 4)
@@ -83,17 +93,45 @@ def test_discovers_measured_plateau_and_reports_actual_progress(monkeypatch):
         level = point["concurrency"]
         assert point["complete"] and point["errors"] == 0
         assert point["peak_concurrency"] == level
-        assert point["average_concurrency"] == pytest.approx(level)
-        assert point["throughput_rps"] == pytest.approx(8 * min(level, 4))
+        count = point["sent"] // 2
+        waves = ceil(count / level)
+        assert point["average_concurrency"] == pytest.approx(count / waves)
+        assert point["throughput_rps"] == pytest.approx(count / (waves * .125 * max(1, level / 4)))
         assert point["p95_ms"] == pytest.approx(125 * max(1, level / 4))
-        assert point["completed"] == point["sent"] == 8 * level
+        assert point["completed"] == point["sent"] == 2 * count >= 8 * level
         assert point["seconds"] == pytest.approx(point["completed"] / point["throughput_rps"])
         fixtures = Counter((s.workload["window"], s.fixture_id) for s in sent if s.workload["concurrency"] == level)
-        assert len(fixtures) == 4 and set(fixtures.values()) == {2 * level}
+        assert len(fixtures) == 4 and set(fixtures.values()) == {count // 2}
     assert updates[-1]["measurements"] == len(points)
     assert updates[-1]["concurrency"] == levels[-1]
     assert updates[-1]["target"] == TARGET["name"]
     assert updates[-1]["throughput_rps"] == pytest.approx(points[-1]["throughput_rps"])
+
+
+@pytest.mark.parametrize(("capacity", "minimum"), [(3, 5), (5, 5), (5, 40), (5, 100), (7, 5)])
+def test_partial_final_service_batch_does_not_move_the_knee(monkeypatch, capacity, minimum):
+    report, _, _, _ = simulate(monkeypatch, configured(limits={"min_samples": minimum}), capacity=capacity)
+    result = check(report, "knee")
+    assert result.status == "pass", result.summary
+    assert result.metrics["knee"] == capacity
+    for point in result.metrics["points"]:
+        slots = min(capacity, point["concurrency"])
+        count = point["completed"] // 2
+        assert point["throughput_rps"] == pytest.approx(count / (.125 * ceil(count / slots)))
+        assert point["throughput_rps"] >= .95 * 8 * slots
+        if point["concurrency"] == capacity:
+            assert point["p95_ms"] == pytest.approx(125)
+
+
+@pytest.mark.parametrize(("level", "width"), [(4, 2), (8, 3), (16, 37), (64, 7), (512, 1)])
+def test_smallest_whole_fixture_window_with_bounded_drain(level, width):
+    config = configured()
+    count = window_size(config, level, width)
+    assert count % width == 0 and count >= 4 * level
+    slots = range(1, level + 1)
+    assert all(count >= .95 * (ceil(count / k) * k) for k in slots)
+    previous = count - width
+    assert previous < 4 * level or any(previous < .95 * (ceil(previous / k) * k) for k in slots)
 
 
 @pytest.mark.parametrize("behavior", ["failure", "noisy", "timeout"])
@@ -219,5 +257,20 @@ def test_baseline_does_not_pool_different_concurrency_levels(monkeypatch):
     baseline = report.model_copy(deep=True, update={"run_id": "previous"})
     compared = check(compare_baseline(report, baseline), "baseline")
     assert compared.status == "inconclusive"
-    assert_reasons(compared, "baseline_nothing_comparable", missing_checks=["knee"],
-                   sentence="Nothing comparable")
+    assert_reasons(compared, "baseline_nothing_comparable", missing_checks=[],
+                   reason_codes=["knee_unsupported"], sentence="Knee discovery is excluded")
+    assert "samples per metric" not in compared.summary
+
+
+def test_excluding_knee_preserves_other_baseline_regressions(monkeypatch):
+    from giraffe.reporting import compare_baseline
+
+    report, _, _, _ = simulate(monkeypatch, configured(checks=["serving", "knee"], concurrency=1))
+    baseline = report.model_copy(deep=True, update={"run_id": "previous"})
+    for request in report.requests:
+        if "serving" in request.check_ids:
+            request.status, request.valid, request.http_status = "failed", False, 500
+    compared = check(compare_baseline(report, baseline), "baseline")
+    assert compared.status == "fail" and compared.metrics["regressions"] > 0
+    assert_reasons(compared, "baseline_regression", uncompared_reason_codes=["knee_unsupported"],
+                   sentence="Knee discovery is excluded")

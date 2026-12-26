@@ -208,6 +208,7 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `user_slots_differs` | `not_comparable` | Changed available slots constrained scheduled offers. |
 | `load_work_excluded` | `not_comparable` | Load work cannot be compared. |
 | `scale_down_unsupported` | `not_comparable` | Separate scale-down events cannot be compared. |
+| `knee_unsupported` | `not_comparable` | Knee discovery can measure different concurrency levels in each run. |
 | `user_fairness_differs` | `not_comparable` | Per-user fairness work or overlap differs or lacks evidence. |
 
 ### Load acceptance changes
