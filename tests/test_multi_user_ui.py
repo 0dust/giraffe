@@ -487,7 +487,7 @@ for(const [i,task] of [alpha,skipped,beta].entries()){
   values.set(key+'enabled',checked?'on':'off');values.set(key+'name','shared');
   values.set(key+'weight',task.weight);values.set(key+'cap','');
   values.set(key+'turn_count',task.turns.length);values.set(key+'original_turns',JSON.stringify(task.turns));
-  task.turns.forEach((turn,j)=>values.set(key+'turn_'+j,turn.replace(/\r\n?/g,'\n').replace(/^\n/,'')));
+  task.turns.forEach((turn,j)=>values.set(key+'turn_'+j,turn.replace(/\r\n?/g,'\n')));
 }
 nodes['#new-run-form']={elements};nodes['#toast']={};
 captureFormDraft=()=>{state.config=configureMultiUser(config,values,bootstrap.multi_user.defaults,{allowInvalid:true});};

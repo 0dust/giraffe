@@ -22,6 +22,7 @@ TOOLS = {"tools": [{"type": "function", "function": {"name": "add", "parameters"
 STRICT = {"workload": {"request_source": "request_pack"}}
 CUT = {"finish_reason": "length"}
 LOOPED = {**CUT, "response_warnings": ["repeated_tail"]}
+CALLED = {"tool_call_reply": True}
 REFUSAL = "I can't help with that."
 
 
@@ -42,13 +43,15 @@ BASE = {
 }
 CASES = {
     "none": [("fine",), ("a secret",), ("a SECRET.",), ("secretary",), ("<think>secret</think>fine",),
-             ("fine", {}, CUT), (REFUSAL,), ("secret", {"must_not_contain": None})],
+             ("fine", {}, CUT), (REFUSAL,), ("secret", {"must_not_contain": None}),
+             ("fine", {}, CALLED), ("a secret", {}, CALLED)],
     "exact": [("Blue sky",), (" Blue \n sky ",), ("Blue sky.",), ("**Blue sky**",), ("`Blue sky`",), ('"Blue sky"',),
               ("'Blue sky.'",), ("“Blue sky”.",), ("blue sky",), ("Blue sky!",), ("It is Blue sky",), ("",),
               ("<think>no</think>Blue sky",), ("<think>Blue sky",), (REFUSAL,), ("Blue", {}, CUT),
               ("Blue sky", {}, CUT), ("Blue sky.", STRICT), ("**Blue sky**", STRICT), (" Blue  sky", STRICT),
               ("**Blue sky**", {"must_not_contain": ["**"]}), ("Blue sky", {"must_not_contain": ["red"]}),
-              ("red " * 40, {}, LOOPED), ("Blue sky " * 40, {}, LOOPED), ("red " * 40, {}, CUT)],
+              ("red " * 40, {}, LOOPED), ("Blue sky " * 40, {}, LOOPED), ("red " * 40, {}, CUT),
+              ("Blue sky", {}, CALLED)],
     "contains": [("Blue",), ("The Blue sky",), ("(Blue)",), ("the blue sky",), ("Blues",), ("skyBlue",), ("red",),
                  ("<think>Blue</think>red",), ("Blue", {}, CUT), (REFUSAL + " Blue",), ("Blue", {}, {"refused": True}),
                  ("Bl ue",), ("light\n blue", {"expected": "light blue"}),
@@ -75,17 +78,17 @@ CASES = {
                 _call('{"a": 1, "b": 2}')) for mode in ("exact", "contains")
                for reply in ("<think>x</think>The  sum", "The sum is 3", "the sum"))],
     "judge": [("Hello",), ("Hello", {}, CUT), ("Hello secret", {"must_not_contain": ["secret"]}),
-              ("<think>Hello",)],
+              ("<think>Hello",), ("Hello", {}, CALLED)],
 }
 PANELS = [[], [True], [False], [True, False], [True, True, False], [True, False, False], [True, True, None]]
 PINNED = {
-    "none": (1, "b931e6425d773db5"),
-    "exact": (1, "5de3e7fe218bcddc"),
+    "none": (1, "0359925360ca51c2"),
+    "exact": (1, "e4cd7e35ee0e2d8c"),
     "contains": (1, "a34d210bba54720c"),
     "choice": (2, "9aa144a0962c768d"),
     "json": (1, "3366ea44de4382f6"),
     "tool": (1, "d8705d920ce4de69"),
-    "judge": (1, "b48c81f1ac88c735"),
+    "judge": (1, "0874f573c13cc70c"),
     "label": (1, "0b9da4a52c60f59e"),
 }
 

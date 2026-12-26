@@ -72,7 +72,7 @@ def _bounded(facts):
             "judge_errors": sorted({_judge_error_category(error) for error in errors if isinstance(error, str)}),
             "judge_votes": max(0, min(votes, 8)) if isinstance(votes, int) else 0,
             "score_message_code": facts.get("score_message_code") if facts.get("score_message_code") in
-                                  SCORE_CODES | {"pending", "invalid_request", "tied", "incomplete", "refused"} else None,
+                                  SCORE_CODES | {"pending", "invalid_request", "tied", "incomplete", "refused", "tool_call"} else None,
             "evaluation_error": facts.get("evaluation_error") if facts.get("evaluation_error") in
                                 {"schema_recursion", "tool_evaluation_budget"} else None}
 
@@ -92,7 +92,8 @@ def scoring_facts(record) -> dict:
             "judge_errors": sorted({_judge_error_category(vote.error_category)
                                     for vote in judgement.votes if vote.status == "error"}) if judgement else [],
             "judge_votes": len(judgement.votes) if judgement else 0,
-            "score_message_code": record.score_code if record.score_code in SCORE_CODES else _score_message_code(record.score_message),
+            "score_message_code": "tool_call" if record.tool_call_reply else record.score_code if record.score_code in SCORE_CODES
+                                  else _score_message_code(record.score_message),
             "evaluation_error": record.evaluation_error if record.evaluation_error in
                                 {"schema_recursion", "tool_evaluation_budget"} else None}
 
@@ -109,7 +110,7 @@ def _cause(record, facts, config):
     if (scorer is None or (scorer == "none" and not facts["forbidden"])
             or (not facts["expected"] and scorer in {"exact", "contains", "choice", "judge", "label"})):
         return "no_expected", None
-    if message in SCORE_CODES:
+    if message in SCORE_CODES or message == "tool_call":
         return message, None
     if scorer == "judge":
         # An absent config in older/synthetic reports cannot negate recorded votes.
@@ -180,6 +181,8 @@ def scoring_gap(f, check):
                       "Raise Output cap (--max-output-tokens) and rerun."),
         "reasoning_only": ("data_missing", f"{n} replies contain only reasoning and no final answer, so they could not be scored.",
                            "Raise Output cap (--max-output-tokens) so the model can finish reasoning and answer."),
+        "tool_call": ("not_applicable", f"{n} replies were tool calls, and Must not contain alone cannot check them, so they were not scored.",
+                      "Add an answer check to the question, or change it so that the model answers in text."),
         "repeated_text": ("data_missing", f"{n} replies repeated text until the output limit, so they could not be scored.",
                           "Check the chat template, stop sequences and sampling settings (for example repetition_penalty in request_options), then rerun."),
         "evaluation_error": ("data_missing", f"{n} replies were not scored because the scorer hit its evaluation limit ({category}); this is not a wrong answer.",

@@ -114,6 +114,8 @@ async def judge_records(
     for record in records:
         if record.fixture_id not in by_id or not record.valid or record.status != "completed":
             continue
+        if record.tool_call_reply:
+            continue  # There is no final answer for a judge to grade.
         if record.forbidden_matches:
             continue  # must_not_contain already failed the answer; a judge cannot change that.
         answer, stripped, _ = final_answer(record.output)

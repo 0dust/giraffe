@@ -280,7 +280,7 @@ main > *:not(.hero-coat) { position: relative; z-index: 1; }
 .notice strong { color: var(--text); font-weight: 600; }
 .notice a { color: var(--accent); }
 .notice.warning { color: color-mix(in oklab, var(--blocked) 80%, var(--text)); background: color-mix(in oklab, var(--blocked) 7%, var(--surface)); border-color: color-mix(in oklab, var(--blocked) 25%, transparent); }
-.notice.error, .error-message { color: color-mix(in oklab, var(--fail) 85%, var(--text)); background: color-mix(in oklab, var(--fail) 7%, var(--surface)); border: 1px solid color-mix(in oklab, var(--fail) 28%, transparent); border-radius: var(--r); padding: 12px 14px; font-size: 13px; white-space: pre-line; }
+.notice.error, .error-message { color: color-mix(in oklab, var(--fail) 85%, var(--text)); background: color-mix(in oklab, var(--fail) 7%, var(--surface)); border: 1px solid color-mix(in oklab, var(--fail) 28%, transparent); border-radius: var(--r); padding: 12px 14px; font-size: 13px; white-space: pre-line; overflow-wrap: anywhere; }
 .notice + .notice { margin-top: 10px; }
 .server-errors, .server-error-detail, .setup-connection-status.error { overflow-wrap: anywhere; }
 .pill { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line-2); font: 500 11.5px var(--mono); color: var(--text-2); }
@@ -356,10 +356,10 @@ details > summary::-webkit-details-marker { display: none; }
 .timeout-warning-more > summary, .setup-disclosure > summary, .check-advanced > summary, .configuration-tools > summary, .check-observations > summary, .comparison-support > summary, .request-timing > summary, .request-reasoning > summary, .request-planning > summary, .workload-breakdown > summary, .checks-not-run > summary, .baseline-identifier > summary, .judge-configuration > summary, .judge-limits > summary, .dataset-advanced > summary, .example-advanced > summary, .pack-preview-details > summary, details.judge-disclosure > summary, .checks-disclosure > summary, #dataset-dialog details > summary, .request-comparison details > summary, .shared-run-settings details > summary {
   display: flex; align-items: center; gap: 8px; min-height: 34px; font-size: 13px; font-weight: 500; color: var(--text-2);
 }
-:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure) > summary::before {
+:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure, .example-tools, .stack-message) > summary::before {
   content: ''; width: 7px; height: 7px; border-right: 1.6px solid currentColor; border-bottom: 1.6px solid currentColor; transform: rotate(-45deg); transition: transform .2s var(--ease); margin: 0 3px 0 1px; flex-shrink: 0; opacity: .7;
 }
-:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure)[open] > summary::before { transform: rotate(45deg) translate(-2px,-1px); }
+:is(.timeout-warning-more, .setup-disclosure, .check-advanced, .configuration-tools, .check-observations, .comparison-support, .request-timing, .request-reasoning, .request-planning, .workload-breakdown, .checks-not-run, .baseline-identifier, .judge-configuration, .judge-limits, .dataset-advanced, .example-advanced, .pack-preview-details, .judge-disclosure, .checks-disclosure, .example-tools, .stack-message)[open] > summary::before { transform: rotate(45deg) translate(-2px,-1px); }
 details > summary:hover { color: var(--text); }
 .details-content { padding: 6px 0 4px 20px; display: grid; gap: 12px; }
 
@@ -725,6 +725,12 @@ main:has(.new-run-layout.connecting) .setup-lede { font-size: 16px; margin-top: 
 .evaluator-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 12px; border-radius: var(--r); background: var(--surface-2); }
 .message-controls, .message-options { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .example-message { display: grid; gap: 8px; padding: 12px; border-radius: var(--r); background: var(--surface-2); border: 1px solid var(--line); }
+.stack-message[open], .stack-message-body, .tool-calls, .tool-call, .example-tools-body { display: grid; gap: 8px; }
+.stack-message > summary.stack-row { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 12.5px; color: var(--text-2); overflow-wrap: anywhere; }
+.stack-message > summary.stack-row:hover, .example-tools > summary:hover { color: var(--text); }
+.tool-call { padding-left: 12px; border-left: 2px solid var(--line); }
+.example-tools { margin-top: 8px; }
+.example-tools > summary { display: flex; align-items: center; gap: 8px; min-height: 34px; font-size: 13px; font-weight: 500; color: var(--text-2); cursor: pointer; overflow-wrap: anywhere; }
 .builtin-example { font-size: 12.5px; color: var(--text-2); }
 .trial-retention { display: flex; gap: 10px; align-items: center; margin-top: 14px; }
 .request-probe { color: var(--unknown) !important; }
@@ -1317,6 +1323,7 @@ details.connection-row > .row-control .form-field > .field-label { display: flex
 .request-comparison h3:first-child { margin-top: 0 !important; }
 .request-comparison h3 .hint { font: 400 12px var(--font); letter-spacing: 0; text-transform: none; margin-left: 6px; }
 .request-comparison h4 { font: 600 12px var(--font); color: var(--text-3); margin: 0; text-transform: capitalize; }
+.request-comparison h4.input-message { text-transform: none; }
 .request-comparison .body-output { background: var(--surface); }
 .request-comparison > section > p { color: var(--text); font-size: 14px; }
 #request-dialog .statline { padding: 12px 14px; border-radius: var(--r); background: var(--bg-elev); border: 1px solid var(--line); }
@@ -1801,6 +1808,7 @@ main > #report-results { padding-top:20px; }
 .answer-difference { display:grid; grid-template-columns:1fr 1fr; gap:12px; min-width:0; }
 .answer-difference > span { min-width:0; overflow-wrap:anywhere; }
 .answer-difference strong { color:var(--text-2); font-weight:500; }
+.answer-difference .tool-call-reply { display:block; }
 .answer-difference > .answer-diff-summary { grid-column:1 / -1; color:var(--text-2); }
 .answer-diff-text { font-family:var(--mono); font-size:11.5px; }
 .answer-diff-mark { position:relative; color:var(--text); background:color-mix(in oklab, var(--fail) 22%, transparent); text-decoration:underline 2px color-mix(in oklab, var(--fail) 70%, transparent); text-underline-offset:2px; border-radius:3px; padding:0 1px; box-decoration-break:clone; -webkit-box-decoration-break:clone; }

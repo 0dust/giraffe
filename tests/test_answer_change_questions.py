@@ -258,6 +258,39 @@ def test_schema_property_order_is_part_of_the_task(tmp_path, monkeypatch, envelo
     assert attempts(changes) == (0, 0, 2, 0) and reasons(changes) == {"task_compatibility_unknown": (2, 2)}
 
 
+def test_saved_tool_history_and_offered_tools_are_part_of_the_question(tmp_path, monkeypatch):
+    """A tool call in place of the answer is a wrong answer to the same question."""
+    called = {"id": "call_2", "type": "function", "function": {"name": "get_order", "arguments": "{}"}}
+    calls_again = False
+
+    def respond(request):
+        if not calls_again:
+            return response("refunded")
+        return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [called]},
+                                                      "finish_reason": "tool_calls"}]})
+
+    def run(label, result="refunded", description="Look up an order"):
+        config = RunConfig(
+            targets=[{"name": "local", "url": "http://target", "model": "candidate"}], checks=["correctness"],
+            request_source="request_pack", concurrency=1, stream=False, max_memory_mb=0, retention="none",
+            request_pack={"version": 1, "cases": [{
+                "fixture_id": "refund", "scorer": "exact", "expected": "refunded",
+                "tools": [{"type": "function", "function": {"name": "get_order", "description": description}}],
+                "messages": [{"role": "user", "content": "Where is my refund?"},
+                             {"role": "assistant", "content": None, "tool_calls": [called | {"id": "call_1"}]},
+                             {"role": "tool", "tool_call_id": "call_1", "content": result}]}]})
+        return reloaded(run_virtual(monkeypatch, run_suite(config)), tmp_path / label)
+
+    transport(monkeypatch, respond)
+    baseline = run("baseline")
+    assert reasons(changes_between(run("other-result", result="pending"), baseline)) == {"question_changed": (2, 2)}
+    assert reasons(changes_between(run("other-tools", description="Find an order"), baseline)) == {
+        "task_compatibility_unknown": (2, 2)}
+    calls_again = True
+    changes = changes_between(run("calls-again"), baseline)
+    assert questions(changes) == (1, 0, 0, 0, 0) and attempts(changes) == (2, 0, 0, 0) and unmatched(changes) == (0, 0)
+
+
 @pytest.mark.asyncio
 @pytest.mark.realtime(reason="checks the options that reach a loopback endpoint")
 async def test_a_fixture_option_outranks_a_changed_run_option(tmp_path):
