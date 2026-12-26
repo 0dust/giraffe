@@ -48,6 +48,8 @@ def test_summary_counts_requests_across_the_run_without_listing_every_reply():
     text = " ".join(render_summary(value)[0].split())
     assert "Response warnings · 50 requests" in text
     assert "repeated text" in text and "excessive whitespace" in text
+    assert "A reply that repeated text until the output cap can count as a wrong answer." in text
+    assert "do not affect scores" not in text
     assert "response_warnings" in text
     assert "warning-id-" not in text
 
@@ -84,6 +86,7 @@ def test_summary_names_only_observed_warning(tmp_path):
         assert "Response warnings · 1 request" in text
         assert "The reply ended with excessive whitespace." in text
         assert "repeated text" not in text
+        assert "These warnings do not affect scores." in text
 
 
 def test_legacy_report_without_warning_evidence_makes_no_claim():

@@ -15,11 +15,13 @@ Semantic scoring uses the final answer after stripping closed inline `think`,
 `thinking`, or `reasoning` blocks anywhere in the output (case-insensitive), including outputs that start
 inside reasoning opened by the chat template and end at a closing tag. Request evidence records
 `reasoning_stripped`; raw outputs follow retention settings. Reasoning without a
-final answer is unscored. With `finish_reason: length`, exact output is unscored only if it is a strict
-normalized prefix of the expected answer; already-wrong answers fail. Incomplete
-JSON is unscored, but a complete wrong value or schema violation fails. All
-`contains` outputs with `finish_reason: length` are unscored, even when the expected
-text is present. AI judges skip all truncated and reasoning-only outputs.
+final answer is unscored. With `finish_reason: length`, an exact answer that matches
+still passes. Other `exact` outputs and all `contains` outputs are unscored, even when the
+expected text is present, because the final answer may be unfinished. The exception is
+an `exact` or `contains` output that ends in [repeated text](running.md#response-warnings):
+it fails when it neither includes the expected text nor is the start of it.
+Incomplete JSON is unscored, but a complete wrong value or schema violation fails.
+AI judges skip all truncated and reasoning-only outputs.
 These missing scores leave coverage inconclusive rather than count as wrong answers.
 
 Contains scoring normalizes whitespace and requires alphanumeric boundaries at
