@@ -59,7 +59,6 @@ _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
-SERVER_REJECTED = "Server rejected the request"
 # Statuses that keep their own meaning (auth, rate limit, unavailable) rather than a rejection.
 _NOT_REJECTIONS = frozenset({401, 403, 408, 429, 502, 503, 504})
 _SERVER_MESSAGE_SCAN_CHARS = 8192
@@ -1618,7 +1617,7 @@ class LLMClient:
                                 raise _ProtocolError(rc.CONTEXT_LENGTH_REJECTED, f"HTTP {response.status_code}: context length rejection")
                         if (spec.workload.get("request_source") == "request_pack"
                                 and response.status_code not in _NOT_REJECTIONS):
-                            raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"{SERVER_REJECTED}: HTTP {response.status_code}")
+                            raise _ProtocolError(rc.SERVER_REJECTED, f"Server rejected the request: HTTP {response.status_code}")
                         raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
                     if stream:
                         if "application/json" in response.headers.get("content-type", ""):

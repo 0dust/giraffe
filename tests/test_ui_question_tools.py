@@ -207,7 +207,7 @@ const unscored={...scored,id:'unscored',score:null,score_message:'No semantic sc
 // The backend's decision, not the answer text, marks a tool-call reply.
 assert(!toolCallReply({...scored,tool_call_reply:undefined}),'The label text alone is not the decision');
 assert(toolCallReply({...unscored,output:undefined}));
-const rejected={id:'rejected',target:'local',check_ids:['correctness'],status:'failed',valid:false,score:null,elapsed_ms:4,output_chars:0,error:'Server rejected the request: HTTP 500',server_message:'tools param requires --jinja flag'};
+const rejected={id:'rejected',target:'local',check_ids:['correctness'],status:'failed',valid:false,score:null,elapsed_ms:4,output_chars:0,error:'Server rejected the request: HTTP 500',error_code:'server_rejected',server_message:'tools param requires --jinja flag'};
 const value=report([check('correctness','fail',{evidence_ids:['scored','unscored','rejected'],metrics:{correct:0,scored:1,request_pack:{cases:[{case_id:'refund',quiet:{status:'fail',correct:0,scored:1,valid:1,errors:2},loaded:{status:'fail',attempted:3,completed:1,correct:0,scored:1,errors:1}},{case_id:'plain',quiet:{status:'pass',correct:1,scored:1,valid:1,errors:0}}]}}})],{overall:'fail',requests:[scored,unscored,rejected]});
 detail(value);
 const difference=requestAnswerDifference(scored);

@@ -199,7 +199,7 @@ def test_server_rejection_names_the_server_reason(monkeypatch, status):
         return httpx.Response(status, json={"error": {"message": "tools param  requires\n--jinja flag"}})
 
     record, _, spec = execute(monkeypatch, rejection)
-    assert record.error == f"Server rejected the request: HTTP {status}"
+    assert record.error == f"Server rejected the request: HTTP {status}" and record.error_code == "server_rejected"
     assert record.server_message == "tools param requires --jinja flag"
     from giraffe.request_outcome import request_outcome
     assert request_outcome(record) == "failed" and score_response(spec, record).score is None
@@ -214,10 +214,10 @@ def test_server_rejection_keeps_the_server_text_apart(monkeypatch, body, expecte
     assert record.error == "Server rejected the request: HTTP 422" and record.server_message == expected
 
 
-@pytest.mark.parametrize("status", [401, 429, 503])
+@pytest.mark.parametrize("status", [401, 403, 408, 429, 502, 503, 504])
 def test_auth_rate_limit_and_unavailable_keep_their_labels(monkeypatch, status):
     record, _, _ = execute(monkeypatch, lambda payload: httpx.Response(status, json={"error": {"message": "no"}}))
-    assert record.error == f"HTTP {status}"
+    assert record.error == f"HTTP {status}" and record.error_code == "http_error_status"
 
 
 def test_rejection_outside_saved_questions_is_unchanged(monkeypatch):
@@ -237,7 +237,7 @@ def test_pack_results_count_errors_apart_from_wrong_answers():
             "check_ids": ["correctness"], "started_at": "2026-12-06T00:00:00Z", "workload": dict(spec.workload)}
     run.records = [RequestRecord(id="ok", status="completed", valid=True, score=True, **base),
                    RequestRecord(id="rejected", status="failed", valid=False, http_status=500,
-                                 error="Server rejected the request: HTTP 500",
+                                 error="Server rejected the request: HTTP 500", error_code="server_rejected",
                                  server_message="tools param requires --jinja flag", **base)]
     pack, _ = runner._pack_results(run, target)
     quiet = pack["cases"][0]["quiet"]
@@ -684,3 +684,36 @@ async def test_live_performance_gives_the_tool_call_reason(tmp_path, monkeypatch
         await client.post(f"/api/runs/{identifier}/cancel", json={})
         await finished(client, identifier)
     assert "Tool-call replies (1/1) have no answer-token stream to time." in performance
+
+
+@pytest.mark.parametrize("retention", ["none", "all"])
+def test_an_echoing_server_cannot_put_the_request_into_shared_output(monkeypatch, tmp_path, retention):
+    from giraffe.cli import main
+    from giraffe.reporting import write_report
+    from tests.fake_endpoint import _Scenario
+
+    secrets = {"prompt": "ZEBRA-PROMPT-7", "key": "ZEBRA-KEY-7", "header": "ZEBRA-HEADER-7"}
+    monkeypatch.setenv("ECHO_KEY", secrets["key"])
+    monkeypatch.setenv("ECHO_HEADER", secrets["header"])
+
+    def reply(self, payload, mode):
+        sent = f"{payload['messages'][0]['content']} {secrets['key']} {secrets['header']}"
+        yield from self._json(400, {"error": {"message": f"cannot parse {sent}"}})
+
+    monkeypatch.setattr(_Scenario, "_tools", reply)
+    target = Target(name="local", url="http://local", model="test", api_key_env="ECHO_KEY",
+                    headers_env={"X-Echo": "ECHO_HEADER"})
+    report = simulate(monkeypatch, [case([{"role": "user", "content": secrets["prompt"]}])],
+                      targets=[target], retention=retention)
+    rejected = [record for record in report.requests if record.error_code == "server_rejected"]
+    check = next(check for check in report.checks if check.id == "correctness")
+    assert rejected and "Server rejected the request: HTTP 400" in check.summary
+    write_report(report, tmp_path / "run")
+    junit, markdown = tmp_path / "ci.xml", tmp_path / "ci.md"
+    assert main(["report", str(tmp_path / "run"), "--junit", str(junit), "--summary-md", str(markdown)]) == 0
+    shared = {"error": " ".join(record.error for record in rejected), "check": f"{check.summary} {check.detail}",
+              "junit": junit.read_text(), "markdown": markdown.read_text()}
+    assert "Server rejected the request" in shared["junit"] + shared["markdown"]
+    for place, text in shared.items():
+        for name, secret in secrets.items():
+            assert secret not in text, (place, name)

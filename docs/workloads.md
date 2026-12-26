@@ -418,11 +418,12 @@ these replies too. Three limits remain:
   that responses overlapped, so results at concurrency 2 or more stay inconclusive.
 - Non-streamed replies have no such time span either.
 
-When the server answers with an HTTP error, the
-request shows "Server rejected the request" with the server's reason (for example
-llama.cpp without `--jinja`: `HTTP 500: tools param requires --jinja flag`). It
-counts as an error, not a wrong answer, and is left out of the pass rate; the error
-count is shown with the results. Authentication, rate-limit and unavailable
+When the server answers with an HTTP error, the request shows "Server rejected the
+request" and the status. What the server said is shown apart, as "Server message" (for
+example llama.cpp without `--jinja`: `tools param requires --jinja flag`). It can repeat
+your prompt, so it stays out of check summaries, JUnit and CI output. A rejection counts
+as an error, not a wrong answer, and is left out of the pass rate; the error count is
+shown with the results. Authentication, rate-limit and unavailable
 responses (401, 403, 408, 429, 502, 503, 504) keep their usual labels.
 
 Show a question's stack (index, role, size in characters including tool-call JSON,

@@ -59,7 +59,7 @@ from .check_verdicts import (
     remedy_engine,
     user_stop_summary,
 )
-from .client import SERVER_REJECTED, LLMClient
+from .client import LLMClient
 from .conditions import (
     condition_aggregate,
     condition_for,
@@ -1949,7 +1949,7 @@ def _verdict_summary(check, config, records, budget, engine=None):
             details.append("stop output contained text at or after the configured [END] stop string")
         failed = next((r for r in records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS), None)
         # A server rejection is shown even beside other observations.
-        if failed and (not details or (failed.error or "").startswith(SERVER_REJECTED)):
+        if failed and (not details or failed.error_code == rc.SERVER_REJECTED):
             details.append(f"{failed.fixture_id}: {failed.error or ('HTTP ' + str(failed.http_status) if failed.http_status else 'invalid or unfinished response')}")
         if details:
             observed = " Observed: " + "; ".join(details[:4]) + "."

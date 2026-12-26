@@ -390,7 +390,7 @@ export const TOOL_CALL_REPLY='Answered with a tool call';
 // The client marks these replies. The mark stays when the calls themselves were not kept.
 export const toolCallReply=record=>record?.tool_call_reply===true;
 export const toolCallsText=calls=>(calls || []).map(call=>`${call?.function?.name || call?.name || 'unnamed tool'}(${call?.function?.arguments ?? call?.arguments ?? ''})`).join('\n');
-export const serverRejected=record=>typeof record?.error==='string'&&record.error.startsWith('Server rejected the request');
+export const serverRejected=record=>record?.error_code==='server_rejected';
 const errorWithServerMessage=record=>[record.error,record.server_message&&`Server message: ${record.server_message}`].filter(Boolean).join(' · ');
 // The editor's message-type names (form-config MESSAGE_TYPE_LABELS); this module cannot import it.
 export const INPUT_MESSAGE_LABELS={system:'System',user:'User',assistant:'Assistant',assistant_tool_call:'Assistant tool call',tool:'Tool result'};
