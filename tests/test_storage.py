@@ -244,8 +244,28 @@ def test_low_disk_error_survives_a_folder_that_turns_unreadable_after_the_check(
 
     monkeypatch.setattr("giraffe.storage.storage_summary", summary_then_unreadable)
     monkeypatch.setattr("giraffe.storage.shutil.disk_usage", lambda path: SimpleNamespace(free=2))
-    with pytest.raises(ValueError, match="Not enough free disk space.*giraffe runs cleanup"):
+    with pytest.raises(ValueError, match="Not enough free disk space") as caught:
         check_start(tmp_path, {"max_total_storage": 0, "min_free_disk": 3})
+    assert "cleanup" not in str(caught.value)
+
+
+@pytest.mark.parametrize("case", ["linked runs", "linked to kept run", "future run"])
+def test_low_disk_error_counts_only_what_cleanup_would_free(tmp_path, monkeypatch, case):
+    run = saved(tmp_path, "one", days=-2 if case == "future run" else 1)
+    if case != "future run":
+        (run / "report.html").write_bytes(b"x" * 10000)
+        other = saved(tmp_path, "two", days=1)
+        os.link(run / "report.html", other / "report.html")
+        set_kept(other, case == "linked to kept run")
+    freed = cleanup_plan(tmp_path, older_than_days=0)["bytes_freed"]
+    assert freed < run_size(run) + (10000 if case == "linked runs" else 0)
+    for short in (freed, freed + 1):
+        if not short:
+            continue
+        monkeypatch.setattr("giraffe.storage.shutil.disk_usage", lambda path: SimpleNamespace(free=20000 - short))
+        with pytest.raises(ValueError, match="Not enough free disk space") as caught:
+            check_start(tmp_path, {"max_total_storage": 0, "min_free_disk": 20000})
+        assert ("giraffe runs cleanup" in str(caught.value)) == (short == freed)
 
 
 @pytest.mark.parametrize("layout", ["directory", "file"])

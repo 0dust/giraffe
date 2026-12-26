@@ -1846,9 +1846,12 @@ def check_start(root: Path | str, limits: dict, *, web: bool = False) -> None:
     if minimum and summary["free_bytes"] < minimum:
         from .handoff import shell_word
 
-        # Suggest cleanup only when deleting every unprotected run would allow the start.
         short = minimum - summary["free_bytes"]
-        cleanup_helps = sum(run["bytes"] for run in summary["runs"] if not run["protected"]) >= short
+        # Suggest cleanup only when the suggested command would free enough to start.
+        try:
+            cleanup_helps = cleanup_plan(root, older_than_days=0)["bytes_freed"] >= short
+        except OSError:
+            cleanup_helps = False  # A folder that cannot be planned must not hide the low-disk error.
         if web:
             advice = ("On the machine running giraffe ui, free up space on that disk, or restart giraffe ui with "
                       "--runs-dir on another disk or a lower --min-free-disk (0 disables it).")
