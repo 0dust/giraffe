@@ -34,8 +34,8 @@ REASONS: dict[str, tuple[str, str | None]] = {
     "token_identity_missing": ("The server did not give every token an ID or exact bytes", None),
     "token_count_missing": (
         "The server did not say how many tokens it generated",
-        "Set request_options.stream_options.include_usage to true. Giraffe adds it on its own unless the server "
-        "refuses it or request_options sets stream_options."),
+        "For streamed requests, set request_options.stream_options.include_usage to true. Giraffe adds it on its own "
+        "unless the server refuses it or request_options sets stream_options."),
     "token_data_incomplete": ("The token data does not match every token the server counted", None),
     "identity_differs": ("The runs identify tokens in different ways", None),
     "replies_vary": ("Repeated replies differ within one run", None),
@@ -74,11 +74,12 @@ def _reply_text(record: RequestRecord) -> bytes:
     return text.encode()
 
 
-def _covers_reply(record: RequestRecord, pieces: list[bytes | None], text: bytes, stop_listed: bool) -> bool:
+def _covers_reply(record: RequestRecord, pieces: list[bytes | None], text: bytes, stop_listed: bool,
+                  reasoning_tokens: int) -> bool:
     """Whether the server listed every token it counted. One missing token makes every later position wrong."""
     unlisted = record.completion_tokens - len(pieces) - stop_listed
     joined = None if None in pieces else b"".join(pieces)
-    if (record.reasoning_tokens or 0) > record.completion_tokens:
+    if reasoning_tokens > record.completion_tokens:
         return False  # The count leaves out reasoning, so it cannot show whether the list does too.
     if joined != text:
         # Reasoning markers and stripped spaces keep a complete list from spelling the text exactly.
@@ -86,21 +87,24 @@ def _covers_reply(record: RequestRecord, pieces: list[bytes | None], text: bytes
             part.strip().encode() in joined for part in (record.reasoning, record.output)))
     if record.tool_calls or record.finish_reason not in {"stop", "length"}:
         return False  # The list holds the text only, so nothing shows the call.
-    if record.reasoning_tokens and not record.reasoning:
+    if reasoning_tokens and not record.reasoning:
         from .fixtures import final_answer
         if not final_answer(record.output)[1]:
             return False  # The server counted reasoning that the reply does not show.
-    if record.finish_reason == "stop" and not stop_listed and not record.reasoning and not record.reasoning_tokens:
+    if record.finish_reason == "stop" and not stop_listed and not record.reasoning and not reasoning_tokens:
         # Servers count the stop token but may not list it. It comes last, so it moves no position.
         return unlisted in {0, 1}
     return unlisted == 0
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],
-                  unread_content: bool = False) -> AnswerTokens:
+                  *, unread_content: bool = False, usage_consistent: bool = True,
+                  earlier_reasoning_tokens: int | None = None) -> AnswerTokens:
     """Keep what the server reported about this reply's tokens, or why that cannot be compared.
 
-    ``unread_content`` says the reply also held content that the record does not keep.
+    The record holds the final usage event only. ``usage_consistent`` says whether earlier events agree with it,
+    and ``earlier_reasoning_tokens`` is a count that the final event may leave out. ``unread_content`` says the
+    reply also held content that the record does not keep.
     """
     options = {key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}
     request_sha256 = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
@@ -137,7 +141,9 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     else:
         # vLLM writes a partial character as U+FFFD, so different tokens can look the same.
         return unusable("token_identity_missing")
-    if unread_content or not _covers_reply(record, pieces, text, stop_listed):
+    reasoning_tokens = record.reasoning_tokens or earlier_reasoning_tokens or 0
+    if (unread_content or not usage_consistent
+            or not _covers_reply(record, pieces, text, stop_listed, reasoning_tokens)):
         return unusable("token_data_incomplete")
     sequence = [f"{token_id}:{raw.hex()}" if identity == "id+bytes" else str(token_id) if identity == "id" else raw.hex()
                 for token_id, raw in entries]

@@ -605,8 +605,10 @@ the result is unknown. When a server returns only token bytes, tokens match when
 their bytes match.
 
 The number of tokens listed has to equal the server's own token count, because one
-missing token makes every later position wrong. Only the final stop token may be
-left out. The result is therefore unknown when a server hides reasoning, leaves out
+missing token makes every later position wrong. The one exception is the final stop
+token: when a reply without separate reasoning ends normally and the list is one
+token short, Giraffe takes the missing token to be the stop token. The server does
+not confirm that. The result is therefore unknown when a server hides reasoning, leaves out
 the markers around it, lists a character made of several tokens (such as some
 emoji) as one entry, or does not list the tokens of a tool call. Ollama does the
 second and third, so its reasoning replies are unknown.

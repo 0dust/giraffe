@@ -38,7 +38,7 @@ def reply(name, *pieces, reported=None, payload=PAYLOAD, text=None, workload=Non
         "check_ids": ["correctness"], "started_at": "now", "status": "completed", "valid": True, "sent": True,
         "finish_reason": "stop", "completion_tokens": len(reported), "output": "".join(pieces) if text is None else text,
         "workload": {"case_id": "story", **(workload or {})}, **changes})
-    record.answer_tokens = answer_tokens(record, payload, reported, unread_content)
+    record.answer_tokens = answer_tokens(record, payload, reported, unread_content=unread_content)
     return record
 
 
@@ -237,6 +237,9 @@ def test_conflicting_ids_and_partial_bytes_are_unknown():
     ({"pieces": ("4",), "completion_tokens": 1, "reasoning_tokens": 1}, False),
     ({"pieces": ("😀",), "completion_tokens": 4, "reasoning_tokens": 3, "finish_reason": "length"}, False),
     ({"pieces": ("<think>", "two", "</think>", "4"), "completion_tokens": 4, "reasoning_tokens": 1}, True),
+    # Reasoning inside the reply text is listed with its markers, so only the stop token is missing.
+    ({"pieces": ("<think>", "two", "</think>", "4"), "completion_tokens": 5}, True),
+    ({"pieces": ("<think>", "two", "</think>", "4"), "completion_tokens": 6}, False),
     # One entry holds a character built from two tokens, so later positions are wrong.
     ({"pieces": ("😀", "A"), "completion_tokens": 3, "finish_reason": "length"}, False),
     ({"pieces": ("😀", "A"), "completion_tokens": 4}, False),
@@ -365,7 +368,7 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
                  deltas=None, finish="stop", count=None, reasoning_tokens=0, **options):
     """One saved question asked through the real client, stream parser and runner.
 
-    ``deltas`` replaces the reply with (delta, listed tokens) pairs. ``count`` is the server's own token count.
+    ``deltas`` replaces the reply with (delta, listed tokens, optional usage) events. ``count`` is the server's own token count.
     """
     healthy = _Scenario._logprobs
 
@@ -378,14 +381,16 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
         else:
             events = [("head", 200, [("Content-Type", "text/event-stream"), ("Connection", "close")])]
             events += [data({"choices": [{"index": 0, "delta": delta, "finish_reason": None,
-                                          "logprobs": {"content": entries(*tokens)} if tokens else None}]})
-                       for delta, tokens in deltas]
+                                          "logprobs": {"content": entries(*tokens)} if tokens else None}],
+                             **({"usage": usage[0]} if usage else {})})
+                       for delta, tokens, *usage in deltas]
             events += [data({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}), ("data", b"data: [DONE]\n\n")]
         total = len(output.split()) + 1 if count is None else count
         if total and mode != "logprob_rejected":
             events.insert(-1, data({"choices": [], "usage": {
                 "prompt_tokens": 5, "completion_tokens": total, "total_tokens": 5 + total,
-                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}}))
+                **({} if reasoning_tokens is None else {
+                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}})}}))
         yield from events
 
     with monkeypatch.context() as patch, SimEndpoint(mode=mode, first_token_delay=.01) as endpoint:
@@ -474,6 +479,26 @@ def test_damaged_token_evidence_is_a_clear_error(tmp_path, capsys, damaged):
 def test_every_saved_reason_has_wording():
     saved_reasons = get_args(get_args(AnswerTokens.model_fields["reason"].annotation)[0])
     assert saved_reasons and set(saved_reasons) <= REASONS.keys()
+
+
+@pytest.mark.parametrize("earlier,final,complete", [
+    ({"completion_tokens": 1}, 2, True),
+    ({"completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 0}}, 2, True),
+    # The final event leaves out a reasoning count that an earlier one gave.
+    ({"completion_tokens": 2, "completion_tokens_details": {"reasoning_tokens": 1}}, 2, False),
+    ({"completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 1}}, 1, False),
+    # The events contradict each other.
+    ({"completion_tokens": 3}, 1, False),
+    ({"completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 9}}, 2, False),
+])
+def test_every_usage_event_counts(monkeypatch, local_tokenizer, earlier, final, complete):
+    four, five = (measured_run(monkeypatch, answer, deltas=[({"content": answer}, [answer], {"prompt_tokens": 5, **earlier})],
+                               count=final, reasoning_tokens=None) for answer in ("4", "5"))
+    # Both runs asked the same question. Only the replies differ.
+    for after, status in ((four, "identical"), (five, "different")):
+        rows = compare_tokens(after.requests, four.requests)["rows"]
+        assert rows and {(row["status"], row["reason"]) for row in rows} == {
+            (status, None) if complete else ("unknown", "token_data_incomplete")}
 
 
 def city_call(city):

@@ -1948,7 +1948,9 @@ class LLMClient:
                     answer = " ".join(answer.split())
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
             if reported_tokens is not None:
-                record.answer_tokens = answer_tokens(record, payload, reported_tokens, unread_content)
+                record.answer_tokens = answer_tokens(
+                    record, payload, reported_tokens, unread_content=unread_content, usage_consistent=usage_consistent,
+                    earlier_reasoning_tokens=previous_reasoning)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")
