@@ -44,6 +44,7 @@ REASONS: dict[str, tuple[str, str | None]] = {
 }
 SEQUENCE_NOT_SAVED = "sequence_not_saved"
 FINISH_REASON_DIFFERS = "finish_reason_differs"
+STOP_TOKEN_DIFFERS = "stop_token_differs"
 
 
 def compares_tokens(request: RequestSpec | RequestRecord) -> bool:
@@ -74,27 +75,20 @@ def _reply_text(record: RequestRecord) -> bytes:
     return text.encode()
 
 
-def _covers_reply(record: RequestRecord, pieces: list[bytes | None], text: bytes, stop_listed: bool,
-                  reasoning_tokens: int) -> bool:
-    """Whether the server listed every token it counted. One missing token makes every later position wrong."""
-    unlisted = record.completion_tokens - len(pieces) - stop_listed
-    joined = None if None in pieces else b"".join(pieces)
-    if reasoning_tokens > record.completion_tokens:
-        return False  # The count leaves out reasoning, so it cannot show whether the list does too.
-    if joined != text:
-        # Reasoning markers and stripped spaces keep a complete list from spelling the text exactly.
-        return unlisted == 0 and (joined is None or all(
-            part.strip().encode() in joined for part in (record.reasoning, record.output)))
-    if record.tool_calls or record.finish_reason not in {"stop", "length"}:
-        return False  # The list holds the text only, so nothing shows the call.
-    if reasoning_tokens and not record.reasoning:
-        from .fixtures import final_answer
-        if not final_answer(record.output)[1]:
-            return False  # The server counted reasoning that the reply does not show.
-    if record.finish_reason == "stop" and not stop_listed and not record.reasoning and not reasoning_tokens:
-        # Servers count the stop token but may not list it. It comes last, so it moves no position.
-        return unlisted in {0, 1}
-    return unlisted == 0
+def _shows_reply(record: RequestRecord, pieces: list[bytes]) -> bool:
+    """Whether the listed text holds the reasoning, the marker that ends it, the answer and the called functions."""
+    joined = b"".join(pieces)
+    # Servers strip spaces from the reply, and list markers and call syntax that it does not hold.
+    reasoning, answer = record.reasoning.strip().encode(), record.output.strip().encode()
+    position = 0
+    for part in (reasoning, answer, *(call["function"]["name"].encode() for call in record.tool_calls)):
+        found = joined.find(part, position)
+        if found < 0:
+            return False
+        if part is answer and answer and reasoning and not (joined[position:found].strip() or b"" in pieces):
+            return False  # The marker is a token too. Its text may be empty, but its entry has to be there.
+        position = found + len(part)
+    return True
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],
@@ -120,14 +114,24 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         return unusable("logprobs_not_returned" if payload.get("logprobs") is True else "logprobs_not_requested")
     if record.completion_tokens is None:
         return unusable("token_count_missing")
+    from .fixtures import final_answer
+    answer, inline_reasoning, _ = final_answer(record.output)
+    reasoning_tokens = record.reasoning_tokens or earlier_reasoning_tokens or 0
+    if (unread_content or not usage_consistent
+            # A call that the record does not hold.
+            or record.finish_reason not in {"stop", "length"} and not record.tool_calls
+            # Reasoning that the server counted but does not show, or left out of the count.
+            or reasoning_tokens and not (record.reasoning.strip() or inline_reasoning)
+            or reasoning_tokens + bool(answer.strip()) > record.completion_tokens):
+        return unusable("token_data_incomplete")
+
     entries = [_entry(value) for value in reported]
-    text = (record.reasoning + record.output).encode()
     pieces = [raw for _, raw in entries]
-    # Servers may list the stop token, which adds no text. Whether they do is not a different reply.
-    stop_listed = (record.finish_reason == "stop" and not record.tool_calls and None not in pieces
-                   and b"".join(pieces[:-1]) == text)
-    if stop_listed:
-        entries.pop()
+    # The stop token follows the whole reply. Servers may not list it, so it is kept apart from the sequence.
+    stop = None
+    if (record.finish_reason == "stop" and not record.tool_calls and None not in pieces
+            and (not pieces[-1] or pieces[-1].strip()) and _shows_reply(record, pieces[:-1])):
+        stop = entries.pop()
         pieces.pop()
     # An ID or bytes given for only some tokens would hide a difference if it were ignored.
     has_id, has_bytes = ({entry[part] is not None for entry in entries} for part in (0, 1))
@@ -141,15 +145,23 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     else:
         # vLLM writes a partial character as U+FFFD, so different tokens can look the same.
         return unusable("token_identity_missing")
-    reasoning_tokens = record.reasoning_tokens or earlier_reasoning_tokens or 0
-    if (unread_content or not usage_consistent
-            or not _covers_reply(record, pieces, text, stop_listed, reasoning_tokens)):
+
+    # The server has to list every token it counted. One missing token makes every later position wrong.
+    unlisted = record.completion_tokens - len(pieces) - (stop is not None)
+    # Servers count the stop token but may not list it. It comes last, so it moves no position.
+    only_stop_unlisted = (unlisted == 1 and stop is None and record.finish_reason == "stop"
+                          and None not in pieces and b"".join(pieces) == record.output.encode())
+    if not (unlisted == 0 or only_stop_unlisted) or (None not in pieces and not _shows_reply(record, pieces)):
         return unusable("token_data_incomplete")
+
     sequence = [f"{token_id}:{raw.hex()}" if identity == "id+bytes" else str(token_id) if identity == "id" else raw.hex()
                 for token_id, raw in entries]
+    if stop is not None:  # Servers write the text of a stop token differently, so its ID decides.
+        stop = str(stop[0]) if stop[0] is not None else stop[1].hex() or None
     return AnswerTokens(request_sha256=request_sha256, identity=identity, count=len(sequence), sequence=sequence,
                         sha256=hashlib.sha256("\n".join(sequence).encode()).hexdigest(),
-                        text_sha256=hashlib.sha256(_reply_text(record)).hexdigest())
+                        text_sha256=hashlib.sha256(_reply_text(record)).hexdigest(),
+                        stop=stop)
 
 
 def _first_difference(old: list[str], new: list[str]) -> int:
@@ -166,8 +178,10 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
             return result(UNKNOWN, reason, sides)
     if len({reply.answer_tokens.identity for side in SIDES for reply in replies[side]}) > 1:
         return result(UNKNOWN, "identity_differs")
+    stops = {side: {reply.answer_tokens.stop for reply in replies[side]} - {None} for side in SIDES}
     if sides := [side for side in SIDES if len({(reply.answer_tokens.sha256, reply.answer_tokens.text_sha256,
-                                                 reply.finish_reason) for reply in replies[side]}) > 1]:
+                                                 reply.finish_reason) for reply in replies[side]}) > 1
+                          or len(stops[side]) > 1]:
         return result(UNKNOWN, "replies_vary", sides)
     old, new = (replies[side][0] for side in SIDES)
     if old.answer_tokens.sha256 != new.answer_tokens.sha256:
@@ -178,6 +192,8 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
         return result(DIFFERENT, position=_first_difference(sequences["baseline"], sequences["current"]))
     if old.answer_tokens.text_sha256 != new.answer_tokens.text_sha256:
         return result(UNKNOWN, "text_differs")
+    if len(stops["baseline"] | stops["current"]) > 1:
+        return result(DIFFERENT, STOP_TOKEN_DIFFERS, position=old.answer_tokens.count + 1)
     if len({reply.completion_tokens for side in SIDES for reply in replies[side]} - {None}) > 1:
         return result(UNKNOWN, "token_counts_differ")
     if old.finish_reason != new.finish_reason:
@@ -239,6 +255,8 @@ def _result_text(row: dict[str, Any]) -> str:
         return f"Identical · {_count(new['length'], 'token')}"
     if row["reason"] == FINISH_REASON_DIFFERS:
         return f"Same tokens, different ending · {old['finish_reason'] or 'unknown'} → {new['finish_reason'] or 'unknown'}"
+    if row["reason"] == STOP_TOKEN_DIFFERS:
+        return f"Same tokens, different stop token at token {row['first_difference']:,}"
     if row["status"] == DIFFERENT:
         position = (f"First difference at token {row['first_difference']:,}" if row["first_difference"] is not None
                     else "Different · position not saved")
