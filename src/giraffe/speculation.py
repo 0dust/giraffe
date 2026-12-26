@@ -89,6 +89,10 @@ def observe_speculation(observation, derived=None):
     latest = dict(eligible=min(1, len(snapshots)), note=f"Latest metrics scrape · {SCOPE_NOTE}")
 
     if drafts["value"] is not None:
+        if any(sample.get("inexact_labels") for snap in snapshots for sample in snap.get("samples", [])):
+            return _result("Labels on the server's counters were redacted or could not be read exactly, so Giraffe cannot tell "
+                           "whether the counters describe the same engine.", cause="data_missing",
+                           action="Rerun with a served model name that does not look like a secret, and without labels such as env on these counters.")
         if drafts["value"]:
             value, text = _proposals(request, derived)
             return _result(f"Requested at launch: {setup}. {text}", value=value, **intervals)

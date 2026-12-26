@@ -25,6 +25,7 @@ UNREADABLE = ("no single readable value, so the request is unknown. "
               "Giraffe reads the methods draft_model, eagle, eagle3, mtp, ngram.")
 NO_ACTIVITY = "but the server reported no speculative activity."
 NO_DRAFTS = "but the server proposed no drafts while it generated"
+INEXACT = "were redacted or could not be read exactly"
 NO_GENERATION = "no usable record of the same engines generating tokens in the same intervals"
 
 
@@ -122,8 +123,6 @@ def engine_one(generated, drafts=""):
     (launch(), scrapes(""), "No activity reported", [NO_ACTIVITY]),
     (launch(), [*scrapes(""), failed(states.TELEMETRY_CONNECTION_FAILURE)], "No activity reported", [NO_ACTIVITY]),
     (launch(count=1), scrapes(ZERO, ZERO), "No drafts proposed", ["1 token per draft", NO_DRAFTS + " 500 tokens."]),
-    (launch(), [scrape(index, ZERO + generated(' engine = "0" ', index * 500), generated=False) for index in range(2)],
-     "No drafts proposed", [NO_DRAFTS + " 500 tokens."]),
     (launch(), [scrape(0, ZERO), scrape(1, ZERO, generated=5000)], "No drafts proposed", [NO_DRAFTS + " 5,000 tokens."]),
     (launch(), scrapes(ZERO + engine_one(0, ZERO), ZERO + engine_one(500, ZERO), generated=0), "No drafts proposed",
      [NO_DRAFTS + " 500 tokens."]),
@@ -173,9 +172,15 @@ ABSENT = "Metrics endpoint http://localhost:8000/metrics returned HTTP 404."
     ([scrape(0, ZERO), scrape(1, ZERO), scrape(2, "".join(spec(9, 30, 18).splitlines(True)[1:]))],
      "insufficient_evidence", "changed outside them"),
     ([scrape(index, ZERO + generated(f'engine="0", replica = "{replica}"', index * 500), generated=False)
-      for index, replica in enumerate("ab")], "insufficient_evidence", NO_GENERATION),
+      for index, replica in enumerate("ab")], "insufficient_evidence", INEXACT),
     ([scrape(index, ZERO + generated('engine="1",engine="0"', index * 500), generated=False) for index in range(2)],
-     "insufficient_evidence", NO_GENERATION),
+     "insufficient_evidence", INEXACT),
+    ([scrape(index, ZERO.replace('engine="0"', 'engine="0",env="dev"') + generated('engine="0",env="prod"', index * 500),
+             generated=False) for index in range(2)], "insufficient_evidence", INEXACT),
+    ([scrape(index, (ZERO + generated('engine="0"', index * 500)).replace('engine="0"', 'engine="0",model_name="org/sk-llm-7b"'),
+             generated=False) for index in range(2)], "insufficient_evidence", INEXACT),
+    (scrapes(*(spec(count, count, 0).replace('engine="0"', 'engine="0",env="dev"') for count in (0, 100))),
+     "insufficient_evidence", INEXACT),
     ([scrape(0, ZERO), scrape(1, ZERO), *(scrape(index, ZERO + engine_one(500, spec(9, 27, 9))) for index in (2, 3))],
      "insufficient_evidence", "changed outside them"),
     ([scrape(0, ZERO + engine_one(0, ZERO)), scrape(1, ZERO + engine_one(.5, ZERO), generated=.5)],
@@ -282,6 +287,14 @@ async def test_missing_generation_shows_the_coverage_of_the_generated_tokens(sna
     assert NO_GENERATION in row["reason"]
     assert (row["sample_count"], row["eligible_count"], row["partial"]) == (samples, 2, samples < 2)
     assert row["display_note"].startswith(f"{samples} / 2 telemetry intervals") and covered in row["display_note"]
+
+
+@pytest.mark.parametrize("labels", ['engine="0"', 'engine="0","replica"="a"', 'engine = "0"', 'engine="0",env="prod"',
+                                    'engine="0",path="C:\\models"', 'engine="1",engine="0"'])
+def test_unusual_labels_do_not_cost_the_server_token_throughput(labels):
+    snapshots = [scrape(index, generated(labels, index * 500), generated=False) for index in range(2)]
+    derived = telemetry.derive_server_metrics({"snapshots": snapshots})
+    assert derived["server_generated_tokens_per_second"]["value"] == 50
 
 
 async def test_saved_drafts_without_generated_tokens_need_a_rerun():
