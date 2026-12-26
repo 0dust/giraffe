@@ -20,7 +20,7 @@ import ssl
 import uuid
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
-from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Literal
+from typing import Any, AsyncIterator, Awaitable, Callable, Collection, Iterable, Literal
 from urllib.parse import quote, urlsplit
 import unicodedata
 
@@ -260,10 +260,10 @@ def _redact_credential_echoes(message: str, secrets: Iterable[str]) -> str | Non
 
 
 def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = (),
-                         messages: Iterable[dict[str, Any]] = ()) -> str | None:
+                         images: Collection[str] = ()) -> str | None:
     """A one-line excerpt of a non-2xx response's own error message, or None.
 
-    Credentials and image data quoted from the request's messages are redacted."""
+    Credentials and data quoted from these images are redacted."""
     media_type = (content_type or "").partition(";")[0].strip().lower()
     is_json = media_type == "application/json" or media_type.endswith("+json")
     if not is_json and media_type not in {"", "text/plain", "text/html", "text/event-stream"}:
@@ -294,7 +294,7 @@ def server_error_message(body: bytes, content_type: str | None, *, secrets: Iter
     message = _LABELLED_COOKIE.sub(REDACTED, message)
     message = sanitize(_LABELLED_KEY.sub(REDACTED, message))
     # After every credential step: a credential must be matched whole.
-    message = without_quoted_images(message, messages)
+    message = without_quoted_images(message, images)
     if len(message) > MAX_SERVER_MESSAGE_CHARS:
         cut = MAX_SERVER_MESSAGE_CHARS - 1
         # Never leave a partial marker that reads like server text.
@@ -672,6 +672,8 @@ class LLMClient:
             max_connections = min(required["per_target_peak"], pool)
         self.max_connections = max_connections
         self.logprob_budget = LogprobBudget()
+        # The data of every image the run sends, to remove from server errors.
+        self.images: Collection[str] = ()
         self._client: httpx.AsyncClient | HTTPClientPool | None = None
         self._tls_context = _tls_context
         self._stream_drains: set[asyncio.Task[None]] = set()
@@ -1583,7 +1585,7 @@ class LLMClient:
                             if secrets or response.status_code not in {401, 403}:
                                 record.server_message = server_error_message(
                                     error_body, response.headers.get("content-type"), secrets=secrets,
-                                    messages=spec.messages)
+                                    images=self.images)
                         if access_probe and response.status_code in (401, 403):
                             custom_header = self.config.gateway_access.auth_header
                             anonymous = (selected_headers.keys() == {"Accept"}

@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from giraffe.cli import main
 from giraffe.client import server_error_message
 from giraffe.fixtures import load_custom_fixtures, score_response
-from giraffe.message_content import without_images, without_quoted_images
+from giraffe.message_content import image_data, without_images, without_quoted_images
 from giraffe.models import ConfigDraft, RequestPackCase, RunConfig, SavedConfig
 from giraffe.cli_parser import load_report
 from giraffe.request_pack import pack_identity, pack_preview, pack_specs
@@ -99,7 +99,8 @@ def server(answer="apple", *, reject=False):
             bodies.append(raw)
             payload = json.loads(raw)
             if reject:
-                message = f"model does not support images: {json.dumps(payload['messages'])}"
+                message = reject if isinstance(reject, str) else (
+                    f"model does not support images: {json.dumps(payload['messages'])}")
                 return self.reply(400, json.dumps({"error": {"message": message}}).encode())
             if not payload.get("stream"):
                 return self.reply(200, json.dumps({"choices": [{
@@ -264,6 +265,33 @@ def test_an_answer_that_quotes_the_image_is_saved_without_it(tmp_path, stream):
     assert answers == {"apple data:image/png;base64,[image data omitted]"}
 
 
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("retention", ["all", "none"])
+@pytest.mark.parametrize("fault", ["batch error", "swapped answer"])
+def test_an_image_returned_to_another_question_is_removed(tmp_path, fault, retention):
+    # transformers' load_image raises "Got {image}"; a server that batches can return that to the whole batch.
+    questions = [case(fixture_id="first", messages=[user(text("Which fruit?"), image())]),
+                 case(fixture_id="second", messages=[user(text("Which fruit?"), image(data_url(b"another image" * 9)))]),
+                 case(fixture_id="text", messages=[{"role": "user", "content": "Which fruit?"}])]
+    questions = [{**question, "scorer": "judge", "rubric": "Names the fruit."} for question in questions]
+    output, path = tmp_path / "run", tmp_path / "giraffe.json"
+    faulty = server(reject=f"Incorrect image source. Got {DATA}. Failed with") if fault == "batch error" else (
+        server(f"apple {data_url()}"))
+    with faulty as (url, _), server('{"reason":"Same fruit.","verdict":"PASS"}') as (judge_url, judged):
+        path.write_text(json.dumps({
+            "config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}], "checks": ["correctness"],
+            "request_source": "request_pack", "request_pack": {"version": 1, "cases": questions}, "retention": retention,
+            "judging": {"judges": [{"name": "judge", "url": judge_url, "model": "judge"}]}}))
+        main(["run", "--config", str(path), "--skip-preflight", "--output", str(output)])
+    assert_no_image_data(output)
+    assert bool(judged) == (fault == "swapped answer") and not any(CANARY.encode() in body for body in judged)
+    records = {record.fixture_id: record for record in load_report(output).requests if record.fixture_id.startswith("pack:")}
+    assert set(records) == {"pack:first", "pack:second", "pack:text"}
+    if fault == "batch error" and retention == "all":
+        assert {record.server_message for record in records.values()} == {
+            "Incorrect image source. Got [image data omitted]. Failed with"}
+
+
 SLASHES = b"\xff" * 60 + bytes(range(200, 256)) + b"\xfb\xef\xbe" * 20
 
 
@@ -277,7 +305,7 @@ def test_escaped_image_data_is_removed_whole(escape):
     messages = [user(image(data_url(SLASHES)))]
     for quoted in (escape(data), escape(data)[:-30], escape(data[:30]), "\\n" + escape(data)):
         error = json.dumps({"error": f"bad url data:image/png;base64,{escape(data)} at 7; got {quoted}, sorry"}).encode()
-        redacted = server_error_message(error, "application/json", messages=messages)
+        redacted = server_error_message(error, "application/json", images=image_data(messages))
         line_break = "\\n" if quoted.startswith("\\n") else ""
         assert redacted == (
             f"bad url data:image/png;base64,[image data omitted] at 7; got {line_break}[image data omitted], sorry")
@@ -289,7 +317,7 @@ def test_wrapped_image_data_is_removed_without_its_line_breaks(line_break, width
     data = base64.b64encode(SLASHES).decode()[:width * 4]
     messages = [user(image(data_url(SLASHES)))]
     wrapped = line_break + line_break.join(data[at:at + width] for at in range(0, len(data), width))
-    assert without_quoted_images(wrapped, messages) == (line_break + "[image data omitted]") * 4
+    assert without_quoted_images(wrapped, image_data(messages)) == (line_break + "[image data omitted]") * 4
 
 
 def test_json_that_quotes_wrapped_image_data_stays_valid():
@@ -300,8 +328,8 @@ def test_json_that_quotes_wrapped_image_data_stays_valid():
     answer = json.dumps({"fruit": "apple", "data": "\n" + lines})
     expected = {"fruit": "apple", "data": "\n[image data omitted]" * 4}
     spec = pack_specs(pack_config([case([user(text("Which fruit?"), image(data_url(SLASHES)))])]))[0]
-    assert json.loads(score_response(spec, record(output=answer)).output) == expected
-    error = server_error_message(json.dumps({"error": answer}).encode(), "application/json", messages=spec.messages)
+    assert json.loads(score_response(spec, record(output=answer), images=image_data(spec.messages)).output) == expected
+    error = server_error_message(json.dumps({"error": answer}).encode(), "application/json", images=image_data(spec.messages))
     assert json.loads(error) == expected
 
 
@@ -313,13 +341,13 @@ def test_answers_keep_long_text_that_is_not_the_image():
 
     answer = f"{own} {path} {OMITTED[-64:]}"
     call = {"id": "c", "type": "function", "function": {"name": "show", "arguments": json.dumps({"url": data_url(), "to": path})}}
-    scored = score_response(spec, record(output=answer, reasoning=f"I see {DATA}", tool_calls=[call]))
+    scored = score_response(spec, record(output=answer, reasoning=f"I see {DATA}", tool_calls=[call]), images=image_data(spec.messages))
     assert scored.output == answer
     assert scored.reasoning == "I see [image data omitted]"
     assert json.loads(scored.tool_calls[0]["function"]["arguments"]) == {
         "url": "data:image/png;base64,[image data omitted]", "to": path}
     text_only = pack_specs(pack_config([case([{"role": "user", "content": "Hi"}])]))[0]
-    assert score_response(text_only, record(output=DATA)).output == DATA
+    assert score_response(text_only, record(output=DATA), images=image_data(MESSAGES)).output == "[image data omitted]"
 
 
 GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
@@ -339,14 +367,15 @@ def test_every_saved_form_of_a_response_loses_the_image():
     for quoted in (data, wrapped, data_url(GIF)):
         answer = record(output=f"apple {quoted}", reasoning=quoted, logprob_evidence=evidence,
                         assistant_message={"role": "assistant", "content": quoted, "refusal": None})
-        scored = score_response(spec, answer)
+        scored = score_response(spec, answer, images=image_data(spec.messages))
         saved = scored.model_dump_json()
         assert not any(data[at:at + 20] in saved for at in range(len(data) - 20)), quoted
         assert scored.output.startswith("apple ") and "[image data omitted]" in scored.output
         assert scored.logprob_evidence.tokens == [] and scored.assistant_message["refusal"] is None
         # The marked difference still points into the saved text.
         assert scored.score is False and scored.answer_diff.received.length == len(scored.output)
-    plain = score_response(spec, record(output="pear", logprob_evidence=evidence.model_copy(update={"tokens": evidence.tokens[:2]})))
+    plain = score_response(spec, record(output="pear", logprob_evidence=evidence.model_copy(update={"tokens": evidence.tokens[:2]})),
+                           images=image_data(spec.messages))
     assert len(plain.logprob_evidence.tokens) == 2
 
 
@@ -361,7 +390,7 @@ def test_the_answer_is_scored_as_received(answer, check, score):
     from tests.test_judging import record
 
     question = {key: value for key, value in {**case(), **check}.items() if key != "expected" or "expected" in check}
-    scored = score_response(pack_specs(pack_config([question]))[0], record(output=answer))
+    scored = score_response(pack_specs(pack_config([question]))[0], record(output=answer), images=image_data(MESSAGES))
     assert scored.score is score
     assert CANARY not in scored.model_dump_json() and "[image data omitted]" in scored.output
 
@@ -369,7 +398,7 @@ def test_the_answer_is_scored_as_received(answer, check, score):
 @pytest.mark.parametrize("secret", ["sk-" + "Ab1" * 20 + "-tail", "head." + DATA[100:160] + ".tail"])
 def test_credentials_are_redacted_whole_beside_images(secret):
     body = json.dumps({"error": f"key {secret} rejected for {data_url()}"}).encode()
-    redacted = server_error_message(body, "application/json", secrets=[secret], messages=MESSAGES)
+    redacted = server_error_message(body, "application/json", secrets=[secret], images=image_data(MESSAGES))
     assert redacted == server_error_message(body, "application/json", secrets=[secret]).partition(" for ")[0] + (
         " for data:image/png;base64,[image data omitted]")
     assert "tail" not in redacted and "head" not in redacted and "sk-" not in redacted
@@ -378,9 +407,9 @@ def test_credentials_are_redacted_whole_beside_images(secret):
 def test_only_requests_with_images_have_long_tokens_removed_from_server_errors():
     # A server may cut the data it quotes, so a short run after the data URL prefix goes too.
     body = json.dumps({"error": f"bad url data:image/png;base64,{DATA[:12]} and {DATA[8:80]} at offset 7"}).encode()
-    redacted = server_error_message(body, "application/json", messages=MESSAGES)
+    redacted = server_error_message(body, "application/json", images=image_data(MESSAGES))
     assert redacted == ("bad url data:image/png;base64,[image data omitted] and [image data omitted] at offset 7")
-    assert DATA[8:80] in server_error_message(body, "application/json", messages=[{"role": "user", "content": "Hi"}])
+    assert DATA[8:80] in server_error_message(body, "application/json", images=[])
 
 
 @pytest.mark.realtime(reason="sends real loopback requests")
@@ -410,7 +439,8 @@ async def test_judges_receive_the_omitted_image(monkeypatch, answer):
     transport(monkeypatch, handler)
     judged = case(scorer="judge", rubric="Names the fruit.")
     spec = pack_specs(pack_config([judged], judging=configuration().judging.model_dump()))[0]
-    answered = score_response(spec, record(output=answer).model_copy(update={"fixture_id": spec.fixture_id}))
+    answered = score_response(spec, record(output=answer).model_copy(update={"fixture_id": spec.fixture_id}),
+                              images=image_data(spec.messages))
     await judge_records(configuration(), [answered], [spec])
     assert received and all(CANARY not in body and OMITTED in body for body in received)
 

@@ -14,7 +14,7 @@ import os
 import re
 import unicodedata
 from collections import Counter, deque
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from pathlib import Path
 from string import ascii_letters, digits
 from types import MappingProxyType
@@ -1257,18 +1257,20 @@ def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
     return rc.ANSWER_REASONING_ONLY if reasoning else rc.ANSWER_TRUNCATED
 
 
-def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
-    """Score a response as received, then return it without image data it quoted from the request.
+def score_response(spec: RequestSpec, record: RequestRecord, *, images: Collection[str] = ()) -> RequestRecord:
+    """Score a response as received, then return it without data it quoted from these images.
+
+    A faulty server can return one question's data to another, so a run passes the images of all its questions.
 
     Everything that saves the response or sends it to a judge uses the returned record."""
-    return _without_response_images(spec, _score_response(spec, record))
+    return _without_response_images(spec, _score_response(spec, record), images)
 
 
-def _without_response_images(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
-    if not any(image_count(message.get("content")) for message in spec.messages):
+def _without_response_images(spec: RequestSpec, record: RequestRecord, images: Collection[str]) -> RequestRecord:
+    if not images:
         return record
     # The fields that hold response text; reporting._without_response empties the same ones.
-    updates: dict[str, Any] = {name: without_quoted_images(getattr(record, name), spec.messages)
+    updates: dict[str, Any] = {name: without_quoted_images(getattr(record, name), images)
                                for name in ("output", "reasoning", "tool_calls", "assistant_message", "score_message")}
     cleaned = record.model_copy(update=updates)
     if cleaned.output != record.output:

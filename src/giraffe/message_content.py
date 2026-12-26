@@ -10,7 +10,7 @@ import base64
 import binascii
 import hashlib
 import re
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from typing import Any
 
 _IMAGE_SHAPE = '{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,<data>"}}'
@@ -114,18 +114,21 @@ def images_omitted(content: Any) -> bool:
         part["type"] == "image_url" and _OMITTED.fullmatch(part["image_url"]["url"]) for part in content)
 
 
-def without_quoted_images(value: Any, messages: Iterable[dict[str, Any]]) -> Any:
-    """Text or JSON a server returned, without image data it quoted from these messages. The rest is unchanged."""
-    images = [part["image_url"]["url"].partition(",")[2] for message in messages
-              if image_count(message.get("content")) for part in message["content"] if part["type"] == "image_url"]
-    return _without_image_data(value, images) if images else value
+def image_data(messages: Iterable[dict[str, Any]]) -> list[str]:
+    """The base64 data of every different image in these messages."""
+    return list(dict.fromkeys(part["image_url"]["url"].partition(",")[2] for message in messages
+                              if image_count(message.get("content"))
+                              for part in message["content"] if part["type"] == "image_url"))
 
 
-def _without_image_data(value: Any, images: list[str]) -> Any:
+def without_quoted_images(value: Any, images: Collection[str]) -> Any:
+    """Text or JSON a server returned, without data it quoted from these images. The rest is unchanged."""
+    if not images:
+        return value
     if isinstance(value, dict):
-        return {key: _without_image_data(item, images) for key, item in value.items()}
+        return {key: without_quoted_images(item, images) for key, item in value.items()}
     if isinstance(value, list):
-        return [_without_image_data(item, images) for item in value]
+        return [without_quoted_images(item, images) for item in value]
     if not isinstance(value, str):
         return value
 

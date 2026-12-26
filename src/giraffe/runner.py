@@ -87,6 +87,7 @@ from .fixtures import (
 from .fixtures import builtin_fixtures as _builtin_fixtures
 from .identities import gateway_identities_only
 from .local_tokenizer import TokenizerUnavailable
+from .message_content import image_data
 from .models import CHECK_NAMES as PUBLIC_CHECK_NAMES
 from .models import (
     CORE_CHECKS,
@@ -321,9 +322,8 @@ class _Run:
     _spec = staticmethod(_spec)
     _now = staticmethod(_now)
 
-    @staticmethod
-    def _score_request(spec, record):
-        return score_response(spec, record)
+    def _score_request(self, spec, record):
+        return score_response(spec, record, images=self.images)
 
     def _request_check_ids(self, spec):
         stress = self._stress(spec.scenario)
@@ -358,6 +358,7 @@ class _Run:
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
+        self.images = image_data(message for spec in (*self.pack_specs, *self.load_custom_specs) for message in spec.messages)
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
         self.ceiling_constrains_pool = config.concurrency is not None and peak["peak"] > config.concurrency
@@ -1126,6 +1127,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             if (defer_attribution or defer_policy or defer_access) and (context := getattr(client, "tls_context", None)) is not None:
                 run.deferred_tls_contexts[target.name] = context
             client.logprob_budget = run.logprob_budget
+            client.images = run.images
             client.on_response = lambda: run.endpoint_response(target.name)
             data = run.observations[target.name]["serving_telemetry"]
             data["host_configured"] = bool(target.host_metrics_url)
