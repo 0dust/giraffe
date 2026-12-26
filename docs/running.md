@@ -465,7 +465,10 @@ use `giraffe baseline save runs/before baselines/local.json`.
 Saving is explicit. Later runs do not replace the baseline; replacement requires
 `baseline save ... --replace`. A baseline may contain failures. Absolute checks
 evaluate the current run while comparison reports changes against the reference.
-Incompatible workloads leave metric comparison inconclusive. See
+If an older Giraffe version left [repeated-text replies](#response-warnings)
+unscored that the current version counts as wrong, the affected correctness
+comparison is inconclusive and names the run to rerun. Timing still compares, except
+for multi-user tests. Incompatible workloads leave metric comparison inconclusive. See
 [deployment and comparison evidence](workloads.md#deployment-metadata).
 
 For runs containing only access, serving, correctness, JSON, first-output and

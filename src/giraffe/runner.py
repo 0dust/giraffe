@@ -1619,8 +1619,10 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             metrics.update(assessed)
             metrics["fixtures"] = sorted({r.fixture_id for r in records})
             if status == "fail":
-                metrics["answer_misses"] = misses([r for r in records if not capped_unscored(r)])
-                summary = summary.removesuffix(".") + "; " + misses_text(metrics["answer_misses"]) + "."
+                metrics["answer_misses"] = misses(records)
+                # capped_sentence counts the cut-off replies; naming them here too would repeat it.
+                shown = misses([r for r in records if not capped_unscored(r)])
+                summary = summary.removesuffix(".") + "; " + misses_text(shown) + "."
                 detail = "" if pack_active else _concurrency_role(run, metrics, records, warm, all_records)
             if "concurrency_evidence" in metrics:
                 caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target))
@@ -2225,7 +2227,8 @@ def _base_manifest(config: RunConfig) -> dict:
     return {"config": config_values,
             "invocation": {"source": "python_api", "argv": None},
             "timing_measurement_version": TIMING_MEASUREMENT_VERSION,
-            "outcome_counting_version": states.OUTCOME_COUNTING_VERSION}
+            "outcome_counting_version": states.OUTCOME_COUNTING_VERSION,
+            "answer_scoring_version": states.ANSWER_SCORING_VERSION}
 
 
 def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: RunConfig) -> RunReport:

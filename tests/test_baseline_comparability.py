@@ -52,6 +52,36 @@ def test_comparison_requires_both_sides_on_current_outcome_counting(current_vers
     assert result.baseline["comparability"] == target["comparability"] == verdict
 
 
+@pytest.mark.parametrize("change,named", [
+    ({}, True),
+    ({"response_warnings": []}, False),
+    ({"finish_reason": "stop"}, False),
+    ({"score": True}, False),
+    ({"scorer": "judge"}, False),
+    ({"required": False}, False),
+    ({"target": "other"}, False),
+])
+def test_answer_scoring_reason_needs_a_loop_the_older_rules_left_unscored(change, named):
+    from giraffe.models import EvaluationEvidence
+
+    current = make_report()
+    current.manifest["answer_scoring_version"] = states.ANSWER_SCORING_VERSION
+    previous = current.model_copy(deep=True)
+    del previous.manifest["answer_scoring_version"]
+    change = dict(change)
+    required, scorer = change.pop("required", True), change.pop("scorer", "contains")
+    for run in (current, previous):
+        run.checks[0].required = required
+    previous.requests[0] = previous.requests[0].model_copy(update={
+        "finish_reason": "length", "score": None, "response_warnings": ["repeated_tail"],
+        "evaluation": EvaluationEvidence(messages=[], scorer=scorer, expected="42"), **change})
+    target, = compare_baseline(current, previous).baseline["targets"]
+    reasons = [detail for detail in target["reason_details"] if detail["code"] == "answer_scoring_differs"]
+    # Serving shares the request but is not decided by answers.
+    assert reasons == ([{"code": "answer_scoring_differs", "side": "baseline",
+                         "text": "Answer scoring rules differ for correctness; rerun the baseline run."}] if named else [])
+
+
 def test_older_counting_pair_with_different_retention_is_not_comparable():
     """Two reports saved by main (counting v1, schema 6): identical results, retention all vs none.
 

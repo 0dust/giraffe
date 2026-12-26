@@ -1154,6 +1154,15 @@ def _repeated_tail(answer: str, end: int) -> bool:
     return False
 
 
+def _loop_starts_expected(actual: str, expected: str) -> bool:
+    """Whether the repeated tail is an unfinished ``contains`` answer that itself repeats."""
+    # A shorter overlap lies inside one looped phrase and says nothing about the answer.
+    # Two characters before it are enough for the boundary rules in ``_contains``.
+    return any(actual.endswith(expected[:n]) and _repeated_tail(expected[:n], n)
+               and _contains(actual[-n - 2:] + expected[n:], expected)
+               for n in range(_MIN_REPEATED_CHARS, len(expected)))
+
+
 def _response_warnings(answer: str) -> list[ResponseWarning]:
     end = len(answer.rstrip())
     warnings: list[ResponseWarning] = []
@@ -1273,7 +1282,8 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
             score, lenient = exact_matches(actual, expected, spec.workload)
         else:
             score = _contains(actual, expected)
-        if expected.startswith(actual):
+        if expected.startswith(actual) or (
+                spec.scorer == "contains" and code == rc.ANSWER_REPEATED_TEXT and _loop_starts_expected(actual, expected)):
             code = rc.ANSWER_TRUNCATED  # The expected answer may itself repeat and still be unfinished.
         # A loop that never gave the answer is wrong: a larger cap only extends it.
         looped = code == rc.ANSWER_REPEATED_TEXT and not _contains(actual, expected)

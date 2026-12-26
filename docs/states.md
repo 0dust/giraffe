@@ -166,6 +166,7 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `judge_incomplete` | `unknown` | Judge results are incomplete. |
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
 | `cancellation_grading_differs` | `not_comparable` | Required cancellation grading versions differ or the grading is missing or invalid. |
+| `answer_scoring_differs` | `not_comparable` | Answer scoring rules differ and the older run left repeated-text replies unscored; rerun the older side (`side`). |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
@@ -444,6 +445,14 @@ count differently. If one side is older, the reason is `outcome_counting_differs
 with `side` naming it ("rerun the baseline" or "rerun the current run"). If both are
 older, the reason is `outcome_counting_outdated` ("rerun both runs"). Both are
 `not_comparable`.
+
+New manifests also declare `answer_scoring_version: 2`; a manifest without the key
+used version 1, which left every unmatched `exact` or `contains` answer at the output
+cap unscored. When the versions differ and the older run has unscored `exact` or `contains` replies that
+[repeat text until the output cap](running.md#response-warnings), the affected
+correctness comparisons are withheld with `answer_scoring_differs`. Timing and
+delivery still compare, except in `multi_user`, where a wrong answer is also a
+request error.
 
 ## Run state
 

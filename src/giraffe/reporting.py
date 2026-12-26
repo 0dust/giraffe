@@ -2926,6 +2926,15 @@ def _cancellation_grading(check: CheckResult | None) -> int | None:
     return None
 
 
+def _unscored_by_older_rules(run: RunReport, records: list[RequestRecord]) -> list[RequestRecord]:
+    """Answers an older scoring version left unscored that the current rules may count as wrong."""
+    if run.manifest.get("answer_scoring_version", 1) == states.ANSWER_SCORING_VERSION:
+        return []
+    return [r for r in records if r.finish_reason == "length" and r.score is None
+            and "repeated_tail" in r.response_warnings
+            and r.evaluation and r.evaluation.scorer in {"exact", "contains"}]
+
+
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
     from .gateway_policy import VERSION as POLICY_VERSION
@@ -3135,7 +3144,13 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 "evidence_ids": [request_id for user in current_users for request_id in user["request_ids"]]})
         slot_changes = _scheduled_user_slot_changes(report, baseline, name)
         user_details = []
-        user_rows, user_reasons = _compare_user_delivery(
+        older_scoring_sides = {}
+        if report.manifest.get("answer_scoring_version", 1) != baseline.manifest.get("answer_scoring_version", 1):
+            older_scoring_sides = {check: side for side, run in (("current", report), ("baseline", baseline))
+                                   for record in _unscored_by_older_rules(run, run.requests)
+                                   if record.target == name for check in record.check_ids}
+        # A wrong multi-user answer is also a request error, so its delivery rows depend on scoring too.
+        user_rows, user_reasons = ([], []) if "multi_user" in older_scoring_sides else _compare_user_delivery(
             report, baseline, name, target_reasons, threshold, slot_changes, details=user_details)
         rows.extend(user_rows)
         qualified_user_probes = {row["scenario"] for row in user_rows if row.get("timing_exposure_qualified")}
@@ -3185,7 +3200,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             for check, scenario in sorted(group_keys):
                 if check == "gateway_policy":
                     continue
-                if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
+                if (check in non_verdict_checks or (check == "cancellation" and cancellation_reason)
+                        or (check == "multi_user" and check in older_scoring_sides)):
                     continue
                 current_records = current_groups.get((check, scenario), [])
                 old_records = old_groups.get((check, scenario), [])
@@ -3379,6 +3395,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                 warn("missing_timing", "Per-response timing evidence is incomplete; missing clocks remain unknown.")
                         if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
                             warn("timing_version", "Client timing measurement boundaries differ; rerun the baseline.")
+                    if metric == "correctness_rate" and check in older_scoring_sides and (
+                            _unscored_by_older_rules(report, current_records)
+                            or _unscored_by_older_rules(baseline, old_records)):
+                        warn("answer_scoring_version",
+                             f"Answer scoring rules differ; rerun the {older_scoring_sides[check]} run.")
                     if warnings:
                         if initial_uncertainty:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
@@ -3424,6 +3445,15 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             **{check: {"correctness_rate"} for check in
                ("correctness", "json", "context", "tools", "consistency")},
         }
+        # Load is judged by its acceptance points, not by its correctness row.
+        scoring_checks = sorted(check for check in older_scoring_sides
+                                if check != "load" and check not in non_verdict_checks
+                                and "correctness_rate" in verdict_metrics.get(check, {"correctness_rate"}))
+        if scoring_checks:
+            side = older_scoring_sides[scoring_checks[0]]
+            _comparison_reason(target_reasons, target_details,
+                               f"Answer scoring rules differ for {', '.join(scoring_checks)}; rerun the {side} run.",
+                               "answer_scoring_differs", side=side)
         request_paths = ((set(CHECK_NAMES) - non_request_checks)
                          | {check for check, _ in group_keys})
         selected_checks = {check.id for check in report.checks

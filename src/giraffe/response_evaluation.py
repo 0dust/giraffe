@@ -269,9 +269,10 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
                                    f"for declared context_limit {context_limit} (70% estimated, 85% server-reported).")
         why = [rc.reason("context_rejected_below_limit", rejected_tokens=disproving[0], context_limit=context_limit)]
     elif cannot_meet_correctness(metrics, limits.min_correctness):
-        metrics["answer_misses"] = misses([r for r in records if not capped_unscored(r)])
+        metrics["answer_misses"] = misses(records)
+        shown = misses([r for r in records if not capped_unscored(r)])
         status, summary = "fail", (correctness_sentence(metrics["correct"], metrics["scored"], limits.min_correctness)
-                                   + "; " + misses_text(metrics["answer_misses"]) + ".")
+                                   + "; " + misses_text(shown) + ".")
         detail = ""
         why = [rc.reason("correctness_below_limit", correct=metrics["correct"], scored=metrics["scored"],
                          min_correctness=limits.min_correctness)]

@@ -150,6 +150,32 @@ def test_capped_answer_scores_and_codes(scorer, expected, answer, score, code):
     assert score_response(spec, result.model_copy(update={"finish_reason": "stop"})).score_code is None
 
 
+ZEROS = "0" * 64 + "1234"
+WARRANTY = "The warranty covers parts and labour for twenty four months from the date of delivery to the original buyer."
+
+
+@pytest.mark.parametrize("scorer,expected,answer,score,code", [
+    # An introduction is allowed, so the capped repetition may still be the start of the answer.
+    ("contains", ZEROS, "Checksum: " + "0" * 64, None, "truncated"),
+    ("contains", "ha " * 100 + "end", "Laughing: " + "ha " * 60, None, "truncated"),
+    # An exact answer is already wrong once it has an introduction.
+    ("exact", ZEROS, "Checksum: " + "0" * 64, False, "repeated_text"),
+    # More digits than expected: finishing it could never satisfy the scorer's boundaries.
+    ("contains", ZEROS, "0" * 200, False, "repeated_text"),
+    ("contains", ZEROS, "-" + "0" * 64, False, "repeated_text"),
+    ("contains", ZEROS, "Total 1." + "0" * 64, False, "repeated_text"),
+    ("contains", ZEROS, LOOP, False, "repeated_text"),
+    # The looped phrase shares its start with an answer that does not itself repeat.
+    ("contains", WARRANTY, (WARRANTY.replace("original buyer", "first purchaser") + " ") * 10 + WARRANTY[:80],
+     False, "repeated_text"),
+    ("contains", "ha ha end", "Laughing: " + "ha " * 60, False, "repeated_text"),
+])
+def test_capped_loop_may_be_an_unfinished_repetitive_answer(scorer, expected, answer, score, code):
+    spec = _spec(scorer=scorer, expected=expected)
+    result = score_response(spec, record(spec, answer, finish_reason="length"))
+    assert (result.score, result.score_code) == (score, code)
+
+
 @pytest.mark.parametrize("scorer", ["exact", "contains"])
 def test_finished_loops_score_as_before_without_a_code(scorer):
     spec = _spec(scorer=scorer, expected="Ottawa")

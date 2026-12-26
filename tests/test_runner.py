@@ -4,12 +4,14 @@ import asyncio
 import json
 import time
 import uuid
+from collections import Counter
 from datetime import datetime, timezone
 
 import pytest
 
 from giraffe import clock, runner, states
 from giraffe import reason_codes as rc
+from giraffe.fixtures import TRUNCATED_ANSWER
 from giraffe.models import Limits, RequestRecord, RunConfig, Target
 from tests.reasons import assert_reasons
 from tests.virtual_clock import run_virtual
@@ -4612,9 +4614,10 @@ def test_context_counts_a_cut_off_reply_once(client, monkeypatch):
     report, _ = run_replies(client, monkeypatch, [capped(LOOP)] * 50, "context", context_limit=4096)
     cut = [r.model_copy(update={"id": r.id + "-cut", "score": None, "score_code": "truncated"}) for r in report.requests]
     records = report.requests + cut
-    status, summary, *_ = evaluate_context(records, Limits(), stats=runner._stats(records), context_limit=4096,
+    status, summary, metrics, *_ = evaluate_context(records, Limits(), stats=runner._stats(records), context_limit=4096,
                                            max_output_tokens=128, calibration=None, unfinished=False)
     assert status == "fail" and "repeated text until the output cap in 1 of 1" in summary
+    assert {(row["scored"], row["failed"], row["unscored"]) for row in metrics["answer_misses"]} == {(1, 1, 1)}
     assert "more not scored" not in summary
 
 
@@ -4653,3 +4656,175 @@ def test_retention_none_keeps_the_score_code(client, monkeypatch):
     saved = _retained(report).requests
     assert all(not r.output for r in saved)
     assert [r.score_code for r in saved] == ["repeated_text", "truncated"] * 3
+
+
+def saved_by_scoring_version_1(report):
+    """The same replies as saved before loops counted as wrong: no version, code or score for a cut-off reply."""
+    old = report.model_copy(deep=True, update={"run_id": "older"})
+    del old.manifest["answer_scoring_version"]
+    for index, record in enumerate(old.requests):
+        if record.score_code is not None:
+            old.requests[index] = record.model_copy(update={
+                "score": None, "score_code": None, "score_message": TRUNCATED_ANSWER, "answer_diff": None})
+    return old
+
+
+def compared(current, baseline):
+    from giraffe.reporting import compare_baseline
+
+    result = compare_baseline(current, baseline).baseline
+    target, = result["targets"]
+    assert result["comparability"] == target["comparability"]
+    rows = {(row["check"], row["scenario"], row["metric"]): row for row in target["comparisons"]}
+    return target, rows, [detail for detail in target["reason_details"] if detail["code"] == "answer_scoring_differs"]
+
+
+def withheld_rows(rows):
+    return {key for key, row in rows.items()
+            if "answer_scoring_version" in {warning["code"] for warning in row.get("warnings", [])}}
+
+
+def every(count, reply, *, start=0, scenario=None):
+    """Replace every ``count``-th exact or contains answer, optionally in one scenario."""
+    seen = iter(range(start, 10_000))
+
+    def pick(spec):
+        if spec.scorer not in {"exact", "contains"} or scenario not in {None, spec.scenario}:
+            return {}
+        return reply if next(seen) % count == 0 else {}
+    return pick
+
+
+SCORED_RUN = {"samples": 30, "max_requests": 1000, "max_duration_seconds": 60,
+              "limits": Limits(min_samples=5, min_correctness=.5)}
+
+
+def scored_run(client, monkeypatch, pick, check_id="correctness", **options):
+    with monkeypatch.context() as patch:
+        return run_replies(client, patch, [pick] * 2000, check_id, **SCORED_RUN | options)[0]
+
+
+@pytest.mark.parametrize("older_side", ["baseline", "current"])
+@pytest.mark.parametrize("check_id,options", [
+    ("correctness", {}), ("context", {"context_limit": 4096}), ("cancellation", {}), ("recovery", {})])
+def test_identical_loops_are_not_a_regression_across_scoring_versions(client, monkeypatch, check_id, options, older_side):
+    report = scored_run(client, monkeypatch, every(3, capped(LOOP)), check_id, **options)
+    assert report.manifest["answer_scoring_version"] == 2
+    old = saved_by_scoring_version_1(report)
+    target, rows, reasons = compared(*((report, old) if older_side == "baseline" else (old, report)))
+    assert target["status"] == "inconclusive" and target["comparability"] == "not_comparable"
+    text = f"Answer scoring rules differ for {check_id}; rerun the {older_side} run."
+    assert reasons == [{"code": "answer_scoring_differs", "text": text, "side": older_side}]
+    withheld = withheld_rows(rows)
+    assert withheld and {(check, metric) for check, _, metric in withheld} == {(check_id, "correctness_rate")}
+    for key in withheld:
+        assert rows[key]["status"] == "inconclusive"
+        assert f"rerun the {older_side} run" in rows[key]["reason"]
+    # The observed values stay visible.
+    assert any(rows[key]["current"] is not None and rows[key]["baseline"] is not None for key in withheld)
+    assert any(metric == "latency_ms" and row["status"] == "pass" for (_, _, metric), row in rows.items())
+
+
+def test_clean_older_baseline_still_catches_new_loops(client, monkeypatch):
+    old = saved_by_scoring_version_1(scored_run(client, monkeypatch, every(1, {})))
+    loops = every(3, capped(LOOP))
+    # The current run's own unscored loops, which include the answer, already follow the current rules.
+    answer_loops = every(7, looped_answer, start=1)
+    report = scored_run(client, monkeypatch, lambda spec: loops(spec) or (
+        looped_answer(spec) if answer_loops(spec) else {}))
+    assert {r.score for r in report.requests if r.score_code == "repeated_text"} == {False, None}
+    target, rows, reasons = compared(report, old)
+    assert target["status"] == "fail" and target["comparability"] == "comparable"
+    assert not reasons and not withheld_rows(rows)
+
+
+@pytest.mark.parametrize("save", [lambda report: report, saved_by_scoring_version_1], ids=["current", "older"])
+def test_equal_scoring_versions_still_compare(client, monkeypatch, save):
+    report = scored_run(client, monkeypatch, every(3, capped(LOOP)))
+    worse = scored_run(client, monkeypatch, every(1, {"output": "wrong"}))
+    for current in (report, worse):
+        target, rows, reasons = compared(save(current), save(report))
+        assert (target["status"] == "fail") == (current is worse), target["summary"]
+        assert target["comparability"] == "comparable" and not reasons and not withheld_rows(rows)
+
+
+def test_ordinary_truncation_keeps_an_older_baseline_comparable(client, monkeypatch):
+    report = scored_run(client, monkeypatch, every(30, CUT, start=1))
+    assert sum(r.score is None for r in report.requests) == 1
+    worse = scored_run(client, monkeypatch, every(5, {"output": "wrong"}))
+    old = saved_by_scoring_version_1(report)
+    for current, status in ((report, "pass"), (worse, "fail")):
+        target, rows, reasons = compared(current, old)
+        assert target["status"] == status, target["summary"]
+        assert not reasons and not withheld_rows(rows)
+
+
+def test_serving_comparison_does_not_depend_on_answer_scoring(client, monkeypatch):
+    report = scored_run(client, monkeypatch, every(3, capped(LOOP)), "serving")
+    target, rows, reasons = compared(report, saved_by_scoring_version_1(report))
+    assert target["status"] == "pass", target["summary"]
+    assert not reasons and target["comparability"] == "comparable"
+    assert withheld_rows(rows)
+
+
+def test_older_loops_withhold_only_their_own_scenario(client, monkeypatch):
+    old = saved_by_scoring_version_1(scored_run(
+        client, monkeypatch, every(3, capped(LOOP), scenario="recovery"), "recovery", sustained_seconds=.2))
+    report = scored_run(client, monkeypatch, every(2, {"output": "wrong"}, scenario="sustained"), "recovery", sustained_seconds=.2)
+    target, rows, reasons = compared(report, old)
+    assert target["status"] == "fail"
+    assert rows["recovery", "sustained", "correctness_rate"]["status"] == "fail"
+    assert withheld_rows(rows) == {("recovery", "recovery", "correctness_rate")}
+    assert len(reasons) == 1
+
+
+@pytest.mark.parametrize("max_error_percent", [0, 50])
+def test_older_multi_user_loops_withhold_the_whole_check(client, monkeypatch, tmp_path, max_error_percent):
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps([{"fixture_id": "hello", "scorer": "contains", "expected": "Bonjour",
+                                 "messages": [{"role": "user", "content": "Say hello"}]}]))
+    loops = every(5, capped(LOOP))
+    report = scored_run(
+        client, monkeypatch, lambda spec: loops(spec) or {"output": "Bonjour"}, "multi_user", custom_fixtures=str(path),
+        max_requests=None, max_duration_seconds=10, concurrency=5,
+        multi_user={"levels": [2], "duration_seconds": 2, "think_time_seconds": {"values": [.01]},
+                    "pass_criteria": {"max_error_percent": max_error_percent}})
+    assert any(r.score is False for r in report.requests)
+    target, rows, reasons = compared(report, saved_by_scoring_version_1(report))
+    assert target["status"] == "inconclusive" and [reason["side"] for reason in reasons] == ["baseline"]
+    assert not any(check == "multi_user" for check, _, _ in rows)
+    # The same version on both sides still compares.
+    _, rows, reasons = compared(report, report)
+    assert not reasons and any(check == "multi_user" for check, _, _ in rows)
+
+
+def test_load_acceptance_does_not_depend_on_answer_scoring(client, monkeypatch):
+    cfg = _pack_config(duration=1, criteria={"min_correct_percent": 0}, checks=["load"])
+    cfg.load_test.patterns.concurrent.enabled, cfg.load_test.patterns.concurrent.levels = True, [2]
+    original, pick = client.execute, every(5, capped(LOOP))
+
+    async def replied(self, spec, **kwargs):
+        return (await original(self, spec, **kwargs)).model_copy(update=pick(spec))
+
+    monkeypatch.setattr(client, "execute", replied)
+    report = run_virtual(monkeypatch, runner.run_suite(cfg))
+    target, rows, reasons = compared(report, saved_by_scoring_version_1(report))
+    assert not reasons and target["status"] == "pass", target["summary"]
+    assert withheld_rows(rows) and all(check == "load" for check, _, _ in withheld_rows(rows))
+
+
+def test_saved_misses_count_cut_off_replies_the_summary_names_once(client, monkeypatch):
+    seen = Counter()
+
+    def wrong_then_cut(spec):
+        seen[spec.fixture_id] += 1
+        return {"output": "wrong"} if seen[spec.fixture_id] == 1 else CUT
+
+    report, result = run_replies(client, monkeypatch, [wrong_then_cut] * 6)
+    assert result.status == "fail"
+    misses = result.metrics["answer_misses"]
+    assert {row["fixture_id"] for row in misses} == set(seen)
+    for row in misses:
+        assert (row["scored"], row["failed"], row["unscored"]) == (1, 1, seen[row["fixture_id"]] - 1)
+    assert sum(row["unscored"] for row in misses) == 6 - len(seen) > 0
+    assert "more not scored" not in result.summary and NOT_JUDGED in result.summary
