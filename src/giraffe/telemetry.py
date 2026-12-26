@@ -943,8 +943,8 @@ async def read_runtime_metrics(config, target, url, timeout, parse_body):
 
 def _parse_vllm_prefill(body, target, config):
     """vLLM's prefill counters as samples ``_counter_intervals`` can check, or why they are unusable."""
-    samples, reports_sources = [], False
-    for line in body.decode("utf-8").splitlines():
+    text, samples = body.decode("utf-8"), []
+    for line in text.splitlines():
         name = re.match(r"\s*([^\s{]+)", line)
         if not name or name[1] not in (*VLLM_PREFILL_SERIES, PROMPT_SOURCE_COUNTER):
             continue
@@ -956,7 +956,6 @@ def _parse_vllm_prefill(body, target, config):
         if match[4] and not -5 <= time.time() - float(match[4]) / 1000 <= config.metrics_max_age_seconds:
             return {"reason": "The metrics endpoint returned stale vLLM prefill series."}
         if name == PROMPT_SOURCE_COUNTER:
-            reports_sources = True
             # Without its source, this counter must match the histograms' engine and model labels.
             if labels.pop("source", None) != "local_compute":
                 continue
@@ -965,7 +964,8 @@ def _parse_vllm_prefill(body, target, config):
     if not families.issuperset(VLLM_PREFILL_SERIES):
         return {"reason": "The metrics endpoint lacks vLLM's prefill time and computed-token histograms. They need "
                           "vLLM 0.13.0 or later with statistics logging on."}
-    if reports_sources and PROMPT_SOURCE_COUNTER not in families:
+    # A HELP or TYPE line alone also shows that this vLLM has the counter.
+    if PROMPT_SOURCE_COUNTER in text and PROMPT_SOURCE_COUNTER not in families:
         return {"reason": "The metrics endpoint counts prompt tokens by source without the locally computed ones."}
     return {"status": states.TELEMETRY_AVAILABLE, "samples": samples}
 
@@ -1306,6 +1306,8 @@ def vllm_prefill_interval(before, after):
     computed, requests, seconds, timed = (deltas[name] for name in VLLM_PREFILL_SERIES)
     if requests != timed or any(not count and (computed[labels] or seconds[labels]) for labels, count in requests.items()):
         return {"reason": "vLLM's prefill time and token histograms cover different requests."}
+    if any(tokens and not seconds[labels] for labels, tokens in computed.items()):
+        return {"reason": "vLLM recorded computed tokens without any prefill time."}
     # A disaggregated decode worker reports the prefill worker's cached count, so its histogram
     # can claim tokens it never computed.
     if has_sources and deltas[PROMPT_SOURCE_COUNTER] != computed:

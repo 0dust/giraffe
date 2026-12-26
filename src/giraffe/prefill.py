@@ -366,9 +366,10 @@ def _server_wide_exclusion(reading, records, planned):
     if reason := reading.get("reason"):
         return reason
     requests, computed, seconds = (reading.get(key) for key in ("requests", "computed_tokens", "prefill_seconds"))
+    unusable = "vLLM recorded no usable prefill work for this length."
     if (type(requests) is not int or type(computed) is not int or type(seconds) is not float
             or not math.isfinite(seconds) or computed <= 0 or seconds <= 0):
-        return "vLLM recorded no usable prefill work for this length."
+        return unusable
     if len(records) != planned or any(
             record.sent is not True or record.status != states.REQUEST_COMPLETED or record.http_status != 200
             or not record.input_tokens for record in records):
@@ -390,6 +391,8 @@ def _server_wide_exclusion(reading, records, planned):
                                         record.elapsed_ms) if mark is not None) + WINDOW_TOLERANCE_MS for record in records)
     if not seconds * 1000 <= longest:
         return "vLLM's prefill time exceeds the time Giraffe measured for these requests."
+    if not math.isfinite(computed / seconds):
+        return unusable
     return None
 
 

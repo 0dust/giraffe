@@ -231,10 +231,14 @@ def test_unusable_series_are_unavailable(monkeypatch, render, reason):
         assert row["reason"].endswith(reason)
 
 
-def test_a_decode_worker_cannot_hide_behind_a_missing_local_counter(monkeypatch):
-    server_wide = rows(run(monkeypatch, add=decode_worker, render=lines(
-        lambda line: None if 'source="local_compute"' in line else line)))
-    for row in server_wide.values():
+def declared_without_samples(endpoint, text):
+    return "# TYPE vllm:prompt_tokens_by_source_total counter\n" + without_source_counter(endpoint, text)
+
+
+@pytest.mark.parametrize("render", [
+    lines(lambda line: None if 'source="local_compute"' in line else line), declared_without_samples])
+def test_a_decode_worker_cannot_hide_behind_a_missing_local_counter(monkeypatch, render):
+    for row in rows(run(monkeypatch, add=decode_worker, render=render)).values():
         assert row["reason"].endswith("counts prompt tokens by source without the locally computed ones.")
 
 
@@ -247,12 +251,11 @@ def test_a_source_counter_that_disappears_is_unavailable(monkeypatch):
     assert server_wide[2048]["reason"] == DIFFERENT_ENGINES
 
 
-def second_engine(endpoint, text, tokens=0):
-    idle = 'engine="1",model_name="m"'
+def second_engine(endpoint, text, tokens=0, requests=0, seconds=0):
     return without_source_counter(endpoint, text) + "".join(
-        f"vllm:request_prefill_{name}{{{idle}}} {amount}\n" for name, amount in (
-            ("kv_computed_tokens_sum", tokens), ("kv_computed_tokens_count", 0),
-            ("time_seconds_sum", 0), ("time_seconds_count", 0)))
+        f'vllm:request_prefill_{name}{{engine="1",model_name="m"}} {amount}\n' for name, amount in (
+            ("kv_computed_tokens_sum", tokens), ("kv_computed_tokens_count", requests),
+            ("time_seconds_sum", seconds), ("time_seconds_count", requests)))
 
 
 def test_fresh_timestamps_and_an_idle_second_engine_keep_the_rate(monkeypatch):
@@ -269,6 +272,32 @@ def test_tokens_without_a_request_are_unavailable(monkeypatch):
 
     for row in rows(run(monkeypatch, render=growing)).values():
         assert row["reason"] == "vLLM's prefill time and token histograms cover different requests."
+
+
+@pytest.mark.parametrize("timed", [True, False])
+def test_every_engine_that_computed_tokens_needs_prefill_time(monkeypatch, timed):
+    other = {"tokens": 0, "requests": 0, "seconds": 0}
+    seen = []
+
+    def alternate(change, timings):
+        seen.append(None)
+        if len(seen) % 2:
+            other["tokens"] += change["tokens"]
+            other["requests"] += 1
+            other["seconds"] += change["seconds"] if timed else 0
+            change.update(dict.fromkeys(change, 0))
+
+    server_wide = rows(run(monkeypatch, add=alternate, render=lambda endpoint, text: second_engine(endpoint, text, **other)))
+    for row in server_wide.values():
+        if timed:
+            assert row["tokens_per_second"] == pytest.approx(1000 / MS_PER_TOKEN)
+        else:
+            assert row["reason"] == "vLLM recorded computed tokens without any prefill time."
+
+
+def test_a_rate_too_large_to_represent_is_unavailable(monkeypatch):
+    for row in rows(run(monkeypatch, add=lambda change, _: change.update(seconds=1e-310))).values():
+        assert (row["state"], row["reason"]) == ("unavailable", "vLLM recorded no usable prefill work for this length.")
 
 
 def test_one_failed_read_ends_the_reads_so_requests_keep_their_time(monkeypatch):
