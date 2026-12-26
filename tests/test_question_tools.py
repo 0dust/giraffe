@@ -772,6 +772,7 @@ EMPTY_ARGUMENTS = [{"role": "assistant", "tool_calls": [call(arguments="")]}, PL
 CAPTURED = {
     "null response fields": ([user(refusal=None, audio=None, function_call=None, annotations=None)], [user()]),
     "empty response fields": ([user(refusal=[], audio=[], function_call=[], annotations=[])], [user()]),
+    "null reasoning": ([{**PLAIN_ANSWERED[0], "reasoning": None, "reasoning_content": None}, PLAIN_ANSWERED[1]], PLAIN_ANSWERED),
     "null name": ([user(name=None)], [user()]),
     "empty tool_calls": ([{"role": "assistant", "content": "Hi", "tool_calls": []}], [{"role": "assistant", "content": "Hi"}]),
     "call index": (answered(index=0), PLAIN_ANSWERED),
@@ -800,7 +801,7 @@ def test_captured_messages_load_and_are_sent_without_meaningless_fields(monkeypa
 @pytest.mark.parametrize("messages,reason", [
     *(([user(**{key: value})], f"message {key} has a value Giraffe cannot replay") for key, value in {
         "refusal": "No.", "audio": {"id": "a"}, "function_call": {"name": "f", "arguments": "{}"},
-        "annotations": [{"type": "url_citation"}]}.items()),
+        "annotations": [{"type": "url_citation"}], "reasoning": "Think.", "reasoning_content": "Think."}.items()),
     ([user(name="")], "message name must be printable text"),
     ([user(name="  ")], "message name must be printable text"),
     ([user(name="a\nb")], "message name must be printable text"),
@@ -889,3 +890,102 @@ def test_plan_estimates_count_offered_tools_and_tool_calls(monkeypatch):
     for question in (case(big_call), {**small, "tools": big_tools}):
         assert input_bucket(9000) in buckets(question)
         assert saved_shape_warnings(pack_config([question], checks=["load"], load_test=load)) == []
+
+
+# --- Locally decided replies, explanations and the shown error ---------------------------------
+
+JUDGE = {"judging": {"judges": [{"name": "j", "url": "http://judge", "model": "m"}]}}
+
+
+@pytest.mark.parametrize("tool_reply", [True, False])
+def test_recovery_keeps_the_score_of_a_tool_call_reply_to_a_judge_question(tmp_path, tool_reply):
+    from giraffe.evidence import recover_evidence
+
+    question = case(scorer="judge")
+    config = pack_config([question], **JUDGE)
+    record = judged_tool_reply().model_copy(update={"tool_call_reply": tool_reply})
+    record = score_response(pack_specs(config)[0], record.model_copy(update={"score": None}))
+    if not tool_reply:
+        record = record.model_copy(update={"score": False, "score_message": "Judged"})
+    assert record.evaluation.scorer == "judge" and record.score is False
+    now = datetime.now(timezone.utc).isoformat()
+    dumped = config.model_dump(mode="json")
+    write_metadata(tmp_path, {"id": "r", "state": "interrupted", "started_at": now, "config": dumped,
+                              "targets": [{"name": "local", "model": "test", "url": "http://local"}]})
+    lines = [{"type": "header", "schema_version": "8", "manifest": {"config": dumped}},
+             {"type": "record", "budget_request_slot": 0, "record": record.model_dump(mode="json")}]
+    (tmp_path / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
+    recovered, = recover_evidence(tmp_path, {}).requests
+    # A judge outcome is never inferred; a tool-call reply never needed a judge.
+    assert (recovered.score, recovered.score_message) == (
+        (False, "Answered with a tool call") if tool_reply else (None, None))
+
+
+@pytest.mark.realtime(reason="an evaluator that ignores cancellation needs the real cleanup window")
+async def test_stopped_judging_does_not_count_tool_call_replies():
+    from giraffe import runner
+
+    async def never():
+        while True:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                if release.is_set():
+                    raise
+
+    release = asyncio.Event()
+    run = runner._Run(pack_config([case(scorer="judge")], **JUDGE), None, None)
+    reply = judged_tool_reply().model_copy(update={"fixture_id": run.pack_specs[0].fixture_id})
+    text = reply.model_copy(update={"id": "text", "tool_call_reply": False, "tool_calls": [], "score": None})
+    run.records = [reply, text]
+    evaluation = asyncio.create_task(never())
+    await asyncio.sleep(0)
+    try:
+        summary = await runner._stop_judging(evaluation, run)
+    finally:
+        release.set()
+        evaluation.cancel()
+        await asyncio.gather(evaluation, return_exceptions=True)
+    assert (summary["eligible_requests"], summary["judge_calls_total"]) == (1, 1)
+
+
+def test_an_unscored_tool_call_reply_is_explained_as_one(monkeypatch):
+    from giraffe.performance import build_performance
+
+    tool_server(monkeypatch)
+    question = case(scorer="none", must_not_contain=["4111"])
+    del question["expected"]
+    report = simulate(monkeypatch, [question], default_concurrency=2)
+    check = next(check for check in report.checks if check.id == "correctness")
+    assert check.status == "inconclusive"
+    assert "add an answer check to each question the model answered with a tool call" in check.summary
+    assert "AI judge" not in check.summary
+    text = json.dumps(build_performance(report, target="local"))
+    assert "replies were tool calls, and Must not contain alone cannot check them" in text
+    assert "no scorer reason" not in text
+
+
+@pytest.mark.parametrize("rejected_first", [True, False])
+def test_a_server_rejection_is_shown_before_other_errors(rejected_first):
+    from giraffe import runner
+
+    config = pack_config([case(), case(fixture_id="bad"), case(fixture_id="busy")])
+    run = runner._Run(config, None, None)
+    target = config.targets[0]
+
+    def rows(spec, **updates):
+        return [RequestRecord(id=f"{spec.fixture_id}-{scenario}", scenario=scenario, target=target.name,
+                              fixture_id=spec.fixture_id, check_ids=["correctness"],
+                              started_at="2026-12-06T00:00:00Z", workload=dict(spec.workload), **updates)
+                for scenario in ("pack_control", "pack_loaded")]
+
+    bad, busy, wrong = sorted(run.pack_specs, key=lambda spec: spec.fixture_id)
+    rejected = rows(bad, status="failed", valid=False, http_status=400, error_code="server_rejected",
+                    error="Server rejected the request: HTTP 400")
+    unavailable = rows(busy, status="failed", valid=False, http_status=503, error_code="server_unavailable",
+                       error="Server unavailable: HTTP 503")
+    run.records = [*rows(wrong, status="completed", valid=True, score=False),
+                   *(rejected + unavailable if rejected_first else unavailable + rejected)]
+    check = next(check for check in runner._checks(run, target) if check.id == "correctness")
+    text = f"{check.summary}\n{check.detail or ''}"
+    assert check.status == "fail" and "bad: Server rejected the request: HTTP 400" in text, text

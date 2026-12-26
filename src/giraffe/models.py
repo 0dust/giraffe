@@ -1221,7 +1221,7 @@ def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,
 
 
 # Reply fields that captured conversations carry but chat requests do not send.
-_RESPONSE_ONLY_FIELDS = ("refusal", "audio", "function_call", "annotations")
+_RESPONSE_ONLY_FIELDS = ("refusal", "audio", "function_call", "annotations", "reasoning", "reasoning_content")
 
 
 def _single_text_part(parts: list[Any]) -> str:

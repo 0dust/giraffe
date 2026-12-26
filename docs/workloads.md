@@ -404,8 +404,8 @@ arguments must be JSON text or empty. One message can hold up to 128 calls.
 
 Messages captured from an API load with these changes:
 
-- Fields without meaning are dropped: `refusal`, `audio`, `function_call` and
-  `annotations` when null or `[]`, a null `name`, an empty `tool_calls`, the `index` of
+- Fields without meaning are dropped: `refusal`, `audio`, `function_call`, `annotations`,
+  `reasoning` and `reasoning_content` when null or `[]`, a null `name`, an empty `tool_calls`, the `index` of
   a tool call, and a null `description`, `strict` or `parameters` of an offered tool.
 - Anything that can change the prompt is kept and sent: a message `name`, the
   `developer` role, and empty tool-call `arguments`.

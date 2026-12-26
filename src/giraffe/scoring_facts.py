@@ -5,11 +5,11 @@ from collections import Counter
 SCORERS = frozenset({"none", "exact", "contains", "choice", "json", "tool", "judge", "label"})
 
 def _score_message_code(message):
-    from .fixtures import REASONING_WITHOUT_ANSWER, REFUSAL_SCORE_MESSAGE, TRUNCATED_ANSWER
+    from .fixtures import REASONING_WITHOUT_ANSWER, REFUSAL_SCORE_MESSAGE, TOOL_CALL_REPLY, TRUNCATED_ANSWER
     messages = {TRUNCATED_ANSWER: "truncated", REASONING_WITHOUT_ANSWER: "reasoning_only",
                       "AI judgment pending.": "pending", "Answer not scored: request did not complete validly.": "invalid_request",
                       "AI judge panel tied": "tied", "AI judge evaluation incomplete": "incomplete",
-                      REFUSAL_SCORE_MESSAGE: "refused"}
+                      REFUSAL_SCORE_MESSAGE: "refused", TOOL_CALL_REPLY: "tool_call"}
     return messages.get(message)
 
 
@@ -31,7 +31,7 @@ def _bounded(facts):
             "judge_errors": sorted({_judge_error_category(error) for error in errors if isinstance(error, str)}),
             "judge_votes": max(0, min(votes, 8)) if isinstance(votes, int) else 0,
             "score_message_code": facts.get("score_message_code") if facts.get("score_message_code") in
-                                  {"truncated", "reasoning_only", "pending", "invalid_request", "tied", "incomplete", "refused"} else None,
+                                  {"truncated", "reasoning_only", "pending", "invalid_request", "tied", "incomplete", "refused", "tool_call"} else None,
             "evaluation_error": facts.get("evaluation_error") if facts.get("evaluation_error") in
                                 {"schema_recursion", "tool_evaluation_budget"} else None}
 
@@ -66,7 +66,7 @@ def _cause(record, facts, config):
     if (scorer is None or (scorer == "none" and not facts["forbidden"])
             or (not facts["expected"] and scorer in {"exact", "contains", "choice", "judge", "label"})):
         return "no_expected", None
-    if message in {"truncated", "reasoning_only"}:
+    if message in {"truncated", "reasoning_only", "tool_call"}:
         return message, None
     if scorer == "judge":
         # An absent config in older/synthetic reports cannot negate recorded votes.
@@ -137,6 +137,8 @@ def scoring_gap(f, check):
                       "Raise Output cap (--max-output-tokens) and rerun."),
         "reasoning_only": ("data_missing", f"{n} replies contain only reasoning and no final answer, so they could not be scored.",
                            "Raise Output cap (--max-output-tokens) so the model can finish reasoning and answer."),
+        "tool_call": ("not_applicable", f"{n} replies were tool calls, and Must not contain alone cannot check them, so they were not scored.",
+                      "Add an answer check to the question, or change it so that the model answers in text."),
         "evaluation_error": ("data_missing", f"{n} replies were not scored because the scorer hit its evaluation limit ({category}); this is not a wrong answer.",
                              "Simplify the JSON schema or tool expectation and rerun."),
         "invalid_reply": ("data_missing", f"{n} replies were invalid, so they could not be scored.", "Fix the failing requests first (see Outcomes)."),
