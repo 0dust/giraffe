@@ -174,19 +174,45 @@ def test_request_budget_leaves_attempts_unfinished_and_names_the_budget(monkeypa
     assert condition(report, "tools_auto_complete")["reason"] == "request budget reached"
 
 
-def test_target_that_uses_up_its_share_is_told_to_raise_the_budget(monkeypatch):
-    """The other target gives up early, so the run as a whole never reaches its request budget."""
+def two_targets(monkeypatch, second, *, delays=(0, 0), **updates):
     async def body():
-        with ScriptedEndpoint(lambda payload, n: "healthy") as good, \
-                ScriptedEndpoint(lambda payload, n: "http_error") as broken:
-            return await run_suite(config(good, broken, max_requests=20))
+        with ScriptedEndpoint(lambda payload, n: "healthy", lambda payload, n: delays[0]) as first, \
+                ScriptedEndpoint(lambda payload, n: second, lambda payload, n: delays[1]) as other:
+            return await run_suite(config(first, other, **updates))
+    return run_virtual(monkeypatch, body())
 
-    report = run_virtual(monkeypatch, body())
+
+@pytest.mark.parametrize("second, updates, abort, sent", [
+    # The other target gives up early, so the run as a whole never reaches its request budget.
+    ("http_error", {}, None, [10, 2]),
+    # The other target is slow, so the run ends at its deadline after this target used up its share.
+    ("healthy", {"delays": (0.5, 4), "max_duration_seconds": 30}, "maximum run duration reached", [10, 7]),
+])
+def test_target_that_uses_up_its_share_is_told_to_raise_the_budget(monkeypatch, second, updates, abort, sent):
+    report = two_targets(monkeypatch, second, max_requests=20, **updates)
     check = tools_check(report)
-    assert report.abort_reason is None
-    assert [len([r for r in report.requests if r.target == name]) for name in ("local", "local1")] == [10, 2]
+    assert report.abort_reason == abort
+    assert [len([r for r in report.requests if r.target == name]) for name in ("local", "local1")] == sent
     assert (check.status, check.reasons[0].code) == ("inconclusive", "budget_limited")
     assert "Request budget reached" in check.summary and "tool parser" not in check.summary
+    if abort:
+        assert tools_check(report, "local1").reasons[0].code == "time_limited"
+
+
+def test_user_stop_still_explains_a_target_that_had_used_up_its_share(monkeypatch):
+    async def body():
+        stop = asyncio.Event()
+        with SimEndpoint() as first, SimEndpoint(response_delay=lambda payload: 4) as other:
+            first.mode = other.mode = "healthy"
+            asyncio.get_running_loop().call_later(3, stop.set)
+            return await run_suite(config(first, other, checks=["correctness"], samples=12, max_requests=10),
+                                   stop_event=stop)
+
+    report = run_virtual(monkeypatch, body())
+    assert "request budget reached" in {
+        item["reason"] for item in report.observations["targets"]["local"]["conditions"]}
+    check = next(check for check in report.checks if check.id == "correctness" and check.target == "local")
+    assert (check.status, check.reasons[0].code) == ("inconclusive", "run_stopped_by_user")
 
 
 @pytest.mark.parametrize("samples", [1, 3])
