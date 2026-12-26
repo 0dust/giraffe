@@ -505,7 +505,7 @@ export function contentText(message) {
 export function imageCount(message) {
   return Array.isArray(message?.content) ? message.content.filter(part => part.type === 'image_url').length : 0;
 }
-const imagesLabel = count => `${count} ${count === 1 ? 'image' : 'images'}`;
+export const imagesLabel = count => `${count} ${count === 1 ? 'image' : 'images'}`;
 export function messageChars(message) {
   return codePoints(contentText(message)) + (message?.tool_calls?.length ? codePoints(JSON.stringify(message.tool_calls)) : 0);
 }

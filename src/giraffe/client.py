@@ -34,7 +34,7 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
-from giraffe.message_content import without_echoed_images
+from giraffe.message_content import IMAGE_DATA_OMITTED, without_quoted_images
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
@@ -287,16 +287,18 @@ def server_error_message(body: bytes, content_type: str | None, *, secrets: Iter
         return None
     if message is None:
         return None
-    message = _redact_credential_echoes(without_echoed_images(_single_line(message), messages), secrets)
+    message = _redact_credential_echoes(_single_line(message), secrets)
     if message is None:
         return None
     message = _LABELLED_AUTH.sub(REDACTED, message)
     message = _LABELLED_COOKIE.sub(REDACTED, message)
     message = sanitize(_LABELLED_KEY.sub(REDACTED, message))
+    # After every credential step: a credential must be matched whole.
+    message = without_quoted_images(message, messages)
     if len(message) > MAX_SERVER_MESSAGE_CHARS:
         cut = MAX_SERVER_MESSAGE_CHARS - 1
         # Never leave a partial marker that reads like server text.
-        cut = next((match.start() for match in re.finditer(re.escape(REDACTED), message)
+        cut = next((match.start() for match in re.finditer(f"{re.escape(REDACTED)}|{re.escape(IMAGE_DATA_OMITTED)}", message)
                     if match.start() < cut < match.end()), cut)
         message = message[:cut].rstrip() + "…"
     return message or None

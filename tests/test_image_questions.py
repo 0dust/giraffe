@@ -6,6 +6,7 @@ import json
 import shlex
 import shutil
 import subprocess
+import sys
 import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,7 +17,7 @@ from pydantic import ValidationError
 
 from giraffe.cli import main
 from giraffe.client import server_error_message
-from giraffe.fixtures import load_custom_fixtures
+from giraffe.fixtures import load_custom_fixtures, score_response
 from giraffe.message_content import without_images
 from giraffe.models import ConfigDraft, RequestPackCase, RunConfig, SavedConfig
 from giraffe.cli_parser import load_report
@@ -248,7 +249,64 @@ def test_a_server_error_that_quotes_the_request_is_saved_without_the_image(tmp_p
     records = json.loads((output / "report.json").read_text())["requests"]
     messages = [record["server_message"] for record in records if record.get("server_message")]
     assert messages and all("model does not support images" in message for message in messages)
-    assert all("data:image/png;base64,[image data omit" in message for message in messages)
+    assert all(message.endswith("data:image/png;base64,…") for message in messages)
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("stream", [True, False])
+def test_an_answer_that_quotes_the_image_is_saved_without_it(tmp_path, stream):
+    # A text-only server can turn the parts into prompt text, so its model sees and repeats the data.
+    output = tmp_path / "run"
+    with server(f"apple {data_url()}") as (url, _):
+        main(["run", "--config", write_config(tmp_path, url, "pack", stream=stream), "--output", str(output)])
+    assert_no_image_data(output)
+    answers = {record.output for record in load_report(output).requests if record.fixture_id == "pack:fruit"}
+    assert answers == {"apple data:image/png;base64,[image data omitted]"}
+
+
+SLASHES = b"\xff" * 60 + bytes(range(200, 256)) + b"\xfb\xef\xbe" * 20
+
+
+@pytest.mark.parametrize("escape", [
+    lambda data: data, lambda data: data.replace("/", "\\/"), lambda data: data.replace("/", "\\\\\\/"),
+    lambda data: data.replace("+", "\\u002b").replace("/", "\\u002F"),
+    lambda data: data.replace("+", "%2B").replace("/", "%2f"),
+], ids=["plain", "json", "json twice", "json unicode", "url"])
+def test_escaped_image_data_is_removed_whole(escape):
+    data = base64.b64encode(SLASHES).decode()
+    messages = [user(image(data_url(SLASHES)))]
+    for quoted in (escape(data), escape(data)[:-30], "\\n" + escape(data)):
+        error = json.dumps({"error": f"bad url data:image/png;base64,{escape(data)} at 7; got {quoted}, sorry"}).encode()
+        redacted = server_error_message(error, "application/json", messages=messages)
+        # Only the letter of an escaped line break may stay beside the marker.
+        assert redacted.replace("\\[", "[") == (
+            "bad url data:image/png;base64,[image data omitted] at 7; got [image data omitted], sorry")
+
+
+def test_answers_keep_long_text_that_is_not_the_image():
+    own = "data:image/svg+xml;base64," + base64.b64encode(b"<svg>" + b"drawn by the model" * 9 + b"</svg>").decode()
+    path = "/usr/local/share/applications/fruit/catalogue/images/apple"
+    spec = pack_specs(pack_config())[0]
+    from tests.test_judging import record
+
+    answer = f"{own} {path} {OMITTED[-64:]}"
+    call = {"id": "c", "type": "function", "function": {"name": "show", "arguments": json.dumps({"url": data_url(), "to": path})}}
+    scored = score_response(spec, record(output=answer, reasoning=f"I see {DATA}", tool_calls=[call]))
+    assert scored.output == answer
+    assert scored.reasoning == "I see [image data omitted]"
+    assert json.loads(scored.tool_calls[0]["function"]["arguments"]) == {
+        "url": "data:image/png;base64,[image data omitted]", "to": path}
+    text_only = pack_specs(pack_config([case([{"role": "user", "content": "Hi"}])]))[0]
+    assert score_response(text_only, record(output=DATA)).output == DATA
+
+
+@pytest.mark.parametrize("secret", ["sk-" + "Ab1" * 20 + "-tail", "head." + DATA[100:160] + ".tail"])
+def test_credentials_are_redacted_whole_beside_images(secret):
+    body = json.dumps({"error": f"key {secret} rejected for {data_url()}"}).encode()
+    redacted = server_error_message(body, "application/json", secrets=[secret], messages=MESSAGES)
+    assert redacted == server_error_message(body, "application/json", secrets=[secret]).partition(" for ")[0] + (
+        " for data:image/png;base64,[image data omitted]")
+    assert "tail" not in redacted and "head" not in redacted and "sk-" not in redacted
 
 
 def test_only_requests_with_images_have_long_tokens_removed_from_server_errors():
@@ -272,7 +330,8 @@ def test_an_unused_pack_is_saved_without_its_images(tmp_path):
 
 @pytest.mark.asyncio
 @pytest.mark.realtime(reason="opens the real HTTP client over a mock transport")
-async def test_judges_receive_the_omitted_image(monkeypatch):
+@pytest.mark.parametrize("answer", ["apple", "It shows " + "data:image/png;base64," + DATA], ids=["plain", "quoting"])
+async def test_judges_receive_the_omitted_image(monkeypatch, answer):
     from giraffe.judging import judge_records
     from tests.test_judging import configuration, record, response, transport
 
@@ -285,7 +344,8 @@ async def test_judges_receive_the_omitted_image(monkeypatch):
     transport(monkeypatch, handler)
     judged = case(scorer="judge", rubric="Names the fruit.")
     spec = pack_specs(pack_config([judged], judging=configuration().judging.model_dump()))[0]
-    await judge_records(configuration(), [record().model_copy(update={"fixture_id": spec.fixture_id})], [spec])
+    answered = score_response(spec, record(output=answer).model_copy(update={"fixture_id": spec.fixture_id}))
+    await judge_records(configuration(), [answered], [spec])
     assert received and all(CANARY not in body and OMITTED in body for body in received)
 
 
@@ -349,6 +409,35 @@ def test_a_saved_image_run_needs_its_original_questions(tmp_path, capsys):
     assert page["from"] == f"giraffe run --from {shlex.quote(str(first.resolve()))} --request-pack <questions-file>"
     # The missing images do not block other checks from being added.
     assert page["needs_settings"]["json"] is None and page["needs_settings"]["scale_down"]
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+def test_a_pack_at_the_size_limit_can_run_again(tmp_path):
+    # The omitted form of a tiny image is longer than its data, so the saved pack is over 1 MiB.
+    pack = {"version": 1, "cases": [case([user(text(""), image(data_url(b"tiny")))])]}
+    pack["cases"][0]["messages"][0]["content"][0]["text"] = "x" * (2 ** 20 - len(json.dumps(pack)) - 8)
+    questions = tmp_path / "questions.json"
+    questions.write_text(json.dumps(pack))
+    first, second = tmp_path / "first", tmp_path / "second"
+    with server() as (url, _):
+        config = tmp_path / "giraffe.json"
+        config.write_text(json.dumps({"config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}],
+                                      "checks": ["correctness"], "request_source": "request_pack"}))
+        assert main(["run", "--config", str(config), "--request-pack", str(questions), "--output", str(first)]) != 4
+        saved = load_report(first).manifest["config"]
+        assert len(json.dumps(saved["request_pack"])) > 2 ** 20
+        assert main(["run", "--from", str(first), "--request-pack", str(questions), "--output", str(second)]) != 4
+    assert page_payload((first / "report.html").read_text())["next_run"]["needs_questions"] is True
+    pack["cases"][0]["messages"][0]["content"][0]["text"] += "x" * 200
+    with pytest.raises(ValidationError, match="exceeds 1 MiB"):
+        pack_config(pack["cases"])
+
+
+def test_images_are_not_kept_in_memory_after_use():
+    url = data_url(b"kept?" * 1000)
+    before = sys.getrefcount(url)
+    without_images([user(image(url))])
+    assert sys.getrefcount(url) == before
 
 
 def test_an_inline_pack_with_its_images_still_conflicts_with_a_pack_file(tmp_path, capsys):
@@ -489,6 +578,24 @@ console.log(JSON.stringify({rows:m.stackDetails(item).messages.map((row,i)=>m.st
     assert "2 images" in result["rows"][1] and "1 image" in result["rows"][3]
     assert result["excerpts"][1] == "[2 images] Which fruit?\nName é only." and result["excerpts"][3] == "[1 image]"
     assert result["kept"] == MESSAGES
+
+
+@pytest.mark.realtime(reason="runs the UI harness in a Node subprocess")
+def test_request_preview_counts_images_beside_the_text_size():
+    from tests.test_ux_catalogue import browser_logic
+
+    config = pack_config([case([user(image())]), case([{"role": "user", "content": "Hi"}], fixture_id="plain")])
+    browser_logic(f"const preview={json.dumps(pack_preview(config))};state.config={config.model_dump_json()};" + r"""
+state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:state.config};
+nodes['#request-pack-preview']={innerHTML:''};
+// The page counts the questions itself until the server has sent a preview.
+for(const cases of [preview.cases,[]]){
+ state.requestPreview={...state.requestPreview,data:{...preview,cases}};renderRequestPreview();
+ const markup=nodes['#request-pack-preview'].innerHTML;
+ assert.match(markup,/0 input characters · 1 image · weight/);
+ assert.match(markup,/2 input characters · weight/);
+}
+""")
 
 
 @pytest.mark.realtime(reason="runs the UI harness in a Node subprocess")

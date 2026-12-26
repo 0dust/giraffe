@@ -1772,7 +1772,8 @@ class RequestPack(Model):
                                  ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, TypeError, UnicodeError) as error:
             raise ValueError("request pack must contain finite JSON values") from error
-        if len(encoded) > MAX_REQUEST_PACK_BYTES:
+        # The omitted form of a small image is longer than its data, and a pack that holds it is never sent.
+        if len(encoded) > MAX_REQUEST_PACK_BYTES and not self.images_omitted:
             raise ValueError("request pack exceeds 1 MiB")
         return self
 

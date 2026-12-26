@@ -27,7 +27,8 @@ from referencing.exceptions import Unresolvable
 from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
-from giraffe.message_content import accepted_content, image_count, images_omitted, without_images
+from giraffe.message_content import (accepted_content, image_count, images_omitted, without_images,
+                                      without_quoted_images)
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence,
                            RecallDiagnostic, RequestPackCase, RequestRecord, RequestSpec, ResponseWarning, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation,
@@ -1275,6 +1276,10 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         "score_code": None,
         "recall_diagnostic": None,
         "forbidden_matches": None,
+        # The answer is saved and sent to judges, so image data it quotes is removed here, before both.
+        "output": without_quoted_images(record.output, spec.messages),
+        "reasoning": without_quoted_images(record.reasoning, spec.messages),
+        "tool_calls": without_quoted_images(record.tool_calls, spec.messages),
         "evaluation": EvaluationEvidence(
             messages=without_images(spec.messages), scorer=spec.scorer, expected=spec.expected,
             expected_provided=spec.expected_provided or spec.expected is not None,

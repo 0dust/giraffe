@@ -33,6 +33,9 @@ def load_request_pack(path: str | Path) -> RequestPack:
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Cannot read request pack: expected a local UTF-8 JSON file") from error
 
+JUDGING_NOTICE = ("AI judging runs after target traffic. Messages (without images), golden answers and generated answers "
+                  "are sent to every configured judge.")
+
 
 def pack_warnings(pack: RequestPack) -> list[str]:
     """Flag weak answer evidence without rejecting intentional copy/extraction cases."""
@@ -255,7 +258,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
         if set(config.checks) - {"load", "correctness"} and (config.max_requests is not None or config.max_duration_seconds is not None):
             warnings.append("Other selected checks consume additional shared request and time budget; their requests are not included in the pack subtotal.")
     if judging["active"]:
-        warnings.append("AI judging runs after target traffic. Messages (without images), golden answers and generated answers are sent to every configured judge.")
+        warnings.append(JUDGING_NOTICE)
         if judging["readiness_errors"]:
             warnings.append("Configure at least one judge with a name, URL and model before running judge-scored cases.")
     effective_requests = {_digest({"messages": spec.messages, **_effective(spec)}) for spec in specs}

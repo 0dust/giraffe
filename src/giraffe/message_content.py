@@ -10,14 +10,19 @@ import base64
 import binascii
 import hashlib
 import re
-from functools import lru_cache
+from collections.abc import Iterable
 from typing import Any
 
 _IMAGE_SHAPE = '{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,<data>"}}'
 _DATA_URL = re.compile(r"data:(image/[A-Za-z0-9.+-]+);base64,")
 _OMITTED = re.compile(r"omitted:image/[A-Za-z0-9.+-]+;bytes=\d+;sha256=[0-9a-f]{64}")
-# Base64 a server quoted back: anything after its data URL prefix, or a run too long to be a word.
-_ECHOED_DATA = re.compile(r"(?<=;base64,)[A-Za-z0-9+/]+={0,2}|[A-Za-z0-9+/]{40,}={0,2}")
+IMAGE_DATA_OMITTED = "[image data omitted]"
+# "+" and "/" as JSON or a URL may escape them.
+_ESCAPED_PLUS = re.compile(r"(?:\\+u00|%)2[bB]")
+_ESCAPED_SLASH = re.compile(r"\\+/|(?:\\+u00|%)2[fF]")
+_BASE64 = rf"(?:[A-Za-z0-9+/]|{_ESCAPED_PLUS.pattern}|{_ESCAPED_SLASH.pattern})"
+# Text that can be quoted image data: anything after a data URL prefix, or a run too long to be a word.
+_QUOTED_DATA = re.compile(rf"(?:(?<=;base64,){_BASE64}+|{_BASE64}{{40,}})={{0,2}}")
 
 
 def _image_file(url: str) -> tuple[str, bytes]:
@@ -76,8 +81,6 @@ def images_label(count: int) -> str:
     return f"{count} image{'' if count == 1 else 's'}"
 
 
-# Scoring runs beside measured requests and repeats the same few images.
-@lru_cache(maxsize=64)
 def _omitted(url: str) -> str:
     if _OMITTED.fullmatch(url):
         return url
@@ -109,8 +112,25 @@ def images_omitted(content: Any) -> bool:
         part["type"] == "image_url" and _OMITTED.fullmatch(part["image_url"]["url"]) for part in content)
 
 
-def without_echoed_images(text: str, messages: list[dict[str, Any]]) -> str:
-    """Server text without image data it may have quoted from these messages."""
-    if not any(image_count(message.get("content")) for message in messages):
-        return text
-    return _ECHOED_DATA.sub("[image data omitted]", text)
+def without_quoted_images(value: Any, messages: Iterable[dict[str, Any]]) -> Any:
+    """Text or JSON a server returned, without image data it quoted from these messages. The rest is unchanged."""
+    images = [part["image_url"]["url"].partition(",")[2] for message in messages
+              if image_count(message.get("content")) for part in message["content"] if part["type"] == "image_url"]
+    return _without_image_data(value, images) if images else value
+
+
+def _without_image_data(value: Any, images: list[str]) -> Any:
+    if isinstance(value, dict):
+        return {key: _without_image_data(item, images) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_without_image_data(item, images) for item in value]
+    if not isinstance(value, str):
+        return value
+
+    def replace(match: re.Match[str]) -> str:
+        data = _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", match[0])).rstrip("=")
+        # The middle identifies the image even if the quote is cut or touches other text.
+        middle = data[max(0, len(data) // 2 - 10):len(data) // 2 + 10]
+        return IMAGE_DATA_OMITTED if any(middle in image for image in images) else match[0]
+
+    return _QUOTED_DATA.sub(replace, value)

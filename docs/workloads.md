@@ -403,10 +403,10 @@ text `detail` beside `url`. It scores the text reply as for any other question.
 - **What is saved:** the type, size and SHA-256 of each image, as
   `omitted:image/png;bytes=1234;sha256=...`. The image data is not written to reports,
   the run journal or logs, and is not shown in results or by `giraffe validate` and
-  `giraffe preview`. If the server quotes the request in an error, Giraffe removes the
-  image data from the saved message. Files and commands you ask for that must run again
-  keep the images: `--save-config`, imported datasets, and in the UI the configuration
-  export and **Copy CLI** before a run.
+  `giraffe preview`. If the server quotes the image data in an error or an answer,
+  Giraffe replaces it with `[image data omitted]` before scoring and saving. Files and
+  commands you ask for that must run again keep the images: `--save-config`, imported
+  datasets, and in the UI the configuration export and **Copy CLI** before a run.
 - **Run again:** `giraffe run --from RUN_DIR` needs the original questions, so add
   `--request-pack FILE`. Two runs count as the same workload only if their images are
   identical.
