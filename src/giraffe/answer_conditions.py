@@ -105,10 +105,7 @@ def _multi_user_position(record: RequestRecord) -> AnswerPosition | None:
     if "user_id" not in work:
         return None
     scenario, population = work["scenario"], work["population"]
-    # Custom fixtures can carry their own role. Only matched windows record a matched sequence.
-    matched = "matched_work_sequence" in work
-    policy = tuple(work.get(key) if matched else None for key in ("role", "trigger", "heavy_profile"))
-    role = (scenario, population, work["user_id"], work["profile"], *policy)
+    role = (scenario, population, work["user_id"], work["profile"])
     labels = (_PHASES["measurement"], f"{population:,} user{'s' if population != 1 else ''}")
     user = int(work["user_id"].rpartition("-")[2])
     if scenario in ("arrivals", "recovery"):
@@ -121,5 +118,7 @@ def _multi_user_position(record: RequestRecord) -> AnswerPosition | None:
         conversation, turn = work["conversation_sequence"], work["turn_id"]
         return position((*role, work["mode"]), (conversation, turn), *labels,
                         user=user, conversation=conversation, turn=turn + 1)
-    sequence = work["matched_work_sequence" if matched else "request_sequence"]
-    return position((*role, "cancellation_role" in work), (sequence,), *labels, user=user, attempt=sequence)
+    # A custom fixture's own metadata stays on the request wherever the scenario does not overwrite it.
+    sequence = work["request_sequence" if scenario == "repeated_requests" else "matched_work_sequence"]
+    selected = scenario == "cancellation" and work.get("cancellation_role") in ("selected", "followup")
+    return position((*role, selected), (sequence,), *labels, user=user, attempt=sequence)

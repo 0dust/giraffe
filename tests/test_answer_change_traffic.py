@@ -155,22 +155,29 @@ def test_warmup_does_not_shift_measured_offers(tmp_path, monkeypatch):
     assert attempts(changes) == (10, 0, 0, 0) and unmatched(changes) == (0, 0)
 
 
-def test_a_custom_fixture_role_is_not_a_traffic_role(tmp_path, monkeypatch):
-    def settings(role):
-        fixtures = tmp_path / f"{role}.json"
+@pytest.mark.parametrize("scenario, before, after", [
+    ("repeated_requests", {"role": "legal"}, {"role": "finance"}),
+    ("repeated_requests", {"matched_work_sequence": 7}, {"matched_work_sequence": 7}),
+    ("repeated_requests", {}, {"matched_work_sequence": "foo"}),
+    ("cancellation", {}, {"cancellation_role": "nurse"}),
+])
+def test_custom_fixture_metadata_is_not_a_traffic_role(tmp_path, monkeypatch, scenario, before, after):
+    def settings(name, metadata):
+        fixtures = tmp_path / f"{name}.json"
         fixtures.write_text(json.dumps([{
             "fixture_id": "basic", "messages": [{"role": "user", "content": "Return 42"}],
-            "scorer": "exact", "expected": "42", "workload": {"role": role},
+            "scorer": "exact", "expected": "42", "workload": metadata,
         }]))
-        return multi_user("repeated_requests", duration_seconds=.1) | {"custom_fixtures": str(fixtures)}
+        return multi_user(scenario, duration_seconds=.1) | {"custom_fixtures": str(fixtures)}
 
     baseline, current = saved_pair(tmp_path, monkeypatch, fault_contains="Return 42",
-                                   baseline=settings("legal"), current=settings("finance"))
+                                   baseline=settings("before", before), current=settings("after", after))
     changes = changes_between(current, baseline)
-    before, after = ({(row.workload["user_id"], row.workload["request_sequence"]): row.id
-                      for row in report.requests if row.fixture_id == "basic"} for report in (baseline, current))
-    assert linked(changes) == {(before[place], after[place]) for place in before}
-    assert attempts(changes)[0] == 10 and unmatched(changes) == (0, 0)
+    old, new = ({(row.workload["user_id"], row.workload["request_sequence"]): row.id
+                 for row in report.requests if row.fixture_id == "basic" and not row.intentional}
+                for report in (baseline, current))
+    assert old and linked(changes) == {(old[place], new[place]) for place in old}
+    assert unmatched(changes) == (0, 0)
 
 
 def test_overlapping_targets_pair_within_their_own_windows(tmp_path, monkeypatch):
