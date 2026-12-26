@@ -10,7 +10,7 @@ import uuid
 import httpx
 
 from giraffe import clock
-from . import states
+from . import reason_codes as rc, states
 from .caps import MAX_GATEWAY_USAGE_TOKENS
 from .gateway_json import parse_gateway_json
 from .identities import (credential_headers, gateway_identities_only, identity_headers,
@@ -113,7 +113,9 @@ def _normalize(rows, marker, expected):
     return matched, unrelated, invalid
 
 
-def _assess(records, matched, planned, *, complete, unstable=False):
+def _assess(records, matched, planned, *, complete, unstable=False, labels=None):
+    """The attribution assessment; ``labels`` (a list) receives the reason of its sentence (none when verified)."""
+    labels = [] if labels is None else labels
     identities = {}
     totals = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Some marked requests lack complete attribution evidence.",
                     planned_requests=planned, observed_requests=len(records))
@@ -146,9 +148,14 @@ def _assess(records, matched, planned, *, complete, unstable=False):
     if totals["mismatched_requests"]:
         totals.update(state=states.GATEWAY_ATTRIBUTION_MISMATCH,
                       reason="Marked requests have different gateway identity or token attribution.")
+        labels[:] = [rc.reason("attribution_mismatch", mismatched_requests=totals["mismatched_requests"])]
     elif records and len(records) == planned and totals["matched_requests"] == planned:
         totals.update(state=states.GATEWAY_ATTRIBUTION_VERIFIED,
                       reason="Every marked request matches its gateway identity and final token counts.")
+        labels[:] = []
+    else:
+        labels[:] = [rc.reason("attribution_evidence_incomplete", unverified_requests=totals["unverified_requests"],
+                               observed=len(records), planned=planned)]
     return totals
 
 
@@ -282,13 +289,17 @@ async def execute(run, target, client, *, deferred=False):
 
 async def _execute(run, target, client, *, deferred=False):
     settings, gateway = run.config.gateway_attribution, target.gateway
+    # The reason of the sentence last written into the observation, by target (result() reads it).
+    labels = run.gateway_attribution_reasons
     observation = _state(states.GATEWAY_ATTRIBUTION_UNAVAILABLE, "Gateway evidence endpoint and credentials are not configured.")
+    labels[target.name] = [rc.reason("gateway_not_configured")]
     run.observations[target.name][CHECK] = observation
     if gateway is None or settings is None:
         return
     if gateway.profile != "litellm":
         observation.update(state=states.GATEWAY_ATTRIBUTION_UNSUPPORTED,
                            reason="No supported attribution adapter selected for this gateway profile.")
+        labels[target.name] = [rc.reason("gateway_profile_unsupported")]
         return
     # The same credential-reference validation/resolution applies to the reader,
     # but its credential is never taken from an inference identity.
@@ -302,10 +313,12 @@ async def _execute(run, target, client, *, deferred=False):
             if fingerprint in fingerprints:
                 observation.update(state=states.GATEWAY_ATTRIBUTION_UNVERIFIED,
                                    reason="Selected aliases must resolve to distinct LiteLLM keys.")
+                labels[target.name] = [rc.reason("credentials_not_distinct")]
                 return
             fingerprints.add(fingerprint)
     except ValueError:
         observation.update(reason="Gateway reader or selected identity credentials are unavailable.")
+        labels[target.name] = [rc.reason("identity_credentials_unavailable")]
         return
     planned = settings.samples * len(settings.identities)
     row_limit = min(run.config.metrics_max_series, PAGE_SIZE * MAX_PAGES)
@@ -316,6 +329,7 @@ async def _execute(run, target, client, *, deferred=False):
                            reason=f"The configured attribution probes require at least {planned} spend-log rows. "
                                   f"The collector can read at most {row_limit}. "
                                   "Raise metrics_max_series within the pagination limit or reduce the probe count.")
+        labels[target.name] = [rc.reason("spend_log_row_limit", planned=planned, row_limit=row_limit)]
         return
     verify = client.tls_context
     reader_status = None
@@ -324,11 +338,15 @@ async def _execute(run, target, client, *, deferred=False):
             observation.update(state=states.GATEWAY_ATTRIBUTION_UNVERIFIED, planned_requests=planned, observed_requests=0,
                                collection_attempts=0, collection_complete=False,
                                reason="Gateway spend-log reader preflight was interrupted.")
+            labels[target.name] = _INTERRUPTED
             if reason == states.STOP_MAX_DURATION and not run.stop.is_set():
                 observation.update(reason_code="time_limited",
                                    reason="The run deadline interrupted the gateway spend-log reader preflight.")
-            elif reason == states.STOP_CANCELLED_BY_USER:
-                observation.update(reason="The user stopped the run during the gateway spend-log reader preflight.")
+                labels[target.name] = [rc.reason("time_limited")]
+            elif reason in states.STOP_REQUEST_REASONS:
+                who = "The user" if reason == states.STOP_CANCELLED_BY_USER else "A shutdown"
+                observation.update(reason=f"{who} stopped the run during the gateway spend-log reader preflight.")
+                labels[target.name] = _INTERRUPTED
 
         try:
             reader_status = await _reader_preflight(run, target, headers, preflight_bound, verify)
@@ -343,15 +361,18 @@ async def _execute(run, target, client, *, deferred=False):
             observation.update(reason="Read-only gateway spend-log reader URL is invalid.",
                                planned_requests=planned, observed_requests=0,
                                collection_attempts=0, collection_complete=False)
+            labels[target.name] = [rc.reason("reader_url_invalid")]
             return
         if reader_status in _UNSUPPORTED_READER_STATUSES:
             observation.update(state=states.GATEWAY_ATTRIBUTION_UNSUPPORTED, reason="Read-only gateway spend logs are unsupported.",
                                planned_requests=0, observed_requests=0)
+            labels[target.name] = [rc.reason("spend_logs_unsupported", http_status=reader_status)]
             return
         if deferred and reader_status != 200:
             observation.update(reason="Read-only gateway spend logs were unavailable within the remaining run budget.",
                                planned_requests=planned, observed_requests=0,
                                collection_attempts=0, collection_complete=False)
+            labels[target.name] = [_reader_unavailable(reader_status)]
             return
     marker = "giraffe-" + uuid.uuid4().hex
     start_date = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
@@ -369,8 +390,10 @@ async def _execute(run, target, client, *, deferred=False):
         if time_limited:
             assessment.update(reason_code="time_limited",
                               reason="The run deadline interrupted the configured attribution probes.")
+            labels[target.name] = [rc.reason("time_limited")]
         else:
             assessment.update(reason="Gateway identity probes were interrupted before attribution completed.")
+            labels[target.name] = _INTERRUPTED
         run.observations[target.name][CHECK] = assessment
         for record in records:
             record._gateway_key_hash = None
@@ -409,11 +432,14 @@ async def _execute(run, target, client, *, deferred=False):
         if budget_limited and reader_status not in {None, 200}:
             observation.update(state=states.GATEWAY_ATTRIBUTION_UNAVAILABLE,
                                reason="Read-only gateway spend logs were unavailable during preflight.")
+            labels[target.name] = [_reader_unavailable(reader_status)]
             return
         observation.update(state=states.GATEWAY_ATTRIBUTION_UNVERIFIED,
                            reason="No identified requests were admitted within the run budget.")
+        labels[target.name] = [_not_exercised(run, target, planned)]
         if budget_limited:
             observation.update(reason_code="budget_limited", reason=budget_reason)
+            labels[target.name] = [rc.reason("budget_limited")]
         return
     collection_started = clock.monotonic()
     settle_deadline = collection_started + settings.settle_seconds
@@ -422,7 +448,9 @@ async def _execute(run, target, client, *, deferred=False):
     end_date = (datetime.now(timezone.utc) + timedelta(seconds=collection_window + 1)).strftime("%Y-%m-%d %H:%M:%S")
     attempts, previous, unstable = 0, {}, False
     cancelled = False
-    assessment = _assess(records, {}, planned, complete=False)
+    assessed = []
+    assessment = _assess(records, {}, planned, complete=False, labels=assessed)
+    labels[target.name] = assessed
     run.observations[target.name][CHECK] = assessment
     expected = {record.id: record for record in records}
     try:
@@ -450,6 +478,7 @@ async def _execute(run, target, client, *, deferred=False):
                     if isinstance(rows, str):
                         assessment = _assess(records, {}, planned, complete=False)
                         assessment.update(state=rows, reason="Read-only gateway spend logs are unavailable or unsupported.")
+                        labels[target.name] = [rc.mapped_reason(rc.ATTRIBUTION_READER_STATES, rows)]
                         break
                     matched, unrelated, invalid = _normalize(rows, marker, expected)
                     current = {(local_id, gateway_id): value for local_id, entries in matched.items()
@@ -460,33 +489,40 @@ async def _execute(run, target, client, *, deferred=False):
                     # Early complete pages can predate conflicting rows from
                     # asynchronous writes. Qualify only after the final poll.
                     settled = attempts == len(POLL_FRACTIONS) and deadline == settle_deadline
+                    assessed = []
                     candidate = _assess(records, matched, planned,
-                        complete=settled and complete and invalid == 0, unstable=changed)
+                        complete=settled and complete and invalid == 0, unstable=changed, labels=assessed)
                     if _reader_interrupted(run.stop, deadline):
                         break
                     assessment, unstable, previous = candidate, changed, current
+                    labels[target.name] = assessed
                     assessment.update(unrelated_rows=unrelated, invalid_rows=invalid,
                                       collection_complete=settled and complete, evidence_changed=unstable)
                 if run.stop.is_set():
                     run.stop_reason(target.name)
                     if assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED:
                         assessment.update(reason="Gateway evidence collection was interrupted.")
+                        labels[target.name] = _INTERRUPTED
                 elif (assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED
                       and (attempts < len(POLL_FRACTIONS) or deadline < settle_deadline
                            or (clock.monotonic() >= deadline and not assessment.get("collection_complete")))):
                     assessment.update(reason="The final spend-log read could not qualify within the run budget.")
+                    labels[target.name] = [rc.reason("spend_log_collection_incomplete", attempts=attempts)]
     except asyncio.CancelledError:
         cancelled = True
         if assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED:
             assessment.update(reason="Gateway evidence collection was interrupted.")
+            labels[target.name] = _INTERRUPTED
         raise
     except httpx.InvalidURL:
         assessment.update(state=states.GATEWAY_ATTRIBUTION_UNAVAILABLE,
                           reason="Read-only gateway spend-log reader URL is invalid.")
+        labels[target.name] = [rc.reason("reader_url_invalid")]
     except (httpx.HTTPError, OSError, TimeoutError, ValueError):
         if assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED:
             assessment.update(reason="Gateway evidence collection did not complete within its bounded window.",
                               collection_complete=False, evidence_changed=unstable)
+            labels[target.name] = [rc.reason("spend_log_collection_incomplete", attempts=attempts)]
     finally:
         # Secret-derived fingerprints are transient and never included in reports.
         for record in records:
@@ -499,8 +535,10 @@ async def _execute(run, target, client, *, deferred=False):
                 and (not cancelled or run.reason == states.STOP_MAX_DURATION)):
             assessment.update(reason_code="time_limited",
                               reason="The run deadline did not leave the configured spend-log settle window after all identity probes.")
+            labels[target.name] = [rc.reason("time_limited")]
         if budget_limited and assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED and not cancelled and not run.stop.is_set():
             assessment.update(reason_code="budget_limited", reason=budget_reason)
+            labels[target.name] = [rc.reason("budget_limited")]
         assessment.setdefault("collection_complete", False)
         assessment.update(collection_attempts=attempts, collection_version=COLLECTION_VERSION,
             source="litellm_spend_logs_v2",
@@ -508,16 +546,49 @@ async def _execute(run, target, client, *, deferred=False):
         run.observations[target.name][CHECK] = assessment
 
 
+# The label of an interrupted sentence. A cancellation reaches this phase before the runner latches
+# the run's stop cause, so result() reads the cause.
+_INTERRUPTED = object()
+
+
+def _run_stopped(run, target):
+    return run.halt_reason(target.name) or rc.reason("run_stopped", stop_kind=run.halt_kind(target.name))
+
+
+def _not_exercised(run, target, planned=None):
+    stopped_by = run.halt_kind(target.name)
+    if planned is None:
+        return rc.reason("gateway_not_exercised", stopped_by=stopped_by)
+    return rc.reason("gateway_not_exercised", stopped_by=stopped_by, planned=planned)
+
+
+def _reader_unavailable(status):
+    """spend_logs_unavailable, with the reader's HTTP status when the preflight returned one."""
+    if type(status) is int:
+        return rc.reason("spend_logs_unavailable", http_status=status)
+    return rc.reason("spend_logs_unavailable")
+
+
 def result(run, target):
     selected = CHECK in run.config.checks
-    data = ((run.observations[target.name].get(CHECK)
-             or _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution was not exercised."))
-            if selected else _state(states.GATEWAY_ATTRIBUTION_NOT_SELECTED, "Not selected."))
+    data = run.observations[target.name].get(CHECK) if selected else None
+    if not selected:
+        data = _state(states.GATEWAY_ATTRIBUTION_NOT_SELECTED, "Not selected.")
+        why = [rc.reason("not_selected")]
+    elif not data:
+        data = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution was not exercised.")
+        why = run.failed_restart_reasons(target.name) or [_not_exercised(run, target)]
+    elif data["state"] == states.GATEWAY_ATTRIBUTION_VERIFIED:
+        why = []
+    else:
+        # The label written with the observation's sentence; a missing one is a labelling bug (G1).
+        carried = run.gateway_attribution_reasons.get(target.name) or [None]
+        why = [_run_stopped(run, target)] if carried is _INTERRUPTED else rc.lead(carried[0], carried[1:])
     status = states.GATEWAY_ATTRIBUTION_CHECK_STATUS[data["state"]]
     configured = (run.config.gateway_attribution is not None and target.gateway is not None
                   and target.gateway.profile == "litellm")
     required = selected and (run.config.checks == [CHECK]
                             or (configured and data["state"] != states.GATEWAY_ATTRIBUTION_UNSUPPORTED))
     return CheckResult(id=CHECK, target=target.name, title="Gateway usage attribution", required=required,
-                       status=status, summary=data["reason"], metrics=data,
+                       status=status, summary=data["reason"], metrics=data, reasons=why,
                        evidence_ids=[r.id for r in run.records if r.target == target.name and CHECK in r.check_ids])
