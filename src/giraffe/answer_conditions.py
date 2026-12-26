@@ -68,7 +68,7 @@ def answer_position(record: RequestRecord, phases: dict[str, str]) -> AnswerPosi
     if scenario == "pack_control":
         labels = (SERIAL_PASS,)
     elif scenario == "pack_loaded":
-        labels = (repeat_pass_label(work["concurrency"]), _concurrency(work["concurrency"]))
+        labels = (repeat_pass_label(work.get("concurrency")), _concurrency(work.get("concurrency")))
     elif level := re.fullmatch(r"(?:correctness|json)_c([0-9]+)", scenario):
         labels = (_concurrency(int(level[1])),)
     return position((), (occurrence,), *labels, attempt=occurrence + 1)
