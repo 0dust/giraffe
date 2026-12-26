@@ -6,7 +6,7 @@ config_version: 2
 # Prefill run measured with v4 on the same reported build.
 # For Ollama, replace the deployment settings with {discovery: ollama} and keep
 # streaming on. --baseline needs the same reported Ollama version in both runs.
-# For vLLM 0.13.0 or later, use runtime: {engine: vllm}. Each length gets one
+# For vLLM 0.16.0 or later, use runtime: {engine: vllm}. Each length gets one
 # server-wide rate from /metrics, which --baseline never compares.
 # This diagnostic plans 12 requests when all lengths fit. A completed
 # Prefill-only run is inconclusive and exits 2 by default.

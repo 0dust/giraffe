@@ -26,7 +26,7 @@ from giraffe.request_measurements import (
 from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection
 from giraffe.stats import median
-from giraffe.telemetry import VLLM_SOURCES_UNVERIFIED, read_vllm_prefill, vllm_prefill_interval, vllm_reports_sources
+from giraffe.telemetry import read_vllm_prefill, vllm_prefill_interval
 
 COLD, CACHE_HIT = "cold", "cache_hit"
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
@@ -164,9 +164,7 @@ async def execute(run, target, client):
     settings = config.prefill
     observation = run.observations[target.name]
     entries = observation["prefill"] = {}
-    server_wide = None
-    if _reports_vllm(run, target):
-        server_wide = observation["prefill_server_wide"] = {"reports_sources": False, "lengths": {}}
+    server_wide = observation.setdefault("prefill_server_wide", {}) if _reports_vllm(run, target) else None
     failed_read = None
     window, window_source = _context_window(run.config, target, observation)
     for length in settings.input_tokens:
@@ -211,7 +209,7 @@ async def execute(run, target, client):
                 if before is not None and request.workload["planned_cache"] == PLANNED_CACHE[CACHE_HIT]:
                     after = before if "reason" in before else await read_vllm_prefill(run, target)
                     # Saved reports turn keys into strings; use them here too so both read alike.
-                    server_wide["lengths"][str(length)] = vllm_prefill_interval(before, after)
+                    server_wide[str(length)] = vllm_prefill_interval(before, after)
                     if "reason" in after and failed_read is None:
                         failed_read = {"reason": f"Giraffe stopped reading vLLM's metrics after a failed read. {after['reason']}"}
                 record = await run.request(target, client, request)
@@ -364,11 +362,9 @@ def _condition(rows, condition, planned, entry):
     }
 
 
-def _server_wide_exclusion(reading, records, planned, reports_sources):
+def _server_wide_exclusion(reading, records, planned):
     if reason := reading.get("reason"):
         return reason
-    if reports_sources and reading.get("sources_checked") is not True:
-        return VLLM_SOURCES_UNVERIFIED
     requests, computed, seconds = (reading.get(key) for key in ("requests", "computed_tokens", "prefill_seconds"))
     unusable = "vLLM recorded no usable prefill work for this length."
     if (type(requests) is not int or type(computed) is not int or type(seconds) is not float
@@ -400,9 +396,9 @@ def _server_wide_exclusion(reading, records, planned, reports_sources):
     return None
 
 
-def server_wide_row(reading, records, planned, *, reports_sources):
+def server_wide_row(reading, records, planned):
     """vLLM's pooled rate over one length's unique prompts. Never a sample, and never compared."""
-    reason = _server_wide_exclusion(reading, records, planned, reports_sources)
+    reason = _server_wide_exclusion(reading, records, planned)
     row = {"state": states.PREFILL_UNAVAILABLE if reason else states.PREFILL_MEASURED,
            "source": SERVER_WIDE_SOURCE, "scope": SERVER_WIDE_SCOPE, "reason": reason}
     if reason is None:
@@ -482,7 +478,6 @@ def result(run, target):
     settings = _check_config(run.config, "prefill").prefill
     entries = run.observations[target.name].get("prefill", {})
     server_wide = run.observations[target.name].get("prefill_server_wide")
-    reports_sources = server_wide is not None and vllm_reports_sources(run.observations[target.name])
     records = [record for record in run.records if record.target == target.name and "prefill" in record.check_ids]
     lengths = []
     context_rejected_at = next((length for length, entry in entries.items()
@@ -499,9 +494,9 @@ def result(run, target):
             "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry),
                            CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry)},
             **({} if server_wide is None else {"server_wide": server_wide_row(
-                server_wide["lengths"].get(str(length)) or {"reason": entry.get("reason") or "The run stopped before this length finished."},
+                server_wide.get(str(length)) or {"reason": entry.get("reason") or "The run stopped before this length finished."},
                 [record for record in rows if record.workload.get("planned_cache") == PLANNED_CACHE[COLD]],
-                settings.cold_repeats, reports_sources=reports_sources,
+                settings.cold_repeats,
             )}),
         })
     metrics = {"prefill": {"definition": {"id": DEFINITION_ID, "thresholds": dict(THRESHOLDS)}, "lengths": lengths}}

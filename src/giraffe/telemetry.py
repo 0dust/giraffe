@@ -137,14 +137,12 @@ ENGINE_METRIC_REFERENCES = {
     "mlx-lm": "mlx_lm.server does not expose a Prometheus /metrics endpoint; use a separate host/GPU exporter for system observations.",
 }
 # vLLM v1/metrics/{stats,loggers}.py observes both histograms once per finished request: the time from first
-# scheduled to first token, and the prompt tokens not taken from a cache (vLLM 0.13.0 or later).
+# scheduled to first token, and the prompt tokens not taken from a cache. The source counter, always present
+# from vLLM 0.16.0, says how many tokens this server computed itself. Without it, a disaggregated decode
+# worker's histogram, which uses the prefill worker's cached count, would give an inflated rate.
 VLLM_PREFILL_SERIES = ("vllm:request_prefill_kv_computed_tokens_sum", "vllm:request_prefill_kv_computed_tokens_count",
-                       "vllm:request_prefill_time_seconds_sum", "vllm:request_prefill_time_seconds_count")
-# A sample or a declaration. OpenMetrics declares the family without the sample's suffix.
-VLLM_REPORTS_SOURCES = re.compile(
-    r"^[ \t]*(?:#[ \t]*(?:HELP|TYPE|UNIT)[ \t]+)?vllm:prompt_tokens_by_source(?:_total|_created)?(?![\w:])", re.MULTILINE)
-VLLM_SOURCES_UNVERIFIED = ("vLLM's count of locally computed prompt tokens is missing from a metrics read, "
-                           "so its token histogram cannot be checked.")
+                       "vllm:request_prefill_time_seconds_sum", "vllm:request_prefill_time_seconds_count",
+                       PROMPT_SOURCE_COUNTER)
 CLOCK_EVENTS_METRIC = "DCGM_EXP_CLOCK_EVENTS_COUNT"
 GPU = {
     "DCGM_FI_DEV_FB_USED_BYTES": ("memory", "gauge", "bytes"),
@@ -947,16 +945,11 @@ async def read_runtime_metrics(config, target, url, timeout, parse_body):
 
 
 def _parse_vllm_prefill(body, target, config):
-    text = body.decode("utf-8")
-    return {"reports_sources": bool(VLLM_REPORTS_SOURCES.search(text))} | _vllm_prefill_samples(text, config)
-
-
-def _vllm_prefill_samples(text, config):
     """vLLM's prefill counters as samples ``_counter_intervals`` can check, or why they are unusable."""
     samples = []
-    for line in text.splitlines():
+    for line in body.decode("utf-8").splitlines():
         name = re.match(r"\s*([^\s{]+)", line)
-        if not name or name[1] not in (*VLLM_PREFILL_SERIES, PROMPT_SOURCE_COUNTER):
+        if not name or name[1] not in VLLM_PREFILL_SERIES:
             continue
         name, match = name[1], LINE.fullmatch(line)
         labels = strict_labels(match[2]) if match else None
@@ -971,22 +964,9 @@ def _vllm_prefill_samples(text, config):
                 continue
         samples.append({"family": name, "labels": labels, "value": value})
     if not {sample["family"] for sample in samples}.issuperset(VLLM_PREFILL_SERIES):
-        return {"reason": "The metrics endpoint lacks vLLM's prefill time and computed-token histograms. They need "
-                          "vLLM 0.13.0 or later with statistics logging on."}
+        return {"reason": "The metrics endpoint lacks vLLM's prefill time histogram, computed-token histogram or count "
+                          "of locally computed prompt tokens. They need vLLM 0.16.0 or later with statistics logging on."}
     return {"status": states.TELEMETRY_AVAILABLE, "samples": samples}
-
-
-def _local_tokens_read(reading):
-    return any(sample["family"] == PROMPT_SOURCE_COUNTER for sample in reading["samples"])
-
-
-def vllm_reports_sources(observation):
-    """Whether any read of this target's metrics showed the source counter, which vLLM before 0.16.0 lacks."""
-    if (observation.get("prefill_server_wide") or {}).get("reports_sources"):
-        return True
-    return any(PROMPT_SOURCE_FAMILY in (*(snapshot.get("invalid_families") or ()), *(snapshot.get("truncated_families") or ()),
-                                        *(sample.get("family") for sample in snapshot.get("samples") or ()))
-               for snapshot in (observation.get("serving_telemetry") or {}).get("snapshots") or ())
 
 
 async def read_vllm_prefill(run, target):
@@ -998,12 +978,6 @@ async def read_vllm_prefill(run, target):
     reading = await read_runtime_metrics(run.config, target, runtime_metrics_url(target), remaining, _parse_vllm_prefill)
     if "reason" not in reading and reading["http_status"] != 200:
         return {"reason": f"Expected a complete metrics response (HTTP 200), got HTTP {reading['http_status']}."}
-    # Keep this evidence at once: it also applies to other lengths, and this one may never finish.
-    observation = run.observations[target.name]
-    if reading.get("reports_sources"):
-        observation["prefill_server_wide"]["reports_sources"] = True
-    if "reason" not in reading and not _local_tokens_read(reading) and vllm_reports_sources(observation):
-        return {"reason": VLLM_SOURCES_UNVERIFIED}
     return reading | {"elapsed_seconds": elapsed}
 
 
@@ -1320,25 +1294,21 @@ def vllm_prefill_interval(before, after):
     """What vLLM's prefill counters recorded between two reads, or why they cannot supply a rate."""
     if reason := before.get("reason") or after.get("reason"):
         return {"reason": reason}
-    sources_checked = _local_tokens_read(before) and _local_tokens_read(after)
-    intervals, _ = _counter_intervals(
-        [before, after], [*VLLM_PREFILL_SERIES, *([PROMPT_SOURCE_COUNTER] if sources_checked else [])])
+    intervals, _ = _counter_intervals([before, after], VLLM_PREFILL_SERIES)
     if not intervals:
         return {"reason": "vLLM's prefill counters were reset, duplicated or covered different engines during the "
                           "measurement."}
     deltas = intervals[0][1]
-    computed, requests, seconds, timed = (deltas[name] for name in VLLM_PREFILL_SERIES)
+    computed, requests, seconds, timed, local = (deltas[name] for name in VLLM_PREFILL_SERIES)
     if requests != timed or any(not count and (computed[labels] or seconds[labels]) for labels, count in requests.items()):
         return {"reason": "vLLM's prefill time and token histograms cover different requests."}
     if any(tokens and not seconds[labels] for labels, tokens in computed.items()):
         return {"reason": "vLLM recorded computed tokens without any prefill time."}
-    # A disaggregated decode worker reports the prefill worker's cached count, so its histogram
-    # can claim tokens it never computed.
-    if sources_checked and deltas[PROMPT_SOURCE_COUNTER] != computed:
+    if local != computed:
         return {"reason": "vLLM's computed-token histogram and counter disagree. Other traffic or a separate prefill "
                           "worker can cause this."}
     return {"requests": int(sum(requests.values())), "computed_tokens": int(sum(computed.values())),
-            "prefill_seconds": sum(seconds.values()), "sources_checked": sources_checked}
+            "prefill_seconds": sum(seconds.values())}
 
 
 def _derive_prompt_sources(snapshots):

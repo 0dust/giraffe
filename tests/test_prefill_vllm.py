@@ -95,10 +95,6 @@ def test_each_length_gets_a_labelled_server_wide_rate(monkeypatch):
     assert check(report, "prefill").status == "inconclusive"
 
 
-def test_older_vllm_without_the_source_counter_still_has_a_rate(monkeypatch):
-    assert {row["state"] for row in rows(run(monkeypatch, render=without_source_counter)).values()} == {"measured"}
-
-
 def foreign_request(change, timings):
     if timings["prompt_n"] > 1500:
         change.update(tokens=change["tokens"] + 40, local=change["local"] + 40, seconds=change["seconds"] + .001,
@@ -231,110 +227,45 @@ def test_unusable_series_are_unavailable(monkeypatch, render, reason):
         assert row["reason"].endswith(reason)
 
 
-UNVERIFIED = ("vLLM's count of locally computed prompt tokens is missing from a metrics read, "
-              "so its token histogram cannot be checked.")
+def drop_local(line):
+    return None if 'source="local_compute"' in line else line
 
 
-def with_line(line):
-    return lambda endpoint, text: f"{line}\n" + without_source_counter(endpoint, text)
+def only_declared(endpoint, text):
+    return "# TYPE vllm:prompt_tokens_by_source_total counter\n" + without_source_counter(endpoint, text)
 
 
-@pytest.mark.parametrize("render", [
-    lines(lambda line: None if 'source="local_compute"' in line else line),
-    with_line("# TYPE vllm:prompt_tokens_by_source_total counter"),
-    # OpenMetrics declares the family without the sample's suffix.
-    with_line("# TYPE vllm:prompt_tokens_by_source counter"),
-    with_line("# HELP vllm:prompt_tokens_by_source"),
-])
-def test_a_decode_worker_cannot_hide_behind_a_missing_local_counter(monkeypatch, render):
-    for row in rows(run(monkeypatch, add=decode_worker, render=render)).values():
-        assert row["reason"].endswith(UNVERIFIED)
+@pytest.mark.parametrize("render", [without_source_counter, only_declared, lines(drop_local)])
+def test_without_a_local_token_count_a_decode_worker_cannot_show_a_rate(monkeypatch, render):
+    original, reads = telemetry._parse_vllm_prefill, []
 
-
-@pytest.mark.parametrize("line", [
-    "# HELP vllm:other See vllm:prompt_tokens_by_source_total for sources.",
-    'other_metric{note="vllm:prompt_tokens_by_source_total"} 1',
-    "# TYPE vllm:prompt_tokens_by_source_and_tier counter",
-])
-def test_mentioning_the_source_counter_does_not_require_it(monkeypatch, line):
-    assert {row["state"] for row in rows(run(monkeypatch, render=with_line(line))).values()} == {"measured"}
-
-
-def own_reads(monkeypatch, shown, *, background=False):
-    """Show the source counter only in these reads by the check, and in every background scrape if asked."""
-    original, latest, reads = telemetry._parse_vllm_prefill, {}, []
-
-    def render(endpoint, text):
-        latest.update(shown=text, hidden=without_source_counter(endpoint, text))
-        return latest["shown" if background else "hidden"]
-
-    def parse(body, target, config):
+    def parse(*args):
         reads.append(None)
-        return original(latest["shown" if len(reads) - 1 in shown else "hidden"].encode(), target, config)
+        return original(*args)
 
     monkeypatch.setattr(telemetry, "_parse_vllm_prefill", parse)
-    return render, reads
-
-
-# The check reads twice per length: before and after its unique prompts.
-@pytest.mark.parametrize(("shown", "reasons", "count"), [
-    ((), [None, None], 4),
-    ((0, 1, 2, 3), [None, None], 4),
-    ((0,), [UNVERIFIED, UNVERIFIED], 2),
-    ((0, 1), [None, UNVERIFIED], 3),
-    ((0, 1, 2), [None, UNVERIFIED], 4),
-    ((2, 3), [UNVERIFIED, None], 4),
-    ((3,), [UNVERIFIED, UNVERIFIED], 4),
-])
-def test_one_sight_of_the_source_counter_makes_every_length_need_it(monkeypatch, shown, reasons, count):
-    render, reads = own_reads(monkeypatch, shown)
-    server_wide = rows(run(monkeypatch, render=render))
-    for row, reason in zip(server_wide.values(), reasons, strict=True):
-        assert row["state"] == ("unavailable" if reason else "measured")
-        assert (row["reason"] or "").endswith(reason or "")
-    # An unverifiable read ends the reads.
-    assert len(reads) == count
-
-
-def test_the_source_counter_in_background_telemetry_counts(monkeypatch):
-    render, reads = own_reads(monkeypatch, (), background=True)
-    report = run(monkeypatch, add=decode_worker, render=render)
-    assert all(row["reason"].endswith(UNVERIFIED) for row in rows(report).values())
+    for row in rows(run(monkeypatch, add=decode_worker, render=render)).values():
+        assert row["state"] == "unavailable"
+        assert "vLLM 0.16.0 or later with statistics logging on" in row["reason"]
     assert len(reads) == 1
 
 
-def test_an_opening_read_counts_when_its_length_never_finishes(monkeypatch):
-    render, _ = own_reads(monkeypatch, (2,))
+def test_a_local_token_count_that_disappears_is_unavailable(monkeypatch):
+    def vanishing(endpoint, text):
+        return text if endpoint.totals["tokens"] < 5000 else without_source_counter(endpoint, text)
 
-    async def scenario():
-        def fail_long_prompts(payload):
-            endpoint.mode = "http_error" if len(payload["messages"][-1]["content"]) > 6000 else "healthy"
-            return 0
-
-        with VLLMEndpoint(response_delay=fail_long_prompts, render=render) as endpoint:
-            return await run_suite(config(endpoint, checks=["prefill"], stop_after_errors=1, prefill={
-                "input_tokens": [1024, 2048], "cold_repeats": 3}))
-
-    report = run_virtual(monkeypatch, scenario(), exporter=True)
-    assert rows(report)[1024]["reason"] == UNVERIFIED
-    assert rows(report)[2048]["reason"] == "The run stopped before this length finished."
-
-
-def test_evidence_after_the_measurement_withholds_a_saved_rate(monkeypatch):
-    render, _ = own_reads(monkeypatch, ())
-    report = run(monkeypatch, render=render)
-    observation = report.observations["targets"][report.checks[0].target]
-    observation["serving_telemetry"]["snapshots"][-1]["samples"].append({"family": "prompt_tokens_by_source"})
-    _, lines = terminal_lines(RunReport.model_validate_json(report.model_dump_json()))
-    assert (0, "Server-wide · 1,024 tokens: Unavailable · Saved prompt processing evidence is inconsistent. "
-               "Rerun the check.") in lines
+    server_wide = rows(run(monkeypatch, render=vanishing))
+    assert server_wide[1024]["state"] == "measured"
+    assert "count of locally computed prompt tokens" in server_wide[2048]["reason"]
 
 
 def second_engine(endpoint, text, tokens=0, requests=0, seconds=0):
-    return without_source_counter(endpoint, text) + "".join(
-        f'vllm:request_prefill_{name}{{engine="1",model_name="m"}} {amount}\n' for name, amount in (
+    labels = 'engine="1",model_name="m"'
+    return text + "".join(
+        f"vllm:request_prefill_{name}{{{labels}}} {amount}\n" for name, amount in (
             ("kv_computed_tokens_sum", tokens), ("kv_computed_tokens_count", requests),
-            ("time_seconds_sum", seconds), ("time_seconds_count", requests)))
+            ("time_seconds_sum", seconds), ("time_seconds_count", requests),
+        )) + f'vllm:prompt_tokens_by_source_total{{{labels},source="local_compute"}} {tokens}\n'
 
 
 def test_fresh_timestamps_and_an_idle_second_engine_keep_the_rate(monkeypatch):
@@ -407,12 +338,12 @@ def test_one_failed_read_ends_the_reads_so_requests_keep_their_time(monkeypatch)
                                            "Statistics unavailable (TimeoutError).")
 
 
-@pytest.mark.parametrize("missing", ["request_prefill_kv_computed", "request_prefill_time"])
-def test_missing_histogram_is_unavailable_with_the_version_needed(monkeypatch, missing):
+@pytest.mark.parametrize("missing", ["request_prefill_kv_computed", "request_prefill_time", "local_compute"])
+def test_missing_counter_is_unavailable_with_the_version_needed(monkeypatch, missing):
     report = run(monkeypatch, render=lines(lambda line: None if missing in line else line))
     for row in rows(report).values():
         assert row["state"] == "unavailable"
-        assert "vLLM 0.13.0 or later with statistics logging on" in row["reason"]
+        assert "vLLM 0.16.0 or later with statistics logging on" in row["reason"]
 
 
 def test_declared_vllm_without_metrics_keeps_an_unavailable_row(monkeypatch):
@@ -524,4 +455,18 @@ assert.ok(!html.includes('40,000 tok/s'));
     {"requests": "3"}, {"computed_tokens": None}, {"prefill_seconds": 10**400}, {"prefill_seconds": float("nan")}, {}])
 def test_unusable_saved_counters_are_unavailable(change):
     reading = {"requests": 3, "computed_tokens": 3000, "prefill_seconds": 1.0} | change if change else {}
-    assert server_wide_row(reading, [], 3, reports_sources=False)["state"] == "unavailable"
+    assert server_wide_row(reading, [], 3)["state"] == "unavailable"
+
+
+@pytest.mark.parametrize("damaged", [5, [{}], {"1024": [{}], "2048": 5}, {"1024": {"reason": [5]}, "2048": {"requests": []}}])
+def test_damaged_saved_counters_withhold_only_the_rate(monkeypatch, damaged):
+    report = run(monkeypatch)
+    report.observations["targets"][report.checks[0].target]["prefill_server_wide"] = damaged
+    report = RunReport.model_validate_json(report.model_dump_json())
+    display = next(row for row in api_report(report)["checks"] if row["id"] == "prefill")
+    for entry in display["metrics"]["prefill"]["lengths"]:
+        assert entry["server_wide"]["state"] == "unavailable"
+        assert entry["conditions"]["cold"]["planned"] == 3
+    _, lines = terminal_lines(report)
+    assert (0, "Server-wide · 1,024 tokens: Unavailable · Saved prompt processing evidence is inconsistent. "
+               "Rerun the check.") in lines

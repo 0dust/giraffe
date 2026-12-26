@@ -795,7 +795,7 @@ that token and any slowdown from other requests in the batch.
 See the [metric definitions](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/stats.py)
 and [how they are recorded](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py).
 
-The row needs vLLM 0.13.0 or later with statistics logging on. It is unavailable
+The row needs vLLM 0.16.0 or later with statistics logging on. It is unavailable
 unless the counters rose by exactly the unique prompts Giraffe sent, at most 10%
 of their tokens came from a cache, any cached counts in the responses agree, and
 the prefill time fits within the time Giraffe measured. The counters must also be
