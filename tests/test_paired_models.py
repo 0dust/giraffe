@@ -2,10 +2,12 @@
 
 import asyncio
 import json
+import time
 
 import httpx
 import pytest
 
+from giraffe import resources
 from giraffe.cli import main
 from tests.virtual_clock import run_virtual
 
@@ -22,6 +24,8 @@ class Server:
 
     async def __call__(self, request):
         self.paths.add(request.url.path)
+        if request.url.path == "/metrics":
+            return httpx.Response(200, text=f'DCGM_FI_DEV_FB_USED{{gpu="0"}} 512 {int(time.time() * 1000)}\n')
         body = json.loads(request.content)
         model, prompt = body["model"], body["messages"][-1]["content"]
         case = self.cases.get(prompt)
@@ -170,8 +174,14 @@ def test_retention_none_keeps_the_server_message_out(compare):
     assert "HTTP 404" in result["report"]["reasons"][0] and "model not found" not in json.dumps(result)
 
 
-def test_a_server_that_ignores_the_model_name_is_inconclusive(compare):
-    code, result, _ = compare("--rounds", "6", "--json", reply=lambda model, case, number: {"model": "only-one"})
+@pytest.mark.parametrize("url", ["http://localhost:9/v1", "http://localhost:9/v1/", "http://LOCALHOST:9",
+                                 "http://localhost:9/v1/chat/completions"])
+@pytest.mark.parametrize("warmups_differ", [False, True])
+def test_a_server_that_ignores_the_model_name_is_inconclusive(compare, url, warmups_differ):
+    code, result, _ = compare("--rounds", "6", "--json", config={"targets": [
+        {"name": "first", "url": "http://localhost:9/v1", "model": "alpha"},
+        {"name": "second", "url": url, "model": "beta"}]},
+        reply=lambda model, case, number: {"model": model if warmups_differ and case is None else "only-one"})
     report = result["report"]
     assert code == 2 and "reported 'only-one' for requests naming 'alpha' and 'beta'" in report["reasons"][0]
     assert report["cases"][0]["status"] == "inconclusive" and report["cases"][0]["complete_pairs"] == 6
@@ -200,6 +210,62 @@ def test_a_run_limit_ends_the_schedule_and_keeps_finished_pairs(compare, config,
     case = report["cases"][0]
     assert 0 < case["complete_pairs"] < 50 and len(server.sent) < 200
     assert case["a"]["outcomes"]["not_sent"] and case["median_ratio"] == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("last_request, seconds", [("warm-up", 46.6), ("measured request", 46.9)])
+def test_a_limit_that_interrupts_the_last_pair_is_inconclusive(compare, last_request, seconds):
+    code, result, server = compare("--rounds", "7", "--json", config={"max_duration_seconds": seconds})
+    report = result["report"]
+    assert len(server.sent) == (27 if last_request == "warm-up" else 28)
+    assert report["cases"][0]["complete_pairs"] == 6
+    assert code == 2 and report["status"] == "inconclusive"
+    assert report["reasons"] == ["Stopped in round 7 of 7, during a request to second: maximum run duration reached."]
+
+
+def test_an_error_limit_reached_by_the_last_reply_leaves_a_complete_schedule(compare):
+    code, result, server = compare("--rounds", "7", "--json", config={"stop_after_errors": 1},
+                                   reply=lambda model, case, number: (
+                                       {"status": 500} if (model, case, number) == ("beta", "q1", 6) else {}))
+    assert len(server.sent) == 28 and result["report"]["cases"][0]["complete_pairs"] == 6
+    assert code == 0 and result["report"]["reasons"] == []
+
+
+def test_the_starting_gpu_memory_limit_blocks_every_request(compare):
+    guard = {"metrics_url": "http://localhost:9/metrics", "starting_gpu_memory": {"max_mib": 100, "devices": ["0"]}}
+    code, result, server = compare("--rounds", "6", "--json", config={"targets": [
+        {"name": "first", "url": "http://localhost:9/v1", "model": "alpha"},
+        {"name": "second", "url": "http://localhost:9/v1", "model": "beta", **guard}]})
+    assert code == 2 and not server.sent and result["report"]["requests"]["sent"] == 0
+    assert result["report"]["reasons"][0] == (
+        "Target second: GPU 0 used 512 MiB before the run, above the 100 MiB limit.")
+
+
+def test_the_memory_limit_ends_the_run(compare, monkeypatch):
+    rss = iter(range(0, 10**12, 10 * 1024**2))
+    monkeypatch.setattr(resources, "current_rss_bytes", lambda: next(rss))
+    monkeypatch.setattr(resources.PhaseSampler, "_poll", lambda self: None)
+
+    samplers = []
+    enter = resources.PhaseSampler.__enter__
+    monkeypatch.setattr(resources.PhaseSampler, "__enter__", lambda self: samplers.append(self) or enter(self))
+
+    def reply(model, case, number):
+        if case and number == 3:
+            samplers[0].sample()
+        return {}
+
+    code, result, server = compare("--rounds", "50", "--json", config={"max_memory_mb": 15}, reply=reply)
+    assert code == 2 and "memory limit reached: RAM grew by 20 MiB" in result["report"]["reasons"][0]
+    assert len(server.measured) < 12
+
+
+def test_judge_scored_questions_need_no_judge_and_stay_unscored(compare):
+    pack = {"version": 1, "cases": [{
+        "fixture_id": "open", "messages": [{"role": "user", "content": "Question q1"}],
+        "scorer": "judge", "expected": "A friendly greeting", "rubric": "Is it friendly?"}]}
+    code, output, server = compare("--rounds", "6", config={"request_pack": pack})
+    assert code == 0 and "A: 200 ms median, 3 output tokens, not scored" in output
+    assert len(server.sent) == 24
 
 
 def test_ctrl_c_reports_the_finished_pairs(compare):

@@ -286,17 +286,18 @@ round finished. Otherwise it is `inconclusive` with exit code 2. Ctrl+C reports 
 pairs finished so far with exit code 130. `measured` means there was enough
 evidence, not that one model is better.
 
-Giraffe also reports an inconclusive result when one server answers to both model
-names with the same reported model. A server that repeats the requested name in its
+Giraffe also reports an inconclusive result when one endpoint answers the measured
+requests for both model names with the same reported model. A server that repeats the requested name in its
 reply can't be detected this way. Rounds repeat the same questions, so a prompt
 cache can make later rounds faster for both models. To see how much your setup
 varies by itself, use the same model for both targets.
 
-Request options, output and time limits, `max_requests`, `max_duration_seconds` and
-`stop_after_errors` apply as in `giraffe run`. Warm-ups count toward
-`max_requests`. The command ignores `checks`, `samples`, concurrency settings,
-`overlap_models`, `restart_target`, metrics and judging. It prints the result
-without saving a run folder, and it isn't available in the UI.
+Request options, output and time limits, `max_requests`, `max_duration_seconds`,
+`stop_after_errors`, `max_memory_mb` and each target's `starting_gpu_memory` limit
+apply as in `giraffe run`. Warm-ups count toward `max_requests`. The command ignores
+`checks`, `samples`, concurrency settings, `overlap_models`, `restart_target`,
+metrics and judging. It prints the result without saving a run folder, and it isn't
+available in the UI.
 
 ## Recheck First answer from a saved report
 

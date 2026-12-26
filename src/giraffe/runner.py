@@ -2289,6 +2289,27 @@ def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: R
     return report
 
 
+def attach_memory_sampler(run: _Run, sampler: PhaseSampler) -> Callable[[], None]:
+    """Stop the run once sampled RAM growth passes max_memory_mb. The returned function applies queued samples."""
+    loop = asyncio.get_running_loop()
+    run.rss_at_start_bytes = sampler.initial_rss_bytes
+    samples = []
+
+    def consume_samples():
+        with sampler._lock:
+            pending, samples[:] = samples[:], []
+        for rss, unfinished in pending:
+            run.memory_sample(rss, unfinished)
+
+    def sampled(rss):
+        samples.append((rss, tuple(run.pending_checks)))
+        loop.call_soon_threadsafe(consume_samples)
+
+    with sampler._lock:
+        sampler.on_sample = sampled
+    return consume_samples
+
+
 async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, starting_memory,
                      on_scale_down_control=None, preflight_counts=None) -> RunReport:
     """Run the built-in suite with one shared load budget and preserve partial evidence."""
@@ -2354,19 +2375,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if on_scale_down_control:
             on_scale_down_control(run.scale_down_control)
     run.preparation_residency = residency
-    loop = asyncio.get_running_loop()
-    run.rss_at_start_bytes = sampler.initial_rss_bytes
-    samples = []
-    def consume_samples():
-        with sampler._lock:
-            pending, samples[:] = samples[:], []
-        for rss, unfinished in pending:
-            run.memory_sample(rss, unfinished)
-    def sampled(rss):
-        samples.append((rss, tuple(run.pending_checks)))
-        loop.call_soon_threadsafe(consume_samples)
-    with sampler._lock:
-        sampler.on_sample = sampled
+    consume_samples = attach_memory_sampler(run, sampler)
     run.emit("run_started")
     sampler.sample()
     consume_samples()

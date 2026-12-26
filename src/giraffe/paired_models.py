@@ -6,14 +6,18 @@ import asyncio
 from collections import Counter
 from collections.abc import Callable, Iterator
 
+import httpx
+
 from .answer_workload import answer_specs
 from .check_verdicts import access_remedy
-from .client import LLMClient
+from .client import LLMClient, completion_url
 from .fixtures import builtin_fixtures, custom_fixtures_used, load_custom_fixtures, short_fixtures
 from .models import RequestRecord, RequestSpec, RunConfig, Target, _check_config
 from .request_outcome import dispatched_count, request_outcome
 from .request_pack import pack_specs
-from .runner import _Run, model_identity_warnings
+from .resources import PhaseSampler
+from .runner import _Run, attach_memory_sampler, model_identity_warnings
+from .starting_gpu_memory import check_starting_gpu_memory, starting_gpu_memory_block
 from .stats import median, request_stats
 
 DEFAULT_ROUNDS = 8
@@ -26,9 +30,16 @@ RATIO = "B time / A time; above 1, A was faster"
 SIDES = ("a", "b")
 
 
+class ComparisonConfig(RunConfig):
+    """A run configuration whose judge-scored questions stay unscored, so it needs no judge."""
+
+    def validate_active_judges(self) -> None:
+        pass
+
+
 def comparison_config(values: dict) -> RunConfig:
     """Validate a run configuration as a comparison of its two targets on the Answer correctness questions."""
-    config = RunConfig.model_validate(values | {"checks": ["correctness"]})
+    config = ComparisonConfig.model_validate(values | {"checks": ["correctness"]})
     if len(config.targets) != 2:
         raise ValueError(f"compare-models needs exactly two targets, and the configuration has {len(config.targets)}")
     return config
@@ -79,12 +90,18 @@ async def compare_models(config: RunConfig, rounds: int,
     run.placement_tasks = dict.fromkeys((target.name for target in config.targets))
     first, second = config.targets
     stopped, interrupted = None, False
-    try:
-        async with _client(run, first) as a, _client(run, second) as b:
-            stopped = await _send(run, cases, rounds, (a, b), on_round)
-    except asyncio.CancelledError:
-        asyncio.current_task().uncancel()
-        stopped, interrupted = "Stopped before every round finished.", True
+    with PhaseSampler("traffic") as sampler:
+        attach_memory_sampler(run, sampler)
+        try:
+            stopped = starting_gpu_memory_block(await check_starting_gpu_memory(config))
+            if stopped is None:
+                async with _client(run, first) as a, _client(run, second) as b:
+                    stopped = await _send(run, cases, rounds, (a, b), on_round)
+        except asyncio.CancelledError:
+            asyncio.current_task().uncancel()
+            stopped, interrupted = "Stopped before every round finished.", True
+        finally:
+            sampler.detach()
     return summarize(config, cases, rounds, run.records, stopped=stopped, interrupted=interrupted)
 
 
@@ -98,6 +115,9 @@ def _client(run: _Run, target: Target) -> LLMClient:
 async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple[LLMClient, LLMClient],
                 on_round: Callable[[int], None]) -> str | None:
     """Send every pair in order, one request at a time. Return why it ended early, or None."""
+    def stop_reason() -> str | None:
+        return next(filter(None, (run.stop_reason(target.name) for target in run.config.targets)), None)
+
     warmup = short_fixtures(run.config)[0].model_copy(update={
         "scenario": WARMUP, "check_ids": ["correctness"], "scorer": "none", "expected": None,
         "expected_provided": False, "max_tokens": WARMUP_MAX_TOKENS})
@@ -106,13 +126,13 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
             target = run.config.targets[side]
             for spec in (warmup, cases[case]):
                 record = None
-                if not any(run.stop_reason(each.name) for each in run.config.targets):
+                if stop_reason() is None:
                     record = await run.request(target, clients[side], spec.model_copy(update={
                         "workload": spec.workload | {"paired_round": number, "paired_case": case}}))
-                if record is None:
-                    reason = next(filter(None, (run.stop_reason(each.name) for each in run.config.targets)),
-                                  "the request could not be sent")
-                    return f"Stopped in round {number + 1} of {rounds}, before a request to {target.name}: {reason}."
+                # A run limit cancels the request it interrupts, which may be the last one.
+                if record is None or request_outcome(record) == "cancelled":
+                    return (f"Stopped in round {number + 1} of {rounds}, {'before' if record is None else 'during'} "
+                            f"a request to {target.name}: {stop_reason() or 'the request was not completed'}.")
                 if spec is warmup and not _loaded(record):
                     break
         if case == len(cases) - 1:
@@ -226,9 +246,10 @@ def _never_loaded(config: RunConfig, target: Target, warmups: list[RequestRecord
 def _same_model(config: RunConfig, records: list[RequestRecord]) -> str | None:
     """Why the two sides can't be told apart, when one server answers both names with one model."""
     a, b = config.targets
-    if a.url != b.url or a.model == b.model:
+    if httpx.URL(completion_url(a.url)) != httpx.URL(completion_url(b.url)) or a.model == b.model:
         return None
-    observed = [{record.observed_model for record in records if record.target == target.name and record.observed_model}
+    observed = [{record.observed_model for record in records
+                 if record.scenario == MEASURED and record.target == target.name and record.observed_model}
                 for target in (a, b)]
     if len(observed[0]) != 1 or observed[0] != observed[1]:
         return None
