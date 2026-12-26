@@ -1064,6 +1064,32 @@ def test_extra_live_repetition_without_output_does_not_hide_changed_inputs(chang
     assert _codes(target) == [("user_delivery_differs", None) if known else ("user_delivery_incomplete", "baseline")]
 
 
+@pytest.mark.parametrize("missing,extra,known", [
+    ({}, {"request_hash": "unseen"}, True), ({}, {}, False),
+    ({"input_tokens": None}, {"input_tokens": 175}, True), ({"input_tokens": None}, {}, False)], ids=[
+    "unseen_history", "could_repeat", "unseen_input_missing_witness", "could_repeat_missing_witness"])
+def test_missing_live_output_only_covers_turns_it_could_match(missing, extra, known):
+    from tests.test_multi_user_reporting import live_user_report
+
+    current, previous = live_user_report(), live_user_report()
+    for run in (current, previous):
+        for record in _user_requests(run):
+            turn = record.workload["turn_id"]
+            record.workload["task_type"] = "chat"
+            _set_requests([record], {"request_hash": f"turn-{turn}", "input_tokens": 100 + turn})
+    for record in _user_requests(current)[2:]:
+        current.requests.remove(record)
+    _set_requests(_user_requests(current)[:1], missing)
+    # Only the last repetition's final output is missing. It says nothing about the other first turns.
+    repetitions = _user_requests(previous)[2:]
+    repetitions[-1].output_tokens = None
+    _set_requests([record for record in repetitions if record.workload["turn_id"] == 0], extra)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    side = None if missing else "baseline"
+    assert _codes(target) == [("user_delivery_differs", None) if known else ("user_delivery_incomplete", side)]
+    assert target["comparability"] == ("not_comparable" if known else "unknown")
+
+
 def test_missing_live_hash_does_not_hide_different_recorded_turns():
     from tests.test_multi_user_reporting import live_user_report
 
