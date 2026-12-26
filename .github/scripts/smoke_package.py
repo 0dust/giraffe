@@ -62,6 +62,44 @@ assert dict(os.environ) == environment, "Built-in tokenizer changed the environm
             cache.chmod(0o700)
 
 
+def check_builtin_questions():
+    from giraffe.capabilities import capabilities
+    from giraffe.fixtures import builtin_fixtures
+    from giraffe.question_data import data, pack, text
+    from giraffe.tool_checks import default_tool_fixture
+
+    for name in ("short.json", "correctness.json", "structured-json.json", "copy.json",
+                 "limits.json", "traffic.json", "consistency.json", "probes.json",
+                 "sample-questions.json", "sample-pack.json"):
+        pack(name)
+    for name in ("context.json", "sessions.json", "consistency-fragments.json", "prefix.json",
+                 "load.json", "tool.json", "editor-defaults.json"):
+        if not data(name):
+            raise RuntimeError(f"Installed question data is empty: {name}")
+    if not text("judge.txt").strip():
+        raise RuntimeError("Installed judge prompt is empty: judge.txt")
+
+    config = RunConfig(targets=[Target(name="local", url="http://localhost/v1", model="package-smoke")],
+                       checks=["serving", "correctness", "json", "cancellation"])
+    fixtures = builtin_fixtures(config)
+    if [(spec.fixture_id, spec.expected) for spec in fixtures["correctness"]] != [
+        ("correctness.extraction.v2", "T8R2"),
+        ("correctness.arithmetic.v1", "25"),
+        ("correctness.classification.v1", "B"),
+    ] or fixtures["json"][0].expected != {"label": "J6Q2", "count": 3, "ready": True}:
+        raise RuntimeError("Installed built-in fixtures did not resolve the expected cases")
+    stop_control = next(spec for spec in fixtures["limits"] if spec.scenario == "stop_control")
+    if stop_control.expected != {"text": "blue [END] green"}:
+        raise RuntimeError("Installed cancellation fixtures did not resolve the stop control")
+    if not default_tool_fixture().expected_calls:
+        raise RuntimeError("Installed tool fixture did not resolve its expected call")
+
+    info = capabilities(config)
+    datasets = info["datasets"]
+    if not (datasets["sample_questions"] and datasets["sample_pack"] and info["editor_defaults"]):
+        raise RuntimeError("Installed capabilities did not expose its question samples and editor defaults")
+
+
 def check_asset_version(url, content):
     version = f"{giraffe.__version__}-{hashlib.sha256(content).hexdigest()[:16]}"
     if parse_qs(urlsplit(url).query).get("v") != [version]:
@@ -208,6 +246,7 @@ async def main():
     command = Path(sysconfig.get_path("scripts")) / ("giraffe.exe" if os.name == "nt" else "giraffe")
     subprocess.run([str(command), "--help"], check=True, timeout=30)
     check_builtin_tokenizer(resources.files("giraffe").joinpath("data"))
+    check_builtin_questions()
     static = resources.files("giraffe").joinpath("static")
     with tempfile.TemporaryDirectory() as directory:
         runs = Path(directory) / "runs"
@@ -218,7 +257,7 @@ async def main():
             fixture = Path(__file__).resolve().parents[2] / "tests" / "fake_endpoint.py"
             with run_path(str(fixture))["FakeEndpoint"]() as endpoint:
                 await check_workload(command, client, runs, endpoint)
-    print(f"Installed giraffe-llm {installed.version}: CLI and UI workloads, reports, offline tokenizer and UI assets passed")
+    print(f"Installed giraffe-llm {installed.version}: CLI and UI workloads, reports, built-in questions, offline tokenizer and UI assets passed")
 
 
 if __name__ == "__main__":

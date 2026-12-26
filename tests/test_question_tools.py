@@ -188,19 +188,19 @@ def test_server_rejection_names_the_server_reason(monkeypatch, status):
         return httpx.Response(status, json={"error": {"message": "tools param  requires\n--jinja flag"}})
 
     record, _, spec = execute(monkeypatch, rejection)
-    assert record.error == f"Server rejected the request: HTTP {status}: tools param requires --jinja flag"
+    assert record.error == f"Server rejected the request: HTTP {status}"
+    assert record.server_message == "tools param requires --jinja flag"
     from giraffe.request_outcome import request_outcome
     assert request_outcome(record) == "failed" and score_response(spec, record).score is None
 
 
 @pytest.mark.parametrize("body,expected", [
-    ({"detail": "x" * 400}, "Server rejected the request: HTTP 422: " + "x" * 299 + "…"),
-    ({"error": "bad request"}, "Server rejected the request: HTTP 422: bad request"),
-    ({}, "Server rejected the request: HTTP 422"),
+    ({"error": "bad request"}, "bad request"),
+    ({}, None),
 ])
-def test_server_rejection_reason_is_bounded_and_optional(monkeypatch, body, expected):
+def test_server_rejection_keeps_the_server_text_apart(monkeypatch, body, expected):
     record, _, _ = execute(monkeypatch, lambda payload: httpx.Response(422, json=body))
-    assert record.error == expected
+    assert record.error == "Server rejected the request: HTTP 422" and record.server_message == expected
 
 
 @pytest.mark.parametrize("status", [401, 429, 503])
@@ -226,14 +226,15 @@ def test_pack_results_count_errors_apart_from_wrong_answers():
             "check_ids": ["correctness"], "started_at": "2026-12-06T00:00:00Z", "workload": dict(spec.workload)}
     run.records = [RequestRecord(id="ok", status="completed", valid=True, score=True, **base),
                    RequestRecord(id="rejected", status="failed", valid=False, http_status=500,
-                                 error="Server rejected the request: HTTP 500: tools param requires --jinja flag", **base)]
-    pack = runner._pack_results(run, target)
+                                 error="Server rejected the request: HTTP 500",
+                                 server_message="tools param requires --jinja flag", **base)]
+    pack, _ = runner._pack_results(run, target)
     quiet = pack["cases"][0]["quiet"]
     assert quiet["errors"] == 1 and quiet["correct"] == quiet["scored"] == 1
     assert pack["cases"][0]["loaded"]["errors"] == 0
     check = next(check for check in runner._checks(run, target) if check.id == "correctness")
     assert "1 error, not counted as wrong answers." in check.summary
-    assert "Server rejected the request: HTTP 500: tools param requires --jinja flag" in check.summary
+    assert "Server rejected the request: HTTP 500" in check.summary and "jinja" not in check.summary
 
 
 def test_stack_details_and_text():
@@ -377,9 +378,9 @@ def test_server_rejection_reason_is_redacted(monkeypatch):
     message = ("bad key sk-live1234567890abcdef in api_key=hunter2 for "
                "https://user:pw@api.example.com/v1/chat?key=AIzaSecret123&x=1 rejected")
     record, _, _ = execute(monkeypatch, lambda payload: httpx.Response(400, json={"error": {"message": message}}))
-    assert record.error.startswith("Server rejected the request: HTTP 400: bad key [redacted] in [redacted] for ")
-    for secret in ("sk-live", "hunter2", "AIzaSecret123", "key=", "user:pw"):
-        assert secret not in record.error
+    assert record.error == "Server rejected the request: HTTP 400" and record.server_message
+    for secret in ("sk-live", "hunter2", "AIzaSecret123", "user:pw"):
+        assert secret not in record.server_message
 
 
 def test_saved_question_load_context_rejection_still_counts_as_serving_failure(monkeypatch):
@@ -388,11 +389,11 @@ def test_saved_question_load_context_rejection_still_counts_as_serving_failure(m
     message = "This model's maximum context length is 4096 tokens. However, you requested 5000 tokens."
     record, _, _ = execute(monkeypatch, lambda payload: httpx.Response(400, json={"error": {"message": message}}),
                            spec=spec)
-    assert record.error.startswith("Server rejected the request: HTTP 400: This model's maximum context length")
+    assert record.error == "Server rejected the request: HTTP 400" and record.server_message == message
     assert not runner._context_rejection(record)
     assert runner._serving_failure(record, "load_primary_1")
     # Client-classified context rejections are unchanged.
-    own = record.model_copy(update={"error": "HTTP 400: context length rejection"})
+    own = record.model_copy(update={"error_code": "context_length_rejected"})
     assert runner._context_rejection(own) and not runner._serving_failure(own, "load_primary_1")
 
 

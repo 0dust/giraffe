@@ -10,18 +10,20 @@ import types
 import pytest
 
 from giraffe import runner, telemetry
-from giraffe.backend_cancellation import evaluate, exercise, server_stop_result
+from giraffe.backend_cancellation import backend_summary, evaluate, exercise, server_stop_result
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import RequestRecord, Target
 from giraffe.ollama_cancellation import evaluate_slot_reuse
 from tests.test_backend_cancellation import admissions, control
 from tests.test_gpu_reliability import snapshot
-from tests.test_runner import FakeClient, check, config
+from tests.test_runner import FakeClient, check, config, stop_verified
 
 
 @pytest.fixture
 def client(monkeypatch):
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
+    # These tests judge the client-side mechanism; server stop is verified for them.
+    stop_verified(monkeypatch)
     return FakeClient
 
 
@@ -37,8 +39,8 @@ async def test_reasoning_budget_records_use_cap_usage_and_leave_stop_unverified(
         record = await original(self, spec, **kwargs)
         if spec.fixture_id.startswith(fixture):
             record.status, record.valid = ("failed" if shape == "legacy" else "completed"), False
-            record.error = ("response contained no useful answer output" if shape == "legacy" else
-                            "reasoning exhausted the output budget before an answer")
+            record.error, record.error_code = (("response contained no useful answer output", "no_answer_output") if shape == "legacy" else
+                                               ("reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"))
             record.output, record.reasoning = "", "Thinking through the task"
             record.answer_chunks, record.first_output_ms = 0, None
             record.completion_tokens = record.output_tokens = usage
@@ -148,7 +150,7 @@ async def test_inline_reasoning_is_not_stop_answer_evidence(client, monkeypatch)
         if spec.fixture_id.startswith("limits.stop."):
             record.output = "<think>" + " ".join(map(str, range(1, 101))) + " [END] green"
             record.status, record.valid = "completed", False
-            record.error = "reasoning exhausted the output budget before an answer"
+            record.error, record.error_code = "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"
             record.finish_reason = "length"
         return record
     monkeypatch.setattr(client, "execute", reasoning)
@@ -157,8 +159,8 @@ async def test_inline_reasoning_is_not_stop_answer_evidence(client, monkeypatch)
 
 
 def test_gpu_device_transient_absence_warns():
-    first = snapshot({"0": [100, 30, 45, 0, 0], "1": [100, 30, 45, 0, 0]}, timestamp=time.time()*1000)
-    metrics, status, summary = telemetry.assess_gpu([first, snapshot(timestamp=time.time()*1000), first], 60)
+    first = snapshot({"0": [100, .3, 45, 0, 0], "1": [100, .3, 45, 0, 0]}, timestamp=time.time()*1000)
+    metrics, status, summary, _reasons = telemetry.assess_gpu([first, snapshot(timestamp=time.time()*1000), first], 60)
     assert status == "pass"
     assert any("transiently absent" in w.get("reason", "") for w in metrics["warnings"])
     assert metrics["observed_gpu_count"] == 2
@@ -166,9 +168,9 @@ def test_gpu_device_transient_absence_warns():
 
 def test_gpu_successful_scrape_without_gpu_families_is_ignored():
     first = snapshot(timestamp=time.time()*1000)
-    empty = first | {"status": "available", "samples": []}
-    metrics, status, summary = telemetry.assess_gpu([first, empty], 60)
-    assert status == "pass"
+    empty = first | {"status": "available", "samples": [], "gpu_clock_counts": []}
+    metrics, status, _, reasons = telemetry.assess_gpu([first, empty], 60)
+    assert status == "pass" and reasons == []
     assert metrics["completed"] == 1
     assert metrics["observed_gpu_count"] == 1
 
@@ -178,7 +180,7 @@ def test_gpu_stale_boundary_cannot_pass_or_count_as_covered(boundary):
     fresh = snapshot(timestamp=time.time()*1000)
     stale = snapshot(timestamp=(time.time()-600)*1000)
     snaps = [stale, fresh] if boundary == "first" else [fresh, stale]
-    metrics, status, _ = telemetry.assess_gpu(snaps, 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert status == "inconclusive"
     assert metrics["observed_gpu_count"] == 0
     assert not metrics["devices"][0]["fresh_in_first_and_last_snapshot"]
@@ -188,7 +190,7 @@ def test_gpu_failed_or_truncated_scrape_does_not_prove_disappearance():
     fresh = snapshot(timestamp=time.time()*1000)
     for failed in (fresh | {"status": "connection_failure", "samples": []},
                    fresh | {"status": "available", "samples": [], "series_limit_reached": True}):
-        metrics, status, _ = telemetry.assess_gpu([fresh, failed, fresh], 60)
+        metrics, status, _, _reasons = telemetry.assess_gpu([fresh, failed, fresh], 60)
         assert status != "fail"
         assert not metrics["alerts"]
 
@@ -214,35 +216,38 @@ async def test_gpu_observation_window_requires_fresh_successful_end(monkeypatch,
     assert window["elapsed_seconds"] == (5 if end_status == "available" else 2)
     result = next(r for r in runner._checks(run, target) if r.id == "gpu")
     assert result.status == ("pass" if end_status == "available" else "inconclusive")
+    assert [reason.code for reason in result.reasons] == (
+        [] if end_status == "available" else ["gpu_observation_window_incomplete"])
 
 
 @pytest.mark.parametrize("initial_xid", [None, 0, 31])
 def test_gpu_new_xid_is_not_hidden_by_error_labels(initial_xid):
     first = snapshot(timestamp=time.time()*1000)
-    second = snapshot({"0": [100, 30, 45, 0, 79]}, timestamp=time.time()*1000)
+    second = snapshot({"0": [100, .3, 45, 0, 79]}, timestamp=time.time()*1000)
     if initial_xid is None:
         first["samples"] = [s for s in first["samples"] if s["family"] != "device_errors"]
     else:
         first["samples"][-1]["value"] = initial_xid
         first["samples"][-1]["labels"].update(err_code=str(initial_xid), err_msg="initial")
     second["samples"][-1]["labels"].update(err_code="79", err_msg="fallen off bus")
-    metrics, status, _ = telemetry.assess_gpu([first, second], 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu([first, second], 60)
     assert status == "fail"
     assert any(a["family"] == "device_errors" and a["value"] == 79 for a in metrics["alerts"])
 
 
 @pytest.mark.parametrize("uuid", [False, True])
 def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
-    snaps = [snapshot(), snapshot({"0": [101, 30, 45, 0, 0]})]
+    snaps = [snapshot(), snapshot({"0": [101, .3, 45, 0, 0]})]
     for snap in snaps:
         other = snapshot()["samples"]
-        for samples, instance in ((snap["samples"], "nodeA"), (other, "nodeB")):
+        # Clock-event rolling counts carry the same device labels as the samples.
+        for samples, instance in ((snap["samples"] + snap["gpu_clock_counts"], "nodeA"), (other, "nodeB")):
             for sample in samples:
-                sample["labels"].update(instance="shared" if uuid else instance, Hostname="shared")
+                sample["labels"].update(instance="shared" if uuid else instance, hostname="shared")
                 if uuid:
                     sample["labels"]["UUID"] = "GPU-" + instance
         snap["samples"].extend(other)
-    metrics, status, _ = telemetry.assess_gpu(snaps, 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert status == "inconclusive"
     assert len(metrics["devices"]) == 2
     assert metrics["devices"][1]["freshness"] == "unknown"
@@ -251,9 +256,9 @@ def test_gpu_identity_does_not_merge_hosts_or_borrow_freshness(uuid):
 def test_gpu_uuid_is_stable_across_instance_label_changes():
     snaps = [snapshot(timestamp=time.time()*1000), snapshot(timestamp=time.time()*1000)]
     for snap, instance in zip(snaps, ("before", "after")):
-        for sample in snap["samples"]:
+        for sample in snap["samples"] + snap["gpu_clock_counts"]:
             sample["labels"].update(UUID="GPU-stable", instance=instance)
-    metrics, status, _ = telemetry.assess_gpu(snaps, 60)
+    metrics, status, _, _reasons = telemetry.assess_gpu(snaps, 60)
     assert status == "pass"
     assert len(metrics["devices"]) == 1
 
@@ -281,11 +286,14 @@ def test_ollama_full_reference_cache_growth_after_cancel_fails(growth, status):
 
 async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkeypatch):
     from giraffe import ollama_cancellation
-    target = Target(name="local", url="http://localhost", model="tiny", metrics_profile="ollama")
+    target = Target(name="local", url="http://localhost", model="tiny", metrics_profile="ollama",
+                    deployment={"serving": {"parallelism": 1, "exclusive": True}})
     cfg = config(targets=[target], checks=["cancellation"], test_options={"cancellation": {
-        "backend_verification": "required", "server_log": "unused", "samples": 1}})
+        "server_log": "unused", "samples": 1}})
     rows = []
     class Tail:
+        has_more = False
+
         def __init__(self, *args):
             pass
 
@@ -314,7 +322,7 @@ async def test_ollama_full_budget_failure_reaches_backend_and_server_stop(monkey
     run = Run()
     await exercise(run, target, None, builtin_fixtures(cfg))
     backend = run.observations["local"]["backend_cancellation"]
-    assert backend["status"] == "fail"
+    assert backend_summary(backend)["status"] == "fail"
     assert backend["probes"][0]["server_stop"]["status"] == "fail"
     assert server_stop_result(backend)["status"] == "fail"
 

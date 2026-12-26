@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "short.code.v2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "The box label is K7P4. Reply with the box label only."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "K7P4"
+    },
+    {
+      "fixture_id": "short.copy.v2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy exactly, with no extra text:\nThe blue box holds seven red cards. The label on each card is K7P4."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "The blue box holds seven red cards. The label on each card is K7P4."
+    }
+  ]
+}

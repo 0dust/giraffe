@@ -4,8 +4,9 @@ from copy import deepcopy
 import pytest
 from pydantic import ValidationError
 
-from giraffe import runner
+from giraffe import answer_evaluation, runner
 from tests.test_runner import FakeClient, check, config, pack_config
+from tests.reasons import assert_reasons
 
 
 @pytest.fixture
@@ -27,7 +28,7 @@ async def test_pack_loaded_wrong_answers_fail_correctness(client, monkeypatch, c
     monkeypatch.setattr(client, "execute", loaded_wrong)
     # A client scheduling problem can invalidate overlap/timing attribution,
     # but it cannot make an observed wrong answer unknown.
-    monkeypatch.setattr(runner, "max_evidenced_overlap", lambda *args: 1)
+    monkeypatch.setattr(answer_evaluation, "max_evidenced_overlap", lambda *args: 1)
     report = await runner.run_suite(pack_config(checks=["correctness", *(["load"] if capacity else [])]))
     result = check(report, "correctness")
     assert injected
@@ -108,9 +109,16 @@ async def test_configured_concurrency_without_observed_overlap_is_inconclusive(c
     if explicit:
         assert result.status == "inconclusive"
         assert "not exercised concurrently" in result.summary
+        assert_reasons(result, "missing_concurrent_answers", sentence="Known-answer checks were not exercised concurrently",
+                       configured_concurrency=2, evidenced_overlap=result.metrics["evidenced_overlap"])
     else:
         assert result.status == "pass"
-        assert "server concurrency is unverified" in result.summary
+        # The concurrency limitation is a separate caveat, never part of the pass sentence.
+        assert "concurren" not in result.summary.lower()
+        assert result.caveat["label"] == "Concurrency not tested"
+        # No engine is declared, so no engine-specific setting is named.
+        assert "OLLAMA_NUM_PARALLEL" not in result.caveat["next_step"]
+        assert "no two streamed answers overlapped" in result.caveat["text"]
         assert result.metrics["concurrency_evidence"].startswith("not observed")
 
 
@@ -145,7 +153,7 @@ def test_end_only_parallel_responses_do_not_prove_serial_execution(unscored):
         assert result.metrics.get("reason_code") != "missing_concurrent_answers"
         assert "max_output_tokens" in result.summary and "OLLAMA_NUM_PARALLEL" not in result.summary
     else:
-        assert result.status == "pass" and "unverified" in result.summary
+        assert result.status == "pass" and result.caveat["label"] == "Concurrency not tested"
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
@@ -160,7 +168,10 @@ async def test_serial_wrong_scores_do_not_claim_concurrent_failure(client, monke
     report = await runner.run_suite(config(checks=[check_id]))
     result = check(report, check_id)
     assert result.metrics["accuracy"] == 0
-    assert result.status == "fail" and "scoring failed" in result.summary
+    assert result.status == "fail" and "answers correct (0%; required 100%)" in result.summary
+    # Never a concurrency claim; overlapping answers only earn a conditional rerun suggestion.
+    assert "concurrent correctness" not in result.summary.lower()
+    assert ("--simultaneous-limit 1 --default-concurrency 1" in result.summary) == (result.metrics["concurrency_role"] == "untested")
 
 
 @pytest.mark.parametrize(("level", "expected"), [(1, "One request at a time (repeat)"), (4, "Concurrent requests")])
@@ -212,10 +223,31 @@ def test_pack_traffic_only_labels_dispatched_requests_for_each_case():
 def test_pack_load_with_scored_answers_and_no_overlap_explains_missing_overlap(client, monkeypatch):
     from tests.virtual_clock import run_virtual
 
-    monkeypatch.setattr(runner, "max_evidenced_overlap", lambda *args: 1)
+    monkeypatch.setattr(answer_evaluation, "max_evidenced_overlap", lambda *args: 1)
     report = run_virtual(monkeypatch, runner.run_suite(pack_config(checks=["correctness", "load"])))
     result = check(report, "correctness")
     assert result.status == "inconclusive"
     assert "lack evidence of overlapping responses" in result.summary
+    assert_reasons(result, "missing_concurrent_answers", sentence="some scored cases lack evidence of overlapping responses.")
     assert "enable parallel serving" in result.summary
     assert "requests/second" in result.summary
+
+
+def test_json_keeps_pack_scope_from_gating_its_own_concurrency(client, monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    request = runner._Run.request
+
+    async def without_overlap(run, *args, **kwargs):
+        record = await request(run, *args, **kwargs)
+        if record is not None and "json" in record.check_ids:
+            record.timing_start_ms = None
+        return record
+
+    monkeypatch.setattr(runner._Run, "request", without_overlap)
+    report = run_virtual(monkeypatch, runner.run_suite(pack_config(
+        checks=["correctness", "json"], structured_json=True, test_options={"json": {"concurrency": 2}},
+    )))
+    verdict = check(report, "json")
+    assert verdict.status == "pass"
+    assert "evidenced_overlap" not in verdict.metrics

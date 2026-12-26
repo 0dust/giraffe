@@ -418,7 +418,7 @@ def test_excluded_local_outcomes_do_not_count_as_gateway_failures_or_pass(monkey
     else:
         extra = record.model_copy(update=dict(
             id="excluded", status="failed", valid=False, finish_reason="length",
-            output="", reasoning="thinking", error="response contained no useful answer output"))
+            output="", reasoning="thinking", error="response contained no useful answer output", error_code="no_answer_output"))
     records = [*state.records, extra]
     summary = summarize(state.config.gateway_policy, state.observations["proxy"]["gateway_policy"], records)
     peer = next(user for user in summary["users"] if user["identity"] == "peer")

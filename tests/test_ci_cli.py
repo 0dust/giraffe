@@ -486,8 +486,8 @@ def test_report_saves_recovered_cli_journal_without_rewriting_evidence(interrupt
     output = capsys.readouterr()
     assert 'Recovered 1 recorded requests' in output.err
     assert 'INCONCLUSIVE' in output.out
-    assert 'Requests: 2 sent · 1 counted toward the limit · 1 exempt · 1 saved observation' in output.out
-    assert 'Exempt:' not in output.out  # the breakdown is a --verbose detail of the live run
+    assert 'Requests: 2 sent (recovered; may be incomplete)\n' in output.out
+    assert 'counted toward' not in output.out  # the breakdown is a --verbose detail
     recovered = RunReport.model_validate_json((directory / 'report.json').read_text())
     assert recovered.overall == 'inconclusive' and len(recovered.requests) == 1
     assert recovered.requests[0].output == 'sensitive answer'

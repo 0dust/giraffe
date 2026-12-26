@@ -12,21 +12,29 @@ from collections.abc import Callable
 import httpx
 from pydantic import Field, SecretStr, field_validator, model_validator
 
-from . import outbound, states
+from . import outbound, reason_codes as rc, states
+from .check_verdicts import FAILURE_ADVICE, LOADING_ADVICE, access_failure_cause, may_be_loading
 from .caps import (
     MAX_PREFLIGHT_BODY_BYTES, MAX_PREFLIGHT_HEADER_CHARS,
 )
-from giraffe.client import NO_ANSWER_ERROR, REASONING_BUDGET_ERROR, LLMClient, _headers, models_url
+from giraffe.client import LLMClient, _headers, models_url
 from giraffe.models import Deployment, Model, RequestSpec, RunConfig, Target
+from .probe_questions import probe_messages
 
 
 logger = logging.getLogger(__name__)
 
 
 class PreflightError(Exception):
-    def __init__(self, message: str, *, blocking: bool = True, no_answer: bool = False):
+    def __init__(self, message: str, *, blocking: bool = True, no_answer: bool = False,
+                 code: str | None = None, server_message: str | None = None):
         super().__init__(message)
         self.blocking = blocking
+        # The server's sanitized error message, kept apart from the message: it is shown beside it (stderr,
+        # setup form) but never enters check summaries, abort reasons, CI files or --json.
+        self.server_message = server_message
+        # Client-setup code of the wrapped error (reason_codes.CLIENT_SETUP_ERROR_CODES), if any.
+        self.code = code
         self.inference_requests_sent = 0
         # The server completed a well-formed response, but it carried no visible answer.
         self.no_answer = no_answer
@@ -125,7 +133,7 @@ async def discover_models(body: ModelDiscovery, *, allow_manual: bool = False,
     try:
         headers = _headers(target)
     except ValueError as error:
-        raise PreflightError(str(error)) from None
+        raise PreflightError(str(error), code=getattr(error, "code", None)) from None
     url = models_url(target.url)
     try:
         verify = ssl.create_default_context(cafile=body.ca_bundle) if body.ca_bundle else True
@@ -284,12 +292,12 @@ async def _check_target(target: Target, config: RunConfig, *,
             try:
                 _headers(target)
             except ValueError as error:
-                raise PreflightError(str(error)) from None
+                raise PreflightError(str(error), code=getattr(error, "code", None)) from None
             async with _PreflightClient(target, config) as client:
                 client.on_sent = on_sent
                 record = await client.execute(RequestSpec(
                     fixture_id="connection", scenario="connection", check_ids=["access"],
-                    messages=[{"role": "user", "content": "Reply with OK."}],
+                    messages=probe_messages("connection"),
                     max_tokens=32, stream=False,
                 ))
                 if record.status == "cancelled":
@@ -311,9 +319,11 @@ async def _check_target(target: Target, config: RunConfig, *,
     if record.status == "timeout":
         raise PreflightError("Connection test timed out after 15 seconds. "
                             "Check that the model is loaded, then try again.", blocking=False)
+    # A response body like any other, so it follows the run's retention setting.
+    server_message = record.server_message if config.retention != "none" else None
     if record.http_status in {401, 403}:
         raise PreflightError("Server denied access. Check your authentication: the API key, "
-                            "environment variable and header settings.")
+                            "environment variable and header settings.", server_message=server_message)
     if not record.valid:
         if record.http_status in {400, 404, 422} and record.workload.get("model_not_served"):
             discovery = ModelDiscovery(url=target.url, api_key_env=target.api_key_env,
@@ -327,10 +337,10 @@ async def _check_target(target: Target, config: RunConfig, *,
             if target.model not in available:
                 if available:
                     message += " Available: " + ", ".join(available) + "."
-                raise PreflightError(message)
+                raise PreflightError(message, server_message=server_message)
         blocking = record.http_status == 404 and not record.workload.get("model_not_served")
         if record.http_status is None:
-            error = record.error or ""
+            error = record.exception_class or ""
             timeout = "Timeout" in error
             blocking = not timeout and any(name in error for name in (
                 "ConnectError", "SSLError", "ConnectionError", "ConnectionRefusedError",
@@ -354,14 +364,20 @@ async def _check_target(target: Target, config: RunConfig, *,
                 message = (f"The server returned HTTP {record.http_status}. Check the model name, "
                            "the OpenAI-compatible endpoint and request_options "
                            f"({option_names}).")
+            elif record.http_status >= 500 or record.http_status == 429:
+                cause = access_failure_cause(record)
+                advice = FAILURE_ADVICE.get(cause, "check the logs for the model server and any gateway")
+                message = f"The server returned HTTP {record.http_status}. {advice[:1].upper()}{advice[1:]}" + (
+                    f". {LOADING_ADVICE[:1].upper()}{LOADING_ADVICE[1:]}, then try again." if may_be_loading(record)
+                    else ", then try again." if record.http_status == 429 else ".")
             else:
                 message = (f"The server returned HTTP {record.http_status}. "
                            "Check the model name and OpenAI-compatible endpoint.")
         else:
             message = ("The server responded but did not return a usable answer within the "
                        "32-token test. Check the model's settings or continue with its name.")
-        raise PreflightError(message, blocking=blocking,
+        raise PreflightError(message, blocking=blocking, server_message=server_message,
                              no_answer=record.http_status is not None and 200 <= record.http_status < 300
-                             and record.error in {REASONING_BUDGET_ERROR, NO_ANSWER_ERROR})
+                             and record.error_code in {rc.REASONING_BUDGET_EXHAUSTED, rc.NO_ANSWER_OUTPUT})
     return {"status": states.CONNECTION_CONNECTED, "model": target.model, "latency_ms": round(record.elapsed_ms, 1),
             "message": "The model returned an answer. Your endpoint is ready for checks."}

@@ -93,7 +93,7 @@ def test_intentional_cancellation_probes_do_not_offer_failing_requests():
   {id:'deadline',scenario:'client_deadline',status:'timeout',valid:false},
   {id:'legacy-deadline',scenario:'deadline_probe',status:'timed_out',valid:false},
   {id:'marked',scenario:'custom',intentional:true,status:'failed',valid:false},
-  {id:'legacy-cancel',scenario:'custom',status:'cancelled',valid:false,error:'Intentional cancellation'}
+  {id:'legacy-cancel',scenario:'custom',status:'cancelled',valid:false,error:'Intentional cancellation',error_code:'intentional_cancellation'}
  ].map(record=>({target:'local',...record}));
  const followup={id:'followup',target:'local',scenario:'backend_cancel_followup',status:'completed',valid:true};
  const value=report([check('cancellation','blocked',{summary:'Native server-stop verification unavailable.',evidence_ids:[...probes.map(record=>record.id),'followup']})],{overall:'inconclusive',requests:[...probes,followup]});

@@ -28,7 +28,7 @@ def test_text_and_html_accounting(tmp_path, capsys):
     assert main(["report", str(path)]) == 0
     output = capsys.readouterr().out.splitlines()
     assert output[0] == "PASS  No checks ran"
-    assert output[1] == "      " + expected
+    assert output[1] == "      Requests: 2 sent"
     assert "Exempt:" not in "\n".join(output)
     assert str(path) in "\n".join(output)
 
@@ -201,7 +201,7 @@ def test_report_command_prints_run_summary_with_check_lines(tmp_path, capsys):
     assert main(["report", str(tmp_path)]) == 0
     output = capsys.readouterr().out
     assert output.startswith("FAIL  Endpoint response failed\n")
-    assert f"      {request_count_lines(value)[0]}\n" in output
+    assert "      Requests: 2 sent\n" in output
     assert "Checks · 1 need attention\n  ✗ Endpoint response   No answer.\n" in output
     assert str(path) in output
 

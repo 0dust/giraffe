@@ -225,7 +225,7 @@ def expanded_report_chunks(path: Path):
         report_format = metadata.pop("report_format", None)
         if has_inputs != (report_format == 2) or report_format not in (None, 2):
             raise ValueError("Unsupported saved report format")
-        # Schema-5 default summaries remain authoritative across code upgrades.
+        # Default summaries of the current PERFORMANCE_SCHEMA remain authoritative.
         # RunReport migrates v2/v3/v4 summaries, fills missing derived blocks
         # and supplies the raw request series.
         header = RunReport.model_validate({**metadata, "requests": measurements})

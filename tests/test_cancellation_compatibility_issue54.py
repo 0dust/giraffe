@@ -18,7 +18,7 @@ def cancellation_config(endpoint, *, chunks=5, cleanup=5, recovery=False):
         samples=2, default_concurrency=1, max_requests=80, max_duration_seconds=10,
         request_timeout_seconds=2, retention="all", sustained_seconds=.015,
         limits={"min_samples": 2, "regression_percent": 1000000},
-        test_options={"cancellation": {"backend_verification": "off",
+        test_options={"cancellation": {
                                       "cancel_after_chunks": chunks, "cleanup_seconds": cleanup}},
     )
 

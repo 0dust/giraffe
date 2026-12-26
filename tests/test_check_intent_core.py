@@ -506,7 +506,7 @@ async def test_reasoning_budget_does_not_hide_real_serving_failure():
     run = runner._Run(config, None, None)
     base = dict(target="t", fixture_id="f", scenario="warm", check_ids=["serving"], started_at="now")
     run.records = [RequestRecord(id="good", status="completed", valid=True, **base),
-        RequestRecord(id="budget", status="completed", error=REASONING_BUDGET_ERROR,
+        RequestRecord(id="budget", status="completed", error=REASONING_BUDGET_ERROR, error_code="reasoning_budget_exhausted",
                       finish_reason="length", reasoning="thinking", **base),
         RequestRecord(id="failure", status="failed", **base)]
     stats = runner._stats(run.records)
@@ -725,3 +725,25 @@ def test_cooling_target_skips_scheduled_offers_and_leaves_slot_for_peer(monkeypa
         assert run.budget_used == 3 and run.attempted == 2
 
     run_load_virtual(monkeypatch, virtual_body())
+
+
+def test_access_fails_when_route_denies_a_warm_request_after_initial_success(monkeypatch):
+    async def scenario():
+        config = cfg(checks=["access", "serving"], samples=2)
+        run = runner._Run(config, None, None)
+        target = config.targets[0]
+        fixture = builtin_fixtures(config)["short"][0]
+        initial = await run.request(target, FakeClient(), runner._spec(fixture, "initial"))
+
+        class Denied(FakeClient):
+            async def execute(self, spec, **kwargs):
+                record = await super().execute(spec, **kwargs)
+                record.http_status = 403
+                return record
+
+        denied = await run.request(target, Denied(status="failed"), runner._spec(fixture, "warm"))
+        access = next(row for row in runner._checks(run, target) if row.id == "access")
+        assert access.status == "fail"
+        assert access.evidence_ids == [initial.id, denied.id]
+
+    run_virtual(monkeypatch, scenario())

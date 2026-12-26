@@ -48,7 +48,7 @@ def test_blank_calibration_output_uses_received_prompt_usage(monkeypatch):
             async def execute(self, spec, **kw):
                 r = await super().execute(spec, **kw)
                 if spec.scenario.startswith('load_calibration_'):
-                    r.status, r.valid, r.output, r.error, r.http_status = 'failed', False, '', 'response contained no useful answer output', 200
+                    r.status, r.valid, r.output, r.error, r.error_code, r.http_status = 'failed', False, '', 'response contained no useful answer output', 'no_answer_output', 200
                 return r
         run, check, _, _ = await perform(configuration(checks=["access", "serving", "load"], stop_after_errors=1), Blank())
         assert run.errors == 0
@@ -158,7 +158,7 @@ def test_failed_reasoning_exhaustion_is_not_an_error():
     c,p = scored_point()
     p['cut_short'] = False
     run = _Run(c,None,None)
-    r = record(status='failed',valid=False,score=None,output='',reasoning='thinking',finish_reason='length',error='response contained no useful answer output')
+    r = record(status='failed',valid=False,score=None,output='',reasoning='thinking',finish_reason='length',error='response contained no useful answer output', error_code='no_answer_output')
     load.assess_point(run,c.targets[0],c.load_test,p,[r])
     g = p['groups'][0]
     assert r.outcome == 'budget_exhausted'

@@ -372,7 +372,7 @@ async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_r
     monkeypatch.setattr(web.json, "loads", watch_loads)
     # The intactness probe (journal_intact) validates lines exactly as recovery would;
     # only the listing's own parsing is under test here.
-    original_usable = evidence.journal_line_usable
+    original_usable = evidence.journal_header_usable
 
     def probe(line):
         probing.append(1)
@@ -381,7 +381,7 @@ async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_r
         finally:
             probing.pop()
 
-    monkeypatch.setattr(evidence, "journal_line_usable", probe)
+    monkeypatch.setattr(evidence, "journal_header_usable", probe)
     async with browser(tmp_path) as api:
         row = (await api.get("/api/runs")).json()["runs"][0]
         assert row["stop_kind"] == "user"
@@ -503,7 +503,7 @@ async def test_cli_listing_journal_fallback_finds_stop_cause_before_large_reques
     monkeypatch.setattr(web.json, "loads", watch_loads)
     # The intactness probe (journal_intact) validates lines exactly as recovery would;
     # only the listing's own parsing is under test here.
-    original_usable = evidence.journal_line_usable
+    original_usable = evidence.journal_header_usable
 
     def probe(line):
         probing.append(1)
@@ -512,7 +512,7 @@ async def test_cli_listing_journal_fallback_finds_stop_cause_before_large_reques
         finally:
             probing.pop()
 
-    monkeypatch.setattr(evidence, "journal_line_usable", probe)
+    monkeypatch.setattr(evidence, "journal_header_usable", probe)
     async with browser(tmp_path) as api:
         row = (await api.get("/api/runs")).json()["runs"][0]
         assert row["stop_kind"] == "user"

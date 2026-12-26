@@ -116,3 +116,14 @@ def test_cleanup_bounds_are_shared_by_discovery_and_web_request_model():
         bound = node.get("minimum", next((part["minimum"] for part in node["anyOf"] if "minimum" in part), None))
         assert limits[f"cleanup.{name}"]["minimum"] == bound
     assert limits["cleanup.max_total_bytes"]["minimum"] == 1
+
+
+def test_must_not_contain_limits_and_description_are_discoverable():
+    described = capabilities()
+    limits = described["limits"]
+    assert limits["request_pack.cases[].must_not_contain"] == {
+        "type": "array", "minItems": 1, "maxItems": 32, "items": {"type": "string", "minLength": 1, "maxLength": 1000}}
+    assert limits["runtime.MAX_FORBIDDEN_TEXTS"] == {"maximum": 32}
+    assert limits["runtime.MAX_FORBIDDEN_TEXT_CHARS"] == {"maximum": 1000}
+    text = described["request_pack"]["must_not_contain"]
+    assert "Case-insensitive" in text and "tool and label" in text

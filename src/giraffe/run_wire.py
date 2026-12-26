@@ -19,10 +19,13 @@ from fastapi import HTTPException
 
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
-from giraffe.models import RunReport, known_request_counts, report_schema_error, unavailable_request_counts
+from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
+from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
+from giraffe.server_errors import server_error_lines, server_error_text
 from giraffe.stop_cause import stop_kind_of, stopping_fields
+from giraffe.summary_model import headline_detail, prefill_for_display, response_warning_summary, run_headline
 from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnreadableError, is_link,
                              journal_intact, open_run_file, read_metadata, report_facts,
                              run_recovery as storage_run_recovery, run_size)
@@ -31,8 +34,8 @@ from giraffe.storage import (NO_RECOVERY, ForeignReport, ReportFacts, ReportUnre
 COMPACT_REQUEST_FIELDS = frozenset({
     "id", "target", "fixture_id", "scenario", "condition_id", "check_ids", "status",
     "valid", "score", "elapsed_ms", "first_output_ms", "max_stream_gap_ms", "dispatch_ms", "completed_ms",
-    "started_at", "completed_at", "intentional", "http_status", "error", "score_message",
-    "output_chars", "stream", "finish_reason", "input_tokens", "output_tokens", "evaluation_error",
+    "started_at", "completed_at", "intentional", "http_status", "error", "error_code", "score_message",
+    "output_chars", "stream", "finish_reason", "response_warnings", "input_tokens", "output_tokens", "evaluation_error",
     "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
     "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
     "load_point", "workload"})
@@ -151,11 +154,28 @@ def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal
     return result
 
 
+def public_request_record(record: RequestRecord) -> dict:
+    """Full request evidence for the browser and the portable report."""
+    return record.model_dump(mode="json", exclude={"prefill_prompt_counts", "prefill_build", "prefill_build_sha256"})
+
+
 def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
     result = report.model_dump(mode="json", exclude={"requests"})
     if (baseline := result.get("baseline")) and baseline.get("targets"):
         baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
+    prefill = prefill_for_display(report)
+    for check in result["checks"]:
+        if check["id"] == "prefill" and check["target"] in prefill:
+            check["metrics"]["prefill"], check["summary"] = prefill[check["target"]]
+    targets = result["observations"].get("targets")
+    if isinstance(targets, dict):
+        for observation in targets.values():
+            if isinstance(observation, dict) and "host_memory" in observation:
+                observation["host_memory"] = public_host_memory(observation["host_memory"])
+    result["finding"] = {"headline": run_headline(report), "detail": headline_detail(report)}
+    if warnings := response_warning_summary(report):
+        result["response_warning_summary"] = warnings
     result["comparison_summary"] = comparison_summary(report)
     result["scenario_measurements"] = scenario_measurements(report)
     counts = (known_request_counts(report.observations.get("request_counts"))
@@ -164,8 +184,15 @@ def api_report(report: RunReport) -> dict:
         result["observations"].pop("request_counts", None)
     else:
         result["observations"]["request_counts"] = counts
+    # The same derivation and lines as the terminal summary (server_errors.py); absent when there are none.
+    if groups := server_error_lines(report):
+        result["server_errors"] = {target: {**group, "lines": server_error_text(group)} for target, group in groups.items()}
     result.update(request_counts=counts, requests_compact=True,
                   requests=[{**row.model_dump(mode="json", include=COMPACT_REQUEST_FIELDS, exclude_defaults=True),
+                             # Standalone exports retain timing for requests outside the full-record cap.
+                             **({"prefill": row.prefill.measurements()} if row.prefill and PrefillEvidence.request_is_eligible(
+                                 status=row.status, http_status=row.http_status,
+                                 identity=row.identity, scenario=row.scenario) else {}),
                              "valid": row.valid, **({"sent": False} if row.sent is False else {}),
                              "elapsed_ms": row.elapsed_ms, "output_chars": row.output_chars,
                              "generation_tokens_per_second": row.generation_tokens_per_second}

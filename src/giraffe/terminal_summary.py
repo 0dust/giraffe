@@ -22,15 +22,16 @@ from .deployment import redact_url
 from .display_format import display_width, elapsed, number, pad
 from .models import CHECK_NAMES, RunReport, known_request_counts
 from .reporting import request_count_lines
-from .summary_model import PerformanceBlock, RunSummary, build_run_summary
+from .server_errors import server_error_text
+from .summary_model import PerformanceBlock, RunSummary, build_run_summary, detail_lines
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           Hint, check_status_label, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
+                           Hint, check_status_label, key_result_items, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows,
                            unselected_hint)
 
 # Composed with these glyphs; Terminal.render maps them for streams whose encoding cannot represent them.
-_ASCII_GLYPHS = str.maketrans({"✓": "+", "✗": "x", "–": "-", "—": "-", "·": ".", "→": "->"})
-_NEEDS_ENCODING = "✓✗–·→"
+_ASCII_GLYPHS = str.maketrans({"✓": "+", "✗": "x", "–": "-", "—": "-", "·": ".", "→": "->", "×": "x", "…": "..."})
+_NEEDS_ENCODING = "✓✗–·→×…"
 _STATUS_GLYPH = {states.CHECK_PASS: "✓", states.CHECK_FAIL: "✗", states.CHECK_BLOCKED: "!",
                  states.CHECK_INCONCLUSIVE: "!", states.CHECK_SKIPPED: "–"}
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -192,17 +193,22 @@ def _headline_block(term: Terminal, summary: RunSummary, *, verbose: bool) -> li
     indent = " " * (len(token) + 2)
     lines = wrap(summary.headline, term.width, indent)
     lines[0] = term.status(token, summary.status) + "  " + lines[0][len(indent):]
-    details = [identity(summary), *(summary.request_lines if verbose else summary.request_lines[:1])]
-    if summary.abort_reason:
-        details.append(f"Stopped: {summary.abort_reason}")
-    if summary.note and summary.note != summary.headline:
-        details.append(summary.note)
+    # The line under the headline is the run page's; what the page keeps behind Details is --verbose here.
+    details = [summary.headline_detail, *(summary.headline_more if verbose else []), identity(summary),
+               summary.request_line]
+    breakdown = summary.request_breakdown if verbose else []
     for line in filter(None, details):
         lines.extend(wrap(line, term.width, indent))
+        if line == summary.request_line:
+            for part in breakdown:
+                lines.extend(wrap(part, term.width, indent + "  ", indent + "    "))
     return lines
 
 
-def _checks_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
+DETAIL_HINT = "Evidence behind these verdicts: --verbose, or the HTML report."
+
+
+def _checks_block(term: Terminal, summary: RunSummary, target: str, *, verbose: bool = False) -> list[str]:
     selected = [check for check in summary.checks if check.target == target]
     if not selected:
         return []
@@ -221,6 +227,20 @@ def _checks_block(term: Terminal, summary: RunSummary, target: str) -> list[str]
             body = wrap(finding, term.width, " " * column)
             lines.append(f"  {glyph} {term.check_name(pad(check.name, name_width))}   " + body[0][column:])
             lines.extend(body[1:])
+        indent = "    " if column > term.width // 2 else " " * column
+        if check.detail and verbose:
+            for item, text in detail_lines(check.detail):  # one fact per line; list items hang under their lead
+                lines.extend(wrap(text, term.width, indent + "  • ", hanging=indent + "    ") if item
+                             else wrap(text, term.width, indent))
+        if check.caveat:
+            lines.extend(wrap(check.caveat, term.width, indent))
+    if group := summary.server_errors.get(target):
+        for text in server_error_text(group):
+            lines.extend(wrap(text, term.width, "  ", "    "))
+    # One hint for the whole detail layer: check evidence and what the headline keeps behind Details.
+    if not verbose and (any(check.detail for check in selected)
+                        or (summary.headline_more and target == summary.targets[0])):
+        lines.extend(wrap(DETAIL_HINT, term.width, "  "))
     return section(term, checks_title(summary, target), lines)
 
 
@@ -260,13 +280,29 @@ def _placement_block(term: Terminal, summary: RunSummary, target: str) -> list[s
     return section(term, placement_title(summary, target), lines)
 
 
-def _extra_block(term: Terminal, summary: RunSummary, extra) -> list[str]:
-    title, lines = extra_section(summary, extra)
+def _depth_lines(term: Terminal, title: str, lines) -> list[str]:
     body = []
     for depth, text in lines:
         indent = _depth_indent(depth)
         body.extend(wrap(text, term.width, indent, indent + "  "))
     return section(term, title, body)
+
+
+def _load_workloads_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
+    if target not in summary.load_workloads:
+        return []
+    workloads = summary.load_workloads[target]
+    # A key result wraps between its parts, never inside one, so a value stays with its unit and its name.
+    parts = iter([key_result_items(line) for workload in workloads for line in workload["key_results"]])
+    body = []
+    for depth, text in load_workload_lines(workloads):
+        indent = _depth_indent(depth)
+        body.extend(wrap(text, term.width, indent, indent + "  ", keep=next(parts) if depth else ()))
+    return section(term, load_workloads_title(summary, target), body)
+
+
+def _extra_block(term: Terminal, summary: RunSummary, extra) -> list[str]:
+    return _depth_lines(term, *extra_section(summary, extra))
 
 
 def _unselected_block(term: Terminal, summary: RunSummary) -> list[str]:
@@ -292,7 +328,8 @@ def _report_block(term: Terminal, summary: RunSummary) -> list[str]:
 def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False) -> list[str]:
     """The complete summary, sections separated by one blank line."""
     blocks = [_headline_block(term, summary, verbose=verbose)]
-    blocks += [_checks_block(term, summary, name) for name in summary.targets]
+    for name in summary.targets:
+        blocks += [_checks_block(term, summary, name, verbose=verbose), _load_workloads_block(term, summary, name)]
     blocks += [_optional_block(term, summary, name) for name in summary.targets]
     blocks += [_performance_block(term, summary, block, verbose=verbose) for block in summary.performance]
     blocks += [_extra_block(term, summary, extra) for extra in summary.sections]
@@ -351,6 +388,11 @@ class Console:
     def warn(self, message: str) -> None:
         """A warning wrapped to the terminal, continuation lines indented under the text."""
         self.write(wrap("Warning: " + message, self.term.width, "", " " * len("Warning: ")))
+
+    def note(self, lines: Sequence[str]) -> None:
+        """Lines that belong to the warning just printed, indented under its text."""
+        indent = " " * len("Warning: ")
+        self.write([part for line in lines for part in wrap(line, self.term.width, indent, indent + "  ")])
 
 
 def _elapsed_column(seconds: float) -> str:

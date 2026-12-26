@@ -130,7 +130,8 @@ def test_loaded_pack_requires_server_evidence(concurrent, delayed):
                    record('other', 105 if concurrent else 120, check_ids=['serving'])]
     if delayed:
         run.timing_health.overflow = {'start_ms': 0, 'end_ms': 1000, 'lag_ms': 150}
-    loaded = _pack_results(run, config.targets[0])
+    loaded, control_reasons = _pack_results(run, config.targets[0])
+    assert control_reasons == []
     assert loaded['loaded_status'] == ('pass' if concurrent and not delayed else 'inconclusive')
     assert loaded['cases'][0]['loaded']['evidenced_overlap'] == (2 if concurrent and not delayed else 1)
 

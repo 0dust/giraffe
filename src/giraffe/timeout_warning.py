@@ -1,6 +1,28 @@
 """Run-owned counting and shared wording for repeated ordinary request timeouts."""
 from copy import deepcopy
 
+# Ordinary per-request deadlines; run-imposed stops (duration, error threshold, user stop) are not among them.
+REQUEST_TIMEOUT_REASONS = frozenset({"request_timeout", "request_deadline", "read_timeout", "write_timeout",
+                                     "pool_timeout", "transport_timeout"})
+
+
+def timeout_setting(record) -> str:
+    """The configuration path of the request timeout that applied to ``record``."""
+    source = record.deadline_source
+    return getattr(record, "timeout_setting", None) or (
+        f"test_options.{getattr(record, 'timeout_check', None)}.request_timeout_seconds" if source == "check" else
+        "load_test.request_timeout_seconds" if source == "load" else "request_timeout_seconds")
+
+
+def setting_label(path: str) -> str:
+    return "--request-timeout (request_timeout_seconds)" if path == "request_timeout_seconds" else path
+
+
+def output_started(record) -> bool:
+    """Whether any answer or reasoning output arrived (once it streams, the model has loaded)."""
+    return (record.answer_chars > 0 or record.first_output_ms is not None or bool(record.reasoning)
+            or record.first_reasoning_ms is not None or bool(record.reasoning_tokens))
+
 
 def format_timeout_deadline(seconds: float) -> str:
     return f"{seconds * 1000:g} ms" if seconds < 1 else f"{seconds:g}s"
@@ -11,9 +33,7 @@ def format_timeout_warning(payload: dict, check_label=None) -> str:
         ("answer_started", "had started answering"),
         ("reasoning_only", "produced reasoning only"),
         ("no_output", "received no output")) if payload[key]]
-    setting = " and ".join(
-        "--request-timeout (request_timeout_seconds)" if path == "request_timeout_seconds" else path
-        for path in payload.get("settings", [payload["setting"]]))
+    setting = " and ".join(setting_label(path) for path in payload.get("settings", [payload["setting"]]))
     fixtures = {item["setting"]: item for item in payload.get("fixture_settings", [])}
     if fixtures:
         groups = {}
@@ -58,10 +78,7 @@ class TimeoutWatch:
             return None
         source = record.deadline_source
         group_key = (record.target, deadline, source)
-        check = getattr(record, "timeout_check", None)
-        setting = getattr(record, "timeout_setting", None) or (
-            f"test_options.{check}.request_timeout_seconds" if source == "check" else
-            "load_test.request_timeout_seconds" if source == "load" else "request_timeout_seconds")
+        setting = timeout_setting(record)
         group = self._groups.setdefault(group_key, {
             "key": f"{record.target}|{float(deadline)}|{source}", "target": record.target,
             "deadline_seconds": float(deadline), "deadline_source": source,
@@ -70,9 +87,7 @@ class TimeoutWatch:
             "reasoning_only": 0, "no_output": 0, "checks": [],
             "first_at_seconds": None, "updated_at_seconds": None, "update": 0})
         group["finished"] += 1
-        if record.status == "timeout" and reason in {
-                "request_timeout", "request_deadline", "read_timeout", "write_timeout",
-                "pool_timeout", "transport_timeout"}:
+        if record.status == "timeout" and reason in REQUEST_TIMEOUT_REASONS:
             group["timed_out"] += 1
             settings = group.setdefault("settings", [])
             if setting not in settings:
@@ -85,9 +100,7 @@ class TimeoutWatch:
                 if fixture not in fixtures:
                     fixtures.append(deepcopy(fixture))
             answer = record.answer_chars > 0 or record.first_output_ms is not None
-            reasoning = (bool(record.reasoning) or record.first_reasoning_ms is not None
-                         or bool(record.reasoning_tokens))
-            group["answer_started" if answer else "reasoning_only" if reasoning else "no_output"] += 1
+            group["answer_started" if answer else "reasoning_only" if output_started(record) else "no_output"] += 1
             group["checks"] = sorted(set(group["checks"]) | set(record.check_ids))
         if not group["update"] and (group["timed_out"] < 3 or group["timed_out"] / group["finished"] < .2):
             return None

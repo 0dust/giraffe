@@ -75,7 +75,7 @@ let html=detail(value);
 assert.match(html,/result-heading inconclusive/);assert.match(html,/<h1>Run stopped with partial results<\/h1>/);assert.doesNotMatch(html,/result-heading blocked/);
 assert.match(html,/Recorded blocked reason/);
 value.checks.push(check('correctness','fail'));value.overall='fail';html=detail(value);
-assert.match(html,/result-heading fail/);assert.match(html,/<h1>[^<]*failed<\/h1>/);
+assert.match(html,/result-heading fail/);assert.match(html,/<h1>1 check failed, 1 blocked<\/h1>/);
 """)
 
 

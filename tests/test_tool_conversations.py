@@ -572,3 +572,35 @@ async def test_verified_repeat_survives_later_stream_timeout():
     assert stream_final.stream and stream_final.status == 'timeout'
     assert stream_final.tool_conversation['reason'] == 'repeated_satisfied_call'
     assert stream_final.score is False
+
+
+def test_passing_automatic_case_cannot_hide_forced_diagnostic_blocked_by_quota(monkeypatch):
+    from tests.virtual_clock import run_virtual
+
+    payloads = []
+
+    def handler(request):
+        if request.method != "POST":
+            return httpx.Response(404)
+        payloads.append(json.loads(request.content))
+        return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls",
+            "message": {"role": "assistant", "tool_calls": [{
+                "id": "call-1", "type": "function",
+                "function": {"name": "get_weather", "arguments": '{"city":"Delhi"}'},
+            }]}}]})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(
+        transport=httpx.MockTransport(handler), **kwargs))
+    config = RunConfig(targets=[{"name": "service", "url": "http://example.test", "model": "test"}],
+                       checks=["tools"], stream=False, tool_calling=True,
+                       forced_tool_diagnostic=True, max_requests=1, retention="all")
+    report = run_virtual(monkeypatch, run_suite(config))
+    check, = [result for result in report.checks if result.id == "tools"]
+    record, = [record for record in report.requests if "tools" in record.check_ids]
+    assert [payload["tool_choice"] for payload in payloads] == ["auto"]
+    assert record.score is True
+    assert check.status == "inconclusive"
+    assert check.evidence_ids == [record.id]
+    assert check.metrics["missing_cases"] == []
+    assert check.metrics["forced_diagnostic"] == []

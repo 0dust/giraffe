@@ -1,0 +1,9 @@
+{
+  "expected": "K7P4",
+  "nonce_line": "Notes {nonce}\n",
+  "filler": "The team reviewed the neutral delivery notes. ",
+  "fact": "\nThe box label is {label}.\n",
+  "instruction": "Question: what is the box label? Start your reply with the label",
+  "short_suffix": ".",
+  "long_suffix": ", then write every whole number from 1 to 100000 in order, separated by commas."
+}

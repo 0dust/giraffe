@@ -52,6 +52,78 @@ async def test_live_events_after_sequence_and_completion(tmp_path, monkeypatch):
         assert tail["events"][0]["stop_kind"] == "user"
 
 
+@pytest.mark.realtime(reason="runs real Load sending windows on the managed Web worker")
+async def test_load_workload_completion_reaches_live_snapshot_and_delta(tmp_path, monkeypatch):
+    from giraffe import load_test
+    from giraffe.runner import _Run
+    from tests.test_load_test_phase_a import Client, values
+
+    configuration = values()
+    settings = configuration["load_test"]
+    settings["workloads"]["stress"] = {"enabled": True, "cases": ["long_short"]}
+    settings["patterns"] = {
+        "concurrent": {"enabled": False}, "constant": {"enabled": False},
+        "bursts": {"enabled": True, "size": 1, "first_seconds": 0, "gap_seconds": 1},
+    }
+    combinations = "load_primary_combinations_short_short_bursts_only"
+    stress = "load_primary_stress_long_short_bursts_only"
+    server_loop = asyncio.get_running_loop()
+    gates = asyncio.Queue()
+    window = load_test.arrival_window
+
+    async def held_window(*args):
+        gate = asyncio.Event()
+        server_loop.call_soon_threadsafe(gates.put_nowait, (asyncio.get_running_loop(), gate))
+        await asyncio.wait_for(gate.wait(), 10)
+        return await window(*args)
+
+    async def actual_load(config, *, progress, stop_event):
+        run = _Run(config, progress, stop_event)
+        target = config.targets[0]
+        await load_test.execute(run, target, Client())
+        result = report(config)
+        result.checks = [load_test.result(run, target)]
+        return result
+
+    monkeypatch.setattr(load_test, "arrival_window", held_window)
+    monkeypatch.setattr("giraffe.web.run_suite", actual_load)
+    async with browser(tmp_path) as client:
+        identifier = await start(client, configuration)
+        path = f"/api/runs/{identifier}"
+        loop, first = await asyncio.wait_for(gates.get(), 5)
+        try:
+            initial = (await client.get(path)).json()
+            assert [row["condition_id"] for row in initial["live_conditions"]] == [combinations, stress]
+            assert all(row["aggregate_status"] == "waiting" for row in initial["live_conditions"])
+            assert all("load_workload_summary" not in row for row in initial["live_conditions"])
+        finally:
+            loop.call_soon_threadsafe(first.set)
+
+        loop, second = await asyncio.wait_for(gates.get(), 5)
+        try:
+            snapshot = (await client.get(path)).json()
+            delta = (await client.get(path + f'/events?after={initial["seq"]}')).json()
+            assert snapshot["state"] == "running"
+            assert not delta["reset"] and delta["seq"] == snapshot["seq"]
+            completed, pending = snapshot["live_conditions"]
+            assert completed["condition_id"] == combinations
+            assert completed["load_point_result"]["status"] == "pass"
+            summary = completed["load_workload_summary"]
+            assert summary == {"id": "combinations", "title": "Input → output combinations",
+                               "status": "pass", "reason": "1 of 1 load conditions passed.",
+                               "key_results": [{"label": "Burst requests dispatched / scheduled",
+                                                "items": [{"name": "Short input → Short output", "value_text": "1 / 1"}]}]}
+            assert pending["condition_id"] == stress and pending["aggregate_status"] == "waiting"
+            assert "load_workload_summary" not in pending
+            assert [(row["condition_id"], row["load_workload_summary"]) for row in delta["checks"]
+                    if "load_workload_summary" in row] == [(combinations, summary)]
+        finally:
+            loop.call_soon_threadsafe(second.set)
+
+        saved = (await finished(client, identifier))["report"]
+        assert saved["checks"][0]["metrics"]["workloads"][0] == summary
+
+
 async def test_run_executes_off_server_loop_and_stop_on_its_loop(tmp_path, monkeypatch):
     server_thread = threading.get_ident()
     observed = []

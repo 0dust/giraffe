@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "arithmetic",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is 2 + 2? Reply with only the number."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "4"
+    },
+    {
+      "fixture_id": "capital",
+      "messages": [
+        {
+          "role": "user",
+          "content": "What is the capital of France? Reply with only the city name."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "Paris"
+    }
+  ]
+}

@@ -1,5 +1,7 @@
 """Per-check controls explain defaults without overwhelming the primary task."""
 
+import pytest
+
 from giraffe.models import RunConfig
 from tests.test_run_limits_phase6_ui import Markup
 from tests.test_ux_catalogue import browser_logic
@@ -105,7 +107,7 @@ console.log(JSON.stringify(Object.fromEntries(bootstrap.checks.map(check=>[
 """)
     expected = {
         "access", "serving", "first_output", "generation", "load", "context",
-        "correctness", "json", "cancellation", "recovery", "prefix", "sessions",
+        "correctness", "json", "cancellation", "recovery", "prefix", "prefill", "sessions",
         "gateway_access", "consistency", "tools",
     }
     found = set()
@@ -193,6 +195,20 @@ nodes['#new-run-form']={elements:{test_correctness_samples:{value:''}}};
 updateCheckFieldHints(config);assert.equal(node.textContent,'Using run default: 4 requests');
 nodes['#new-run-form'].elements.test_correctness_samples.value='4';
 updateCheckFieldHints(config);assert.equal(node.textContent,'Using run default: 4 requests');
+""")
+
+
+@pytest.mark.realtime(reason="Renders the cancellation setup editor in a Node subprocess")
+def test_cancellation_editor_has_no_server_verification_switch():
+    # Server stop is always checked (issue #222): only the evidence paths remain as settings.
+    browser_logic(r"""
+const cancel=bootstrap.checks.find(x=>x.id==='cancellation');
+assert.ok(!cancel.option_fields.includes('backend_verification'));
+const markup=renderTestCard(cancel,config);
+assert.doesNotMatch(markup,/backend_verification|Verify server cancellation/);
+assert.match(markup,/name="test_cancellation_trace_file"/);
+assert.match(markup,/name="test_cancellation_server_log"/);
+assert.match(checkFieldHelp(cancel,'trace_file'),/Server stop is always checked/);
 """)
 
 

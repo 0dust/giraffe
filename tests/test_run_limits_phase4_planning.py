@@ -691,7 +691,7 @@ def test_time_risk_uses_full_timeout_bound_and_suppresses_connection_warning_whe
     plan = request_plan(configured)
     assert sum(item["high_seconds"] for item in plan["time_timeline"]) == 90
     assert any(item["kind"] == "estimate_risk" for item in plan["time_warnings"]) is warns
-    assert any("shares the time limit" in text for text in plan["warnings"]) is warns
+    assert any("Endpoint response for service: the first request" in line for item in plan["time_warnings"] for line in item["details"]) is warns
     if not warns:
         assert plan["time_warnings"] == plan["errors"] == []
 
@@ -704,4 +704,4 @@ def test_time_risk_remains_when_workload_has_no_usable_duration_bound():
                                    "requests_per_target": None, "kind": "bounded"}], None)
     notice, = plan["time_warnings"]
     assert notice["kind"] == "estimate_risk"
-    assert "completion time cannot be bounded" in notice["msg"]
+    assert any("completion time cannot be bounded" in line for line in notice["details"])

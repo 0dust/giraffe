@@ -43,6 +43,35 @@ def load_config(*, duration=10, finish=2, rates=None, concurrent=False, poisson=
                    "pass_criteria": {"max_completion_ms": 1000}}, **updates)
 
 
+def test_prefill_plans_serial_conditions_and_reserves_later_request_budget():
+    from giraffe.conditions import planned_conditions
+    from giraffe.planning import recovery_later_reserves
+
+    configuration = config(
+        checks=["serving", "prefill"], samples=2,
+        prefill={"input_tokens": [1024, 2048], "cold_repeats": 3, "max_tokens": 8},
+        test_options={"prefill": {"request_timeout_seconds": 7}},
+    )
+    result = plan(configuration)
+    assert result["known_total"] == result["minimum_reserved_per_target"] == 11
+    assert recovery_later_reserves(configuration) == {"local": (8, True)}
+    assert result["required_concurrency"]["by_check"]["prefill"] == 1
+    phases = {row["id"]: row for row in result["unknown_time_components"]}
+    assert (phases["prefill"]["requests"], phases["prefill"]["timeout_bound_seconds"]) == (8, 56)
+    assert result["request_settings"]["prefill"]["request_timeout_seconds"] == 7
+
+    conditions = [row for row in planned_conditions(configuration) if row["check_id"] == "prefill"]
+    assert [(row["condition_id"], row["planned"]) for row in conditions] == [
+        ("prefill_cold_1024", 3), ("prefill_cache_hit_1024", 1),
+        ("prefill_cold_2048", 3), ("prefill_cache_hit_2048", 1),
+    ]
+    disabled = RunConfig.model_validate({**configuration.model_dump(mode="json"), "checks": ["serving"]})
+    assert disabled.prefill == configuration.prefill
+    assert plan(disabled)["known_total"] == 3
+    assert recovery_later_reserves(disabled) == {"local": (0, False)}
+    assert all(row["check_id"] != "prefill" for row in planned_conditions(disabled))
+
+
 def test_time_plan_separates_unmeasured_sequential_phases_and_check_timeouts():
     result = plan(config(checks=["access", "generation", "correctness"], samples=2,
                          request_timeout_seconds=10, test_options={

@@ -22,8 +22,9 @@ Deliberately left on real time (outside the seam):
   stored timestamps instead (HTTP-date ``Retry-After`` tests run on real wall time).
 - Evidence writer thread (``evidence.py`` fsync cadence, ``# clock: real-time``):
   durability pacing, independent of measured time.
-- Storage heartbeat (``storage.py``) and RAM sampler (``resources.py`` ``_stop.wait``):
-  real-time background threads that do not feed verdicts.
+- Storage heartbeat (``storage.py``), RAM sampler (``resources.py`` ``_stop.wait``) and
+  host memory reader (``resources.py`` ``HostMemoryTracker``, ``Event.wait`` pacing; its
+  reading stamps use ``clock.monotonic``): real-time background threads that do not feed verdicts.
 """
 
 from contextlib import contextmanager

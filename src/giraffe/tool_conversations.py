@@ -25,7 +25,7 @@ def _answer_matches(content, output):
 
 
 async def run_conversation(run, target, client, fixture, mode):
-    from giraffe.runner import _check_config
+    from giraffe.models import _check_config
 
     config = _check_config(run.config, "tools")
     session_id = uuid.uuid4().hex

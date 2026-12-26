@@ -35,7 +35,7 @@ from giraffe import handoff
 from giraffe.models import CATALOGUE_NAMES, RunConfig, RunReport
 from giraffe.report_html import HTML_RUN_ID_META
 from giraffe.reporting import check_timing_violation_ids, reproduction_export
-from giraffe.summary_model import run_headline
+from giraffe.summary_model import headline_detail, run_headline
 from giraffe.summary_text import check_status_label, comparison_verdict_label
 
 STATIC = Path(__file__).with_name("static")
@@ -89,8 +89,10 @@ def _assets() -> tuple[str, str, str]:
 
 @lru_cache(maxsize=1)
 def _renderer_version() -> str:
-    """Identify the static content actually embedded in a cached standalone report."""
-    digest = hashlib.sha256()
+    """Identify the UI assets and derived measurements embedded in a cached report."""
+    from giraffe.performance import PERFORMANCE_SCHEMA
+
+    digest = hashlib.sha256(f"performance:{PERFORMANCE_SCHEMA}\0".encode("ascii"))
     for asset in _assets():
         digest.update(asset.encode("utf-8"))
         digest.update(b"\0")
@@ -388,7 +390,7 @@ def export_payload(report: RunReport, directory: Path, *, source_sha256: str, ge
     by_id = {record.id: record for record in report.requests}
     catalog = check_catalog(report)
     return {"schema": 2, "detail": detail, "performance": performance_selections(report),
-            "requests": {rid: by_id[rid].model_dump(mode="json") for rid in embedded_request_ids(report)},
+            "requests": {rid: run_wire.public_request_record(by_id[rid]) for rid in embedded_request_ids(report)},
             "conditions": condition_pages(report, detail), "catalog": catalog,
             "next_run": next_run(report, directory, [check["id"] for check in catalog["checks"]], report_file=named),
             "reproduction": reproduction_export(report),
@@ -435,10 +437,19 @@ def _noscript(report: RunReport, report_file: str, comparison: dict) -> str:
                     f'<p>Current acceptance: {html.escape(current)} · Reference acceptance: {html.escape(reference)}</p>')
         if status == "inconclusive":
             evidence += f'<p>{html.escape(comparison["reason"])}</p>'
+    detail = headline_detail(report)  # check names only: the payload, not this fallback, carries report text
     return (f'<noscript><main class="export-noscript"><h1>{html.escape(run_headline(report))}</h1>'
+            + (f'<p>{html.escape(detail)}</p>' if detail else '') +
             f'<p>{html.escape(models)} · run {html.escape(report.run_id)}</p>{evidence}'
             f'<p>Enable JavaScript to read this report. The complete record is in {html.escape(report_file)} '
             'next to this file.</p></main></noscript>')
+
+
+def _page_title(report: RunReport) -> str:
+    """The tab title before the page script runs; the script sets the same from the page headline."""
+    models = ", ".join(dict.fromkeys(str(t.get("model")) for t in (report.manifest.get("config") or {}).get("targets", [])
+                                     if isinstance(t, dict) and t.get("model")))
+    return " · ".join(filter(None, [run_headline(report), models, "Giraffe"]))
 
 
 def render_report_html(report: RunReport, directory: Path, *, source_sha256: str, generated_at: str | None = None,
@@ -457,7 +468,7 @@ def render_report_html(report: RunReport, directory: Path, *, source_sha256: str
             f'<meta http-equiv="Content-Security-Policy" content="{html.escape(CSP, quote=True)}">'
             '<meta name="viewport" content="width=device-width, initial-scale=1">'
             '<meta name="color-scheme" content="dark">'
-            "<title>Giraffe run report</title>"
+            f"<title>{html.escape(_page_title(report))}</title>"
             f"<style>{css}</style>"
             f'<script type="importmap">{imports}</script>'
             f'<script type="application/json" id="giraffe-report">{script_json(packed_payload(payload))}</script>'

@@ -12,7 +12,9 @@ from fractions import Fraction
 
 from giraffe import clock
 from giraffe import concurrent_load
+from giraffe import reason_codes as rc
 from giraffe import states
+from giraffe.caps import MAX_SIMULATED_USERS
 from giraffe.concurrent_load import OutputProgress, calibrate
 from giraffe.load_test import _shape_sources, build_spec
 from giraffe.models import (
@@ -69,6 +71,13 @@ def _matched_work_sha256(spec, *, nonce=None):
         "scorer": spec.scorer, "expected": spec.expected}, sort_keys=True).encode()).hexdigest()
 
 
+def simulated_user_id(index):
+    return f"user-{index + 1:02d}"
+
+
+SIMULATED_USER_IDS = frozenset(simulated_user_id(index) for index in range(MAX_SIMULATED_USERS))
+
+
 def population_plan(settings):
     """A user's assignment never depends on completion order or smaller levels."""
     population = []
@@ -79,7 +88,7 @@ def population_plan(settings):
              if settings.conversations and settings.conversations.profile == "performance" else [])
     task_weights = [task.weight for task in tasks]
     for index in range(max(settings.levels)):
-        user_id = f"user-{index + 1:02d}"
+        user_id = simulated_user_id(index)
         task = None
         if settings.conversations:
             task = (random.Random(f"{settings.seed}:conversation-task:{index}").choices(
@@ -417,14 +426,14 @@ def _offer_plan(window, settings):
                 for user in window["users"]}
     offers.sort(key=lambda offer: (offer["offset_seconds"], priority[offer["user_id"]]))
     for index, offer in enumerate(offers):
-        offer.update(index=index, outcome="not_offered", offered=False, dispatched=False, request_id=None)
+        offer.update(index=index, outcome=states.OFFER_NOT_OFFERED, offered=False, dispatched=False, request_id=None)
     return offers
 
 
 def _offer_counts(offers):
     return {"planned": len(offers), "offered": sum(o["offered"] for o in offers),
             **{name: sum(o["outcome"] == name for o in offers) for name in
-               ("dispatched", "dropped_local", "dropped_late", "unissued", "not_offered")}}
+               states.MULTI_USER_OFFER_OUTCOMES}}
 
 
 def _arrival_transitions(sending, activations, per_user_rate, planned_seconds):
@@ -557,8 +566,10 @@ async def run_arrival_window(run, target, client, settings, load_settings, calib
     end = start + evidence.sending_seconds*1000
     for index, offer in enumerate(offers):
         raw = evidence.outcomes[index]
-        offer["outcome"] = ("dispatched" if offer["dispatched"] else raw if raw in {"dropped_local", "dropped_late"}
-                            else "unissued" if offer["offered"] else "not_offered")
+        offer["outcome"] = (states.OFFER_DISPATCHED if offer["dispatched"] else raw
+                            if raw in {states.OFFER_DROPPED_LOCAL, states.OFFER_DROPPED_LATE}
+                            else states.OFFER_UNISSUED if offer["offered"] else states.OFFER_NOT_OFFERED)
+        states.check_multi_user_offer_outcome(offer["outcome"])
         offer["scheduled_ms"] = start + offer["offset_seconds"]*1000
         offer["scheduler_lag_ms"] = evidence.offer_lags_ms[index]
     accounting = _offer_counts(offers)
@@ -689,9 +700,6 @@ async def execute(run, target, client):
         _plan_condition(run, target, window)
     load_settings = LoadTestSettings(profile=settings.profile,
                                      request_timeout_seconds=run.config.request_timeout_seconds)
-    if run.config.custom_fixtures:
-        from giraffe.fixtures import load_custom_fixtures
-        run.load_custom_specs = load_custom_fixtures(run.config.custom_fixtures)
     sources = run.pack_specs or getattr(run, "load_custom_specs", [])
     # Resolve candidates once from saved inputs, never from later peer results.
     profiles = {user["profile"] for window in windows for user in window["users"]}
@@ -731,7 +739,7 @@ async def execute(run, target, client):
                 if key not in calibration:
                     calibration[key] = await calibrate(run, target, client, load_settings, *key)
                     observation["calibrations"].append(calibration[key])
-                if calibration[key]["status"] not in {"calibrated"}:
+                if calibration[key]["status"] != states.TOKENIZER_CALIBRATION_CALIBRATED:
                     reason = calibration[key].get("reason") or "input preparation unavailable"
                     break
         sequences = {}
@@ -757,7 +765,7 @@ async def execute(run, target, client):
 
 
 def result(run, target):
-    from giraffe.multi_user_metrics import fairness_applies, summarize
+    from giraffe.multi_user_metrics import summarize
     from giraffe.overlap import scheduling_delay_windows
 
     observation = run.observations[target.name].get("multi_user")
@@ -782,15 +790,28 @@ def result(run, target):
             if (target.name, window["id"]) not in run.conditions:
                 _plan_condition(run, target, window)
             run.finish_condition(target.name, window["id"], reason=window["reason"], verdict=window["status"])
+    status, message, reasons = _verdict(summary, preparation_failure_reason(records))
+    return CheckResult(id="multi_user", target=target.name, title="Multi-user",
+                       status=status, summary=message, metrics={"multi_user": summary},
+                       evidence_ids=[r.id for r in records], reasons=reasons)
+
+
+def _verdict(summary, preparation_failure):
+    from giraffe.multi_user_metrics import fairness_applies
+
     status = summary["status"]
+    reasons = []
     if status == "measured":
         message = "Per-user delivery measured; no acceptance criteria selected."
+        reasons.append(rc.reason("missing_acceptance_limit"))
     elif status == "fail":
         messages = []
         if summary["failed_user_windows"]:
             worst = summary["worst_user"]
             messages.append(f"{summary['failed_user_windows']} user measurements failed; "
                             f"{worst['user_id']} at {worst['population']} users: " + " ".join(worst["reasons"]))
+            reasons.append(rc.reason("user_criteria_failed", failed_user_windows=summary["failed_user_windows"],
+                                     user_id=worst["user_id"], population=worst["population"]))
         fairness_failures = [window for window in summary["windows"]
                              if fairness_applies(window)
                              and window.get("fairness", {}).get("status") == "fail"]
@@ -798,19 +819,32 @@ def result(run, target):
             messages.append("Observed delivery fairness failed. " + " ".join(
                 (f"Recovery {window['role']} phase. " if window.get("scenario") == "recovery" else "")
                 + " ".join(window["fairness"]["reasons"]) for window in fairness_failures))
+            unfair = max(fairness_failures, key=lambda window: window["fairness"]["ratio"])
+            ratio, limit = unfair["fairness"]["ratio"], unfair["fairness"]["threshold"]
+            role = unfair.get("role")
+            reasons.append(rc.reason("delivery_fairness_failed", ratio=ratio, limit=limit, role=role)
+                           if role else rc.reason("delivery_fairness_failed", ratio=ratio, limit=limit))
         interference_failures = [user for window in summary["windows"]
                                  for user in window.get("interference", {}).get("users", []) if user["status"] == "fail"]
         if interference_failures:
             messages.append("Observed noisy-neighbor interference failed. " + " ".join(
                 f"{user['user_id']}: {' '.join(user['reasons'])}" for user in interference_failures))
+            reasons.append(rc.reason(
+                "noisy_neighbor_interference_failed",
+                user_ids=list(dict.fromkeys(user["user_id"] for user in interference_failures)),
+                slowdown=max(user["slowdown"] for user in interference_failures),
+                limit=summary["settings"]["noisy_neighbors"]["max_slowdown"],
+            ))
         for window in summary["windows"]:
             followup = window.get("cancellation", {}).get("followup", {})
             if followup.get("status") == "fail":
-                messages.append("Same-user cancellation follow-up failed for "
-                                + window["cancellation"]["selected_user_id"] + ".")
+                user_id = window["cancellation"]["selected_user_id"]
+                messages.append("Same-user cancellation follow-up failed for " + user_id + ".")
+                reasons.append(rc.reason("followup_failed", user_id=user_id))
         recovery_failures = [user for window in summary["windows"]
                              for user in window.get("recovery", {}).get("users", []) if user["status"] == "fail"]
         if recovery_failures:
+            # Failed recovery also fails the corresponding users and is covered by their reason.
             messages.append("Observed per-user recovery failed. " + " ".join(
                 f"{user['user_id']}: {' '.join(user['reasons'])}" for user in recovery_failures))
         message = " ".join(messages)
@@ -818,9 +852,8 @@ def result(run, target):
         message = "Every measured user met the selected criteria over the common windows."
     else:
         message = "Per-user acceptance is inconclusive because required evidence is incomplete."
-    if status == "measured" and (reason := preparation_failure_reason(records)):
-        message += " " + reason
-    return CheckResult(id="multi_user", target=target.name, title="Multi-user",
-                       status="inconclusive" if status == "measured" else status,
-                       summary=message, metrics={"multi_user": summary},
-                       evidence_ids=[r.id for r in records])
+        reasons.append(rc.reason("multi_user_evidence_incomplete"))
+    if status == "measured" and preparation_failure:
+        message += " " + preparation_failure
+        reasons.append(rc.reason("not_dispatched"))
+    return ("inconclusive" if status == "measured" else status), message, reasons

@@ -1,0 +1,51 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "limits.output_cap.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write the numbers from 1 to 100 separated by spaces. No other text."
+        }
+      ],
+      "scorer": "none"
+    },
+    {
+      "fixture_id": "limits.stop.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Copy exactly, with no extra text: blue [END] green"
+        }
+      ],
+      "scorer": "exact",
+      "expected": "blue",
+      "options": {
+        "stop": [
+          "[END]"
+        ]
+      }
+    },
+    {
+      "fixture_id": "limits.backend_cancel.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Write the numbers from 1 to 100, one per line."
+        }
+      ],
+      "scorer": "none"
+    },
+    {
+      "fixture_id": "limits.backend_cancel.followup.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Reply with just OK."
+        }
+      ],
+      "scorer": "none"
+    }
+  ]
+}

@@ -201,7 +201,7 @@ def test_answer_stream_counts_usage_and_preserves_finish(monkeypatch):
         def handler(request):
             received.append(json.loads(request.content))
             return httpx.Response(200, text=(
-                'data: {"model":"actual","choices":[{"delta":{"content":"42"},"finish_reason":null}]}\n\n'
+                'data: {"model":"actual","system_fingerprint":"fp_ollama","choices":[{"delta":{"content":"42"},"finish_reason":null}]}\n\n'
                 'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"completion_tokens":1,"prompt_tokens":8}}\n\n'
                 'data: [DONE]\n\n'
             ))
@@ -217,6 +217,8 @@ def test_answer_stream_counts_usage_and_preserves_finish(monkeypatch):
         assert record.output == "42"
         assert record.output_tokens == 1 and record.input_tokens == 8
         assert record.observed_model == "actual"
+        assert record._system_fingerprint == "fp_ollama"
+        assert "fp_ollama" not in record.model_dump_json()
         assert record.finish_reason == "stop" and record.stream_terminated
         assert record.first_output_ms is not None
         assert received[0]["max_tokens"] == 7
@@ -532,6 +534,27 @@ def test_sse_handles_fragmented_utf8_crlf_and_multiline_json(monkeypatch):
         assert str(calls[0].url) == "http://local/v1/chat/completions"
 
     run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("tail,final_chunks", [
+    ([event("<th"), event("ing", finish="stop")], 1),
+    ([event("<th") + event("ing", finish="stop")], 2),
+    ([event("<"), event("th"), event(finish="stop")], 0),
+    ([event("<th"), event("ing", reasoning="hm", finish="stop")], 1),
+    ([event("<th", reasoning="hm"), event("ing", finish="stop")], 1),
+    ([event("<th"), event("ink>hm</th"), event("ink>ok", finish="stop")], 1),
+])
+def test_finishing_read_counts_generated_chunks_where_they_arrived(monkeypatch, tail, final_chunks):
+    async def scenario():
+        client, _, _ = setup_client(monkeypatch, [
+            event("1 "), event("2 "), event("3 "), *tail, b"data: [DONE]\n\n",
+        ])
+        async with client:
+            return await client.execute(spec(cancel_after_chunks=5))
+
+    record = run_virtual(monkeypatch, scenario())
+    assert record.status == "completed" and record.generation_chunks == 5
+    assert record.final_read_generation_chunks == final_chunks
 
 
 def test_first_answer_waits_for_reasoning_and_excludes_trailing_stall(monkeypatch):
@@ -887,6 +910,8 @@ def test_httpx_timeouts_before_headers_have_transport_aware_status(monkeypatch, 
         assert result.status == status and result.http_status is None
         category = "request failed" if status == "failed" else "request timeout"
         assert result.error == f"{category} ({error_type.__name__})"
+        assert (result.error_code, result.exception_class) == (
+            "request_failed" if status == "failed" else "transport_timeout", error_type.__name__)
         assert "SECRET" not in result.error
 
     run_virtual(monkeypatch, scenario())
@@ -906,6 +931,7 @@ def test_connection_failure_remains_distinct_from_timeout_and_sanitized(monkeypa
             result = await client.execute(spec())
         assert result.status == "failed" and result.http_status is None
         assert result.error == "request failed (ConnectError)"
+        assert (result.error_code, result.exception_class) == ("request_failed", "ConnectError")
 
     run_virtual(monkeypatch, scenario())
 
@@ -916,6 +942,7 @@ def test_intentional_disconnect_differs_from_timeout(monkeypatch):
         async with client:
             result = await client.execute(spec(cancel_after_ms=30))
         assert result.status == "cancelled" and result.error == "intentional cancellation"
+        assert (result.error_code, result.exception_class) == ("intentional_cancellation", None)
         assert not result.valid and result.output == "42" and response.closed
 
     run_virtual(monkeypatch, scenario())
@@ -933,6 +960,7 @@ def test_run_cancellation_returns_partial_record_and_closes_connection(monkeypat
             task.cancel()
             result = await task
         assert result.status == "cancelled" and result.error == "run cancelled"
+        assert (result.error_code, result.exception_class) == ("external_cancellation", None)
         assert result.output == "42" and response.closed
 
     run_virtual(monkeypatch, scenario())

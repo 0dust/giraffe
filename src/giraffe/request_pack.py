@@ -9,9 +9,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE, MAX_REQUEST_PACK_BYTES,
+from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
                      RequestPack, RequestSpec, RunConfig)
 from .pack_results import CACHE_NOTE
+from .question_data import parse_request_pack, read_question_bytes
 from .question_stack import message_chars, tools_chars
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
@@ -26,18 +27,16 @@ def load_request_pack(path: str | Path) -> RequestPack:
     """Read once and embed the validated contents; execution never needs this path."""
     try:
         with Path(path).open("rb") as handle:
-            raw = handle.read(MAX_REQUEST_PACK_BYTES + 1)
-        if len(raw) > MAX_REQUEST_PACK_BYTES:
-            raise ValueError("request pack exceeds 1 MiB")
-        value = json.loads(raw)
+            raw = read_question_bytes(handle, "request pack")
+        return parse_request_pack(raw)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Cannot read request pack: expected a local UTF-8 JSON file") from error
-    return RequestPack.model_validate(value)
 
 
 def pack_warnings(pack: RequestPack) -> list[str]:
     """Flag weak answer evidence without rejecting intentional copy/extraction cases."""
-    return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages; an echo would pass."
+    return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages"
+            + ("." if case.must_not_contain else "; an echo would pass.")
             for case in pack.cases if case.scorer in {"exact", "contains"}
             and any(case.expected in (message.content or "") for message in case.messages)]
 
@@ -119,6 +118,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
             timeout_check=timeout_check,
             input_chars=sum(map(message_chars, case.messages)) + tools_chars(case.tools),
             workload={"case_id": case.fixture_id, "request_source": "request_pack"},
+            must_not_contain=case.must_not_contain,
         ))
     return specs
 
@@ -167,7 +167,10 @@ def pack_identity(config: RunConfig) -> dict[str, Any] | None:
     cases = [{"fixture_id": spec.workload["case_id"], "weight": weights[spec.workload["case_id"]],
               "messages": spec.messages, "scorer": spec.scorer, "expected": spec.expected,
               "expected_provided": spec.expected_provided,
-              "schema": spec.schema_, "effective": _effective(spec)} for spec in pack_specs(config)]
+              "schema": spec.schema_, "effective": _effective(spec),
+              # Present only when set, so existing pack identities stay unchanged.
+              **({"must_not_contain": spec.must_not_contain} if spec.must_not_contain is not None else {})}
+             for spec in pack_specs(config)]
     identity = {"version": 1, "case_selector_version": CASE_SELECTOR_VERSION,
                 "control_policy": CONTROL_POLICY, "cases": cases}
     evaluation = judging_identity(config)
@@ -242,7 +245,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
         warnings.append("Request pack is inactive: select Answer correctness or Load test to exercise it.")
     if active:
         warnings.append(CACHE_NOTE)
-        if any(case.scorer == "none" for case in cases.values()):
+        if not all(case.answer_checked for case in cases.values()):
             warnings.append("Unscored cases prevent a full-pack correct-capacity claim, including cases with zero offers.")
         if any(quota is not None and planned > quota for quota in quotas.values()):
             warnings.append("Planned pack requests exceed a target request quota; the bounded run may have incomplete coverage.")
@@ -263,7 +266,9 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
                        "input_chars": spec.input_chars,
                        "requested": {"max_tokens": cases[spec.workload["case_id"]].max_tokens,
                                      "options": cases[spec.workload["case_id"]].options},
-                       "effective": _effective(spec)} for spec in specs],
+                       "effective": _effective(spec),
+                       **({"must_not_contain": spec.must_not_contain} if spec.must_not_contain is not None else {})}
+                      for spec in specs],
             "quiet_requests": summary["quiet_requests"],
             "planned_requests_per_target": planned, "known_selected_check_subtotal": planned,
             "load_test": summary.get("load_test"),

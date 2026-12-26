@@ -42,6 +42,10 @@ for(const abort_reason of [null,'cancelled by user',reason]){
  if(abort_reason==='cancelled by user'){
   assert.match(hero,/<h1>Stopped by you<\/h1>/);
   assert.match(hero,/16 of 20 planned requests counted\. Partial results below\./);
+ }else if(abort_reason){
+  // The line under the headline names what the stop left (as the terminal does); the stop sentence is in Details.
+  assert(hero.includes('<p class="result-guidance">Inconclusive: Generation</p>'));
+  assert.match(hero,/<details class="finding-reason">[\s\S]*Stopped by you after 16 of 20 planned requests\./);
  }else assert(hero.includes('<p class="result-guidance">'+reason+'</p>'));
 }
 """)
