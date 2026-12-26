@@ -42,6 +42,8 @@ SIDES = ("baseline", "current")
 CHECKS = frozenset({"correctness", "json", "context"})
 # Options that only ask the server to report more leave the generated tokens unchanged.
 _EVIDENCE_OPTIONS = frozenset({"logprobs", "top_logprobs", "stream_options"})
+# Numbers that no prompt can show. The browser sends a saved 0.0 as 0 when it runs a configuration again.
+_SAMPLING_NUMBERS = frozenset({"temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"})
 _REPLACEMENT_CHARACTER = "\ufffd".encode()
 
 # Why a prompt has no result, and what to change. A null step means the reason already says it.
@@ -111,8 +113,14 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     and ``earlier_reasoning_tokens`` is a count that the final event may leave out. ``unread_content`` says the
     reply also held content that the record does not keep.
     """
+    # The model name is left out, because the runs may serve two builds of a model under different names.
     options = {key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}
-    request_sha256 = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
+    for key in _SAMPLING_NUMBERS & options.keys():
+        if isinstance(options[key], float) and options[key].is_integer():
+            options[key] = int(options[key])
+    # Only the order of the options themselves is free. Inside one, such as template arguments or a JSON schema, the
+    # order can change the prompt or the reply, so everything there stays as it was sent.
+    request_sha256 = hashlib.sha256(json.dumps(sorted(options.items())).encode()).hexdigest()
 
     def unusable(reason: str) -> AnswerTokens:
         return AnswerTokens(request_sha256=request_sha256, reason=reason)

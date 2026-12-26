@@ -3,6 +3,8 @@
 import functools
 import itertools
 import json
+import shutil
+import subprocess
 from typing import get_args
 
 import pytest
@@ -241,10 +243,48 @@ def test_a_reply_of_one_token_can_be_only_a_stop_token(evidence, options, same):
     assert compare([one("a", 9, "!")], [one("b", 9, "!")])["status"] == "identical"
 
 
-def test_a_template_input_written_in_another_way_is_another_request():
-    # A chat template can print 1 and 1.0, which gives different prompts.
-    before, after = ([reply("x", *STORY, payload={**PAYLOAD, "chat_template_kwargs": {"rate": rate}})] for rate in (1, 1.0))
-    assert compare_tokens(after, before)["rows"] == []
+def schema(*names):
+    return {"type": "json_schema", "json_schema": {"name": "point", "schema": {
+        "type": "object", "properties": {name: {"type": "integer"} for name in names}}}}
+
+
+def tool(*names):
+    return [{"type": "function", "function": {"name": "move", "parameters": schema(*names)["json_schema"]["schema"]}}]
+
+
+@pytest.mark.parametrize("before,after", [
+    # A chat template can print its arguments in the order and the way they were written.
+    ({"chat_template_kwargs": {"hero": "Alice", "villain": "Bob"}}, {"chat_template_kwargs": {"villain": "Bob", "hero": "Alice"}}),
+    ({"chat_template_kwargs": {"rate": 1}}, {"chat_template_kwargs": {"rate": 1.0}}),
+    ({"chat_template_kwargs": {"temperature": 0}}, {"chat_template_kwargs": {"temperature": 0.0}}),
+    ({"chat_template_kwargs": {"on": True}}, {"chat_template_kwargs": {"on": 1}}),
+    # The order of a schema's properties is the order in which the model writes them.
+    ({"response_format": schema("x", "y")}, {"response_format": schema("y", "x")}),
+    ({"tools": tool("x", "y")}, {"tools": tool("y", "x")}),
+    ({"rate": 1}, {"rate": 1.0}),
+    ({"top_p": 1}, {"top_p": True}),
+    ({"top_p": 1.0}, {"top_p": 0.9}),
+    ({"top_p": 1}, {}),
+    ({"seed": None}, {}),
+    ({"stop": ["a", "b"]}, {"stop": ["b", "a"]}),
+    ({"max_tokens": 64}, {"max_tokens": 65}),
+    ({"stream": True}, {"stream": False}),
+    ({"messages": [{"role": "user", "content": "1"}]}, {"messages": [{"role": "user", "content": "1.0"}]}),
+    ({"messages": [{"role": "user", "content": "é"}]}, {"messages": [{"role": "user", "content": "e\u0301"}]}),
+])
+def test_requests_that_can_differ_for_the_model_are_never_compared(before, after):
+    runs = [[reply("x", *STORY, payload={**PAYLOAD, **changes})] for changes in (before, after)]
+    assert compare_tokens(*runs)["rows"] == []
+
+
+@pytest.mark.parametrize("changes", [
+    {"model": "served-q4"}, {"top_logprobs": 5}, {"stream_options": {"include_usage": True}},
+    {"temperature": 0.0, "top_p": 1.0, "min_p": 0.0, "presence_penalty": -0.0, "frequency_penalty": 0.0, "repetition_penalty": 1.0},
+])
+def test_requests_that_are_the_same_for_the_model_are_compared(changes):
+    payload = {**PAYLOAD, "top_p": 1, "min_p": 0, "presence_penalty": 0, "frequency_penalty": 0, "repetition_penalty": 1}
+    after = dict(reversed({**payload, **changes}.items()))
+    assert compare([reply("a", *STORY, payload=payload)], [reply("b", *STORY, payload=after)])["status"] == "identical"
 
 
 @pytest.mark.parametrize("options", [{"stop": None}, {"stop": []}, {}])
@@ -817,6 +857,24 @@ def test_measured_runs_with_other_prompts_or_settings_do_not_match(
     _, text, result = compare_cli(capsys, before, after)
     assert result["token_comparison"]["local"]["rows"] == []
     assert "No prompts could be compared" in text
+
+
+@pytest.mark.parametrize("browser", [False, True], ids=["command line", "browser"])
+def test_a_saved_configuration_that_runs_again_asks_the_same_requests(monkeypatch, tmp_path, capsys, local_tokenizer, browser):
+    options = {"temperature": 0.0, "top_p": 1.0, "seed": 7, "logprobs": True, "top_logprobs": 0, "response_format": schema("y", "x"),
+               "chat_template_kwargs": {"villain": "Bob", "hero": "Alice", "rate": 0.5}}
+    before = saved(measured_run(monkeypatch, "Once upon a time", **options), tmp_path / "before")
+    text = json.dumps(json.loads((tmp_path / "before" / "report.json").read_text())["manifest"]["config"]["request_options"])
+    if browser:
+        if not (node := shutil.which("node")):
+            pytest.skip("Node.js is not installed")
+        script = "process.stdout.write(JSON.stringify(JSON.parse(process.argv[1])))"
+        text = subprocess.run([node, "-e", script, text], capture_output=True, text=True, check=True).stdout
+        assert '"temperature":0,"top_p":1,' in text
+    after = saved(measured_run(monkeypatch, "Once upon a time", **json.loads(text)), tmp_path / "after")
+    comparison = compare_cli(capsys, before, after)[2]["token_comparison"]["local"]
+    assert {row["status"] for row in comparison["rows"]} == {"identical"}
+    assert comparison["unmatched"] == {"baseline": 0, "current": 0}
 
 
 def test_run_with_baseline_prints_the_comparison(monkeypatch, local_tokenizer):

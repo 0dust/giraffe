@@ -589,7 +589,12 @@ whether successful replies match, but not where they first differ.
 The comparison covers the correctness, JSON and context checks. It uses the token
 data returned with the replies those checks already request, so it sends nothing
 extra. A prompt is compared only when its messages, request options and
-concurrency are the same in both runs. The rest are counted as not compared.
+concurrency are the same in both runs. The rest are counted as not compared. The
+model name and the options that only ask for token data may differ.
+
+Data inside an option, such as `chat_template_kwargs` or a JSON schema, has to be
+written the same way in both runs. Another key order, or `1.0` instead of `1`, can
+change the prompt or the reply, so it counts as a different request.
 
 | Result | Meaning |
 |---|---|
