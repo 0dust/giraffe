@@ -432,7 +432,7 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                     # failure was decided locally and is never judged.
                     if not record.forbidden_matches and (record.judgement is not None
                                                          or (record.evaluation and record.evaluation.scorer == "judge")):
-                        record.score, record.score_message, record.judgement = None, None, None
+                        record.score, record.score_message, record.score_code, record.judgement = None, None, None, None
                     records[record.id] = record
                 elif value.get("type") == "stop_cause":
                     cause = value["stop_cause"]

@@ -98,6 +98,12 @@ REQUEST_ERROR_CODES: frozenset[str] = frozenset(
     }
 )
 
+# Why an answer was not scored, or scored wrong for looping: ``RequestRecord.score_code``.
+ANSWER_TRUNCATED = "truncated"
+ANSWER_REASONING_ONLY = "reasoning_only"
+ANSWER_REPEATED_TEXT = "repeated_text"
+SCORE_CODES: frozenset[str] = frozenset({ANSWER_TRUNCATED, ANSWER_REASONING_ONLY, ANSWER_REPEATED_TEXT})
+
 # Client-setup failures carried as ``.code`` on the ``ValueError`` raised while
 # building a target's credential headers (read instead of the exception text).
 API_KEY_ENV_NOT_SET = "api_key_env_not_set"

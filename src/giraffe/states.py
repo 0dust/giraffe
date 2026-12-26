@@ -168,6 +168,7 @@ BASELINE_REASON_CODES: Final = {
     "judge_incomplete": BASELINE_UNKNOWN,
     "multi_user_policy_differs": BASELINE_NOT_COMPARABLE,
     "cancellation_grading_differs": BASELINE_NOT_COMPARABLE,
+    "answer_scoring_differs": BASELINE_NOT_COMPARABLE,
     "fixture_pack_differs": BASELINE_NOT_COMPARABLE,
     "target_absent": BASELINE_NOT_COMPARABLE,
     "gateway_access_settings_differs": BASELINE_NOT_COMPARABLE,
@@ -233,6 +234,9 @@ REQUEST_OUTCOME_ERRORS: Final = frozenset({"invalid", "failed", "timeout"})
 # Manifests without the key were counted with version 1. Comparisons need both
 # sides on this version: older counts cannot be reclassified after retention.
 OUTCOME_COUNTING_VERSION: Final = 2
+# Manifests without the key used version 1, which left every unmatched exact or
+# contains answer at the output cap unscored. Version 2 scores replies that only repeat text as wrong.
+ANSWER_SCORING_VERSION: Final = 2
 REQUEST_OUTCOME_EXCLUDED: Final = frozenset({
     "intentional_stop", "cancelled", "budget_exhausted", "not_dispatched",
 })

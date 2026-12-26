@@ -423,14 +423,18 @@ def _joins_number(text: str, start: int, end: int) -> bool:
 
 
 def _contains(actual: str, expected: str) -> bool:
+    # Repetitive text can match at every position. After the first match, search for a short
+    # prefix and compare the whole text only where the boundaries fit.
+    head = expected[:32]
+    limit = len(actual) - len(expected) + len(head)
     start = actual.find(expected)
     while start >= 0:
         end = start + len(expected)
         left = expected and expected[0].isalnum() and start and actual[start - 1].isalnum()
         right = expected and expected[-1].isalnum() and end < len(actual) and actual[end].isalnum()
-        if not left and not right and not _joins_number(actual, start, end):
+        if not left and not right and not _joins_number(actual, start, end) and actual.startswith(expected, start):
             return True
-        start = actual.find(expected, start + 1)
+        start = actual.find(head, start + 1, limit)
     return False
 
 
@@ -852,6 +856,8 @@ def _score_tool_response(expectation: ToolExpectation, record: RequestRecord) ->
         message = f"{calls.message} {content.message}"
     return record.model_copy(update={
         "score": score, "score_message": message, "tool_evaluation": evaluation,
+        "score_code": (unscored_code(record, reasoning=True)
+                       if score is None and (unclosed or reasoning_budget(record)) else None),
         **({"evaluation_error": "schema_recursion" if "recursion" in calls.message else "tool_evaluation_budget"}
            if calls.status == "inconclusive" and protocol.status == "pass" else {}),
     })
@@ -1178,28 +1184,49 @@ _MIN_TRAILING_BREAKS = 16
 _LINE_BREAK = re.compile(r"\r\n|[\n\v\f\r\x85\u2028\u2029]")
 
 
-def _repeated_tail(answer: str, end: int) -> bool:
+def _repeated_tail(answer: str, end: int, *, copies: int = _MIN_REPEATS, chars: int = _MIN_REPEATED_CHARS) -> int:
+    """Where the repeated text at the end of the answer stops, or 0 if it does not repeat."""
     # Work backwards so a cap partway through a phrase just rotates the
     # pattern. Exact adjacent copies exclude changing list and table rows.
-    if len(answer) < _MIN_REPEATED_CHARS:
-        return False
+    if len(answer) < chars:
+        return 0
     # The final copy may include whitespace beyond the last nonblank character.
-    limit = min(_MAX_REPEAT_WIDTH, end // (_MIN_REPEATS - 1))
+    limit = min(_MAX_REPEAT_WIDTH, end // (copies - 1))
     # Start with the shortest suffix containing a letter or digit. This skips
     # runs made entirely of whitespace, separators or other formatting.
     first = next((i for i in range(1, limit + 1) if answer[end - i].isalnum()), limit + 1)
     for width in range(first, limit + 1):
         if answer[end - 1] != answer[end - 1 - width]:
             continue
-        copies = max(_MIN_REPEATS, (_MIN_REPEATED_CHARS + width - 1) // width)
+        needed = max(copies, (chars + width - 1) // width)
         pattern = answer[end - width:end]
         # Count only trailing whitespace that continues this pattern. For
         # repeated lines the newline rotates from its start to its end.
         matched = 0
         while matched < width and end + matched < len(answer) and answer[end + matched] == pattern[matched]:
             matched += 1
-        if answer.endswith((pattern * copies)[matched:], 0, end):
+        if answer.endswith((pattern * needed)[matched:], 0, end):
+            return end + matched
+    return 0
+
+
+def _unfinished_loop(raw_answer: str, actual: str, expected: str) -> bool:
+    """Whether the reply stopped inside an expected ``contains`` answer that itself repeats."""
+    # Normalizing trims the space around the run, which can cut one copy short.
+    copies = _MIN_REPEATS - 1
+    # The overlap must span the detected run. A shorter one can sit inside a single looped phrase.
+    stop = _repeated_tail(raw_answer, len(raw_answer.rstrip()))
+    covered = len(_normalized(raw_answer[max(0, stop - _MIN_REPEATED_CHARS):stop])) * copies // _MIN_REPEATS
+    head = expected[:copies]
+    limit = len(actual) - covered + len(head)
+    start = actual.find(head, max(0, len(actual) - len(expected) + 1), limit)
+    while start >= 0:
+        joined = ((start and head[0].isalnum() and actual[start - 1].isalnum())
+                  or _joins_number(actual, start, len(actual)))
+        if (not joined and expected.startswith(actual[start:])
+                and _repeated_tail(actual[start:], len(actual) - start, copies=copies, chars=0)):
             return True
+        start = actual.find(head, start + 1, limit)
     return False
 
 
@@ -1218,6 +1245,15 @@ def _response_warnings(answer: str) -> list[ResponseWarning]:
     return warnings
 
 
+def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
+    """Why a reply without a complete answer has no score. ``reasoning``: it never reached an answer."""
+    warnings = _response_warnings(record.output if record.output.strip() else record.reasoning
+                                  ) if reasoning else record.response_warnings
+    if record.finish_reason == "length" and "repeated_tail" in warnings:
+        return rc.ANSWER_REPEATED_TEXT
+    return rc.ANSWER_REASONING_ONLY if reasoning else rc.ANSWER_TRUNCATED
+
+
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
@@ -1234,6 +1270,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         expectation = ToolExpectation(tools=fixture.tools, expected_calls=fixture.expected_calls)
     record = record.model_copy(update={
         "choice_diagnostic": None,
+        "score_code": None,
         "recall_diagnostic": None,
         "forbidden_matches": None,
         "evaluation": EvaluationEvidence(
@@ -1257,9 +1294,11 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if not completed_validly:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
+            "score_code": unscored_code(record, reasoning=True) if reasoning_budget(record) else None,
         })
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
-        return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
+        return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER,
+                                         "score_code": unscored_code(record, reasoning=True)})
     if spec.must_not_contain is not None:
         # Always recorded when configured. A forbidden text decides the case before the refusal gate and
         # any positive scorer: no expected-answer diff.
@@ -1273,12 +1312,14 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if spec.must_not_contain is not None:
         if record.finish_reason == "length":
             # A clean cut-off answer cannot show the forbidden text would not have followed, whatever the scorer.
-            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER,
+                                             "score_code": unscored_code(record)})
         if spec.scorer == "none":
             return record.model_copy(update={"score": True, "score_message": "No forbidden text found."})
     if spec.scorer == "choice":
         if record.finish_reason == "length":
-            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+            return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER,
+                                             "score_code": unscored_code(record)})
         diagnostic, message = _score_choice(answer, spec.expected)
         return record.model_copy(update={
             "score": diagnostic is None, "score_message": message, "choice_diagnostic": diagnostic,
@@ -1296,12 +1337,11 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
                     break
         return record.model_copy(update={"score": score, "score_message": "Label appears first." if score else "Answer must start with the box label."})
     if spec.scorer == "judge":
-        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER
-                                         if record.finish_reason == "length" else "AI judgment pending."})
-    incomplete = False
-    if spec.scorer == "contains" and record.finish_reason == "length":
-        # Truncated text may be tag-less (prompt-opened) reasoning; a found substring proves nothing.
-        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+        capped = record.finish_reason == "length"
+        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER if capped else "AI judgment pending.",
+                                         "score_code": unscored_code(record) if capped else None})
+    incomplete = looped = False
+    code = unscored_code(record)
     if spec.scorer in {"exact", "contains"}:
         expected = _normalized(str(spec.expected))
         actual = _normalized(answer)
@@ -1310,7 +1350,13 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
             score, lenient = exact_matches(actual, expected, spec.workload)
         else:
             score = _contains(actual, expected)
-        incomplete = not score
+        if expected.startswith(actual) or (
+                spec.scorer == "contains" and code == rc.ANSWER_REPEATED_TEXT and _unfinished_loop(answer, actual, expected)):
+            code = rc.ANSWER_TRUNCATED  # The expected answer may itself repeat and still be unfinished.
+        # A loop that never gave the answer is wrong: a larger cap only extends it.
+        looped = code == rc.ANSWER_REPEATED_TEXT and not (score if spec.scorer == "contains" else _contains(actual, expected))
+        # Truncated text may be tag-less (prompt-opened) reasoning; a found ``contains`` text proves nothing.
+        incomplete = not looped and (not score or spec.scorer == "contains")
         message = "Answer matches the fixture." if score else "Answer differs from the fixture."
         if lenient:
             message = "Answer matches the fixture after removing a trailing period or surrounding markup."
@@ -1342,16 +1388,17 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
                 message = f"Invalid JSON at line {error.lineno}, column {error.colno}."
             else:
                 message = f"Invalid JSON or schema: {error}"
-    if not score and incomplete and record.finish_reason == "length":
-        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
+    if incomplete and record.finish_reason == "length":
+        return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER, "score_code": code})
     if not score and (spec.expected_provided or spec.expected is not None):
-        if (spec.scorer == "exact" and isinstance(spec.expected, str)
+        if (spec.scorer == "exact" and not looped and isinstance(spec.expected, str)
                 and spec.workload.get("request_source") not in STRICT_EXACT_SOURCES
                 and is_context_recall(record) and not is_refusal(record, actual)):
             record.recall_diagnostic = _recall_diagnostic(answer, expected, spec.workload)
         difference, diff = record_answer_difference(record, spec.scorer, spec.expected)
         message += difference
-        return record.model_copy(update={"score": score, "score_message": message, "answer_diff": diff})
+        return record.model_copy(update={"score": score, "score_message": message, "answer_diff": diff,
+                                         "score_code": code if looped else None})
     return record.model_copy(update={"score": score, "score_message": message})
 
 

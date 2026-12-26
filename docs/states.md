@@ -202,6 +202,7 @@ in production; strict test mode raises, so new reason paths must declare a code.
 | `judge_incomplete` | `unknown` | Judge results are incomplete. |
 | `multi_user_policy_differs` | `not_comparable` | Multi-user summary or window policy differs. |
 | `cancellation_grading_differs` | `not_comparable` | Required cancellation grading versions differ or the grading is missing or invalid. |
+| `answer_scoring_differs` | `not_comparable` | Answer scoring rules differ and the older run left repeated-text replies unscored; rerun the older side (`side`). |
 | `fixture_pack_differs` | `not_comparable` | Fixture pack identity differs. |
 | `target_absent` | `not_comparable` | Target is absent from the baseline. |
 | `gateway_access_settings_differs` | `not_comparable` | Gateway access settings differ. |
@@ -480,6 +481,17 @@ count differently. If one side is older, the reason is `outcome_counting_differs
 with `side` naming it ("rerun the baseline" or "rerun the current run"). If both are
 older, the reason is `outcome_counting_outdated` ("rerun both runs"). Both are
 `not_comparable`.
+
+New manifests also declare `answer_scoring_version: 2`; a manifest without the key
+used version 1, which left every unmatched `exact` or `contains` answer at the output
+cap unscored. When the versions differ and the older run has unscored `exact` or
+`contains` replies that [repeat text until the output cap](running.md#response-warnings),
+the affected correctness comparisons are withheld with `answer_scoring_differs`.
+Reports whose saved configuration has no `prefill` key may predate that warning, so
+their saved reply text is checked instead. If `retention` removed the text, such a
+reply counts as possibly repeated when it had at least 64 characters. Timing and
+delivery still compare, except in `multi_user`, where a wrong answer is also a
+request error.
 
 ## Run state
 
@@ -910,6 +922,14 @@ A judge vote's `error_category` uses these values.
 | `client_initialization` | The judge client could not initialize. |
 
 The `states` keys are `judging_stop_reasons` and `judge_vote_error_reasons`.
+
+A request's `score_code` uses these values. It is absent for other results.
+
+| Value | Meaning |
+| --- | --- |
+| `truncated` | The reply reached the output cap before a complete answer, so it is unscored. |
+| `reasoning_only` | The reply contains reasoning but no final answer, so it is unscored. |
+| `repeated_text` | The reply repeated text until the output cap. It is wrong if `score` is false, otherwise unscored. |
 
 ## Reading states from a program
 

@@ -365,9 +365,11 @@ def _response_warnings(data: dict, _target: str) -> tuple[str, list[SectionLine]
     title = titled("Response warnings", f"{count} request{'s' if count != 1 else ''}")
     subject = "The reply" if count == 1 else "Replies"
     ending = ", ".join(endings) + " or both" if count > 1 and len(endings) > 1 else " and ".join(endings)
+    score_note = ("A reply that repeated text until the output cap can count as a wrong answer."
+                  if "repeated_tail" in data["observed"] else "These warnings do not affect scores.")
     return title, [
         (0, f"{subject} ended with {ending}. Reported tokens still count toward throughput. "
-            "These warnings do not affect scores."),
+            + score_note),
         (0, "Select “Show flagged requests” in the report or look for response_warnings in report.json."),
     ]
 
