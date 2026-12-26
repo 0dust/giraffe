@@ -10,7 +10,7 @@ import json
 import math
 import re
 import shlex
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -660,7 +660,8 @@ def _single_match(matches):
     return matches[0]
 
 
-def _ollama_placement(payload, target):
+def _ollama_loaded(payload, target):
+    """Every loaded entry of the target's model; Ollama lists two after its tag is pulled again and reloaded."""
     entries = payload.get("models") if isinstance(payload, dict) else None
     if not isinstance(entries, list) or any(
         not isinstance(entry, dict) or not isinstance(entry.get("model", entry.get("name")), str)
@@ -672,7 +673,11 @@ def _ollama_placement(payload, target):
         names = [_ollama_model_name(entry.get("model", entry.get("name"))) for entry in entries]
     except ValueError:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY) from None
-    entry = _single_match([entry for entry, name in zip(entries, names) if name == requested])
+    return [entry for entry, name in zip(entries, names) if name == requested]
+
+
+def _ollama_placement(payload, target):
+    entry = _single_match(_ollama_loaded(payload, target))
     size, vram = entry.get("size"), entry.get("size_vram")
     if not _byte_count(size) or size == 0 or not _byte_count(vram) or vram > size:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
@@ -894,7 +899,7 @@ def _same_ollama_model(name, model):
 
 
 async def snapshot(target, config, deadline, stop, *, run_start=None, runtime_facts=None):
-    """``runtime_facts``, given for a declared placement, receives the runtime's own version and model digests.
+    """``runtime_facts``, given for a declared placement, receives the runtime's own version and loaded digests.
 
     Each comes with the server IDs of the response that reported it, and cached responses are left out. They stay
     out of the report, where a collector's value can replace the runtime's.
@@ -1013,10 +1018,12 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, runtime_fa
                             try:
                                 headers = {}
                                 inventory = await _read(client, origin + route, headers=headers)
+                                if route == "/api/ps":
+                                    with suppress(_PlacementUnavailable):
+                                        note_fact("model.digest", [entry["digest"] for entry in _ollama_loaded(inventory, target)
+                                                                   if isinstance(entry.get("digest"), str)], headers)
                                 for entry in inventory.get("models", []):
                                     name = entry.get("model", entry.get("name"))
-                                    if isinstance(entry.get("digest"), str) and _same_ollama_model(name, target.model):
-                                        note_fact("model.digest", entry["digest"], headers)
                                     if name != target.model:
                                         continue
                                     if isinstance(entry.get("digest"), str):

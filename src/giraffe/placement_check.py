@@ -63,7 +63,8 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
     """The verdict on ``deployment.expected_placement``, from the target's one placement reading.
 
     ``read`` holds the model and server names behind that reading, as ``RequestRecord._named`` does for a reply.
-    ``runtime_facts`` are the versions and digests the runtime reported, oldest first; see ``deployment.snapshot``.
+    ``runtime_facts`` are the versions and loaded digests the runtime reported, oldest first; see
+    ``deployment.snapshot``.
     """
     expected = target.deployment.expected_placement
     deployment = observation.get("deployment") or {}
@@ -75,8 +76,10 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
     # or replace the model during the run, and a run out of time never takes the end reading.
     own = [fact for fact in runtime_facts if _server_ids(fact["named"]) == _server_ids(read)]
     version = next((fact["value"] for fact in reversed(own) if fact["path"] == "runtime.version"), None)
-    later = next((_normalized(fact["value"]) for fact in reversed(own)
-                  if fact["path"] == "model.digest" and _collected_after(fact, record)), "")
+    later = next((fact["value"] for fact in reversed(own)
+                  if fact["path"] == "model.digest" and _collected_after(fact, record)), [])
+    # Any other digest means the tag moved: Ollama can keep the replaced model loaded beside the new one.
+    replaced = sorted({_normalized(digest) for digest in later} - {loaded, ""}) if loaded else []
 
     replies = [r for r in records if r.target == target.name]
     others = _other_models(target, record.get("runtime"), replies, read)
@@ -90,7 +93,7 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
         cause, why = "identity_mismatch", "responses named a different model than the one whose placement was read."
     elif loaded and declared and not _same_digest(declared, loaded):
         cause, why = "identity_mismatch", "the loaded model's digest differs from the declared one."
-    elif loaded and later and later != loaded:
+    elif replaced:
         cause, why = "identity_mismatch", "the model was replaced after placement was read."
     elif record.get("share_basis") == "weights" and expected == "gpu" and observed == "mixed":
         cause, why = "split_not_conclusive", ("llama.cpp keeps some weights in host memory even with every layer on "
@@ -120,7 +123,7 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
         f"Model: {name}, " + (f"digest {record['digest']}" if loaded else "digest not reported"),
         *([f"Model named in responses: {', '.join(repr(sanitize(other)[:256]) for other in others[:8])}"] if others else []),
         *([f"Declared digest: {declared}"] if declared else []),
-        *([f"Digest after the reading: {later}"] if later and later != loaded else []),
+        *([f"Digest after the reading: {', '.join(replaced)}"] if replaced else []),
         f"Runtime: {record.get('runtime')}, " + (f"version {version}" if version else "version not reported"),
         *([f"Source: {titled(record['source'], _placement_time(record.get('collected_at')))}"]
           if record.get("source") else []),

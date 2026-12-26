@@ -51,8 +51,8 @@ def reading(placement="gpu", *, digest=None, basis="total_allocation", **changes
             **({"digest": digest} if digest else {}), **changes}
 
 
-def digest_fact(value, at=AFTER, named=None):
-    return {"path": "model.digest", "value": value, "collected_at": at, "named": named or {}}
+def digest_fact(*loaded, at=AFTER, named=None):
+    return {"path": "model.digest", "value": list(loaded), "collected_at": at, "named": named or {}}
 
 
 def version_fact(value, named=None):
@@ -282,6 +282,9 @@ def test_missing_loaded_digest_is_not_a_mismatch():
 
 @pytest.mark.parametrize(("fact", "stale"), [
     (digest_fact("cd" * 32), True), (digest_fact("sha256:" + DIGEST.upper()), False),
+    # A replaced model can stay loaded beside the new one; the order of the two means nothing.
+    (digest_fact("cd" * 32, DIGEST), True), (digest_fact(DIGEST, "cd" * 32), True),
+    (digest_fact(DIGEST, DIGEST), False), (digest_fact(), False),
     (digest_fact("cd" * 32, at=BEFORE), False),
     # Later as text, earlier as a time.
     (digest_fact("cd" * 32, at="2026-12-26T11:00:00+05:30"), False), (digest_fact("cd" * 32, at=None), False)])
@@ -347,7 +350,10 @@ def test_try_example_drops_the_expectation_with_its_source():
 # --- Runs ---------------------------------------------------------------------------------------
 
 def ollama_server(size=10, vram=10, *, name="fake-model", digests=(DIGEST,), versions=("0.12.5",), status=200):
-    """Discovery replies; each list is stepped through by one reading, and its last item repeats."""
+    """Discovery replies; each list is stepped through by one reading, and its last item repeats.
+
+    A tuple of digests lists the model as loaded once for each.
+    """
     seen = {"digest": 0, "version": 0, "paths": []}
 
     def step(kind, values):
@@ -366,7 +372,9 @@ def ollama_server(size=10, vram=10, *, name="fake-model", digests=(DIGEST,), ver
             return httpx.Response(200, json={"models": []})
         if path == "/api/ps" and status == 200:
             listed = ollama(size, vram, name=name)
-            listed["models"][0]["digest"] = step("digest", digests)
+            loaded = step("digest", digests)
+            listed["models"] = [listed["models"][0] | {"digest": digest}
+                                for digest in (loaded if isinstance(loaded, tuple) else (loaded,))]
             return httpx.Response(200, json=listed)
         return httpx.Response(status if path == "/api/ps" else 404, json={})
     respond.seen = seen
@@ -451,6 +459,16 @@ def test_untagged_model_replaced_during_the_run_is_stale(monkeypatch):
     assert "model.digest" not in observation["deployment"]["fields"]
     plain, _, _ = run(monkeypatch, ollama_server(name="fake-model:latest"), expected=None)
     assert "model.digest" not in plain.observations["targets"]["local"]["deployment_history"][-1]["fields"]
+
+
+@RUN
+@pytest.mark.parametrize("vram", [0, 10])
+@pytest.mark.parametrize("loaded", [("cd" * 32, DIGEST), (DIGEST, "cd" * 32)])
+def test_replaced_model_still_loaded_beside_the_new_one_is_stale(monkeypatch, loaded, vram):
+    # Ollama does this when a tag is pulled again and used while the old model is still loaded.
+    report, _, _ = run(monkeypatch, ollama_server(vram=vram, digests=(*[DIGEST] * 4, loaded)))
+    assert_unverified(row(report), "identity_mismatch", "the model was replaced after placement was read.")
+    assert f"Digest after the reading: {'cd' * 32}" in row(report).detail
 
 
 @RUN

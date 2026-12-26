@@ -1747,11 +1747,12 @@ The result is inconclusive, never a CPU verdict, when:
 - A response, or any part of a stream, names a model that is neither the requested one nor the
   one whose placement was read. A model name a server does not send is not a mismatch.
 - The placement reading came from an HTTP cache (an `Age` header other than zero).
-- The loaded model's digest differs from a declared `deployment.model.digest`, or from the
-  one the runtime reports at the end of the run. Case and a `sha256:` prefix are ignored,
-  and 12 or more declared hex characters match as a prefix. A missing digest is not a mismatch.
-  The end-of-run digest and the version shown count only from an uncached response with the
-  same server headers as the placement reading, and never from a collector.
+- The loaded model's digest differs from a declared `deployment.model.digest`, or from any
+  digest Ollama lists as loaded for that model at the end of the run. It can list two after a
+  tag is pulled again. Case and a `sha256:` prefix are ignored, and 12 or more declared hex
+  characters match as a prefix. A missing digest is not a mismatch. The end-of-run digest and
+  the version shown count only from an uncached response with the same server headers as the
+  placement reading, and never from a collector.
 - llama.cpp reports a split and `gpu` is expected. It keeps some weights in host memory even
   with every layer on the GPU, so use `partial`.
 - llama.cpp keeps every weight in host memory but allocated GPU memory for context or compute
