@@ -217,7 +217,7 @@ def _sources(snapshot, field):
 
 def requested_speculation(deployment):
     """Return the one readable recorded request, and whether an option is recorded without one."""
-    snapshot, recorded, declared, launched = deployment or {}, False, [], []
+    snapshot, declared, launched = deployment or {}, [], []
 
     def read(value, **kwargs):
         try:
@@ -227,29 +227,29 @@ def requested_speculation(deployment):
 
     for row in _sources(snapshot, SETTING_FIELDS["--speculative-config"]).values():
         if row.get("value") is not None:
-            recorded = True
             declared.append(read(row["value"], metadata=True))
     for row in _sources(snapshot, LAUNCH_FIELD).values():
         args = row.get("value")
         try:
             args = shlex.split(args) if isinstance(args, str) else args
         except ValueError:
-            recorded = True
             launched.append(None)
             continue
-        for arg in args if isinstance(args, list) else []:
-            name, _, value = str(arg).partition("=")
-            name = name.replace("_", "-")
-            # "--specu" also covers the shortened forms of --speculative-config that vLLM's parser accepts.
-            if name.startswith(("--specu", "--spec-")):
-                recorded = True
-                # vLLM rejects a --spec-* option that repeats a config key, so only these can override the config.
-                if name.startswith("--specu"):
-                    launched.append(read(value) if name == "--speculative-config" else None)
-    # One unreadable option may override the readable ones, so only the declared request can settle the command.
-    readable = [value for value in declared + ([] if None in launched else launched) if value]
-    request = readable[0] if readable and all(value == readable[0] for value in readable) else None
-    return request, recorded and request is None
+        options = [str(arg).partition("=") for arg in args] if isinstance(args, list) else []
+        # "--specu" also covers the shortened forms of --speculative-config that vLLM's parser accepts.
+        options = [(name.replace("_", "-"), value) for name, _, value in options
+                   if name.replace("_", "-").startswith(("--specu", "--spec-"))]
+        # vLLM rejects a --spec-* option that repeats a config key, so beside a config it changes nothing read here.
+        configs = [read(value) if name == "--speculative-config" else None
+                   for name, value in options if name.startswith("--specu")]
+        # One unreadable option may override the readable ones in the same command, but says nothing about another source.
+        launched += [None] if options and (not configs or None in configs) else configs
+    # Only a readable declaration can settle an unreadable fact, and never against another readable one.
+    facts = declared + launched
+    readable = [value for value in facts if value]
+    settled = any(declared) or None not in facts
+    request = readable[0] if readable and settled and all(value == readable[0] for value in readable) else None
+    return request, bool(facts) and request is None
 
 
 def _same_context(before, after, *, allow_metadata_file_provenance=False):

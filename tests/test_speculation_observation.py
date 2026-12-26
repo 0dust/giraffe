@@ -25,6 +25,7 @@ ROW = "spec_decode_request"
 MISSING = "No readable speculative-decoding request is recorded for this server."
 UNREADABLE = ("no single readable value, so the request is unknown. "
               "Giraffe reads the methods draft_model, eagle, eagle3, mtp, ngram.")
+CHANGED = "changed during the run or differs between sources"
 NO_ACTIVITY = "but the server reported no speculative activity."
 NO_DRAFTS = "but the server proposed no drafts while it generated"
 INEXACT = "were redacted or could not be read exactly"
@@ -219,6 +220,8 @@ SHORT = ["-sc", READABLE[4]]
 OTHER = ["-sc", launch("eagle3", 1)[4]]
 DOCKER = ["docker", "run", "vllm/vllm-openai", "--model", "m"]
 HUGE = 10**310
+DECLARED_MODEL = {"extension": {"requested_speculative_config": {  # the extra key makes it unreadable
+    "method": "eagle3", "num_speculative_tokens": 3, "model": "org/draft"}}}
 QUOTED = "vllm serve m --speculative-config '{\"method\": \"ngram\", \"num_speculative_tokens\": 3}'"
 
 
@@ -246,6 +249,7 @@ QUOTED = "vllm serve m --speculative-config '{\"method\": \"ngram\", \"num_specu
     (launch("eagle3", HUGE), {}, None, UNREADABLE),
     (None, {"extension": {"requested_speculative_config": {"method": "eagle3", "num_speculative_tokens": HUGE}}},
      None, UNREADABLE),
+    (READABLE, DECLARED_MODEL, None, UNREADABLE),
     (launch("ngram") + REDACTED[3:], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
     (REDACTED + launch("ngram")[3:], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
     (launch("ngram") + ["--speculative-config.method", "eagle3"], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
@@ -351,38 +355,44 @@ def asking(count):
 VERSIONED = EXTENSION | {"runtime": {"version": "0.30.0"}}
 THREE, ONE = ({"launch_command": launch("eagle3", count)} for count in (3, 1))
 NO_OPTION, HIDDEN = {"launch_command": ["vllm", "serve", "m"]}, {"launch_command": REDACTED}
+SPEC_ONLY = {"launch_command": ["vllm", "serve", "m", "--spec-method", "eagle3", "--spec-tokens", "1"]}
 COLLECTOR_FAILED = None  # not an object, so the collector is recorded as unavailable
 
 
-def check_changing_run(monkeypatch, endpoint, withheld, **metadata):
+def check_changing_run(monkeypatch, endpoint, reason, **metadata):
     target = Target(name="local", model="fake-model", url=endpoint.url, metrics_profile="vllm-v1",
                     metrics_url=endpoint.url.removesuffix("/v1") + "/metrics", deployment=metadata)
     config = endpoint_config(endpoint, targets=[target], metrics=True, metrics_interval_seconds=.1,
                              gpu_min_observation_seconds=0)
     row = observed(run_virtual(monkeypatch, runner.run_suite(config), exporter=True), "local")
-    assert row["value"] == (None if withheld else "Proposal length differs"), row["reason"]
-    assert ("changed during the run or differs between sources" in row["reason"]) == withheld
+    assert row["value"] == (None if reason else "Proposal length differs"), row["reason"]
+    assert (reason or "") in row["reason"]
 
 
-@pytest.mark.parametrize("first,later,metadata,withheld", [
-    (EXTENSION, asking(1), {}, True),
-    (THREE, ONE, {}, True),
-    (EXTENSION, {}, {}, True),
-    (THREE, NO_OPTION, {}, True),
-    (COLLECTOR_FAILED, asking(1), EXTENSION, True),
-    (THREE, {"launch_command": [*launch("eagle3"), "--port", "8001"]}, {}, False),
-    (VERSIONED, COLLECTOR_FAILED, {"discovery": "vllm"}, False),
-    (THREE, NO_OPTION, THREE, True),
-    (NO_OPTION, THREE, THREE, True),
-    (THREE, ONE, EXTENSION | HIDDEN, True),
-    (ONE, ONE, EXTENSION | HIDDEN, True),
-    (COLLECTOR_FAILED, HIDDEN, THREE, False),
+@pytest.mark.parametrize("first,later,metadata,reason", [
+    (EXTENSION, asking(1), {}, CHANGED),
+    (THREE, ONE, {}, CHANGED),
+    (EXTENSION, {}, {}, CHANGED),
+    (THREE, NO_OPTION, {}, CHANGED),
+    (COLLECTOR_FAILED, asking(1), EXTENSION, CHANGED),
+    (THREE, {"launch_command": [*launch("eagle3"), "--port", "8001"]}, {}, None),
+    (VERSIONED, COLLECTOR_FAILED, {"discovery": "vllm"}, None),
+    (THREE, NO_OPTION, THREE, CHANGED),
+    (NO_OPTION, THREE, THREE, CHANGED),
+    (THREE, ONE, EXTENSION | HIDDEN, CHANGED),
+    (ONE, ONE, EXTENSION | HIDDEN, UNREADABLE),
+    (COLLECTOR_FAILED, HIDDEN, THREE, CHANGED),
+    (asking(1) | HIDDEN, asking(1) | HIDDEN, THREE, UNREADABLE),
+    (EXTENSION | HIDDEN, EXTENSION | HIDDEN, ONE, UNREADABLE),
+    (EXTENSION | HIDDEN, EXTENSION | HIDDEN, THREE, None),
+    (THREE, THREE, SPEC_ONLY, UNREADABLE),
 ], ids=["extension", "command", "extension-omitted", "option-omitted", "first-read-failed", "unrelated-option", "outage",
-        "omitted-with-local", "added-with-local", "changed-with-redacted-local", "contradicts-local", "redacted-after-outage"])
-def test_a_request_that_changes_during_the_run_is_not_compared(monkeypatch, first, later, metadata, withheld):
+        "omitted-with-local", "added-with-local", "changed-with-redacted-local", "contradicts-local", "redacted-after-outage",
+        "declares-less-than-local", "declares-more-than-local", "declares-the-same-as-local", "spec-options-only-local"])
+def test_a_request_that_changes_during_the_run_is_not_compared(monkeypatch, first, later, metadata, reason):
     with ChangingEndpoint(first_token_delay=.03) as endpoint:
         endpoint.exports = (first, later)
-        check_changing_run(monkeypatch, endpoint, withheld, **metadata,
+        check_changing_run(monkeypatch, endpoint, reason, **metadata,
                            collector_url=endpoint.url.removesuffix("/v1") + "/configuration")
     assert endpoint.collector_reads > 1
 
@@ -400,7 +410,7 @@ def test_a_metadata_file_that_changes_during_the_run(monkeypatch, tmp_path, edit
 
     with ChangingEndpoint(first_token_delay=.03) as endpoint:
         endpoint.scraped = change
-        check_changing_run(monkeypatch, endpoint, edited, discovery="vllm", metadata_file=str(path))
+        check_changing_run(monkeypatch, endpoint, CHANGED if edited else None, discovery="vllm", metadata_file=str(path))
     assert endpoint.metrics_reads > 1
 
 

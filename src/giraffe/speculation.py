@@ -67,16 +67,19 @@ def _proposals(request, derived):
 
 
 def _request_varies(request, snapshots):
-    """Whether a source changed what it records about speculation between its answers, or contradicts the request."""
+    """Whether a source changed what it records about speculation between its answers, or all answers together differ."""
+    fields = (SETTING_FIELDS["--speculative-config"], LAUNCH_FIELD)
     for source, name in _REREAD.items():
         answered = [snap for snap in snapshots
                     if {"status": "available", "source": name} in snap.get("discovery", [])]
-        for field in (SETTING_FIELDS["--speculative-config"], LAUNCH_FIELD):
+        for field in fields:
             said = [requested_speculation({"fields": {field: {source: snap["fields"].get(field, {}).get(source)}}})
                     for snap in answered]
-            if any(one != said[0] or one[0] not in (None, request) for one in said):
+            if any(one != said[0] for one in said):
                 return True
-    return False
+    together = {field: {(index, source): fact for index, snap in enumerate(snapshots)
+                        for source, fact in snap["fields"].get(field, {}).items()} for field in fields}
+    return requested_speculation({"fields": together})[0] != request
 
 
 def observe_speculation(observation, derived=None):
