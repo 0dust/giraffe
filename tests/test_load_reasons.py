@@ -219,6 +219,15 @@ def test_unprepared_input_is_not_calibrated(monkeypatch):
     assert found[0].reasons[0].params == {}
 
 
+@pytest.mark.parametrize(("reason", "code"), [
+    ('Could not load tokenizer "org/duration-deadline": not found.', "input_not_calibrated"),
+    (f"Local prompt preparation stopped: {states.STOP_MAX_DURATION}; no inference calibration was sent.", "time_limited"),
+])
+def test_only_the_recorded_deadline_makes_unprepared_input_time_limited(reason, code):
+    check = _assessed(status="inconclusive", input_not_calibrated=True, preparation_reason=reason)
+    assert_reason_codes(check, [code])
+
+
 def test_miscounted_input_is_out_of_class(monkeypatch):
     class Halved(Client):
         async def execute(self, spec, **kw):

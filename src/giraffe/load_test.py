@@ -1583,7 +1583,7 @@ def score_group(settings, point, group, records):
     return scored
 
 
-def _score_group(settings, point, group, records):
+def _score_group(settings, point, group, records, *, endpoint_abort=None):
     c = settings.pass_criteria
     rows = [r for r in records if r.load_point.get("shape") == group["shape"]]
     local_failure = preparation_failure_reason(rows)
@@ -1626,9 +1626,13 @@ def _score_group(settings, point, group, records):
             "Client scheduling delay overlapped a response limit violation.",
         )
     if point.get("cut_short"):
+        # The abort text names the target, so a target called "budget-gpu" must not read as a budget stop.
+        stop_text = point.get("window_reason") or ""
+        if endpoint_abort:
+            stop_text = stop_text.replace(endpoint_abort, "")
         return result(
             "inconclusive",
-            window_cause(point.get("window_reason")),
+            window_cause(stop_text),
             "Test truncated: " + (point.get("window_reason") or "run limit"),
         )
     if point.get("schedule_overflow") or group["not_sent"] > group.get("not_dispatched", 0):
@@ -1735,6 +1739,7 @@ def _assess_point(run, target, settings, point, records):
             for shape in point_shapes(settings, point)
         } if pack_specs else {},
         has_saved_questions=bool(pack_specs or getattr(run, "load_custom_specs", [])),
+        endpoint_abort=getattr(run, "endpoint_health", {}).get(target.name, {}).get("abort_reason"),
     )
     point.clear()
     point.update(assessed)
@@ -1742,7 +1747,7 @@ def _assess_point(run, target, settings, point, records):
 
 
 def _calculate_point(settings, captured, records, *, timing, delays, stream, concurrency,
-                     single_concurrent, pack_specs_by_shape, has_saved_questions):
+                     single_concurrent, pack_specs_by_shape, has_saved_questions, endpoint_abort):
     point = dict(captured)
     point.update(
         request_ids=[r.id for r in records],
@@ -1788,7 +1793,7 @@ def _calculate_point(settings, captured, records, *, timing, delays, stream, con
                 settings, point, records, shape, timing=timing, delays=delays,
                 eligible_pack_specs=pack_specs_by_shape.get(shape),
                 has_saved_questions=has_saved_questions,
-            ), records
+            ), records, endpoint_abort=endpoint_abort,
         )
         for shape in point_shapes(settings, point)
     ]
@@ -2135,9 +2140,7 @@ def _minimum_request_budget(run):
 
 def _result_reason(points, status):
     deciding = [point for point in points if point["status"] == status]
-    causes = ["time_limited" if point.get("reason_code") == "input_not_calibrated"
-              and window_cause(point.get("preparation_reason")) == "time_limited"
-              else point.get("reason_code") for point in deciding]
+    causes = [_point_code(point) for point in deciding]
     return Counter(causes).most_common(1)[0][0] if causes else None
 
 
@@ -2382,8 +2385,9 @@ _USER_STOP_CODES = {"run_stopped", "cancelled", "unfinished", "budget_limited", 
 
 
 def _point_code(point):
+    # Match the recorded stop, since a tokenizer error can carry any name or text.
     if (point.get("reason_code") == "input_not_calibrated"
-            and window_cause(point.get("preparation_reason")) == "time_limited"):
+            and states.STOP_MAX_DURATION in (point.get("preparation_reason") or "")):
         return "time_limited"
     return point.get("reason_code")
 

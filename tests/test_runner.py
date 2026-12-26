@@ -726,6 +726,48 @@ def test_load_keeps_a_targets_watchdog_stop_separate_from_its_peer(monkeypatch, 
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("name", ["local", "budget-gpu", "deadline", "duration-test"])
+@pytest.mark.parametrize("stop", ["endpoint", "request_budget", "duration"])
+def test_load_stop_cause_does_not_depend_on_the_target_name(monkeypatch, client, name, stop):
+    class StoppingClient(client):
+        sent = 0
+
+        async def execute(self, spec, **kwargs):
+            type(self).sent += 1
+            if stop != "endpoint" or self.sent == 1:
+                return await super().execute(spec, **kwargs)
+            await asyncio.sleep(.084)
+            return RequestRecord(id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
+                scenario=spec.scenario, check_ids=spec.check_ids, started_at="now", status="failed",
+                valid=False, error="connect error", error_code=rc.REQUEST_FAILED, exception_class="ConnectError")
+
+    monkeypatch.setattr(runner, "LLMClient", StoppingClient)
+    limits = {"endpoint": {"max_requests": 100, "max_duration_seconds": 5}, "request_budget": {"max_requests": 3},
+              "duration": {"max_requests": None, "max_duration_seconds": .5}}[stop]
+    configured = load_config(
+        targets=[Target(name=name, model="model", url="http://localhost:1234")], duration=1,
+        criteria={"max_error_percent": 100}, unresponsive_for_seconds=.1, unresponsive_after_failures=2,
+        stop_after_errors=50, **limits)
+    # Maintained concurrency records the endpoint's abort text, which names the target.
+    configured.load_test.patterns.constant.enabled = False
+    configured.load_test.patterns.concurrent.enabled = True
+    configured.load_test.patterns.concurrent.levels = [1]
+    report = run_virtual(monkeypatch, runner.run_suite(configured))
+    result = check(report, "load", name)
+    point = load_point(report, name)
+    assert result.status == "inconclusive" and len(result.reasons) == 1
+    if stop == "endpoint":
+        assert name in point["window_reason"]
+        assert point["reason_code"] == "run_stopped"
+        assert_reasons(result, "endpoint_unresponsive", sentence="run stopped before sufficient evidence was collected")
+    elif stop == "request_budget":
+        assert point["reason_code"] == "budget_limited"
+        assert_reasons(result, "budget_limited", sentence="request budget reached")
+    else:
+        assert point["reason_code"] == "time_limited"
+        assert_reasons(result, "time_limited", sentence="run deadline reached")
+
+
 def test_load_minimum_valid_gate_preserves_duration_window(monkeypatch, client):
     async def scenario():
         report = await runner.run_suite(load_config(criteria={"min_valid_responses": 5}))
