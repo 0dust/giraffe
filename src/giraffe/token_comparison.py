@@ -111,9 +111,7 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     and ``earlier_reasoning_tokens`` is a count that the final event may leave out. ``unread_content`` says the
     reply also held content that the record does not keep.
     """
-    # 0 and 0.0 are the same setting.
-    options = json.loads(json.dumps({key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}),
-                         parse_float=lambda text: int(float(text)) if float(text).is_integer() else float(text))
+    options = {key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}
     request_sha256 = hashlib.sha256(json.dumps(options, sort_keys=True).encode()).hexdigest()
 
     def unusable(reason: str) -> AnswerTokens:
@@ -150,18 +148,20 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     # The server has to list every token it counted. One missing token makes every later position wrong.
     unlisted = record.completion_tokens - len(pieces)
     stopped = record.finish_reason == "stop"
+    # Options such as stop, stop_token_ids and include_stop_str_in_output. With one, the answer may show what ended
+    # it, so the last token may be the stop token even when the answer needs it.
+    sets_stop = any(value and "stop" in key for key, value in options.items())
+    may_end_with_stop = stopped and sets_stop
     if identity == "id":
         from .fixtures import final_answer
         if final_answer(record.output)[1]:
             return unusable("reasoning_or_tool_call")  # Only listed text shows that the list holds it.
         complete = unlisted == 0
-        may_end_with_stop = stopped and len(pieces) > 1
+        may_end_with_stop |= stopped and len(pieces) > 1
     else:
         answer = record.output.encode()
-        # Such as stop, stop_token_ids and include_stop_str_in_output.
-        sets_stop = any(value and "stop" in key for key, value in options.items())
         extra_token = stopped and _spells(pieces[:-1], answer)
-        may_end_with_stop = extra_token or stopped and sets_stop
+        may_end_with_stop |= extra_token
         complete = unlisted == 0 and (extra_token or _spells(pieces, answer))
         # Servers count the stop token but may not list it. It comes last, so it moves no position.
         # An entry without text may be the stop token itself, and then something else is missing.

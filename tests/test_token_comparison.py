@@ -228,6 +228,25 @@ def test_a_stop_string_that_only_one_server_shows_is_not_a_difference(options):
     assert (row["status"], row["first_difference"]) == ("different", 2)
 
 
+@pytest.mark.parametrize("options,same", [
+    ({}, ("different", None, 1)), *((options, ("unknown", "last_token_unclear", None)) for options in STOP_OPTIONS)])
+@pytest.mark.parametrize("evidence", ["ids", "bytes", "ids and bytes"])
+def test_a_reply_of_one_token_can_be_only_a_stop_token(evidence, options, same):
+    def one(name, token_id, piece):
+        entry = {key: value for key, value in (("id", token_id), ("bytes", list(piece.encode()))) if key in evidence}
+        return reply(name, reported=[entry], text=piece, payload={**PAYLOAD, **options})
+
+    row = compare([one("a", 9, "!")], [one("b", 10, "?")])
+    assert (row["status"], row["reason"], row["first_difference"]) == same
+    assert compare([one("a", 9, "!")], [one("b", 9, "!")])["status"] == "identical"
+
+
+def test_a_template_input_written_in_another_way_is_another_request():
+    # A chat template can print 1 and 1.0, which gives different prompts.
+    before, after = ([reply("x", *STORY, payload={**PAYLOAD, "chat_template_kwargs": {"rate": rate}})] for rate in (1, 1.0))
+    assert compare_tokens(after, before)["rows"] == []
+
+
 @pytest.mark.parametrize("options", [{"stop": None}, {"stop": []}, {}])
 def test_text_with_accents_compares_when_no_stop_option_is_set(options):
     def cafe(name, last):
@@ -235,12 +254,6 @@ def test_text_with_accents_compares_when_no_stop_option_is_set(options):
 
     assert compare([cafe("a", " 1")], [cafe("b", " 1")])["status"] == "identical"
     assert compare([cafe("a", " 1")], [cafe("b", " 2")])["first_difference"] == 3
-
-
-@pytest.mark.parametrize("before,after,compared", [(0, 0.0, True), (0, 0.5, False)])
-def test_whole_numbers_match_however_they_are_written(before, after, compared):
-    runs = [[reply("x", *STORY, payload={**PAYLOAD, "top_p": 1, "presence_penalty": value})] for value in (before, after)]
-    assert bool(compare_tokens(*runs)["rows"]) == compared
 
 
 def test_a_saved_reply_without_a_token_count_is_unknown():
@@ -294,7 +307,7 @@ STOPS = tuple(stop.encode() for stop in STOP_TEXTS)
 # The prompt can open the reasoning, and the model can close it at once.
 THOUGHTS = [(), ("<think>", "e", "</think>"), ("<think>", "4", "</think>"), ("</think>",)]
 # Some answers are also part of a marker or a stop token.
-ANSWERS = [(" 4",), (" 4", " 2"), ("think",), ("e",), ("end",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B")]
+ANSWERS = [(" 4",), (" 4", " 2"), ("think",), ("e",), ("end",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B"), ()]
 # How servers report the same tokens. Everything that the token check reads from a plain answer varies here, except what
 # other tests cover: earlier usage events, content that the record does not keep, and requests without evidence.
 REPORTING = {
@@ -359,7 +372,7 @@ def simulated_replies():
     for thought, answer, stop in itertools.product(THOUGHTS, ANSWERS, [*((stop,) for stop in STOP_TEXTS), ()]):
         # A habit that changes nothing in this reply keeps its first value.
         applies = {"evidence": True, "stop_option": True, "stop": stop, "merged_character": len(answer) == 3,
-                   "answer_stripped": str(answer[0]).startswith(" ")}
+                   "answer_stripped": answer and str(answer[0]).startswith(" ")}
         varied = {key: values if applies.get(key, thought) else values[:1] for key, values in REPORTING.items()}
         if not stop:
             varied["stop_option"] = varied["stop_option"][:2]
@@ -373,7 +386,9 @@ def simulated_replies():
             hidden = habit["thought_shown"] == "no" or thought == ("</think>",) and habit["thought_shown"] == "separate"
             if thought and hidden and not (habit["thought_counted"] or habit["thought_tokens_reported"]):
                 continue  # Nothing in such a reply shows that reasoning took place.
-            yield reported_reply(thought, answer, stop, habit)
+            truth, stop_listed, record = reported_reply(thought, answer, stop, habit)
+            if record.output:  # An empty reply does not complete.
+                yield truth, stop_listed, record
 
 
 def test_every_definite_result_matches_the_true_tokens():
@@ -397,6 +412,8 @@ def test_every_definite_result_matches_the_true_tokens():
             assert first == second
         elif kept["status"] == "different":
             assert first != second
+            # A stop token on its own never makes two runs different.
+            assert first[-1] not in STOPS or second[-1] not in STOPS or first[:-1] != second[:-1], (first, second)
             if kept["first_difference"] is not None:
                 position = kept["first_difference"] - 1
                 assert first[:position] == second[:position], (first, second)
@@ -790,13 +807,6 @@ def test_streamed_replies_with_unlisted_content_are_unknown(monkeypatch, local_t
     for before, after in (runs, runs[:1] * 2):
         rows = compare_tokens(after.requests, before.requests)["rows"]
         assert rows and {(row["status"], row["reason"]) for row in rows} == {("unknown", reason)}
-
-
-def test_measured_runs_match_when_only_the_way_zero_is_written_differs(monkeypatch, tmp_path, capsys, local_tokenizer):
-    before = saved(measured_run(monkeypatch, "Once upon a time"), tmp_path / "before")
-    after = saved(measured_run(monkeypatch, "Once upon a time", temperature=0.0), tmp_path / "after")
-    rows = compare_cli(capsys, before, after)[2]["token_comparison"]["local"]["rows"]
-    assert rows and {row["status"] for row in rows} == {"identical"}
 
 
 @pytest.mark.parametrize("changes", [{"prompt": "Tell a joke"}, {"seed": 7}, {"temperature": .5}])
