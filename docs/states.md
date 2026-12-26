@@ -466,9 +466,12 @@ older, the reason is `outcome_counting_outdated` ("rerun both runs"). Both are
 
 New manifests also declare `answer_scoring_version: 2`; a manifest without the key
 used version 1, which left every unmatched `exact` or `contains` answer at the output
-cap unscored. When the versions differ and the older run has unscored `exact` or `contains` replies that
-[repeat text until the output cap](running.md#response-warnings), the affected
-correctness comparisons are withheld with `answer_scoring_differs`. Timing and
+cap unscored. When the versions differ and the older run has unscored `exact` or
+`contains` replies that [repeat text until the output cap](running.md#response-warnings),
+the affected correctness comparisons are withheld with `answer_scoring_differs`.
+Early reports did not record that warning, so their saved reply text is checked
+instead. If `retention` removed the text, every such reply cut off at the cap counts
+as possibly repeated. Timing and
 delivery still compare, except in `multi_user`, where a wrong answer is also a
 request error.
 

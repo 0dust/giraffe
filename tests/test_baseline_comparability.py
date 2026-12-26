@@ -54,7 +54,13 @@ def test_comparison_requires_both_sides_on_current_outcome_counting(current_vers
 
 @pytest.mark.parametrize("change,named", [
     ({}, True),
+    ({"valid": False}, False),
+    # Early reports lack the warning: the saved text decides, and removed text cannot rule a loop out.
     ({"response_warnings": []}, False),
+    ({"response_warnings": [], "output": "the box is gray. " * 40}, True),
+    ({"response_warnings": [], "output": "<think>" + "the box is gray. " * 40}, False),
+    ({"response_warnings": [], "output": ""}, True),
+    ({"response_warnings": [], "output": "", "output_chars": 0}, False),
     ({"finish_reason": "stop"}, False),
     ({"score": True}, False),
     ({"scorer": "judge"}, False),

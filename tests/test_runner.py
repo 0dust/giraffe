@@ -4821,14 +4821,19 @@ def test_retention_none_keeps_the_score_code(client, monkeypatch):
     assert [r.score_code for r in saved] == ["repeated_text", "truncated"] * 3
 
 
-def saved_by_scoring_version_1(report):
-    """The same replies as saved before loops counted as wrong: no version, code or score for a cut-off reply."""
+def saved_by_scoring_version_1(report, *, warnings=True):
+    """The same replies as saved before loops counted as wrong: no version, code or score for a cut-off reply.
+
+    ``warnings=False``: saved before repeated text was detected at all.
+    """
     old = report.model_copy(deep=True, update={"run_id": "older"})
     del old.manifest["answer_scoring_version"]
     for index, record in enumerate(old.requests):
         if record.score_code is not None:
             old.requests[index] = record.model_copy(update={
                 "score": None, "score_code": None, "score_message": TRUNCATED_ANSWER, "answer_diff": None})
+        if not warnings:
+            old.requests[index].response_warnings = []
     return old
 
 
@@ -4920,6 +4925,34 @@ def test_ordinary_truncation_keeps_an_older_baseline_comparable(client, monkeypa
         target, rows, reasons = compared(current, old)
         assert target["status"] == status, target["summary"]
         assert not reasons and not withheld_rows(rows)
+
+
+@pytest.mark.parametrize("retention,reply,withheld", [
+    ("all", capped(LOOP), True), ("none", capped(LOOP), True),
+    # Without the text, an ordinary cut-off reply cannot be told from a loop.
+    ("all", CUT, False), ("none", CUT, True),
+])
+def test_baselines_saved_before_repetition_warnings(client, monkeypatch, retention, reply, withheld):
+    from giraffe.reporting import _retained
+
+    report = scored_run(client, monkeypatch, every(5, reply), retention=retention)
+    old = _retained(saved_by_scoring_version_1(report, warnings=False))
+    assert all(bool(r.output) == (retention == "all") for r in old.requests)
+    target, rows, reasons = compared(report, old)
+    assert target["status"] == ("inconclusive" if withheld else "pass"), target["summary"]
+    assert bool(reasons) == bool(withheld_rows(rows)) == withheld
+
+
+def test_unfinished_reasoning_in_an_old_baseline_does_not_hide_a_drop(client, monkeypatch):
+    from giraffe.reporting import _retained
+
+    unclosed = capped("<think>" + THINKING) | {"valid": False, "error_code": "reasoning_budget_exhausted"}
+    old = _retained(saved_by_scoring_version_1(
+        scored_run(client, monkeypatch, every(5, unclosed), retention="none"), warnings=False))
+    report = scored_run(client, monkeypatch, every(2, {"output": "wrong"}), retention="none")
+    target, rows, reasons = compared(report, old)
+    assert rows["correctness", "correctness_c1", "correctness_rate"]["status"] == target["status"] == "fail"
+    assert not reasons and not withheld_rows(rows)
 
 
 def test_serving_comparison_does_not_depend_on_answer_scoring(client, monkeypatch):

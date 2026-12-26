@@ -2,7 +2,7 @@
 
 import pytest
 
-from giraffe.fixtures import score_response
+from giraffe.fixtures import _unfinished_loop, score_response
 from giraffe.models import RequestRecord, RequestSpec
 from tests.test_fixtures import record
 
@@ -151,6 +151,7 @@ def test_capped_answer_scores_and_codes(scorer, expected, answer, score, code):
 
 
 ZEROS = "0" * 64 + "1234"
+LINE = "ABCDEFG\n"
 WARRANTY = "The warranty covers parts and labour for twenty four months from the date of delivery to the original buyer."
 
 
@@ -169,11 +170,59 @@ WARRANTY = "The warranty covers parts and labour for twenty four months from the
     ("contains", WARRANTY, (WARRANTY.replace("original buyer", "first purchaser") + " ") * 10 + WARRANTY[:80],
      False, "repeated_text"),
     ("contains", "ha ha end", "Laughing: " + "ha " * 60, False, "repeated_text"),
+    # Longer than the repetition in the expected answer.
+    ("contains", "ha " * 8 + "end", "Laughing: " + "ha " * 60, False, "repeated_text"),
+    # The reply already differs from the expected answer after its first 20 zeros.
+    ("contains", "0" * 20 + "1" + "0" * 100, "Checksum: " + "0" * 64, False, "repeated_text"),
+    # Blank lines after a loop say nothing about how much text it covers.
+    ("contains", "INV-0000000042", "INV-0000000000\n" * 12 + "INV-0000000" + "\n" * 60, False, "repeated_text"),
+    # Padding that continues the repeated line is part of the loop.
+    ("contains", "a\n" * 30 + "END", "Rows:\n" + "a      \n" * 8, None, "truncated"),
+    # Every copy continues a word, so none can start the answer.
+    ("contains", "abcdefgh" * 20 + " end", "x" + "abcdefgh" * 12, False, "repeated_text"),
 ])
 def test_capped_loop_may_be_an_unfinished_repetitive_answer(scorer, expected, answer, score, code):
     spec = _spec(scorer=scorer, expected=expected)
     result = score_response(spec, record(spec, answer, finish_reason="length"))
     assert (result.score, result.score_code) == (score, code)
+
+
+@pytest.mark.parametrize("label", ["Label:\n", "Label:"])
+@pytest.mark.parametrize("line", [LINE, LINE + "\n", "ABCDEFG  \n"])
+@pytest.mark.parametrize("copies", [8, 9, 10])
+@pytest.mark.parametrize("cut", [0, 1, 3])
+def test_whitespace_around_repeated_lines_does_not_decide_an_unfinished_answer(label, line, copies, cut):
+    spec = _spec(scorer="contains", expected=LINE * 10 + "END")
+    answer = label + line * copies
+    result = score_response(spec, record(spec, answer[:len(answer) - cut], finish_reason="length"))
+    assert (result.score, result.score_code) == (None, "truncated")
+
+
+def test_loop_inside_a_shared_prefix_is_wrong_wherever_the_cap_falls():
+    # Seven zeros of the looped phrase also start the expected number.
+    spec, phrase = _spec(scorer="contains", expected="INV-0000000042"), "INV-0000000000\n"
+    for cut in range(len(phrase)):
+        result = score_response(spec, record(spec, phrase * 12 + phrase[:cut], finish_reason="length"))
+        assert (result.score, result.score_code) == (False, "repeated_text"), cut
+
+
+@pytest.mark.parametrize("actual,expected,unfinished", [
+    ("Label: " + "ab cd " * 55 + "ab", "ab cd " * 70_000 + "END", True),
+    ("Label: " + "ab cd " * 4_000 + "ab", "ab cd " * 20 + "END", True),
+    ("0" * 20_000, "0" * 19_000 + "1", False),
+], ids=["long_expected", "long_reply", "joined_digits"])
+def test_unfinished_loop_search_copies_little_text(actual, expected, unfinished):
+    copied = 0
+
+    class Counted(str):
+        def __getitem__(self, key):
+            nonlocal copied
+            part = super().__getitem__(key)
+            copied += len(part)
+            return part
+
+    assert _unfinished_loop(actual, Counted(actual), Counted(expected)) is unfinished
+    assert copied <= 50 * min(len(actual), len(expected))
 
 
 @pytest.mark.parametrize("scorer", ["exact", "contains"])

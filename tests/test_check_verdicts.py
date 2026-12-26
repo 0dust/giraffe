@@ -34,12 +34,12 @@ def test_miss_kinds_name_refusal_early_stop_cap_and_wrong_answer():
     assert miss_kind(record("e", "f", LIST + "blue red")) == "kept going past the expected answer"
 
 
-def scored_context_recall(output, expected="CC17C4"):
+def scored_context_recall(output, expected="CC17C4", **fields):
     spec = RequestSpec(fixture_id="context.long.beginning.v2", scenario="context", check_ids=["context"],
                        messages=[{"role": "user", "content": f"The box label is {expected}. Reply with the box label only."}],
                        scorer="exact", expected=expected)
     return score_response(spec, record("a", spec.fixture_id, output, scenario=spec.scenario,
-                                       check_ids=spec.check_ids, expected=spec.expected))
+                                       check_ids=spec.check_ids, expected=spec.expected, **fields))
 
 
 @pytest.mark.parametrize(("output", "kind"), [
@@ -85,6 +85,15 @@ def test_context_recall_miss_kind(output, kind):
     miss = scored_context_recall(output)
     assert miss.score is False
     assert miss_kind(miss) == kind
+
+
+def test_looping_recall_reply_is_repeated_text_not_a_wrong_value():
+    loop = "The box label is 874B6E. " * 20
+    capped = scored_context_recall(loop, finish_reason="length")
+    assert (capped.score, capped.score_code, capped.recall_diagnostic) == (False, "repeated_text", None)
+    assert miss_kind(capped) == "repeated text until the output cap"
+    # The same text that finished normally keeps its recall diagnosis.
+    assert scored_context_recall(loop).recall_diagnostic == "wrong_value"
 
 
 def test_context_recall_accepts_plain_exact_label():
