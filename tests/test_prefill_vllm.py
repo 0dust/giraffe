@@ -170,7 +170,50 @@ def responses_report_a_cache_hit(change, timings):
 def test_cached_counts_in_responses_must_match_the_metrics(monkeypatch):
     server_wide = rows(run(monkeypatch, add=responses_report_a_cache_hit))
     assert server_wide[1024]["state"] == "measured"
-    assert "vLLM's metrics count 0 cached prompt tokens while its responses report" in server_wide[2048]["reason"]
+    assert server_wide[2048]["reason"] == CONTRADICTED.format("0")
+
+
+CONTRADICTED = "vLLM's metrics count {} cached prompt tokens, which does not match the cached counts in its responses."
+
+
+# Three prompts of 1,000 tokens each. None is a response that omits its cached count.
+@pytest.mark.parametrize(("reported", "cached", "measured"), [
+    ((0, 0, 0), 0, True),
+    ((100, 100, 50), 250, True),
+    ((100, 100, 50), 249, False),
+    ((100, 100, 50), 251, False),
+    ((None, None, None), 0, True),
+    ((None, None, None), 300, True),
+    # vLLM 0.16 to 0.20 omit a cached count of zero.
+    ((100, None, None), 100, True),
+    ((100, None, None), 99, False),
+    ((0, 0, None), 300, True),
+])
+def test_cached_counts_are_bounded_on_both_sides(monkeypatch, reported, cached, measured):
+    row = cached_row(monkeypatch, [1000] * 3, reported, cached)
+    assert (row["state"] == "measured") is measured
+    if not measured:
+        assert row["reason"] == CONTRADICTED.format(f"{cached:,}")
+
+
+@pytest.mark.parametrize(("cached", "measured"), [(1643, True), (1644, False), (1899, False)])
+def test_responses_without_a_cached_count_cannot_explain_more_than_their_prompts(monkeypatch, cached, measured):
+    row = cached_row(monkeypatch, [1054] * 20, [31] * 19 + [None], cached)
+    assert (row["state"] == "measured") is measured
+
+
+@pytest.mark.parametrize(("count", "measured"), [(1000, True), (1001, False)])
+def test_a_cached_count_above_its_own_prompt_is_impossible(monkeypatch, count, measured):
+    row = cached_row(monkeypatch, [1000] * 20, [count] + [0] * 19, count)
+    assert (row["state"] == "measured") is measured
+
+
+def cached_row(monkeypatch, inputs, reported, cached):
+    record = next(r for r in run(monkeypatch).requests if r.scenario == "prefill_cold_1024")
+    records = [record.model_copy(update={"input_tokens": tokens, "cached_prompt_tokens": count})
+               for tokens, count in zip(inputs, reported, strict=True)]
+    reading = {"requests": len(records), "computed_tokens": sum(inputs) - cached, "prefill_seconds": .01}
+    return server_wide_row(reading, records, len(records))
 
 
 def restarted(endpoint, text):

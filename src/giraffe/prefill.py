@@ -381,11 +381,14 @@ def _server_wide_exclusion(reading, records, planned):
     prompt_tokens = sum(record.input_tokens for record in records)
     if computed > prompt_tokens or not cache_matches(PLANNED_CACHE[COLD], computed, prompt_tokens - computed):
         return f"vLLM computed {computed:,} of the {prompt_tokens:,} prompt tokens, so these prompts were not cold."
-    # Responses can omit cached counts. vLLM fills the ones it sends from the value behind its histogram.
-    reported = [record.cached_prompt_tokens for record in records if record.cached_prompt_tokens is not None]
+    # vLLM fills reported cached counts from the value behind its histogram. A response that omits its count
+    # can account for any part of its own prompt.
     cached = prompt_tokens - computed
-    if sum(reported) > cached or (len(reported) == len(records) and sum(reported) != cached):
-        return f"vLLM's metrics count {cached:,} cached prompt tokens while its responses report {sum(reported):,}."
+    bounds = [(0, record.input_tokens) if record.cached_prompt_tokens is None else (record.cached_prompt_tokens,) * 2
+              for record in records]
+    if (any(consistent_prompt_counts(record) is None for record in records)
+            or not sum(low for low, _ in bounds) <= cached <= sum(high for _, high in bounds)):
+        return f"vLLM's metrics count {cached:,} cached prompt tokens, which does not match the cached counts in its responses."
     # Each prefill ends at the first token, so it cannot outlast the client's earliest mark.
     longest = sum(min(mark for mark in (record.first_token_ms, record.first_reasoning_ms, record.first_output_ms,
                                         record.elapsed_ms) if mark is not None) + WINDOW_TOLERANCE_MS for record in records)
