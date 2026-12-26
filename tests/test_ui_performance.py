@@ -268,6 +268,8 @@ def test_desktop_and_narrow_chart_layout_css_and_toolbar_do_not_overlap():
                      if not parents and ".performance-info-popover" in name]
     assert any(":hover" in name and row.get("display") == "block" for name, row in popover_rules)
     assert any(":focus" in name and row.get("display") == "block" for name, row in popover_rules)
+    assert any(name == ".performance-kpi p" and row.get("overflow-wrap") == "anywhere" for name, row, parents in rules
+               if not parents), "A long --checks list must wrap inside its card, not widen the page"
     for selector in (".performance-throughput-layout", ".performance-token-charts"):
         desktop = [row for name, row, parents in rules if not parents and selector in name]
         narrow = [row for name, row, parents in rules if parents and selector in name and any("max-width" in p for p in parents)]

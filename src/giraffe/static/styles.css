@@ -1563,7 +1563,7 @@ main > #report-results { padding-top:20px; }
 .performance-kpis > .performance-kpi:first-child > strong { color:var(--accent); }
 .performance-kpi.unavailable > strong { color:var(--text-3); }
 .performance-kpi .metric-state { font:9px/1.4 var(--mono); color:var(--text-3); margin:0 0 5px; }
-.performance-kpi p { margin:4px 0 0; font-size:10.5px; color:var(--text-3); line-height:1.6; }
+.performance-kpi p { margin:4px 0 0; font-size:10.5px; color:var(--text-3); line-height:1.6; overflow-wrap:anywhere; }
 .performance-kpi .performance-collect { color:var(--text-2); }
 .performance-estimate { display:inline-block; color:var(--accent); font:8px/1.3 var(--mono); letter-spacing:.04em; margin-bottom:6px; }
 .performance-info-wrap { position:relative; flex:0 0 17px; }
@@ -1645,7 +1645,9 @@ main > #report-results { padding-top:20px; }
 @media(max-width:640px) { :root { --app-header-height:calc(49px + env(safe-area-inset-top,0px)); } .app-header-inner { padding-top:calc(10px + env(safe-area-inset-top,0px)); } main > .report-toolbar { position:static; top:auto; gap:6px; } .report-measurement { width:100%; margin-left:0; } .performance-metric-table th,.performance-metric-table td { padding:10px 8px; } .performance-load-cards .performance-kpi { padding:12px 9px; } .performance-load-cards .performance-kpi > strong { font-size:18px; } }
 .performance-chart-tooltip { position:fixed; z-index:65; pointer-events:none; max-width:min(380px,calc(100vw - 24px)); padding:12px 14px; border:1px solid var(--line-strong); border-radius:var(--r); background:var(--surface-2); box-shadow:var(--shadow-lg); color:var(--text); font:11px/1.7 var(--mono); }
 .performance-kpis > .performance-kpi:nth-child(5n+1) .performance-info-popover { left:0; right:auto; }
-@media(max-width:800px) { .performance-kpis > .performance-kpi:nth-child(5n+1) .performance-info-popover { left:auto; right:-4px; } .performance-kpis > .performance-kpi:nth-child(2n+1) .performance-info-popover { left:0; right:auto; } }
+@media(max-width:800px) { .performance-kpis > .performance-kpi:nth-child(5n+1) .performance-info-popover { left:auto; right:-4px; } .performance-kpis > .performance-kpi:nth-child(2n+1) .performance-info-popover,.performance-load-cards > .performance-kpi:first-child .performance-info-popover { left:0; right:auto; } }
+/* Phones: place the popover inside the section, because it is wider than the space on either side of its button. */
+@media(max-width:640px) { .performance-section { position:relative; } .performance-kpi,.performance-info-wrap { position:static; } .performance-info-popover { top:auto; margin-top:8px; } }
 
 .performance-unit { font-size:.58em; font-weight:400; color:var(--text-3); white-space:nowrap; }
 .performance-metric-value > .performance-unit { display:inline; font-family:var(--mono); }
