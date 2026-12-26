@@ -446,28 +446,40 @@ def test_serial_generation_measurement_remedy_does_not_raise_concurrency():
     assert "concurrency of at least 2" not in check.summary
 
 
+SUITE_CAP = ("max_output_tokens (--max-output-tokens, or in the web UI: Launch step > "
+             "Edit advanced configuration > Advanced editor)")
+
+
+def exhaust_reasoning(client, monkeypatch, exhausted=lambda spec: True):
+    original = client.execute
+
+    async def reasoning_only(self, spec, **kwargs):
+        record = await original(self, spec, **kwargs)
+        if not exhausted(spec):
+            return record
+        return record.model_copy(update={"output": "", "reasoning": "still thinking",
+            "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
+            "valid": False, "finish_reason": "length",
+            "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
+
+    monkeypatch.setattr(client, "execute", reasoning_only)
+
+
 @pytest.mark.parametrize("checks,options,field,allowance", [
-    (["serving"], {}, "max_output_tokens (or --max-output-tokens)", 128),
+    (["access", "serving", "correctness", "first_output"], {}, SUITE_CAP, 128),
+    (["serving"], {}, SUITE_CAP, 128),
     (["correctness"], {"correctness": {"max_output_tokens": 16}}, "test_options.correctness.max_output_tokens", 16),
     (["access", "serving", "first_output"], {"serving": {"max_output_tokens": 16},
                                             "first_output": {"max_output_tokens": 8}}, "test_options.serving.max_output_tokens", 16),
     (["access", "serving", "first_output"], {"first_output": {"max_output_tokens": 16}}, "test_options.first_output.max_output_tokens", 16),
-    (["access"], {"serving": {"max_output_tokens": 16}}, "max_output_tokens (or --max-output-tokens)", 128),
+    (["access"], {"serving": {"max_output_tokens": 16}}, SUITE_CAP, 128),
 ])
 def test_builtin_output_budget_remedy_names_effective_configured_allowance(client, monkeypatch, checks, options, field, allowance):
     async def scenario():
-        original = client.execute
-
-        async def reasoning_only(self, spec, **kwargs):
-            record = await original(self, spec, **kwargs)
-            return record.model_copy(update={"output": "", "reasoning": "still thinking",
-                "reasoning_tokens": spec.max_tokens, "completion_tokens": spec.max_tokens,
-                "valid": False, "finish_reason": "length",
-                "error": "reasoning exhausted the output budget before an answer", "error_code": "reasoning_budget_exhausted"})
-
-        monkeypatch.setattr(client, "execute", reasoning_only)
+        exhaust_reasoning(client, monkeypatch)
         report = await runner.run_suite(config(checks=checks, max_output_tokens=128, test_options=options,
                                               concurrency=1, default_concurrency=1))
+        assert {record.requested_max_tokens for record in report.requests} == {allowance}
         for result in report.checks:
             if result.id not in checks:
                 continue
@@ -477,6 +489,108 @@ def test_builtin_output_budget_remedy_names_effective_configured_allowance(clien
             assert "test_options.access.max_output_tokens" not in result.summary
 
     run_virtual(monkeypatch, scenario())
+
+
+def test_explicit_suite_cap_is_sent_unchanged_and_named(client, monkeypatch):
+    async def scenario():
+        exhaust_reasoning(client, monkeypatch)
+        checks = ["access", "serving", "correctness", "first_output"]
+        report = await runner.run_suite(config(checks=checks, max_output_tokens=64))
+        assert {record.requested_max_tokens for record in report.requests} == {64}
+        for check_id in checks:
+            assert f"raise {SUITE_CAP} above 64 " in check(report, check_id).summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("exhausted,options,judged,field,allowance", [
+    ("correctness", {"serving": 100}, "serving", SUITE_CAP, 128),
+    ("correctness", {"serving": 512}, "serving", SUITE_CAP, 128),
+    ("correctness", {"serving": 512, "correctness": 200}, "serving", "test_options.correctness.max_output_tokens", 200),
+    ("json", {"serving": 512}, "serving", SUITE_CAP, 128),
+    ("json", {"serving": 512, "json": 200}, "serving", "test_options.json.max_output_tokens", 200),
+    ("correctness json", {"serving": 512, "correctness": 200}, "serving",
+     "test_options.correctness.max_output_tokens", 200),
+    ("generation", {"serving": 512}, "serving", SUITE_CAP, 128),
+    ("generation", {"serving": 512, "generation": 200}, "serving", "test_options.generation.max_output_tokens", 200),
+    ("generation", {"first_output": 512}, "first_output", SUITE_CAP, 128),
+    ("generation", {"first_output": 512, "generation": 200}, "first_output",
+     "test_options.generation.max_output_tokens", 200),
+])
+def test_shared_check_remedy_names_the_cap_of_the_exhausted_requests(client, monkeypatch, exhausted, options, judged,
+                                                                    field, allowance):
+    async def scenario():
+        exhaust_reasoning(client, monkeypatch, lambda spec: set(exhausted.split()) & set(spec.check_ids))
+        report = await runner.run_suite(config(
+            checks=[judged, *exhausted.split()], max_output_tokens=128,
+            test_options={name: {"max_output_tokens": cap} for name, cap in options.items()}))
+        result = check(report, judged)
+        assert result.status == "inconclusive"
+        assert f"raise {field} above {allowance} " in result.summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def test_each_check_names_its_own_cap_when_every_request_is_exhausted(client, monkeypatch):
+    async def scenario():
+        exhaust_reasoning(client, monkeypatch)
+        report = await runner.run_suite(config(checks=["serving", "correctness"], max_output_tokens=128,
+                                              test_options={"serving": {"max_output_tokens": 100}}))
+        assert "raise test_options.serving.max_output_tokens above 100 " in check(report, "serving").summary
+        assert f"raise {SUITE_CAP} above 128 " in check(report, "correctness").summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("exhausted,answered,field,allowance", [
+    ("generation", "correctness", SUITE_CAP, 128),
+    ("json", "correctness", SUITE_CAP, 128),
+    ("correctness", "generation", "test_options.correctness.max_output_tokens", 16),
+])
+def test_good_answers_that_end_at_their_cap_do_not_choose_the_remedy(client, monkeypatch, exhausted, answered,
+                                                                    field, allowance):
+    async def scenario():
+        exhaust_reasoning(client, monkeypatch, lambda spec: exhausted in spec.check_ids)
+        reply = client.execute
+
+        async def ends_at_cap(self, spec, **kwargs):
+            record = await reply(self, spec, **kwargs)
+            return record.model_copy(update={"finish_reason": "length"}) if answered in spec.check_ids else record
+
+        monkeypatch.setattr(client, "execute", ends_at_cap)
+        report = await runner.run_suite(config(
+            checks=["serving", exhausted, answered], max_output_tokens=128,
+            test_options={"correctness": {"max_output_tokens": 16}}))
+        assert any(record.finish_reason == "length" and record.valid and answered in record.check_ids
+                   for record in report.requests)
+        assert f"raise {field} above {allowance} " in check(report, "serving").summary
+
+    run_virtual(monkeypatch, scenario())
+
+
+def capped_record(source, cap, **workload):
+    return RequestRecord(id=uuid.uuid4().hex, target="service", fixture_id="answer", scenario="correctness",
+                         check_ids=["serving", "correctness"], started_at="now", status="completed",
+                         finish_reason="length", requested_max_tokens=cap,
+                         workload={"request_source": source, **workload})
+
+
+def test_custom_fixture_cap_does_not_replace_the_builtin_cap_in_the_remedy():
+    settings = config(checks=["serving", "correctness"], max_output_tokens=512,
+                      test_options={"serving": {"max_output_tokens": 512}})
+    records = [capped_record("builtin", 128), capped_record("custom_fixtures", 512)]
+    assert f"raise {SUITE_CAP} above 128 " in runner._output_budget_guidance(settings, records, "serving")
+
+
+def test_request_pack_caps_keep_their_own_remedy():
+    cases = [{"fixture_id": f"case-{cap}", "messages": [{"role": "user", "content": "question"}],
+              "scorer": "exact", "expected": "answer", "max_tokens": cap} for cap in (32, 64)]
+    settings = _pack_config(checks=["load", "serving", "correctness"], max_output_tokens=128,
+                            request_pack={"version": 1, "cases": cases})
+    records = [capped_record("request_pack", cap, case_id=f"case-{cap}") for cap in (32, 64)]
+    guidance = runner._output_budget_guidance(settings, records, "serving")
+    assert guidance.startswith("the affected fixtures request 32, 64 tokens below the configured default; "
+                               "increasing max_output_tokens alone will not change those requests.")
 
 
 def test_missing_cap_usage_remedy_does_not_raise_output_budget(client, monkeypatch):

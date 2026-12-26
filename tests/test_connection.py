@@ -12,6 +12,7 @@ from giraffe.models import RunConfig, Target
 from giraffe.preflight import check_target
 from giraffe.web import ConnectionTest, check_connection
 from tests.test_web import browser, config, report, successful_runner
+from tests.virtual_clock import run_virtual
 
 
 def answer(**updates):
@@ -125,12 +126,53 @@ async def test_model_choice_or_manual_entry_never_sends_inference(monkeypatch, r
     assert "private" not in str(result)
 
 
-async def test_discovered_model_survives_an_answerless_test(monkeypatch):
-    # A thinking model can spend the whole 32-token budget on reasoning.
-    reasoning = {"choices": [{"message": {"content": "", "reasoning_content": "Let me think"},
-                              "finish_reason": "length"}]}
+@pytest.mark.parametrize("message,usage", [
+    ({"content": "", "reasoning_content": "private thinking"}, {}),
+    ({"content": "<think>private thinking"}, {}),
+    ({"content": "", "reasoning": "<think>private thinking"}, {}),
+    ({"content": ""}, {"completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 32}}),
+    # xAI counts reasoning tokens outside completion_tokens.
+    ({"content": ""}, {"completion_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 32}}),
+])
+@pytest.mark.parametrize("model,discovered", [(None, False), ("qwen3:0.6b", True), ("qwen3:0.6b", False)])
+def test_reasoning_through_the_whole_test_is_connected(monkeypatch, message, usage, model, discovered):
+    body = {"choices": [{"message": message, "finish_reason": "length"}], "usage": usage}
     requests, _ = endpoint(monkeypatch, lambda request: httpx.Response(200, json={"data": [{"id": "qwen3:0.6b"}]})
-                           if request.method == "GET" else httpx.Response(200, json=reasoning))
+                           if request.method == "GET" else httpx.Response(200, json=body))
+    result = run_virtual(monkeypatch, check_connection(
+        ConnectionTest(url="http://server", model=model, discovered=discovered)))
+    assert result["status"] == "connected" and result["model"] == "qwen3:0.6b"
+    assert result["latency_ms"] >= 0 and "models" not in result
+    assert "still reasoning" in result["message"] and "private" not in str(result)
+    sent = [json.loads(request.content) for request in requests if request.method == "POST"]
+    assert [payload["max_tokens"] for payload in sent] == [32]
+
+
+@pytest.mark.parametrize("message,finish,usage", [
+    ({"content": ""}, "length", {"completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 0}}),
+    ({"content": "", "reasoning_content": "Let me think"}, "stop", {}),
+    ({"content": "<think>\n\n</think>\n\n"}, "length", {}),
+    ({"content": "", "reasoning_content": "<think></think>"}, "length", {}),
+    ({"content": None, "reasoning": "<think>\n"}, "length", {}),
+])
+def test_answerless_test_without_exhausted_reasoning_is_not_connected(monkeypatch, message, finish, usage):
+    body = {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}
+    endpoint(monkeypatch, lambda request: httpx.Response(200, json=body))
+
+    async def scenario():
+        kept = await check_connection(ConnectionTest(url="http://server", model="only-model", discovered=True))
+        assert kept["status"] == "unverified"
+        with pytest.raises(HTTPException) as error:
+            await check_connection(ConnectionTest(url="http://server", model="only-model"))
+        assert error.value.status_code == 422 and "usable answer" in error.value.detail
+
+    run_virtual(monkeypatch, scenario())
+
+
+async def test_discovered_model_survives_an_answerless_test(monkeypatch):
+    body = {"choices": [{"message": {"content": ""}, "finish_reason": "length"}]}
+    requests, _ = endpoint(monkeypatch, lambda request: httpx.Response(200, json={"data": [{"id": "qwen3:0.6b"}]})
+                           if request.method == "GET" else httpx.Response(200, json=body))
     result = await check_connection(ConnectionTest(url="http://server"))
     assert result["status"] == "unverified"
     assert result["model"] == "qwen3:0.6b" and result["models"] == ["qwen3:0.6b"]
@@ -205,7 +247,7 @@ async def test_missing_credentials_send_no_traffic(monkeypatch, model):
     httpx.Response(200, json={"choices": []}),
     httpx.Response(200, json={"choices": [{"message": {"content": ""}, "finish_reason": "stop"}]}),
     httpx.Response(200, json={"choices": [{"message": {"content": "private"}}]}),
-    httpx.Response(200, json={"choices": [{"message": {"reasoning": "private"}, "finish_reason": "length"}]}),
+    httpx.Response(200, json={"choices": [{"message": {"reasoning": "private"}, "finish_reason": "stop"}]}),
     httpx.Response(200, text="private response"),
     httpx.Response(200, content=b"x" * (4 * 1024 * 1024 + 1)),
     httpx.Response(302, headers={"Location": "https://elsewhere.invalid"}),
