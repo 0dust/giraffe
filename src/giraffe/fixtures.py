@@ -101,6 +101,7 @@ def is_context_recall(record: RequestRecord) -> bool:
 
 
 _CONTEXT_SIZES = ("short", "long")
+_CONTEXT_LABEL = re.compile(r"[0-9A-F]{6}")
 
 
 @functools.cache
@@ -118,7 +119,7 @@ def _context_questions() -> tuple[str, str, str, str, str, Mapping[str, str]]:
     labels = value["expected"]
     ids = {f"context.{size}.{position}.v2" for size in _CONTEXT_SIZES for position in rc.CONTEXT_POSITIONS}
     if (not isinstance(labels, dict) or set(labels) != ids
-            or any(not isinstance(label, str) or not re.fullmatch(r"[0-9A-F]{6}", label) for label in labels.values())):
+            or any(not isinstance(label, str) or not _CONTEXT_LABEL.fullmatch(label) for label in labels.values())):
         raise ValueError("context.json must supply a six-character label for each size and position")
     return prefix, fact, filler, suffix, alternate, MappingProxyType(labels)
 
@@ -376,23 +377,35 @@ RECALL_MISS_TEXT: dict[RecallDiagnostic, str] = {
     "wrong_value": "wrong value",
     "wrong_answer": "wrong answer",
 }
-_RECALL_TOKEN = re.compile(r"[0-9a-z]+")
-# Label-shaped: at least as long as a built-in label and with a digit, so "decade" and "4096" are prose.
-_RECALL_LABEL = re.compile(r"(?=[a-f]*[0-9])[0-9a-f]{6,}")
-_RECALL_LONE_CODE = re.compile(r"[\W_]*(?=[a-z]*[0-9])[0-9a-z]+[\W_]*")
+# Characters that sign a number when no letter or digit comes before them.
+_NUMBER_SIGNS = "+-−–—"
+# One whole word, code or number. As in _contains, a sign belongs to a number and separators join digits.
+# A short suffix, as in "CC17C4-1", also belongs to the value.
+_RECALL_VALUE = re.compile(
+    rf"(?:(?<![0-9A-Za-z])[{re.escape(_NUMBER_SIGNS)}](?=[0-9]+(?![0-9A-Za-z])))?"
+    r"[0-9A-Za-z]+(?:(?<=[0-9])(?:[.,][0-9]+)+(?![0-9A-Za-z]))?"
+    r"(?:[-_][0-9A-Za-z]{1,2}(?![0-9A-Za-z]))?")
+_RECALL_LONE_CODE = re.compile(r"[\W_]*(?=[A-Za-z]*[0-9])[0-9A-Za-z]+[\W_]*")
+
+
+def _could_be_context_label(value: str) -> bool:
+    """Whether a built-in label could be this value. Casing separates "DEAFED" from a word such as "decade"."""
+    return bool(_CONTEXT_LABEL.fullmatch(value.upper())) and (value.isupper() or not value.isalpha())
 
 
 def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiagnostic:
     """Describe which labels a missed reply contains, without interpreting the text around them."""
-    answer, label = answer.lower(), expected.lower()
-    if exact_matches(answer, label, workload)[0]:
+    label = expected.lower()
+    if exact_matches(answer.lower(), label, workload)[0]:
         return "different_casing"
-    tokens = _RECALL_TOKEN.findall(answer)
-    # A short suffix, as in "cc17c4-1", makes a different label.
-    extended = re.search(rf"(?<![0-9a-z]){re.escape(label)}[-_][0-9a-z]{{1,2}}(?![0-9a-z])", answer)
-    if extended or any(token != label and _RECALL_LABEL.fullmatch(token) for token in tokens):
-        return "wrong_value"
-    if label in tokens:
+    present = False
+    for match in _RECALL_VALUE.finditer(answer):
+        value = match[0]
+        if value.lower() == label:
+            present = True
+        elif label in value.lower() or any(map(_could_be_context_label, re.findall(r"[0-9A-Za-z]+", value))):
+            return "wrong_value"
+    if present:
         return "extra_text"
     # A reply that is only a code is a value, whatever its length.
     return "wrong_value" if _RECALL_LONE_CODE.fullmatch(answer) else "wrong_answer"
@@ -407,7 +420,7 @@ def _contains(actual: str, expected: str) -> bool:
         # Decimal/group separators join adjacent digits into one numeric token.
         if expected and (expected[0].isdigit() or expected[0] in ".,"):
             left |= bool(start and actual[start - 1].isdigit())
-            left |= bool(start and actual[start - 1] in "+-−–—"
+            left |= bool(start and actual[start - 1] in _NUMBER_SIGNS
                          and (start < 2 or not actual[start - 2].isalnum()))
             left |= bool(start >= 2 and actual[start - 1] in ".," and actual[start - 2].isdigit())
         if expected and (expected[-1].isdigit() or expected[-1] in ".,"):

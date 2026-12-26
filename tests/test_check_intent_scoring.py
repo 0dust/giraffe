@@ -387,7 +387,7 @@ def test_context_recall_diagnosis_is_independent_of_other_packaged_answers(monke
         f"{spec.expected}. **Final answer**: 000000.": "wrong_value",
         f"{spec.expected}. My final answer is\n000000": "wrong_value",
         f"{spec.expected}. No explanation needed.": "extra_text",
-        f"{spec.expected}. This took a DECADE.": "extra_text",
+        f"{spec.expected}. This took a decade.": "extra_text",
         f"{spec.expected}. The label is in paragraph 543.": "extra_text",
         f"{spec.expected}. The label is in paragraph 543318.": "wrong_value",
         "I don't see a label.": "wrong_answer",
@@ -451,7 +451,7 @@ def test_context_recall_scores_refusals_and_caps_before_classifying(reply, finis
 ])
 def test_context_recall_diagnoses_large_multiline_replies(ending, diagnosis):
     spec = _context_request(context_run().config, "long", "beginning")
-    output = f"{spec.expected}.\n" + "This took a DECADE. The label is in paragraph 3.\n" * 4000 + ending
+    output = f"{spec.expected}.\n" + "This took a decade. The label is in paragraph 3.\n" * 4000 + ending
     scored = score_response(spec, record(spec, output))
     assert scored.score is False
     assert scored.recall_diagnostic == diagnosis

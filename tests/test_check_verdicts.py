@@ -1,11 +1,14 @@
 """Per-check verdict wording: blame the right layer, state counts consistently, keep caveats apart."""
+from itertools import permutations
+
 import pytest
 
+from giraffe import fixtures
 from giraffe.check_verdicts import (answer_attribution, answer_remedy, answer_verdict, cancellation_pass,
                                     concurrency_caveat, mechanism_remedy, mechanism_sentence, miss_kind, misses, misses_text,
                                     load_pass, recovery_pass, serving_pass, timing_pass, delivery_phrase, engine_subject,
                                     overlap_evidence, parallel_remedy, remedy_engine, server_engine)
-from giraffe.fixtures import score_response
+from giraffe.fixtures import _contains, score_response
 from giraffe.models import EvaluationEvidence, Limits, RequestRecord, RequestSpec
 from giraffe.summary_model import build_run_summary
 from giraffe.ci_output import _md_lines
@@ -44,7 +47,8 @@ def scored_context_recall(output, expected="CC17C4"):
     ("CC17C4. extra", "format failure: expected label with extra text"),
     ("CC17C4. extra words", "format failure: expected label with extra text"),
     ("CC17C4 additional comments", "format failure: expected label with extra text"),
-    ("CC17C4. This took a DECADE.", "format failure: expected label with extra text"),
+    ("CC17C4. This took a decade.", "format failure: expected label with extra text"),
+    ("CC17C4. This took a Decade.", "format failure: expected label with extra text"),
     ("CC17C4. The label is in paragraph 3.", "format failure: expected label with extra text"),
     ("CC17C4. Thank you.", "format failure: expected label with extra text"),
     ("CC17C4. 3 boxes were stacked.", "format failure: expected label with extra text"),
@@ -70,7 +74,7 @@ def scored_context_recall(output, expected="CC17C4"):
     ("The label is\n874B6E", "wrong value"),
     ("Not K7P4.", "wrong answer"),
     ("Not 000000.", "wrong value"),
-    ("DEAFED", "wrong answer"),
+    ("DEAFED", "wrong value"),
     ("CC17C40", "wrong value"),
     ("874B6E!", "wrong value"),
     ("** 874B6E **!", "wrong value"),
@@ -142,6 +146,11 @@ def test_context_recall_transport_and_refusal_diagnoses(output, finish_reason, k
     "CC17C4. The label is 6 characters.",
     "CC17C4. I read 16384 tokens.",
     "CC17C4-100% certain",
+    "CC17C4. I read 131,072 tokens.",
+    "CC17C4. I read 1000000 tokens.",
+    "1.CC17C4",
+    "-CC17C4",
+    "CC17C4, 3 boxes",
 ])
 def test_context_recall_finds_the_expected_label_in_any_wording(output):
     miss = scored_context_recall(output)
@@ -162,8 +171,13 @@ def test_context_recall_finds_the_expected_label_in_any_wording(output):
     "CC17C4-A",
     "CC17C4-B2",
     "CC17C",
-    # A long number in prose has the shape of a label, so it counts as one.
+    "The label is DEAFED.",
+    "CC17C4 or DEAFED",
+    "CC17C4 or 874b6e",
+    "CC17C4 or 874B6E-1",
+    # Text with the exact shape of a label counts as one, whatever it means in the sentence.
     "CC17C4. I read 131072 tokens.",
+    "CC17C4. This took a DECADE.",
     "42",
 ])
 def test_context_recall_other_labels_are_wrong_values_in_any_wording(output):
@@ -186,6 +200,46 @@ def test_context_recall_without_a_label_is_only_a_wrong_answer(output):
     miss = scored_context_recall(output)
     assert miss.score is False
     assert miss.recall_diagnostic == "wrong_answer"
+
+
+@pytest.mark.parametrize(("template", "whole"), [
+    ("{}. extra", True), ("{}, extra", True), ("- {}", True), ("1. {}", True), ("Label:{}", True), ("Label-{}", True),
+    ("paragraph 3-{}", True), ("({}) extra", True), ("{}% extra", True), ("{}. 9 boxes", True),
+    ("{}.9", False), ("{}.0", False), ("{},000", False), ("0.{}", False), ("1,{}", False), ("{}0", False), ("9{}", False),
+    ("-{}", False), ("+{}", False), ("\u2212{}", False), ("The label is -{}.", False), ("The label is {}.9, I think.", False),
+    ("{}e5", False),
+])
+def test_numeric_recall_labels_use_the_contains_scorer_boundaries(template, whole):
+    output = template.format("543318")
+    miss = scored_context_recall(output, expected="543318")
+    assert miss.score is False
+    assert _contains(output, "543318") is whole
+    assert miss.recall_diagnostic == ("extra_text" if whole else "wrong_value")
+
+
+@pytest.mark.parametrize("expected", ["CC17C4", "F824C2", "543318"])
+@pytest.mark.parametrize("template", ["{}.9", "{},000", "The label is {}.9.", "{}-1"])
+def test_separators_extend_every_label_that_ends_in_a_digit(expected, template):
+    miss = scored_context_recall(template.format(expected), expected=expected)
+    assert miss.recall_diagnostic == "wrong_value"
+
+
+@pytest.mark.parametrize("output", [
+    "The label is 874612.5.", "111111,222222", "543318 or 874612,000", "543318 or -874612", "543318 or 874612-1",
+])
+def test_other_labels_inside_a_longer_number_still_compete(output):
+    assert scored_context_recall(output, expected="543318").recall_diagnostic == "wrong_value"
+
+
+def test_regrouped_numeric_label_is_not_called_a_different_value():
+    assert scored_context_recall("543,318", expected="543318").recall_diagnostic == "wrong_answer"
+
+
+def test_every_packaged_label_competes_with_every_other():
+    labels = [*fixtures._context_questions()[-1].values(), "DEAFED", "000000"]
+    for expected, other in permutations(labels, 2):
+        for output in (f"{expected} or {other}", f"{other}, not {expected}", f"The label is {other}.", other):
+            assert scored_context_recall(output, expected=expected).recall_diagnostic == "wrong_value", output
 
 
 def test_summary_lists_every_distinct_miss_kind_with_its_scope():
