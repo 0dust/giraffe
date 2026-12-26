@@ -450,7 +450,10 @@ def test_cached_reading_is_stale(monkeypatch, headers, cached):
 @pytest.mark.parametrize(("answered", "read", "passes"), [
     ([ids("a")], ids("b"), False), ([ids("a")], ids("a"), True),
     ([ids("sk-worker-1"), ids("sk-worker-2")], {}, False), ([ids("sk-worker-1")], ids("sk-worker-2"), False),
-    ([ids("pool", "a")], ids("pool", "b"), False), ([ids("pool", "a")], ids("pool", "a"), True)])
+    ([ids("pool", "a")], ids("pool", "b"), False), ([ids("pool", "a")], ids("pool", "a"), True),
+    # Two proxies in a row can each add the header: that is one path, not two replicas.
+    ([{"x-backend-id": ["edge", "a"]}], {"x-backend-id": ["edge", "a"]}, True),
+    ([{"x-backend-id": ["edge", "a"]}], {"x-backend-id": ["edge", "b"]}, False)])
 def test_run_compares_the_servers_that_named_themselves(monkeypatch, answered, read, passes):
     from tests import fake_endpoint
     server, head, turns = ollama_server(), fake_endpoint._head, itertools.cycle(answered)

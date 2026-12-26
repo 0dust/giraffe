@@ -57,7 +57,6 @@ _REASONING_TAG_PREFIXES = {tag[:size] for name in _REASONING_TAG_NAMES
 _REASONING_TAG_PREFIX = re.compile("|".join(sorted(_REASONING_TAG_PREFIXES)), re.IGNORECASE)
 _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
-MAX_NAMES_PER_REPLY = 16  # a reply should name one model and server; more only proves a conflict
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
 _SERVER_MESSAGE_SCAN_CHARS = 8192
@@ -1085,9 +1084,7 @@ class LLMClient:
                     termination_reason=record.termination_reason if terminal else None))
 
         def note_name(source, name):
-            names = record._named.setdefault(source, set())
-            if len(names) < MAX_NAMES_PER_REPLY:
-                names.add(name)
+            record._named.setdefault(source, set()).add(name)
 
         def observe_attribution():
             nonlocal lifecycle_attribution
