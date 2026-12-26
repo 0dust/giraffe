@@ -129,6 +129,7 @@ async def test_model_choice_or_manual_entry_never_sends_inference(monkeypatch, r
 @pytest.mark.parametrize("message,usage", [
     ({"content": "", "reasoning_content": "private thinking"}, {}),
     ({"content": "<think>private thinking"}, {}),
+    ({"content": "", "reasoning": "<think>private thinking"}, {}),
     ({"content": ""}, {"completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 32}}),
     # xAI counts reasoning tokens outside completion_tokens.
     ({"content": ""}, {"completion_tokens": 0, "completion_tokens_details": {"reasoning_tokens": 32}}),
@@ -151,6 +152,8 @@ def test_reasoning_through_the_whole_test_is_connected(monkeypatch, message, usa
     ({"content": ""}, "length", {"completion_tokens": 32, "completion_tokens_details": {"reasoning_tokens": 0}}),
     ({"content": "", "reasoning_content": "Let me think"}, "stop", {}),
     ({"content": "<think>\n\n</think>\n\n"}, "length", {}),
+    ({"content": "", "reasoning_content": "<think></think>"}, "length", {}),
+    ({"content": None, "reasoning": "<think>\n"}, "length", {}),
 ])
 def test_answerless_test_without_exhausted_reasoning_is_not_connected(monkeypatch, message, finish, usage):
     body = {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}

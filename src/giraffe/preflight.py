@@ -326,7 +326,7 @@ async def _check_target(target: Target, config: RunConfig, *,
                             "environment variable and header settings.", server_message=server_message)
     # Empty reasoning tags alone do not show that the model generated anything.
     if record.error_code == rc.REASONING_BUDGET_EXHAUSTED and (
-            record.reasoning.strip() or record.reasoning_tokens or _mask_reasoning_tags(record.output).strip()):
+            record.reasoning_tokens or _mask_reasoning_tags(record.reasoning + record.output).strip()):
         return {"status": states.CONNECTION_CONNECTED, "model": target.model, "latency_ms": round(record.elapsed_ms, 1),
                 "message": "The model was still reasoning when the 32-token test ended. Your endpoint is ready for checks."}
     if not record.valid:
