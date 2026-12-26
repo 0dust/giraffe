@@ -17,7 +17,7 @@ from giraffe.workload_versions import WORKLOAD_VERSIONS
 
 NONCE = "0" * 32
 PINNED = {
-    "knee": (2, "609a06158173952d4d85ec247ee83ca7887bec2fec5f0513d24775a77e5aa8cd"),
+    "knee": (3, "f11757ac606205dcc57da74f890e2bbbe160cc3d0d12018e7ffc164180cc71d1"),
     "prefix": (1, "721d473c4755c1ffd6c23b4fd4606805923e034c79b5452f6108b1a6072d025a"),
     "prefill": (2, "f9f81bce5bd72a2ce2bf1a49e69f2a5b8aa3e42408250efa8db3285142fc9a69"),
     "consistency": (1, "e370b46d376d786cb54035d025c6400a8c701f66431d352ba5f1602c98e0856f"),
@@ -204,7 +204,7 @@ def _logprob():
 
 
 def _knee():
-    from giraffe.knee import choose, requests, window_size
+    from giraffe.knee import choose, requests, window_orders, window_size
 
     config = _config(checks=["knee"])
     specs = requests(config, [])
@@ -212,7 +212,7 @@ def _knee():
     while (level := choose(rates, config.knee_cap)[0]) is not None:
         plan.append((level, window_size(config, level, len(specs))))
         rates[level] = min(level, 5)
-    return _requests(specs), plan
+    return [_requests(order) for order in window_orders(specs)], plan
 
 
 BUILDERS = {"knee": _knee, "prefix": _prefix, "prefill": _prefill, "consistency": _consistency, "tools": _tools,

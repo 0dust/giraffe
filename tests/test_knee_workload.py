@@ -40,6 +40,8 @@ def simulate(monkeypatch, config, *, behavior="plateau", capacity=None):
                 type(self).delay = .125
                 start = clock.monotonic()
                 async with workers:
+                    if spec.messages[-1]["content"] == "long":
+                        await asyncio.sleep(.125)
                     record = await super().execute(spec, **kwargs)
                 record.elapsed_ms = (clock.monotonic() - start) * 1000
                 return record
@@ -48,6 +50,8 @@ def simulate(monkeypatch, config, *, behavior="plateau", capacity=None):
             type(self).delay = .125 * max(1, level / 4)
             if behavior == "noisy" and level == 2 and spec.workload["window"] == 2:
                 type(self).delay *= 2
+            if behavior == "borderline" and level == 4 and spec.workload["window"] == 2:
+                type(self).delay *= 1.08
             if behavior == "timeout" and level == 2:
                 type(self).delay = 1
             if behavior == "stop" and level == 2:
@@ -121,6 +125,46 @@ def test_partial_final_service_batch_does_not_move_the_knee(monkeypatch, capacit
         assert point["throughput_rps"] >= .95 * 8 * slots
         if point["concurrency"] == capacity:
             assert point["p95_ms"] == pytest.approx(125)
+
+
+@pytest.mark.parametrize(("ids", "minimum"), [("ab", 5), ("ba", 5), ("ab", 100), ("ba", 100)])
+def test_mixed_queue_cannot_certify_a_later_knee_by_renaming_fixtures(monkeypatch, ids, minimum):
+    cases = [{"fixture_id": fid, "messages": [{"role": "user", "content": text}], "scorer": "none"}
+             for fid, text in zip(ids, ("short", "long"), strict=True)]
+    config = configured(request_source="request_pack", request_pack={"version": 1, "cases": cases},
+                        limits={"min_samples": minimum})
+    report, sent, _, _ = simulate(monkeypatch, config, capacity=2)
+    result = check(report, "knee")
+    orders = [[s.messages[-1]["content"] for s in sent
+               if s.workload["concurrency"] == 2 and s.workload["window"] == w] for w in (1, 2)]
+    assert orders[0] == orders[1][::-1]
+    if minimum == 5:
+        assert result.status == "inconclusive" and result.metrics["knee"] is None
+        assert "differed by more than 10%" in result.metrics["stop_reason"]
+    else:
+        assert result.status == "pass" and result.metrics["knee"] == 2
+        assert result.metrics["points"][1]["p95_ms"] == pytest.approx(250)
+
+
+def test_symmetric_order_can_repeat_the_same_drain_bias(monkeypatch):
+    cases = [{"fixture_id": str(i), "messages": [{"role": "user", "content": text}], "scorer": "none"}
+             for i, text in enumerate(("long", "short", "long"))]
+    config = configured(request_source="request_pack", request_pack={"version": 1, "cases": cases})
+    report, _, _, _ = simulate(monkeypatch, config, capacity=2)
+    result = check(report, "knee")
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert_reasons(result, "knee_not_established", sentence="drain")
+    for point in result.metrics["points"]:
+        first, second = point["windows"]
+        assert point["complete"]
+        assert first["throughput_rps"] == pytest.approx(second["throughput_rps"])
+
+
+def test_each_window_must_support_the_pooled_boundary_even_within_noise_tolerance(monkeypatch):
+    report, _, _, _ = simulate(monkeypatch, configured(), behavior="borderline")
+    result = check(report, "knee")
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert_reasons(result, "knee_not_established", sentence="windows did not establish the same knee")
 
 
 @pytest.mark.parametrize(("level", "width"), [(4, 2), (8, 3), (16, 37), (64, 7), (512, 1)])

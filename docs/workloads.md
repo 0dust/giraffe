@@ -180,7 +180,8 @@ completions without grading answers or calling judges. Repeated prompts can
 benefit from caching.
 
 Giraffe starts at one concurrent request and doubles up to the cap while
-looking for a plateau. At each level it compares two windows. Each contains
+looking for a plateau. At each level it compares two windows. The second
+reverses the fixture order so different requests can finish last. Each contains
 whole cycles of the workload and at least the larger of `limits.min_samples`
 and four requests per worker. Workers replace completed requests. Throughput
 is the number of valid completions divided by the combined time from first
@@ -188,15 +189,23 @@ dispatch through last completion in each window, including drain.
 
 A partially filled final batch can lower measured throughput even when the
 server is stable. Giraffe adds the fewest whole workload cycles needed to
-keep that loss within 5% for any fixed number of equal-speed workers up to
-the requested concurrency. Higher levels can therefore require more requests.
-Variable service times can still affect the estimate.
+keep that loss within 5% for equal-duration requests on any fixed number of
+identical workers up to the requested concurrency. Higher levels can therefore
+require more requests.
 
 A candidate must reach 95% of the highest measured throughput, after a gain
 of at least 25% on a measured doubling. Two higher levels must stay in that
 band and the highest must reach at least 1.5 times the candidate concurrency.
 Giraffe probes gaps near the boundary until it has measured the first qualifying
 integer and its lower neighbour. Every new point can move the boundary.
+
+Both window orders must independently support the same estimate as the
+combined curve. When requests take different amounts of time, even both
+orders can leave slots idle during drain. Giraffe checks whether a lower
+level could reach the 95% band if all slots stayed busy at the observed
+mean request duration. If so, it reports an inconclusive result and keeps
+the measured rates. Increasing `limits.min_samples` can reduce the influence
+of the last few requests.
 
 A pass means the measurements support that estimate. Discovery stays
 inconclusive if the range is too short, throughput stays flat or keeps scaling,

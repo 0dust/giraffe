@@ -2,7 +2,7 @@
 
 from . import reason_codes as rc, states
 from .fixtures import short_fixtures
-from .knee_search import choose
+from .knee_search import choose, instability
 from .models import CHECK_NAMES, CheckResult, RequestSpec
 from .performance import concurrency_series
 from .request_outcome import count_outcomes, request_outcome
@@ -39,6 +39,11 @@ def window_size(config, level, width):
     while any(19 * (-count % k) > count for k in range(level, 1, -1)):
         count += width
     return count
+
+
+def window_orders(specs):
+    # Keep the mix fixed, but change which requests drain last.
+    return specs, reversed(specs)
 
 
 def _window(records):
@@ -93,10 +98,10 @@ async def _measure(run, target, client, specs, level, points):
     offset = len(run.records)
     problem = "No requests were dispatched."
     try:
-        for window in (1, 2):
+        for window, order in enumerate(window_orders(specs), start=1):
             batch = [s.model_copy(update={"workload": {
                 **s.workload, "concurrency": level, "window": window,
-            }}) for s in specs]
+            }}) for s in order]
             remaining = run.remaining(name)
             planned = count if remaining is None else min(count, remaining)
             rows = await run.group(target, client, batch, "knee", planned, level, ["knee"])
@@ -138,6 +143,8 @@ async def execute(run, target, client):
                     break
                 rates[level] = points[-1]["throughput_rps"]
                 level, estimate, reason = choose(rates, config.knee_cap)
+                if estimate is not None and (problem := instability(points, estimate, config.knee_cap)):
+                    estimate, reason = None, problem
                 if level is None:
                     metrics.update(knee=estimate, stop_reason=reason)
                     break
