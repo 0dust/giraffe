@@ -3662,11 +3662,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         primary = [row for row in assessed if row["metric"] not in _CACHE_SPLIT_METRICS]
         compared_points = {row["load_point"]["point_id"] for row in primary if row.get("load_point")}
         for row in (load_tests or {}).get("points", []):
-            measured = row["status"] in {"pass", "fail"} or any(
-                point["id"] in compared_points for side in ("current", "baseline") if (point := row[side]))
-            row["comparison"] = ((states.LOAD_LEVEL_PARTIAL if measured else states.LOAD_LEVEL_EXCLUDED)
-                                 if row.get("unmatched") else
-                                 states.LOAD_LEVEL_COMPARED if measured else states.LOAD_LEVEL_INSUFFICIENT)
+            measured = any(point["id"] in compared_points for side in ("current", "baseline") if (point := row[side]))
+            if row.get("unmatched"):
+                row["comparison"] = states.LOAD_LEVEL_PARTIAL if measured else states.LOAD_LEVEL_EXCLUDED
+            else:
+                row["comparison"] = (states.LOAD_LEVEL_COMPARED if measured or row["status"] in {"pass", "fail"}
+                                     else states.LOAD_LEVEL_INSUFFICIENT)
         covered = {row["check"] for row in primary
                    if row["metric"] in verdict_metrics.get(row["check"], {row["metric"]})}
         if current_access and (current_access.status != "pass"

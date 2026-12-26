@@ -1056,6 +1056,21 @@ def test_level_with_requests_from_one_run_blocks_only_when_the_baseline_sent_the
     assert [row.params['unmatched_levels'] for row in reasons] == ([1] if status == 'inconclusive' else [])
 
 
+@pytest.mark.parametrize('side,change,status', [('current', 'lost', 'fail'), ('baseline', 'gained', 'pass')])
+def test_level_that_failed_before_sending_is_excluded_not_partly_compared(side, change, status):
+    old, current = concurrent_report(), concurrent_report()
+    run = current if side == 'current' else old
+    send_nothing(run, 4)
+    run.checks[0].metrics['points'][1].update(status='fail', reason_code='calibration_failed',
+                                              reason='Input calibration failed.',
+                                              groups=[{'shape': 'short_short', 'status': 'fail'}])
+    target, sentences, _ = compared_levels(current, old)
+    row = target['load_test']['points'][1]
+    assert (target['status'], row['acceptance_change'], row['comparison']) == (status, change, 'excluded')
+    assert sentences == [f'Load levels compared: {SCOPE}1.',
+                         f'Load levels not compared: {SCOPE}4 (No requests were sent in the {side} run).']
+
+
 @pytest.mark.parametrize('dispatched', [None, 0])
 def test_baseline_dispatch_count_that_its_records_contradict_cannot_pass(dispatched):
     old, current = concurrent_report(), concurrent_report()
