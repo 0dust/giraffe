@@ -248,7 +248,7 @@ def with_line(line):
 ])
 def test_a_decode_worker_cannot_hide_behind_a_missing_local_counter(monkeypatch, render):
     for row in rows(run(monkeypatch, add=decode_worker, render=render)).values():
-        assert row["reason"] == UNVERIFIED
+        assert row["reason"].endswith(UNVERIFIED)
 
 
 @pytest.mark.parametrize("line", [
@@ -260,22 +260,74 @@ def test_mentioning_the_source_counter_does_not_require_it(monkeypatch, line):
     assert {row["state"] for row in rows(run(monkeypatch, render=with_line(line))).values()} == {"measured"}
 
 
-# With three prompts per length, 5,000 tokens is inside the second length and 4,500 is between the two.
-@pytest.mark.parametrize("threshold", [4500, 5000])
-def test_a_source_counter_that_disappears_withholds_the_later_length(monkeypatch, threshold):
-    def vanishing(endpoint, text):
-        return text if endpoint.totals["tokens"] < threshold else without_source_counter(endpoint, text)
+def own_reads(monkeypatch, shown, *, background=False):
+    """Show the source counter only in these reads by the check, and in every background scrape if asked."""
+    original, latest, reads = telemetry._parse_vllm_prefill, {}, []
 
-    server_wide = rows(run(monkeypatch, render=vanishing))
-    assert server_wide[1024]["state"] == "measured"
-    assert server_wide[2048]["reason"] == UNVERIFIED
+    def render(endpoint, text):
+        latest.update(shown=text, hidden=without_source_counter(endpoint, text))
+        return latest["shown" if background else "hidden"]
+
+    def parse(body, target, config):
+        reads.append(None)
+        return original(latest["shown" if len(reads) - 1 in shown else "hidden"].encode(), target, config)
+
+    monkeypatch.setattr(telemetry, "_parse_vllm_prefill", parse)
+    return render, reads
 
 
-def test_a_source_counter_that_appears_later_withholds_the_earlier_length(monkeypatch):
-    def appearing(endpoint, text):
-        return text if endpoint.totals["tokens"] >= 5000 else without_source_counter(endpoint, text)
+# The check reads twice per length: before and after its unique prompts.
+@pytest.mark.parametrize(("shown", "reasons", "count"), [
+    ((), [None, None], 4),
+    ((0, 1, 2, 3), [None, None], 4),
+    ((0,), [UNVERIFIED, UNVERIFIED], 2),
+    ((0, 1), [None, UNVERIFIED], 3),
+    ((0, 1, 2), [None, UNVERIFIED], 4),
+    ((2, 3), [UNVERIFIED, None], 4),
+    ((3,), [UNVERIFIED, UNVERIFIED], 4),
+])
+def test_one_sight_of_the_source_counter_makes_every_length_need_it(monkeypatch, shown, reasons, count):
+    render, reads = own_reads(monkeypatch, shown)
+    server_wide = rows(run(monkeypatch, render=render))
+    for row, reason in zip(server_wide.values(), reasons, strict=True):
+        assert row["state"] == ("unavailable" if reason else "measured")
+        assert (row["reason"] or "").endswith(reason or "")
+    # An unverifiable read ends the reads.
+    assert len(reads) == count
 
-    assert {row["reason"] for row in rows(run(monkeypatch, render=appearing)).values()} == {UNVERIFIED}
+
+def test_the_source_counter_in_background_telemetry_counts(monkeypatch):
+    render, reads = own_reads(monkeypatch, (), background=True)
+    report = run(monkeypatch, add=decode_worker, render=render)
+    assert all(row["reason"].endswith(UNVERIFIED) for row in rows(report).values())
+    assert len(reads) == 1
+
+
+def test_an_opening_read_counts_when_its_length_never_finishes(monkeypatch):
+    render, _ = own_reads(monkeypatch, (2,))
+
+    async def scenario():
+        def fail_long_prompts(payload):
+            endpoint.mode = "http_error" if len(payload["messages"][-1]["content"]) > 6000 else "healthy"
+            return 0
+
+        with VLLMEndpoint(response_delay=fail_long_prompts, render=render) as endpoint:
+            return await run_suite(config(endpoint, checks=["prefill"], stop_after_errors=1, prefill={
+                "input_tokens": [1024, 2048], "cold_repeats": 3}))
+
+    report = run_virtual(monkeypatch, scenario(), exporter=True)
+    assert rows(report)[1024]["reason"] == UNVERIFIED
+    assert rows(report)[2048]["reason"] == "The run stopped before this length finished."
+
+
+def test_evidence_after_the_measurement_withholds_a_saved_rate(monkeypatch):
+    render, _ = own_reads(monkeypatch, ())
+    report = run(monkeypatch, render=render)
+    observation = report.observations["targets"][report.checks[0].target]
+    observation["serving_telemetry"]["snapshots"][-1]["samples"].append({"family": "prompt_tokens_by_source"})
+    _, lines = terminal_lines(RunReport.model_validate_json(report.model_dump_json()))
+    assert (0, "Server-wide · 1,024 tokens: Unavailable · Saved prompt processing evidence is inconsistent. "
+               "Rerun the check.") in lines
 
 
 def second_engine(endpoint, text, tokens=0, requests=0, seconds=0):
@@ -472,4 +524,4 @@ assert.ok(!html.includes('40,000 tok/s'));
     {"requests": "3"}, {"computed_tokens": None}, {"prefill_seconds": 10**400}, {"prefill_seconds": float("nan")}, {}])
 def test_unusable_saved_counters_are_unavailable(change):
     reading = {"requests": 3, "computed_tokens": 3000, "prefill_seconds": 1.0} | change if change else {}
-    assert server_wide_row(reading, [], 3)["state"] == "unavailable"
+    assert server_wide_row(reading, [], 3, reports_sources=False)["state"] == "unavailable"
