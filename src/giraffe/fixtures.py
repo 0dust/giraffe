@@ -101,7 +101,7 @@ def is_context_recall(record: RequestRecord) -> bool:
 
 
 _CONTEXT_SIZES = ("short", "long")
-_CONTEXT_LABEL = re.compile(r"[0-9A-F]{6}")
+_CONTEXT_LABEL = r"[0-9A-F]{6}"
 
 
 @functools.cache
@@ -119,7 +119,7 @@ def _context_questions() -> tuple[str, str, str, str, str, Mapping[str, str]]:
     labels = value["expected"]
     ids = {f"context.{size}.{position}.v2" for size in _CONTEXT_SIZES for position in rc.CONTEXT_POSITIONS}
     if (not isinstance(labels, dict) or set(labels) != ids
-            or any(not isinstance(label, str) or not _CONTEXT_LABEL.fullmatch(label) for label in labels.values())):
+            or any(not isinstance(label, str) or not re.fullmatch(_CONTEXT_LABEL, label) for label in labels.values())):
         raise ValueError("context.json must supply a six-character label for each size and position")
     return prefix, fact, filler, suffix, alternate, MappingProxyType(labels)
 
@@ -377,38 +377,49 @@ RECALL_MISS_TEXT: dict[RecallDiagnostic, str] = {
     "wrong_value": "wrong value",
     "wrong_answer": "wrong answer",
 }
-# Characters that sign a number when no letter or digit comes before them.
-_NUMBER_SIGNS = "+-−–—"
-# One whole word, code or number. As in _contains, a sign belongs to a number and separators join digits.
-# A short suffix, as in "CC17C4-1", also belongs to the value.
-_RECALL_VALUE = re.compile(
-    rf"(?:(?<![0-9A-Za-z])[{re.escape(_NUMBER_SIGNS)}](?=[0-9]+(?![0-9A-Za-z])))?"
-    r"[0-9A-Za-z]+(?:(?<=[0-9])(?:[.,][0-9]+)+(?![0-9A-Za-z]))?"
-    r"(?:[-_][0-9A-Za-z]{1,2}(?![0-9A-Za-z]))?")
+_RECALL_TOKEN = re.compile(r"[0-9A-Za-z]+")
+# A built-in label, or one with extra characters, which is a different value just as "CC17C40" is.
+_RECALL_LABEL = re.compile(rf"{_CONTEXT_LABEL}[0-9A-F]*")
 _RECALL_LONE_CODE = re.compile(r"[\W_]*(?=[A-Za-z]*[0-9])[0-9A-Za-z]+[\W_]*")
 
 
-def _could_be_context_label(value: str) -> bool:
-    """Whether a built-in label could be this value. Casing separates "DEAFED" from a word such as "decade"."""
-    return bool(_CONTEXT_LABEL.fullmatch(value.upper())) and (value.isupper() or not value.isalpha())
+def _could_be_context_label(token: str) -> bool:
+    """Whether a token has the shape of a label. Casing separates "DEAFED" from a word such as "decade"."""
+    return bool(_RECALL_LABEL.fullmatch(token.upper())) and (token.isupper() or not token.isalpha())
 
 
 def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiagnostic:
     """Describe which labels a missed reply contains, without interpreting the text around them."""
-    label = expected.lower()
-    if exact_matches(answer.lower(), label, workload)[0]:
+    text, label = answer.lower(), expected.lower()
+    if exact_matches(text, label, workload)[0]:
         return "different_casing"
+    # A short suffix, as in "cc17c4-1", makes a different label.
+    whole = re.compile(rf"(?<![0-9a-z]){re.escape(label)}(?![0-9a-z]|[-_][0-9a-z]{{1,2}}(?![0-9a-z]))")
     present = False
-    for match in _RECALL_VALUE.finditer(answer):
-        value = match[0]
-        if value.lower() == label:
-            present = True
-        elif label in value.lower() or any(map(_could_be_context_label, re.findall(r"[0-9A-Za-z]+", value))):
+    for match in re.finditer(re.escape(label), text):
+        if not whole.match(text, match.start()) or _joins_number(text, *match.span()):
             return "wrong_value"
+        present = True
+    if any(token.lower() != label and _could_be_context_label(token) for token in _RECALL_TOKEN.findall(answer)):
+        return "wrong_value"
     if present:
         return "extra_text"
     # A reply that is only a code is a value, whatever its length.
     return "wrong_value" if _RECALL_LONE_CODE.fullmatch(answer) else "wrong_answer"
+
+
+def _joins_number(text: str, start: int, end: int) -> bool:
+    """Whether a sign, digit or separator next to text[start:end] makes it part of a longer number."""
+    joined = False
+    # Decimal/group separators join adjacent digits into one numeric token.
+    if start < end and (text[start].isdigit() or text[start] in ".,"):
+        joined |= bool(start and text[start - 1].isdigit())
+        joined |= bool(start and text[start - 1] in "+-−–—" and (start < 2 or not text[start - 2].isalnum()))
+        joined |= bool(start >= 2 and text[start - 1] in ".," and text[start - 2].isdigit())
+    if start < end and (text[end - 1].isdigit() or text[end - 1] in ".,"):
+        joined |= bool(end < len(text) and text[end].isdigit())
+        joined |= bool(end + 1 < len(text) and text[end] in ".," and text[end + 1].isdigit())
+    return joined
 
 
 def _contains(actual: str, expected: str) -> bool:
@@ -417,16 +428,7 @@ def _contains(actual: str, expected: str) -> bool:
         end = start + len(expected)
         left = expected and expected[0].isalnum() and start and actual[start - 1].isalnum()
         right = expected and expected[-1].isalnum() and end < len(actual) and actual[end].isalnum()
-        # Decimal/group separators join adjacent digits into one numeric token.
-        if expected and (expected[0].isdigit() or expected[0] in ".,"):
-            left |= bool(start and actual[start - 1].isdigit())
-            left |= bool(start and actual[start - 1] in _NUMBER_SIGNS
-                         and (start < 2 or not actual[start - 2].isalnum()))
-            left |= bool(start >= 2 and actual[start - 1] in ".," and actual[start - 2].isdigit())
-        if expected and (expected[-1].isdigit() or expected[-1] in ".,"):
-            right |= bool(end < len(actual) and actual[end].isdigit())
-            right |= bool(end + 1 < len(actual) and actual[end] in ".," and actual[end + 1].isdigit())
-        if not left and not right:
+        if not left and not right and not _joins_number(actual, start, end):
             return True
         start = actual.find(expected, start + 1)
     return False

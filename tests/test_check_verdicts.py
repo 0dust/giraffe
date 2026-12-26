@@ -1,5 +1,5 @@
 """Per-check verdict wording: blame the right layer, state counts consistently, keep caveats apart."""
-from itertools import permutations
+from itertools import permutations, product
 
 import pytest
 
@@ -147,7 +147,6 @@ def test_context_recall_transport_and_refusal_diagnoses(output, finish_reason, k
     "CC17C4. I read 16384 tokens.",
     "CC17C4-100% certain",
     "CC17C4. I read 131,072 tokens.",
-    "CC17C4. I read 1000000 tokens.",
     "1.CC17C4",
     "-CC17C4",
     "CC17C4, 3 boxes",
@@ -175,8 +174,12 @@ def test_context_recall_finds_the_expected_label_in_any_wording(output):
     "CC17C4 or DEAFED",
     "CC17C4 or 874b6e",
     "CC17C4 or 874B6E-1",
-    # Text with the exact shape of a label counts as one, whatever it means in the sentence.
+    "CC17C4 or 874B6E0",
+    "874B6E0 or CC17C4",
+    "The label is 874B6E0.",
+    # Text with the shape of a label counts as one, whatever it means in the sentence.
     "CC17C4. I read 131072 tokens.",
+    "CC17C4. I read 1000000 tokens.",
     "CC17C4. This took a DECADE.",
     "42",
 ])
@@ -226,9 +229,20 @@ def test_separators_extend_every_label_that_ends_in_a_digit(expected, template):
 
 @pytest.mark.parametrize("output", [
     "The label is 874612.5.", "111111,222222", "543318 or 874612,000", "543318 or -874612", "543318 or 874612-1",
+    "543318 or 6543210", "6543210 or 543318",
 ])
 def test_other_labels_inside_a_longer_number_still_compete(output):
     assert scored_context_recall(output, expected="543318").recall_diagnostic == "wrong_value"
+
+
+def test_recall_diagnosis_agrees_with_the_contains_scorer_around_every_packaged_label():
+    before = ["", " ", "-", "+", "\u2212", "\u2014", "1.", "1,", "0-9,", "x", "9", "3-", "Label-", "Label: ", "- ", "1. "]
+    after = ["", ".", ",", ".9", ",000", ".9e2", ".9kg", "%", "x", "0", ", 3", ". 9", "/2", ":9"]
+    for label, left, right in product(fixtures._context_questions()[-1].values(), before, after):
+        output = f"{left}{label}{right} and more text"
+        whole = _contains(output, label)
+        assert scored_context_recall(output, expected=label).recall_diagnostic == (
+            "extra_text" if whole else "wrong_value"), output
 
 
 def test_regrouped_numeric_label_is_not_called_a_different_value():
