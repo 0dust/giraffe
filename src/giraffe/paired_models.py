@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Coroutine
+from itertools import product
 
 import httpx
 
@@ -42,7 +43,16 @@ def comparison_config(values: dict) -> RunConfig:
     config = ComparisonConfig.model_validate(values | {"checks": ["correctness"]})
     if len(config.targets) != 2:
         raise ValueError(f"compare-models needs exactly two targets, and the configuration has {len(config.targets)}")
+    for target in config.targets:
+        try:
+            _endpoint(target)
+        except httpx.InvalidURL as error:
+            raise ValueError(f"Target {target.name} has an invalid url: {error}") from None
     return config
+
+
+def _endpoint(target: Target) -> httpx.URL:
+    return httpx.URL(completion_url(target.url))
 
 
 def comparison_cases(config: RunConfig) -> list[RequestSpec]:
@@ -61,11 +71,9 @@ def comparison_cases(config: RunConfig) -> list[RequestSpec]:
     return cases
 
 
-def schedule(rounds: int, cases: int) -> Iterator[tuple[int, int, tuple[int, int]]]:
-    """Yield each pair's round, case and target order. The first target alternates by round and by case."""
-    for number in range(rounds):
-        for case in range(cases):
-            yield number, case, (0, 1) if (number + case) % 2 == 0 else (1, 0)
+def pair_order(number: int, case: int) -> tuple[int, int]:
+    """The order of the two targets in one pair. The first alternates by round and by case."""
+    return (0, 1) if (number + case) % 2 == 0 else (1, 0)
 
 
 def comparison_plan(config: RunConfig, rounds: int) -> dict:
@@ -96,7 +104,7 @@ async def compare_models(config: RunConfig, rounds: int,
             stopped = starting_gpu_memory_block(await check_starting_gpu_memory(config))
             if stopped is None:
                 async with _client(run, first) as a, _client(run, second) as b:
-                    stopped = await _send(run, cases, rounds, (a, b), on_round)
+                    stopped = await _send_watched(run, _send(run, cases, rounds, (a, b), on_round))
         except asyncio.CancelledError:
             asyncio.current_task().uncancel()
             stopped, interrupted = "Stopped before every round finished.", True
@@ -112,6 +120,18 @@ def _client(run: _Run, target: Target) -> LLMClient:
     return client
 
 
+async def _send_watched(run: _Run, schedule: Coroutine[None, None, str | None]) -> str | None:
+    """Send the schedule under the run's monitor, which cancels it when a limit is passed during a request."""
+    task = asyncio.create_task(schedule)
+    run.target_tasks = dict.fromkeys((target.name for target in run.config.targets), task)
+    monitor = asyncio.create_task(run.monitor([task]))
+    try:
+        return await task
+    finally:
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
+
+
 async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple[LLMClient, LLMClient],
                 on_round: Callable[[int], None]) -> str | None:
     """Send every pair in order, one request at a time. Return why it ended early, or None."""
@@ -121,17 +141,24 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
     warmup = short_fixtures(run.config)[0].model_copy(update={
         "scenario": WARMUP, "check_ids": ["correctness"], "scorer": "none", "expected": None,
         "expected_provided": False, "max_tokens": WARMUP_MAX_TOKENS})
-    for number, case, order in schedule(rounds, len(cases)):
-        for side in order:
+    for number, case in product(range(rounds), range(len(cases))):
+        for side in pair_order(number, case):
             target = run.config.targets[side]
             for spec in (warmup, cases[case]):
-                record = None
+                record, interrupted = None, False
                 if stop_reason() is None:
-                    record = await run.request(target, clients[side], spec.model_copy(update={
-                        "workload": spec.workload | {"paired_round": number, "paired_case": case}}))
-                # A run limit cancels the request it interrupts, which may be the last one.
-                if record is None or request_outcome(record) == "cancelled":
-                    return (f"Stopped in round {number + 1} of {rounds}, {'before' if record is None else 'during'} "
+                    try:
+                        record = await run.request(target, clients[side], spec.model_copy(update={
+                            "workload": spec.workload | {"paired_round": number, "paired_case": case}}))
+                    except asyncio.CancelledError:
+                        # Without a limit to report, the caller cancelled the run.
+                        if stop_reason() is None:
+                            raise
+                        interrupted = True
+                # The time limit instead ends the request with a cancelled record. Either may hit the last one.
+                interrupted = interrupted or record is not None and request_outcome(record) == "cancelled"
+                if record is None or interrupted:
+                    return (f"Stopped in round {number + 1} of {rounds}, {'during' if interrupted else 'before'} "
                             f"a request to {target.name}: {stop_reason() or 'the request was not completed'}.")
                 if spec is warmup and not _loaded(record):
                     break
@@ -159,13 +186,16 @@ def summarize(config: RunConfig, cases: list[RequestSpec], rounds: int, records:
     reasons += [reason for side, target in zip(SIDES, config.targets, strict=True)
                 if (reason := _never_loaded(config, target, [
                     record for (scenario, owner, *_), record in sent.items() if scenario == WARMUP and owner == side]))]
-    same_model = _same_model(config, records)
-    if same_model:
-        reasons.append(same_model)
-    results = [{"case": spec.fixture_id, **_case_result(sent, rounds, index, blocked=same_model is not None)}
+    a, b = config.targets
+    one_endpoint = a.model != b.model and _endpoint(a) == _endpoint(b)
+    results = [{"case": spec.fixture_id, **_case_result(sent, rounds, index, one_endpoint=one_endpoint)}
                for index, spec in enumerate(cases)]
-    if short := sum(case["complete_pairs"] < MINIMUM_PAIRS for case in results):
-        reasons.append(f"{short} of {len(results)} cases have fewer than {MINIMUM_PAIRS} complete pairs.")
+    short = [case for case in results if case["status"] == "inconclusive"]
+    if any(case["same_model_pairs"] for case in short):
+        reasons.append(f"The server reported the same model for requests naming {a.model!r} and {b.model!r}, so those "
+                       "pairs are left out. It may ignore the requested name.")
+    if short:
+        reasons.append(f"{len(short)} of {len(results)} cases have fewer than {MINIMUM_PAIRS} complete pairs.")
     return {
         "status": "inconclusive" if reasons else "measured", "reasons": reasons, "interrupted": interrupted,
         **_identity(config), "rounds": rounds, "minimum_pairs": MINIMUM_PAIRS, "ratio": RATIO,
@@ -174,14 +204,14 @@ def summarize(config: RunConfig, cases: list[RequestSpec], rounds: int, records:
     }
 
 
-def _case_result(sent: dict, rounds: int, case: int, *, blocked: bool) -> dict:
-    pairs, counted, one_cut, both_cut = [], {side: [] for side in SIDES}, 0, 0
+def _case_result(sent: dict, rounds: int, case: int, *, one_endpoint: bool) -> dict:
+    """Pair one question's replies. ``one_endpoint`` means one server was asked for two different models."""
+    pairs, counted, same_model, one_cut, both_cut = [], {side: [] for side in SIDES}, 0, 0, 0
     measured = {side: [] for side in SIDES}
     outcomes = {side: Counter() for side in SIDES}
-    orders = {number: order for number, index, order in schedule(rounds, case + 1) if index == case}
     for number in range(rounds):
         records = {side: sent.get((MEASURED, side, number, case)) for side in SIDES}
-        pair = {"round": number + 1, "first": SIDES[orders[number][0]], "ratio": None}
+        pair = {"round": number + 1, "first": SIDES[pair_order(number, case)[0]], "ratio": None}
         for side, record in records.items():
             if record is not None:
                 measured[side].append(record)
@@ -195,6 +225,10 @@ def _case_result(sent: dict, rounds: int, case: int, *, blocked: bool) -> dict:
         pairs.append(pair)
         if any(pair[side]["outcome"] != "ok" for side in SIDES):
             continue
+        if one_endpoint and records["a"].observed_model and (
+                records["a"].observed_model == records["b"].observed_model):
+            same_model += 1
+            continue
         if pair["a"]["cut"] != pair["b"]["cut"]:
             # A cut reply's time ends at the output limit, so it isn't comparable with a finished one.
             one_cut += 1
@@ -207,9 +241,9 @@ def _case_result(sent: dict, rounds: int, case: int, *, blocked: bool) -> dict:
     wins = {"a": sum(ratio > 1 for ratio in ratios), "b": sum(ratio < 1 for ratio in ratios),
             "ties": sum(ratio == 1 for ratio in ratios)}
     return {
-        "status": "inconclusive" if blocked or len(ratios) < MINIMUM_PAIRS else "measured",
+        "status": "inconclusive" if len(ratios) < MINIMUM_PAIRS else "measured",
         "complete_pairs": len(ratios), "median_ratio": median(ratios), "wins": wins,
-        "one_reply_cut": one_cut, "both_replies_cut": both_cut,
+        "same_model_pairs": same_model, "one_reply_cut": one_cut, "both_replies_cut": both_cut,
         **{side: _side_result(counted[side], measured[side], outcomes[side]) for side in SIDES}, "pairs": pairs,
     }
 
@@ -241,17 +275,3 @@ def _never_loaded(config: RunConfig, target: Target, warmups: list[RequestRecord
     if remedy := access_remedy(warmups):
         reason += f" {remedy[0].upper()}{remedy[1:]}, then rerun."
     return reason
-
-
-def _same_model(config: RunConfig, records: list[RequestRecord]) -> str | None:
-    """Why the two sides can't be told apart, when one server answers both names with one model."""
-    a, b = config.targets
-    if httpx.URL(completion_url(a.url)) != httpx.URL(completion_url(b.url)) or a.model == b.model:
-        return None
-    observed = [{record.observed_model for record in records
-                 if record.scenario == MEASURED and record.target == target.name and record.observed_model}
-                for target in (a, b)]
-    if len(observed[0]) != 1 or observed[0] != observed[1]:
-        return None
-    return (f"The server at both targets reported {min(observed[0])!r} for requests naming {a.model!r} and {b.model!r}, "
-            "so the ratio may compare one model with itself. It may serve only one model and ignore the name.")

@@ -271,7 +271,9 @@ response. A server set to unload a model after every reply, such as Ollama with
 - **Complete pairs** need a valid reply from both models. A failed request, a
   timeout or a failed warm-up removes only that pair. A pair with one reply cut at
   the output limit is also left out, because its time is to the limit. Pairs with
-  both replies cut stay in and are counted separately.
+  both replies cut stay in and are counted separately. When both targets use one
+  endpoint, a pair is also left out if both replies report the same model, because
+  the server may have ignored the requested name.
 - **Output tokens**, including reasoning, show whether a model was faster because it
   wrote less. Giraffe asks a streaming server to report them. Set
   `stream_options: null` under `request_options` for a server that rejects the field.
@@ -286,11 +288,10 @@ round finished. Otherwise it is `inconclusive` with exit code 2. Ctrl+C reports 
 pairs finished so far with exit code 130. `measured` means there was enough
 evidence, not that one model is better.
 
-Giraffe also reports an inconclusive result when one endpoint answers the measured
-requests for both model names with the same reported model. A server that repeats the requested name in its
-reply can't be detected this way. Rounds repeat the same questions, so a prompt
-cache can make later rounds faster for both models. To see how much your setup
-varies by itself, use the same model for both targets.
+A server that ignores the requested model but repeats its name in the reply can't be
+detected. Rounds repeat the same questions, so a prompt cache can make later rounds
+faster for both models. To see how much your setup varies by itself, use the same
+model for both targets.
 
 Request options, output and time limits, `max_requests`, `max_duration_seconds`,
 `stop_after_errors`, `max_memory_mb` and each target's `starting_gpu_memory` limit

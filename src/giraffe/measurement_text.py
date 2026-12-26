@@ -341,6 +341,8 @@ def paired_model_lines(report: dict) -> list[str]:
             lines.append(f"  Median ratio {case['median_ratio']:.3g} over {_count(case['complete_pairs'], 'complete pair')} "
                          f"({report['minimum_pairs']} needed)")
             lines.append(f"  Faster: A {wins['a']}, B {wins['b']}" + (f", tied {wins['ties']}" if wins["ties"] else ""))
+        if count := case["same_model_pairs"]:
+            lines.append(f"  {_count(count, 'pair')} left out: the server reported the same model for both requests.")
         if count := case["one_reply_cut"]:
             lines.append(f"  {_count(count, 'pair')} left out: only one reply was cut at the output limit.")
         if count := case["both_replies_cut"]:

@@ -183,8 +183,34 @@ def test_a_server_that_ignores_the_model_name_is_inconclusive(compare, url, warm
         {"name": "second", "url": url, "model": "beta"}]},
         reply=lambda model, case, number: {"model": model if warmups_differ and case is None else "only-one"})
     report = result["report"]
-    assert code == 2 and "reported 'only-one' for requests naming 'alpha' and 'beta'" in report["reasons"][0]
-    assert report["cases"][0]["status"] == "inconclusive" and report["cases"][0]["complete_pairs"] == 6
+    assert code == 2 and "reported the same model for requests naming 'alpha' and 'beta'" in report["reasons"][0]
+    assert "'only-one'" in report["warnings"][0]
+    assert report["cases"][0]["status"] == "inconclusive" and report["cases"][0]["same_model_pairs"] == 6
+    assert report["cases"][0]["median_ratio"] is None
+
+
+def test_a_server_that_routes_by_question_is_inconclusive_for_every_question(compare):
+    code, result, _ = compare("--rounds", "6", "--json", cases=("q1", "q2"),
+                              reply=lambda model, case, number: {"model": f"expert-{case}"})
+    assert code == 2 and [case["same_model_pairs"] for case in result["report"]["cases"]] == [6, 6]
+
+
+@pytest.mark.parametrize("rounds, code", [(8, 2), (9, 0)])
+def test_only_pairs_answered_by_one_model_are_left_out(compare, rounds, code):
+    # A server that falls back to alpha for three of beta's requests still compares two models in the others.
+    exit_code, output, _ = compare("--rounds", str(rounds), reply=lambda model, case, number: (
+        {"model": "alpha"} if case and number < 3 else {}))
+    assert exit_code == code
+    assert "3 pairs left out: the server reported the same model for both requests." in output
+    assert f"Median ratio 1.5 over {rounds - 3} complete pairs" in output
+
+
+def test_an_invalid_target_url_is_a_usage_error(compare):
+    code, result, server = compare("--json", config={"targets": [
+        {"name": "first", "url": "http://localhost:9/v1", "model": "alpha"},
+        {"name": "second", "url": "http://localhost:abc/v1", "model": "beta"}]})
+    assert code == 4 and not server.sent
+    assert result["errors"][0]["message"] == "Target second has an invalid url: Invalid port: 'abc'"
 
 
 def test_a_drifting_server_favors_neither_model(compare):
@@ -240,23 +266,24 @@ def test_the_starting_gpu_memory_limit_blocks_every_request(compare):
         "Target second: GPU 0 used 512 MiB before the run, above the 100 MiB limit.")
 
 
-def test_the_memory_limit_ends_the_run(compare, monkeypatch):
-    rss = iter(range(0, 10**12, 10 * 1024**2))
-    monkeypatch.setattr(resources, "current_rss_bytes", lambda: next(rss))
-    monkeypatch.setattr(resources.PhaseSampler, "_poll", lambda self: None)
-
-    samplers = []
-    enter = resources.PhaseSampler.__enter__
-    monkeypatch.setattr(resources.PhaseSampler, "__enter__", lambda self: samplers.append(self) or enter(self))
+def test_the_memory_limit_interrupts_the_active_request(compare, monkeypatch):
+    rss, samplers = [0], []
+    monkeypatch.setattr(resources, "current_rss_bytes", lambda: rss[0])
+    monkeypatch.setattr(resources.PhaseSampler, "_poll", lambda self: samplers.append(self))
 
     def reply(model, case, number):
-        if case and number == 3:
-            samplers[0].sample()
-        return {}
+        if (model, case, number) != ("beta", "q1", 6):
+            return {}
+        rss[0] = 20 * 1024**2
+        samplers[0].sample()
+        return {"seconds": 60}
 
-    code, result, server = compare("--rounds", "50", "--json", config={"max_memory_mb": 15}, reply=reply)
-    assert code == 2 and "memory limit reached: RAM grew by 20 MiB" in result["report"]["reasons"][0]
-    assert len(server.measured) < 12
+    code, result, server = compare("--rounds", "7", "--json", config={"max_memory_mb": 15}, reply=reply)
+    report = result["report"]
+    assert len(server.sent) == 28 and report["cases"][0]["b"]["outcomes"] == {"ok": 6, "cancelled": 1}
+    assert code == 2 and not report["interrupted"] and report["cases"][0]["complete_pairs"] == 6
+    assert report["reasons"] == ["Stopped in round 7 of 7, during a request to second: memory limit reached: "
+                                 "RAM grew by 20 MiB, over the 15 MiB limit."]
 
 
 def test_judge_scored_questions_need_no_judge_and_stay_unscored(compare):
