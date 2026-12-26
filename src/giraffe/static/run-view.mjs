@@ -393,7 +393,7 @@ export const toolCallsText=calls=>(calls || []).map(call=>`${call?.function?.nam
 export const serverRejected=record=>record?.error_code==='server_rejected';
 const errorWithServerMessage=record=>[record.error,record.server_message&&`Server message: ${record.server_message}`].filter(Boolean).join(' · ');
 // The editor's message-type names (form-config MESSAGE_TYPE_LABELS); this module cannot import it.
-export const INPUT_MESSAGE_LABELS={system:'System',user:'User',assistant:'Assistant',assistant_tool_call:'Assistant tool call',tool:'Tool result'};
+export const INPUT_MESSAGE_LABELS={system:'System',developer:'Developer',user:'User',assistant:'Assistant',assistant_tool_call:'Assistant tool call',tool:'Tool result'};
 function renderInputMessage(message) {
   const calls=Array.isArray(message?.tool_calls)?message.tool_calls:[];
   const type=message?.role==='assistant'&&calls.length?'assistant_tool_call':message?.role;

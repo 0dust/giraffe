@@ -16,7 +16,7 @@ from typing import Any
 from .models import RequestPackCase, RequestPackMessage
 
 OPENING_CHARS = 60
-ROLE_LABELS = {"system": "System", "user": "User", "assistant": "Assistant", "tool": "Tool result"}
+ROLE_LABELS = {"system": "System", "developer": "Developer", "user": "User", "assistant": "Assistant", "tool": "Tool result"}
 
 
 def _js_number(value: float) -> str:

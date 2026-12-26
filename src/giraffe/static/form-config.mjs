@@ -490,7 +490,7 @@ export function configureSessions(source, values, defaults, {allowInvalid=false}
 
 // Saved-question messages: types, sizes and stack details. The size formula matches
 // giraffe.question_stack (Python): code points of content plus compact JSON of tool calls.
-export const MESSAGE_TYPE_LABELS = {system:'System', user:'User', assistant:'Assistant', assistant_tool_call:'Assistant tool call', tool:'Tool result'};
+export const MESSAGE_TYPE_LABELS = {system:'System', developer:'Developer', user:'User', assistant:'Assistant', assistant_tool_call:'Assistant tool call', tool:'Tool result'};
 export const EDITOR_ORIGIN = Symbol('editor origin');
 const STACK_OPENING = 60;
 const codePoints = value => Array.from(value).length;
@@ -578,7 +578,7 @@ export function messagesFromValues(previous, values, {strict = true, keepOrigins
         const source = callAt == null ? undefined : origin?.tool_calls?.[callAt];
         const raw = fieldValue(values, `${name}_arguments`);
         const args = source && sameText(raw, source.function?.arguments) ? source.function.arguments : raw;
-        if (strict && args === raw) {
+        if (strict && args === raw && raw) {
           try { JSON.parse(raw); }
           catch { throw new Error(`Message [${index}]: inputs for tool call ${fieldValue(values, `${name}_id`) || call + 1} must be valid JSON. Use {} for no inputs.`); }
         }

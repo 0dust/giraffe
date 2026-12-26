@@ -400,7 +400,20 @@ Invalid stacks are refused before any request is sent, naming the message index:
 a tool result must answer a call from the assistant message directly before it
 (only tool results in between), every call needs exactly one result, call IDs are
 unique within an assistant message (a later turn may reuse an answered ID), and
-arguments must be JSON text. The credential check covers request
+arguments must be JSON text or empty. One message can hold up to 128 calls.
+
+Messages captured from an API can be pasted as they are:
+
+- Fields without meaning are dropped: `refusal`, `audio`, `function_call` and
+  `annotations` when null or `[]`, a null `name`, an empty `tool_calls`, the `index` of
+  a tool call, and a null `description`, `strict` or `parameters` of an offered tool.
+- Anything that can change the prompt is kept and sent: a message `name`, the
+  `developer` role, and empty tool-call `arguments`.
+- Content written as one text part (`[{"type": "text", "text": "..."}]`) becomes that
+  text. Several parts are refused, because servers join them differently. Combine them
+  into one text. Images and other parts are refused.
+
+Tool-check fixtures accept only plain system, user and assistant text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.
 
 Scoring applies to the final answer. A reply that makes tool calls, with or without

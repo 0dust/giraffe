@@ -282,3 +282,36 @@ const html=detail(report([check('correctness','fail',{summary})],{overall:'fail'
 assert(html.includes('<p class="finding-check-reason">One request at a time: request-pack answers failed. 3 errors, not counted as wrong answers.</p>'),'error count on the visible card line');
 assert(html.includes('<details><summary>Details</summary><p>See concurrent requests for the second pass.</p></details>'));
 """)
+
+
+def test_captured_shapes_read_the_same_in_the_editor_and_the_cli():
+    from giraffe.models import RequestPackCase
+    from giraffe.question_stack import stack_text
+    from tests.test_question_tools import CAPTURED, case
+
+    cases = [RequestPackCase.model_validate(case(captured, fixture_id=f"shape-{index}"))
+             for index, (captured, _) in enumerate(CAPTURED.values())]
+    expected = [stack_text(item).splitlines()[1:-1] for item in cases]
+    assert any("Developer · " in line for lines in expected for line in lines)
+    items = [item.model_dump(mode="json", by_alias=True) for item in cases]
+    browser_logic("const items=" + json.dumps(items) + ",expected=" + json.dumps(expected) + ";" + r"""
+items.forEach((item,index)=>{
+  const rows=stackDetails(item).messages.map((row,at)=>stackRowText(row,item.messages[at]));
+  assert.deepEqual(rows,expected[index]);
+});
+""")
+
+
+def test_editor_keeps_empty_tool_call_inputs_and_developer_messages():
+    browser_logic(r"""
+const calls=[{id:'c',type:'function',function:{name:'n',arguments:''}}];
+const previous={fixture_id:'a',scorer:'none',messages:[{role:'developer',content:'Be brief.'},{role:'assistant',content:null,tool_calls:calls},{role:'tool',content:'r',tool_call_id:'c'}]};
+const values=new Map(Object.entries({message_count:'3',message_0_origin:'0',message_0_role:'developer',message_0_content:'Be brief.',
+  message_1_origin:'1',message_1_role:'assistant_tool_call',message_1_content:'',message_1_call_count:'1',message_1_call_0_origin:'0',
+  message_1_call_0_id:'c',message_1_call_0_name:'n',message_1_call_0_arguments:'',
+  message_2_origin:'2',message_2_role:'tool',message_2_content:'r',message_2_tool_call_id:'c'}));
+assert.deepEqual(messagesFromValues(previous,values),previous.messages);
+assert.equal(MESSAGE_TYPE_LABELS.developer,'Developer');
+values.set('message_1_call_0_arguments',' ');
+assert.throws(()=>messagesFromValues(previous,values),/must be valid JSON/);
+""")

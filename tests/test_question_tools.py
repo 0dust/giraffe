@@ -752,3 +752,140 @@ def test_every_pack_verdict_puts_the_error_count_second_and_old_packs_have_none(
         assert "error" not in plain and pack_verdict_text({**pack, "errors": 0}, outcome) == plain
         counted = pack_verdict_text({**pack, "errors": 2}, outcome)
         assert counted.split(". ", 1)[1].startswith("2 errors, not counted as wrong answers.")
+
+
+# --- Captured message shapes -------------------------------------------------------------------
+
+def user(**updates):
+    return {"role": "user", "content": "Hi", **updates}
+
+
+def answered(**updates):
+    """A tool call with the given extra fields, and its result."""
+    return [{"role": "assistant", "tool_calls": [{**call(), **updates}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "r"}]
+
+
+PLAIN_ANSWERED = answered()
+EMPTY_ARGUMENTS = [{"role": "assistant", "tool_calls": [call(arguments="")]}, PLAIN_ANSWERED[1]]
+# (captured messages, the messages that are stored and sent). The UI test reuses these.
+CAPTURED = {
+    "null response fields": ([user(refusal=None, audio=None, function_call=None, annotations=None)], [user()]),
+    "empty response fields": ([user(refusal=[], audio=[], function_call=[], annotations=[])], [user()]),
+    "null name": ([user(name=None)], [user()]),
+    "empty tool_calls": ([{"role": "assistant", "content": "Hi", "tool_calls": []}], [{"role": "assistant", "content": "Hi"}]),
+    "call index": (answered(index=0), PLAIN_ANSWERED),
+    "one text part": ([user(content=[{"type": "text", "text": "Hi"}])], [user()]),
+    "text part in a result": ([PLAIN_ANSWERED[0], {**PLAIN_ANSWERED[1], "content": [{"type": "text", "text": "r"}]}],
+                              PLAIN_ANSWERED),
+    "name": ([user(name="Ana María")], [user(name="Ana María")]),
+    "tool result name": ([PLAIN_ANSWERED[0], {**PLAIN_ANSWERED[1], "name": "get_order"}],) * 2,
+    "developer": ([{"role": "developer", "content": "Be brief."}, user()],) * 2,
+    "empty arguments": (EMPTY_ARGUMENTS, EMPTY_ARGUMENTS),
+}
+TEXT = {"type": "text", "text": "Hi"}
+
+
+@pytest.mark.parametrize("captured,sent", CAPTURED.values(), ids=CAPTURED)
+def test_captured_messages_load_and_are_sent_without_meaningless_fields(monkeypatch, captured, sent):
+    before = json.dumps(captured)
+    config = pack_config([case(captured)])
+    _, calls, _ = execute(monkeypatch, tool_call_reply, config=config)
+    assert calls[0]["messages"] == sent
+    assert json.dumps(captured) == before, "The input is not changed"
+    from giraffe.request_pack import pack_identity
+    assert pack_identity(config)["sha256"] == pack_identity(pack_config([case(sent)]))["sha256"]
+
+
+@pytest.mark.parametrize("messages,reason", [
+    *(([user(**{key: value})], f"message {key} has a value Giraffe cannot replay") for key, value in {
+        "refusal": "No.", "audio": {"id": "a"}, "function_call": {"name": "f", "arguments": "{}"},
+        "annotations": [{"type": "url_citation"}]}.items()),
+    ([user(name="")], "message name must be printable text"),
+    ([user(name="  ")], "message name must be printable text"),
+    ([user(name="a\nb")], "message name must be printable text"),
+    ([user(content=[TEXT, TEXT])], "servers join content parts differently; combine them into one text"),
+    ([user(content=[{"type": "image_url", "image_url": {"url": "x"}}])], "content parts must be text"),
+    ([user(content=[TEXT, {"type": "image_url", "image_url": {"url": "x"}}])], "content parts must be text"),
+    ([user(content=[])], "content parts must be text"),
+    ([user(content=[{**TEXT, "cache_control": {"type": "ephemeral"}}])], "a text content part must be exactly"),
+    ([user(content=[{"type": "text", "text": None}])], "a text content part must be exactly"),
+    ([user(content=[{"type": "text", "text": " "}])], "message content must contain text"),
+    ([user(unknown=None)], "Extra inputs are not permitted"),
+    ([{"role": "assistant", "content": None, "tool_calls": []}], "message content must contain text"),
+    (answered(index="0"), "each tool call needs exactly id, type and function"),
+    (answered(index=True), "each tool call needs exactly id, type and function"),
+    ([{"role": "assistant", "tool_calls": [call(arguments=" ")]}, PLAIN_ANSWERED[1]], "arguments must be a JSON text string"),
+    ([{"role": "assistant", "tool_calls": [call(arguments=None)]}, PLAIN_ANSWERED[1]], "arguments must be a JSON text string"),
+])
+def test_ambiguous_captured_messages_are_refused_with_a_reason(messages, reason):
+    assert reason in refused(messages)
+
+
+def test_null_fields_of_an_offered_tool_are_dropped_and_other_values_are_checked():
+    nulls = [{"type": "function", "function": {"name": "f", "description": None, "strict": None, "parameters": None}}]
+    assert RequestPackCase.model_validate(case(tools=nulls)).tools == [{"type": "function", "function": {"name": "f"}}]
+    kept = [{"type": "function", "function": {"name": "f", "description": "", "strict": False, "parameters": {}}}]
+    assert RequestPackCase.model_validate(case(tools=kept)).tools == kept
+    assert "unsupported tool function definition fields" in refused(
+        VALID, tools=[{"type": "function", "function": {"name": "f", "other": None}}])
+    assert "tool function names" in refused(VALID, tools=[{"type": "function", "function": {"name": None}}])
+
+
+def test_a_saved_turn_holds_128_calls_and_tool_checks_keep_16():
+    from giraffe import caps
+
+    def turn(count):
+        return [{"role": "assistant", "tool_calls": [call(f"c{n}") for n in range(count)]},
+                *({"role": "tool", "tool_call_id": f"c{n}", "content": "r"} for n in range(count))]
+
+    assert len(RequestPackCase.model_validate(case(turn(128))).messages) == 129
+    assert "message [0]: tool_calls must list 1 to 128 calls" in refused(turn(129))
+    assert caps.MAX_TOOL_CALLS == 16
+
+
+@pytest.mark.parametrize("message", [
+    PLAIN_ANSWERED[0], PLAIN_ANSWERED[1], user(tool_calls=None), user(name="Ana"), user(refusal=None),
+    user(content=[TEXT]), {"role": "developer", "content": "Be brief."},
+])
+@pytest.mark.parametrize("kind", ["fixture", "conversation"])
+def test_tool_check_fixtures_keep_plain_messages(kind, message):
+    from giraffe.models import ToolConversationFixture, ToolFixture
+
+    tool = {"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}
+    if kind == "fixture":
+        model, base = ToolFixture, {"fixture_id": "f", "tools": [tool], "expected_calls": [{"name": "f"}]}
+    else:
+        model, base = ToolConversationFixture, {
+            "fixture_id": "f", "tools": [tool], "final_content": [{"mode": "contains", "value": "{{observation_id}}"}],
+            "steps": [{"expected_calls": [{"name": "f", "arguments": {}, "result": {"id": "{{observation_id}}"}}]}]}
+    assert model.model_validate({**base, "messages": [user()]}).messages[0].model_dump() == user()
+    with pytest.raises(ValidationError) as error:
+        model.model_validate({**base, "messages": [user(), message]})
+    uses_tools = message["role"] == "tool" or "tool_calls" in message
+    assert not uses_tools or "tool check messages cannot contain tool calls or tool results" in str(error.value)
+
+
+def test_plan_estimates_count_offered_tools_and_tool_calls(monkeypatch):
+    from giraffe import latency, planning
+    from giraffe.latency import input_bucket
+    from giraffe.load_test import saved_shape_warnings
+
+    big_call = [{"role": "assistant", "tool_calls": [call(arguments=json.dumps({"text": "x" * 8192}))]}, PLAIN_ANSWERED[1]]
+    big_tools = [{"type": "function", "function": {"name": "f", "description": "x" * 8192}}]
+    load = {"workloads": {"combinations": {"selected": ["long_long"]}}}
+
+    def buckets(question):
+        seen = set()
+        monkeypatch.setattr(latency, "comparable_latency",
+                            lambda *args, **query: seen.add(query["input_bucket"]))
+        planning.request_plan(pack_config([question]), observations={"local": [{"cohort": "one"}]})
+        return seen
+
+    small = case([user()])
+    small.pop("tools")
+    assert input_bucket(9000) not in buckets(small)
+    assert saved_shape_warnings(pack_config([small], checks=["load"], load_test=load))
+    for question in (case(big_call), {**small, "tools": big_tools}):
+        assert input_bucket(9000) in buckets(question)
+        assert saved_shape_warnings(pack_config([question], checks=["load"], load_test=load)) == []
