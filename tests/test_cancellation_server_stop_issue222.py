@@ -747,7 +747,8 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
                            sentence="uncancelled Ollama reference exhausted its output budget")
             assert result.metrics["mechanism_cause"] == "reasoning_budget"
             setting = ("test_options.cancellation.max_output_tokens" if override
-                       else "max_output_tokens (or --max-output-tokens)")
+                       else "max_output_tokens (--max-output-tokens, or in the web UI: Launch step > "
+                            "Edit advanced configuration > Advanced editor)")
             assert f"To conclude, raise {setting} above {reference_cap} " in result.summary
             assert "follow-up output budget" not in result.summary
             assert "inspect runtime evidence" not in result.summary

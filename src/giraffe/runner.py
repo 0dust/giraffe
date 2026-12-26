@@ -1835,6 +1835,14 @@ def _output_budget_guidance(config, records, check_id):
                       if name in config.checks and config.test_options.get(name) is not None
                       and config.test_options[name].max_output_tokens is not None), check_id)
         value = config.effective_initial()["max_output_tokens"]
+        # They also count requests sent by the checks below, which use that check's own cap.
+        # config already carries this check's cap, so read the sender's cap from its requests.
+        own_checks = ("correctness", "json", "generation")
+        own = [r for r in capped if r.workload.get("request_source") != "custom_fixtures"]
+        if own and all(r.workload.get("request_source") != "request_pack"
+                       and any(name in r.check_ids for name in own_checks) for r in capped):
+            owner = next(name for name in own_checks if any(name in r.check_ids for r in own))
+            value = max(r.requested_max_tokens for r in own if owner in r.check_ids)
     options = config.test_options.get(owner)
     field = f"test_options.{owner}.max_output_tokens" if options and options.max_output_tokens is not None else "max_output_tokens"
     if check_id == "sessions":
@@ -1858,7 +1866,8 @@ def _output_budget_guidance(config, records, check_id):
         caps = ", ".join(str(value) for value in sorted({r.requested_max_tokens for r in capped}))
         return (f"the affected fixtures request {caps} tokens below the configured default; increasing {field} alone will not "
                 "change those requests. Configure the model to return the final fixture answer without extra reasoning within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
-    setting = field + (" (or --max-output-tokens)" if field == "max_output_tokens" else "")
+    setting = field + (" (--max-output-tokens, or in the web UI: Launch step > Edit advanced configuration > "
+                       "Advanced editor)" if field == "max_output_tokens" else "")
     return (f"raise {setting} above {value} for requests using that output cap, "
             "or configure the model to produce the final answer within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
 

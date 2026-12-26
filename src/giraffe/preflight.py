@@ -324,6 +324,9 @@ async def _check_target(target: Target, config: RunConfig, *,
     if record.http_status in {401, 403}:
         raise PreflightError("Server denied access. Check your authentication: the API key, "
                             "environment variable and header settings.", server_message=server_message)
+    if record.error_code == rc.REASONING_BUDGET_EXHAUSTED:
+        return {"status": states.CONNECTION_CONNECTED, "model": target.model, "latency_ms": round(record.elapsed_ms, 1),
+                "message": "The model was still reasoning when the 32-token test ended. Your endpoint is ready for checks."}
     if not record.valid:
         if record.http_status in {400, 404, 422} and record.workload.get("model_not_served"):
             discovery = ModelDiscovery(url=target.url, api_key_env=target.api_key_env,
@@ -378,6 +381,6 @@ async def _check_target(target: Target, config: RunConfig, *,
                        "32-token test. Check the model's settings or continue with its name.")
         raise PreflightError(message, blocking=blocking, server_message=server_message,
                              no_answer=record.http_status is not None and 200 <= record.http_status < 300
-                             and record.error_code in {rc.REASONING_BUDGET_EXHAUSTED, rc.NO_ANSWER_OUTPUT})
+                             and record.error_code == rc.NO_ANSWER_OUTPUT)
     return {"status": states.CONNECTION_CONNECTED, "model": target.model, "latency_ms": round(record.elapsed_ms, 1),
             "message": "The model returned an answer. Your endpoint is ready for checks."}

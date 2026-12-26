@@ -70,7 +70,8 @@ An unavailable performance value states why and what to change.
 
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their
 output allowance. For a reasoning model that exhausts its budget before answering,
-raise it with `--max-output-tokens 2048` or YAML `max_output_tokens: 2048`.
+raise it with `--max-output-tokens 2048` or YAML `max_output_tokens: 2048`. In the web UI,
+set `max_output_tokens` under **Launch** > **Edit advanced configuration** > **Advanced editor**.
 Unmatched exact-answer text cut at the token cap remains unscored because the final
 answer may be unfinished, including when reasoning has no tags. A completed mismatch
 still fails; a complete matching exact answer can still be scored at the cap.
@@ -283,7 +284,8 @@ automatically. Otherwise, choose or enter a model. With a starting GPU memory
 limit, **Connect** lists models and defers inference until the run. Without a
 limit, an explicitly entered model skips discovery. The connection test can
 then send one short completion with a 32-token cap and a 15-second total timeout
-to check for a usable response. **Connect** creates no run report. Editing the
+to check for a usable response. A model that is still reasoning when it reaches
+the cap counts as connected. **Connect** creates no run report. Editing the
 endpoint, model or authentication clears the result. A manually specified model
 can be used without a successful connection test.
 
