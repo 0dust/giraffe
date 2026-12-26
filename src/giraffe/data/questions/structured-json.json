@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "json.record.v2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Convert this box record to JSON.\nlabel: J6Q2\ncount: 3\nready: true\nOutput only the JSON object, with no explanation or markdown."
+        }
+      ],
+      "scorer": "json",
+      "expected": {
+        "label": "J6Q2",
+        "count": 3,
+        "ready": true
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "label": {
+            "type": "string",
+            "enum": [
+              "J6Q2"
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "enum": [
+              3
+            ]
+          },
+          "ready": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "label",
+          "count",
+          "ready"
+        ],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

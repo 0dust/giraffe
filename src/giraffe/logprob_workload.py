@@ -103,15 +103,13 @@ def corpus_width(settings):
 
 def logprob_fixtures(config, fixtures):
     """Non-repetitive copy passage (>= 64 tokens) so token comparisons cover many positions."""
-    from giraffe.workloads import COPY_PASSAGES, consistency_output_cap, label_context, spec
-    answer = COPY_PASSAGES[0]
+    from giraffe.workloads import consistency_output_cap, consistency_text, spec
+
     result = {}
     for shape in ('short', 'long'):
-        context = ''
-        if shape == 'long':
-            context = label_context(max(64, (config.context_limit - 256) * 2)) + '\nThe background above is context only.\n'
+        prompt, answer = consistency_text(shape, 0, config.context_limit)
         base = fixtures[shape][0]
-        result[shape] = spec(context + f'Copy the following text exactly, with no extra text:\n{answer}',
+        result[shape] = spec(prompt,
                              base.scenario, 'consistency', expected=answer,
                              max_tokens=consistency_output_cap(config),
                              request_timeout_seconds=config.request_timeout_seconds, options=dict(base.options))

@@ -180,7 +180,7 @@ async function api(path, options={}) {
       const location=(e.loc || []).filter((part,i)=>i!==0||part!=='body').join('.');
       return `${location?location+': ':''}${clean(e.msg || JSON.stringify(e))}`;
     }).join('\n') : clean(typeof detail === 'string' ? detail : JSON.stringify(detail));
-    const error = new Error(message);error.status=response.status;error.errors=Array.isArray(detail)?detail.filter(item=>item&&typeof item==='object').map(item=>({...item,field:item.field||(item.loc||[]).filter(part=>!['body','config'].includes(part)).join('.')||'config'})):[];throw error;
+    const error = new Error(message);error.status=response.status;if(typeof body.server_message==='string')error.serverMessage=body.server_message;error.errors=Array.isArray(detail)?detail.filter(item=>item&&typeof item==='object').map(item=>({...item,field:item.field||(item.loc||[]).filter(part=>!['body','config'].includes(part)).join('.')||'config'})):[];throw error;
   }
   return body;
 }
@@ -717,7 +717,7 @@ function settingDestination(path) {
   let name=path,check=null,step=2;
   if(['checks','request_pack','judging'].includes(path))return {name:path,label:{checks:'checks',request_pack:'questions',judging:'AI evaluator'}[path],step};
   if(['samples','max_output_tokens','context_limit','default_concurrency'].includes(path))return {name:'config_editor',label:human(path).toLowerCase(),step};
-  const sections={scale_down:'scale_down',load_test:'load',sessions:'sessions',consistency:'consistency',prefix:'prefix',tool_checks:'tools'};
+  const sections={scale_down:'scale_down',load_test:'load',sessions:'sessions',consistency:'consistency',prefix:'prefix',prefill:'prefill',tool_checks:'tools'};
   if(parts.length===1&&sections[root]||root==='test_options'&&parts.length===2)return {section:true,check:sections[root]||parts[1],step,label:root==='test_options'?`${human(parts[1]).toLowerCase()} settings`:`${human(sections[root]).toLowerCase()} settings`};
   if(root==='targets'&&parts[1]==='0'&&parts[2]==='starting_gpu_memory'){
     return {step:1,name:parts[3]==='devices'?'gpu_devices':'max_starting_gpu_memory_mib',label:'Starting GPU memory'};
@@ -765,7 +765,7 @@ function settingDestination(path) {
   else if(root==='sessions'&&($('#new-run-form')?.elements?.sessions_profile?.value||state.config?.sessions?.profile)==='performance'){
     name={max_tokens:'profile_sessions_max_tokens',sessions:'sessions_count',delay_seconds:'profile_sessions_delay_seconds',concurrency:'profile_sessions_concurrency'}[parts[1]]||`profile_sessions_${parts[1]}`;check=name==='concurrency'?null:'sessions';
   }
-  else if(['prefix','sessions','consistency'].includes(root)){check=root;name=`profile_${root}_${parts[1]}`;}
+  else if(['prefix','prefill','sessions','consistency'].includes(root)){check=root;name=`profile_${root}_${parts[1]}`;}
   else if(root==='tool_checks'){check='tools';name=`profile_tools_${parts[1]}`;}
   else if(root==='limits'){name=`limit_${parts[1]}`;if(['regression_percent','regression_rate_points'].includes(parts[1]))step=3;}
   else if(root==='judging')name=parts[1]==='judges'?`judge_${parts[2]}_${parts[3]}`:`judging_${parts[1]}`;
@@ -973,7 +973,7 @@ function settingPath(name) {
   if(name.startsWith('load_'))return loadSettingPath(name);
   if(name.startsWith('gateway_policy_'))return 'gateway_policy.'+name.slice(15);
   if(name.startsWith('multi_user_')){const field=name.slice(11);if(field.startsWith('scenario_'))return 'multi_user.scenarios';if(field.startsWith('noisy_neighbors_')){const key=field.slice(16);return 'multi_user.noisy_neighbors.'+(key.startsWith('profile_')?'heavy_profiles':key.startsWith('trigger_')?'triggers':key);}if(field.startsWith('arrivals_'))return 'multi_user.arrivals.'+field.slice(9);if(field.startsWith('recovery_'))return 'multi_user.recovery.'+field.slice(9);if(field.startsWith('cancellation_'))return 'multi_user.cancellation.'+field.slice(13);if(field.startsWith('conversation_')){const key=field.slice(13),base='multi_user.conversations.';if(key==='sampling_seed')return base+'sampling.seed';const turn=key.match(/^turn_(\d+)$/);if(turn)return base+'turns.'+turn[1];const sample=key.match(/^(sample|weights)_(.+)$/);if(sample)return base+'sampling.'+sample[2]+'.'+(sample[1]==='weights'?'weights':'values');const task=key.match(/^task_(\d+)_(name|weight|cap|turn_(\d+))$/);if(task)return base+'workloads.'+task[1]+'.'+(task[2]==='cap'?'max_tokens':task[3]!==undefined?'turns.'+task[3]:task[2]);return base+key;}if(field.startsWith('profile_'))return 'multi_user.profile.'+field.slice(8).replace(/^(short|medium|long)_/,'$1.');if(field.startsWith('criteria_'))return 'multi_user.pass_criteria.'+field.slice(9);if(field.startsWith('think_time_'))return 'multi_user.think_time_seconds.'+field.slice(11);if(field.startsWith('shape_'))return 'multi_user.shapes';return 'multi_user.'+field;}
-  const profile=name.match(/^profile_(arrivals|prefix|sessions|consistency|tools)_(.+)$/);
+  const profile=name.match(/^profile_(arrivals|prefix|prefill|sessions|consistency|tools)_(.+)$/);
   if(profile)return `${profile[1]==='tools'?'tool_checks':profile[1]}.${profile[2]}`;
   const aliases={sessions_count:'sessions.sessions',sessions_delay:'sessions.delay_seconds',sessions_max_tokens:'sessions.max_tokens',example_max_tokens:'request_pack.cases[].max_tokens',example_weight:'request_pack.cases[].weight'};
   if(aliases[name])return aliases[name];
@@ -1039,12 +1039,17 @@ function renderProfileEditor(check,config) {
   }
   const profiles={
     prefix:{schema:'Prefix',fields:['prefix_chars','repeats','history_turns']},
+    prefill:{schema:'Prefill',fields:['input_tokens','cold_repeats','max_tokens']},
     consistency:{schema:'Consistency',fields:['repetitions','levels','shapes','equality','strict'],advanced:['temperature','seed','logprobs']},
   };
   const descriptor=profiles[key];if(!descriptor)return '';
   const values={...profileDefaults(key,config),...config[key]},schema=state.bootstrap.config_schema.$defs[descriptor.schema];
   const labels={seed:'Random seed',prefix_chars:'Shared prefix (characters)',repeats:'Repeated requests',history_turns:'Conversation history turns',modes:'Conversation history',sessions:'Conversations',concurrency:'Concurrent conversations',max_tokens:'Turn cap (tokens)',delay_seconds:'Turn pause (seconds)',turns:'Conversation questions',saved_answers:'Prepared answers',repetitions:'Repetitions per case',levels:'Concurrent requests',shapes:'Question sizes',equality:'Compare answers',temperature:'Temperature',strict:'Require unanimous answers'};
   const hints={seed:'Keep this number to repeat the same arrival pattern.',prefix_chars:'Repeated opening text length; characters are different from tokens.',repeats:'Repeat each shared-prefix case this many times.',history_turns:'Prepared conversation turns included in the history comparison.',modes:'Prepared uses saved replies; earlier model replies uses answers from this run.',sessions:'Conversations to run for each chosen history type.',concurrency:'Conversations allowed at once. An accepted value is not demonstrated delivery capacity.',max_tokens:'Answer cap for each turn; the suite output cap is a default, not a ceiling.',delay_seconds:'Wait this long before the next turn in a conversation.',repetitions:'Answers per question-size and load combination.',levels:'For example: 1, 2, 4. Each level is the check’s own parallelism. An accepted value is not demonstrated delivery capacity.',shapes:'Repeat the selected question sizes at every load.',equality:'Exact text compares characters; ignore extra whitespace normalizes spacing.',temperature:'Sampling temperature sent with repeated questions.',strict:'Require agreement fails if repeated answers differ. Wrong known answers can still fail either mode.'};
+  if(key==='prefill'){
+    Object.assign(labels,{input_tokens:'Prompt lengths (tokens)',cold_repeats:'Fresh prompts per length',max_tokens:'Output cap (tokens)'});
+    Object.assign(hints,{input_tokens:'Enter increasing lengths separated by commas, such as 2048, 8192.',cold_repeats:'Each length also sends one exact repeat of the last prompt.',max_tokens:'Answer cap for each request.'});
+  }
   const render=name=>{
     const fieldName=`profile_${key}_${name}`,value=values[name];
     if(key==='consistency'&&name==='logprobs')return textField(fieldName,'Token logprob comparison (JSON)',typeof value==='string'?value:JSON.stringify(value ?? null,null,2),{rows:6,hint:'null turns this off.',help:`null disables it. {} enables streamed probability comparisons. response_mode: complete retains complete-response diagnostics (concurrent levels cannot qualify). Options: top_logprobs (${state.bootstrap.limits['consistency.logprobs.top_logprobs'].minimum}–${state.bootstrap.limits['consistency.logprobs.top_logprobs'].maximum}), strict, tolerance (logprob units; required for strict), support (discover/required), priming_rounds (${state.bootstrap.limits['consistency.logprobs.priming_rounds'].minimum}–${state.bootstrap.limits['consistency.logprobs.priming_rounds'].maximum}), compare_levels. Repetitions become corpus rounds using the existing load levels; see the request estimate. This measures token probabilities, not tokens per second.`});
@@ -1125,9 +1130,10 @@ function effectiveCheckSummary(check,config) {
     parts.push(row?.requests_per_target!=null?`${number(row.requests_per_target)} requests`:`At least ${optionValue(config,check,'samples')} requests`);
     parts.push(`Up to ${optionValue(config,check,'concurrency')} in progress`);
   }
-  else if(['prefix','sessions','consistency'].includes(check.id)){
+  else if(['prefix','prefill','sessions','consistency'].includes(check.id)){
     const profile={...profileDefaults(check.id,config),...config[check.id]};
     if(check.id==='prefix')parts.push(`${profile.repeats} repeats`,`${profile.prefix_chars} shared characters`);
+    if(check.id==='prefill')parts.push(`${(profile.input_tokens || []).map(value=>number(value)).join(', ')} tokens`,`${number((profile.input_tokens || []).length*(profile.cold_repeats+1))} requests`);
     if(check.id==='sessions')parts.push(`${profile.sessions} conversations`,`${profile.concurrency} at a time`);
     if(check.id==='consistency'){parts.push(`${profile.repetitions} ${profile.logprobs?'corpus rounds':'repeats'}`,`${(profile.levels || []).join(', ')} requests at a time`);if(profile.logprobs)parts.push(`Logprobs · ${profile.logprobs.response_mode || 'stream'} responses · ${profile.logprobs.strict?'strict':'diagnostic'}`);}
   }else{
@@ -1635,9 +1641,10 @@ function editUserConversation(action,index) {
   captureFormDraft();
   const tasks=state.config.multi_user?.conversations?.workloads;
   if(!tasks)return;
+  const defaults=state.bootstrap.editor_defaults.multi_user;
   if(action==='user-add-task'){
     let suffix=1;while(tasks.some(item=>item.name===`custom-${suffix}`))suffix++;
-    tasks.push({name:`custom-${suffix}`,weight:1,max_tokens:null,turns:['Explain a topic in detail.','Build on your previous answer.']});
+    tasks.push({name:`custom-${suffix}`,weight:1,max_tokens:null,turns:[defaults.first_turn,defaults.follow_up]});
   }else{
     // The draft contains only checked rows, in form order.
     const checked=row=>form.elements[`multi_user_conversation_task_${row}_enabled`]?.checked;
@@ -1645,7 +1652,7 @@ function editUserConversation(action,index) {
     for(let row=0;row<index;row++)if(checked(row))position++;
     const task=checked(index)?tasks[position]:null;
     if(!task){toast('Select this task before editing it.');return;}
-    if(action==='user-add-turn'&&task.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)task.turns.push('Build on your previous answer.');
+    if(action==='user-add-turn'&&task.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)task.turns.push(defaults.follow_up);
     if(action==='user-remove-turn'&&task.turns.length>2)task.turns.pop();
     if(action==='user-remove-task')tasks.splice(position,1);
   }
@@ -1700,17 +1707,17 @@ function editSessionWorkload(action,index) {
   const form=$('#new-run-form'),name=form.elements[`session_name_${index}`]?.value;
   if(index!==undefined&&action!=='remove-session-workload'&&!form.elements[`session_enabled_${index}`]?.checked){toast('Select this task before changing its turn count.');return;}
   captureFormDraft();
-  const settings=state.config.sessions;
+  const settings=state.config.sessions,defaults=state.bootstrap.editor_defaults.sessions;
   let taskName=name;
   if(action==='add-session-workload'){
     let suffix=1;while(settings.workloads.some(item=>item.name===`custom-${suffix}`))suffix++;
     taskName=`custom-${suffix}`;
-    settings.workloads.push({name:taskName,weight:1,max_tokens:null,turns:['Explain a topic relevant to your users in detail.','Build on your previous answer with a detailed example.']});
+    settings.workloads.push({name:taskName,weight:1,max_tokens:null,turns:[defaults.first_turn,defaults.second_turn]});
   }else if(action==='remove-session-workload'){
     settings.workloads=settings.workloads.filter(item=>item.name!==name);
   }else{
     const item=settings.workloads.find(row=>row.name===name);if(!item)return;
-    if(action==='add-session-turn'&&item.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)item.turns.push('Build on your previous answer and explain the next step in detail.');
+    if(action==='add-session-turn'&&item.turns.length<state.bootstrap.limits['sessions.workloads[].turns'].maxItems)item.turns.push(defaults.follow_up);
     if(action==='remove-session-turn'&&item.turns.length>state.bootstrap.limits['sessions.workloads[].turns'].minItems)item.turns.pop();
   }
   configChanged();resetJsonDraft();renderNew();
@@ -1846,7 +1853,7 @@ function validateProfileDrafts(form,id=null) {
 }
 function refreshDefaultProfileFields(config) {
   const form=$('#new-run-form');if(!form)return;
-  for(const key of ['prefix','sessions','consistency']){
+  for(const key of ['prefix','prefill','sessions','consistency']){
     const edits=new Set(JSON.parse(form.elements[`profile_edits_${key}`]?.value || '[]'));
     for(const [name,value] of Object.entries(profileDefaults(key,config))){
       const input=form.elements[`profile_${key}_${name}`];if(!input||edits.has(name)||state.config[key]?.[name]!=null)continue;
@@ -2154,7 +2161,7 @@ function readExampleMessages(){const values=exampleEditorValues();return Array.f
 function exampleScorerHint(scorer) {
   return ({
     exact:'Exact match: Capitalization and punctuation must match. Extra whitespace is ignored.',
-    choice:'Enter one letter (A–Z) in either case. For B, the first nonblank line can be “B”, “B.”, “(B)”, “Answer: B” or “B, because …”. An explanation may follow. Competing choices fail.',
+    choice:'Enter one letter (A–Z) in either case. For B, the first nonblank line can be “B”, “B.”, “(B)”, “Answer: B”, “B, because …” or “B) Two”. An explanation may follow. Competing choices fail.',
     contains:'Contains text: The expected text must appear with matching capitalization and word or numeric boundaries. This does not check the whole answer.',
     json:'JSON check: The answer must match the schema and, when provided, the expected JSON value.',
     judge:'AI evaluator: Configure an evaluator model and endpoint. It checks whether the answer matches the expected meaning.',
@@ -2211,7 +2218,7 @@ async function saveExample(event) {
 async function removeExample(index){try{const cases=clone(datasetCases());cases.splice(index,1);if(await applyDataset(cases.length?{version:1,cases}:null))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
 async function applyAnswerCheck(){try{const scorer=$('#dataset-bulk-scorer').value;const selected=new Set(state.datasetSelection);const cases=datasetCases().map(item=>selected.has(item.fixture_id)?changeDatasetScorer(item,scorer):clone(item));if(await applyDataset({version:1,cases}))updateQuestionManagerList();}catch(error){if(state.setupWorkspace?.view==='questions')datasetError(error.message);}}
 function datasetImportSample(format) {
-  const rows=[{question:'What is 2 + 2? Reply with only the number.',answer:'4'},{question:'What is the capital of France? Reply with only the city name.',answer:'Paris'}];
+  const rows=state.bootstrap.datasets.sample_questions;
   if(format==='json')return {name:'giraffe-sample-questions.json',type:'application/json',text:JSON.stringify(rows,null,2)+'\n'};
   if(format==='csv')return {name:'giraffe-sample-questions.csv',type:'text/csv',text:'question,answer\n'+rows.map(row=>[row.question,row.answer].map(value=>'"'+value.replaceAll('"','""')+'"').join(',')).join('\n')+'\n'};
   return null;
@@ -2280,7 +2287,7 @@ async function useImportedDataset(event) {
 }
 function sampleDataset(){
   if(state.setupWorkspace?.view!=='question-import')openQuestionImport('sample-dataset');
-  const text=JSON.stringify({version:1,cases:[{fixture_id:'refund-window',messages:[{role:'user',content:'A store allows refunds within 30 days with a receipt. What is its refund policy?'}],scorer:'judge',expected:'Refunds are allowed within 30 days with a receipt.'},{fixture_id:'simple-count',messages:[{role:'user',content:'How many days are in one week? Reply with only the digit, with no words or punctuation.'}],scorer:'exact',expected:'7'}]});
+  const text=JSON.stringify(state.bootstrap.datasets.sample_pack);
   return importRequestPack({name:'sample-dataset.json',size:text.length,text:async()=>text});
 }
 function openTryExample(index,targetName=null) {
@@ -2731,7 +2738,7 @@ function renderModelDiscovery() {
   const model=$('#new-run-form')?.elements.model.value.trim();
   button.disabled=discovery?.status===DISCOVERY.PENDING||hasJsonChanges();button.textContent=discovery?.status===DISCOVERY.PENDING?'Connecting…':discovery?.status===DISCOVERY.CONNECTED?'Reconnect':'Connect';button.classList.toggle('handshaking',discovery?.status===DISCOVERY.PENDING);
   button.classList.toggle('primary',!model);button.classList.toggle('small',Boolean(model));button.title=discoveryOnly($('#new-run-form'))?'Lists models without sending an inference request.':'Sends one short request (32-token limit).';
-  status.textContent=discovery?.message || '';
+  status.textContent=discovery?.serverMessage?`${discovery.message} Server said: ${discovery.serverMessage}`:discovery?.message || '';
   status.classList.toggle('error',discovery?.status===DISCOVERY.ERROR);status.classList.toggle('connected',discovery?.status===DISCOVERY.CONNECTED);status.classList.toggle('unverified',discovery?.status===DISCOVERY.UNVERIFIED);
   const choice=$('#connection-model-choice'),manual=$('#manual-model-field'),options=$('#model-options');
   const models=discovery?.models || [];
@@ -2783,7 +2790,7 @@ async function testConnection() {
     if(result.status===DISCOVERY.NEEDS_MODEL)(result.models?.length>1?$('#connection-model-choice'):form.elements.model)?.focus();
   }catch(error){
     if(sequence!==state.modelDiscoverySequence||route!==state.routeVersion||key!==modelDiscoveryKey())return;
-    state.modelDiscovery={key,route,status:DISCOVERY.ERROR,models:[],message:error.message};renderModelDiscovery();
+    state.modelDiscovery={key,route,status:DISCOVERY.ERROR,models:[],message:error.message,serverMessage:error.serverMessage};renderModelDiscovery();
   }finally{
     state.connectionTestsInFlight--;syncSetupStep();
   }

@@ -101,7 +101,12 @@ console.log(JSON.stringify({markup,csv,json}));
         parsed = preview_dataset(result[format]['text'], format,
                                  input_field='question', expected_field='answer', scorer='exact')
         assert not parsed['errors']
-        assert [case['expected'] for case in parsed['request_pack']['cases']] == ['4', 'Paris']
+        cases = parsed['request_pack']['cases']
+        assert [case['messages'][0]['content'] for case in cases] == [
+            'What is 2 + 2? Reply with only the number.',
+            'What is the capital of France? Reply with only the city name.',
+        ]
+        assert [case['expected'] for case in cases] == ['4', 'Paris']
 
 
 def test_sample_downloads_use_only_fixed_content_and_release_the_object_url():

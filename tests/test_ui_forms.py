@@ -196,7 +196,7 @@ for(const preset of ['answers','concurrent','arrival','custom']){{
     assert.equal(controls.filter(input=>input.name===name).length,1,preset+': duplicate '+name);
   }}
   assert.deepEqual(controls.filter(input=>input.name==='check').map(input=>input.value).sort(),state.bootstrap.checks.map(check=>check.id).sort());
-  assert.equal(controls.filter(input=>input.name==='check').length,20);
+  assert.equal(controls.filter(input=>input.name==='check').length,21);
   for(const name of ['max_requests','max_duration_seconds'])assert(controls.some(input=>input.name===name));
   if(preset==='concurrent'){{
     assert.equal((markup.match(/id="setup-dataset"/g)||[]).length,1);
@@ -1290,6 +1290,8 @@ state.active=null;api=async(path,options)=>({config:JSON.parse(options.body)});a
 
 
 def test_scorer_conversion_sample_and_request_evidence():
+    from giraffe.capabilities import capabilities
+
     node = shutil.which("node")
     if not node:
         pytest.skip("Node is needed to execute UI behavior")
@@ -1311,9 +1313,10 @@ assert.throws(()=>convertExpectedAnswer('{broken','json','text'),/Fix the JSON r
 const nodes={};
 for(const id of ['example-expected-label','example-rubric-label','example-schema-label','example-expected-hint','dataset-error'])nodes['#'+id]={hidden:false,textContent:''};
 nodes['#dataset-example-form']={elements:{example_scorer:{value:'json'},example_expected:{value:'"Paris"'}}};
-const context={assert,nodes,structuredClone,FormData,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
+const context={assert,nodes,structuredClone,FormData,bootstrap:BOOTSTRAP,document:{querySelector:q=>nodes[q],querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
 await (await loadApp(context)).run(`
 (async()=>{
+state.bootstrap=bootstrap;
 const form=nodes['#dataset-example-form'];
 state.datasetEditor={expectedFormat:'json',scorer:'json'};
 for(const scorer of ['exact','contains','judge']){
@@ -1327,6 +1330,8 @@ form.elements.example_scorer.value='exact';syncExampleScorer();assert.equal(form
 form.elements.example_scorer.value='json';syncExampleScorer();form.elements.example_expected.value='null';
 form.elements.example_scorer.value='exact';syncExampleScorer();assert.equal(form.elements.example_scorer.value,'json');assert.equal(form.elements.example_expected.value,'null');assert.match(nodes['#dataset-error'].textContent,/JSON string reference/);
 let sample;importRequestPack=async(file)=>{sample=JSON.parse(await file.text());assert.equal(file.name,'sample-dataset.json');};applyDataset=()=>{throw Error('sample must wait for explicit application');};await sampleDataset();
+const judged=sample.cases.find(item=>item.scorer==='judge');
+assert.equal(judged.fixture_id,'refund-window');assert.equal(judged.expected,'Refunds are allowed within 30 days with a receipt.');
 const exact=sample.cases.find(item=>item.scorer==='exact');assert.equal(exact.expected,'7');assert.match(exact.messages[0].content,/only the digit/);
 const record={evaluation:{messages:[{role:'user',content:'<question>'}],scorer:'judge',expected:'<Paris>',expected_provided:true,rubric:'No <invention>'}};
 let html=renderEvaluationEvidence(record,{});assert.match(html,/&lt;question&gt;/);assert.match(html,/&lt;Paris&gt;/);assert.match(html,/No &lt;invention&gt;/);assert.match(html,/AI evaluator/);assert(!html.includes('<question>'));
@@ -1356,7 +1361,7 @@ assert.match(renderEvaluationEvidence({fixture_id:'missing'},old),/not saved/);
 })()
 `);
 '''.replace("FORM_PATH", json.dumps((static / "form-config.mjs").as_uri())).replace(
-        "APP_PATH", json.dumps(str(static / "app.js")))
+        "APP_PATH", json.dumps(str(static / "app.js"))).replace("BOOTSTRAP", json.dumps(capabilities()))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
@@ -1499,6 +1504,25 @@ assert.equal(keyMetric(partial),'local');
 """
     result = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.realtime(reason="executes the browser form module in a Node subprocess")
+def test_prefill_profile_serializes_prompt_lengths_and_preserves_untouched_settings():
+    from tests.test_ux_catalogue import browser_logic
+
+    browser_logic(r"""
+config.prefill={input_tokens:[2048,8192],cold_repeats:5,max_tokens:8};
+const values=new Map();
+assert.equal(JSON.stringify(configureProfiles(config,values,bootstrap.profile_defaults).prefill),JSON.stringify(config.prefill));
+values.set('profile_edits_prefill','["input_tokens","cold_repeats"]');
+values.set('profile_prefill_input_tokens','1024, 4096');
+values.set('profile_prefill_cold_repeats','3');
+const edited=configureProfiles(config,values,bootstrap.profile_defaults).prefill;
+assert.equal(JSON.stringify(edited),JSON.stringify({input_tokens:[1024,4096],cold_repeats:3,max_tokens:8}));
+values.set('profile_prefill_input_tokens','1024, wrong');
+assert.throws(()=>configureProfiles(config,values,bootstrap.profile_defaults),/Prompt lengths/);
+assert.equal(JSON.stringify(config.prefill.input_tokens),'[2048,8192]');
+""")
 
 
 def test_tool_profile_serializer_preserves_custom_data_and_invalid_drafts():

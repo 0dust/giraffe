@@ -26,6 +26,11 @@ def stress_scenario(scenario: str) -> bool:
                             "cancellation_probe", "cancellation_baseline"})
 
 
+def timeout_exempt_scenario(scenario: str) -> bool:
+    # Long prefill prompts may reach their response deadline on a healthy endpoint.
+    return stress_scenario(scenario) or scenario.startswith(("prefill_cold_", "prefill_cache_hit_"))
+
+
 def context_rejection(record: RequestRecord) -> bool:
     return record.http_status in {400, 413, 422} and record.error_code == rc.CONTEXT_LENGTH_REJECTED
 
@@ -39,7 +44,7 @@ def serving_failure(record: RequestRecord, scenario: str) -> bool:
             and outcome == "failed" and (record.http_status is None or record.http_status < 400)
             and record.error_code == rc.NO_ANSWER_OUTPUT):
         return False
-    if stress_scenario(scenario) and (outcome == "timeout" or context_rejection(record)):
+    if timeout_exempt_scenario(scenario) and (outcome == "timeout" or context_rejection(record)):
         return False
     return True
 

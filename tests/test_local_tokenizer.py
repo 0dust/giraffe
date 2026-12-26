@@ -1,5 +1,6 @@
 """Local prompt preparation sends zero inference requests and fails boundedly."""
 import asyncio
+import json
 import sys
 import time
 from types import SimpleNamespace
@@ -32,6 +33,7 @@ async def test_local_sizing_counts_complete_prompt_and_discloses_provenance():
     assert result["tokenizer"] == "exact/model"
     assert result["chat_template"] and result["local_files_only"]
     assert result["request_ids"] == []
+    assert "input_counts" not in result
     assert events[0][0][3] == "running" and events[-1][0][3] == "completed"
 
 
@@ -165,6 +167,194 @@ async def test_target_preparation_budget_prevents_additional_workers(monkeypatch
     run._tokenizer_preparation_seconds = {target.name: sizing.TARGET_PREPARATION_TIMEOUT_SECONDS}
     result = await sizing.prepare_messages(run, target, "load", lambda n: [], 128)
     assert result["status"] == "unavailable" and "target budget" in result["reason"]
+
+
+@pytest.mark.realtime(reason="worker start timeout timer is created, then the fake start fails at once")
+@pytest.mark.parametrize(("exhausted", "open_pool"), [("prefill", None), (None, "prefill")])
+async def test_prefill_preparation_allowance_is_separate_from_the_target_budget(monkeypatch, exhausted, open_pool):
+    class Started(Exception):
+        pass
+    async def start(_):
+        raise Started
+    monkeypatch.setattr(sizing, "_start_worker", start)
+    run, target, _ = run_and_target()
+    target.tokenizer = "explicit/model"
+    pool = target.name if exhausted is None else (target.name, exhausted)
+    run._tokenizer_preparation_seconds = {pool: sizing.TARGET_PREPARATION_TIMEOUT_SECONDS}
+    result = await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=exhausted)
+    name = "target" if exhausted is None else "prefill preparation"
+    assert result["status"] == "unavailable" and f"20s {name} budget" in result["reason"]
+    # The other pool still has its full allowance and starts a worker.
+    with pytest.raises(Started):
+        await sizing.prepare_messages(run, target, "s", lambda n: [], 128, allowance=open_pool)
+
+
+@pytest.mark.realtime(reason="the per-call preparation timeout uses a short real timer")
+@pytest.mark.parametrize("allowance", [None, "prefill"])
+async def test_worker_start_timeout_blocks_every_pool(monkeypatch, allowance):
+    async def hung(_):
+        await asyncio.Future()
+    monkeypatch.setattr(sizing, "_start_worker", hung)
+    monkeypatch.setattr(sizing, "PREPARATION_TIMEOUT_SECONDS", .05)
+    run, target, _ = run_and_target()
+    result = await sizing.prepare_messages(run, target, "s", build, 128, allowance=allowance)
+    assert result["status"] == "unavailable"
+    assert "exceeded 0.05s" in result["reason"]
+    workers = scripted_worker(monkeypatch)
+    for pool in (None, "prefill"):
+        cached = await sizing.prepare_messages(run, target, "s", build, 128, allowance=pool)
+        assert cached["reason"] == result["reason"]
+    assert workers == []
+
+
+def scripted_worker(monkeypatch, *, ready=None, fail_over=None, mode="error"):
+    """A worker that counts four characters per token and fails, as configured, on prompts over ``fail_over`` chars."""
+    workers = []
+
+    class Worker:
+        returncode = None
+
+        def __init__(self):
+            self.stdin = self.stdout = self
+            self.rows = [ready or {"ready": True, "chat_template": True, "token_count_scope": "chat_template"}]
+        def write(self, line):
+            chars = sum(len(m["content"]) for m in json.loads(line)["messages"])
+            if fail_over is not None and chars > fail_over:
+                if mode == "broken_pipe":
+                    raise BrokenPipeError("worker exited")
+                self.rows.append({"error": "Chat template failed to render this prompt"})
+            else:
+                self.rows.append({"input_tokens": round(chars / 4)})
+        async def drain(self):
+            pass
+        async def readline(self):
+            row = self.rows.pop(0)
+            if "error" in row:
+                if mode == "timeout":
+                    await asyncio.Future()
+                if mode == "eof":
+                    return b""
+            return (json.dumps(row) + "\n").encode()
+        def kill(self):
+            self.returncode = -9
+        async def wait(self):
+            return self.returncode
+    async def start(_name, **_kwargs):
+        worker = Worker()
+        workers.append(worker)
+        return worker
+
+    monkeypatch.setattr(sizing, "_start_worker", start)
+    return workers
+
+
+def build(n):
+    return [{"role": "user", "content": "x" * (40 + n)}]
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+@pytest.mark.parametrize("target_order", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("mode", ["error", "eof", "broken_pipe", "timeout"])
+async def test_long_prompt_failure_leaves_short_prompts_available(monkeypatch, target_order, mode):
+    workers = scripted_worker(monkeypatch, fail_over=6000, mode=mode)
+    monkeypatch.setattr(sizing, "PREPARATION_TIMEOUT_SECONDS", .1)
+    run, target, _ = run_and_target()
+    targets = {name: SimpleNamespace(name=name, tokenizer=target.tokenizer) for name in target_order}
+    short_counts = []
+    for name in target_order:
+        short = await sizing.prepare_messages(run, targets[name], "short", build, 1024, allowance="prefill")
+        assert short["status"] == "calibrated", short["reason"]
+        short_counts.append(short.get("input_counts"))
+        if name == "A":
+            long = await sizing.prepare_messages(run, targets[name], "long", build, 2048, allowance="prefill")
+            assert long["status"] == "unavailable"
+            if mode == "eof":
+                assert long["reason"] == "The tokenizer worker exited while sizing this prompt."
+            if mode == "timeout":
+                assert "exceeded 0.1s" in long["reason"]
+    for allowance in (None, "prefill"):
+        assert (await sizing.prepare_messages(run, targets["A"], "short", build, 1024,
+                                              allowance=allowance))["status"] == "calibrated"
+    assert run._tokenizer_unavailable == {}
+    assert short_counts == [[1024], [1024]]
+    assert len(workers) == 5
+    assert all(worker.returncode == -9 for worker in workers)
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+async def test_counts_all_nonce_prompts_with_one_worker_and_filler_size(monkeypatch):
+    workers = scripted_worker(monkeypatch)
+    filler_sizes = []
+
+    def with_nonce(nonce):
+        def build_nonce(filler):
+            filler_sizes.append(filler)
+            return [{"role": "user", "content": nonce + "x" * filler}]
+        return build_nonce
+
+    run, target, _ = run_and_target()
+    first = with_nonce("abcd0123")
+    second = with_nonce("7890efab4567")
+    third = with_nonce("4567" * 20)
+    result = await sizing.prepare_messages(run, target, "prefill", first, 1024, tolerance=.01,
+                                           allowance="prefill", additional_builders=(second, third))
+    assert result["status"] == "calibrated"
+    assert result["input_tokens"] == 1024
+    assert result["input_counts"] == [1024, 1025, 1042]
+    assert result["messages"] == [{"role": "user", "content": "abcd0123" + "x" * 4088}]
+    assert filler_sizes == [0, 4088, 4088, 4088]
+    assert len(workers) == 1
+    assert workers[0].returncode == -9
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+@pytest.mark.parametrize("mode", ["error", "timeout", "stop"])
+async def test_incomplete_nonce_count_does_not_return_a_calibration(monkeypatch, mode):
+    workers = scripted_worker(monkeypatch, fail_over=6000, mode=mode)
+    monkeypatch.setattr(sizing, "PREPARATION_TIMEOUT_SECONDS", .1)
+    run, target, events = run_and_target()
+    if mode == "stop":
+        # Preparation reports calibration progress before counting the remaining prompts.
+        run.stop_reason = lambda _name: (
+            "Maximum duration reached" if events[-1][1].get("input_tokens") == 1024 else None
+        )
+
+    def oversize(filler):
+        assert mode != "stop", "A stopped run should not build additional prompts"
+        return build(filler + 3000)
+
+    result = await sizing.prepare_messages(run, target, "prefill", build, 1024, allowance="prefill",
+                                           additional_builders=(oversize,))
+    assert result["status"] == "unavailable"
+    assert "input_counts" not in result
+    assert "messages" not in result
+    assert events[-1][0][3] == "unavailable"
+    assert run._tokenizer_unavailable == {}
+    assert len(workers) == 1
+    assert workers[0].returncode == -9
+    assert (target.name, "prefill") in run._tokenizer_preparation_seconds
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+async def test_a_failure_before_ready_blocks_every_pool(monkeypatch):
+    scripted_worker(monkeypatch, ready={"error": "Tokenizer files are missing"})
+    run, target, _ = run_and_target()
+    target.tokenizer = "explicit/model"
+    assert (await sizing.prepare_messages(run, target, "s", build, 128, allowance="prefill"))["reason"] == "Tokenizer files are missing"
+    scripted_worker(monkeypatch)
+    assert (await sizing.prepare_messages(run, target, "load", build, 128))["reason"] == "Tokenizer files are missing"
+
+
+@pytest.mark.realtime(reason="prepare_messages arms its real asyncio.timeout hang guard")
+async def test_a_run_stop_during_sizing_is_never_cached_as_a_tokenizer_failure(monkeypatch):
+    scripted_worker(monkeypatch)
+    run, target, _ = run_and_target()
+    stop = ["Maximum duration reached"]
+    run.stop_reason = lambda _name: stop[0]
+    stopped = await sizing.prepare_messages(run, target, "s", build, 128)
+    assert stopped["reason"] == "Maximum duration reached" and not run._tokenizer_unavailable
+    stop[0] = None
+    assert (await sizing.prepare_messages(run, target, "s", build, 128))["status"] == "calibrated"
 
 
 async def test_stop_during_preparation_kills_worker_and_finishes_progress(monkeypatch):

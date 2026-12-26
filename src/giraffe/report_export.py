@@ -390,7 +390,7 @@ def export_payload(report: RunReport, directory: Path, *, source_sha256: str, ge
     by_id = {record.id: record for record in report.requests}
     catalog = check_catalog(report)
     return {"schema": 2, "detail": detail, "performance": performance_selections(report),
-            "requests": {rid: by_id[rid].model_dump(mode="json") for rid in embedded_request_ids(report)},
+            "requests": {rid: run_wire.public_request_record(by_id[rid]) for rid in embedded_request_ids(report)},
             "conditions": condition_pages(report, detail), "catalog": catalog,
             "next_run": next_run(report, directory, [check["id"] for check in catalog["checks"]], report_file=named),
             "reproduction": reproduction_export(report),

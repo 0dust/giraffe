@@ -6,6 +6,7 @@ from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 import contextlib
 from copy import deepcopy
+from dataclasses import dataclass, field as dataclass_field
 from decimal import Decimal, ROUND_HALF_UP
 import errno
 from fractions import Fraction
@@ -33,9 +34,11 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .fixtures import custom_fixture_checks_active
-from .load_observations import WINDOW_TOLERANCE_MS
+from .load_observations import WINDOW_TOLERANCE_MS, arrival_clocks_consistent
 from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
+from .request_measurements import (consistent_prompt_counts, prompt_work, qualified_first_output,
+                                   qualified_prompt_timing, qualified_token_mark)
 from .request_outcome import dispatched_count, request_outcome
 from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _total_generated_tokens,
                                  _uncached_input_tokens, _valid as _user_valid_completion,
@@ -44,6 +47,7 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
                      GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
+from .prefill import saved_settings as _prefill_settings
 from .stats import median, percentile
 from .run_files import is_link, replace_run_file
 from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version,
@@ -75,8 +79,8 @@ def _rate(record: RequestRecord) -> float | None:
 def _groups(records: list[RequestRecord], target: str) -> dict[tuple[str, str], list[RequestRecord]]:
     groups: dict[tuple[str, str], list[RequestRecord]] = defaultdict(list)
     for record in records:
-        if record.identity is not None:
-            continue  # Credential probes are not throughput/latency workloads.
+        if record.identity is not None or "prefill" in record.check_ids:
+            continue
         if (record.target == target and (record.traffic_rate_rps is None or "multi_user" in record.check_ids)
                 and record.scenario not in {"client_cancel", "client_deadline", "sglang_cancel", "backend_cancel"}):
             for check in record.check_ids:
@@ -495,6 +499,15 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
     excluded_checks = [SHARED_BASELINE_EXCLUDED_WORKLOADS.intersection(config.get("checks", []))
                        for config in (current_config, old_config)]
     shared_selection_changed = excluded_checks[0] != excluded_checks[1]
+    prefill_settings = [config.get("prefill") if "prefill" in config.get("checks", []) else None
+                        for config in (current_config, old_config)]
+    current_prefill, old_prefill = prefill_settings
+    prefill_omissions = _prefill_window_omissions(report, baseline)
+    projected_prefill_compatible = (
+        prefill_omissions is not None or current_prefill is old_prefill is None
+        or (isinstance(current_prefill, dict) and isinstance(old_prefill, dict)
+            and current_prefill.get("input_tokens") == old_prefill.get("input_tokens"))
+    )
     reached = current_limits | baseline_limits
     for key in ("concurrency", "max_requests", "max_duration_seconds"):
         if key in reached and current_config.get(key) != old_config.get(key):
@@ -609,6 +622,10 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         current, old = current_config[key], old_config[key]
         if key == "limits":
             current, old = comparison_limits(current), comparison_limits(old)
+        if key == "prefill" and prefill_omissions is not None:
+            current, old = ({**settings, "input_tokens": [length for length in settings["input_tokens"]
+                                                         if length not in omitted]}
+                            for settings, omitted in zip((current, old), prefill_omissions))
         if key == "checks" and shared_selection_changed:
             current, old = ([check for check in checks if check not in SHARED_BASELINE_EXCLUDED_WORKLOADS]
                             for checks in (current, old))
@@ -649,12 +666,11 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         if shared_selection_changed and pack_only:
             inactive.add("builtin_sha256")  # Both runs used only the recorded request pack for shared work.
         fingerprint_key = "workload_fixture_sha256"
-        if shared_selection_changed:
-            # A full digest attests shared work only when no excluded check
-            # was selected in that run.
+        if shared_selection_changed and projected_prefill_compatible:
+            # Use the full digest for a run that has no work omitted by the projection.
             current_pack, old_pack = (
-                pack if excluded else {**pack, shared_key: pack.get(fingerprint_key)}
-                for pack, excluded in zip((current_pack, old_pack), excluded_checks))
+                pack if excluded or prefill is not None else {**pack, shared_key: pack.get(fingerprint_key)}
+                for pack, excluded, prefill in zip((current_pack, old_pack), excluded_checks, prefill_settings))
             shared_digests = [pack.get(shared_key) for pack in (current_pack, old_pack)]
             identity_sides = [_is_workload_digest(digest) for digest in shared_digests]
             has_identity = all(identity_sides)
@@ -664,7 +680,10 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
             identity_sides = [_is_workload_digest(pack.get(fingerprint_key)) for pack in (current_pack, old_pack)]
             has_identity = all(identity_sides)
             full_match = has_identity and current_pack[fingerprint_key] == old_pack[fingerprint_key]
-            if has_identity and not full_match and all(
+            use_projection = projected_prefill_compatible and (
+                prefill_omissions is not None or any(excluded_checks) or current_prefill is old_prefill is None
+            )
+            if has_identity and not full_match and use_projection and all(
                 _is_workload_digest(pack.get(shared_key))
                 for pack in (current_pack, old_pack)
             ):
@@ -738,17 +757,138 @@ def _valid_completion(record: RequestRecord, check: str | None) -> bool:
 _P95_MINIMUM_SAMPLES = 20
 _TAIL_TIMING_METRICS = {f"{name.removesuffix('_ms')}_p95_ms": name
                         for name in ("latency_ms", "first_output_ms", "max_stream_gap_ms")}
+# First-answer time split at half the prompt reused from cache; each is a cohort of first_output_ms.
+_CACHE_SPLIT_METRICS = {"first_output_uncached_ms": "first_output_ms",
+                        "first_output_cached_ms": "first_output_ms"}
+
+
+def _split_prompt_work(record: RequestRecord) -> tuple[int, int] | None:
+    """Resolve the processed and cached counts used to classify and qualify split rows."""
+    processed = _uncached_input_tokens(record)
+    cached = record.cached_prompt_tokens
+    if _ordinary_timing_request(record) and (timing := qualified_prompt_timing(record)) is not None:
+        if record.input_tokens == 0:
+            # Zero usage is sufficient to qualify a directly reported zero cache count.
+            if timing.processed_tokens not in (None, 0) or timing.cached_tokens not in (None, 0):
+                return None
+        else:
+            counts = consistent_prompt_counts(record)
+            if counts is None:
+                return None
+            if processed is None and timing.cached_tokens is not None and None not in counts:
+                return counts
+    return (processed, cached) if processed is not None else None
+
+
+def _mostly_cached(work: tuple[int, int]) -> bool:
+    """Whether at least half of the prompt was reused; templates alone often reuse a few tokens."""
+    processed, cached = work
+    return cached > 0 and cached >= processed
+
+
+def _uses_arrival_clock(record: RequestRecord) -> bool:
+    return (record.load_point or {}).get("pattern") in {"constant", "poisson", "bursts"}
+
+
+def _request_clock(record: RequestRecord, *, first: bool) -> float | None:
+    if "multi_user" in record.check_ids:
+        return user_latency(record, first=first)
+    if _uses_arrival_clock(record):
+        return record.arrival_first_output_ms if first else record.arrival_elapsed_ms
+    return record.first_output_ms if first else record.elapsed_ms
+
+
+def _split_first_output(record: RequestRecord) -> float | None:
+    if "multi_user" in record.check_ids:
+        ready = record.workload.get("ready_ms")
+        dispatch = record.dispatch_ms
+        start = record.timing_start_ms if record.timing_start_ms is not None else dispatch
+        if (type(ready) not in (int, float) or not math.isfinite(ready) or start is None
+                or ready < 0 or not math.isfinite(start) or start < ready - WINDOW_TOLERANCE_MS
+                or not qualified_first_output(record)):
+            return None
+        if dispatch is not None and (not math.isfinite(dispatch)
+                or not ready - WINDOW_TOLERANCE_MS <= dispatch <= start + WINDOW_TOLERANCE_MS):
+            return None
+    elif _uses_arrival_clock(record):
+        if (not arrival_clocks_consistent(record)
+                or (record.first_output_ms is not None and not qualified_first_output(record))):
+            return None
+        # Missing clocks still leave lower bounds on the arrival durations.
+        for arrival, transport in ((record.arrival_elapsed_ms, record.elapsed_ms),
+                                   (record.arrival_first_output_ms, record.first_output_ms)):
+            for minimum in (transport, record.dispatch_lag_ms):
+                if arrival is not None and minimum is not None and (
+                        not math.isfinite(minimum) or not 0 <= minimum <= arrival + WINDOW_TOLERANCE_MS):
+                    return None
+    first, total = (_request_clock(record, first=first) for first in (True, False))
+    return first if total is not None and qualified_token_mark(first, total) else None
+
+
+@dataclass
+class _CacheSplitCohort:
+    samples: dict[str, list[tuple[RequestRecord, float]]] = dataclass_field(default_factory=lambda: {
+        metric: [] for metric in _CACHE_SPLIT_METRICS})
+    reported: Counter[bool] = dataclass_field(default_factory=Counter)
+    completions: int = 0
+    measured: int = 0
+    unknown: int = 0
+    ambiguous_ids: Counter[str] = dataclass_field(default_factory=Counter)
+
+
+def _cache_split_cohort(records, check, request_id_counts=None):
+    cohort = _CacheSplitCohort()
+    if request_id_counts is None:
+        request_id_counts = Counter(record.id for record in records)
+    # Grouping by check can repeat a record whose check membership is repeated.
+    for record in {id(record): record for record in records}.values():
+        if not _valid_completion(record, check):
+            continue
+        work = _split_prompt_work(record)
+        first = _split_first_output(record)
+        reuse = "cached" if work is not None and _mostly_cached(work) else "uncached"
+        metric = f"first_output_{reuse}_ms"
+        if not record.id.strip() or request_id_counts[record.id] != 1:
+            if work is not None and first is not None:
+                cohort.ambiguous_ids[metric] += 1
+            continue
+        cohort.completions += 1
+        if work is not None:
+            cohort.reported[_mostly_cached(work)] += 1
+        if first is None:
+            continue
+        cohort.measured += 1
+        if work is None:
+            cohort.unknown += 1
+            continue
+        if record.input_tokens is None or record.cached_prompt_tokens is None:
+            record = record.model_copy(update={"input_tokens": sum(work), "cached_prompt_tokens": work[1]})
+        cohort.samples[metric].append((record, first))
+    return cohort
+
+
+def _cache_share_warning(current, old):
+    """Compare the timed subset and valid completions with reported cache evidence."""
+    measured = [Counter({
+        True: len(cohort.samples["first_output_cached_ms"]),
+        False: len(cohort.samples["first_output_uncached_ms"]),
+    }) for cohort in (current, old)]
+    reported = [cohort.reported for cohort in (current, old)]
+    for population, counts in (("measured first answers", measured), ("valid completions", reported)):
+        shares = [Fraction(mix[True], sum(mix.values())) for mix in counts if sum(mix.values())]
+        if len(shares) == 2 and abs(shares[0] - shares[1]) > Fraction(1, 10):
+            warning = (f"The share of mostly cached requests among {population} with known cache evidence changed from "
+                       f"{float(shares[1]):.0%} to {float(shares[0]):.0%}. "
+                       "Mostly cached and mostly uncached requests represent different populations across runs.")
+            return warning
+    return None
 
 
 def _metric_values(records: list[RequestRecord], *, check: str | None = None,
-                   timing_records: dict[str, list[RequestRecord]] | None = None) -> dict[str, list[float]]:
+                   timing_records: dict[str, list[RequestRecord]] | None = None,
+                   cache_cohort: _CacheSplitCohort | None = None) -> dict[str, list[float]]:
     valid = [_valid_completion(record, check) for record in records]
     completed = [record for record, success in zip(records, valid) if success]
-    def clock_value(record, arrival_field, dispatch_field):
-        if "multi_user" in record.check_ids:
-            return user_latency(record, first=dispatch_field == "first_output_ms")
-        arrival = (record.load_point or {}).get("pattern") in {"constant", "poisson", "bursts"}
-        return getattr(record, arrival_field if arrival else dispatch_field)
 
     def stream_gap(record):
         if check == "multi_user" and (record.output_tokens == 0 or record.completion_tokens == 0):
@@ -768,13 +908,21 @@ def _metric_values(records: list[RequestRecord], *, check: str | None = None,
         return values
 
     timing = {
-        "latency_ms": lambda r: clock_value(r, "arrival_elapsed_ms", "elapsed_ms"),
-        "first_output_ms": lambda r: clock_value(r, "arrival_first_output_ms", "first_output_ms"),
+        "latency_ms": lambda r: _request_clock(r, first=False),
+        "first_output_ms": lambda r: _request_clock(r, first=True),
         "max_stream_gap_ms": stream_gap,
         "output_tokens_per_second": lambda r: _rate(r) if "multi_user" not in r.check_ids else None,
         "generation_tokens_per_second": lambda r: r.generation_tokens_per_second,
     }
-    values = {name: timing_values(name, measure) for name, measure in timing.items()}
+    values = {}
+    for name, measure in timing.items():
+        values[name] = timing_values(name, measure)
+        if name == "first_output_ms":
+            split = cache_cohort if cache_cohort is not None else _cache_split_cohort(records, check)
+            for metric, samples in split.samples.items():
+                values[metric] = [value for _, value in samples]
+                if timing_records is not None:
+                    timing_records[metric] = [record for record, _ in samples]
     return {
         "valid_completion_rate": [float(success) for success in valid],
         "error_rate": [float(_user_error(r) if check == "multi_user" else outcome in states.REQUEST_OUTCOME_ERRORS)
@@ -988,12 +1136,14 @@ def _load_work_comparison(current, old, *, compare_stream_options=True):
     return _stream_options_reason(current, old) if compare_stream_options else None, mix_changed
 
 
-def _input_work_changed(current, old, threshold, *, include_tail=False):
+def _input_work_changed(current, old, threshold, *, include_tail=False, compare_zero_baseline=False):
     cohorts = [[r.input_tokens for r in records if request_outcome(r) == "ok" and r.input_tokens is not None]
                for records in (current, old)]
     quantiles = (.5, .95) if include_tail else (.5,)
     for quantile in quantiles:
         current_input, old_input = (percentile(values, quantile) for values in cohorts)
+        if compare_zero_baseline and old_input == 0 and current_input is not None and current_input > 0:
+            return True
         if (current_input is not None and old_input is not None and old_input > 0
                 and abs(current_input - old_input)*100/old_input > threshold):
             return True
@@ -1015,6 +1165,16 @@ def _uncached_input_work_changed(current, old, threshold):
     if not any((r.cached_prompt_tokens or 0) > 0 for cohort in (current, old) for r in cohort):
         return False
     return _measured_token_work_changed(current, old, threshold, _uncached_input_tokens)
+
+
+def _split_histories_unmatched(current, old, check):
+    """Standalone sessions compare actual histories. Multi-user matching uses logical turns."""
+    histories = [r for records in (current, old) for r in records
+                 if check == "sessions" or r.workload.get("mode") == "live"]
+    if any(not (r.request_hash or "").strip() for r in histories):
+        return True
+    return bool(histories) and check != "multi_user" and (
+        Counter(r.request_hash for r in current) != Counter(r.request_hash for r in old))
 
 
 def _live_position(record):
@@ -2339,21 +2499,6 @@ def _request_timing_key(record):
             tuple(sorted(record.check_ids)), record.traffic_class, record.traffic_rate_rps, position)
 
 
-def _prompt_work(record):
-    timing = record.prefill
-    if (record.http_status != 200 or record.sent is not True or request_outcome(record) != "ok"
-            or timing is None or timing.source != "llamacpp.timings" or timing.scope != "per_request"
-            or type(timing.duration_ms) not in (int, float)
-            or not math.isfinite(timing.duration_ms) or timing.duration_ms <= 0):
-        return None
-    counts = timing.processed_tokens, timing.cached_tokens
-    if (any(type(count) is not int or count < 0 for count in counts)
-            or sum(counts) == 0 or record.input_tokens not in (None, sum(counts))
-            or record.cached_prompt_tokens not in (None, counts[1])):
-        return None
-    return counts
-
-
 def _request_workload(record):
     # Token probes and run-relative arrival and readiness times describe execution.
     # The saved condition and request hash identify the planned work.
@@ -2387,6 +2532,79 @@ def _request_timing_window(record):
     return start, end
 
 
+def _prefill_traffic_key(record):
+    """Match the generated workload across runs without serving its random nonce again."""
+    data = record.workload
+    length, order, planned_cache = (data.get(key) for key in ("prefill_length", "order", "planned_cache"))
+    if (record.check_ids != ["prefill"] or record.identity is not None
+            or type(length) is not int or length != record.requested_input_tokens
+            or record.fixture_id != f"prefill.{length}.v1"
+            or type(order) is not int or order < 0
+            or planned_cache not in ("unique", "repeat")
+            or not _is_workload_digest(shape := data.get("prefill_shape_hash"))):
+        return None
+    band = "cold" if planned_cache == "unique" else "cache_hit"
+    if record.scenario != f"prefill_{band}_{length}":
+        return None
+    return shape, order, planned_cache
+
+
+def _prefill_nonce_relationships(run, config, targets):
+    """Validate fresh prompts and exact repeats before removing nonce identity."""
+    settings = _prefill_settings(config)
+    if settings is None:
+        return set(), set()
+    cohorts = defaultdict(list)
+    unique_by_hash = defaultdict(list)
+    for record in run.requests:
+        if record.target not in targets or "prefill" not in record.check_ids or record.sent is not True:
+            continue
+        if (key := _prefill_traffic_key(record)) is None:
+            continue
+        cohorts[record.target, record.requested_input_tokens].append((key, record))
+        if key[2] == "unique" and _is_workload_digest(record.request_hash):
+            unique_by_hash[record.target, record.request_hash].append(record)
+    duplicate_uniques = set()
+    for records in unique_by_hash.values():
+        if len(records) > 1:
+            # The earliest use is still fresh. Do not use persistence order to
+            # decide which subsequent requests repeated that nonce.
+            first, second, *rest = sorted(records, key=_request_start)
+            if first.dispatch_ms == second.dispatch_ms:
+                duplicate_uniques.add(id(first))
+            duplicate_uniques.update(id(record) for record in (second, *rest))
+    members = defaultdict(list)
+    for check in run.checks:
+        if check.id == "prefill" and check.target in targets:
+            members[check.target].append(Counter(check.evidence_ids))
+    ids = Counter(record.id for record in run.requests)
+    validated = set()
+    for (target, length), cohort in cohorts.items():
+        if length not in settings.input_tokens or len(members[target]) != 1:
+            continue
+        cold = [(key, record) for key, record in cohort if key[2] == "unique"]
+        repeats = [(key, record) for key, record in cohort if key[2] == "repeat"]
+        if len(repeats) != 1 or sorted(key[1] for key, _ in cold) != list(range(settings.cold_repeats)):
+            continue
+        (repeat_key, repeat), = repeats
+        previous_key, previous = max(cold, key=lambda row: row[0][1])
+        membership = members[target][0]
+        if (repeat_key[:2] != (previous_key[0], settings.cold_repeats) or id(previous) in duplicate_uniques
+                or not _is_workload_digest(repeat.request_hash) or repeat.request_hash != previous.request_hash
+                or any(not row.id or ids[row.id] != 1 or membership[row.id] != 1 or row.sent is not True
+                       for row in (repeat, previous))):
+            continue
+        try:
+            ordered = sorted(cold, key=lambda row: row[0][1])
+            windows = [_request_timing_window(row) for _, row in ordered]
+            starts = [start for start, _ in windows[1:]] + [_request_start(repeat)]
+        except ValueError:
+            continue
+        if all(end <= start + WINDOW_TOLERANCE_MS for (_, end), start in zip(windows, starts)):
+            validated.add(repeat.id)
+    return duplicate_uniques, validated
+
+
 def _request_endpoint_history(run, config, target):
     """Index relevant routing, preparation and request intervals within a recorded origin."""
     targets, identities = _endpoint_targets(config, target)
@@ -2403,6 +2621,7 @@ def _request_endpoint_history(run, config, target):
         return identities[name], peer.get("route"), peer.get("parent"), _inference_headers(bindings)
 
     preflights = [(route(name), count) for name, count in _endpoint_preflights(run, targets, identities)]
+    duplicate_uniques, repeat_ids = _prefill_nonce_relationships(run, config, identities)
     rows = []
     unknown_from = math.inf
     for record in run.requests:
@@ -2427,8 +2646,12 @@ def _request_endpoint_history(run, config, target):
                 raise ValueError("Unknown request payload")
             timeout = (config["request_timeout_seconds"] if record.scenario == states.SETUP_PROBE_PERFORMANCE_EVIDENCE
                        else record.request_timeout_seconds)
+            repeat = (record.workload.get("planned_cache") == "repeat"
+                      or record.scenario.startswith("prefill_cache_hit_"))
+            if id(record) in duplicate_uniques or (repeat and record.id not in repeat_ids):
+                raise ValueError("Unverified prefill nonce relationship")
             work = (route(record.target, record.identity), record.scenario, record.condition_id,
-                    record.fixture_id, record.request_hash, record.stream, timeout,
+                    record.fixture_id, _prefill_traffic_key(record) or record.request_hash, record.stream, timeout,
                     record.traffic_class, record.traffic_rate_rps, record.workload.get("request_index"),
                     record.http_status, request_outcome(record),
                     json.dumps(record.load_point, sort_keys=True, allow_nan=False))
@@ -2509,24 +2732,15 @@ def _request_traffic_comparison(report, baseline, config, old_config, target):
     return reason
 
 
-def _qualified_first_output(record):
-    first, total = record.first_output_ms, record.elapsed_ms
-    return (first is not None and math.isfinite(first) and math.isfinite(total)
-            and 0 <= first <= total + WINDOW_TOLERANCE_MS and total > 0)
-
-
 def _request_timings(current, previous, traffic, *, settings_differ=False):
     measured = [record for record in current if record.prefill is not None and _ordinary_timing_request(record)]
     if not measured:
         return [], {}
     if settings_differ:
         return [], {"comparison_settings_differ": len(measured)}
-    try:
-        traffic_reason = traffic()
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return [], {"endpoint_traffic_unavailable": len(measured)}
-    if traffic_reason is None:
-        return [], {"endpoint_traffic_differs": len(measured)}
+    traffic_reason, traffic_error = traffic()
+    if traffic_error:
+        return [], {traffic_error: len(measured)}
 
     current_index, previous_index = _request_work_index(current), _request_work_index(previous)
     rows = []
@@ -2542,19 +2756,274 @@ def _request_timings(current, previous, traffic, *, settings_differ=False):
             exclusions["request_work_differs"] += 1
         elif _request_workload(record) != _request_workload(old):
             exclusions["request_work_differs"] += 1
-        elif (work := _prompt_work(record)) is None or work != _prompt_work(old):
+        elif (work := prompt_work(record)) is None or work != prompt_work(old):
             exclusions["prefill_evidence_unavailable"] += 1
         elif reason := traffic_reason(record, old):
             exclusions[reason] += 1
         else:
             first = None
-            if record.timing_schema == old.timing_schema and all(map(_qualified_first_output, (record, old))):
+            if record.timing_schema == old.timing_schema and all(map(qualified_first_output, (record, old))):
                 first = change(old.first_output_ms, record.first_output_ms)
             rows.append({"request_id": record.id, "baseline_request_id": old.id,
                          "scenario": record.scenario, "fixture_id": record.fixture_id,
                          "prefill_ms": change(old.prefill.duration_ms, record.prefill.duration_ms),
                          "first_output_ms": first})
     return rows, dict(exclusions)
+
+
+PREFILL_RATE_EXCLUSION_LABELS = {
+    "comparison_settings_differs": "Comparison settings differ",
+    "prefill_evidence_unavailable": "Prefill evidence unavailable",
+    "prefill_evidence_invalid": "Saved prefill evidence is inconsistent",
+    "prefill_definition_differs": "Prefill measurement version differs or is unavailable",
+    "prefill_build_differs": "llama.cpp builds differ",
+    "request_work_differs": "Prompt work or request settings differ",
+    "endpoint_traffic_unavailable": "Endpoint traffic evidence unavailable",
+    "endpoint_traffic_differs": "Endpoint traffic or routing differs",
+}
+
+
+def _prefill_window_omissions(report, baseline):
+    """Identify lengths unique to each run whose window skip is attested for every target."""
+    configs = [run.manifest.get("config", {}) for run in (report, baseline)]
+    latest, prior = (_prefill_settings(config) for config in configs)
+    if (latest is None or prior is None or latest.input_tokens == prior.input_tokens
+            or latest.max_tokens != prior.max_tokens or latest.cold_repeats != prior.cold_repeats):
+        return None
+
+    def effective_prefill(run):
+        effective = run.manifest.get("effective_checks")
+        return effective.get("prefill") if isinstance(effective, dict) else None
+
+    current_effective, old_effective = effective_prefill(report), effective_prefill(baseline)
+    if (not isinstance(current_effective, dict) or current_effective != old_effective
+            or not current_effective.get("request_timeout_seconds")):
+        return None
+
+    current, old = set(latest.input_tokens), set(prior.input_tokens)
+    omitted = current - old, old - current
+    for run, config, settings, extra in zip((report, baseline), configs, (latest, prior), omitted):
+        if extra and not _prefill_window_skipped(run, config, settings, extra):
+            return None
+    return omitted
+
+
+def _prefill_window_skipped(run, config, settings, lengths):
+    from .prefill import (
+        CACHE_HIT, COLD, DEFINITION_ID, INPUT_TOKEN_TOLERANCE, THRESHOLDS, condition_summary_matches, scenario,
+    )
+    from .workload_versions import WORKLOAD_VERSIONS
+
+    if not is_supported_schema(run.schema_version) or run.manifest.get("prefill_workload_version") != WORKLOAD_VERSIONS["prefill"]:
+        return False
+    targets = config.get("targets")
+    if not isinstance(targets, list) or not targets:
+        return False
+    if any(not isinstance(target, dict) or not isinstance(target.get("name"), str) for target in targets):
+        return False
+
+    scenario_ids = {scenario(condition, length) for length in lengths for condition in (COLD, CACHE_HIT)}
+    scenario_ids.update(f"prefill_preparation_{length}" for length in lengths)
+    if any(record.scenario in scenario_ids or record.condition_id in scenario_ids
+           or ("prefill" in record.check_ids and any(
+               record.workload.get("prefill_length") == length or record.requested_input_tokens == length
+               or record.fixture_id == f"prefill.{length}.v1"
+               for length in lengths))
+           for record in run.requests):
+        return False
+
+    for target in targets:
+        name = target["name"]
+        checks = [check for check in run.checks if check.id == "prefill" and check.target == name]
+        if len(checks) != 1:
+            return False
+        summary = checks[0].metrics.get("prefill")
+        if (not isinstance(summary, dict) or summary.get("definition") != {"id": DEFINITION_ID, "thresholds": THRESHOLDS}
+                or not isinstance(entries := summary.get("lengths"), list)):
+            return False
+        for length in lengths:
+            selected = [entry for entry in entries
+                        if isinstance(entry, dict) and type(entry.get("requested_input_tokens")) is int
+                        and entry["requested_input_tokens"] == length]
+            if len(selected) != 1:
+                return False
+            entry = selected[0]
+            if (type(window := entry.get("window")) is not int or window <= 0
+                    or not isinstance(source := entry.get("window_source"), str) or not source
+                    or not isinstance(conditions := entry.get("conditions"), dict)):
+                return False
+            local_count = entry.get("local_input_tokens")
+            tolerance = length * INPUT_TOKEN_TOLERANCE
+            if type(local_count) is not int or local_count <= 0 or abs(local_count - length) > tolerance:
+                return False
+            # Only the first calibration count was saved. A later prompt may have been longer.
+            max_input_tokens = local_count if settings.cold_repeats == 1 else length + math.floor(tolerance)
+            if max_input_tokens + settings.max_tokens <= window:
+                return False
+            for condition, planned in ((COLD, settings.cold_repeats), (CACHE_HIT, 1)):
+                saved = conditions.get(condition)
+                rows = [row for row in run.conditions if row.get("target") == name
+                        and row.get("condition_id") == scenario(condition, length)]
+                if not condition_summary_matches(
+                    saved, [], condition=condition, length=length, planned=planned,
+                    include_first_output=True, window_exceeded=True,
+                ):
+                    return False
+                if len(rows) != 1:
+                    return False
+                row = rows[0]
+                if (row.get("planned_kind") != "exact" or row.get("check_id") != "prefill"
+                        or row.get("planned_condition") is not True or row.get("lifecycle_status") != "finished"
+                        or row.get("status") != states.CONDITION_AGGREGATE_SKIPPED
+                        or row.get("aggregate_status") != states.CONDITION_AGGREGATE_SKIPPED
+                        or row.get("request_statuses") != {}):
+                    return False
+                counts = dict.fromkeys(("sent", "started", "running", "completed", "failed"), 0)
+                counts.update(planned=planned, not_sent=planned, not_started=planned)
+                if any(type(row.get(key)) is not int or row[key] != count for key, count in counts.items()):
+                    return False
+    return True
+
+def _prefill_saved_positions(run, target, settings):
+    from .first_answer import TIMING_MEASUREMENT_VERSION
+    from .prefill import COLD, DEFINITION_ID, THRESHOLDS
+    from .workload_versions import WORKLOAD_VERSIONS
+
+    checks = [check for check in run.checks if check.target == target and check.id == "prefill"]
+    if len(checks) != 1 or not is_supported_schema(run.schema_version):
+        return {}, "prefill_evidence_unavailable"
+    timing_version = run.manifest.get("timing_measurement_version")
+    if type(timing_version) is not int or timing_version != TIMING_MEASUREMENT_VERSION:
+        return {}, "endpoint_traffic_unavailable"
+    check = checks[0]
+    summary = check.metrics.get("prefill")
+    if not isinstance(summary, dict) or not isinstance(entries := summary.get("lengths"), list):
+        return {}, "prefill_evidence_invalid"
+    version = run.manifest.get("prefill_workload_version")
+    if (type(version) is not int or version != WORKLOAD_VERSIONS["prefill"]
+            or summary.get("definition") != {"id": DEFINITION_ID, "thresholds": THRESHOLDS}):
+        return {}, "prefill_definition_differs"
+    if run.manifest.get("outcome_counting_version") != states.OUTCOME_COUNTING_VERSION:
+        return {}, "prefill_evidence_unavailable"
+
+    ids = Counter(record.id for record in run.requests)
+    members = Counter(check.evidence_ids)
+    by_length = defaultdict(list)
+    for record in run.requests:
+        if record.target != target or "prefill" not in record.check_ids:
+            continue
+        length = record.workload.get("prefill_length")
+        if type(length) is int and record.workload.get("planned_cache") == "unique":
+            by_length[length].append(record)
+    digests = Counter(record.request_hash for cohort in by_length.values() for record in cohort
+                      if _is_workload_digest(record.request_hash))
+
+    saved = defaultdict(list)
+    for entry in entries:
+        if isinstance(entry, dict) and type(length := entry.get("requested_input_tokens")) is int:
+            saved[length].append(entry)
+    positions = {}
+    for length in settings.input_tokens:
+        if len(saved[length]) != 1:
+            continue
+        conditions = saved[length][0].get("conditions")
+        cold = conditions.get(COLD) if isinstance(conditions, dict) else None
+        if (not isinstance(cold, dict) or type(cold.get("planned")) is not int
+                or cold["planned"] != settings.cold_repeats
+                or not isinstance(request_ids := cold.get("request_ids"), list)
+                or any(not isinstance(value, str) for value in request_ids)
+                or Counter(request_ids) != Counter(record.id for record in by_length[length])):
+            continue
+        cohort = {}
+        for record in by_length[length]:
+            if (not record.id or ids[record.id] != 1 or members[record.id] != 1
+                    or not _is_workload_digest(record.request_hash) or digests[record.request_hash] != 1
+                    or (key := _prefill_traffic_key(record)) is None
+                    or key[1] >= settings.cold_repeats or key[1] in cohort):
+                break
+            cohort[key[1]] = record
+        else:
+            positions[length] = (dict(sorted(cohort.items())), cold)
+    return positions, None
+
+
+def _compare_prefill_rates(report, baseline, target, config, old_config, traffic, *, settings_differ):
+    """Describe cold rates only when each planned position has comparable saved evidence."""
+    from .prefill import COLD, DEFINITION_ID, condition_summary_matches, prefill_rate
+
+    latest, prior = _prefill_settings(config), _prefill_settings(old_config)
+    if latest is None and prior is None:
+        return []
+    current, current_error = _prefill_saved_positions(report, target, latest) if latest else ({}, None)
+    old, old_error = _prefill_saved_positions(baseline, target, prior) if prior else ({}, None)
+    # The allowed lengths come from the actual saved settings, never model defaults.
+    lengths = sorted(set(latest.input_tokens if latest else ()) | set(prior.input_tokens if prior else ()))
+
+    def compare_pair(record, previous):
+        if record is None or previous is None:
+            return "prefill_evidence_unavailable", None
+        if (record.workload.get("prefill_definition") != DEFINITION_ID
+                or previous.workload.get("prefill_definition") != DEFINITION_ID):
+            return "prefill_definition_differs", None
+        rate, old_rate = prefill_rate(record), prefill_rate(previous)
+        if rate is None or old_rate is None:
+            return "prefill_evidence_unavailable", None
+        if record.prefill_build_sha256 != previous.prefill_build_sha256:
+            return "prefill_build_differs", None
+        if (_prefill_traffic_key(record) != _prefill_traffic_key(previous)
+                or record.requested_max_tokens != latest.max_tokens
+                or previous.requested_max_tokens != prior.max_tokens
+                or prompt_work(record, allow_budget_exhausted=True)
+                != prompt_work(previous, allow_budget_exhausted=True)):
+            return "request_work_differs", None
+        if any(type(timeout) not in (int, float) or not 0 < timeout <= float_info.max
+               for timeout in (record.request_timeout_seconds, previous.request_timeout_seconds)):
+            return "endpoint_traffic_unavailable", None
+        endpoint_reason, traffic_error = traffic()
+        if reason := traffic_error or endpoint_reason(record, previous):
+            return reason, None
+        return None, (rate, old_rate)
+
+    result = []
+    for length in lengths:
+        planned = max(settings.cold_repeats for settings in (latest, prior)
+                      if settings is not None and length in settings.input_tokens)
+        exclusions = Counter()
+        matched = []
+        change = None
+        reason = current_error or old_error
+        if (settings_differ or latest is None or prior is None or length not in latest.input_tokens
+                or length not in prior.input_tokens or latest.cold_repeats != prior.cold_repeats
+                or latest.max_tokens != prior.max_tokens):
+            reason = "comparison_settings_differs"
+        elif reason is None and (length not in current or length not in old):
+            reason = "prefill_evidence_invalid"
+        if reason is not None:
+            exclusions[reason] = planned
+        else:
+            (current_positions, current_summary), (old_positions, old_summary) = current[length], old[length]
+            for position in range(planned):
+                reason, rates = compare_pair(current_positions.get(position), old_positions.get(position))
+                if reason:
+                    exclusions[reason] += 1
+                else:
+                    matched.append(rates)
+            if len(matched) == planned:
+                after, before = (median(side) for side in zip(*matched))
+                one_build = len({record.prefill_build_sha256 for record in current_positions.values()}) == 1
+                summaries_agree = all(
+                    summary.get("state") == states.PREFILL_MEASURED and summary.get("n") == planned
+                    and condition_summary_matches(summary, positions.values(), condition=COLD, length=length, planned=planned)
+                    for positions, summary in ((current_positions, current_summary), (old_positions, old_summary))
+                )
+                if one_build and summaries_agree:
+                    change = {"baseline": before, "current": after, "delta": after - before}
+                else:
+                    matched.clear()
+                    exclusions["prefill_evidence_invalid" if one_build else "prefill_build_differs"] = planned
+        result.append({"input_tokens": length, "matched": len(matched), "planned": planned,
+                       "tokens_per_second": change, "exclusions": dict(exclusions)})
+    return result
 
 
 def _cancellation_grading(check: CheckResult | None) -> int | None:
@@ -2644,6 +3113,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                   "Gateway policy acceptance compares qualified observations under matching declarations without timing inference.",
     }
     timed_records, old_timed_records = defaultdict(list), defaultdict(list)
+    current_ids, old_ids = (Counter(record.id for record in run.requests) for run in (report, baseline))
     if any(record.prefill is not None for record in report.requests):
         for record in report.requests:
             timed_records[record.target].append(record)
@@ -2815,7 +3285,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         qualified_user_probes = {row["scenario"] for row in user_rows if row.get("timing_exposure_qualified")}
         # Optional observations and checks without inference/acceptance cohorts
         # do not participate in baseline verdicts or sample-collection guidance.
-        non_request_checks = {"gpu", "scale_down"}
+        non_request_checks = {"gpu", "scale_down", "prefill"}
         non_verdict_checks = non_request_checks | {
             check.id for run in (report, baseline) for check in run.checks
             if check.target == name and not check.required
@@ -2905,8 +3375,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 scheduled_user = check == "multi_user" and workload.get("scenario") in {"arrivals", "recovery"}
                 track_timing = conversation_user or scheduled_user
                 current_timing, old_timing = {}, {}
-                current_metrics = _metric_values(current_records, check=check, timing_records=current_timing)
-                old_metrics = _metric_values(old_records, check=check, timing_records=old_timing)
+                current_split = _cache_split_cohort(current_records, check, current_ids)
+                old_split = _cache_split_cohort(old_records, check, old_ids)
+                current_metrics = _metric_values(current_records, check=check, timing_records=current_timing,
+                                                 cache_cohort=current_split)
+                old_metrics = _metric_values(old_records, check=check, timing_records=old_timing,
+                                             cache_cohort=old_split)
                 current_work, old_work = (_output_work(records, check=check) for records in record_cohorts)
                 if not work_reason:
                     outputs = _output_observations(check, scenario, current_work, old_work)
@@ -2927,11 +3401,22 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                           and Counter(r.request_hash for r in current_records)
                                           != Counter(r.request_hash for r in old_records))
                 input_work_changed = _input_work_changed(*record_cohorts, threshold)
+                # Without requests outside the cached group, the cached row only repeats the pooled row.
+                cache_split = any(cohort.reported[True] for cohort in (current_split, old_split)) and any(
+                    cohort.completions > cohort.reported[True] or cohort.ambiguous_ids["first_output_uncached_ms"]
+                    for cohort in (current_split, old_split))
+                cache_share_warning = _cache_share_warning(current_split, old_split)
                 for metric, values in current_metrics.items():
-                    timing_metric = _TAIL_TIMING_METRICS.get(metric, metric)
+                    split = metric in _CACHE_SPLIT_METRICS
+                    if split and not cache_split:
+                        continue
+                    if not split and not values and not old_metrics[metric]:
+                        continue
+                    timing_metric = _CACHE_SPLIT_METRICS.get(metric) or _TAIL_TIMING_METRICS.get(metric, metric)
+                    cohort_metric = metric if split else timing_metric
                     is_tail = metric in _TAIL_TIMING_METRICS
                     measured_conversation = conversation_user and timing_metric in TIMING_METRICS
-                    if (work_reason and not measured_conversation) or (not values and not old_metrics[metric]):
+                    if work_reason and not measured_conversation:
                         continue
                     # A p95 needs enough samples; below the floor the median row already
                     # covers the metric, so omit tail rows rather than add "not comparable" noise.
@@ -2947,23 +3432,45 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     metric_live_inputs, metric_live_output = live_inputs_differ, live_output_differs
                     metric_fixed_output = False
                     generation_work_changed = visible_work_changed = recovery_work_changed = False
-                    if (track_timing or is_tail) and timing_metric in TIMING_METRICS:
-                        current_samples, old_samples = current_timing[timing_metric], old_timing[timing_metric]
-                        metric_work_reason, metric_mix_changed = (
-                            _load_work_comparison(current_samples, old_samples, compare_stream_options=False)
-                            if current_samples and old_samples else (None, False))
+                    if (track_timing or is_tail or split) and timing_metric in TIMING_METRICS:
+                        current_samples, old_samples = current_timing[cohort_metric], old_timing[cohort_metric]
+                        if split and check not in {"load", "multi_user"}:
+                            metric_work_reason, metric_mix_changed = (
+                                "Missing or different request shapes or proportions."
+                                if current_samples and old_samples and shapes(current_samples) != shapes(old_samples)
+                                else None), False
+                        else:
+                            metric_work_reason, metric_mix_changed = (
+                                _load_work_comparison(current_samples, old_samples, compare_stream_options=False)
+                                if current_samples and old_samples else (None, False))
                         current_output = _output_work(current_samples, check=check)
                         old_output = _output_work(old_samples, check=check)
                         metric_output_changed = _different_output_work(
                             current_output, old_output, threshold) or (
                             is_tail and _output_tail_shifted(current_samples, old_samples, threshold, check=check))
-                    if measured_conversation:
-                        metric_input_changed = _input_work_changed(current_samples, old_samples, threshold)
-                        metric_live_inputs = _live_input_work_changed(current_samples, old_samples, threshold)
+                    empty_split = split and (not current_samples or not old_samples)
+                    split_histories_unmatched = False
+                    if split and check != "load":
+                        split_histories_unmatched = not empty_split and _split_histories_unmatched(
+                            current_samples, old_samples, check)
+                        metric_live_inputs = split_histories_unmatched
+                        metric_live_output = False
+                    if not empty_split and (measured_conversation or (split and check == "multi_user")):
+                        metric_live_inputs = metric_live_inputs or _live_input_work_changed(
+                            current_samples, old_samples, threshold)
                         metric_live_output = (not metric_live_inputs and _live_input_work_changed(
                             current_samples, old_samples, threshold, compare_output=True))
+                    if measured_conversation:
                         metric_fixed_output = _fixed_generation_work_changed(current_samples, old_samples, threshold)
-                    if scheduled_user and timing_metric in TIMING_METRICS:
+                    if measured_conversation or split:
+                        metric_input_changed = _input_work_changed(
+                            current_samples, old_samples, threshold, compare_zero_baseline=split)
+                    if split:
+                        # The point-level shape mix still qualifies each cohort, as it does tail rows.
+                        metric_mix_changed |= mix_changed
+                        if not empty_split:  # Partial reuse leaves different prompt work in either group.
+                            metric_input_changed |= _uncached_input_work_changed(current_samples, old_samples, threshold)
+                    if scheduled_user and timing_metric in TIMING_METRICS and not empty_split:
                         metric_input_changed = (_measured_token_work_changed(current_samples, old_samples, threshold,
                                                                              lambda r: r.input_tokens)
                                                 or _uncached_input_work_changed(current_samples, old_samples, threshold))
@@ -2986,7 +3493,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                         warnings.append({"code": code, "message": message})
                         if not preserve_failure or row["status"] != "fail":
                             row["status"] = "inconclusive"
-                    if (metric_input_changed or metric_live_inputs) and timing_metric in TIMING_METRICS:
+                    if split_histories_unmatched:
+                        warn("input_work_changed", "Request histories differ or are missing; timing requires matching histories.")
+                    elif (metric_input_changed or metric_live_inputs) and timing_metric in TIMING_METRICS:
                         warn("input_work_changed", "Observed input work differs or lacks evidence; timing requires comparable input work."
                              if scheduled_user else "Observed input work or live generated histories differ; timing is not like-for-like.")
                     if generation_work_changed and timing_metric in TIMING_METRICS:
@@ -3011,7 +3520,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     if metric_mix_changed:
                         warn("request_mix_changed", "Request work identity shares differ by more than 10 percentage points; observed aggregate values reflect different request mixes.")
                     if timing_metric in TIMING_METRICS:
-                        stream_reason = _stream_options_reason(current_timing[timing_metric], old_timing[timing_metric])
+                        stream_reason = _stream_options_reason(current_timing[cohort_metric], old_timing[cohort_metric])
                         if stream_reason:
                             warn("stream_options_changed", stream_reason)
                         if unqualified_user_probe:
@@ -3026,8 +3535,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                         detail = point.get("concurrency_reason") or point.get("reason") or "Client occupancy or stream concurrency evidence is insufficient."
                                         message = f"{label} requested concurrency was not delivered or evidenced; {detail} Server queueing is not established."
                                     warn("load_not_delivered", message, preserve_failure=label == "Current")
-                        quality = {"Current": _timing_quality(report, name, current_samples, (timing_metric,)),
-                                   "Baseline": _timing_quality(baseline, name, old_samples, (timing_metric,))}
+                        quality = {label: _timing_quality(run, name, samples, (timing_metric,))
+                                   for label, run, samples in (("Current", report, current_samples),
+                                                               ("Baseline", baseline, old_samples))
+                                   if not split or samples}
                         delayed_runs = [label for label, item in quality.items() if item["status"] == "client_delayed"]
                         row["timing_quality"] = quality
                         if delayed_runs:
@@ -3047,16 +3558,39 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                 warn("client_delayed", delay + " Some waiting time may come from Giraffe, "
                                      "so endpoint timing attribution is uncertain.")
                         if check == "load" and timing_metric in {"latency_ms", "first_output_ms"}:
-                            completed_counts = [sum(request_outcome(r) == "ok" for r in cohort)
-                                                for cohort in (current_records, old_records)]
-                            if len(values) < completed_counts[0] or len(old_metrics[metric]) < completed_counts[1]:
+                            missing_timing = (current_split.measured < current_split.completions
+                                              or old_split.measured < old_split.completions) if split else any(
+                                len(metrics[timing_metric]) < sum(request_outcome(r) == "ok" for r in cohort)
+                                for metrics, cohort in ((current_metrics, current_records), (old_metrics, old_records)))
+                            if missing_timing:
                                 warn("missing_timing", "Per-response timing evidence is incomplete; missing clocks remain unknown.")
                         if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
                             warn("timing_version", "Client timing measurement boundaries differ; rerun the baseline.")
+                    if split:
+                        row["cache_unknown_samples"] = {"current": current_split.unknown, "baseline": old_split.unknown}
+                        current_ambiguous, old_ambiguous = (cohort.ambiguous_ids[metric]
+                                                            for cohort in (current_split, old_split))
+                        if current_ambiguous or old_ambiguous:
+                            warn("cache_request_ids_ambiguous",
+                                 f"{current_ambiguous} current and {old_ambiguous} baseline "
+                                 "first-answer samples in this cache group had blank or duplicate request IDs and were excluded.")
+                        if any(Fraction(cohort.unknown, cohort.measured) > Fraction(1, 10)
+                               for cohort in (current_split, old_split) if cohort.measured):
+                            warn("cache_evidence_missing",
+                                 f"{current_split.unknown} current and {old_split.unknown} baseline first-answer "
+                                 "samples lacked usable prompt-cache evidence and are excluded from cached and uncached rows.",
+                                 preserve_failure=True)
+                        if cache_share_warning:
+                            warn("cache_share_changed", cache_share_warning)
                     if warnings:
                         if initial_uncertainty:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                         row["reason"] = " ".join(warning["message"] for warning in warnings)
+                    # Comparable but variable samples retain their computed interval.
+                    if split and row["status"] == "inconclusive" and (warnings or "worsening_interval_95" not in row):
+                        row["change_withheld"] = True
+                        for field in ("observed_delta", "observed_change", "worsening", "worsening_interval_95"):
+                            row.pop(field, None)
                     row["warnings"] = warnings
                     row.update(check=check, scenario=scenario,
                                output_work={"current": current_output, "baseline": old_output},
@@ -3088,6 +3622,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                                       bool(old_groups.get(("load", exclusion["scenario"])))))
         assessed = [row for row in rows if "worsening" in row and row["status"] in {"pass", "fail"}]
         failures = [row for row in assessed if row["status"] == "fail"]
+        # A split row breaks down its pooled median, so a slowdown both report counts once.
+        pooled_failures = {(row["check"], row["scenario"]) for row in failures if row["metric"] == "first_output_ms"}
+        failures = [row for row in failures if row["metric"] not in _CACHE_SPLIT_METRICS
+                    or (row["check"], row["scenario"]) not in pooled_failures]
         # A sparse secondary metric cannot invalidate an otherwise measured check.
         # Coverage must nevertheless concern that check's actual verdict evidence.
         verdict_metrics = {
@@ -3105,7 +3643,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                            and check.status != "skipped"
                            and (check.id not in non_verdict_checks or check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS)
                            and check.id in config.get("checks", []) and check.id in request_paths}
-        covered = {row["check"] for row in assessed
+        # Cached/uncached rows break down an already counted metric: they can fail the
+        # target but never add coverage or change the comparable / not-comparable counts.
+        primary = [row for row in assessed if row["metric"] not in _CACHE_SPLIT_METRICS]
+        covered = {row["check"] for row in primary
                    if row["metric"] in verdict_metrics.get(row["check"], {row["metric"]})}
         if current_access and (current_access.status != "pass"
                                or current_access.metrics.get("gateway_access", {}).get("coverage_complete") is not True):
@@ -3132,6 +3673,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                               if (load_tests or {}).get("reason_code") == "no_accepted_baseline" else
                               rc.reason("baseline_nothing_comparable", reason_codes=reason_codes,
                                         missing_checks=missing_checks))
+        show_no_verdict_metrics = False
         if failures or load_failures:
             status = "fail"
             summary = f"{len(failures)} material metric regression(s) against {baseline.run_id}."
@@ -3147,10 +3689,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 summary += " Other scenarios could not be compared: " + " ".join(verdict_reasons)
         elif verdict_reasons:
             status = "inconclusive"
-            prefix = ("Nothing comparable between the runs. " if not assessed and not point_count
-                      else "Baseline comparison is inconclusive: ")
+            show_no_verdict_metrics = not primary and not point_count
+            prefix = "" if show_no_verdict_metrics else "Baseline comparison is inconclusive: "
             baseline_reasons = ([nothing_comparable]
-                       if not assessed and not point_count else
+                       if show_no_verdict_metrics else
                        [rc.reason("baseline_partially_comparable", reason_codes=reason_codes,
                                   missing_checks=missing_checks)])
             summary = prefix + " ".join(verdict_reasons)
@@ -3158,11 +3700,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 summary += " No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif missing_checks:
             status = "inconclusive"
-            prefix = "Nothing comparable between the runs. " if not assessed and not point_count else ""
+            show_no_verdict_metrics = not primary and not point_count
             baseline_reasons = ([nothing_comparable]
-                       if not assessed and not point_count else
+                       if show_no_verdict_metrics else
                        [rc.reason("baseline_check_not_covered", missing_checks=missing_checks)])
-            summary = prefix + "No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
+            summary = "No comparable verdict metric for selected check(s): " + ", ".join(missing_checks) + "."
         elif (load_tests is not None and load_tests["status"] == "inconclusive"
               and load_tests.get("reason_code") != "no_accepted_baseline"):
             # A comparable point covers the selected check, but cannot establish
@@ -3174,18 +3716,19 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                  not_established_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_CURRENT, 0),
                                  not_tested_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_TESTED_IN_CURRENT, 0),
                                  work_changed=acceptance_counts.get(states.LOAD_ACCEPTANCE_WORK_CHANGED, 0))]
-        elif not assessed and not point_count:
+        elif not primary and not point_count:
             status = "inconclusive"
-            summary = "Nothing comparable between the runs."
+            show_no_verdict_metrics = True
+            summary = ""
             baseline_reasons = [nothing_comparable]
         else:
             status = "pass"
             baseline_reasons = []
-            measurements = ([f"{len(assessed)} comparable metric(s)"] if assessed else [])
+            measurements = ([f"{len(primary)} comparable metric(s)"] if primary else [])
             if point_count:
                 measurements.append(f"{point_count} comparable acceptance point(s)")
             summary = "No material regression detected in " + " and ".join(measurements) + "."
-        excluded = len(rows) - len(assessed)
+        excluded = sum(row.get("metric") not in _CACHE_SPLIT_METRICS for row in rows) - len(primary)
         if (load_tests and load_tests["reason"] not in summary
                 and (load_tests["status"] == "inconclusive"
                      or any(load_tests.get("summary_counts", {}).get(change) for change in (states.LOAD_ACCEPTANCE_GAINED, states.LOAD_ACCEPTANCE_LOST)))):
@@ -3208,9 +3751,17 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                  "telemetry": {"current": report.observations.get("targets", {}).get(name, {}).get("serving_telemetry"),
                                "baseline": baseline.observations.get("targets", {}).get(name, {}).get("serving_telemetry")},
                  "comparisons": rows}
+
+        @cache
+        def traffic():
+            try:
+                reason = _request_traffic_comparison(report, baseline, config, old_config, name)
+            except (KeyError, TypeError, ValueError, OverflowError):
+                return None, "endpoint_traffic_unavailable"
+            return reason, "endpoint_traffic_differs" if reason is None else None
+
         request_timings, timing_exclusions = _request_timings(
-            timed_records[name], old_timed_records[name],
-            lambda: _request_traffic_comparison(report, baseline, config, old_config, name),
+            timed_records[name], old_timed_records[name], traffic,
             settings_differ=bool(identity_reasons) or any(
                 detail["code"] not in {"evaluation_failed", "judge_incomplete"}
                 for detail in reason_details.values()
@@ -3220,6 +3771,20 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             entry["request_timings"] = request_timings
         if timing_exclusions:
             entry["request_timing_exclusions"] = timing_exclusions
+        prefill_rates = _compare_prefill_rates(
+            report, baseline, name, config, old_config, traffic,
+            settings_differ=bool(identity_reasons) or any(
+                detail["code"] in {"config_invalid", "config_unsupported"} for detail in reason_details.values()
+            ),
+        )
+        if prefill_rates:
+            entry["prefill_rates"] = prefill_rates
+        if show_no_verdict_metrics:
+            headline = ("No pass/fail metrics were comparable. Prompt processing rates are reported separately."
+                        if any(row["tokens_per_second"] is not None for row in prefill_rates)
+                        else "Nothing comparable between the runs.")
+            summary = f"{headline} {summary.lstrip()}" if summary else headline
+            entry["summary"] = summary
         entry["comparability"] = states.worst_baseline_comparability([
             states.baseline_comparability([detail["code"] for detail in entry["reason_details"]]),
             _load_point_comparability(load_tests)])
@@ -3229,7 +3794,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         result.checks.append(CheckResult(
             id="baseline", target=name, title="Baseline comparison", required=True,
             status=status, summary=summary,
-            metrics={"compared_metrics": len(assessed), "excluded_metrics": excluded,
+            metrics={"compared_metrics": len(primary), "excluded_metrics": excluded,
                      "regressions": len(failures) + len(load_failures),
                      "baseline_run_id": baseline.run_id},
             evidence_ids=list(dict.fromkeys(rid for row in failures + load_failures
@@ -3241,6 +3806,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     comparison["status"] = overall_status(baseline_checks)
     comparison["comparability"] = states.worst_baseline_comparability([
         entry["comparability"] for entry in comparison["targets"]])
+    if any(row["metric"] in _CACHE_SPLIT_METRICS for entry in comparison["targets"] for row in entry["comparisons"]):
+        comparison["method"] += (" First-answer time is also compared separately for requests that reused at least half of their prompt "
+                                 "tokens from cache and requests that reused less; requests without usable cache evidence are counted as unknown.")
     result.baseline = comparison
     interrupted = {(item["target"], item["id"]) for item in
                    result.observations.get("resources", {}).get("memory_interrupted_checks", [])}
@@ -3316,7 +3884,8 @@ def _retained(report: RunReport) -> RunReport:
 
 
 def _without_response(record: RequestRecord) -> RequestRecord:
-    updates: dict[str, Any] = {"output": "", "reasoning": "", "tool_calls": [], "assistant_message": None}
+    updates: dict[str, Any] = {"output": "", "reasoning": "", "tool_calls": [], "assistant_message": None,
+                               "server_message": None}
     if request_outcome(record) == "budget_exhausted":
         # Retain the existence of reasoning after removing its response body.
         updates["reasoning_stripped"] = True
@@ -3339,6 +3908,7 @@ def _without_response(record: RequestRecord) -> RequestRecord:
 
 def _has_response(record: RequestRecord) -> bool:
     return bool(record.output or record.reasoning or record.tool_calls or record.assistant_message
+                or record.server_message
                 or (record.logprob_evidence and record.logprob_evidence.tokens)
                 or (record.judgement and any(v.reason for v in record.judgement.votes))
                 or (record.tool_conversation and (record.tool_conversation.get("final_content")
@@ -3704,6 +4274,8 @@ def _summary_signed(value: float) -> str:
 
 
 def _summary_change(row: dict[str, Any]) -> str:
+    if row.get("change_withheld"):
+        return "Not comparable"
     change = row.get("observed_change")
     if isinstance(change, (int, float)) and math.isfinite(change):
         unit = " percentage points" if row.get("change_unit") == "percentage_points" else "%"
@@ -3777,6 +4349,36 @@ def _public_request_timings(rows):
     return projected
 
 
+def _public_prefill_rates(rows):
+    if not isinstance(rows, list):
+        return []
+    projected = {}
+    duplicates = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        length, matched, planned = (row.get(key) for key in ("input_tokens", "matched", "planned"))
+        if (any(type(value) is not int for value in (length, matched, planned))
+                or not 1024 <= length <= 262144 or not 0 <= matched <= planned <= 20 or planned == 0):
+            continue
+        exclusions = row.get("exclusions")
+        counts = {}
+        if isinstance(exclusions, dict):
+            counts = {code: count for code in PREFILL_RATE_EXCLUSION_LABELS
+                      if type(count := exclusions.get(code)) is int and 0 < count <= planned}
+        if sum(counts.values()) != planned - matched:
+            continue
+        change = _public_timing_change(row.get("tokens_per_second"), positive=True)
+        if change is None and matched == planned:
+            continue
+        if length in projected:
+            duplicates.add(length)
+        projected[length] = {"input_tokens": length, "matched": matched, "planned": planned,
+                             "tokens_per_second": change if matched == planned else None, "exclusions": counts}
+    # Two reports can each contribute eight distinct planned lengths.
+    return [projected[length] for length in sorted(projected.keys() - duplicates)] if len(projected) <= 16 else []
+
+
 def comparison_target_for_display(target: dict) -> dict:
     """Project saved comparison diagnostics and expand a recorded URL reason."""
     if "request_timings" in target or "request_timing_exclusions" in target:
@@ -3789,6 +4391,10 @@ def comparison_target_for_display(target: dict) -> dict:
                       if type(count := exclusions.get(code)) is int and 0 < count < 2**53}
             if counts:
                 target["request_timing_exclusions"] = counts
+    if "prefill_rates" in target:
+        target = dict(target)
+        if rates := _public_prefill_rates(target.pop("prefill_rates")):
+            target["prefill_rates"] = rates
     if "host_memory" in target:
         target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."
@@ -3854,7 +4460,9 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
     labels = {"correctness_rate": "Correct answers", "valid_completion_rate": "Completed valid responses",
               "error_rate": "Request errors", "latency_ms": "Full response time",
               "latency_p95_ms": "Full response time · p95", "first_output_ms": "First useful output",
-              "first_output_p95_ms": "First useful output · p95", "max_stream_gap_ms": "Longest pause per response",
+              "first_output_p95_ms": "First useful output · p95",
+              "first_output_uncached_ms": "First useful output · mostly uncached prompt",
+              "first_output_cached_ms": "First useful output · mostly cached prompt", "max_stream_gap_ms": "Longest pause per response",
               "max_stream_gap_p95_ms": "Longest pause per response · p95",
               "output_tokens_per_second": "Output rate, including initial wait",
               "generation_tokens_per_second": "Generation pace", "output_tokens": "Answer length · tokens",
@@ -3905,14 +4513,18 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                              "No material change": "No material regression"}.get(_baseline_verdict(row)[0], "Inconclusive"),
                          "reason": row_reason, "samples": " · ".join(
                              (f"{side.capitalize()} {row[side + '_samples']} dispatched" if row.get("sample_basis") == "dispatched"
-                              else f"{side.capitalize()} n={row[side + '_samples']}") if row.get(side + "_samples") is not None
+                              else f"{side.capitalize()} n={row[side + '_samples']}"
+                              + (f" · {unknown} unknown cache" if (unknown := (row.get("cache_unknown_samples") or {}).get(side)) else ""))
+                             if row.get(side + "_samples") is not None
                              else f"{side.capitalize()} samples not recorded" for side in ("baseline", "current")),
                          "evidence_section": section,
                          "evidence_id": row["_evidence_id"]}
             changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
             severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
             empty = display["baseline"] == display["current"] == "Not recorded"
-            priority = (display["verdict"] == "Observed result", empty, severity, not changed,
+            # Cached/uncached breakdowns never push out headline rows unless they fail.
+            priority = (metric in _CACHE_SPLIT_METRICS and row_status != "fail",
+                        display["verdict"] == "Observed result", empty, severity, not changed,
                         core_metrics.index(metric) if metric in core_metrics else len(core_metrics))
             evidence = json.dumps({name: value for name, value in row.items()
                                    if name not in scope_fields}, sort_keys=True)
@@ -3926,7 +4538,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             representative["other_scopes"] = representative.get("other_scopes", 0) + 1
             continue
         unique[key] = row
-        groups.setdefault(priority[:3], []).append(row)
+        groups.setdefault(priority[:4], []).append(row)
     selected = []
     for candidates in groups.values():
         representatives = {}

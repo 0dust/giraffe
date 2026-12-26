@@ -9,9 +9,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE, MAX_REQUEST_PACK_BYTES,
+from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
                      RequestPack, RequestSpec, RunConfig)
 from .pack_results import CACHE_NOTE
+from .question_data import parse_request_pack, read_question_bytes
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
 CONTROL_POLICY = "one-serial-request-per-case-v1"
@@ -25,13 +26,10 @@ def load_request_pack(path: str | Path) -> RequestPack:
     """Read once and embed the validated contents; execution never needs this path."""
     try:
         with Path(path).open("rb") as handle:
-            raw = handle.read(MAX_REQUEST_PACK_BYTES + 1)
-        if len(raw) > MAX_REQUEST_PACK_BYTES:
-            raise ValueError("request pack exceeds 1 MiB")
-        value = json.loads(raw)
+            raw = read_question_bytes(handle, "request pack")
+        return parse_request_pack(raw)
     except (OSError, UnicodeError, json.JSONDecodeError) as error:
         raise ValueError("Cannot read request pack: expected a local UTF-8 JSON file") from error
-    return RequestPack.model_validate(value)
 
 
 def pack_warnings(pack: RequestPack) -> list[str]:

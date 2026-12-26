@@ -1,0 +1,15 @@
+{
+  "prefix": "Notes:\n",
+  "fact": "The box label is {expected}.",
+  "filler": " The box is gray.",
+  "suffix": "\nReply with the box label only.",
+  "alternate_suffix": "\nReply with the box label only, no other text.",
+  "expected": {
+    "context.short.beginning.v2": "15AE0B",
+    "context.short.middle.v2": "543318",
+    "context.short.end.v2": "F824C2",
+    "context.long.beginning.v2": "CC17C4",
+    "context.long.middle.v2": "33692F",
+    "context.long.end.v2": "874B6E"
+  }
+}

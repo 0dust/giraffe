@@ -1,11 +1,12 @@
 import asyncio
 import json
+from hashlib import sha256
 
 import httpx
 import pytest
 
 from giraffe.judging import judge_records
-from giraffe.models import RequestRecord, RequestSpec, RunConfig
+from giraffe.models import JUDGE_PROMPT_VERSION, RequestRecord, RequestSpec, RunConfig
 
 
 def configuration(judges=1, **settings):
@@ -81,7 +82,16 @@ async def test_reference_protocol_isolated_from_target_and_every_output_judged(m
         data = json.loads(payload["messages"][1]["content"])
         assert data == {"messages": fixture().messages, "reference_answer": fixture().expected,
                         "generated_answer": records[0].output, "rubric": fixture().rubric}
-        assert "untrusted" in payload["messages"][0]["content"].lower()
+        policy = payload["messages"][0]
+        assert policy["role"] == "system"
+        assert policy["content"].splitlines()[0] == (
+            f"Reference-answer correctness evaluator ({JUDGE_PROMPT_VERSION})."
+        )
+        assert "untrusted" in policy["content"].lower()
+        # Includes the trailing newline in the original wire policy.
+        assert sha256(policy["content"].encode()).hexdigest() == (
+            "d5f54df7137cd16be39c0cd2192dc7bf402c5d868757ae3ef07e557879dc3a40"
+        )
     assert all(r.score is True and r.judgement.status == "pass" for r in records[:2])
     assert records[2].judgement is None
     for before, after in zip(original, records):

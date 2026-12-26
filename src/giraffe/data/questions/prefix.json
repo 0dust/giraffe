@@ -1,0 +1,21 @@
+{
+  "expected": "K7P4",
+  "instruction": "\nThe box label is {label}. Reply with the box label only.",
+  "prefix_filler": " The rock is gray.",
+  "nonce_line": "{nonce}\n",
+  "control_opening": "Control {index:04d}: ",
+  "control_sentence": " The {subject} is {color}.",
+  "subjects": [
+    "tree",
+    "bird",
+    "boat",
+    "rock"
+  ],
+  "colors": [
+    "blue",
+    "gray",
+    "pink",
+    "gold"
+  ],
+  "trial_suffix": "\nTrial {index:04d}."
+}

@@ -2,7 +2,24 @@
 
 import random
 
+from .question_data import data
+from .question_templates import fragment, template
 from .session_metrics import workload_plan
+
+_SOURCE = data("sessions.json")
+_VALUE = template(_SOURCE["seeded_value"], index="04d", mode="")
+_FIRST = template(_SOURCE["first_instruction"], value="")
+_LATER = fragment(_SOURCE["later_instruction"])
+_PADDING = fragment(_SOURCE["padding"])
+_PADDED_TURN = template(_SOURCE["padded_turn"], filler="", prompt="")
+
+
+def session_value(index: int, mode: str) -> str:
+    return _VALUE.format(index=index, mode=mode)
+
+
+def session_prompt(prompt, turn, value):
+    return prompt + (_FIRST.format(value=value) if turn == 0 else _LATER)
 
 
 def session_plan(settings):
@@ -46,8 +63,8 @@ async def prepare_session_input(run, target, prompt, tokens):
     from .local_tokenizer import prepare_messages
 
     def build_messages(chars):
-        filler = (" neutral" * (chars // 8 + 1))[:chars]
-        content = f"Background context (synthetic):\n{filler}\n\n{prompt}" if chars else prompt
+        filler = (_PADDING * (chars // len(_PADDING) + 1))[:chars]
+        content = _PADDED_TURN.format(filler=filler, prompt=prompt) if chars else prompt
         return [{"role": "user", "content": content}]
 
     return await prepare_messages(run, target, "session_input", build_messages, int(tokens),

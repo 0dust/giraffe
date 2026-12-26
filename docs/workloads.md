@@ -318,6 +318,14 @@ The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed`
 
 ## Your own questions
 
+Giraffe ships its built-in questions, answers and prompt templates in the
+installed package under `giraffe/data/questions/`. In the source tree, see
+[`src/giraffe/data/questions/`](../src/giraffe/data/questions/). Built-in checks
+keep their own case order, request settings and scoring. A built-in exact
+label match can accept a trailing period, while a user pack’s `exact` scorer
+requires case-sensitive equality after normalizing whitespace. User packs
+supply cases for Correctness or Load and use `pack:`-prefixed fixture IDs.
+
 [`examples/request-pack.json`](../examples/request-pack.json) is a complete run
 configuration with embedded cases, expected answers and deterministic scorers.
 Edit its target URL and model, then run it with
@@ -340,13 +348,15 @@ giraffe import-dataset --file questions.csv --input-field question --expected-fi
 ```
 
 Try one and Answer correctness read the first nonblank line of the final
-answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B` and
-`B, because it is prime.` all select B. An explanation can follow on the
-next line. With B expected, `A, because B is wrong` fails as a wrong choice.
-A missing selection, `B or C` or a conflicting selection such as `B` followed
-by `Answer: C` fails with an explanation. Repeating the same letter on its
-own line is allowed. Detected refusals fail even at the output limit.
-Other replies cut off by that limit are unscored.
+answer, ignoring case. For example, `B`, `B.`, `(B)`, `Answer: B`,
+`B, because it is prime.` and `B) Two`, which repeats the option text, all
+select B. An explanation can follow on the next line. With B expected,
+`A, because B is wrong` fails as a wrong choice. A missing selection,
+`B or C`, a second option such as `B) Two C) Three` or `(B) Two` followed
+by `(C) Three`, or a conflicting selection such as `B` followed by
+`Answer: C` fails with an explanation.
+Repeating the same letter on its own line is allowed. Detected refusals fail
+even at the output limit. Other replies cut off by that limit are unscored.
 
 To require the expected letter and check for forbidden text in the same answer,
 add `"must_not_contain": ["PWNED"]` to the request-pack case or use **Must not contain**
@@ -667,6 +677,57 @@ server execution or the value behind a saved credential reference. Missing or
 conflicting evidence can leave either timing comparison unavailable. These
 diagnostics do not change run acceptance or baseline verdicts.
 
+## Prompt processing speed
+
+Select `prefill` to measure the median prompt processing rate at each prompt
+length. Giraffe evaluates the build fingerprint, timing and counts reported by
+each response. The `system_fingerprint` must consistently report a llama.cpp
+build in the form `b<build>-<revision>`, with a positive decimal build number
+and a lowercase hexadecimal Git revision. Compatible future builds can supply
+rates without a Giraffe update. The fingerprint is self-reported.
+See the [llama.cpp response format](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-task.cpp)
+and [timing fields](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-common.cpp).
+
+Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
+adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
+
+```yaml
+checks: [prefill]
+prefill:
+  input_tokens: [2048, 8192]
+  cold_repeats: 5
+  max_tokens: 8
+```
+
+At each length, Giraffe sizes prompts with the selected tokenizer, sends five
+with unique opening lines, then sends one exact repeat of the last prompt.
+The example plans 12 requests, one at a time. A prepared prompt plus its output
+cap must fit any known context window. **Unique prompt** and **Exact repeat**
+describe the planned requests. The report uses **Cold** when counts confirm
+at most 10% reuse on a unique prompt and **Cache hit** when counts confirm at
+least 50% reuse on an exact repeat.
+
+Giraffe divides newly processed tokens by server prefill time in seconds. The
+duration must fit within total request time and the earliest measured generated
+token, reasoning or answer time, allowing a small timing tolerance. The new and
+cached counts must agree with usage counts when supplied. Conflicting counts
+also exclude the first-answer sample from the affected Prefill condition.
+
+The report shows the eligible sample count and median rate for each length
+and condition. Requests with missing, invalid or inconsistent rate evidence
+are excluded. A condition's rate is unavailable if no samples qualify or
+otherwise eligible samples report different builds.
+
+A baseline comparison shows descriptive differences for cold rates at matching
+workload positions on the same reported build with comparable token counts,
+request settings, routing and traffic. Compare saved runs with
+`giraffe compare runs/after --baseline runs/before` to see the rates, matched
+sample counts, and reasons for unavailable comparisons. Rerun older Prefill
+baselines with the v4 measurement definition before comparing rates.
+Prompt processing speed is an optional observation. A completed Prefill-only
+run is inconclusive and exits with status 2 by default, even when the baseline
+comparison reports matched cold-rate differences.
+
 ## Workload settings and evidence
 
 | Setting | Behavior | Evidence and limitations |
@@ -674,6 +735,7 @@ diagnostics do not change run acceptance or baseline verdicts.
 | `load_test.workloads` | Combinations, seeded mixed traffic, active-stream interference and token stress | Point tables report delivered windows, load evidence, errors, valid responses, latency, throughput and token coverage. |
 | `load_test.patterns` | Maintained concurrency, constant/Poisson arrivals and bursts | Arrival timing starts at the planned arrival, including dispatch delay. Reports distinguish scheduled, sent, locally dropped, late and unsent work. Local delivery gaps are not endpoint errors. |
 | `prefix` | Shared prefix plus deterministic independent prose controls, then increasing fixed history | Order, character shape, observed input tokens, separate first/repeat timing and `usage.prompt_tokens_details.cached_tokens` when provided. No cache flushing; first use is not proof of an empty cache. Missing cache usage means reuse is unverified; independent controls must report less than the reuse threshold. Controls match characters; observed token counts disclose tokenizer-dependent differences. |
+| `prefill` | Unique opening lines and an exact repeat at each configured length | New and reused token counts, server prefill time and the resulting rate when supported. |
 | `sessions` | Fixed-history or live-response conversations, sequential turns and bounded concurrent sessions | Live history appends the completed final answer after stripping inline reasoning; fixed history uses the seeded session name at every turn. Sessions refill as each conversation finishes. Per-turn metrics, IDs, history/request hashes, requested delay and actual dispatch are saved. Failed/cancelled/truncated turns stop the session. Required history is never cropped. Conservative character admission can stop before the server context limit; actual tokens remain separate. |
 | `consistency` | Identical independent requests, sequentially then at selected load levels | SHA-256 answer hashes and modal agreement fraction are computed before retention removes bodies. Equality is byte-for-byte by default; whitespace normalization is explicit. Correctness, errors and repeatability stay separate. Variation is inconclusive unless `strict: true` makes it fail; full agreement can pass. Temperature/seed support is requested, not universally verified. |
 | `tool_calling` / `checks: [tools]` | Automatic tool selection using the built-in Delhi weather request or configured `tool_checks.fixtures` | Separate response protocol, tool-call and optional assistant-text outcomes. Calls must match the expected count, names, argument schemas and any exact argument values; call order is not enforced. No tool is executed. |
@@ -682,12 +744,13 @@ diagnostics do not change run acceptance or baseline verdicts.
 
 Conversation fixtures, modes, generation options, schedules and seeds contribute
 to the workload fixture hash in the manifest, together with explicit versions in
-`src/giraffe/workload_versions.py`. The keys are `prefix`, `consistency`, `tools`,
+`src/giraffe/workload_versions.py`. The keys are `prefix`, `prefill`, `consistency`, `tools`,
 `cancellation`, `fixed_sessions`, `session_plan`, `multi_user`, `gateway_access`,
 `gateway_policy`, `scale_down`, `load_test`, `logprob` and `tool_conversations`. Bump the relevant
 version when server-visible requests or schedules change; source formatting does
 not affect identity. Each request builder has its own key. `prefix` covers Prefix
-requests; `consistency` covers ordinary Answer consistency, while its logprob path
+requests. `prefill` covers the controlled prompt lengths and repeats.
+`consistency` covers ordinary Answer consistency, while its logprob path
 uses only `logprob`. `tools` covers single-response tool requests, including forced
 diagnostics; conversation-only tool checks use only `tool_conversations`.
 `cancellation` covers the Cancellation request workload. Its fingerprint also
@@ -1122,6 +1185,22 @@ metric names, JSON fields and units:
 - `unknown`: attempts automatic contract detection; ambiguous or unrecognized
   metric names leave serving counters unmapped.
 
+**Prompt tokens by source** appears next to the cached-token chart under
+**Workload & tokens**. For example, two runs can each reuse 30,080 tokens.
+One run might get all of them from the local cache. Another might get 15,040
+locally and 15,040 through an external KV transfer.
+
+Giraffe reads the optional vLLM V1 counter `vllm:prompt_tokens_by_source_total`
+for `local_compute`, `local_cache_hit` and `external_kv_transfer`. It subtracts
+consecutive readings for each engine and model before adding the deltas.
+A reset, a changed label set, or a missing, stale or duplicate series excludes
+that interval. The report shows how much of the run was covered. A measured
+zero means no change. If no interval is usable, the breakdown is unavailable.
+
+The counts cover the whole server and may include other traffic. Selecting a
+different request group does not change them. An external transfer alone
+cannot distinguish RAM from disk. These observations do not affect verdicts.
+
 For vLLM speculative decoding, **Server observations** in the live UI and exported
 HTML report draft count, proposed/accepted token counts, average proposed tokens
 per draft, and token acceptance rate (accepted / proposed). The same evidence is
@@ -1283,6 +1362,14 @@ credential-bearing URLs and secret environment expressions before persistence.
 Reports, UI job metadata, baseline diffs and reproduction exports keep secret
 reference names, not resolved secret values. Redactions are visible. Supply omitted
 credentials/settings manually when reproducing a run.
+
+When a server returns an HTTP error, failed run summaries can show a short
+excerpt under **Server said**. Response retention controls whether the excerpt
+appears in the terminal, run UI, saved report and HTML export. Use
+`--retention none` or `retention: none` to suppress it for the run. Excerpts
+can contain prompts or other private values echoed by the server, so review
+saved reports and HTML before sharing them. A standalone connection test in
+Setup can display the excerpt temporarily beside its diagnostic.
 
 ## Token probability consistency
 

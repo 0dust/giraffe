@@ -28,6 +28,7 @@ _CHECK_DEFINITIONS = (
     CheckDefinition("recovery", ("recovery",), "stress"),
     CheckDefinition("gpu", ("gpu",), "stress"),
     CheckDefinition("prefix", ("prefix",), "stress", ("prefix",)),
+    CheckDefinition("prefill", ("prefill",), "stress", ("prefill",)),
     CheckDefinition("sessions", ("sessions",), "interactions", ("sessions",)),
     CheckDefinition("multi_user", ("multi_user",), "interactions", ("multi_user",)),
     CheckDefinition("gateway_access", ("gateway_access",), "gateway", ("gateway_access",)),

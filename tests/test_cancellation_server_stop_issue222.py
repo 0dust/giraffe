@@ -649,6 +649,7 @@ _LOCAL_OLLAMA = Target(name="local", model="m", url="http://localhost:11434/v1",
 def test_ollama_reference_and_server_stop_survive_saved_run(
     monkeypatch, tmp_path, reference, expected, followup, server_stop,
 ):
+    import re
     from datetime import datetime, timezone
 
     from giraffe.cli_parser import load_report
@@ -744,9 +745,13 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
         if expected == "inconclusive":
             assert_reasons(result, "reasoning_budget_exhausted", fixture="reference",
                            sentence="uncancelled Ollama reference exhausted its output budget")
-            remedy = ("raise test_options.cancellation.max_output_tokens above 72" if override
-                      else "raise max_output_tokens")
-            assert remedy in result.summary
+            assert result.metrics["mechanism_cause"] == "reasoning_budget"
+            setting = ("test_options.cancellation.max_output_tokens" if override
+                       else "max_output_tokens (or --max-output-tokens)")
+            assert f"To conclude, raise {setting} above {reference_cap} " in result.summary
+            assert "follow-up output budget" not in result.summary
+            assert "inspect runtime evidence" not in result.summary
+            assert not re.search(r"\b0 tokens\b", result.summary)
         elif reference == "failed":
             assert_reasons(result, "followup_failed", sentence="uncancelled Ollama reference failed")
             assert "inspect the failed uncancelled Ollama reference request" in result.summary
@@ -761,6 +766,7 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
     assert restored.evidence_ids == result.evidence_ids
     assert restored.metrics["cancellation_results"] == result.model_dump(mode="json")["metrics"]["cancellation_results"]
     assert restored.metrics["backend_cancellation"] == result.metrics["backend_cancellation"]
+    assert restored.metrics["mechanism_cause"] == result.metrics["mechanism_cause"]
     if followup == "reasoning_budget":
         saved_reference = next(r for r in saved.requests if r.id == record.id)
         assert saved_reference.outcome == "budget_exhausted"

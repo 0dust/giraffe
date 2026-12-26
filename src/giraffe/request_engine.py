@@ -21,7 +21,8 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
-from .models import PrefillEvidence, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
+from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
+from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
 from .stop_cause import stopping_fields
 
@@ -370,7 +371,15 @@ def _qualify_prefill(run: _Run, target: Target, record: RequestRecord) -> None:
     # A response can identify its own engine when a target mixes backends.
     if (_LLAMACPP_BUILD.fullmatch(fingerprint or "")
             or engines == {"llamacpp"} and target.name not in run.ollama_targets):
+        if isinstance(candidate, PrefillPromptCounts):
+            record.prefill_prompt_counts = candidate
+            return
         record.prefill = candidate
+        if record.check_ids == ["prefill"] and not record._prefill_build_invalid:
+            build = PrefillBuildEvidence.from_fingerprint(fingerprint)
+            if build is not None:
+                record.prefill_build = build
+                record.prefill_build_sha256 = build.binding_sha256
 
 
 async def request(
@@ -836,7 +845,7 @@ async def request(
                     and (record.response_body_bytes or record.chunks or record.output or record.reasoning)):
                 run.endpoint_response(target.name)
             if (token is not None and not readiness and not evidence_probe and record.http_status != 429
-                    and no_response_failure(record, include_timeouts=not run._stress(spec.scenario))
+                    and no_response_failure(record, include_timeouts=not timeout_exempt_scenario(spec.scenario))
                     and not intentional and timeout_override is None
                     and deadline_override is None and spec.cancel_after_ms is None
                     and spec.cancel_after_chunks is None and not run.stop.is_set()
@@ -850,7 +859,8 @@ async def request(
                         record.error, record.error_code, record.exception_class = (
                             run.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
                     run.mark_unfinished(target.name, run._scenario_checks(spec))
-            budget_only = bool(set(spec.check_ids) & {"prefix", "sessions", "tools"}) and run._reasoning_budget(record)
+            budget_only = (bool(set(spec.check_ids) & {"prefix", "prefill", "sessions", "tools"})
+                           and run._reasoning_budget(record))
             if rate_limit_control and not observes_headers and record.http_status is not None:
                 observe_http_status(record.http_status, record.retry_after_seconds)
             run._account_request_failure(record, spec.scenario, readiness=readiness,

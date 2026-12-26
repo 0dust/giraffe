@@ -612,6 +612,14 @@ GATEWAY_ATTRIBUTION_CHECK_STATUS: Final = {
     GATEWAY_ATTRIBUTION_UNSUPPORTED: "inconclusive", GATEWAY_ATTRIBUTION_UNVERIFIED: "inconclusive",
 }
 
+# Prompt processing speed: check metrics.prefill lengths[].conditions.*.state.
+PREFILL_MEASURED: Final = "measured"
+PREFILL_UNAVAILABLE: Final = "unavailable"
+PREFILL_STATES: Final = (PREFILL_MEASURED, PREFILL_UNAVAILABLE)
+# Why a request is excluded from a condition's measured cohort.
+PREFILL_EXCLUSIONS: Final = ("no_engine_timing", "inconsistent_timing", "partial_reuse",
+                             "failed", "context_rejected", "window_exceeded", "not_sent")
+
 # Condition aggregate: report conditions and condition_summary.aggregate_status.
 CONDITION_AGGREGATE_WAITING: Final = "waiting"
 CONDITION_AGGREGATE_RUNNING: Final = "running"
@@ -897,6 +905,7 @@ def describe() -> dict:
         "restart_statuses": list(RESTART_STATUSES),
         "telemetry_snapshot_statuses": list(TELEMETRY_SNAPSHOT_STATUSES),
         "gateway_attribution_states": list(GATEWAY_ATTRIBUTION_STATES),
+        "prefill_states": list(PREFILL_STATES), "prefill_exclusions": list(PREFILL_EXCLUSIONS),
         "condition_aggregate_statuses": list(CONDITION_AGGREGATE_STATUSES),
         "connection_usable_statuses": sorted(CONNECTION_USABLE_STATUSES),
         "telemetry_discovery_statuses": list(TELEMETRY_DISCOVERY_STATUSES),

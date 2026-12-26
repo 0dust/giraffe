@@ -54,7 +54,7 @@ def needs_tokenizer(config):
     session_sizing = ("sessions" in config.checks and config.sessions is not None
                      and config.sessions.sampling is not None
                      and config.sessions.sampling.input_tokens is not None)
-    return session_sizing or "context" in config.checks or (
+    return session_sizing or "context" in config.checks or "prefill" in config.checks or (
         "load" in config.checks and not config.custom_fixtures
         and not (config.request_source == "request_pack" and config.request_pack)
     )
@@ -276,13 +276,15 @@ def _progress(run, target, scenario, status, **metadata):
 
 
 async def prepare_messages(run, target, scenario, build_messages, target_tokens, *, tolerance=.1, content_only=False,
-                           accepted_token_range=None):
+                           accepted_token_range=None, allowance: str | None = None, additional_builders=()):
     """Size a message builder accepting a filler-character count, without inference.
 
     Returns the messages actually counted, local token count, provenance and the
-    filler size. No character estimate is accepted as token evidence. Unavailable
-    tokenizers are cached for this run, preventing repeated expensive failures.
-    An optional inclusive token range also constrains tolerance and minimum prompts.
+    filler size. An optional inclusive token range also constrains tolerance and
+    minimum prompts. A named allowance or additional builders also returns
+    `input_counts`, starting with the calibrated count, then one count per
+    additional builder at the same filler size. The caller admits those variants.
+    Worker startup failures are cached for this run.
     """
     setup = getattr(target, "_tokenizer_setup", {})
     tokenizer = setup.get("tokenizer") or getattr(target, "tokenizer", None) or BUILTIN
@@ -310,43 +312,60 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
     started = clock.monotonic()
     budgets = getattr(run, "_tokenizer_preparation_seconds", {})
     run._tokenizer_preparation_seconds = budgets
-    remaining = TARGET_PREPARATION_TIMEOUT_SECONDS - budgets.get(target.name, 0)
+    # A named allowance (prefill) is its own pool, so it never consumes the other checks' budget.
+    pool, budget_name = (target.name, "target") if allowance is None else ((target.name, allowance), f"{allowance} preparation")
+    remaining = TARGET_PREPARATION_TIMEOUT_SECONDS - budgets.get(pool, 0)
     if remaining <= 0:
-        result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s target budget; no inference calibration was sent."
+        result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s {budget_name} budget; no inference calibration was sent."
         _progress(run, target, scenario, "unavailable", reason=result["reason"])
         states.check_tokenizer_calibration(result["status"], result["reason_code"])
         return result
     run_deadline = getattr(run, "deadline", float("inf"))
     target_deadline = started + remaining
     deadline = min(run_deadline, target_deadline, started + PREPARATION_TIMEOUT_SECONDS)
+    ready_ok = False
+
+    def ensure_active():
+        reason = run.stop_reason(target.name) if hasattr(run, "stop_reason") else None
+        if reason and reason != states.STOP_REQUEST_BUDGET:
+            raise TokenizerUnavailable(reason)
+
+    async def count(messages):
+        process.stdin.write((json.dumps({"messages": messages, "content_only": content_only}) + "\n").encode())
+        await process.stdin.drain()
+        answer = await _read_worker(process, loaded=True)
+        if answer.get("error"):
+            raise TokenizerUnavailable(answer["error"])
+        return answer["input_tokens"]
+
     try:
         async with asyncio.timeout(max(.001, deadline - started)):
             process = await _start_worker(tokenizer)
             ready = await _read_worker(process)
             if ready.get("error"):
                 raise TokenizerUnavailable(ready["error"])
+            ready_ok = True
             scope = "message_content" if content_only else ready.get("token_count_scope", "message_content")
             result.update(chat_template=ready.get("chat_template", False),
                           token_count_scope="builtin_reference" if builtin else scope)
             low, high, counted_below = 0, None, False
             filler = 0
             for attempt in range(MAX_SIZING_ATTEMPTS):
-                reason = run.stop_reason(target.name) if hasattr(run, "stop_reason") else None
-                if reason and reason != states.STOP_REQUEST_BUDGET:
-                    raise TokenizerUnavailable(reason)
+                ensure_active()
                 messages = build_messages(filler)
-                process.stdin.write((json.dumps({"messages": messages, "content_only": content_only}) + "\n").encode())
-                await process.stdin.drain()
-                answer = await _read_worker(process)
-                if answer.get("error"):
-                    raise TokenizerUnavailable(answer["error"])
-                tokens = answer["input_tokens"]
+                tokens = await count(messages)
                 result.update(input_tokens=tokens, filler_chars=filler, attempts=attempt + 1)
                 _progress(run, target, scenario, "running", tokenizer=tokenizer,
                           input_tokens=tokens, target_tokens=target_tokens, attempt=attempt + 1)
                 within_range = accepted_token_range is None or accepted_token_range[0] <= tokens <= accepted_token_range[1]
                 if within_range and (abs(tokens - target_tokens) <= max(1, target_tokens * tolerance)
                                      or (filler == 0 and tokens > target_tokens)):
+                    input_counts = [tokens]
+                    for builder in additional_builders:
+                        ensure_active()
+                        input_counts.append(await count(builder(filler)))
+                    if allowance is not None or len(input_counts) > 1:
+                        result["input_counts"] = input_counts
                     floor = filler == 0 and tokens > target_tokens
                     result.update(status=states.TOKENIZER_CALIBRATION_CALIBRATED,
                                   reason_code=(states.TOKENIZER_CALIBRATION_REASON_MINIMUM_PROMPT_LENGTH
@@ -389,19 +408,21 @@ async def prepare_messages(run, target, scenario, build_messages, target_tokens,
             result["reason"] = (f"Local prompt preparation stopped: {reason or states.STOP_MAX_DURATION}; "
                                 "no inference calibration was sent.")
         elif deadline == target_deadline:
-            result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s target budget; no inference calibration was sent."
+            result["reason"] = f"Local prompt preparation reached its {TARGET_PREPARATION_TIMEOUT_SECONDS:g}s {budget_name} budget; no inference calibration was sent."
         else:
             result["reason"] = f"Local tokenizer preparation exceeded {PREPARATION_TIMEOUT_SECONDS:g}s; no inference calibration was sent."
-            failures[tokenizer] = result["reason"]
+            if not ready_ok:
+                failures[tokenizer] = result["reason"]
     except (TokenizerUnavailable, OSError, ValueError, KeyError) as exc:
         result["reason"] = str(exc)
-        failures[tokenizer] = result["reason"]
+        if not ready_ok:
+            failures[tokenizer] = result["reason"]
     finally:
         if process is not None:
             if process.returncode is None:
                 process.kill()
             await process.wait()
-        budgets[target.name] = budgets.get(target.name, 0) + clock.monotonic() - started
+        budgets[pool] = budgets.get(pool, 0) + clock.monotonic() - started
     result["elapsed_seconds"] = round(clock.monotonic() - started, 3)
     if builtin and result["status"] == states.TOKENIZER_CALIBRATION_CALIBRATED:
         result["reason"] = BUILTIN_NOTICE + (" " + result["reason"] if result["reason"] else "")
@@ -429,10 +450,11 @@ async def _start_worker(tokenizer, *, allow_download=False):
     )
 
 
-async def _read_worker(process):
+async def _read_worker(process, *, loaded=False):
     line = await process.stdout.readline()
     if not line:
-        raise TokenizerUnavailable("Tokenizer worker exited before loading; check the tokenizer model ID, local files and installed dependencies.")
+        raise TokenizerUnavailable("The tokenizer worker exited while sizing this prompt." if loaded else
+                                   "Tokenizer worker exited before loading; check the tokenizer model ID, local files and installed dependencies.")
     return json.loads(line)
 
 

@@ -157,6 +157,12 @@ def _identity(scenario: str, workload: Mapping[str, Any] | None = None) -> dict[
         fixture, mode = conversation.groups()
         return {"id": f"tools_{fixture}_{mode}", "label": f"{_plain(fixture)} conversation · {'streaming' if mode == 'stream' else 'non-streaming'}",
                 "check": "tools"}
+    if prefill := re.fullmatch(r"prefill_(cold|cache_hit)_(\d+)", scenario):
+        from .prefill import PLANNED_LABELS
+
+        condition, length = prefill.groups()
+        return {"id": scenario, "label": f"{PLANNED_LABELS[condition]} · {int(length):,} tokens",
+                "check": "prefill", "input_tokens": int(length), "cache_condition": condition}
     if levelled := re.fullmatch(r"(correctness|json)_c(\d+)", scenario):
         check, level = levelled.groups()
         return {"id": scenario, "label": f"{_SCENARIOS[check][0]} · {int(level)} at once",
@@ -186,6 +192,7 @@ _PURPOSES = {
     "recovery": "Checks whether normal answers return after sustained heavy traffic.",
     "cancellation": "Checks request limits, cancellation, and the server's ability to keep serving afterwards.",
     "prefix": "Compares serving behavior when requests share an input prefix or use independent prefixes.",
+    "prefill": "Measures the engine-reported prompt processing rate at each prompt length, with a fresh opening line and with an exact repeat.",
     "consistency": "Checks whether repeated copies of each prompt produce consistent answers under load.",
     "sessions": "Checks whether answers stay correct as conversation history grows across turns.",
     "tools": "Checks whether the model selects tools and uses their results correctly.",
@@ -241,6 +248,9 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
                 parameters.update(repetitions_per_prompt=width * settings.repetitions,
                                   priming_requests=width * settings.logprobs.priming_rounds,
                                   prompts_per_shape=1)
+        if check == "prefill" and config.prefill:
+            parameters.update(concurrency=1, output_tokens=config.prefill.max_tokens,
+                              same_prompt=condition["cache_condition"] == "cache_hit")
         if check == "sessions" and config.sessions:
             parameters["concurrency"] = min(config.sessions.concurrency, config.sessions.sessions)
         if check == "recovery":
@@ -292,6 +302,7 @@ def planned_conditions(config: Any, *,
     from .load_test import scheduled_count, test_points
     from .logprob_workload import corpus_width, sample_count
     from .planning import count_plan
+    from .prefill import CACHE_HIT, COLD, scenario as prefill_scenario
     from .session_metrics import workload_plan
     from .tool_checks import resolved_tool_fixtures, resolved_tool_modes
 
@@ -362,6 +373,10 @@ def planned_conditions(config: Any, *,
         add("prefix_shared", settings.repeats, "exact")
         add("prefix_independent", settings.repeats, "exact")
         add("prefix_history", settings.history_turns, "upper_bound")
+    if "prefill" in selected and config.prefill:
+        for length in config.prefill.input_tokens:
+            add(prefill_scenario(COLD, length), config.prefill.cold_repeats, "exact")
+            add(prefill_scenario(CACHE_HIT, length), 1, "exact")
     if "load" in selected:
         for point in test_points(config.load_test):
             count = scheduled_count(config.load_test, point)

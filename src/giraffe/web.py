@@ -85,6 +85,7 @@ from giraffe.runner import (record_sink, request_counts_sink, stop_cause_sink, S
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe import report_html, run_wire
+from giraffe.transport import inference_header_bindings
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
@@ -818,11 +819,24 @@ async def discover_models(body: ModelDiscovery, *, allow_manual: bool = False) -
         raise HTTPException(422, str(error)) from None
 
 
+class ConnectionTestFailed(HTTPException):
+    """A failed connection test. ``detail`` names the problem; ``server_message`` is the server's own
+    sanitized words, a separate response field so the detail never carries them."""
+
+    def __init__(self, error: PreflightError):
+        super().__init__(422, str(error))
+        self.server_message = error.server_message
+
+    def response(self) -> JSONResponse:
+        return JSONResponse(status_code=self.status_code, content={
+            "detail": self.detail, **({"server_message": self.server_message} if self.server_message else {})})
+
+
 async def check_connection(body: ConnectionTest) -> dict:
     try:
         return await _check_connection(body)
     except PreflightError as error:
-        raise HTTPException(422, str(error)) from None
+        raise ConnectionTestFailed(error) from None
 
 
 def _now() -> str:
@@ -1411,7 +1425,15 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                 return dict(cached["fields"])
             except (OSError, ValueError):
                 return {}
-    context_window_cache: dict[tuple[str, str, str], tuple[dict, float]] = {}
+    ContextRoute = tuple[str | None, str | None, str | None, dict[str, str]]
+    context_window_cache: dict[tuple[str, str, str], tuple[dict, float, ContextRoute | None]] = {}
+
+    def context_route(config, endpoint) -> ContextRoute | None:
+        key, headers = inference_header_bindings(endpoint.api_key_env, endpoint.headers_env)
+        normalized = {name.lower(): ref for name, ref in headers.items()}
+        if len(normalized) != len(headers):
+            return None
+        return config.proxy, config.ca_bundle, key, normalized
 
     admission_details = {
         ("start_run", states.SERVER_RUN_ACTIVE): "A run is already active; stop it or wait for its report",
@@ -1515,7 +1537,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             except httpx.InvalidURL:
                 continue
             if cached is not None:
-                entry, inserted_at = cached
+                entry, inserted_at, route = cached
+                if "prefill" in config.checks and (route is None or route != context_route(config, target)):
+                    continue
                 try:
                     collected_at = datetime.fromisoformat(entry["collected_at"]).timestamp()
                 except (KeyError, TypeError, ValueError):
@@ -2793,14 +2817,19 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # No await between checking and reserving: probes and runs share the event loop.
         connection_pending = True
         try:
-            result = await check_connection(body)
+            try:
+                result = await check_connection(body)
+            except ConnectionTestFailed as error:
+                return error.response()
             if result.get("status") in states.CONNECTION_USABLE_STATUSES:
                 from giraffe.client import models_url
                 try:
                     key = (models_url(body.url), result["model"], body.deployment.discovery)
                     if result.get("context_window") is not None:
                         context_window_cache.pop(key, None)
-                        context_window_cache[key] = (result["context_window"], time.time())
+                        # The draft has no pasted credential to match against the probe.
+                        route = context_route(body, body) if body.api_key is None else None
+                        context_window_cache[key] = (result["context_window"], time.time(), route)
                         if len(context_window_cache) > 64:
                             context_window_cache.pop(next(iter(context_window_cache)))
                     elif result.get("context_window_reason") == states.CONNECTION_CONTEXT_NO_WINDOW:
@@ -2980,7 +3009,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             recovery_pause.set()
             admit("start_run")
             config, baseline = await run_in_threadpool(prepare_run, body)
-            if "load" in config.checks:
+            if "prefill" in config.checks:
+                config._preflight_context_windows = await probe_context_windows(config)
+            elif "load" in config.checks:
                 windows = await probe_context_windows(config)
                 config._preflight_context_windows = {**cached_context_windows(config), **windows}
             _validated_plan(config)
@@ -3367,7 +3398,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             raise HTTPException(404, "Saved request evidence is unavailable or unreadable") from error
         if record is None:
             raise HTTPException(404, "Unknown request")
-        return record.model_dump(mode="json")
+        return run_wire.public_request_record(record)
 
     @app.get("/api/runs/{identifier}/conditions/{condition_id}/requests")
     async def condition_requests(identifier: str, condition_id: str, status: str | None = None,

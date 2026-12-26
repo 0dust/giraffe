@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 import pytest
+from fastapi import HTTPException
 
 from tests.fake_endpoint import FakeEndpoint
 from giraffe.models import (
@@ -454,7 +455,7 @@ async def test_bootstrap_has_blank_model_and_no_automatic_traffic(tmp_path, monk
         from giraffe.models import CHECK_NAMES
         assert {check["id"] for check in result["checks"]} == set(CHECK_NAMES)
         assert any(check["id"] == "gateway_attribution" for check in result["checks"])
-        assert len(result["checks"]) == 20
+        assert len(result["checks"]) == 21
         assert next(check for check in result["checks"] if check["id"] == "scale_down")["optional"] is True
         assert "scale_down" not in result["config"]["checks"]
         assert result["config"]["scale_down"] is None
@@ -690,6 +691,102 @@ async def test_workload_and_deployment_drafts_survive_sync_and_remain_opt_in(tmp
         assert seen[0].checks == ["correctness"]
         assert seen[0].prefix.repeats == 7
         assert seen[0].targets[0].deployment.runtime == {"version": "custom-runtime"}
+
+
+@pytest.mark.parametrize(("probe_overrides", "target_overrides", "config_overrides", "expected_window"), [
+    ({}, {"headers_env": {"x-route": "PREVIEW_ROUTE"}}, {}, 4096),
+    ({}, {"headers_env": {"X-Route": "OTHER_ROUTE"}}, {}, 16384),
+    ({}, {"headers_env": {"X-Route": "OTHER_ROUTE"}}, {"checks": ["load", "prefill"]}, 16384),
+    ({"api_key_env": "PROBE_KEY", "headers_env": {"AUTHORIZATION": "PREVIEW_ROUTE"}},
+     {"api_key_env": "OTHER_KEY", "headers_env": {"authorization": "PREVIEW_ROUTE"}}, {}, 4096),
+    ({"api_key_env": "PROBE_KEY"}, {"api_key_env": "OTHER_KEY"}, {}, 16384),
+    ({"api_key": "pasted-test-key"}, {}, {}, 16384),
+    ({"proxy": "http://localhost:8888"}, {}, {}, 16384),
+    ({"ca_bundle": "/tmp/probe-ca.pem"}, {}, {}, 16384),
+    ({}, {"headers_env": {"X-Route": "OTHER_ROUTE"}}, {"checks": ["load"]}, 4096),
+])
+async def test_prefill_preview_only_reuses_context_window_from_same_route(
+    tmp_path, monkeypatch, probe_overrides, target_overrides, config_overrides, expected_window,
+):
+    async def connect(body):
+        return {
+            "status": "connected", "model": body.model,
+            "context_window": {"value": 4096, "source": "/v1/models"},
+        }
+
+    for name in ("PREVIEW_ROUTE", "OTHER_ROUTE", "PROBE_KEY", "OTHER_KEY"):
+        monkeypatch.setenv(name, f"fixture-{name}")
+    monkeypatch.setattr("giraffe.web.check_connection", connect)
+    values = config(checks=["prefill"], prefill={"input_tokens": [8192]})
+    target = values["targets"][0]
+    target.update(headers_env={"X-Route": "PREVIEW_ROUTE"},
+                  deployment={"serving": {"context_limit": 16384}})
+    target.update(target_overrides)
+    values.update(config_overrides)
+    probe = {"url": target["url"], "model": target["model"],
+             "headers_env": {"X-Route": "PREVIEW_ROUTE"}} | probe_overrides
+    app = create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://localhost:8787") as client:
+        response = await client.post("/api/targets/test-connection", json=probe)
+        assert response.status_code == 200, response.text
+        response = await client.post("/api/config/preview", json=values)
+        assert response.status_code == 200, response.text
+    plan = response.json()["request_plan"]
+    assert plan["context_windows"]["local"]["value"] == expected_window
+    if "prefill" in values["checks"]:
+        assert any("8,192-token prompts" in message for message in plan["warnings"]) == (expected_window == 4096)
+
+
+@pytest.mark.parametrize(("checks", "expected_window"), [
+    (["prefill"], None),
+    (["load", "prefill"], None),
+    (["load"], 4096),
+])
+async def test_browser_launch_does_not_reuse_context_window_across_prefill_routes(
+    tmp_path, monkeypatch, checks, expected_window,
+):
+    seen = []
+
+    async def connect(body):
+        assert body.headers_env == {"X-Route": "PREVIEW_ROUTE"}
+        return {
+            "status": "connected",
+            "model": body.model,
+            "context_window": {"value": 4096, "source": "/v1/models"},
+        }
+
+    async def probe(configuration):
+        assert configuration.targets[0].headers_env == {"X-Route": "RUN_ROUTE"}
+        return {}
+
+    def capture(configuration):
+        seen.append(configuration._preflight_context_windows.get("local"))
+        # The launch has resolved the window before validation. Stop before
+        # storage and worker startup so the test has no real-time dependency.
+        raise HTTPException(422, "Test stopped at plan validation")
+
+    monkeypatch.setenv("PREVIEW_ROUTE", "preview-backend")
+    monkeypatch.setenv("RUN_ROUTE", "run-backend")
+    monkeypatch.setattr("giraffe.web.check_connection", connect)
+    monkeypatch.setattr("giraffe.web.probe_context_windows", probe)
+    monkeypatch.setattr("giraffe.web._validated_plan", capture)
+    values = config(checks=checks, prefill={"input_tokens": [8192]})
+    target = values["targets"][0]
+    app = create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://localhost:8787") as client:
+        connection = await client.post("/api/targets/test-connection", json={
+            "url": target["url"], "model": target["model"], "headers_env": {"X-Route": "PREVIEW_ROUTE"},
+        })
+        assert connection.status_code == 200, connection.text
+        assert connection.json()["context_window"]["value"] == 4096
+        target["headers_env"] = {"X-Route": "RUN_ROUTE"}
+        response = await client.post("/api/runs", json={"config": values})
+        assert response.status_code == 422
+        assert response.json()["detail"] == "Test stopped at plan validation"
+    assert len(seen) == 1
+    assert (seen[0]["value"] if seen[0] else None) == expected_window
 
 
 async def test_selected_checks_and_custom_settings_reach_runner_exactly(tmp_path, monkeypatch):
@@ -1382,6 +1479,43 @@ def test_compact_api_report_keeps_explicit_unsent_record():
     saved = report(RunConfig.model_validate(config()))
     saved.requests[0].sent = False
     assert api_report(saved)["requests"][0]["sent"] is False
+
+
+async def test_public_request_evidence_excludes_private_prefill_build(tmp_path):
+    from giraffe.models import PrefillBuildEvidence
+    from giraffe.report_export import export_payload
+    from giraffe.report_stream import load_request
+
+    build = PrefillBuildEvidence.from_fingerprint("b13304-123456789")
+    saved = report(RunConfig.model_validate(config(checks=["prefill"])))
+    payload = saved.model_dump(mode="json")
+    row = payload["requests"][0]
+    row.update(check_ids=["prefill"], http_status=200, prefill_build_sha256=build.binding_sha256,
+               prefill_build=build.model_dump(),
+               prefill={"source": "llamacpp.timings", "scope": "per_request",
+                        "duration_ms": 100.0, "processed_tokens": 1024, "cached_tokens": 0})
+    run_dir = tmp_path / "prefill-run"
+    run_dir.mkdir()
+    path = run_dir / "report.json"
+    path.write_text(json.dumps(payload))
+
+    restored = load_request(path, row["id"])
+    assert restored.prefill_build == build
+    assert restored.prefill_build_sha256 == build.binding_sha256
+    portable = export_payload(RunReport.model_validate(payload), run_dir, source_sha256="a" * 64)
+    assert portable["requests"][row["id"]]["prefill"] == row["prefill"]
+    portable_json = json.dumps(portable)
+    app = create_app(tmp_path)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                                 base_url="http://localhost:8787") as client:
+        response = await client.get(f"/api/runs/prefill-run/requests/{row['id']}")
+    assert response.status_code == 200, response.text
+    assert response.json()["prefill"] == row["prefill"]
+    for text in (response.text, portable_json):
+        assert "prefill_build" not in text
+        assert "b13304-123456789" not in text
+        assert build.commit_sha256 not in text
+        assert build.binding_sha256 not in text
 
 
 async def test_older_saved_report_preserves_unknown_sent_across_api_detail_download_and_mosaic(tmp_path):

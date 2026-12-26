@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "correctness.extraction.v2",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Name: Mira. Box label: T8R2. Color: blue. Return the box label only."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "T8R2"
+    },
+    {
+      "fixture_id": "correctness.arithmetic.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "A box has 17 cards. Add 8 cards. How many cards? Return only the number."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "25"
+    },
+    {
+      "fixture_id": "correctness.classification.v1",
+      "messages": [
+        {
+          "role": "user",
+          "content": "Rule: dax means A; mip means B. Label mip. Reply with A or B only."
+        }
+      ],
+      "scorer": "exact",
+      "expected": "B"
+    }
+  ]
+}

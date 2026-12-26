@@ -90,7 +90,7 @@ def test_init_valid_without_warnings_and_no_overwrite(engine, tmp_path, capsys):
 
 
 @pytest.mark.parametrize('models,expected', [(['only'], 'only'), (['one', 'two'], 'replace-with-served-model-id'), ([], 'replace-with-served-model-id')])
-def test_init_discovers_only_single_model(models, expected, tmp_path, monkeypatch):
+def test_init_discovers_only_single_model(models, expected, tmp_path, monkeypatch, capsys):
     async def discover(body, **kwargs):
         assert body.url == 'http://server/v1'
         return {'models': models}
@@ -98,6 +98,73 @@ def test_init_discovers_only_single_model(models, expected, tmp_path, monkeypatc
     output = tmp_path / 'giraffe.yaml'
     assert main(['init', '--url', 'http://server/v1', '--output', str(output)]) == 0
     assert yaml.safe_load(output.read_text())['targets'][0]['model'] == expected
+    assert ('no model list or no models' in capsys.readouterr().err) == (not models)
+
+
+def test_init_lists_served_models_when_several(tmp_path, monkeypatch, capsys):
+    async def discover(body, **kwargs):
+        return {'models': ['one', 'two']}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--output', str(output)]) == 0
+    err = capsys.readouterr().err
+    assert 'Served models: one, two' in err
+    # The file now exists, so a plain rerun with --model would be refused; the hint must not suggest one.
+    assert f'set targets[].model in {output} to one of them' in err and 'rerun' not in err
+
+
+@pytest.mark.parametrize('flags', [[], ['--model', 'alias\x1b[1A']])
+def test_init_escapes_control_characters_in_displayed_model_ids(flags, tmp_path, monkeypatch, capsys):
+    async def discover(body, **kwargs):
+        return {'models': ['evil\x1b[2K\x07', 'two']}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--output', str(output), *flags]) == 0
+    err = capsys.readouterr().err
+    assert 'evil\\x1b[2K\\x07, two' in err
+    assert '\x1b' not in err and '\x07' not in err
+    if flags:
+        assert 'alias\\x1b[1A is not in the served model list' in err
+
+
+def test_init_compares_and_writes_the_unescaped_model_id(tmp_path, monkeypatch, capsys):
+    async def discover(body, **kwargs):
+        return {'models': ['odd\x1b[2K', 'two']}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--model', 'odd\x1b[2K', '--output', str(output)]) == 0
+    assert yaml.safe_load(output.read_text())['targets'][0]['model'] == 'odd\x1b[2K'
+    assert not capsys.readouterr().err
+
+
+@pytest.mark.parametrize('models,message', [
+    (['one', 'two'], ''),
+    (['other'], 'Warning: two is not in the served model list: other\n'),
+    ([], "Note: could not check --model; the server's model list was unavailable or empty.\n"),
+    (None, "Note: could not check --model; the server's model list was unavailable or empty.\n"),
+])
+def test_init_model_flag_writes_model(models, message, tmp_path, monkeypatch, capsys):
+    from giraffe.preflight import PreflightError
+
+    async def discover(body, **kwargs):
+        if models is None:
+            raise PreflightError('unreachable')
+        return {'models': models}
+    monkeypatch.setattr('giraffe.preflight.discover_models', discover)
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--url', 'http://server/v1', '--model', 'two', '--output', str(output)]) == 0
+    assert yaml.safe_load(output.read_text())['targets'][0]['model'] == 'two'
+    assert capsys.readouterr().err == message
+
+
+def test_init_model_flag_without_url_skips_discovery(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr('giraffe.preflight.discover_models', lambda *a, **k: pytest.fail('discovered'))
+    output = tmp_path / 'giraffe.yaml'
+    assert main(['init', '--engine', 'sglang', '--model', 'Qwen/Qwen3-8B', '--output', str(output)]) == 0
+    assert yaml.safe_load(output.read_text())['targets'][0]['model'] == 'Qwen/Qwen3-8B'
+    assert main(['validate', '--config', str(output), '--output-format', 'json']) == 0
+    assert main(['init', '--model', ' ', '--output', str(tmp_path / 'blank.yaml')]) == 4
+    assert not (tmp_path / 'blank.yaml').exists()
 
 
 @pytest.mark.parametrize('command,replacement', [('storage', 'runs list'), ('cleanup', 'runs cleanup'), ('keep', 'runs keep')])
