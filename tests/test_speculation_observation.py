@@ -109,6 +109,10 @@ def spoken(value, target="t"):
 ZERO = spec(0, 0, 0)
 
 
+def generated(labels, value):
+    return f"vllm:generation_tokens_total{{{labels}}} {value}\n"
+
+
 def engine_one(generated, drafts=""):
     return (drafts + f'vllm:generation_tokens_total{{engine="0"}} {generated}\n').replace('engine="0"', 'engine="1"')
 
@@ -118,6 +122,8 @@ def engine_one(generated, drafts=""):
     (launch(), scrapes(""), "No activity reported", [NO_ACTIVITY]),
     (launch(), [*scrapes(""), failed(states.TELEMETRY_CONNECTION_FAILURE)], "No activity reported", [NO_ACTIVITY]),
     (launch(count=1), scrapes(ZERO, ZERO), "No drafts proposed", ["1 token per draft", NO_DRAFTS + " 500 tokens."]),
+    (launch(), [scrape(index, ZERO + generated(' engine = "0" ', index * 500), generated=False) for index in range(2)],
+     "No drafts proposed", [NO_DRAFTS + " 500 tokens."]),
     (launch(), [scrape(0, ZERO), scrape(1, ZERO, generated=5000)], "No drafts proposed", [NO_DRAFTS + " 5,000 tokens."]),
     (launch(), scrapes(ZERO + engine_one(0, ZERO), ZERO + engine_one(500, ZERO), generated=0), "No drafts proposed",
      [NO_DRAFTS + " 500 tokens."]),
@@ -164,6 +170,12 @@ ABSENT = "Metrics endpoint http://localhost:8000/metrics returned HTTP 404."
     ([scrape(0, ZERO), scrape(1, ZERO), failed("connection_failure", index=2), scrape(3, spec(9, 27, 9)),
       scrape(4, spec(9, 27, 9))], "insufficient_evidence", "changed outside them"),
     ([scrape(0, spec(9, 27, 9)), scrape(1, ZERO), scrape(2, ZERO)], "insufficient_evidence", "changed outside them"),
+    ([scrape(0, ZERO), scrape(1, ZERO), scrape(2, "".join(spec(9, 30, 18).splitlines(True)[1:]))],
+     "insufficient_evidence", "changed outside them"),
+    ([scrape(index, ZERO + generated(f'engine="0", replica = "{replica}"', index * 500), generated=False)
+      for index, replica in enumerate("ab")], "insufficient_evidence", NO_GENERATION),
+    ([scrape(index, ZERO + generated('engine="1",engine="0"', index * 500), generated=False) for index in range(2)],
+     "insufficient_evidence", NO_GENERATION),
     ([scrape(0, ZERO), scrape(1, ZERO), *(scrape(index, ZERO + engine_one(500, spec(9, 27, 9))) for index in (2, 3))],
      "insufficient_evidence", "changed outside them"),
     ([scrape(0, ZERO + engine_one(0, ZERO)), scrape(1, ZERO + engine_one(.5, ZERO), generated=.5)],

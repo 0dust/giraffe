@@ -33,14 +33,14 @@ def _result(reason, *, value=None, cause=None, action=None, detail=None, state=N
             "display_note": note, "partial": partial, "coverage": coverage, "summary": text if summary else None}
 
 
-def _drafts_changed(snapshots):
-    """Whether any drafts series moved between fresh scrapes, including outside the usable intervals."""
+def _activity_changed(snapshots):
+    """Whether any speculative counter moved between fresh scrapes, including outside the usable intervals."""
     seen = {}
     for snap in snapshots:
-        fresh = {str(sorted(sample.get("labels", {}).items())): sample.get("value") for sample in snap.get("samples", [])
-                 if sample.get("family") == _DRAFTS and not sample.get("stale")}
+        fresh = {(sample["family"], str(sorted(sample.get("labels", {}).items()))): sample.get("value")
+                 for sample in snap.get("samples", []) if sample.get("family") in _FAMILIES and not sample.get("stale")}
         # An engine that first appears after the others started from zero.
-        if seen and any(seen.get(labels, 0) != value for labels, value in fresh.items()):
+        if seen and any(seen.get(series, 0) != value for series, value in fresh.items()):
             return True
         seen.update(fresh)
     return False
@@ -92,8 +92,8 @@ def observe_speculation(observation, derived=None):
         if drafts["value"]:
             value, text = _proposals(request, derived)
             return _result(f"Requested at launch: {setup}. {text}", value=value, **intervals)
-        if _drafts_changed(snapshots):
-            return _result("No drafts were counted in the usable intervals, but the drafts counter changed outside them, "
+        if _activity_changed(snapshots):
+            return _result("No drafts were counted in the usable intervals, but speculative counters changed outside them, "
                            "so Giraffe cannot tell whether speculation was idle.", cause="data_missing",
                            action="Rerun with uninterrupted metrics collection and no server restart.", **intervals)
         generated = drafts["details"].get("generated_tokens")

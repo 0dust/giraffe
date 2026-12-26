@@ -752,6 +752,9 @@ def parse(body, target, config, *, host=False):
     # Spend the bounded series budget on existing families first, regardless
     # of the order in which the exporter lists prompt sources.
     optional_names = OPTIONAL_SPEC_DECODE.keys() | {PROMPT_SOURCE_COUNTER}
+    # Generated tokens are matched with the speculative counters by label, so both are read by the same strict rules.
+    strict_names = {name for name, (family, _, _) in mapping.items()
+                    if name in optional_names or name in GPU or family == "generated_tokens"}
     passes = [mapping.keys() - optional_names, mapping.keys() & OPTIONAL_SPEC_DECODE.keys()]
     if PROMPT_SOURCE_COUNTER in mapping and PROMPT_SOURCE_COUNTER in body:
         passes.append({PROMPT_SOURCE_COUNTER})
@@ -764,8 +767,7 @@ def parse(body, target, config, *, host=False):
             match = LINE.fullmatch(line)
             if not match:
                 name_match = re.match(r"\s*([^\s{]+)", line)
-                if name_match and name_match[1] in names and (
-                        name_match[1] in optional_names or name_match[1] in GPU):
+                if name_match and name_match[1] in names and name_match[1] in strict_names:
                     invalid_families.add(mapping[name_match[1]][0])
                 continue
             if index == 0:
@@ -776,7 +778,7 @@ def parse(body, target, config, *, host=False):
             family, kind, unit = mapping[name]
             sample_value = float(raw_value)
             if not math.isfinite(sample_value):
-                if name in optional_names or name in GPU:
+                if name in strict_names:
                     invalid_families.add(family)
                 continue
             bucket = clock_counts if name == CLOCK_EVENTS_METRIC else samples
@@ -785,7 +787,7 @@ def parse(body, target, config, *, host=False):
             elif (host and family in HOST_SINGLE_SERIES) or len(bucket) - len(reserved) >= config.metrics_max_series:
                 truncated_families.add(family)
                 continue
-            if name in optional_names or name in GPU:
+            if name in strict_names:
                 parsed_labels = strict_labels(raw_labels)
                 if parsed_labels is None:
                     invalid_families.add(family)
