@@ -97,6 +97,15 @@ def test_saved_correctness_uses_unscored_completion_at_best_case_bound(saved_run
     assert (result["original"]["completed"], result["original"]["scored"], result["original"]["correct"]) == (10, 9, 8)
 
 
+def test_saved_correctness_reproduces_a_result_with_capped_replies(saved_run):
+    _, saved, _ = saved_run(unscored=1, wrong=0, retention="none")
+    published = check(saved, "correctness").finding_summary
+    assert "1 of 10 replies was cut off at the output cap" in published
+    same, relaxed = recheck(saved, 1), recheck(saved, .5)
+    assert same["original"] == same["revised"] and same["original"]["reason"] == published
+    assert same["original"]["status"] == relaxed["revised"]["status"] == "inconclusive"
+
+
 @pytest.mark.parametrize("explicit", [True, False])
 def test_saved_correctness_respects_parallelism_intent(saved_run, explicit):
     _, saved, _ = saved_run(stream=False, test_options={"correctness": {"concurrency": 2}} if explicit else {})

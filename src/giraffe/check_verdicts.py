@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from decimal import Decimal
 
+from . import reason_codes as rc
 from .fixtures import final_answer, is_refusal
 from .models import RequestRecord
 from .request_outcome import request_outcome
@@ -37,6 +38,9 @@ def _percent(value: float) -> str:
 
 
 FORBIDDEN_KIND = "contained forbidden text"
+REPEATED_KIND = "repeated text until the output cap"
+REPEATED_TEXT_STEP = ("check the chat template, stop sequences and sampling settings "
+                      "(for example repetition_penalty in request_options)")
 
 
 def forbidden_fixtures(records: list) -> str:
@@ -59,6 +63,8 @@ def miss_kind(record: RequestRecord) -> str:
         # Configured texts are not repeated here; the request evidence names them.
         return (f"{FORBIDDEN_KIND} (cut off at the output cap)" if record.finish_reason == "length"
                 else FORBIDDEN_KIND)
+    if record.score_code == rc.ANSWER_REPEATED_TEXT:
+        return REPEATED_KIND
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
     evaluation = record.evaluation
@@ -102,6 +108,26 @@ def _kind_text(kind: str, records: list) -> str:
     if reasons:
         detail.append("finish_reason " + "/".join(reasons))
     return f"stopped early ({', '.join(detail)})" if detail else kind
+
+
+def capped_unscored(record: RequestRecord) -> bool:
+    return record.score is None and record.score_code is not None and record.finish_reason == "length"
+
+
+def capped_sentence(records: list) -> str:
+    """How many replies reached the output cap unscored, or "". Its words must not match a ``_verdict_summary`` remedy."""
+    codes = [r.score_code for r in records if capped_unscored(r)]
+    if not codes:
+        return ""
+    repeated = codes.count(rc.ANSWER_REPEATED_TEXT)
+    cut, of = len(codes) - repeated, f"of {len(records)} {'reply' if len(records) == 1 else 'replies'}"
+    if cut:
+        text = f"{cut} {of} {'was' if cut == 1 else 'were'} cut off at the output cap"
+        if repeated:
+            text += f" and {repeated} repeated text until it"
+    else:
+        text = f"{repeated} {of} {REPEATED_KIND}"
+    return f" {text}, so {'it counts' if len(codes) == 1 else 'they count'} as neither right nor wrong."
 
 
 def misses(records: list) -> list[dict]:
@@ -389,6 +415,8 @@ def _model_step(check_id: str, rows: list[dict]) -> str:
         step = f"use a model that follows the length instruction in {fixtures}"
     elif kinds == {"stopped early"}:
         step = f"use a model that completes {fixtures}"
+    elif kinds == {REPEATED_KIND}:
+        step = f"{REPEATED_TEXT_STEP} for {fixtures}"
     elif kinds == {"cut off at the output cap"}:
         step = f"raise the output cap for {fixtures} so the model can finish its answer"
     else:

@@ -3,7 +3,7 @@
 import math
 
 from . import reason_codes as rc, states
-from .check_verdicts import correctness_sentence, misses, misses_text, serving_pass, timing_pass
+from .check_verdicts import capped_unscored, correctness_sentence, misses, misses_text, serving_pass, timing_pass
 from .conditions import scheduled_multi_user_window
 from .models import Limits, Reason, RequestRecord
 from .request_outcome import request_outcome
@@ -269,7 +269,7 @@ def evaluate_context(records: list[RequestRecord], limits: Limits, *, calibratio
                                    f"for declared context_limit {context_limit} (70% estimated, 85% server-reported).")
         why = [rc.reason("context_rejected_below_limit", rejected_tokens=disproving[0], context_limit=context_limit)]
     elif cannot_meet_correctness(metrics, limits.min_correctness):
-        metrics["answer_misses"] = misses(records)
+        metrics["answer_misses"] = misses([r for r in records if not capped_unscored(r)])
         status, summary = "fail", (correctness_sentence(metrics["correct"], metrics["scored"], limits.min_correctness)
                                    + "; " + misses_text(metrics["answer_misses"]) + ".")
         detail = ""

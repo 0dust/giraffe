@@ -410,7 +410,7 @@ function renderResponseWarnings(summary) {
   if(!summary)return '';
   return `<section class="notice warning" role="status"><strong>${number(summary.count)} request${summary.count===1?'':'s'} with response warnings across this run</strong>
     <ul>${summary.observed.map(code=>`<li>${responseWarningLabels[code]}</li>`).join('')}</ul>
-    <p>Throughput still counts reported output tokens. These warnings do not change answer scores.</p>
+    <p>Throughput still counts reported output tokens. ${summary.observed.includes('repeated_tail')?'A reply that repeated text until the output cap can count as a wrong answer.':'These warnings do not change answer scores.'}</p>
     <button type="button" class="text-button" data-action="show-response-warnings">Show flagged requests</button></section>`;
 }
 export function requestFilterStatus(record) {
