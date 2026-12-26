@@ -29,8 +29,7 @@ WANTED = {"gpu": "Expected full GPU placement", "partial": "Expected at least pa
 SAID = {"gpu": "full GPU", "mixed": "a CPU/GPU split", "cpu": "CPU"}
 DIGEST = "ab" * 32
 READ_AT, BEFORE, AFTER = (f"2026-12-26T10:0{minute}:00+00:00" for minute in (5, 1, 9))
-REPLICAS = ("this route can reach several servers and one reading covers only one of them. "
-            "Test each server as its own target.")
+REPLICAS = "the placement reading cannot be tied to the server that answered. Test each server as its own target."
 MISMATCH = "This shows a mismatch, not its cause."
 RUN = pytest.mark.usefixtures("local_tokenizer")
 
@@ -159,7 +158,7 @@ def test_one_reading_cannot_cover_several_servers():
         assert_unverified(evaluate(reading("cpu"), cfg, records=records), "replicas_unresolved", REPLICAS)
     # One backend, or another target's backends, leave this endpoint a single server.
     records = [response(named=ids("a")), response(), response("other", ids("b"))]
-    assert evaluate(reading("gpu"), records=records).status == "pass"
+    assert evaluate(reading("gpu"), records=records, read=ids("a")).status == "pass"
 
 
 def ids(backend=None, replica=None, body=None):
@@ -169,8 +168,9 @@ def ids(backend=None, replica=None, body=None):
 
 @pytest.mark.parametrize(("answers", "read", "one_server"), [
     ([ids("a")], ids("a"), True), ([ids("a")], ids("b"), False),
-    # Servers that name themselves in only some places are not in conflict.
-    ([ids("a")], {}, True), ([], ids("b"), True), ([{}, ids("a")], ids("a"), True),
+    # A reading that names no server is only enough while no reply names one either.
+    ([{}], {}, True), ([ids("a")], {}, False), ([ids(body="a")], {}, False),
+    ([], ids("b"), True), ([{}, ids("a")], ids("a"), True),
     # A shared pool name does not make two replicas one server.
     ([ids("pool", "a")], ids("pool", "a"), True), ([ids("pool", "a")], ids("pool", "b"), False),
     ([ids("pool", "a"), ids("pool", "b")], {}, False), ([ids("pool", "a")], ids("pool"), True),
@@ -451,6 +451,8 @@ def test_cached_reading_is_stale(monkeypatch, headers, cached):
     ([ids("a")], ids("b"), False), ([ids("a")], ids("a"), True),
     ([ids("sk-worker-1"), ids("sk-worker-2")], {}, False), ([ids("sk-worker-1")], ids("sk-worker-2"), False),
     ([ids("pool", "a")], ids("pool", "b"), False), ([ids("pool", "a")], ids("pool", "a"), True),
+    # A balancer that names the server behind each reply but merges every server's models into one unnamed list.
+    ([ids("a")], {}, False), ([{}], {}, True),
     # Two proxies in a row can each add the header: that is one path, not two replicas.
     ([{"x-backend-id": ["edge", "a"]}], {"x-backend-id": ["edge", "a"]}, True),
     ([{"x-backend-id": ["edge", "a"]}], {"x-backend-id": ["edge", "b"]}, False)])

@@ -45,9 +45,10 @@ def _several_servers(config, target, answers, read) -> bool:
     if (target.route == "gateway" or target.gateway is not None
             or any(other.parent == target.name for other in config.targets)):
         return True
-    seen = {ids for ids in map(_server_ids, (*answers, read)) if ids}
+    seen = {ids for ids in map(_server_ids, answers) if ids} | {_server_ids(read)}
     sources = [source for source, _ in frozenset().union(*seen)]
-    # One server keeps one name per source, and every reply that names a server shares a name with the others.
+    # One server keeps one name per source, and every reply that names a server shares a name with the others and
+    # with the reading: once replies name servers, a reading that names none may describe any of them.
     return len(sources) > len(set(sources)) or any(
         {name for _, name in one}.isdisjoint(name for _, name in other) for one, other in combinations(seen, 2))
 
@@ -82,8 +83,8 @@ def evaluate_placement(config, target, observation: dict, records, read: dict) -
     if record.get("state") != "observed":
         cause, why = "not_observed", record.get("reason")
     elif _several_servers(config, target, answers, read):
-        cause, why = "replicas_unresolved", ("this route can reach several servers and one reading covers only one of "
-                                             "them. Test each server as its own target.")
+        cause, why = "replicas_unresolved", ("the placement reading cannot be tied to the server that answered. "
+                                             "Test each server as its own target.")
     elif others:
         cause, why = "identity_mismatch", "responses named a different model than the one whose placement was read."
     elif loaded and declared and not _same_digest(declared, loaded):

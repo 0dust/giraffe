@@ -1736,12 +1736,12 @@ baseline comparability. [How to set it](running.md#check-where-the-model-was-loa
 The result is inconclusive, never a CPU verdict, when:
 
 - Placement was not observed: any unavailable or memory-only reading described above.
-- The target can reach several servers: a gateway route, a target that another target
+- The reading cannot be tied to the server that answered: a gateway route, a target that another target
   names as `parent`, responses that carry different `X-Backend-Id`, `X-Replica-Id` or body
-  `backend_id` values, or a placement reading whose headers name another server. Test each
-  server as its own target.
+  `backend_id` values, or responses that name a server when the placement reading's headers
+  name another or none. Test each server as its own target.
 - A response, or any part of a stream, names a model that is neither the requested one nor the
-  one whose placement was read. Names a server does not send are not a mismatch.
+  one whose placement was read. A model name a server does not send is not a mismatch.
 - The placement reading came from an HTTP cache (a positive `Age` header).
 - The loaded model's digest differs from a declared `deployment.model.digest`, or from the
   one the runtime reports at the end of the run. Case and a `sha256:` prefix are ignored,
