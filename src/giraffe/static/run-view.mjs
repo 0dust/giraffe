@@ -1512,7 +1512,7 @@ function renderAnswerChangeTarget({target,answer_changes:changes},index,{heading
     return `<details class="comparison-support answer-change-list" data-live-key="${escape(listKey)}" data-answer-target="${index}" data-answer-direction="${direction}"><summary>${title} (${number(counts[direction])})</summary><div class="answer-change-page">${renderAnswerChangePage(changes.changes[direction],listKey)}</div></details>`;
   }).join('');
   return `<div class="answer-change-target">${heading?`<h4 class="comparison-group-heading hint">${escape(heading)}</h4>`:''}
-    <p>${changes.comparable?`Unchanged (${number(counts.unchanged)})`:'<strong>No comparable grades</strong>'}</p>
+    <p>${changes.comparable?`Unchanged (${number(counts.unchanged)})${counts.not_fully_compared?` · Not fully compared (${number(counts.not_fully_compared)})`:''}`:'<strong>No comparable grades</strong>'}</p>
     ${[changes.chance_text,changes.coverage_text,changes.candidate_text,changes.coverage_rerun].filter(Boolean).map(text=>`<p class="hint">${escape(text)}</p>`).join('')}
     ${reasons.length?`<details class="comparison-support"><summary>Why attempts went unmatched</summary><ul>${reasons.map(text=>`<li>${escape(text)}</li>`).join('')}</ul></details>`:''}${lists}</div>`;
 }

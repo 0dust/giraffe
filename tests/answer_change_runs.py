@@ -114,8 +114,8 @@ def changes_between(current, baseline):
 
 
 def questions(changes):
-    """Questions lost, gained, mixed, unchanged and unscored."""
-    return tuple(changes["counts"].values())
+    """Questions lost, gained, mixed, unchanged and unscored. Leaves out those not fully compared."""
+    return tuple(changes["counts"].values())[:5]
 
 
 def attempts(changes):

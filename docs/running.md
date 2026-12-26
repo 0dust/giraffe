@@ -487,11 +487,13 @@ Token limits, concurrency and arrival rate can differ. A question counts once,
 however many times it was asked, and its row shows how many of the paired
 attempts were correct in each run, such as `2/2 → 0/2`. A question that both
 lost and gained attempts is **mixed**. Attempts that cannot be paired are
-counted with the reason.
+counted with the reason. A question is **not fully compared** when its compared
+attempts show no change but both runs hold others that could not be paired.
+Repeats sent in different numbers pair only when each run graded them all alike.
 
 Models can answer the same question differently from run to run. Giraffe runs
 an exact sign test on the questions lost and gained, and says when random
-variation could explain the split. To separate a real change from chance, ask
+variation could explain the split, unless some repeats were left out. To separate a real change from chance, ask
 each question several times or set temperature to 0.
 
 Reports from older versions lack the identity needed for pairing. Giraffe

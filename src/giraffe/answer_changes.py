@@ -16,7 +16,7 @@ from .request_outcome import request_outcome
 from .transport import inference_header_bindings
 
 LOST, GAINED, MIXED = CHANGED = ("correct_to_incorrect", "incorrect_to_correct", "mixed")
-DIRECTIONS = (*CHANGED, "unchanged", "unscored")
+DIRECTIONS = (*CHANGED, "unchanged", "unscored", "not_fully_compared")
 SIDES = ("baseline", "current")
 REASONS = {
     "only_in_one_run": "No reliable match",
@@ -144,8 +144,7 @@ def _collect(records: list[RequestRecord], run: SavedAnswers) -> _Side:
         tool_turns = "tools" in record.check_ids and record.workload.get("selection") == "conversation"
         if None not in (question, constraints) and not tool_turns:
             position = answer_position(record, run.phases)
-        # A run that lost requests cannot show how many interchangeable repeats it made.
-        if position is None or (position.trial is None and not run.complete):
+        if position is None:
             side.unmatched["unidentified"] += 1
             continue
         evidence = record.evaluation
@@ -246,8 +245,12 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
         return None
     old_unique, new_unique = _unique_tasks(before.tasks), _unique_tasks(after.tasks)
     questions: dict[tuple, list] = defaultdict(list)
+    partial = set()
     attempts = Counter()
+    # A run that lost requests cannot show how many interchangeable repeats it made.
+    complete = baseline_run.complete and current_run.complete
     for task in before.tasks.keys() | after.tasks.keys():
+        question = (task.fixture, task.source, task.question)
         old_trials, new_trials = before.tasks.get(task, {}), after.tasks.get(task, {})
         counterpart: dict[tuple | None, list[_Attempt]] = {}
         difference = "only_in_one_run"
@@ -258,8 +261,10 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
                 difference = _task_difference(old_task, new_task)
         for trial in old_trials.keys() | new_trials.keys():
             old, new = old_trials.get(trial, []), new_trials.get(trial, [])
-            pairs = _pairs(old, new, trial is not None) if old and new else None
+            pairs = _pairs(old, new, trial is not None) if old and new and (complete or trial is not None) else None
             if pairs is None:
+                if old and new:
+                    partial.add(question)
                 reason = ("repeated_unpaired" if old and new else
                           difference if trial in counterpart else "only_in_one_run")
                 before.unmatched[reason] += len(old)
@@ -271,19 +276,22 @@ def answer_changes(current: list[RequestRecord], baseline: list[RequestRecord], 
                 if _judges_differ(previous, latest):
                     before.unmatched["grading_changed"] += 1
                     after.unmatched["grading_changed"] += 1
+                    partial.add(question)
                     continue
                 change = _change(previous, latest)
                 attempts.update(("paired", change))
-                questions[task.fixture, task.source, task.question].append(
-                    (previous, latest, change, max(len(old), len(new)) > 1))
+                questions[question].append((previous, latest, change, max(len(old), len(new)) > 1))
 
     counts = Counter()
     changes: dict[str, list[dict[str, Any]]] = {direction: [] for direction in CHANGED}
-    for (fixture_id, *_), pairs in sorted(questions.items(), key=lambda item: item[0]):
+    for question in sorted(questions.keys() | partial):
+        pairs = questions[question]
         direction = _direction(Counter(change for _, _, change, _ in pairs))
+        if question in partial and direction not in CHANGED:
+            direction = "not_fully_compared"
         counts[direction] += 1
         if direction in changes:
-            changes[direction].append(_question(fixture_id, pairs, current_run))
+            changes[direction].append(_question(question[0], pairs, current_run))
     sides = dict(zip(SIDES, (before, after)))
     return sanitize({
         "counts": {direction: counts[direction] for direction in DIRECTIONS},
@@ -334,7 +342,8 @@ def describe_answer_changes(changes: dict[str, Any]) -> dict[str, Any]:
     if comparable:
         headline = (f"Answer changes · {_count(counts[LOST], 'question')} correct → incorrect, "
                     f"{counts[GAINED]:,} incorrect → correct, {counts['unchanged']:,} unchanged"
-                    + (f", {counts[MIXED]:,} mixed" if counts[MIXED] else ""))
+                    + (f", {counts[MIXED]:,} mixed" if counts[MIXED] else "")
+                    + (f", {counts['not_fully_compared']:,} not fully compared" if counts["not_fully_compared"] else ""))
     unknown = [side for side in SIDES if coverage[side] != "known"]
     reasons = unmatched["reasons"]
     return {

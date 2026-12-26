@@ -277,6 +277,26 @@ assert(!resultsSections().some(([id])=>id==='answer-changes'));
 
 
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+@pytest.mark.parametrize("scheduled, counts", [("1", {"not_fully_compared": 1}), ("0", {"correct_to_incorrect": 1})])
+def test_unaligned_repeats_are_not_called_unchanged(scheduled, counts):
+    def report(run_id, first, repeats):
+        value = graded(run_id, first, "1")
+        value.requests += [answer(run_id, index, grade == "1", fixture_id="question-0", question="Private question 0")
+                           for index, grade in enumerate(repeats)]
+        return value
+
+    wire = api_report(compare_baseline(report("new", scheduled, "11010"), report("old", "1", "111")))
+    changes = wire["baseline"]["targets"][0]["answer_changes"]
+    assert {key: value for key, value in changes["counts"].items() if value} == {"unchanged": 1, **counts}
+    unaligned = "not_fully_compared" in counts
+    for headline in (changes["headline"], wire["comparison_summary"]["answer_changes"]["headline"]):
+        assert (", 1 not fully compared" in headline) is unaligned
+    run_render_checks("detail(" + json.dumps(wire) + ");const text=$('#results-answer-changes').textContent;"
+                      "assert(text.includes('Unchanged (1)'));"
+                      f"assert.equal(text.includes('Not fully compared (1)'),{json.dumps(unaligned)});", dom=True)
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_browser_pages_each_list_independently():
     run_render_checks("const value=" + json.dumps(comparison(["1"] * 60 + ["0"] * 26, ["0"] * 60 + ["1"] * 26)) + r""";
 (async()=>{
