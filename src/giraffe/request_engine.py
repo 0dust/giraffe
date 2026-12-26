@@ -497,8 +497,8 @@ async def request(
         failure = None
         task = asyncio.current_task()
         cancellations = task.cancelling()
-        pending_start = None
-        start_progress_error = None
+        pending_start = pending_send = None
+        progress_error = None
         completed_before_progress = None
         overlap = 0
 
@@ -532,13 +532,17 @@ async def request(
                       requested_input_tokens=spec.requested_input_tokens,
                       condition_id=condition_id, condition_summary=dict(condition) if condition else None)
 
-        def emit_scheduled_start():
-            nonlocal pending_start, start_progress_error
-            pending_start = None
+        def emit_scheduled_progress(callback):
+            nonlocal pending_start, pending_send, progress_error
+            pending_start = pending_send = None
             try:
-                emit_start()
+                callback()
             except (Exception, asyncio.CancelledError) as exc:
-                start_progress_error = exc
+                progress_error = exc
+
+        def emit_send():
+            run.emit("transport_sent", target.name, spec.scenario,
+                     condition_id=condition_id, condition_summary=dict(condition))
 
         def request_budget():
             nonlocal timeout_override, intentional_deadline_applies, global_deadline, timeout
@@ -597,12 +601,12 @@ async def request(
                     # An admitted request enters transport before yielding to
                     # public progress. A synchronous observer cannot hold it
                     # past the checked admission boundary before dispatch.
-                    pending_start = task.get_loop().call_soon(emit_scheduled_start)
+                    pending_start = task.get_loop().call_soon(emit_scheduled_progress, emit_start)
                 else:
                     emit_start()
 
         def note_transport_sent():
-            nonlocal sent
+            nonlocal sent, pending_send
             already_sent = sent
             run.note_sent(target.name, budget_exemption)
             sent = True
@@ -612,6 +616,10 @@ async def request(
                     condition["sent"] += 1
                     if condition["planned"] is not None:
                         condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
+                    # A deferred start already carries the send. Otherwise refresh
+                    # live and journal counts without blocking transport on progress.
+                    if run.progress and pending_start is None:
+                        pending_send = task.get_loop().call_soon(emit_scheduled_progress, emit_send)
                 host_memory.note_activity(run.host_tracker, target.name, started=True)
 
         sent_observer = getattr(client, "_supports_sent_observer", False) is True
@@ -722,19 +730,22 @@ async def request(
             if token is not None:
                 run.active[key] -= 1
                 overlap = run.inflight.finish(target.name, token)
+            if pending_send is not None:
+                # Immediate completions publish the same counts themselves.
+                pending_send.cancel()
             if pending_start is not None:
                 # An immediate transport result must still emit its start
                 # before the terminal progress event.
                 completed_before_progress = run._now(), (clock.monotonic()-run.start)*1000
                 pending_start.cancel()
-                emit_scheduled_start()
+                emit_scheduled_progress(emit_start)
         # The transport catches cancellation to preserve partial output. Restore
         # propagation here, after completing the record and its live condition.
         transport_interrupted = transport_cancel_requested and record.status == states.REQUEST_CANCELLED
         if task.cancelling() > cancellations and failure is None:
             failure = asyncio.CancelledError()
             record.status, record.valid = "cancelled", False
-        failure = failure or start_progress_error
+        failure = failure or progress_error
         if isinstance(failure, asyncio.CancelledError):
             failure.giraffe_record = record
         # A transport may catch cancellation to preserve partial streamed output.

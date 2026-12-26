@@ -370,6 +370,55 @@ def assert_terminal_slot(events, record, status):
     assert job["requests"][0]["status"] == status and job["requests"][0]["sent"] is False
 
 
+@pytest.mark.realtime(reason="Flush the background evidence writer while an HTTP request is in flight")
+@pytest.mark.parametrize("guarded", [True, False])
+async def test_inflight_send_reaches_live_and_recovered_conditions(tmp_path, monkeypatch, guarded):
+    from collections import OrderedDict
+
+    from giraffe.evidence import EvidenceWriter, recover_evidence
+    from giraffe.web import _track_live_progress
+
+    received, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(request):
+        received.set()
+        await release.wait()
+        return httpx.Response(503)
+
+    client_type = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(transport=httpx.MockTransport(hold), **kw))
+    config = configuration()
+    target = config.targets[0]
+    job = {"events": [], "conditions": {}, "requests": OrderedDict(), "live_request_count": 0,
+           "live_request_summary": {"through_slot": None, "evicted": 0, "statuses": {}}, "evicted_running": set()}
+    writer = EvidenceWriter(tmp_path, {"config": {"retention": "none"}})
+
+    def progress(event):
+        _track_live_progress(job, event, config.max_requests)
+        if not writer.stopped:
+            writer.progress(event)
+
+    run = runner._Run(config, progress, None)
+    run.start_condition(target.name, "initial", planned=1)
+    async with LLMClient(target, config) as client:
+        monkeypatch.setattr(client, "_supports_rate_limit_control", guarded)
+        task = asyncio.create_task(run.request(target, client, request_spec()))
+        try:
+            await asyncio.wait_for(received.wait(), 5)
+            assert not run.records
+            writer.close()  # Simulate interruption before the first response.
+            recovered = recover_evidence(tmp_path, {})
+            live = job["conditions"][target.name, "initial"]
+            for row in (live, recovered.conditions[0]):
+                assert (row["started"], row["sent"], row["not_sent"], row["completed"]) == (1, 1, 0, 0)
+            assert [event["event"] for event in job["events"]] == ["request_started"]
+        finally:
+            release.set()
+            writer.close()
+            await task
+    assert job["conditions"][target.name, "initial"]["sent"] == 1
+
+
 async def test_non_guard_preparation_failure_keeps_charged_terminal_slot(inference_posts, monkeypatch):
     config = configuration()
     events = []

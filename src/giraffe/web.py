@@ -672,7 +672,7 @@ def _track_live_progress(job: dict, event: dict, max_requests: int | None) -> di
         preparations.move_to_end(key)
         while len(preparations) > 64:
             preparations.popitem(last=False)
-    if not event["event"].startswith("condition_"):
+    if not event["event"].startswith("condition_") and event["event"] != "transport_sent":
         if not event["event"].startswith("check_") and event["event"] != "run_finished":
             if "partial_report_deadline" in job:
                 event.update(phase="saving_partial_report", message="Saving partial report…")
@@ -3207,6 +3207,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             elif event.get("event", "").startswith("condition_") and event.get("condition"):
                 key = (event.get("target"), event["condition"]["id"])
                 checks[key] = feed.get("conditions", {}).get(key, event)
+        # Send snapshots refresh conditions without adding activity feed entries.
+        events = [event for event in events if event.get("event") != "transport_sent"]
         return {"seq": seq, "reset": reset, "events": events, "records": list(records.values()),
                 "checks": list(checks.values()), "state": terminal_detail["state"] if terminal_detail else feed["state"],
                 "terminal": (terminal_detail["state"] if terminal_detail else feed["state"]) in states.RUN_TERMINAL_STATES,
