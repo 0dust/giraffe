@@ -694,12 +694,11 @@ For Ollama, the `system_fingerprint` is `fp_ollama`. Rates need Ollama 0.35.0 or
 later and streamed responses with usage, because Ollama sends `timings` only there. Its
 `timings.prompt_n` counts the whole prompt, so Giraffe subtracts
 `usage.prompt_tokens_details.cached_tokens`. Ollama reports whole milliseconds,
-so a condition with a median prompt time under 100 ms notes how much its rate
-may be overstated. Ollama can silently shorten a prompt that does not fit its
-context window. When a response with timings counts under 75% of the prepared
-tokens, Giraffe reports the input as shortened and withholds the rate and
-first-answer sample. Without timings, shortening is not detected and the first
-answer still appears.
+so a condition notes when its rate could be overstated by more than 1%.
+Ollama can silently shorten a prompt that does not fit its context window. When
+usage counts under 75% of the prepared tokens, Giraffe reports the input as
+shortened and withholds the rate and first-answer sample, even without timings.
+A response without token usage gives no rate, and shortening is not detected.
 
 Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
 adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
@@ -734,8 +733,9 @@ otherwise eligible samples come from different engines or builds.
 A baseline comparison shows descriptive differences for cold rates at matching
 workload positions on the same reported build with comparable token counts,
 request settings, routing and traffic. Ollama responses carry no version, so
-both runs need `deployment: {discovery: ollama}` and must report the same,
-unchanged Ollama version. Compare saved runs with
+both runs need `deployment: {discovery: ollama}` and Ollama itself must report the
+same, unchanged version. A configured or collector-supplied version does not
+qualify. Compare saved runs with
 `giraffe compare runs/after --baseline runs/before` to see the rates, matched
 sample counts, and reasons for unavailable comparisons. Rerun older Prefill
 baselines with the v4 measurement definition before comparing rates.

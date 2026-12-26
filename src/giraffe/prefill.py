@@ -214,8 +214,9 @@ def cache_matches(planned, processed, cached):
 
 def context_truncated(record: RequestRecord) -> bool:
     """Whether Ollama silently shortened the prompt, which it still answers with HTTP 200."""
+    evidence = record.prefill or record.prefill_prompt_counts
     received, prepared = record.input_tokens, record.workload.get("local_input_tokens")
-    return (record.prefill is not None and record.prefill.source == "ollama.timings"
+    return (evidence is not None and evidence.source == "ollama.timings"
             and type(received) is int and type(prepared) is int
             and received < prepared * MIN_COMPLETE_INPUT_FRACTION)
 
@@ -229,10 +230,10 @@ def _rate_observation(record: RequestRecord) -> tuple[float | None, str | None]:
         return None, "cancelled"
     if record.status != states.REQUEST_COMPLETED or record.http_status != 200:
         return None, "failed"
-    if record.prefill is None:
-        return None, "no_engine_timing"
     if context_truncated(record):
         return None, "context_truncated"
+    if record.prefill is None:
+        return None, "no_engine_timing"
     if record.check_ids != ["prefill"] or (record.prefill.source == "llamacpp.timings" and (
             record.prefill_build is None or record.prefill_build_sha256 != record.prefill_build.binding_sha256)):
         return None, "no_engine_build"
@@ -313,9 +314,12 @@ def _condition(rows, condition, planned, entry):
     notes = [f"Excluded: {counts}."] if samples and counts else []
     if input_median is not None and abs(input_median - requested) > requested * INPUT_TOKEN_TOLERANCE:
         notes.append(f"The engine counted a median of {input_median:,.0f} input tokens for a {requested:,}-token request.")
-    prompt_ms = median(e.duration_ms for e in samples)
-    if samples and samples[0].source == "ollama.timings" and prompt_ms < 100:
-        notes.append(f"Ollama reports whole milliseconds, so this rate may be overstated by up to {100 / prompt_ms:.0f}%.")
+    if samples and samples[0].source == "ollama.timings":
+        # Ollama drops the fraction, so each true duration is under one millisecond longer.
+        slowest = median(e.processed_tokens * 1000 / (e.duration_ms + 1) for e in samples)
+        if (overstatement := median(rates) / slowest - 1) > .01:
+            notes.append("Ollama reports whole milliseconds, so this rate may be overstated "
+                         f"by up to about {overstatement:.0%}.")
     reason = None
     if not samples:
         reason = (entry.get("reason") if not rows else None) or counts
@@ -326,7 +330,7 @@ def _condition(rows, condition, planned, entry):
         "input_tokens_median": input_median,
         "processed_tokens_median": median(e.processed_tokens for e in samples),
         "cached_tokens_median": median(e.cached_tokens for e in samples),
-        "prompt_ms_median": prompt_ms,
+        "prompt_ms_median": median(e.duration_ms for e in samples),
         "first_output_median_ms": median(first_answers), "first_output_n": len(first_answers),
         "first_output_verified_n": verified,
         "first_output_text": f"First answer over {len(first_answers):,} {sent_description}; {verified:,} confirmed by cache counts.",

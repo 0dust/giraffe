@@ -276,7 +276,7 @@ def test_ollama_source_and_missing_version_are_visible_everywhere(monkeypatch, t
 
     _, lines = terminal_lines(restored)
     assert sum(source in line for _, line in lines) == 2
-    assert (1, "Ollama reports whole milliseconds, so this rate may be overstated by up to 25%.") in lines
+    assert (1, "Ollama reports whole milliseconds, so this rate may be overstated by up to about 25%.") in lines
     summary = build_run_summary(restored)
     _, compared = extra_section(summary, next(section for section in summary.sections if section.kind == "baseline"))
     assert (2, reason) in compared

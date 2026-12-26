@@ -5,6 +5,7 @@ import pytest
 from giraffe import reporting
 from giraffe.reporting import compare_baseline, comparison_target_for_display
 from tests.fake_endpoint import FakeEndpoint, _Scenario
+from tests.sim_endpoint import HOST, PORTS
 from tests.test_prefill import LLAMACPP, OLLAMA, check, lengths, plan, runs
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -265,6 +266,8 @@ def ollama_plan(version="0.40.17", target=None):
 
 
 CONFIGURED_ONLY = {"deployment": {"runtime": {"engine": "ollama", "version": "0.40.17"}}}
+COLLECTOR_ONLY = {"deployment": {"collector_url": f"http://{HOST}:{PORTS[0]}/configuration"}}
+STALE_COLLECTOR = {"deployment": {"discovery": "ollama", **COLLECTOR_ONLY["deployment"]}}
 
 
 @pytest.mark.parametrize(("before", "after", "reason"), [
@@ -272,10 +275,23 @@ CONFIGURED_ONLY = {"deployment": {"runtime": {"engine": "ollama", "version": "0.
     (ollama_plan(), ollama_plan("0.40.26"), "prefill_build_differs"),
     (ollama_plan(target={}), ollama_plan(target={}), "prefill_engine_version_unavailable"),
     (ollama_plan(target=CONFIGURED_ONLY), ollama_plan(target=CONFIGURED_ONLY), "prefill_engine_version_unavailable"),
+    (ollama_plan(""), ollama_plan(""), "prefill_engine_version_unavailable"),
+    (ollama_plan(target=COLLECTOR_ONLY), ollama_plan(target=COLLECTOR_ONLY), "prefill_engine_version_unavailable"),
+    (ollama_plan(target=STALE_COLLECTOR), ollama_plan("0.40.26", target=STALE_COLLECTOR), "prefill_engine_version_unavailable"),
     (plan(settings={"input_tokens": [1024]}, stream=True), ollama_plan(target={}), "prefill_engine_version_unavailable"),
     (plan(settings={"input_tokens": [1024]}, stream=True), ollama_plan(), "prefill_build_differs"),
-], ids=["same", "different", "unreported", "configured", "llamacpp-unreported", "llamacpp-reported"])
+], ids=["same", "different", "unreported", "configured", "empty", "collector-only", "stale-collector",
+        "llamacpp-unreported", "llamacpp-reported"])
 def test_ollama_rates_compare_only_on_one_reported_version(monkeypatch, before, after, reason):
+    original = _Scenario.get
+
+    def with_collector(self, path):
+        if path == "/configuration":
+            yield from self._json(200, {"runtime": {"version": "0.40.17"}})
+        else:
+            yield from original(self, path)
+
+    monkeypatch.setattr(_Scenario, "get", with_collector)
     set_prefill_nonces(monkeypatch, 6)
     old, current = runs(monkeypatch, before, after)
     assert all(lengths(report)[1024]["conditions"]["cold"]["n"] == 3 for report in (old, current))

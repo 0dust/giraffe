@@ -30,7 +30,7 @@ from .backend_cancellation import server_stop_blocker
 from .cancellation_results import ANSWER_GRADING_VERSION, ORDER as CANCELLATION_SECTIONS
 from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
-from .deployment import REDACTED, deployment_diff, observed_signature, placement_comparison, safe_config, sanitize
+from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
 from .fixtures import custom_fixture_checks_active
 from .load_observations import WINDOW_TOLERANCE_MS
@@ -2806,16 +2806,21 @@ def _prefill_saved_positions(run, target, settings):
 
 
 def _prefill_engine_build(run, target, record):
-    """Identify the source and build behind a rate, or None without one reported Ollama version for the run."""
+    """Identify the source and build behind a rate, or None unless Ollama itself reported one version for the run."""
     source = record.prefill.source
     if source == "llamacpp.timings":
         return source, record.prefill_build_sha256
-    deployment = run.observations.get("targets", {}).get(target, {}).get("deployment") or {}
-    signatures = map(observed_signature, (deployment, *(deployment.get("observed_changes") or ())))
-    versions = [signature["runtime.version"]["value"] for signature in signatures if "runtime.version" in signature]
-    if not versions or not isinstance(versions[0], str) or any(version != versions[0] for version in versions):
+    try:
+        deployment = run.observations["targets"][target]["deployment"]
+        reported = [snapshot["fields"].get("runtime.version", {}).get("reported")
+                    for snapshot in (deployment, *(deployment.get("observed_changes") or ()))]
+        # A configured collector can replace the version Ollama reported with a stale one.
+        (provenance, version), = {(fact["provenance"], fact["value"]) for fact in reported if fact is not None}
+    except (AttributeError, KeyError, TypeError, ValueError):
         return None
-    return source, versions[0]
+    if provenance != "runtime-reported" or not isinstance(version, str) or not version:
+        return None
+    return source, version
 
 
 def _compare_prefill_rates(report, baseline, target, config, old_config, traffic, *, settings_differ):
