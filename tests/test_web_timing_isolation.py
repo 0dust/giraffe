@@ -109,9 +109,11 @@ async def test_two_polling_clients_do_not_delay_real_run_loop(tmp_path, monkeypa
         return result
 
     monkeypatch.setattr(web, "run_suite", capture_report)
-    configuration = config(checks=["serving"], samples=60 if large_report in {"uncached", "band"} else 12, concurrency=1,
-                           max_requests=62 if large_report in {"uncached", "band"} else 14, max_duration_seconds=60,
-                           request_timeout_seconds=2)
+    # At 80 ms per sample, the largest uncached report needs about 7.7 seconds
+    # of traffic for both clients to complete five poll rounds on slower CI runners.
+    samples = {"uncached": 96, "band": 60}.get(large_report, 12)
+    configuration = config(checks=["serving"], samples=samples, concurrency=1,
+                           max_requests=samples + 2, max_duration_seconds=60, request_timeout_seconds=2)
     if large_report:
         # Exercise actual parsing, model/compact serialization and performance
         # construction under the GIL, without replacing CPU work with sleep.

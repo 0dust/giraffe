@@ -429,6 +429,39 @@ each run (or the configured minimum, if higher); small runs retain their median
 comparisons. P95 uses the same workload, client-timing, and uncertainty checks,
 and also checks for changes in the tails of observed input and output lengths.
 
+When some valid completions across the two runs reused at least half of their prompt
+tokens from cache and others did not, first useful output is also compared separately for **mostly cached
+prompt** requests (at least half reused) and **mostly uncached prompt** requests
+(less than half reused, including none), so fast cache hits cannot hide an
+uncached slowdown. Chat templates and shared prefixes often reuse a few tokens,
+so a small hit stays in the mostly uncached group. A row is inconclusive when the
+prompt tokens left to process differ between runs by more than the regression
+threshold (`regression_percent`). Each split row checks its own requests' workload, and a
+regression in either can fail the baseline check. A slowdown that already fails the
+combined first-output median counts as one regression. Split rows do not add
+coverage or change the comparable and not-comparable metric counts. Responses
+without usable cache evidence count as unknown and are left out of both rows.
+Giraffe uses reported usage (`usage.prompt_tokens_details.cached_tokens`) or
+qualified [llama.cpp per-request timings](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+when usage is incomplete. A valid `cache_n` and usage prompt total can establish
+the split even when `prompt_n` is missing. Conflicting counts are unknown.
+Each timing sample needs a unique request ID and a first output within the
+recorded request duration. Scheduled timing also has to agree with recorded
+dispatch and transport clocks. Split comparisons for standalone sessions match
+saved request hashes within each group, including for fixed transcripts.
+When more than 10% of a run's first-answer samples are unknown, the split rows
+carry a warning and a pass becomes inconclusive. Giraffe checks the mostly
+cached share among valid completions and separately among measured first answers,
+using only requests with known cache evidence in each group. A change of more
+than 10 percentage points in either share makes both rows inconclusive, since
+missing timing samples can hide a change in the request mix. Comparisons where
+no response, or every response, reused half of its prompt show no split rows. The full comparison shows both rows,
+including an inconclusive result for a group with too few measured samples.
+When a split row lacks enough comparable evidence, Giraffe retains each run's
+median, sample count and evidence while withholding the change and its interval.
+The terminal summary highlights up to three comparisons and prints sample
+counts and unknown cache counts for any split rows among those highlights.
+
 The local API provides the same operation: `POST /api/runs/{run_id}/compare`
 with `{"baseline_id": "<saved-baseline-id>"}`. List references with
 `GET /api/baselines`. Only completed reports can be compared.
