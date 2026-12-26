@@ -66,8 +66,46 @@ def test_intermediate_reasoning_usage_survives_missing_final_breakdown(monkeypat
     plain = [reply(0), reply(0)]
     assert same_value_as(summary(report(plain, config=config))["metrics"], "client_ttft")
     mixed = summary(report([*plain, observed], config=config))["metrics"]
-    assert mixed["first_reasoning"]["cause"] == "data_missing"
+    for key in ("first_reasoning", "reasoning_read_gap", "reasoning_tokens", "reasoning_length"):
+        assert mixed[key]["cause"] == "data_missing"
     assert same_value_as(mixed, "client_ttft") is None
+
+
+@pytest.mark.parametrize("order", [
+    ("plain", "reasoning"), ("reasoning", "plain"), ("plain", "plain", "reasoning"),
+    ("plain", "plain", "unrecorded"), ("plain", "plain"),
+    ("reasoning", "unrecorded"), ("unrecorded", "reasoning"),
+])
+def test_reasoning_applicability_uses_the_whole_window(monkeypatch, order):
+    records = []
+    for index, kind in enumerate(order):
+        events = [(.1, sse({"reasoning_content": "thinking"}))] if kind == "reasoning" else []
+        row = streamed(monkeypatch, [*events, (.2, sse({"content": "answer"})),
+            (.3, sse(finish="stop", usage={"completion_tokens": 3})), (.4, b"data: [DONE]\n\n")])
+        assert row.valid
+        row.id = str(index)
+        row.dispatch_ms = index * 500
+        row.completed_ms = row.dispatch_ms + row.elapsed_ms
+        if kind == "unrecorded":
+            row.missing_reasons.clear()
+        records.append(row)
+    value = report(records, config={"targets": [{"name": "fake"}]})
+    for result in (summary(value), summary(RunReport.model_validate_json(value.model_dump_json()))):
+        for key in ("reasoning_tokens", "reasoning_length", "reasoning_read_gap", "first_reasoning"):
+            metric = result["metrics"][key]
+            if key == "first_reasoning" and "reasoning" in order:
+                assert metric["value"] == 100
+                continue
+            if set(order) == {"plain"}:
+                expected = ("not_applicable", "not_applicable")
+            elif key == "reasoning_read_gap" and "unrecorded" not in order:
+                expected = ("insufficient_evidence", "too_few_samples")
+            else:
+                expected = ("insufficient_evidence", "data_missing")
+            assert (metric["state"], metric["cause"]) == expected
+            if key in result["distributions"]:
+                dist = result["distributions"][key]
+                assert (dist["state"], dist["cause"]) == expected
 
 
 def test_streaming_timing_and_usage_have_separate_reasons(monkeypatch):

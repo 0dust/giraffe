@@ -320,6 +320,13 @@ def _counted(key, records, fields, f):
             action += f" Separately, to compare rates under traffic add Load test: {f.add_check('load')}."
     state = ("not_measured" if key in RATE_FIELDS and counts.keys() <= {"no_usage_counts", "no_prompt_tokens"} else None)
     cause = primary.cause if primary else "data_missing"
+    if key in {"first_reasoning", "reasoning_read_gap", "reasoning_tokens", "reasoning_length"}:
+        # Plain replies cannot make reasoning in other replies inapplicable.
+        # Keep a specific cause only when all applicable observations agree.
+        causes = {REASONS[c].cause if c in REASONS else "data_missing" for c in counts}
+        causes.discard("not_applicable")
+        if causes:
+            cause = causes.pop() if len(causes) == 1 else "data_missing"
     # The TTFT summary treats an inapplicable first-reasoning time as evidence
     # that no request in this window produced reasoning.
     if key == "first_reasoning" and cause == "not_applicable" and set(counts) != {"no_reasoning"}:
