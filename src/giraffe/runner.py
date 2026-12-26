@@ -351,15 +351,16 @@ class _Run:
         self.config = config
         self.response_batches = {batch.scenario: batch for batch in response_batches(config)}
         self.pack_specs = pack_specs(config)
-        self.progress = progress
-        self.stop = stop_event or asyncio.Event()
-        self.start = clock.monotonic()
-        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         self.load_custom_specs: list[RequestSpec] = []
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
         self.images = image_data(message for spec in (*self.pack_specs, *self.load_custom_specs) for message in spec.messages)
+        self.progress = progress
+        self.stop = stop_event or asyncio.Event()
+        # After the questions are prepared: large images can take seconds, which no timing or limit may include.
+        self.start = clock.monotonic()
+        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
         self.ceiling_constrains_pool = config.concurrency is not None and peak["peak"] > config.concurrency

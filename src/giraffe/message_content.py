@@ -120,7 +120,7 @@ class ImageData:
     """The base64 data of the images a run sends, prepared for looking up text in it.
 
     Every response is searched while other requests are being timed, so a lookup must not read all images.
-    A bitmap of their 8-character pieces rules out over 99% of other text, such as hashes and paths. It takes at
+    A bitmap of their 8-character pieces rules out nearly all other text, such as hashes and paths. It takes at
     most as much memory as the images."""
 
     def __init__(self, images: list[str]):

@@ -364,6 +364,29 @@ def test_ordinary_responses_are_cleaned_without_reading_the_images(tmp_path, mon
     assert len(searches) < len(cleaned) * len(images)
 
 
+@pytest.mark.parametrize("source,slow", [("pack", "image_data"), ("fixtures", "image_data"),
+                                         ("fixtures", "custom_fixture_snapshot")])
+def test_preparing_questions_is_not_part_of_the_measured_run(tmp_path, monkeypatch, source, slow):
+    from giraffe import clock, runner
+
+    now, prepare = [100.0], getattr(runner, slow)
+
+    def prepare_slowly(*args):
+        now[0] += 5
+        return prepare(*args)
+
+    config = RunConfig.model_validate(json.loads(Path(write_config(
+        tmp_path, "http://local", source, max_duration_seconds=60)).read_text()))
+    monkeypatch.setattr(clock, "monotonic", lambda: now[0])
+    monkeypatch.setattr(runner, slow, prepare_slowly)
+    run = runner._Run(config, None, None)
+    assert run.start == now[0] and run.deadline == now[0] + 60
+    # A first sample on time. A late one would disqualify the timing of the requests around it.
+    now[0] += 0.0625
+    run.timing_health.sample(now[0])
+    assert run.timing_health.samples == 1 and run.timing_health.delayed_samples == 0
+
+
 def test_a_lookup_reads_the_images_only_for_likely_matches(monkeypatch):
     searches = count_searches(monkeypatch)
     images = image_data([user(*(image(data_url(hashlib.sha512(bytes([seed])).digest() * 40)) for seed in range(100)))])
