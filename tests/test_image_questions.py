@@ -18,7 +18,7 @@ from pydantic import ValidationError
 from giraffe.cli import main
 from giraffe.client import server_error_message
 from giraffe.fixtures import load_custom_fixtures, score_response
-from giraffe.message_content import without_images
+from giraffe.message_content import without_images, without_quoted_images
 from giraffe.models import ConfigDraft, RequestPackCase, RunConfig, SavedConfig
 from giraffe.cli_parser import load_report
 from giraffe.request_pack import pack_identity, pack_preview, pack_specs
@@ -278,9 +278,31 @@ def test_escaped_image_data_is_removed_whole(escape):
     for quoted in (escape(data), escape(data)[:-30], escape(data[:30]), "\\n" + escape(data)):
         error = json.dumps({"error": f"bad url data:image/png;base64,{escape(data)} at 7; got {quoted}, sorry"}).encode()
         redacted = server_error_message(error, "application/json", messages=messages)
-        # Only the letter of an escaped line break may stay beside the marker.
-        assert redacted.replace("\\[", "[") == (
-            "bad url data:image/png;base64,[image data omitted] at 7; got [image data omitted], sorry")
+        line_break = "\\n" if quoted.startswith("\\n") else ""
+        assert redacted == (
+            f"bad url data:image/png;base64,[image data omitted] at 7; got {line_break}[image data omitted], sorry")
+
+
+@pytest.mark.parametrize("width", [20, 24])
+@pytest.mark.parametrize("line_break", ["\n", "\r\n", "\\n", "\\r\\n", "\\\\n", "\\u000a", "\\x0a", "%0A", "%0D%0A"])
+def test_wrapped_image_data_is_removed_without_its_line_breaks(line_break, width):
+    data = base64.b64encode(SLASHES).decode()[:width * 4]
+    messages = [user(image(data_url(SLASHES)))]
+    wrapped = line_break + line_break.join(data[at:at + width] for at in range(0, len(data), width))
+    assert without_quoted_images(wrapped, messages) == (line_break + "[image data omitted]") * 4
+
+
+def test_json_that_quotes_wrapped_image_data_stays_valid():
+    from tests.test_judging import record
+
+    data = base64.b64encode(SLASHES).decode()[:80]
+    lines = "\n".join(data[at:at + 20] for at in range(0, 80, 20))
+    answer = json.dumps({"fruit": "apple", "data": "\n" + lines})
+    expected = {"fruit": "apple", "data": "\n[image data omitted]" * 4}
+    spec = pack_specs(pack_config([case([user(text("Which fruit?"), image(data_url(SLASHES)))])]))[0]
+    assert json.loads(score_response(spec, record(output=answer)).output) == expected
+    error = server_error_message(json.dumps({"error": answer}).encode(), "application/json", messages=spec.messages)
+    assert json.loads(error) == expected
 
 
 def test_answers_keep_long_text_that_is_not_the_image():
@@ -309,8 +331,9 @@ def test_every_saved_form_of_a_response_loses_the_image():
 
     data = base64.b64encode(GIF).decode()
     wrapped = "\n".join(data[at:at + 24] for at in range(0, len(data), 24))
-    tokens = [{"token": data[at:at + 4], "bytes": None, "logprob": -1, "position": at, "top_logprobs": []}
-              for at in range(0, len(data), 4)]
+    # Some servers name tokens by id, so only the bytes hold the text.
+    tokens = [{"token": f"token_id:{at}", "bytes": list(data[at:at + 4].encode()), "logprob": -1, "position": at,
+               "top_logprobs": []} for at in range(0, len(data), 4)]
     evidence = LogprobEvidence(status="available", reason="", requested_top_logprobs=0, tokens=tokens)
     spec = pack_specs(pack_config([case([user(text("Which fruit?"), image(data_url(GIF)))])]))[0]
     for quoted in (data, wrapped, data_url(GIF)):

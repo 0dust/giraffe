@@ -1270,14 +1270,14 @@ def _without_response_images(spec: RequestSpec, record: RequestRecord) -> Reques
     # The fields that hold response text; reporting._without_response empties the same ones.
     updates: dict[str, Any] = {name: without_quoted_images(getattr(record, name), spec.messages)
                                for name in ("output", "reasoning", "tool_calls", "assistant_message", "score_message")}
-    if record.logprob_evidence:
-        tokens = "".join(token.token for token in record.logprob_evidence.tokens)
-        if without_quoted_images(tokens, spec.messages) != tokens:
-            updates["logprob_evidence"] = record.logprob_evidence.model_copy(update={"tokens": []})
     cleaned = record.model_copy(update=updates)
-    if record.answer_diff and cleaned.output != record.output:
-        # Its positions point into the output.
-        cleaned.answer_diff = record_answer_difference(cleaned, spec.scorer, spec.expected)[1]
+    if cleaned.output != record.output:
+        if record.logprob_evidence:
+            # Kept tokens always rebuild the output, from their text or their bytes.
+            cleaned.logprob_evidence = record.logprob_evidence.model_copy(update={"tokens": []})
+        if record.answer_diff:
+            # Its positions point into the output.
+            cleaned.answer_diff = record_answer_difference(cleaned, spec.scorer, spec.expected)[1]
     return cleaned
 
 

@@ -18,11 +18,13 @@ _DATA_URL = re.compile(r"data:(image/[A-Za-z0-9.+-]+);base64,")
 _OMITTED = re.compile(r"omitted:image/[A-Za-z0-9.+-]+;bytes=\d+;sha256=[0-9a-f]{64}")
 IMAGE_DATA_OMITTED = "[image data omitted]"
 # "+" and "/" as JSON or a URL may escape them.
-_ESCAPED_PLUS = re.compile(r"(?:\\+u00|%)2[bB]")
-_ESCAPED_SLASH = re.compile(r"\\+/|(?:\\+u00|%)2[fF]")
+_ESCAPED_PLUS = re.compile(r"(?:\\{1,8}u00|%)2[bB]")
+_ESCAPED_SLASH = re.compile(r"\\{1,8}/|(?:\\{1,8}u00|%)2[fF]")
 _BASE64 = rf"(?:[A-Za-z0-9+/]|{_ESCAPED_PLUS.pattern}|{_ESCAPED_SLASH.pattern})"
 # Text to look up in the image data: anything after a data URL prefix, or 20 characters, which cannot match by chance.
-_QUOTED_DATA = re.compile(rf"(?:(?<=;base64,){_BASE64}+|{_BASE64}{{20,}})={{0,2}}")
+# Any other escape, such as a line break, is matched whole so that its letters are not read as image data.
+_QUOTED_DATA = re.compile(rf"(?P<data>(?:(?<=;base64,){_BASE64}+|{_BASE64}{{20,}})={{0,2}})"
+                          r"|\\{1,8}(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[a-z])|%[0-9a-fA-F]{2}")
 
 
 def _image_file(url: str) -> tuple[str, bytes]:
@@ -128,6 +130,8 @@ def _without_image_data(value: Any, images: list[str]) -> Any:
         return value
 
     def replace(match: re.Match[str]) -> str:
+        if match["data"] is None:
+            return match[0]
         data = _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", match[0])).rstrip("=")
         # The middle identifies the image even if the quote is cut or touches other text.
         middle = data[max(0, len(data) // 2 - 10):len(data) // 2 + 10]
