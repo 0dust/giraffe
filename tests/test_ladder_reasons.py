@@ -702,14 +702,16 @@ def test_context_correctness_and_near_limit_recall():
                    correct=5, scored=6, min_correctness=1.0)
     check = context(wrong=(5,), limits=Limits(min_correctness=.5, min_samples=2))
     assert_reasons(check, "near_limit_recall_missed", positions=["end"],
-                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end.")
+                   sentence="Near-limit exact answer failed at position(s): long/0 chars/end (wrong answer).")
     # Two sizes: the reason names each position once, in fixture order; the sentence keeps every label.
     check = context(wrong=(2, 5), limits=Limits(min_correctness=.5, min_samples=2))
     assert_reasons(check, "near_limit_recall_missed", positions=["end"],
-                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end, short/0 chars/end.")
+                   sentence="Near-limit exact answer failed at position(s): "
+                            "long/0 chars/end (wrong answer), short/0 chars/end (wrong answer).")
     check = context(wrong=(5, 0), limits=Limits(min_correctness=.5, min_samples=2))
     assert_reasons(check, "near_limit_recall_missed", positions=["beginning", "end"],
-                   sentence="Near-limit recall missed the fact at position(s): long/0 chars/end, short/0 chars/beginning.")
+                   sentence="Near-limit exact answer failed at position(s): "
+                            "long/0 chars/end (wrong answer), short/0 chars/beginning (wrong answer).")
 
 
 def test_context_positions_are_the_fixture_positions():

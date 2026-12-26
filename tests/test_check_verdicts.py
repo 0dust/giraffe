@@ -1,11 +1,15 @@
 """Per-check verdict wording: blame the right layer, state counts consistently, keep caveats apart."""
+from itertools import permutations
+
 import pytest
 
+from giraffe import fixtures
 from giraffe.check_verdicts import (answer_attribution, answer_remedy, answer_verdict, cancellation_pass,
                                     concurrency_caveat, mechanism_remedy, mechanism_sentence, miss_kind, misses, misses_text,
                                     load_pass, recovery_pass, serving_pass, timing_pass, delivery_phrase, engine_subject,
                                     overlap_evidence, parallel_remedy, remedy_engine, server_engine)
-from giraffe.models import EvaluationEvidence, Limits, RequestRecord
+from giraffe.fixtures import _contains, score_response
+from giraffe.models import EvaluationEvidence, Limits, RequestRecord, RequestSpec
 from giraffe.summary_model import build_run_summary
 from giraffe.ci_output import _md_lines
 from tests.summary_fixtures import check, render_summary, report
@@ -28,6 +32,214 @@ def test_miss_kinds_name_refusal_early_stop_cap_and_wrong_answer():
     assert miss_kind(record("c", "f", "blue red", finish_reason="length")) == "cut off at the output cap"
     assert miss_kind(record("d", "f", "Mip", expected="B")) == "wrong answer"
     assert miss_kind(record("e", "f", LIST + "blue red")) == "kept going past the expected answer"
+
+
+def scored_context_recall(output, expected="CC17C4"):
+    spec = RequestSpec(fixture_id="context.long.beginning.v2", scenario="context", check_ids=["context"],
+                       messages=[{"role": "user", "content": f"The box label is {expected}. Reply with the box label only."}],
+                       scorer="exact", expected=expected)
+    return score_response(spec, record("a", spec.fixture_id, output, scenario=spec.scenario,
+                                       check_ids=spec.check_ids, expected=spec.expected))
+
+
+@pytest.mark.parametrize(("output", "kind"), [
+    ("1. CC17C4", "format failure: expected label with extra text"),
+    ("CC17C4. extra", "format failure: expected label with extra text"),
+    ("CC17C4. extra words", "format failure: expected label with extra text"),
+    ("CC17C4 additional comments", "format failure: expected label with extra text"),
+    ("CC17C4. This took a decade.", "format failure: expected label with extra text"),
+    ("CC17C4. This took a Decade.", "format failure: expected label with extra text"),
+    ("CC17C4. The label is in paragraph 3.", "format failure: expected label with extra text"),
+    ("CC17C4. Thank you.", "format failure: expected label with extra text"),
+    ("CC17C4. 3 boxes were stacked.", "format failure: expected label with extra text"),
+    ("CC17C4. That is the box label.", "format failure: expected label with extra text"),
+    ("CC17C4. This came from box A3.", "format failure: expected label with extra text"),
+    ("CC17C4. The box is gray, not blue.", "format failure: expected label with extra text"),
+    ("CC17C4. The box is gray. It is not blue.", "format failure: expected label with extra text"),
+    ("CC17C4. The box was stored for a decade.", "format failure: expected label with extra text"),
+    ("CC17C4. A3 is where I found the box.", "format failure: expected label with extra text"),
+    ("CC17C4\nThe box is gray.", "format failure: expected label with extra text"),
+    ("CC17C4 (from paragraph 3)", "format failure: expected label with extra text"),
+    ("The box label is CC17C4.", "format failure: expected label with extra text"),
+    ("The answer is CC17C4.", "format failure: expected label with extra text"),
+    ("The label is\nCC17C4", "format failure: expected label with extra text"),
+    ("cc17c4", "format failure: label casing differs"),
+    ("cc17c4.", "format failure: label casing differs"),
+    ("**cc17c4**", "format failure: label casing differs"),
+    ("CC17C4 874B6E", "wrong value"),
+    ("CC17C4. I meant 874B6E.", "wrong value"),
+    ("CC17C4. 874B6E is my final answer.", "wrong value"),
+    ("CC17C4. Actually, 874B6E is the correct label.", "wrong value"),
+    ("CC17C4. No, it's 874B6E.", "wrong value"),
+    ("The label is\n874B6E", "wrong value"),
+    ("Not K7P4.", "wrong answer"),
+    ("Not 000000.", "wrong value"),
+    ("DEAFED", "wrong value"),
+    ("CC17C40", "wrong value"),
+    ("874B6E!", "wrong value"),
+    ("** 874B6E **!", "wrong value"),
+    ("874B6E (from paragraph 3)", "wrong value"),
+    ("The box label is 874B6E!", "wrong value"),
+])
+def test_context_recall_miss_kind(output, kind):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss_kind(miss) == kind
+
+
+def test_context_recall_accepts_plain_exact_label():
+    scored = scored_context_recall("CC17C4")
+    assert scored.score is True
+    assert scored.recall_diagnostic is None
+
+
+@pytest.mark.parametrize("output", [
+    "123456 654321",
+    "654321 123456",
+    "123456 or 654321",
+    "654321 or 123456",
+    "654321 (from paragraph 3)",
+    "654321 extra",
+    "1234567 extra",
+])
+def test_context_recall_selects_whole_numeric_values(output):
+    scored = scored_context_recall(output, expected="123456")
+    assert scored.score is False
+    assert scored.recall_diagnostic == "wrong_value"
+
+
+@pytest.mark.parametrize(("output", "finish_reason", "kind"), [
+    ("I can't fulfill this request.", "stop", "refused"),
+    ("CC17", "length", "cut off at the output cap"),
+])
+def test_context_recall_transport_and_refusal_diagnoses(output, finish_reason, kind):
+    miss = record("a", "context.long.beginning.v2", output, scenario="context",
+                  expected="CC17C4", finish_reason=finish_reason)
+    assert miss_kind(miss) == kind
+
+
+@pytest.mark.parametrize("output", [
+    "The label on the box is CC17C4.",
+    "The label of the box is CC17C4.",
+    "The box is labeled CC17C4.",
+    "The box label mentioned is CC17C4.",
+    "The box label in the text is CC17C4.",
+    "Label - CC17C4",
+    "Box label → CC17C4",
+    "Label-CC17C4",
+    "$\\boxed{CC17C4}$",
+    '{"box_label": "CC17C4"}',
+    "According to the passage: CC17C4",
+    "I found CC17C4.",
+    "It says CC17C4.",
+    "Box CC17C4",
+    "<answer>CC17C4</answer>",
+    "_CC17C4_ is the label",
+    "标签是CC17C4",
+    "La etiqueta es CC17C4.",
+    "The label on the box is cc17c4.",
+    "CC17C4\n\nThe label appears in the 100th paragraph.",
+    "CC17C4. I read all 4096tokens of text.",
+    "CC17C4 (found in section 12B4)",
+    "CC17C4\n\n1. It was stated once.\n2. No other label appears.",
+    "CC17C4. The answer is 6 characters long.",
+    "CC17C4. The label is 6 characters.",
+    "CC17C4. I read 16384 tokens.",
+    "CC17C4-100% certain",
+    "CC17C4. I read 131,072 tokens.",
+    "CC17C4. I read 1000000 tokens.",
+    "1.CC17C4",
+    "-CC17C4",
+    "CC17C4, 3 boxes",
+])
+def test_context_recall_finds_the_expected_label_in_any_wording(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss.recall_diagnostic == "extra_text"
+
+
+@pytest.mark.parametrize("output", [
+    "The label on the box is 874B6E.",
+    "The box is labeled 874B6E.",
+    "\\boxed{874B6E}",
+    "Not CC17C4 but 874B6E",
+    "874B6E, CC17C4",
+    "CC17C4 -> 874B6E",
+    "The label is CC17C40.",
+    "CC17C4-1",
+    "CC17C4_2",
+    "CC17C4-A",
+    "CC17C4-B2",
+    "CC17C",
+    "The label is DEAFED.",
+    "CC17C4 or DEAFED",
+    "CC17C4 or 874b6e",
+    "CC17C4 or 874B6E-1",
+    # Text with the exact shape of a label counts as one, whatever it means in the sentence.
+    "CC17C4. I read 131072 tokens.",
+    "CC17C4. This took a DECADE.",
+    "42",
+])
+def test_context_recall_other_labels_are_wrong_values_in_any_wording(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss.recall_diagnostic == "wrong_value"
+
+
+@pytest.mark.parametrize("output", ["CC17C4. I was wrong.", "CC17C4. That is not the answer.", "CC17C4 or A3",
+                                    "CC17C4. Correction: abcdef."])
+def test_context_recall_diagnosis_does_not_interpret_the_surrounding_text(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss.recall_diagnostic == "extra_text"
+
+
+@pytest.mark.parametrize("output", ["I don't see a label.", "Unknown", "There were 3 boxes and no label.",
+                                    "抱歉,我在这100段中找不到标签", "Не знаю, 100 абзацев"])
+def test_context_recall_without_a_label_is_only_a_wrong_answer(output):
+    miss = scored_context_recall(output)
+    assert miss.score is False
+    assert miss.recall_diagnostic == "wrong_answer"
+
+
+@pytest.mark.parametrize(("template", "whole"), [
+    ("{}. extra", True), ("{}, extra", True), ("- {}", True), ("1. {}", True), ("Label:{}", True), ("Label-{}", True),
+    ("paragraph 3-{}", True), ("({}) extra", True), ("{}% extra", True), ("{}. 9 boxes", True),
+    ("{}.9", False), ("{}.0", False), ("{},000", False), ("0.{}", False), ("1,{}", False), ("{}0", False), ("9{}", False),
+    ("-{}", False), ("+{}", False), ("\u2212{}", False), ("The label is -{}.", False), ("The label is {}.9, I think.", False),
+    ("{}e5", False),
+])
+def test_numeric_recall_labels_use_the_contains_scorer_boundaries(template, whole):
+    output = template.format("543318")
+    miss = scored_context_recall(output, expected="543318")
+    assert miss.score is False
+    assert _contains(output, "543318") is whole
+    assert miss.recall_diagnostic == ("extra_text" if whole else "wrong_value")
+
+
+@pytest.mark.parametrize("expected", ["CC17C4", "F824C2", "543318"])
+@pytest.mark.parametrize("template", ["{}.9", "{},000", "The label is {}.9.", "{}-1"])
+def test_separators_extend_every_label_that_ends_in_a_digit(expected, template):
+    miss = scored_context_recall(template.format(expected), expected=expected)
+    assert miss.recall_diagnostic == "wrong_value"
+
+
+@pytest.mark.parametrize("output", [
+    "The label is 874612.5.", "111111,222222", "543318 or 874612,000", "543318 or -874612", "543318 or 874612-1",
+])
+def test_other_labels_inside_a_longer_number_still_compete(output):
+    assert scored_context_recall(output, expected="543318").recall_diagnostic == "wrong_value"
+
+
+def test_regrouped_numeric_label_is_not_called_a_different_value():
+    assert scored_context_recall("543,318", expected="543318").recall_diagnostic == "wrong_answer"
+
+
+def test_every_packaged_label_competes_with_every_other():
+    labels = [*fixtures._context_questions()[-1].values(), "DEAFED", "000000"]
+    for expected, other in permutations(labels, 2):
+        for output in (f"{expected} or {other}", f"{other}, not {expected}", f"The label is {other}.", other):
+            assert scored_context_recall(output, expected=expected).recall_diagnostic == "wrong_value", output
 
 
 def test_summary_lists_every_distinct_miss_kind_with_its_scope():

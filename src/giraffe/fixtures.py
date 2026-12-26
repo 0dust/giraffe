@@ -27,8 +27,9 @@ from referencing.exceptions import Unresolvable
 from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
-from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence, RequestRecord,
-                           RequestPackCase, RequestSpec, ResponseWarning, RunConfig, ToolCheckOutcome, ToolEvaluation, ToolExpectation,
+from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence,
+                           RecallDiagnostic, RequestPackCase, RequestRecord, RequestSpec, ResponseWarning, RunConfig,
+                           ToolCheckOutcome, ToolEvaluation, ToolExpectation,
                            finite_tool_json, validated_json_schema)
 from giraffe.question_data import case as question_case
 from giraffe.question_data import data as question_data
@@ -95,7 +96,12 @@ def _builtin_case(
     )
 
 
+def is_context_recall(record: RequestRecord) -> bool:
+    return record.fixture_id.startswith("context.") and record.scenario in {"context", "context_calibration"}
+
+
 _CONTEXT_SIZES = ("short", "long")
+_CONTEXT_LABEL = re.compile(r"[0-9A-F]{6}")
 
 
 @functools.cache
@@ -113,7 +119,7 @@ def _context_questions() -> tuple[str, str, str, str, str, Mapping[str, str]]:
     labels = value["expected"]
     ids = {f"context.{size}.{position}.v2" for size in _CONTEXT_SIZES for position in rc.CONTEXT_POSITIONS}
     if (not isinstance(labels, dict) or set(labels) != ids
-            or any(not isinstance(label, str) or not re.fullmatch(r"[0-9A-F]{6}", label) for label in labels.values())):
+            or any(not isinstance(label, str) or not _CONTEXT_LABEL.fullmatch(label) for label in labels.values())):
         raise ValueError("context.json must supply a six-character label for each size and position")
     return prefix, fact, filler, suffix, alternate, MappingProxyType(labels)
 
@@ -365,6 +371,46 @@ def exact_matches(actual: str, expected: str, workload: dict | None = None) -> t
     return (True, True) if lenient and lenient_exact(actual, expected) == expected else (False, False)
 
 
+RECALL_MISS_TEXT: dict[RecallDiagnostic, str] = {
+    "different_casing": "format failure: label casing differs",
+    "extra_text": "format failure: expected label with extra text",
+    "wrong_value": "wrong value",
+    "wrong_answer": "wrong answer",
+}
+# Characters that sign a number when no letter or digit comes before them.
+_NUMBER_SIGNS = "+-−–—"
+# One whole word, code or number. As in _contains, a sign belongs to a number and separators join digits.
+# A short suffix, as in "CC17C4-1", also belongs to the value.
+_RECALL_VALUE = re.compile(
+    rf"(?:(?<![0-9A-Za-z])[{re.escape(_NUMBER_SIGNS)}](?=[0-9]+(?![0-9A-Za-z])))?"
+    r"[0-9A-Za-z]+(?:(?<=[0-9])(?:[.,][0-9]+)+(?![0-9A-Za-z]))?"
+    r"(?:[-_][0-9A-Za-z]{1,2}(?![0-9A-Za-z]))?")
+_RECALL_LONE_CODE = re.compile(r"[\W_]*(?=[A-Za-z]*[0-9])[0-9A-Za-z]+[\W_]*")
+
+
+def _could_be_context_label(value: str) -> bool:
+    """Whether a built-in label could be this value. Casing separates "DEAFED" from a word such as "decade"."""
+    return bool(_CONTEXT_LABEL.fullmatch(value.upper())) and (value.isupper() or not value.isalpha())
+
+
+def _recall_diagnostic(answer: str, expected: str, workload: dict) -> RecallDiagnostic:
+    """Describe which labels a missed reply contains, without interpreting the text around them."""
+    label = expected.lower()
+    if exact_matches(answer.lower(), label, workload)[0]:
+        return "different_casing"
+    present = False
+    for match in _RECALL_VALUE.finditer(answer):
+        value = match[0]
+        if value.lower() == label:
+            present = True
+        elif label in value.lower() or any(map(_could_be_context_label, re.findall(r"[0-9A-Za-z]+", value))):
+            return "wrong_value"
+    if present:
+        return "extra_text"
+    # A reply that is only a code is a value, whatever its length.
+    return "wrong_value" if _RECALL_LONE_CODE.fullmatch(answer) else "wrong_answer"
+
+
 def _contains(actual: str, expected: str) -> bool:
     start = actual.find(expected)
     while start >= 0:
@@ -374,7 +420,7 @@ def _contains(actual: str, expected: str) -> bool:
         # Decimal/group separators join adjacent digits into one numeric token.
         if expected and (expected[0].isdigit() or expected[0] in ".,"):
             left |= bool(start and actual[start - 1].isdigit())
-            left |= bool(start and actual[start - 1] in "+-−–—"
+            left |= bool(start and actual[start - 1] in _NUMBER_SIGNS
                          and (start < 2 or not actual[start - 2].isalnum()))
             left |= bool(start >= 2 and actual[start - 1] in ".," and actual[start - 2].isdigit())
         if expected and (expected[-1].isdigit() or expected[-1] in ".,"):
@@ -940,7 +986,8 @@ def _normalized_positions(text: str, spans: list[tuple[int, int]]) -> tuple[str,
 
 
 def exact_answer_difference(expected: str, output: str, *, finish_reason: str | None = None,
-                            output_tokens: int | None = None) -> tuple[str, AnswerDiff | None]:
+                            output_tokens: int | None = None,
+                            summary_override: str | None = None) -> tuple[str, AnswerDiff | None]:
     """The mismatch sentence and the stored difference for an exact-answer check.
 
     Compares exactly what the scorer compares: the final answer (reasoning blocks removed)
@@ -987,6 +1034,8 @@ def exact_answer_difference(expected: str, output: str, *, finish_reason: str | 
     if kind == "changed" and (context or same >= _DIFFERENCE_WIDTH):
         # Only worth saying when the excerpts no longer start at the beginning of the answers.
         summary = f"The answers first differ at character {same + 1:,}."
+    if summary_override is not None:
+        summary = summary_override
 
     def side(raw: str, norm: str, at: list[int], end: int) -> AnswerDiffSide:
         def utf16(index: int) -> int:
@@ -1183,6 +1232,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         expectation = ToolExpectation(tools=fixture.tools, expected_calls=fixture.expected_calls)
     record = record.model_copy(update={
         "choice_diagnostic": None,
+        "recall_diagnostic": None,
         "forbidden_matches": None,
         "evaluation": EvaluationEvidence(
             messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
@@ -1293,21 +1343,32 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     if not score and incomplete and record.finish_reason == "length":
         return record.model_copy(update={"score": None, "score_message": TRUNCATED_ANSWER})
     if not score and (spec.expected_provided or spec.expected is not None):
+        if (spec.scorer == "exact" and isinstance(spec.expected, str)
+                and spec.workload.get("request_source") not in STRICT_EXACT_SOURCES
+                and is_context_recall(record) and not is_refusal(record, actual)):
+            record.recall_diagnostic = _recall_diagnostic(answer, expected, spec.workload)
         difference, diff = record_answer_difference(record, spec.scorer, spec.expected)
         message += difference
         return record.model_copy(update={"score": score, "score_message": message, "answer_diff": diff})
     return record.model_copy(update={"score": score, "score_message": message})
 
 
-def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tuple[str, AnswerDiff | None]:
+def record_answer_difference(record: RequestRecord, scorer: str, expected, *,
+                             include_exact_summary: bool = True) -> tuple[str, AnswerDiff | None]:
     """The scorer's mismatch sentence for a record, and its stored difference for exact checks."""
     tokens = record.completion_tokens if record.completion_tokens is not None else record.output_tokens
     if scorer == "choice":
         # Report the decision and selected letter already recorded by the scorer, never the prose.
         return (" " + record.score_message if record.score_message else ""), None
     if scorer == "exact" and isinstance(expected, str):
+        # Recall labels are whole values. A shared prefix only describes the diff offsets.
+        summary = None if include_exact_summary else ""
+        if (include_exact_summary and is_context_recall(record)
+                and record.workload.get("request_source") not in STRICT_EXACT_SOURCES):
+            kind = RECALL_MISS_TEXT.get(record.recall_diagnostic)
+            summary = kind.capitalize() + "." if kind else ""
         return exact_answer_difference(expected, record.output, finish_reason=record.finish_reason,
-                                       output_tokens=tokens)
+                                       output_tokens=tokens, summary_override=summary)
     return answer_difference(expected, final_answer(record.output)[0], scorer=scorer,
                              finish_reason=record.finish_reason, output_tokens=tokens), None
 

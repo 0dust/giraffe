@@ -499,6 +499,55 @@ def test_check_ids_in_validator_reasons_become_catalogue_titles():
         "The request budget cannot cover the load windows.")
 
 
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
+@pytest.mark.parametrize("retention", ["all", "failures", "none"])
+def test_context_export_uses_the_measured_miss_for_inline_evidence(tmp_path, retention):
+    from giraffe import reason_codes
+    from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
+    from giraffe.models import RequestRecord
+    from giraffe.reporting import write_report
+    from tests.summary_fixtures import check, report
+
+    earlier_miss = RequestRecord(id="smaller-0", target="local", fixture_id="context.long.beginning.v2",
+        scenario="context", check_ids=["context"], started_at="now", status="completed", valid=True, score=False,
+        output="000000", output_chars=6, input_tokens=3276,
+        evaluation={"messages": [], "scorer": "exact", "expected": "CC17C4", "expected_provided": True})
+    earlier = [earlier_miss.model_copy(update={"id": f"smaller-{i}"}) for i in range(DEFAULT_HTML_REQUEST_DETAILS)]
+    measured = earlier_miss.model_copy(update={
+        "id": "measured", "input_tokens": 3277, "output": "CC17C4. Extra text.", "output_chars": 19,
+        "recall_diagnostic": "extra_text", "score_message": "Format failure: expected label with extra text.",
+    })
+    failures = earlier + [measured]
+    context = check("context", "fail",
+        "Near-limit exact answer failed at position(s): long/12000 chars/beginning (format failure: expected label with extra text).",
+        reasons=[reason_codes.reason("near_limit_recall_missed", positions=["beginning"])],
+        evidence_ids=[record.id for record in failures],
+        metrics={"near_limit_miss_example": {"request_id": measured.id, "label": "long/12000 chars/beginning"}})
+    result = report([context], overall="fail", requests=failures)
+    result.manifest["config"]["retention"] = retention
+
+    write_report(result, tmp_path)
+    assert write_report_html(tmp_path).status == WRITTEN
+    mount(tmp_path / "report.html", r'''
+await fire('click',$('#tab-results'));
+const card=$('[data-finding="local:context"]');
+assert.match(card.textContent,/Near-limit exact answer failed/);
+assert.deepEqual(card.querySelectorAll('.finding-question [data-request]').map(button=>button.dataset.request),['measured']);
+const inline=card.querySelector('.finding-requests').textContent;
+const retained=payload.detail.report.manifest.config.retention!=='none';
+assert.match(inline,/expected label with extra text/i);
+if(retained)assert.match(inline,/CC17C4\. Extra text\./);
+else assert.doesNotMatch(inline,/CC17C4\. Extra text\./);
+await fire('click',card.querySelector('[data-check="local:context"]'));
+const smaller=$('[data-finding="local:context"] .finding-expanded [data-request="smaller-0"]');
+assert(smaller,'the below-threshold failure remains in the full evidence list');
+await fire('click',smaller);
+const request=$('#request-dialog').textContent;
+if(retained)assert.match(request,/000000/);
+else assert.match(request,/Body not retained \(retention: none\)/);
+''')
+
+
 def test_print_hides_only_controls_of_the_exported_page():
     css = (ROOT / "src/giraffe/static/styles.css").read_text()
     rule = re.search(r"@media print \{ \.exported-report :is\(([^)]*)\) \{ display: none !important; \} \}", css)
