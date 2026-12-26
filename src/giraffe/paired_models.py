@@ -105,6 +105,10 @@ async def compare_models(config: RunConfig, rounds: int,
             if stopped is None:
                 async with _client(run, first) as a, _client(run, second) as b:
                     stopped = await _send_watched(run, _send(run, cases, rounds, (a, b), on_round))
+                    # As in giraffe run, passing the memory limit during traffic counts even when the last
+                    # reply arrives before the monitor can interrupt it.
+                    if stopped is None and run.memory_limit_reached:
+                        stopped = f"A limit was passed before the last reply finished: {run.reason}."
         except asyncio.CancelledError:
             asyncio.current_task().uncancel()
             stopped, interrupted = "Stopped before every round finished.", True
@@ -206,12 +210,12 @@ def summarize(config: RunConfig, cases: list[RequestSpec], rounds: int, records:
 
 def _case_result(sent: dict, rounds: int, case: int, *, one_endpoint: bool) -> dict:
     """Pair one question's replies. ``one_endpoint`` means one server was asked for two different models."""
-    pairs, counted, same_model, one_cut, both_cut = [], {side: [] for side in SIDES}, 0, 0, 0
+    pairs, counted, both_cut = [], {side: [] for side in SIDES}, 0
     measured = {side: [] for side in SIDES}
     outcomes = {side: Counter() for side in SIDES}
     for number in range(rounds):
         records = {side: sent.get((MEASURED, side, number, case)) for side in SIDES}
-        pair = {"round": number + 1, "first": SIDES[pair_order(number, case)[0]], "ratio": None}
+        pair = {"round": number + 1, "first": SIDES[pair_order(number, case)[0]], "ratio": None, "left_out": None}
         for side, record in records.items():
             if record is not None:
                 measured[side].append(record)
@@ -224,26 +228,27 @@ def _case_result(sent: dict, rounds: int, case: int, *, one_endpoint: bool) -> d
                           "cut": record is not None and record.finish_reason == "length"}
         pairs.append(pair)
         if any(pair[side]["outcome"] != "ok" for side in SIDES):
-            continue
-        if one_endpoint and records["a"].observed_model and (
+            pair["left_out"] = "incomplete"
+        elif one_endpoint and records["a"].observed_model and (
                 records["a"].observed_model == records["b"].observed_model):
-            same_model += 1
-            continue
-        if pair["a"]["cut"] != pair["b"]["cut"]:
+            pair["left_out"] = "same_model"
+        elif pair["a"]["cut"] != pair["b"]["cut"]:
             # A cut reply's time ends at the output limit, so it isn't comparable with a finished one.
-            one_cut += 1
+            pair["left_out"] = "one_reply_cut"
+        if pair["left_out"]:
             continue
         both_cut += pair["a"]["cut"]
         pair["ratio"] = pair["b"]["ms"] / pair["a"]["ms"]
         for side in SIDES:
             counted[side].append(records[side])
+    left_out = Counter(pair["left_out"] for pair in pairs)
     ratios = [pair["ratio"] for pair in pairs if pair["ratio"] is not None]
     wins = {"a": sum(ratio > 1 for ratio in ratios), "b": sum(ratio < 1 for ratio in ratios),
             "ties": sum(ratio == 1 for ratio in ratios)}
     return {
         "status": "inconclusive" if len(ratios) < MINIMUM_PAIRS else "measured",
         "complete_pairs": len(ratios), "median_ratio": median(ratios), "wins": wins,
-        "same_model_pairs": same_model, "one_reply_cut": one_cut, "both_replies_cut": both_cut,
+        "same_model_pairs": left_out["same_model"], "one_reply_cut": left_out["one_reply_cut"], "both_replies_cut": both_cut,
         **{side: _side_result(counted[side], measured[side], outcomes[side]) for side in SIDES}, "pairs": pairs,
     }
 

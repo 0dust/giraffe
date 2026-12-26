@@ -273,7 +273,8 @@ response. A server set to unload a model after every reply, such as Ollama with
   the output limit is also left out, because its time is to the limit. Pairs with
   both replies cut stay in and are counted separately. When both targets use one
   endpoint, a pair is also left out if both replies report the same model, because
-  the server may have ignored the requested name.
+  the server may have ignored the requested name. In the JSON result, `left_out` on
+  each pair gives the reason.
 - **Output tokens**, including reasoning, show whether a model was faster because it
   wrote less. Giraffe asks a streaming server to report them. Set
   `stream_options: null` under `request_options` for a server that rejects the field.
@@ -295,10 +296,11 @@ model for both targets.
 
 Request options, output and time limits, `max_requests`, `max_duration_seconds`,
 `stop_after_errors`, `max_memory_mb` and each target's `starting_gpu_memory` limit
-apply as in `giraffe run`. Warm-ups count toward `max_requests`. The command ignores
-`checks`, `samples`, concurrency settings, `overlap_models`, `restart_target`,
-metrics and judging. It prints the result without saving a run folder, and it isn't
-available in the UI.
+apply as in `giraffe run`. Passing `max_memory_mb` during any request makes the
+result inconclusive, even if that request finishes. Warm-ups count toward
+`max_requests`. The command ignores `checks`, `samples`, concurrency settings,
+`overlap_models`, `restart_target`, metrics and judging. It prints the result
+without saving a run folder, and it isn't available in the UI.
 
 ## Recheck First answer from a saved report
 

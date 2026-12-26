@@ -133,7 +133,8 @@ def test_a_failed_or_cut_reply_removes_only_its_pair(compare, rounds, status, ba
         reply=lambda model, case, number: {"seconds": 1, **bad} if (model, case, number) == ("beta", "q1", 2) else {})
     case = result["report"]["cases"][0]
     assert case["status"] == status and case["complete_pairs"] == rounds - 1
-    assert case["pairs"][2]["ratio"] is None and case["pairs"][2]["b"]["outcome"] == outcome
+    assert case["pairs"][2]["left_out"] == ("one_reply_cut" if field == "one_reply_cut" else "incomplete")
+    assert case["pairs"][0]["left_out"] is None and case["pairs"][2]["ratio"] is None and case["pairs"][2]["b"]["outcome"] == outcome
     assert case["pairs"][2]["a"]["outcome"] == "ok"
     assert case["wins"] == {"a": rounds - 1, "b": 0, "ties": 0} and case["median_ratio"] == pytest.approx(1.5)
     assert case["one_reply_cut"] == (field == "one_reply_cut")
@@ -187,6 +188,7 @@ def test_a_server_that_ignores_the_model_name_is_inconclusive(compare, url, warm
     assert "'only-one'" in report["warnings"][0]
     assert report["cases"][0]["status"] == "inconclusive" and report["cases"][0]["same_model_pairs"] == 6
     assert report["cases"][0]["median_ratio"] is None
+    assert {pair["left_out"] for pair in report["cases"][0]["pairs"]} == {"same_model"}
 
 
 def test_a_server_that_routes_by_question_is_inconclusive_for_every_question(compare):
@@ -266,7 +268,13 @@ def test_the_starting_gpu_memory_limit_blocks_every_request(compare):
         "Target second: GPU 0 used 512 MiB before the run, above the 100 MiB limit.")
 
 
-def test_the_memory_limit_interrupts_the_active_request(compare, monkeypatch):
+@pytest.mark.parametrize("seconds, outcomes, pairs, reason", [
+    (60, {"ok": 6, "cancelled": 1}, 6, "Stopped in round 7 of 7, during a request to second"),
+    # The reply arrives before the monitor's next check, 50 ms apart.
+    (.001, {"ok": 7}, 7, "A limit was passed before the last reply finished"),
+])
+def test_passing_the_memory_limit_during_the_last_request_is_inconclusive(
+        compare, monkeypatch, seconds, outcomes, pairs, reason):
     rss, samplers = [0], []
     monkeypatch.setattr(resources, "current_rss_bytes", lambda: rss[0])
     monkeypatch.setattr(resources.PhaseSampler, "_poll", lambda self: samplers.append(self))
@@ -276,14 +284,13 @@ def test_the_memory_limit_interrupts_the_active_request(compare, monkeypatch):
             return {}
         rss[0] = 20 * 1024**2
         samplers[0].sample()
-        return {"seconds": 60}
+        return {"seconds": seconds}
 
     code, result, server = compare("--rounds", "7", "--json", config={"max_memory_mb": 15}, reply=reply)
     report = result["report"]
-    assert len(server.sent) == 28 and report["cases"][0]["b"]["outcomes"] == {"ok": 6, "cancelled": 1}
-    assert code == 2 and not report["interrupted"] and report["cases"][0]["complete_pairs"] == 6
-    assert report["reasons"] == ["Stopped in round 7 of 7, during a request to second: memory limit reached: "
-                                 "RAM grew by 20 MiB, over the 15 MiB limit."]
+    assert len(server.sent) == 28 and report["cases"][0]["b"]["outcomes"] == outcomes
+    assert code == 2 and not report["interrupted"] and report["cases"][0]["complete_pairs"] == pairs
+    assert report["reasons"] == [f"{reason}: memory limit reached: RAM grew by 20 MiB, over the 15 MiB limit."]
 
 
 def test_judge_scored_questions_need_no_judge_and_stay_unscored(compare):
