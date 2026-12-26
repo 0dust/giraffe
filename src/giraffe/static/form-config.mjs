@@ -328,15 +328,12 @@ export function multiUserSettings(config, defaults) {
   return result;
 }
 
-function readConversationTurns(values, prefix, fallback, {stripLeadingNewline=false}={}) {
+function readConversationTurns(values, prefix, fallback) {
   const saved=JSON.parse(values.get(prefix+'original_turns') || 'null') ?? fallback;
   return Array.from({length:Number(values.get(prefix+'turn_count'))},(_,index)=>{
     const text=String(values.get(prefix+'turn_'+index) ?? '').replace(/\r\n?/g,'\n');
     const original=saved?.[index];
-    const normalized=typeof original==='string'?original.replace(/\r\n?/g,'\n'):undefined;
-    // Legacy task controls omit a leading newline during HTML parsing.
-    const displayed=stripLeadingNewline?normalized?.replace(/^\n/,''):normalized;
-    return text===displayed?original:text;
+    return typeof original==='string'&&text===original.replace(/\r\n?/g,'\n')?original:text;
   });
 }
 
@@ -414,7 +411,7 @@ export function configureMultiUser(source, values, defaults, {allowInvalid=false
           conversation.workloads.push({name,
             weight:number(`conversation_task_${i}_weight`,'Task weight'),
             max_tokens:number(`conversation_task_${i}_cap`,'Task output cap'),
-            turns:readConversationTurns(values,taskPrefix,savedTasks.get(name)?.turns,{stripLeadingNewline:true})});
+            turns:readConversationTurns(values,taskPrefix,savedTasks.get(name)?.turns)});
         }
         if(!conversation.workloads.length&&!allowInvalid)throw new Error('Select at least one conversation task.');
       }

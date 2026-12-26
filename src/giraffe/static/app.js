@@ -1613,11 +1613,10 @@ function renderMultiUserScenarioEditor(settings) {
 
 function renderUserRecallTurns(prefix,turns) {
   const bounds=state.bootstrap.limits['multi_user.conversations.turns'];
-  // HTML drops the first textarea newline, so include one before the prompt.
   return `<h5>Recall prompts</h5>
   <input type="hidden" name="${prefix}original_turns" value="${escape(JSON.stringify(turns))}">
   <input type="hidden" name="${prefix}turn_count" value="${turns.length}">
-  ${turns.map((turn,index)=>textField(prefix+'turn_'+index,`Turn ${index+1}`,'\n'+turn,{rows:3,maxLength:bounds.items.maxLength})).join('')}
+  ${turns.map((turn,index)=>textField(prefix+'turn_'+index,`Turn ${index+1}`,turn,{rows:3,maxLength:bounds.items.maxLength})).join('')}
   <div class="actions"><button type="button" class="text-button" data-action="user-add-recall-turn" ${turns.length>=bounds.maxItems?'disabled':''}>Add turn</button>
   <button type="button" class="text-button" data-action="user-remove-recall-turn" ${turns.length<=bounds.minItems?'disabled':''}>Remove last turn</button></div>`;
 }
