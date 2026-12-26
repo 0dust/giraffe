@@ -21,6 +21,7 @@ from giraffe.models import CheckResult, GatewayEvidence, RequestSpec, RunConfig,
 from giraffe.planning import request_plan
 from giraffe.reporting import _settings_reasons, compare_baseline, write_report
 from giraffe.runner import _Run, _checks, run_suite
+from giraffe.stop_cause import StopSignal
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_attribution import config, immediate_spend_polls, spend_page
 
@@ -2108,26 +2109,27 @@ def test_duration_limit_preserves_only_shared_work_completed_before_gateway_phas
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("kind,abort_reason", [("user", "cancelled by user"), ("shutdown", "server shut down")])
 @pytest.mark.parametrize("targets,stop_during", [(1, "gateway_fast"), (2, "gateway"), (2, "shared")])
-def test_user_stop_preserves_only_shared_work_completed_before_gateway_phase(
-        monkeypatch, local_tokenizer, tmp_path, targets, stop_during):
+def test_requested_stop_preserves_only_shared_work_completed_before_gateway_phase(
+        monkeypatch, local_tokenizer, tmp_path, targets, stop_during, kind, abort_reason):
     async def scenario():
         client_class = httpx.AsyncClient
         original_send = client_class.send
-        stop = asyncio.Event()
+        stop = StopSignal()
         stop_in_gateway = stop_during.startswith("gateway")
 
         async def saved_run(*, mixed):
             async def observer(request, rows):
                 if mixed and stop_in_gateway and rows:
-                    stop.set()
+                    stop.request(kind)
                     if stop_during == "gateway":
                         await asyncio.Event().wait()
                 return spend_page(request, rows)
 
             async def send(client, request, **kwargs):
                 if mixed and stop_during == "shared" and request.method == "POST" and request.url.host == "second":
-                    stop.set()
+                    stop.request(kind)
                     await asyncio.Event().wait()
                 return await original_send(client, request, **kwargs)
 
@@ -2147,7 +2149,7 @@ def test_user_stop_preserves_only_shared_work_completed_before_gateway_phase(
 
         baseline = await saved_run(mixed=False)
         current = await saved_run(mixed=True)
-        assert current.abort_reason == "cancelled by user" and current.overall == "inconclusive"
+        assert current.abort_reason == abort_reason and current.overall == "inconclusive"
         assert current.observations.get("user_stop_scope") == ("gateway" if stop_in_gateway else None)
         if stop_in_gateway:
             attribution = next(check for check in current.checks if check.id == "gateway_attribution")

@@ -22,10 +22,10 @@ MECHANISM_SECTIONS = (("client_cancelled", "client cancelled"), ("output_limits"
                       ("followup", "follow-up"), ("server_stopped", "server stop"))
 
 
-def user_stop_summary(retained: int, planned: int | None) -> str:
+def user_stop_summary(retained: int, planned: int | None, opening: str) -> str:
     if planned is None:
-        return f"Stopped by you after {retained} requests. This duration-based workload has no fixed request count."
-    return f"Stopped by you after {retained} of {max(planned, retained)} planned requests."
+        return f"{opening} after {retained} requests. This duration-based workload has no fixed request count."
+    return f"{opening} after {retained} of {max(planned, retained)} planned requests."
 
 
 def _plain(value: float) -> str:

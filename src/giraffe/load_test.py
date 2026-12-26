@@ -2337,7 +2337,7 @@ def _delivery_cause_remedy(run, target, cause, members):
 
 
 def _result_remediation(run, points, status):
-    if status == "pass" or run.reason == states.STOP_CANCELLED_BY_USER:
+    if status == "pass" or run.reason in states.STOP_REQUEST_REASONS:
         return None
     code = _result_reason(points, status)
     if code == "budget_limited":
@@ -2381,7 +2381,7 @@ _DESCRIPTIONS = {
     "correctness": ("the model answered wrong", "Compare the expected and received answers in the failing requests; if the expected answer is wrong, fix the scoring configuration, otherwise check the prompt and the model's answer format, then rerun."),
     "timing": ("response timing limit exceeded", "Reduce the offered load or adjust load_test.pass_criteria to the required service target."),
 }
-_USER_STOP_CODES = {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}
+_REQUESTED_STOP_CODES = {"run_stopped", "cancelled", "unfinished", "budget_limited", "time_limited"}
 
 
 def _point_code(point):
@@ -2554,8 +2554,8 @@ def _correctness_cause(members, attribution, detail):
             labels, refused)
 
 
-def _stopped_by_user(run, code, members):
-    return (run.reason == states.STOP_CANCELLED_BY_USER and code in _USER_STOP_CODES
+def _stop_requested(run, code, members):
+    return (run.reason in states.STOP_REQUEST_REASONS and code in _REQUESTED_STOP_CODES
             and all(p["status"] == "inconclusive" for p in members))
 
 
@@ -2564,8 +2564,8 @@ def _cause_remedy(run, target, code, members, detail, attribution):
         return next(p["execution_error"] for p in members if p.get("execution_error")), None
     if code == "incomparable_short_work":
         return detail.rstrip("."), "Use matching short questions and token budgets in both windows and verify actual token lengths."
-    if _stopped_by_user(run, code, members):
-        return "stopped by you", None
+    if _stop_requested(run, code, members):
+        return "stopped by you" if run.reason == states.STOP_CANCELLED_BY_USER else "stopped by a shutdown", None
     cause, remedy = _DESCRIPTIONS.get(code, (
         "run stopped before sufficient evidence was collected",
         "Resolve the stop cause recorded in the affected conditions and rerun the selected workload.",
@@ -2594,7 +2594,7 @@ def _cause_remedy(run, target, code, members, detail, attribution):
                     if run.config.retention == "none" else
                     "Check the matched must_not_contain terms against the prompt and each affected reply.")
             remedy = step if forbidden == wrong else f"{remedy} {step}"
-    if code == "budget_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
+    if code == "budget_limited" and run.reason not in states.STOP_REQUEST_REASONS:
         minimum, unknown = _minimum_request_budget(run)
         if unknown == "schedule_overflow":
             remedy = ("Reduce load_test.patterns.rates or load_test.schedule.duration_seconds "
@@ -2606,7 +2606,7 @@ def _cause_remedy(run, target, code, members, detail, attribution):
                            if unknown == "duration_based" else "The selected workloads have no known planned request count")
             remedy = (explanation + ", so bound this run with --max-duration (max_duration_seconds) and "
                       "--no-max-requests (max_requests: null), or select fewer rates.")
-    elif code == "time_limited" and run.reason != states.STOP_CANCELLED_BY_USER:
+    elif code == "time_limited" and run.reason not in states.STOP_REQUEST_REASONS:
         from .runner import _deadline_guidance
         remedy = _deadline_guidance(run.config)
     return cause, remedy
@@ -2638,8 +2638,8 @@ def _cause_groups(points, attribution):
 
 def _cause_reasons(run, target, code, detail, members, point_reason_params):
     stop_kind = run.halt_kind(target.name) if code == "run_stopped" else None
-    if _stopped_by_user(run, code, members):
-        yield rc.reason("run_stopped_by_user")
+    if _stop_requested(run, code, members):
+        yield run.stop_cause_reason(target.name)
         if stop_kind != states.STOP_KIND_ENDPOINTS_UNRESPONSIVE:
             return
     if code == "load_not_delivered":
@@ -2715,7 +2715,7 @@ def _result_text(run, target, points, status, settings, *, point_reason_params=N
     remedy = leading["remedy"] or next((g["remedy"] for g in groups if g["remedy"] and _explained(g)), None)
     measure_only = settings.pass_criteria.max_first_answer_ms is None and settings.pass_criteria.max_completion_ms is None
     unscored = any(group.get("unscored", 0) for p in points for group in p.get("groups", []))
-    if counts.get("inconclusive") and run.reason != states.STOP_CANCELLED_BY_USER and (measure_only or unscored):
+    if counts.get("inconclusive") and run.reason not in states.STOP_REQUEST_REASONS and (measure_only or unscored):
         additions = []
         if measure_only and not any(g["code"] == "measure_only" for g in groups):
             additions.append("set load_test.pass_criteria.max_first_answer_ms or load_test.pass_criteria.max_completion_ms in --config")

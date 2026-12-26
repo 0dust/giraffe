@@ -449,7 +449,7 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
     validate_user_stop(check, facts)
     new_limits = limits.model_copy(update={"min_correctness": float(min_correctness)})
     new_status, new_reason, new_metrics = _assess(records, new_limits, execution, facts, precise_reason=True)
-    if (facts["unfinished_cause"] == states.STOP_CANCELLED_BY_USER and new_status == "inconclusive"
+    if (facts["unfinished_cause"] in states.STOP_REQUEST_REASONS and new_status == "inconclusive"
             and (new_status, new_reason) == (old_status, old_reason)):
         new_reason = published_reason
     original = {"min_correctness": limits.min_correctness, **{key: old_metrics[key] for key in _COUNT_KEYS},

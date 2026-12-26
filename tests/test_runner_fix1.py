@@ -201,6 +201,11 @@ async def _user(run, target):
     run.stop.set()
 
 
+async def _shutdown(run, target):
+    run.stop.kind = "shutdown"
+    run.stop.set()
+
+
 async def _errors(run, target):
     run.errors = run.config.stop_after_errors
 
@@ -218,6 +223,7 @@ MEMORY = {"growth_mib": 3, "limit_mib": 1}
 # (stop latched before the memory sample, how, the stop kind that stays latched, code and params of its cause).
 STOPS_BEFORE_MEMORY = [
     ("user", _user, "user", "run_stopped_by_user", {}),
+    ("shutdown", _shutdown, "shutdown", "run_stopped", {"stop_kind": "shutdown"}),
     ("cancelled", functools.partial(_latch, "cancelled"), "cancelled", "run_stopped", {"stop_kind": "cancelled"}),
     ("duration", functools.partial(_latch, "duration"), "duration", "time_limited", {}),
     # A soft budget gives way to the memory limit.

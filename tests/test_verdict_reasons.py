@@ -1162,7 +1162,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
                                                               "tokenizer_unavailable"]}
     assert snapshot["run_stopped"] == [["blocked", "inconclusive"], {"stop_kind": "str"}, {}, {"stop_kind": [
         "cancelled", "duration", "endpoints_unresponsive", "error_threshold", "memory", "none", "rate_limit",
-        "request_budget", "user"]}]
+        "request_budget", "shutdown", "user"]}]
     assert rc.STOP_KIND_VALUES == {*states.STOP_KINDS, "none"}
     assert snapshot["backend_unverified"][0] == ["inconclusive"]
     assert snapshot["backend_unverified"][3]["backend_cause"] == [
@@ -2352,6 +2352,11 @@ STOP_CAUSE_READS = {
     ("request_engine.py", "stop_reason", "run.stop_cause is not None"): "guards the run_stopping event",
     ("request_engine.py", "stop_reason", "run.stop_cause.kind not in states.STOP_SOFT_KINDS"):
         "only hard stops stop dispatch and emit run_stopping here",
+    ("request_engine.py", "request", "run.stop_cause is not None"): "guards the record's lookups of the run stop",
+    ("request_engine.py", "request", "run.stop_cause.kind"):
+        "a cut request records the run stop that cut it; this target's own endpoint abort is the next branch",
+    ("request_engine.py", "request", "run.stop_cause.kind == states.STOP_KIND_CANCELLED"):
+        "counts the sent requests a forced cancellation cut after the suite absorbed it",
     ("request_engine.py", "stop_reason", "stopping_fields(run.stop_cause)"): "run_stopping emits the run's stop",
     ("check_finalization.py", "apply_interruptions", "run.stop_cause.kind == states.STOP_KIND_MEMORY"):
         "a memory-interrupted check avoids duplicating the memory reason when the run stop already labels it",
