@@ -26,7 +26,7 @@ from giraffe.request_measurements import (
 from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection
 from giraffe.stats import median
-from giraffe.telemetry import PROMPT_SOURCE_COUNTER, VLLM_PREFILL_SERIES, read_vllm_prefill
+from giraffe.telemetry import read_vllm_prefill, vllm_prefill_interval
 
 COLD, CACHE_HIT = "cold", "cache_hit"
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
@@ -157,26 +157,6 @@ def _reports_vllm(run, target):
                for snapshot in run.observations[target.name]["serving_telemetry"]["snapshots"])
 
 
-def _server_wide_reading(before, after):
-    """What vLLM's counters recorded between two reads, or why they cannot supply a rate."""
-    if reason := before.get("reason") or after.get("reason"):
-        return {"reason": reason}
-    old, new = before["counters"], after["counters"]
-    if any(old[name].keys() != new[name].keys() or any(new[name][labels] < value for labels, value in old[name].items())
-           for name in new):
-        return {"reason": "vLLM's prefill counters were reset or changed series during the measurement."}
-    deltas = {name: sum(new[name].values()) - sum(old[name].values()) for name in new}
-    computed, requests, seconds, timed = (deltas[name] for name in VLLM_PREFILL_SERIES)
-    if requests != timed:
-        return {"reason": "vLLM's prefill time and token histograms cover different requests."}
-    # A disaggregated decode worker reports the prefill worker's cached count, so its histogram
-    # can claim tokens it never computed. vLLM before 0.16.0 has neither that override nor this counter.
-    if new[PROMPT_SOURCE_COUNTER] and deltas[PROMPT_SOURCE_COUNTER] != computed:
-        return {"reason": "vLLM's computed-token histogram and counter disagree. Other traffic or a separate prefill "
-                          "worker can cause this."}
-    return {"requests": int(requests), "computed_tokens": int(computed), "prefill_seconds": seconds}
-
-
 async def execute(run, target, client):
     from giraffe.local_tokenizer import prepare_messages
 
@@ -185,6 +165,7 @@ async def execute(run, target, client):
     observation = run.observations[target.name]
     entries = observation["prefill"] = {}
     server_wide = observation.setdefault("prefill_server_wide", {}) if _reports_vllm(run, target) else None
+    failed_read = None
     window, window_source = _context_window(run.config, target, observation)
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
@@ -221,11 +202,16 @@ async def execute(run, target, client):
             unique_messages = chain(
                 [preparation["messages"]], (builder(preparation["filler_chars"]) for builder in builders[1:]),
             )
-            before = await read_vllm_prefill(run, target) if server_wide is not None else None
+            # One failed read ends them all, so a slow metrics endpoint cannot use up the time for requests.
+            before = failed_read or (await read_vllm_prefill(run, target) if server_wide is not None else None)
             for request in length_requests(config, length, unique_messages, counts, tokenizer=entry["tokenizer"],
                                            token_count_scope=entry["token_count_scope"]):
                 if before is not None and request.workload["planned_cache"] == PLANNED_CACHE[CACHE_HIT]:
-                    server_wide[length] = _server_wide_reading(before, await read_vllm_prefill(run, target))
+                    after = before if "reason" in before else await read_vllm_prefill(run, target)
+                    # Saved reports turn keys into strings; use them here too so both read alike.
+                    server_wide[str(length)] = vllm_prefill_interval(before, after)
+                    if "reason" in after and failed_read is None:
+                        failed_read = {"reason": f"Giraffe stopped reading vLLM's metrics after a failed read. {after['reason']}"}
                 record = await run.request(target, client, request)
                 if record is None:
                     run.unfinished[target.name].add("prefill")
@@ -394,6 +380,11 @@ def _server_wide_exclusion(reading, records, planned):
     prompt_tokens = sum(record.input_tokens for record in records)
     if computed > prompt_tokens or not cache_matches(PLANNED_CACHE[COLD], computed, prompt_tokens - computed):
         return f"vLLM computed {computed:,} of the {prompt_tokens:,} prompt tokens, so these prompts were not cold."
+    # Responses can omit cached counts. vLLM fills the ones it sends from the value behind its histogram.
+    reported = [record.cached_prompt_tokens for record in records if record.cached_prompt_tokens is not None]
+    cached = prompt_tokens - computed
+    if sum(reported) > cached or (len(reported) == len(records) and sum(reported) != cached):
+        return f"vLLM's metrics count {cached:,} cached prompt tokens while its responses report {sum(reported):,}."
     # Each prefill ends at the first token, so it cannot outlast the client's earliest mark.
     longest = sum(min(mark for mark in (record.first_token_ms, record.first_reasoning_ms, record.first_output_ms,
                                         record.elapsed_ms) if mark is not None) + WINDOW_TOLERANCE_MS for record in records)
@@ -500,7 +491,7 @@ def result(run, target):
             "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry),
                            CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry)},
             **({} if server_wide is None else {"server_wide": server_wide_row(
-                server_wide.get(length) or {"reason": entry.get("reason") or "The run stopped before this length finished."},
+                server_wide.get(str(length)) or {"reason": entry.get("reason") or "The run stopped before this length finished."},
                 [record for record in rows if record.workload.get("planned_cache") == PLANNED_CACHE[COLD]],
                 settings.cold_repeats,
             )}),

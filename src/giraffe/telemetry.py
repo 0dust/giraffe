@@ -942,32 +942,44 @@ async def read_runtime_metrics(config, target, url, timeout, parse_body):
 
 
 def _parse_vllm_prefill(body, target, config):
-    counters = {name: {} for name in (*VLLM_PREFILL_SERIES, PROMPT_SOURCE_COUNTER)}
+    """vLLM's prefill counters as samples ``_counter_intervals`` can check, or why they are unusable."""
+    samples, reports_sources = [], False
     for line in body.decode("utf-8").splitlines():
-        match = LINE.fullmatch(line)
-        if not match or match[1] not in counters:
+        name = re.match(r"\s*([^\s{]+)", line)
+        if not name or name[1] not in (*VLLM_PREFILL_SERIES, PROMPT_SOURCE_COUNTER):
             continue
-        name, labels, value, _ = match.groups()
-        if name == PROMPT_SOURCE_COUNTER and (strict_labels(labels) or {}).get("source") != "local_compute":
-            continue
-        if labels in counters[name] or not math.isfinite(float(value)):
-            return {"reason": "The metrics endpoint returned duplicate or invalid vLLM prefill series."}
-        counters[name][labels] = float(value)
-    if not all(counters[name] for name in VLLM_PREFILL_SERIES):
+        name, match = name[1], LINE.fullmatch(line)
+        labels = strict_labels(match[2]) if match else None
+        if (labels is None or not 0 <= (value := float(match[3])) < 2**53
+                or name != "vllm:request_prefill_time_seconds_sum" and not value.is_integer()):
+            return {"reason": "The metrics endpoint returned invalid vLLM prefill series."}
+        if match[4] and not -5 <= time.time() - float(match[4]) / 1000 <= config.metrics_max_age_seconds:
+            return {"reason": "The metrics endpoint returned stale vLLM prefill series."}
+        if name == PROMPT_SOURCE_COUNTER:
+            reports_sources = True
+            # Without its source, this counter must match the histograms' engine and model labels.
+            if labels.pop("source", None) != "local_compute":
+                continue
+        samples.append({"family": name, "labels": labels, "value": value})
+    families = {sample["family"] for sample in samples}
+    if not families.issuperset(VLLM_PREFILL_SERIES):
         return {"reason": "The metrics endpoint lacks vLLM's prefill time and computed-token histograms. They need "
                           "vLLM 0.13.0 or later with statistics logging on."}
-    return {"counters": counters}
+    if reports_sources and PROMPT_SOURCE_COUNTER not in families:
+        return {"reason": "The metrics endpoint counts prompt tokens by source without the locally computed ones."}
+    return {"status": states.TELEMETRY_AVAILABLE, "samples": samples}
 
 
 async def read_vllm_prefill(run, target):
-    """One read of vLLM's cumulative prefill counters by series, or the reason there is none."""
+    """One read of vLLM's cumulative prefill counters, or the reason there is none."""
+    elapsed = clock.monotonic() - run.start
     remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
     if run.stop.is_set() or remaining <= 0:
         return {"reason": "Run stopped or deadline reached."}
     reading = await read_runtime_metrics(run.config, target, runtime_metrics_url(target), remaining, _parse_vllm_prefill)
     if "reason" not in reading and reading["http_status"] != 200:
         return {"reason": f"Expected a complete metrics response (HTTP 200), got HTTP {reading['http_status']}."}
-    return reading
+    return reading | {"elapsed_seconds": elapsed}
 
 
 async def _scrape_runtime(run, target, phase, *, force=False):
@@ -1277,6 +1289,30 @@ def _counter_intervals(snapshots, families, *, matching=True):
             continue
         intervals.append((elapsed, deltas))
     return intervals, excluded
+
+
+def vllm_prefill_interval(before, after):
+    """What vLLM's prefill counters recorded between two reads, or why they cannot supply a rate."""
+    if reason := before.get("reason") or after.get("reason"):
+        return {"reason": reason}
+    # vLLM before 0.16.0 has no source counter.
+    has_sources = any(sample["family"] == PROMPT_SOURCE_COUNTER for sample in before["samples"] + after["samples"])
+    intervals, _ = _counter_intervals(
+        [before, after], [*VLLM_PREFILL_SERIES, *([PROMPT_SOURCE_COUNTER] if has_sources else [])])
+    if not intervals:
+        return {"reason": "vLLM's prefill counters were reset, duplicated or covered different engines during the "
+                          "measurement."}
+    deltas = intervals[0][1]
+    computed, requests, seconds, timed = (deltas[name] for name in VLLM_PREFILL_SERIES)
+    if requests != timed or any(not count and (computed[labels] or seconds[labels]) for labels, count in requests.items()):
+        return {"reason": "vLLM's prefill time and token histograms cover different requests."}
+    # A disaggregated decode worker reports the prefill worker's cached count, so its histogram
+    # can claim tokens it never computed.
+    if has_sources and deltas[PROMPT_SOURCE_COUNTER] != computed:
+        return {"reason": "vLLM's computed-token histogram and counter disagree. Other traffic or a separate prefill "
+                          "worker can cause this."}
+    return {"requests": int(sum(requests.values())), "computed_tokens": int(sum(computed.values())),
+            "prefill_seconds": sum(seconds.values())}
 
 
 def _derive_prompt_sources(snapshots):

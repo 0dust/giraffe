@@ -797,11 +797,14 @@ and [how they are recorded](https://github.com/vllm-project/vllm/blob/v0.36.0/vl
 
 The row needs vLLM 0.13.0 or later with statistics logging on. It is unavailable
 unless the counters rose by exactly the unique prompts Giraffe sent, at most 10%
-of their tokens came from a cache, and the prefill time fits within the time
-Giraffe measured. Other traffic, several replicas behind one URL, or a decode
-worker with a separate prefill worker therefore leave it unavailable. A request
-from other traffic that has not finished can still slow the rate. The row is
-never a sample, is never compared and does not change the check's status.
+of their tokens came from a cache, any cached counts in the responses agree, and
+the prefill time fits within the time Giraffe measured. The counters must also be
+fresh, valid and from the same engines in both reads. Other traffic, several
+replicas behind one URL, or a decode worker with a separate prefill worker
+therefore leave it unavailable. A request from other traffic that has not
+finished can still slow the rate. The row is never a sample, is never compared
+and does not change the check's status. After one failed `/metrics` read, Giraffe
+reads no more vLLM prefill counters during the check.
 Giraffe recognizes vLLM from its metrics or the target settings. If `/metrics`
 is missing, set `deployment: {runtime: {engine: vllm}}` to see the row and its reason.
 

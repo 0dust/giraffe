@@ -88,12 +88,13 @@ def _prefill_measurement(candidate: Any, condition: str, length: int, planned: i
     return result
 
 
-def _prefill_server_wide(saved: Any, planned: int, known_definition: bool, records: list[RequestRecord]) -> dict:
-    """Recompute the saved server-wide row so altered or outdated evidence cannot show a rate."""
+def _prefill_server_wide(saved: Any, reading: Any, planned: int, known_definition: bool,
+                         records: list[RequestRecord]) -> dict:
+    """Recompute the server-wide row from the saved counters so an altered or outdated row cannot show a rate."""
     row = saved if isinstance(saved, dict) else {}
     if row.get("state") == states.PREFILL_UNAVAILABLE and isinstance(row.get("reason"), str) and row["reason"]:
         return server_wide_row({"reason": row["reason"]}, records, planned)
-    expected = server_wide_row(row, records, planned)
+    expected = server_wide_row(reading if isinstance(reading, dict) else {}, records, planned)
     return expected if known_definition and row == expected else server_wide_row(
         {"reason": _PREFILL_INCONSISTENT}, records, planned)
 
@@ -129,6 +130,8 @@ def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
                 if isinstance(entry, dict) and type(length := entry.get("requested_input_tokens")) is int:
                     entries[length].append(entry)
         version = ollama_version(report, check.target)
+        counters = (report.observations.get("targets", {}).get(check.target) or {}).get("prefill_server_wide")
+        counters = counters if isinstance(counters, dict) else {}
         lengths = []
         for length in settings.input_tokens:
             candidates = entries[length]
@@ -145,7 +148,7 @@ def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
             entry = {"requested_input_tokens": length, "conditions": measurements}
             if len(candidates) == 1 and "server_wide" in candidates[0]:
                 entry["server_wide"] = _prefill_server_wide(
-                    candidates[0]["server_wide"], settings.cold_repeats, known_definition,
+                    candidates[0]["server_wide"], counters.get(str(length)), settings.cold_repeats, known_definition,
                     records_by_condition[check.target, length, PLANNED_CACHE[COLD]])
             lengths.append(entry)
         summary = prefill_summary_text(lengths)

@@ -765,7 +765,7 @@ export function renderPrefillResults(p){
     if(!row)return [];
     const measured=row.state==='measured'&&Number.isFinite(row.tokens_per_second);
     const help=measured?`Pooled over ${number(row.requests)} unique prompts: ${number(row.computed_tokens)} new tokens in ${number(row.prefill_seconds,2)} s of vLLM prefill time. Unfinished requests from other traffic can slow it. It is not a sample and is never compared.`:row.reason||'No usable vLLM metrics.';
-    return [`<tr><td>${tokens(length)}</td><td>Server-wide</td><td>${measured?prefillRate(row.tokens_per_second):'Unavailable'}${infoHelp(`prefill-${length}-server-wide`,`Server-wide · ${tokens(length)}`,help)}</td><td>—</td><td>—</td><td>${measured?`${number(row.computed_tokens)} / —`:'—'}</td><td>—</td><td>vLLM metrics · server-wide</td></tr>`];
+    return [`<tr><td>${tokens(length)}</td><td>Server-wide</td><td>${measured?`${prefillRate(row.tokens_per_second)} pooled`:'Unavailable'}${infoHelp(`prefill-${length}-server-wide`,`Server-wide · ${tokens(length)}`,help)}</td><td>—</td><td>—</td><td>${measured?`${number(row.computed_tokens)} / —`:'—'}</td><td>—</td><td>vLLM metrics · server-wide</td></tr>`];
   };
   const rows=p.lengths.flatMap(entry=>['cold','cache_hit'].map(condition=>{
     const length=entry?.requested_input_tokens;
@@ -782,9 +782,9 @@ export function renderPrefillResults(p){
     const rate=prefillRate(row.median_tokens_per_second);
     const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${rate} for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
     const engine=[prefillSources[row.source]||'Engine',row.engine_version].filter(Boolean).join(' ');
-    return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${escape(engine)} timings · per request</td></tr>`;
+    return `<tr>${cells}<td>${condition==='cold'?`${rate} median`:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${escape(engine)} timings · per request</td></tr>`;
   }).concat(serverWide(entry)));
-  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Median rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Median rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 export function comparisonLoadLabel(point) {
   const shape=point.shape||point.workload,shortDuringLong=point.interference_mode==='short_during_long';

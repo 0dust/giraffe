@@ -1,5 +1,6 @@
 """vLLM's server-wide prefill rate: one labelled row per length, or the reason there is none."""
 
+import asyncio
 import json
 
 import pytest
@@ -95,10 +96,7 @@ def test_each_length_gets_a_labelled_server_wide_rate(monkeypatch):
 
 
 def test_older_vllm_without_the_source_counter_still_has_a_rate(monkeypatch):
-    def before_0_16(endpoint, text):
-        return "".join(line for line in text.splitlines(True) if "by_source" not in line)
-
-    assert {row["state"] for row in rows(run(monkeypatch, render=before_0_16)).values()} == {"measured"}
+    assert {row["state"] for row in rows(run(monkeypatch, render=without_source_counter)).values()} == {"measured"}
 
 
 def foreign_request(change, timings):
@@ -168,6 +166,17 @@ def test_partly_covered_requests_are_unavailable(monkeypatch):
                                  "The metrics endpoint does not cover every request.")
 
 
+def responses_report_a_cache_hit(change, timings):
+    if timings["prompt_n"] > 1500:
+        timings.update(cache_n=timings["prompt_n"] - 1, prompt_n=1)
+
+
+def test_cached_counts_in_responses_must_match_the_metrics(monkeypatch):
+    server_wide = rows(run(monkeypatch, add=responses_report_a_cache_hit))
+    assert server_wide[1024]["state"] == "measured"
+    assert "vLLM's metrics count 0 cached prompt tokens while its responses report" in server_wide[2048]["reason"]
+
+
 def restarted(endpoint, text):
     # The counters restart from zero during the second length.
     return text if endpoint.totals["tokens"] < 5000 else text.replace(f' {endpoint.totals["tokens"]}\n', " 1\n")
@@ -181,23 +190,118 @@ def replaced_series(endpoint, text):
 def test_reset_or_replaced_series_are_unavailable(monkeypatch, render):
     server_wide = rows(run(monkeypatch, render=render))
     assert server_wide[1024]["state"] == "measured"
-    assert server_wide[2048]["reason"] == "vLLM's prefill counters were reset or changed series during the measurement."
+    assert server_wide[2048]["reason"] == DIFFERENT_ENGINES
 
 
-@pytest.mark.parametrize("render", [
-    lambda _, text: text + text,
-    lambda endpoint, text: text.replace(f'_tokens_sum{{engine="0",model_name="m"}} {endpoint.totals["tokens"]}',
-                                        '_tokens_sum{engine="0",model_name="m"} 1e999'),
+DIFFERENT_ENGINES = "vLLM's prefill counters were reset, duplicated or covered different engines during the measurement."
+INVALID = "The metrics endpoint returned invalid vLLM prefill series."
+
+
+def lines(change):
+    """Render the metrics text with ``change`` applied to each line; None drops the line."""
+    return lambda _, text: "".join(new for line in text.splitlines(True) if (new := change(line)) is not None)
+
+
+def value(name, new):
+    return lines(lambda line: f"{line.rsplit(' ', 1)[0]} {new}\n" if name in line else line)
+
+
+def without_source_counter(_, text):
+    return lines(lambda line: None if "by_source" in line else line)(_, text)
+
+
+@pytest.mark.parametrize(("render", "reason"), [
+    (lambda _, text: text + text, DIFFERENT_ENGINES),
+    (value("computed_tokens_sum", "1e999"), INVALID),
+    (value("computed_tokens_sum", "1e308"), INVALID),
+    (value("computed_tokens_count", "3.75"), INVALID),
+    (value("computed_tokens_count", "-1"), INVALID),
+    (value("time_seconds_sum", "NaN"), INVALID),
+    (value('source="local_compute"', "NaN"), INVALID),
+    (lines(lambda line: line.replace('engine="0",', 'engine="0",,') if "local_compute" in line else line), INVALID),
+    # Another engine's tokens cannot be divided by this one's time.
+    (lines(lambda line: line.replace('engine="0"', 'engine="1"') if "prefill_time" in line else line), DIFFERENT_ENGINES),
+    (lines(lambda line: line.replace('engine="0"', 'engine="1"') if "local_compute" in line else line), DIFFERENT_ENGINES),
+    (lines(lambda line: line.replace("\n", " 1609459200000\n")),
+     "The metrics endpoint returned stale vLLM prefill series."),
 ])
-def test_duplicate_or_infinite_series_are_unavailable(monkeypatch, render):
+def test_unusable_series_are_unavailable(monkeypatch, render, reason):
     for row in rows(run(monkeypatch, render=render)).values():
-        assert row["reason"] == "The metrics endpoint returned duplicate or invalid vLLM prefill series."
+        assert row["state"] == "unavailable"
+        assert row["reason"].endswith(reason)
+
+
+def test_a_decode_worker_cannot_hide_behind_a_missing_local_counter(monkeypatch):
+    server_wide = rows(run(monkeypatch, add=decode_worker, render=lines(
+        lambda line: None if 'source="local_compute"' in line else line)))
+    for row in server_wide.values():
+        assert row["reason"].endswith("counts prompt tokens by source without the locally computed ones.")
+
+
+def test_a_source_counter_that_disappears_is_unavailable(monkeypatch):
+    def vanishing(endpoint, text):
+        return text if endpoint.totals["tokens"] < 5000 else without_source_counter(endpoint, text)
+
+    server_wide = rows(run(monkeypatch, render=vanishing))
+    assert server_wide[1024]["state"] == "measured"
+    assert server_wide[2048]["reason"] == DIFFERENT_ENGINES
+
+
+def second_engine(endpoint, text, tokens=0):
+    idle = 'engine="1",model_name="m"'
+    return without_source_counter(endpoint, text) + "".join(
+        f"vllm:request_prefill_{name}{{{idle}}} {amount}\n" for name, amount in (
+            ("kv_computed_tokens_sum", tokens), ("kv_computed_tokens_count", 0),
+            ("time_seconds_sum", 0), ("time_seconds_count", 0)))
+
+
+def test_fresh_timestamps_and_an_idle_second_engine_keep_the_rate(monkeypatch):
+    def fresh(endpoint, text):
+        now = int(telemetry.time.time() * 1000)
+        return "".join(f"{line} {now}\n" for line in second_engine(endpoint, text).splitlines())
+
+    assert {row["state"] for row in rows(run(monkeypatch, render=fresh)).values()} == {"measured"}
+
+
+def test_tokens_without_a_request_are_unavailable(monkeypatch):
+    def growing(endpoint, text):
+        return second_engine(endpoint, text, tokens=endpoint.totals["tokens"] // 100)
+
+    for row in rows(run(monkeypatch, render=growing)).values():
+        assert row["reason"] == "vLLM's prefill time and token histograms cover different requests."
+
+
+def test_one_failed_read_ends_the_reads_so_requests_keep_their_time(monkeypatch):
+    original, timeouts = telemetry.read_runtime_metrics, []
+
+    async def hanging(config, target, url, timeout, parse_body):
+        if parse_body is not telemetry._parse_vllm_prefill:
+            return await original(config, target, url, timeout, parse_body)
+        timeouts.append(timeout)
+        await asyncio.sleep(timeout)
+        return {"status": "connection_failure", "reason": "Statistics unavailable (TimeoutError)."}
+
+    monkeypatch.setattr(telemetry, "read_runtime_metrics", hanging)
+
+    async def scenario():
+        with VLLMEndpoint() as endpoint:
+            return await run_suite(config(
+                endpoint, checks=["prefill"], max_duration_seconds=5, metrics_timeout_seconds=2,
+                prefill={"input_tokens": [1024, 2048], "cold_repeats": 3}))
+
+    report = run_virtual(monkeypatch, scenario(), exporter=True)
+    assert timeouts == [2]
+    # Every unique prompt and exact repeat still ran.
+    assert [r.status for r in report.requests if "prefill" in r.check_ids].count("completed") == 8
+    server_wide = rows(report)
+    assert server_wide[1024]["reason"] == "Statistics unavailable (TimeoutError)."
+    assert server_wide[2048]["reason"] == ("Giraffe stopped reading vLLM's metrics after a failed read. "
+                                           "Statistics unavailable (TimeoutError).")
 
 
 @pytest.mark.parametrize("missing", ["request_prefill_kv_computed", "request_prefill_time"])
 def test_missing_histogram_is_unavailable_with_the_version_needed(monkeypatch, missing):
-    report = run(monkeypatch, render=lambda _, text: "".join(
-        line for line in text.splitlines(True) if missing not in line))
+    report = run(monkeypatch, render=lines(lambda line: None if missing in line else line))
     for row in rows(report).values():
         assert row["state"] == "unavailable"
         assert "vLLM 0.13.0 or later with statistics logging on" in row["reason"]
@@ -283,25 +387,28 @@ def test_server_wide_rates_are_never_compared(monkeypatch):
 def test_terminal_and_browser_show_the_scope_and_withhold_altered_rows(monkeypatch):
     report = run(monkeypatch)
     entry = check(report, "prefill").metrics["prefill"]["lengths"][1]
-    entry["server_wide"]["tokens_per_second"] = 12345.0
+    # The altered row is consistent with itself, but not with the counters Giraffe read.
+    entry["server_wide"]["prefill_seconds"] /= 2
+    entry["server_wide"]["tokens_per_second"] *= 2
     report = RunReport.model_validate_json(report.model_dump_json())
     good = rows(report)[1024]
 
     _, lines = terminal_lines(report)
     reason = "Saved prompt processing evidence is inconsistent. Rerun the check."
-    assert (0, f"Server-wide · 1,024 tokens: 20,000 tok/s · {good['computed_tokens']:,} new tokens in 0.15 s "
+    assert (0, f"Server-wide · 1,024 tokens: 20,000 tok/s pooled · {good['computed_tokens']:,} new tokens in 0.15 s "
                "over 3 unique prompts · vLLM metrics") in lines
     assert (0, f"Server-wide · 2,048 tokens: Unavailable · {reason}") in lines
 
     display = next(row for row in api_report(report)["checks"] if row["id"] == "prefill")
     run_render_checks(r"""
 const saved = %s, html = renderCheck(saved, report([saved]));
-assert.match(html, /<td>1,024 tokens<\/td><td>Server-wide<\/td><td>20,000 tok\/s/);
+assert.match(html, /<td>1,024 tokens<\/td><td>Server-wide<\/td><td>20,000 tok\/s pooled/);
+assert.match(html, /<th>Prefill tok\/s<\/th>/);
 assert.match(html, /Pooled over 3 unique prompts/);
 assert.match(html, /<td>2,048 tokens<\/td><td>Server-wide<\/td><td>Unavailable/);
 assert.match(html, /vLLM metrics · server-wide/);
 assert.ok(html.includes(%s));
-assert.ok(!html.includes('12,345 tok/s'));
+assert.ok(!html.includes('40,000 tok/s'));
 """ % (json.dumps(display), json.dumps(reason)))
 
 
