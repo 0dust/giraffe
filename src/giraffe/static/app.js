@@ -1117,6 +1117,7 @@ function effectiveCheckSummary(check,config) {
     if(conversations?.length)parts.push(typeof conversations==='string'?'Invalid conversation draft':`${conversations.length} tool-result conversations`);
     if(Array.isArray(fixtures)){const choices=[...new Set(fixtures.map(f=>f.choice?.mode).filter(Boolean))];if(choices.length)parts.push(`Choice: ${choices.join(', ')}`);}
     parts.push((config.tool_checks?.modes || (config.stream?['complete','stream']:['complete'])).map(mode=>mode==='stream'?'Streaming':'Complete').join(' + '));
+    const attempts=optionValue(config,check,'samples');parts.push(`${attempts} ${Number(attempts)===1?'attempt':'attempts'} per case`);
     if(Array.isArray(fixtures)&&fixtures.some(item=>item.expected_content))parts.push('Assistant text and calls checked');
     if((!fixtures?.length&&!conversations?.length)||(Array.isArray(fixtures)&&fixtures.some(item=>!item.choice)))parts.push(config.forced_tool_diagnostic?'Includes forced tool diagnostic':'Normal tool choice');
   }
@@ -1226,6 +1227,7 @@ function checkFieldHelp(check,name,kind='option') {
     request_timeout_seconds:'Time allowed for each repeated request.',
     max_error_rate:'Percentage of failed, timed-out or invalid responses allowed. 0 allows none. Intentional cancellations are excluded.',
   }[name];
+  if(check.id==='tools'&&name==='samples')return 'Send every tool fixture and conversation this many times in each response mode. One wrong attempt fails the check. A case whose first attempt ends in a request error is not repeated, and the forced diagnostic runs once. Leave blank to use the run setting.';
   const descriptions={
     samples:({generation:'Repeat the generated long-answer request.',context:'Minimum requests across the generated context cases. Calibration and retries can add requests.',correctness:'Minimum generated questions; every built-in case is covered.',json:'Minimum generated JSON questions; every built-in case is covered.',cancellation:'Requests for normal controls and again for follow-up health checks.',recovery:'Short health requests after the load period.'})[check.id] || 'Requests used by this check.',
     context_limit:'Declared server context length, used to size generated questions. This does not change the server.',
@@ -1253,8 +1255,9 @@ function checkFieldHint(check,config,name,kind='option',showValue=false) {
   if(check.id==='correctness')return `${overridden?'Custom':`Using ${name==='concurrency'&&config.default_concurrency!=null?'run default':origin}`}: ${checkSettingValue(name,value)}`;
   const optionalTarget=kind==='limit'&&state.bootstrap.limits_schema.properties[name]?.anyOf?.some(item=>item.type==='null');
   if(value==null&&optionalTarget)return overridden&&defaultValue!=null?`Measure only · ${origin}: ${checkSettingValue(name,defaultValue)}`:'Measure only';
-  if(overridden)return `Custom · ${origin}: ${checkSettingValue(name,defaultValue)}`;
-  return `${human(origin)}${showValue?`: ${checkSettingValue(name,value)}`:''}`;
+  const shown=value=>check.id==='tools'&&name==='samples'?`${value} per case`:checkSettingValue(name,value);
+  if(overridden)return `Custom · ${origin}: ${shown(defaultValue)}`;
+  return `${human(origin)}${showValue?`: ${shown(value)}`:''}`;
 }
 function runLimitHint(name,config) {
   const explanation='An accepted value is not demonstrated delivery capacity.';
@@ -1329,7 +1332,7 @@ function renderTestCard(check,config) {
   const advancedOptions=new Set(['server_log','trace_file','cancel_after_chunks','cleanup_seconds','trace_wait_seconds']);
   const runOptions=new Set();
   const correctnessLabels={samples:'Minimum requests',concurrency:'Maximum requests in progress',request_timeout_seconds:'Timeout per request (seconds)',max_output_tokens:'Output token limit'};
-  const option=name=>{let markup=schemaField(`test_${check.id}_${name}`,optionValue(config,check,name),state.bootstrap.option_schema.properties[name],{label:check.id==='correctness'?correctnessLabels[name]:optionLabels[name] || human(name),helpKey:`test_${name}`,help:checkFieldHelp(check,name),hint:checkFieldHint(check,config,name),placeholder:'Use default',includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name)});if(check.id==='first_output'&&config.checks.includes('serving')&&config.test_options?.serving?.[name]!=null)markup=markup.replace('autocomplete="off"','autocomplete="off" readonly');return markCheckHint(markup,check,name,'option');};
+  const option=name=>{let markup=schemaField(`test_${check.id}_${name}`,optionValue(config,check,name),state.bootstrap.option_schema.properties[name],{label:check.id==='correctness'?correctnessLabels[name]:check.id==='tools'&&name==='samples'?'Attempts per case':optionLabels[name] || human(name),helpKey:`test_${name}`,help:checkFieldHelp(check,name),hint:checkFieldHint(check,config,name),placeholder:'Use default',includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name)});if(check.id==='first_output'&&config.checks.includes('serving')&&config.test_options?.serving?.[name]!=null)markup=markup.replace('autocomplete="off"','autocomplete="off" readonly');return markCheckHint(markup,check,name,'option');};
   const limitLabels={first_output_ms:'First answer (ms)',latency_ms:'Completion limit (ms)',stream_gap_ms:'Stream pause (ms)',min_output_tokens_per_second:'Minimum rate (tok/s)',max_error_rate:'Errors allowed (%)',min_correctness:'Correct answers (%)',min_samples:'Minimum usable answers'};
   const primaryLimits=new Set(['first_output_ms','latency_ms','min_correctness','max_error_rate','min_samples']);
   const limit=name=>markCheckHint(['min_correctness','max_error_rate'].includes(name)?field(`test_${check.id}_limit_${name}`,check.id==='correctness'?'Required correct answers (%)':limitLabels[name],limitValue(config,check,name)*100,{type:'number',step:'any',required:true,helpKey:`limit_${name}`,help:checkFieldHelp(check,name,'limit'),hint:checkFieldHint(check,config,name,'limit'),includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name,'limit')}):schemaField(`test_${check.id}_limit_${name}`,limitValue(config,check,name),state.bootstrap.limits_schema.properties[name],{label:limitLabels[name] || human(name),helpKey:`limit_${name}`,help:checkFieldHelp(check,name,'limit'),placeholder:'Measure only',hint:checkFieldHint(check,config,name,'limit')}),check,name,'limit');

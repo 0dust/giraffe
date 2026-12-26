@@ -1106,7 +1106,7 @@ CHECK_OPTION_FIELDS = {
     "prefill": {"request_timeout_seconds"},
     "sessions": {"context_limit", "request_timeout_seconds"},
     "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
-    "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
+    "tools": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "gpu": {"metrics_max_age_seconds"},
 }
 _TRAFFIC_LIMITS = {"first_output_ms", "latency_ms", "stream_gap_ms",

@@ -1,8 +1,9 @@
 """Assess captured interaction evidence independently of the request runner."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 
 from . import reason_codes as rc
+from .conditions import condition_for
 from .fixtures import final_answer
 from .logprob_workload import assess_logprobs, corpus_width, sample_count
 from .overlap import NEEDS_STREAM, evidenced_overlap
@@ -10,7 +11,7 @@ from .request_outcome import request_outcome
 from .session_metrics import performance
 from .states import REQUEST_OUTCOME_ERRORS
 from .timing import qualified_violations
-from .tool_checks import is_discovery_rejection, resolved_tool_fixtures, resolved_tool_modes
+from .tool_checks import is_discovery_rejection, tool_cases
 
 
 _WORKLOAD_OBSERVED = "Bounded workload observed; untested combinations remain unverified."
@@ -187,22 +188,69 @@ def _evaluate_sessions(records, observation, stop_codes, settings, minimum, dela
     return status, summary, reason
 
 
+def _case_id(record):
+    return record.workload.get("tool_fixture_id"), record.workload.get("mode")
+
+
+def _response_result(record):
+    """How one single-response attempt counts."""
+    if is_discovery_rejection(record):
+        return "unverified"
+    outcome = request_outcome(record)
+    if outcome in REQUEST_OUTCOME_ERRORS:
+        return "errored"
+    if record.score is not None:
+        return "passed" if record.score else "wrong"
+    return "unfinished" if outcome == "cancelled" else "unverified"
+
+
+def _conversation_result(session):
+    """How one conversation session counts."""
+    if session["status"] == "pass":
+        return "passed"
+    if session["status"] == "fail":
+        return "errored" if session["reason"] == "protocol_or_api_failure" else "wrong"
+    return "unfinished" if session["reason"] in {"not_started", "budget_exhausted", "cancelled"} else "unverified"
+
+
+def _tool_attempts(cases, records, results, conversations):
+    """One row per case, problems first; attempts never started count as unfinished."""
+    counts = defaultdict(Counter)
+    for record, result in results:
+        counts[_case_id(record)][result] += 1
+    for session in conversations:
+        counts[session["fixture_id"], session["mode"]][_conversation_result(session)] += 1
+    last = {_case_id(record): record for record in records if record.workload.get("selection") != "forced diagnostic"}
+    rows = []
+    for case_id, case in cases.items():
+        count = counts[case_id]
+        # The runner gives up on a case whose first attempt ends in a request error.
+        not_repeated = (count.total() == 1 < case.attempts and case_id in last
+                        and request_outcome(last[case_id]) in REQUEST_OUTCOME_ERRORS)
+        count["unfinished"] += max(0, case.attempts - count.total())
+        condition = condition_for(case.scenario)
+        rows.append({
+            "condition_id": condition["id"], "name": condition["label"], "kind": case.kind,
+            "fixture_id": case.fixture.fixture_id, "mode": case.mode, "planned": case.attempts,
+            **{name: count[name] for name in ("passed", "wrong", "errored", "unverified", "unfinished")},
+            "not_repeated": not_repeated,
+            "status": "fail" if count["wrong"] or count["errored"] else
+                      "inconclusive" if count["unverified"] or count["unfinished"] else "pass",
+        })
+    return sorted(rows, key=lambda row: ("fail", "inconclusive", "pass").index(row["status"]))
+
+
 def _evaluate_tools(records, conversations, config, metrics):
     status, summary, reason = "pass", _WORKLOAD_OBSERVED, None
     auto = [r for r in records if r.workload.get("selection") in {"automatic", "contract"}]
-    expected_cases = {(fixture.fixture_id, mode)
-                      for fixture in resolved_tool_fixtures(config)
-                      for mode in resolved_tool_modes(config)}
-    expected_cases.update((fixture.fixture_id, mode)
-                          for fixture in (config.tool_checks.conversations if config.tool_checks else [])
-                          for mode in resolved_tool_modes(config))
-    observed_cases = [(r.workload.get("tool_fixture_id"), r.workload.get("mode"))
-                      for r in auto]
-    observed_cases += [(session["fixture_id"], session["mode"]) for session in conversations
-                       if session["status"] in {"pass", "fail"}]
+    results = [(record, _response_result(record)) for record in auto]
+    cases = {(case.fixture.fixture_id, case.mode): case for case in tool_cases(config) if case.kind != "forced"}
+    observed = Counter(_case_id(r) for r in auto)
+    observed.update((session["fixture_id"], session["mode"]) for session in conversations
+                    if session["status"] in {"pass", "fail"})
     metrics["conversations"] = conversations
-    complete_coverage = (len(observed_cases) == len(expected_cases)
-                         and set(observed_cases) == expected_cases)
+    metrics["attempts"] = _tool_attempts(cases, records, results, conversations)
+    complete_coverage = observed == Counter({case_id: case.attempts for case_id, case in cases.items()})
     metrics["forced_diagnostic"] = [
         {"request_id": r.id, "status": r.status, "score": r.score,
          "reason": r.error or r.score_message}
@@ -222,7 +270,8 @@ def _evaluate_tools(records, conversations, config, metrics):
     }
     metrics["missing_cases"] = [
         {"fixture_id": fixture_id, "mode": mode}
-        for fixture_id, mode in sorted(expected_cases - set(observed_cases))
+        for fixture_id, mode in sorted(case_id for case_id, case in cases.items()
+                                       if observed[case_id] < case.attempts)
     ]
     metrics["capability_support"] = (
         "observed for configured fixtures"
@@ -230,15 +279,7 @@ def _evaluate_tools(records, conversations, config, metrics):
         and all(session["status"] == "pass" for session in conversations)
         else "rejected or unverified; see request outcomes"
     )
-    failing = []
-    request_error = False
-    for record in auto:
-        if is_discovery_rejection(record):
-            continue
-        outcome_error = request_outcome(record) in REQUEST_OUTCOME_ERRORS
-        if record.score is False or outcome_error:
-            failing.append(record)
-            request_error = request_error or outcome_error
+    failing = [record for record, result in results if result in {"wrong", "errored"}]
     failed_conversations = [session for session in conversations if session["status"] == "fail"]
     unverified_conversations = [session for session in conversations if session["status"] == "inconclusive"]
     if failing or failed_conversations:
@@ -247,11 +288,11 @@ def _evaluate_tools(records, conversations, config, metrics):
             if any((outcome := getattr(r.tool_evaluation, name, None)) is not None
                    and outcome.status == "fail" for r in failing)
         ]
-        if request_error:
+        if any(result == "errored" for _, result in results):
             components.append("request_error")
         if failed_conversations:
             components.append("conversation")
-        failed_cases = {(r.workload.get("tool_fixture_id"), r.workload.get("mode")) for r in failing}
+        failed_cases = {_case_id(r) for r in failing}
         failed_cases.update((session["fixture_id"], session["mode"]) for session in failed_conversations)
         conversation_reasons = list(dict.fromkeys(session["reason"] for session in failed_conversations))
         status, summary, reason = (
@@ -419,6 +460,10 @@ def evaluate_workload(check, records, config, quality, stats, violations, missin
         check, assessed, config, quality, stats, violations, missing_timing, metrics, verdict,
         unfinished=unfinished, no_records=not records, prefix_rejected=prefix_rejected,
     )
+    if (check == "tools" and status == "inconclusive" and unfinished
+            and not any(row["unverified"] for row in metrics["attempts"])):
+        # Lets finalization name the budget, deadline or stop instead of the server's tool setup.
+        metrics["reason_code"] = "unfinished"
     if check == "consistency" and config.consistency.logprobs:
         probability = metrics["logprobs"]
         if not probability["strict"] and any(

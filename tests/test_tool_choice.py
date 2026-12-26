@@ -142,7 +142,7 @@ def run_config(endpoint, fixtures, **updates):
     return RunConfig.model_validate({'targets': [{'name': 'local', 'url': endpoint.url, 'model': 'fake'}],
         'checks': ['tools'], 'tool_checks': {'fixtures': fixtures}, 'max_requests': 16,
         'max_duration_seconds': 10, 'request_timeout_seconds': 2, 'concurrency': 2,
-        'retention': 'all', **updates})
+        'retention': 'all', 'samples': 1, **updates})
 
 
 async def test_honored_choice_matrix_sends_and_retains_exact_rules_for_both_transports():

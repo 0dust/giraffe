@@ -585,6 +585,8 @@ def _sections(report: RunReport, prefill: dict[str, tuple[dict, str]]) -> list[E
             sections.append(ExtraSection("gateway_access", check.target, policy))
         if check.id == "multi_user" and (users := check.metrics.get("multi_user")):
             sections.append(ExtraSection("multi_user", check.target, users))
+        if check.id == "tools" and (attempts := check.metrics.get("attempts")):
+            sections.append(ExtraSection("tool_attempts", check.target, attempts))
         if check.id == "prefill" and check.target in prefill:
             projected, _ = prefill[check.target]
             sections.append(ExtraSection("prefill", check.target, projected))

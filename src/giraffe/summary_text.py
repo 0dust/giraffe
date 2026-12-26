@@ -395,6 +395,18 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _tool_attempts(rows: list[dict], target: str) -> tuple[str, list[SectionLine]]:
+    lines = []
+    for row in rows:
+        parts = [f"{row['passed']} of {row['planned']} passed", f"{row['wrong']} wrong" if row["wrong"] else "",
+                 f"{row['errored']} request error{'' if row['errored'] == 1 else 's'}" if row["errored"] else "",
+                 f"{row['unverified']} not verified" if row["unverified"] else "",
+                 f"{row['unfinished']} not finished" if row["unfinished"] else "",
+                 "not repeated after a request error" if row["not_repeated"] else ""]
+        lines.append((0, f"{row['name']}: {titled(*parts)}"))
+    return titled("Tool-call attempts", target), lines
+
+
 def _prefill_rate(value: float) -> str:
     rendered = f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
     return f"{rendered} tok/s"
@@ -610,4 +622,5 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill,
+    "tool_attempts": _tool_attempts}
