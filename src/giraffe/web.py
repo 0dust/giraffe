@@ -3406,17 +3406,18 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         comparison = _report(directory / "report.json").baseline
         if comparison is None:
             raise HTTPException(404, "This run has no baseline")
+        run_id, baseline = comparison["run_id"], None
         if snapshot_id := comparison.get("saved_baseline_id") or metadata(directory).get("baseline_id"):
-            sources = [_directory(baseline_root, snapshot_id)]
-        else:
-            sources = [_directory(root, row["id"]) for row in list_runs_saved({})["runs"]
-                       if row.get("run_id") == comparison["run_id"]]
-        if len(sources) == 1:
-            baseline = _report(sources[0] / "report.json")
-            record = next((record for record in baseline.requests if record.id == request_id), None)
-            if record is not None and baseline.run_id == comparison["run_id"]:
-                return {"record": run_wire.public_request_record(record),
-                        "retention": baseline.manifest.get("config", {}).get("retention")}
+            with contextlib.suppress(HTTPException):
+                baseline = _report(_directory(baseline_root, snapshot_id) / "report.json")
+        # A named snapshot can be deleted or replaced by another run after the comparison.
+        if baseline is None or baseline.run_id != run_id:
+            matches = [row["id"] for row in list_runs_saved({})["runs"] if row.get("run_id") == run_id]
+            baseline = _report(_directory(root, matches[0]) / "report.json") if len(matches) == 1 else None
+        record = next((record for record in baseline.requests if record.id == request_id), None) if baseline else None
+        if record is not None:
+            return {"record": run_wire.public_request_record(record),
+                    "retention": baseline.manifest.get("config", {}).get("retention")}
         raise HTTPException(404, "Baseline request evidence is unavailable")
 
     @app.get("/api/runs/{identifier}/conditions/{condition_id}/requests")

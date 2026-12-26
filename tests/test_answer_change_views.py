@@ -209,9 +209,13 @@ async def test_baseline_evidence_comes_only_from_the_compared_run(tmp_path, sour
 
         replacement = five_of_six("another-run", 0)
         replacement.requests[1].id = "archived request:25"
-        write_report(replacement, tmp_path / "original")
+        other = write_report(replacement, tmp_path / "other")
         if named:
-            save_named_baseline(tmp_path, original, "Known", replace=True)
+            save_named_baseline(tmp_path, other, "Known", replace=True)
+            assert (await fetch("archived request:25")).json()["record"]["score"] is True
+            shutil.rmtree(tmp_path / ".baselines" / snapshot)
+            assert (await fetch("archived request:25")).status_code == 200
+        shutil.rmtree(tmp_path / "original")
         assert (await fetch("archived request:25")).status_code == 404
 
 

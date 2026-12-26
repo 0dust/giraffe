@@ -498,7 +498,7 @@ each question several times or set temperature to 0.
 
 Reports from older versions lack the identity needed for pairing. Giraffe
 names the run to repeat. Baseline evidence opens from the named snapshot, or
-from the matching run in History. `giraffe compare` lists up to 10 questions
+from the matching run in History if the snapshot was deleted or replaced. `giraffe compare` lists up to 10 questions
 per target and direction. Use `--output-format json` for all of them under
 `answer_changes`.
 
