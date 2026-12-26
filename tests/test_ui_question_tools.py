@@ -574,9 +574,9 @@ console.log(JSON.stringify(state.config.request_pack.cases[0].tools));
 def test_a_schema_number_the_browser_would_change_is_refused():
     run_render_checks(r"""
 const tools=raw=>toolsFromValues({},new Map(Object.entries({offered_tool_count:'1',offered_tool_0_name:'find',offered_tool_0_parameters:raw})));
-for(const number of ['1234567890123456789','-9007199254740993','9223372036854775807','1e999'])
+for(const number of ['1234567890123456789','9223372036854775808','-9007199254740993','9223372036854775807','1e999'])
  assert.throws(()=>tools(`{"enum":["a \\" 1",${number}]}`),error=>error.message.startsWith(`Tool find: the browser cannot store ${number} exactly.`));
 // Exact numbers, and digits inside text or names, are kept.
-const kept={type:'object','1234567890123456789':{enum:[9007199254740991,-9007199254740991,0.1,1e21,'1234567890123456789','\\" 12345678901234567890']}};
+const kept={type:'object','1234567890123456789':{enum:[9007199254740991,-9007199254740991,0.1,1e20,1e21,'1234567890123456789','\\" 12345678901234567890']}};
 assert.deepEqual(tools(JSON.stringify(kept,null,2))[0].function.parameters,kept);
 """)

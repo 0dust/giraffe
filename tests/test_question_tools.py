@@ -606,8 +606,8 @@ def test_load_test_stays_inconclusive_when_each_call_arrives_in_one_read(monkeyp
 
 @pytest.mark.parametrize("service_slots,status", [(None, "pass"), (1, "inconclusive")])
 def test_late_usage_shows_overlap_only_when_the_server_holds_both_responses(monkeypatch, service_slots, status):
-    # Overlap runs to the end of the response, so late usage counts. A server that
-    # finishes one response before it starts the next still never passes.
+    # Overlap runs to the end of the response, so late usage counts, as for text. This
+    # one-slot server holds its slot until [DONE]; one that frees it earlier could pass.
     tool_server(monkeypatch, late_usage=True)
     _, check = load_report_for(monkeypatch, [case()], service_slots=service_slots)
     assert check.status == status, check.summary

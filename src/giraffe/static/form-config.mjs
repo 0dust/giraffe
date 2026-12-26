@@ -630,12 +630,13 @@ export function messagesFromValues(previous, values, {strict = true, keepOrigins
   });
 }
 
-// The first number in valid JSON text that a browser would change: JavaScript keeps whole numbers
-// exact only up to Number.MAX_SAFE_INTEGER. Strings are matched first, so their digits are skipped.
+// The first number in valid JSON text that a browser would change: beyond Number.MAX_SAFE_INTEGER
+// JavaScript keeps only some whole numbers, and only those it writes back digit for digit are safe. Strings are matched first, so their digits are skipped.
 function inexactNumber(text) {
   for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
     if (token[0] === '"') continue;
-    if (/^-?\d+$/.test(token) ? !Number.isSafeInteger(Number(token)) : !Number.isFinite(Number(token))) return token;
+    const value = Number(token), kept = Number.isSafeInteger(value) || String(value) === token;
+    if (/^-?\d+$/.test(token) ? !kept : !Number.isFinite(value)) return token;
   }
 }
 
