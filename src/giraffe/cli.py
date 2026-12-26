@@ -972,6 +972,8 @@ def _main(argv: list[str] | None = None) -> int:
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                if improvement := summary.get("improvement"):
+                    print(improvement)
                 for name, rates in prefill_rates.items():
                     for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
                         print(f"{'  ' * indent}{line}")

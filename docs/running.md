@@ -489,7 +489,8 @@ giraffe run --config examples/local.yaml --baseline "Before upgrade"
 ```
 
 `compare` reads the two saved reports and prints each run's acceptance verdict,
-the comparison verdict, and its reason. It sends no model requests and leaves
+the comparison verdict, its reason, and an [established improvement](#established-improvements)
+if there is one. It sends no model requests and leaves
 both reports untouched. Use `--output-format json` for the evidence summary.
 Its exit code is 0 for a passing comparison, 1 for a regression, 2 for an
 inconclusive comparison and 4 for invalid input.
@@ -523,6 +524,25 @@ Timing and output-rate regressions use `limits.regression_percent`; error,
 correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
+
+#### Established improvements
+
+A measurement is marked **Improvement detected** when its whole 95% interval is
+better than the baseline by at least the regression threshold. This is the
+regression rule in the other direction, so small samples, noisy results and
+measurements with warnings never qualify. A load level also qualifies when it
+failed in the baseline after sending requests and is now accepted.
+
+The summary names one improvement, choosing correct answers first, then response
+time, then first output, and says whether other measurements also improved. If
+correct answers, valid responses or request errors got worse in the same traffic,
+and that change is a regression or inconclusive, the summary adds it to the same sentence.
+Timing covers valid responses only, so losing slow requests can look like a speedup.
+
+An improvement never changes the comparison verdict or exit code. It compares the
+responses in these two runs, does not show that the gain will repeat, and does not
+pick a better configuration. Request throughput is not compared because it has no
+per-response samples to estimate variation from.
 
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing

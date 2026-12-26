@@ -440,6 +440,8 @@ def _noscript(report: RunReport, report_file: str, comparison: dict) -> str:
                     f'<p>Current acceptance: {html.escape(current)} · Reference acceptance: {html.escape(reference)}</p>')
         if status == "inconclusive":
             evidence += f'<p>{html.escape(comparison["reason"])}</p>'
+        if improvement := comparison.get("improvement"):
+            evidence += f'<p>{html.escape(improvement)}</p>'
     detail = headline_detail(report)  # check names only: the payload, not this fallback, carries report text
     return (f'<noscript><main class="export-noscript"><h1>{html.escape(run_headline(report))}</h1>'
             + (f'<p>{html.escape(detail)}</p>' if detail else '') +

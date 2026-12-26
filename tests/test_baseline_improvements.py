@@ -1,0 +1,206 @@
+"""An established improvement is visible beside the baseline verdict and never replaces it (issue 174)."""
+import json
+
+import pytest
+
+from giraffe.cli import main
+from giraffe.report_export import _noscript
+from giraffe.reporting import compare_baseline, comparison_summary
+from giraffe.run_wire import api_report
+from tests.test_load_test_baseline import concurrent_report
+from tests.test_reporting import make_report
+from tests.test_terminal_summary import render_summary
+from tests.test_ux_results import run_render_checks
+
+FAST, SLOW, STEADY = 1180, 4700, 2780
+FASTER = ("Improvement: Full response time · median (Answer correctness · Warm-up): 2,783.5 ms → 1,183.5 ms "
+          "(-57.5%; Baseline n=8 · Current n=8).")
+OTHERS = " Other measurements also improved."
+
+
+def run_with(latencies, run_id="current"):
+    report = make_report(run_id, count=len(latencies))
+    for record, latency in zip(report.requests, latencies, strict=True):
+        record.elapsed_ms = record.last_output_ms = latency
+        record.first_output_ms, record.max_stream_gap_ms = latency / 2, latency / 10
+    return report
+
+
+def around(latency, count=8):
+    return [latency + index for index in range(count)]
+
+
+def compared(current, count=8):
+    return compare_baseline(current, run_with(around(STEADY, count), "before"))
+
+
+def lose(records):
+    for record in records:
+        record.status, record.valid, record.score, record.http_status = "timeout", False, None, None
+
+
+def test_established_improvement_is_named_and_marked_without_changing_the_verdict():
+    result = compared(run_with(around(FAST)))
+    summary = comparison_summary(result)
+    assert summary["improvement"] == FASTER + OTHERS
+    assert summary["rows"][0]["metric"] == "latency_ms"
+    assert summary["rows"][0]["verdict"] == "Improvement detected"
+    assert result.baseline["status"] == summary["comparison_status"] == result.overall == "pass"
+    assert summary["reason"] == "No material regression was recorded in the comparable evidence."
+
+
+@pytest.mark.parametrize("latencies,count,status", [
+    (around(SLOW), 8, "fail"),
+    ([1000, 4500] * 4, 8, "pass"),  # Response time itself is inconclusive; correctness covers the check.
+    (around(2600), 8, "pass"),
+    (around(FAST, 3), 3, "inconclusive"),
+], ids=["regression", "noise", "small-gain", "too-few-samples"])
+def test_unestablished_gains_are_not_called_improvements(latencies, count, status):
+    result = compared(run_with(latencies), count)
+    summary = comparison_summary(result)
+    assert summary["comparison_status"] == status
+    assert "improvement" not in summary
+    assert "Improvement detected" not in {row["verdict"] for row in summary["rows"]}
+    assert not any("improved" in row for row in api_report(result)["baseline"]["targets"][0]["comparisons"])
+
+
+def test_measurement_with_a_warning_is_not_an_improvement():
+    current = run_with(around(FAST))
+    for record in current.requests:
+        record.input_tokens = 900
+    before = run_with(around(STEADY), "before")
+    for record in before.requests:
+        record.input_tokens = 100
+    summary = comparison_summary(compare_baseline(current, before))
+    assert "improvement" not in summary
+    assert summary["rows"][0]["verdict"] == "Interpretation limited"
+
+
+def test_regression_leads_and_is_named_beside_the_improvement():
+    current = run_with(around(FAST))
+    for record in current.requests:
+        record.score = False
+    result = compared(current)
+    summary = comparison_summary(result)
+    assert result.baseline["status"] == result.overall == "fail"
+    assert [row["verdict"] for row in summary["rows"][:2]] == ["Regression detected", "Improvement detected"]
+    assert summary["improvement"] == (
+        FASTER + " In the same scope, Correct answers: 100.0% → 0.0% (Regression detected)." + OTHERS)
+
+
+def test_faster_survivors_do_not_hide_lost_requests():
+    current = run_with(around(FAST))
+    lose(current.requests[-2:])
+    summary = comparison_summary(compared(current))
+    assert summary["comparison_status"] == "pass"
+    assert "In the same scope, Completed valid responses: 100.0% → 75.0% (Inconclusive)." in summary["improvement"]
+
+
+def test_lost_requests_in_another_improved_scope_are_named_with_that_scope():
+    def two_scopes(latency, run_id):
+        report = run_with(around(latency, 16), run_id)
+        for record in report.requests[8:]:
+            record.scenario = "z_other"
+        return report
+
+    current = two_scopes(FAST, "current")
+    lose(current.requests[-2:])
+    improvement = comparison_summary(compare_baseline(current, two_scopes(STEADY, "before")))["improvement"]
+    named, drop = improvement.split(" In ")
+    assert "Warm-up" in named and "same scope" not in improvement
+    assert drop.startswith("Answer correctness · Z other, Completed valid responses: 100.0% → 75.0% (Inconclusive).")
+
+
+def test_drop_with_too_few_scored_answers_is_still_named():
+    current = run_with(around(FAST))
+    for index, record in enumerate(current.requests):
+        record.score = None if index < 4 else index < 6
+    improvement = comparison_summary(compared(current))["improvement"]
+    assert "In the same scope, Correct answers: 100.0% → 50.0% (Inconclusive)." in improvement
+
+
+def test_one_sample_shared_by_two_checks_is_one_improvement():
+    report = make_report()
+    row = {"scenario": "warm", "metric": "latency_ms", "aggregation": "median", "baseline": 200, "current": 100,
+           "observed_change": -50, "status": "pass", "worsening": -50, "worsening_interval_95": [-55, -45],
+           "threshold": 20, "baseline_samples": 8, "current_samples": 8, "warnings": []}
+    report.baseline = {"run_id": "old", "status": "pass", "targets": [{"target": "local", "comparisons": [
+        {**row, "check": "serving"}, {**row, "check": "correctness"}]}]}
+    summary = comparison_summary(report)
+    assert summary["rows"][0]["other_scopes"] == 1
+    assert "also improved" not in summary["improvement"]
+
+
+def test_improvement_stays_named_when_failures_fill_the_key_changes():
+    report = make_report()
+    failures = [{"check": "correctness", "scenario": f"s{index}", "metric": "latency_ms", "status": "fail",
+                 "baseline": 100, "current": 200 + index} for index in range(3)]
+    better = {"check": "correctness", "scenario": "warm", "metric": "first_output_ms", "status": "pass",
+              "baseline": 200, "current": 100, "worsening": -50, "worsening_interval_95": [-55, -45], "threshold": 20}
+    report.baseline = {"run_id": "old", "status": "fail",
+                       "targets": [{"target": "local", "comparisons": [better, *failures]}]}
+    summary = comparison_summary(report)
+    assert {row["status"] for row in summary["rows"]} == {"fail"}
+    assert summary["improvement"].startswith("Improvement: First useful output (Answer correctness · Warm-up): 200.0 ms → 100.0 ms")
+
+
+@pytest.mark.parametrize("dispatched", [True, False])
+def test_newly_accepted_load_needs_a_measured_baseline(dispatched):
+    before, current = concurrent_report(), concurrent_report()
+    point = before.checks[0].metrics["points"][1]
+    point["status"] = point["groups"][0]["status"] = "fail"
+    if not dispatched:
+        lost = set(point["request_ids"])
+        before.requests = [record for record in before.requests if record.id not in lost]
+        point.update(dispatched=0, request_ids=[], reason_code="calibration_failed", reason="Calibration failed.")
+    result = compare_baseline(current, before)
+    summary = comparison_summary(result)
+    assert result.baseline["targets"][0]["load_test"]["points"][1]["acceptance_change"] == "gained"
+    if dispatched:
+        label = next(row["label"] for row in summary["rows"] if row["change"] == "Gained")
+        assert label.startswith("Load acceptance: ")
+        assert summary["improvement"] == (
+            f"Improvement: {label}: Fail → Pass (Gained; Baseline 12 dispatched · Current 12 dispatched).")
+    else:
+        assert "improvement" not in summary
+
+
+def test_every_surface_prints_the_same_sentence_and_exit_code_is_unchanged(monkeypatch, capsys, tmp_path):
+    result = compared(run_with(around(FAST)))
+    sentence = comparison_summary(result)["improvement"]
+    wire = api_report(result)
+    assert wire["comparison_summary"]["improvement"] == sentence
+    assert sentence in _noscript(result, "report.json", wire["comparison_summary"])
+    text, _ = render_summary(result, monkeypatch=monkeypatch, width=400)
+    assert sentence in " ".join(text.split())
+
+    paths = []
+    for report in (run_with(around(FAST)), run_with(around(STEADY), "before")):
+        paths.append(tmp_path / f"{report.run_id}.json")
+        paths[-1].write_text(report.model_dump_json())
+    args = ["compare", str(paths[0]), "--baseline", str(paths[1])]
+    capsys.readouterr()
+    assert main(args) == 0
+    assert sentence in capsys.readouterr().out.splitlines()
+    assert main([*args, "--output-format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["comparison"]["improvement"] == sentence
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+@pytest.mark.parametrize("score,verdict", [(True, "No material regression"), (False, "Regression detected")])
+def test_browser_shows_the_python_decision_in_the_summary_and_full_table(score, verdict):
+    current = run_with(around(FAST))
+    for record in current.requests:
+        record.score = score
+    wire = api_report(compared(current))
+    run_render_checks("const value=" + json.dumps(wire) + f";const verdict={json.dumps(verdict)};" + r"""
+detail(value);
+const summary=$('.comparison-summary'),line=Array.from(summary.querySelectorAll('p')).find(node=>node.textContent.startsWith('Improvement: '));
+assert(line,'the improvement is visible outside Key changes');
+assert(line.textContent.startsWith(value.comparison_summary.improvement));
+assert.match(line.querySelector('.field-help').textContent,/95% interval/);
+assert.equal(summary.querySelector('h2 strong').textContent,verdict);
+const rows=value.baseline.targets[0].comparisons,table=metric=>comparisonTable(rows.filter(row=>row.metric===metric));
+assert.match(table('latency_ms'),/Median · Improvement detected/);
+assert.doesNotMatch(table('correctness_rate'),/Improvement detected/);
+""", dom=True)

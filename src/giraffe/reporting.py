@@ -4312,7 +4312,9 @@ def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> 
                              baseline_samples=before.get("dispatched"), current_samples=after.get("dispatched"),
                              sample_basis="dispatched",
                              scenario=point_label(after or before),
-                             acceptance_improved=(point.get("acceptance_change") == states.LOAD_ACCEPTANCE_GAINED
+                             # A level that failed before sending anything was never measured.
+                             acceptance_improved=bool(before.get("dispatched")) and (
+                                 point.get("acceptance_change") == states.LOAD_ACCEPTANCE_GAINED
                                  if "acceptance_change" in point else point.get("status") == "pass"
                                  and before.get("status") == "fail" and after.get("status") == "pass")))
         if not load.get("points"):
@@ -4468,6 +4470,9 @@ def comparison_target_for_display(target: dict) -> dict:
             target["prefill_rates"] = rates
     if "host_memory" in target:
         target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
+    if any(_baseline_verdict(row)[0] == "Better" for row in target.get("comparisons", [])):
+        target = {**target, "comparisons": [{**row, "improved": True} if _baseline_verdict(row)[0] == "Better" else row
+                                            for row in target["comparisons"]]}
     old = "Target url differs or is unknown."
     if old not in target.get("reasons", []):
         return target
@@ -4505,6 +4510,43 @@ def _comparison_blockers(targets: list[dict]) -> str:
         if reason:
             blockers.append(f"{target['target']}: {reason}" if len(targets) > 1 and target.get("target") else reason)
     return " ".join(dict.fromkeys(blockers))
+
+
+def _improvement_sentence(entries: list[tuple], shown: list[dict], *, multi_target: bool) -> str | None:
+    """Name one established improvement, and any drop in delivery or correctness it could distract from.
+
+    ``entries`` are all (display, recorded) rows in priority order; ``shown`` are those left after merging."""
+    improved = [(display, row) for display, row in entries if display["verdict"] == "Improvement detected"]
+    if not improved:
+        return None
+
+    def scope_key(display, row):
+        return display["target"], display["check"], row.get("scenario")
+
+    def dropped(row):
+        before, after = row.get("baseline"), row.get("current")
+        if row.get("metric") not in {"correctness_rate", "valid_completion_rate", "error_rate"} or None in (before, after):
+            return False
+        return after > before if row["metric"] == "error_rate" else after < before
+
+    named = improved[0]
+    display = named[0]
+    # A load acceptance label already names its level.
+    scope = (display["scope"] if display["evidence_section"] != "load-acceptance" else
+             display["target"] if multi_target else None)
+    text = (f"Improvement: {display['label']}{f' ({scope})' if scope else ''}: {display['baseline']} → "
+            f"{display['current']} ({display['change']}; {display['samples']}).")
+    # Timing covers valid responses only, so losing slow requests can look like a speedup.
+    scopes = {scope_key(*entry) for entry in improved}
+    drops = [entry for entry in entries if entry[0]["status"] != "pass" and scope_key(*entry) in scopes and dropped(entry[1])]
+    if drops:
+        drop = min(drops, key=lambda entry: scope_key(*entry) != scope_key(*named))
+        where = "the same scope" if scope_key(*drop) == scope_key(*named) else drop[0]["scope"]
+        text += (f" In {where}, {drop[0]['label']}: {drop[0]['baseline']} → {drop[0]['current']} "
+                 f"({drop[0]['verdict']}).")
+    if sum(row["verdict"] == "Improvement detected" for row in shown) > 1:
+        text += " Other measurements also improved."
+    return text
 
 
 def comparison_summary(report: RunReport) -> dict[str, Any]:
@@ -4580,7 +4622,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                          "change": _summary_change(row),
                          "status": row_status,
                          "verdict": {"Observed result": "Observed result", "Worse": "Regression detected",
-                             "Interpretation limited": "Interpretation limited", "Better": "No material regression",
+                             "Interpretation limited": "Interpretation limited", "Better": "Improvement detected",
                              "No material change": "No material regression"}.get(_baseline_verdict(row)[0], "Inconclusive"),
                          "reason": row_reason, "samples": " · ".join(
                              (f"{side.capitalize()} {row[side + '_samples']} dispatched" if row.get("sample_basis") == "dispatched"
@@ -4591,7 +4633,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                          "evidence_section": section,
                          "evidence_id": row["_evidence_id"]}
             changed = row.get("baseline") is not None and row.get("current") is not None and row["baseline"] != row["current"]
-            severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2}.get(row_status, 1)
+            severity = 1 if display["verdict"] == "Interpretation limited" else {"fail": 0, "inconclusive": 1, "pass": 2 if display["verdict"] == "Improvement detected" else 3}.get(row_status, 1)
             empty = display["baseline"] == display["current"] == "Not recorded"
             # Cached/uncached breakdowns never push out headline rows unless they fail.
             priority = (metric in _CACHE_SPLIT_METRICS and row_status != "fail",
@@ -4599,10 +4641,11 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                         core_metrics.index(metric) if metric in core_metrics else len(core_metrics))
             evidence = json.dumps({name: value for name, value in row.items()
                                    if name not in scope_fields}, sort_keys=True)
-            rows.append((priority, display, evidence))
+            rows.append((priority, display, evidence, row))
     groups: dict[tuple, list[dict[str, Any]]] = {}
     unique = {}
-    for priority, row, evidence in sorted(rows, key=lambda entry: entry[0]):
+    rows.sort(key=lambda entry: entry[0])
+    for priority, row, evidence, _ in rows:
         key = row["reason"], evidence
         if key in unique:
             representative = unique[key]
@@ -4622,6 +4665,9 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             break
     shown = len(selected) + sum(row.get("other_scopes", 0) for row in selected)
     result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
+    if improvement := _improvement_sentence([(display, row) for _, display, _, row in rows], list(unique.values()),
+                                            multi_target=multi_target):
+        result["improvement"] = improvement
     return result
 
 

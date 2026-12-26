@@ -571,6 +571,8 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                                    f"· reference acceptance: {reference_verdict}")]
     if comparison["comparison_status"] == "inconclusive":
         lines.append((0, comparison["reason"]))
+    if improvement := comparison.get("improvement"):
+        lines.append((0, improvement))
     for row in comparison["rows"]:
         lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
                          f"({row['change']}); {row['verdict']}"
