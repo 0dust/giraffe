@@ -23,8 +23,9 @@ from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
 from .traffic import load_rate_text
 
-# Bump whenever a derived metric definition changes: stored summaries of another version are recomputed.
-PERFORMANCE_SCHEMA = 8
+# Bump whenever a derived metric definition, an explanation or a name it quotes changes: stored summaries of another
+# version are recomputed.
+PERFORMANCE_SCHEMA = 9
 SPEC_DECODE_ROWS = (
     ("spec_decode_drafts", "Speculative decoding drafts", "drafts"),
     ("spec_decode_draft_tokens", "Proposed speculative tokens", "tokens"),
@@ -121,6 +122,7 @@ def completion_buckets(records, start_ms, end_ms):
 
 _PERFORMANCE_CHECKS = {"load", "sessions", "multi_user"}
 
+# Stored explanations quote workload names and are not renamed here, so a rename also bumps PERFORMANCE_SCHEMA.
 _FORMER_CHECK_NAMES = {
     "access": ("Endpoint access",), "serving": ("Invalid responses",),
     "first_output": ("Time to first answer",), "generation": ("Generation speed",),
@@ -475,7 +477,7 @@ def _final_load_stage(window, population, points, schedule, owned):
     return True, None
 
 
-def _window_summary(report, target, window, records, series, observation):
+def _window_summary(report, target, window, records, series, observation, *, measured_in=None, values_only=False):
     from .runner import _ordinary_rate_limit_scope, _stats
     from .timing import qualify, threshold
 
@@ -751,6 +753,8 @@ def _window_summary(report, target, window, records, series, observation):
     _bind_existing(report, by_id, window, population, observation, points, put, window_issue=window_issue)
     source_rows = _server_rows(report, target, window, observation, put, metrics)
     _baseline_rows(report, target, window, population, point_rates, put)
+    if values_only:
+        return metrics
     sections = {
         "delivery": ("sampled_concurrency", "dispatch_rate", "max_event_loop_delay", "delayed_intervals", "timing_quality", "client_preparation", "client_wait", "offered_rate", "dispatch_delay", "arrival_first_output", "arrival_completion", "drops", "server_running", "server_queue"),
         "outcomes": ("attempted", "completed", "failed", "timed_out", "cancelled", "intentional_stop", "not_dispatched", "rate_limited", "error_rate", "reasoning_budget_exhausted", "partial_failed", "length_capped", "normal_finish",
@@ -769,7 +773,7 @@ def _window_summary(report, target, window, records, series, observation):
         sections["prompt_sources"] = source_rows
     from .availability import WindowFacts, explain_window
     facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
-                        cohort=records, dispatched=dispatched)
+                        cohort=records, dispatched=dispatched, measured_in=measured_in)
     availability = explain_window(metrics, distributions, facts)
     for row in (*metrics.values(), *distributions.values()):
         states.check_metric_state(row["state"], row["value"])
@@ -876,7 +880,7 @@ def _bind_existing(report, by_id, window, records, observation, points, put, *, 
     coverage_groups = point_groups
     partial_scoring = any(group.get("unscored", 0) > 0 for group in coverage_groups)
     reason = (" ".join(sorted(missing_goodput)) if missing_goodput else
-              "Separate load-point rates are not pooled; select one load-point window." if len(goodput) > 1 else
+              "Separate load-point rates are not pooled." if len(goodput) > 1 else
               "No scored and timing-qualified load-point evidence in this scope.")
     available_goodput = len(goodput) == 1 and not missing_goodput
     request_coverage = None
@@ -1221,6 +1225,34 @@ def _window_catalog(name, records, observation):
     return groups, cohorts, default, windows
 
 
+def _measured_in(windows, cohorts, default, selected, values):
+    """Find another window the Measurement menu offers that has a value for a measure.
+
+    ``values(window)`` returns that window's own metrics, so advice cannot disagree with what the user then opens.
+    They are derived only when a missing measure asks, once per window. A full window covers all its stages, so
+    stages are searched only for measures that are not pooled across them.
+    """
+    offered = {row["id"] for row in cohorts if row["measurement_scope"] and not row["preparation"]}
+    own = selected["cohort_id"]
+    candidates = sorted((w for w in windows if w["id"] != selected["id"] and w["cohort_id"] in offered),
+                        key=lambda w: (w["cohort_id"] != own, w["cohort_id"] != default))
+    found = {}
+
+    def measured_in(key, check, kind):
+        for item in candidates:
+            if item["kind"] != kind or (kind == "stage" and item["cohort_id"] != own):
+                continue
+            if check is not None and check not in item["check_ids"]:
+                continue
+            if item["id"] not in found:
+                found[item["id"]] = values(item)
+            row = found[item["id"]].get(key)
+            if row is not None and row["value"] is not None:
+                return item["selection_label"]
+        return None
+    return measured_in
+
+
 def build_performance(report, *, target=None, window=None):
     """Use saved default metrics, or derive an explicitly selected target/window.
 
@@ -1257,14 +1289,22 @@ def build_performance(report, *, target=None, window=None):
         series = _request_series(records)
         observation = report.observations.get("targets", {}).get(name, {})
         groups, cohorts, default, windows = _window_catalog(name, records, observation)
+        # Name the windows before explanations quote them.
+        _display_performance_names({"targets": [{"target": name, "cohorts": cohorts, "windows": windows}]}, report)
         default_window = f"full:{default}" if default is not None else "full"
         selected_window = requested_window if requested_window is not None else default_window
         descriptor = next((item for item in windows if item["id"] == selected_window), None)
         if descriptor is None:
             raise ValueError("Unknown performance window")
+
+        def summarize(item, **options):
+            cohort = item["cohort_id"]
+            return _window_summary(report, name, item, groups.get(cohort, []),
+                                   [row for row in series if row["cohort_id"] == cohort], observation, **options)
+        measured_in = _measured_in(windows, cohorts, default, descriptor,
+                                   lambda item: summarize(item, values_only=True))
         group = groups.get(descriptor["cohort_id"], [])
-        cohort_series = [row for row in series if row["cohort_id"] == descriptor["cohort_id"]]
-        summaries = {selected_window: _window_summary(report, name, descriptor, group, cohort_series, observation)}
+        summaries = {selected_window: summarize(descriptor, measured_in=measured_in)}
         full_start, full_end = _observed_interval(records)
         target_config = next((t for t in config_targets if t.get("name") == name), {})
         targets.append(dict(target=name, identity={k: target_config.get(k) for k in ("name", "url", "model", "route", "parent")}, default_cohort=default,
@@ -1275,9 +1315,9 @@ def build_performance(report, *, target=None, window=None):
             full_series_summary_window=selected_window if descriptor["kind"] == "full" and len(group) == len(records) else None,
             schedule_transitions=observation.get("schedule_transitions", []),
             scope_note="Headlines use one comparable workload across its recorded load stages; shapes, sources and control/probe roles remain separate. Every request remains in the dispatch-ordered series; observed throughput does not establish capacity."))
-    return _display_performance_names(dict(performance_schema=PERFORMANCE_SCHEMA, timing_schema=1,
+    return dict(performance_schema=PERFORMANCE_SCHEMA, timing_schema=1,
                 percentile_convention=PERCENTILES, default_target=names[0] if names else None,
-                selected_target=selected, available_targets=available, targets=targets), report)
+                selected_target=selected, available_targets=available, targets=targets)
 
 
 def refresh_performance(report, *, force=False):
