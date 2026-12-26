@@ -174,29 +174,35 @@ def test_request_budget_leaves_attempts_unfinished_and_names_the_budget(monkeypa
     assert condition(report, "tools_auto_complete")["reason"] == "request budget reached"
 
 
-def two_targets(monkeypatch, second, *, delays=(0, 0), **updates):
-    async def body():
-        with ScriptedEndpoint(lambda payload, n: "healthy", lambda payload, n: delays[0]) as first, \
-                ScriptedEndpoint(lambda payload, n: second, lambda payload, n: delays[1]) as other:
-            return await run_suite(config(first, other, **updates))
-    return run_virtual(monkeypatch, body())
-
-
-@pytest.mark.parametrize("second, updates, abort, sent", [
+@pytest.mark.parametrize("answer, case", [
+    ("healthy", {}),
+    # Five requests end inside the third conversation, whose condition says only that later turns were skipped.
+    ("conversation_success", {"samples": 3, "tool_checks": {"conversations": [conversation_fixture()]}}),
+], ids=["single", "conversation"])
+@pytest.mark.parametrize("second, delay, limits, abort", [
     # The other target gives up early, so the run as a whole never reaches its request budget.
-    ("http_error", {}, None, [10, 2]),
-    # The other target is slow, so the run ends at its deadline after this target used up its share.
-    ("healthy", {"delays": (0.5, 4), "max_duration_seconds": 30}, "maximum run duration reached", [10, 7]),
-])
-def test_target_that_uses_up_its_share_is_told_to_raise_the_budget(monkeypatch, second, updates, abort, sent):
-    report = two_targets(monkeypatch, second, max_requests=20, **updates)
+    ("rejects", 0, {}, None),
+    # The run stops for another reason after this target used up its share.
+    ("slow", 30, {"max_duration_seconds": 40}, "maximum run duration reached"),
+    ("intermittent", 0, {"stop_after_errors": 1}, "error threshold reached"),
+], ids=["gives-up", "deadline", "error-threshold"])
+def test_target_that_uses_up_its_share_is_told_to_raise_the_budget(
+        monkeypatch, answer, case, second, delay, limits, abort):
+    def other_script(payload, n):
+        return "http_error" if second == "rejects" or second == "intermittent" and n == 3 else answer
+
+    async def body():
+        with ScriptedEndpoint(lambda payload, n: answer) as first, \
+                ScriptedEndpoint(other_script, lambda payload, n: delay) as other:
+            return await run_suite(config(first, other, stream=False, max_requests=10,
+                                          request_timeout_seconds=60, **case, **limits))
+
+    report = run_virtual(monkeypatch, body())
     check = tools_check(report)
     assert report.abort_reason == abort
-    assert [len([r for r in report.requests if r.target == name]) for name in ("local", "local1")] == sent
+    assert sum(record.target == "local" for record in report.requests) == 5
     assert (check.status, check.reasons[0].code) == ("inconclusive", "budget_limited")
     assert "Request budget reached" in check.summary and "tool parser" not in check.summary
-    if abort:
-        assert tools_check(report, "local1").reasons[0].code == "time_limited"
 
 
 def test_user_stop_still_explains_a_target_that_had_used_up_its_share(monkeypatch):

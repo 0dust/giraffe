@@ -392,6 +392,8 @@ class _Run:
         self.dispatch_stopped = asyncio.Event()
         self.limits_reached = set()
         self.request_limit_scopes: set[str] = set()
+        # Targets denied a request because their share of the budget was used up, before any other stop.
+        self.budget_refused_targets: set[str] = set()
         self.concurrency_limit_scopes: set[str] = set()
         self.duration_limit_scope: str | None = None
         self._gateway_only_phase = False
@@ -1701,12 +1703,6 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
     budget = getattr(run, "verdict_budget_guidance", None) or _budget_guidance(run.config)
     disconnected = connection_summary(all_records, target.url)
     stop_kind = states.STOP_REASON_KIND.get(getattr(run, "reason", None))
-    if stop_kind != states.STOP_KIND_USER and any(
-            row["reason"] == states.CONDITION_STOP_REQUEST_BUDGET
-            for row in run.observations[target.name].get("conditions", [])):
-        # A target can use up its own share of the request budget before the run stops for another reason, or
-        # without the run stopping at all. Its conditions recorded that cause when it happened.
-        stop_kind = states.STOP_KIND_REQUEST_BUDGET
     for check in checks:
         prefix = ""
         copy_note = ""
@@ -1748,7 +1744,8 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
                                     if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
                                     check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
+        if (interrupted or stopped_short_of_samples) and check.id not in {"load", "recovery"} and (
+                stop_kind == states.STOP_KIND_REQUEST_BUDGET or target.name in run.budget_refused_targets):
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
             check.summary = check.finding_summary + " " + budget
