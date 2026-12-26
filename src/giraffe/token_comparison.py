@@ -1,4 +1,18 @@
-"""Compare the exact tokens two runs generated for the same prompt at temperature 0."""
+"""Compare the exact tokens two runs generated for the same prompt at temperature 0.
+
+When a result is definite:
+
+1. Every reply in both runs has complete evidence. The server listed every token it counted, and the list
+   holds the whole reply. Only a stop token may be missing from the list.
+2. All replies in one run agree on their tokens, text, token count and finish reason.
+3. Servers report the stop token in different ways, so it never decides a result. When the last listed token may be
+   the stop token, the reply has two readings: with that token and without it. The runs are different only
+   when no reading of one matches a reading of the other.
+4. The runs are identical only when their listed tokens, text, token counts and finish reasons all match.
+   When only the finish reasons differ, the result is "same tokens, different ending".
+
+Everything else is unknown.
+"""
 from __future__ import annotations
 
 from collections import defaultdict
@@ -37,6 +51,7 @@ REASONS: dict[str, tuple[str, str | None]] = {
         "For streamed requests, set request_options.stream_options.include_usage to true. Giraffe adds it on its own "
         "unless the server refuses it or request_options sets stream_options."),
     "token_data_incomplete": ("The token data does not match every token the server counted", None),
+    "last_token_unclear": ("The replies match up to a last token that may be the stop token", None),
     "identity_differs": ("The runs identify tokens in different ways", None),
     "replies_vary": ("Repeated replies differ within one run", None),
     "text_differs": ("The reported tokens match but the reply text differs", None),
@@ -153,10 +168,17 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     if not (unlisted == 0 or only_stop_unlisted) or (None not in pieces and not _shows_reply(record, pieces)):
         return unusable("token_data_incomplete")
 
+    # The last token is certainly not the stop token when the reply was cut off or needs that token's text.
+    may_end_with_stop = record.finish_reason != "length" and (None in pieces or _shows_reply(record, pieces[:-1]))
+
+    def digest(tokens: list[str]) -> str:
+        return hashlib.sha256("\n".join(tokens).encode()).hexdigest()
+
     sequence = [f"{token_id}:{raw.hex()}" if identity == "id+bytes" else str(token_id) if identity == "id" else raw.hex()
                 for token_id, raw in entries]
     return AnswerTokens(request_sha256=request_sha256, identity=identity, count=len(sequence), sequence=sequence,
-                        sha256=hashlib.sha256("\n".join(sequence).encode()).hexdigest(),
+                        sha256=digest(sequence),
+                        sha256_without_stop=digest(sequence[:-1] if may_end_with_stop else sequence),
                         text_sha256=hashlib.sha256(_reply_text(record)).hexdigest())
 
 
@@ -174,27 +196,24 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
             return result(UNKNOWN, reason, sides)
     if len({reply.answer_tokens.identity for side in SIDES for reply in replies[side]}) > 1:
         return result(UNKNOWN, "identity_differs")
-    if sides := [side for side in SIDES if len({(reply.answer_tokens.sha256, reply.answer_tokens.text_sha256,
-                                                 reply.finish_reason) for reply in replies[side]}) > 1]:
+    if sides := [side for side in SIDES if len({
+            (reply.answer_tokens.sha256, reply.answer_tokens.sha256_without_stop, reply.answer_tokens.text_sha256,
+             reply.completion_tokens, reply.finish_reason) for reply in replies[side]}) > 1]:
         return result(UNKNOWN, "replies_vary", sides)
+    # The replies in a run agree on all of that, so any one of them stands for the run.
     old, new = (replies[side][0] for side in SIDES)
     if old.answer_tokens.sha256 != new.answer_tokens.sha256:
+        readings = ({reply.answer_tokens.sha256, reply.answer_tokens.sha256_without_stop} for reply in (old, new))
+        if set.intersection(*readings):
+            return result(UNKNOWN, "last_token_unclear")
         sequences = {side: next((reply.answer_tokens.sequence for reply in replies[side]
                                  if reply.answer_tokens.sequence is not None), None) for side in SIDES}
-        missing = [side for side in SIDES if sequences[side] is None]
-        position = None if missing else _first_difference(sequences["baseline"], sequences["current"])
-        unlisted = [side for side, reply in zip(SIDES, (old, new)) if reply.answer_tokens.count < reply.completion_tokens]
-        if (len(unlisted) == 1 and old.completion_tokens == new.completion_tokens
-                and old.finish_reason == new.finish_reason
-                and (position is None or position == old.completion_tokens)):
-            # Only one run lists the last token, so nothing shows whether it is the same.
-            return result(UNKNOWN, "token_data_incomplete", unlisted)
-        if missing:
+        if missing := [side for side in SIDES if sequences[side] is None]:
             return result(DIFFERENT, SEQUENCE_NOT_SAVED, missing)
-        return result(DIFFERENT, position=position)
+        return result(DIFFERENT, position=_first_difference(sequences["baseline"], sequences["current"]))
     if old.answer_tokens.text_sha256 != new.answer_tokens.text_sha256:
         return result(UNKNOWN, "text_differs")
-    if len({reply.completion_tokens for side in SIDES for reply in replies[side]} - {None}) > 1:
+    if old.completion_tokens != new.completion_tokens:
         return result(UNKNOWN, "token_counts_differ")
     if old.finish_reason != new.finish_reason:
         return result(DIFFERENT, FINISH_REASON_DIFFERS)

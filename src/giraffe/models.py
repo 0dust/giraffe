@@ -758,14 +758,16 @@ class AnswerTokens(PersistedModel):
     identity: Literal["id+bytes", "id", "bytes"] | None = None
     count: int | None = Field(default=None, ge=0)
     sha256: str | None = None
+    sha256_without_stop: str | None = Field(
+        default=None, description="Digest without the last token when that may be the stop token, else the same digest.")
     text_sha256: str | None = Field(default=None, description="Digest of the reasoning and answer text.")
     sequence: list[str] | None = Field(default=None, repr=False,
                                        description="Token identities in order. Kept only with the response text.")
 
     @model_validator(mode="after")
     def evidence_or_reason(self):
-        evidence = (self.identity, self.count, self.sha256, self.text_sha256)
-        if (None in evidence) if self.reason is None else (evidence != (None,) * 4 or self.sequence is not None):
+        evidence = (self.identity, self.count, self.sha256, self.sha256_without_stop, self.text_sha256)
+        if (None in evidence) if self.reason is None else (evidence != (None,) * 5 or self.sequence is not None):
             raise ValueError("answer_tokens needs either the complete token evidence or the reason it is missing")
         if self.sequence is not None and len(self.sequence) != self.count:
             raise ValueError("answer_tokens count does not match its token sequence")

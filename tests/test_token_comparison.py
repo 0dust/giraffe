@@ -134,26 +134,56 @@ def ends(name, *stop, text="4", **changes):
     return reply(name, text, *stop, text=text, **{"completion_tokens": 2, **changes})
 
 
-def test_the_stop_token_counts_when_both_runs_list_it():
-    row = compare([ends("before", "<|end|>")], [ends("after", "<|eot|>")])
-    assert (row["status"], row["first_difference"]) == ("different", 2)
-    assert compare([ends("before", "<|end|>")], [ends("after", "<|end|>")])["status"] == "identical"
-    assert compare([ends("before")], [ends("after")])["status"] == "identical"
+OK_IDS = [1, 2]
 
 
-def test_a_stop_token_that_only_one_run_lists_is_unknown():
-    def result(before, after):
+@pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("first,second", [
+    # Every way of reporting the same reply and stop token, against another.
+    (ends("a", "<eos>"), ends("b")),
+    (ends("a", "<eos>"), ends("b", completion_tokens=1)),
+    (ends("a", "<eos>"), ends("b", "<|end|>")),
+    (reply("a", reported=entries("4", "<eos>", ids=OK_IDS), text="4"), reply("b", reported=entries("4", "", ids=OK_IDS), text="4")),
+    (reply("a", reported=[{"id": 1}, {"id": 2}], text="4"), reply("b", reported=[{"id": 1}], text="4")),
+])
+def test_the_stop_token_never_decides_the_result(first, second, keep):
+    first, second = (record if keep else _without_response(record) for record in (first, second))
+    for before, after in ((first, second), (second, first)):
         row = compare([before], [after])
-        return row["status"], row["reason"], row["sides"], row["first_difference"]
+        assert (row["status"], row["reason"], row["first_difference"]) == ("unknown", "last_token_unclear", None)
 
-    listed, unlisted = ends("listed", "<|end|>"), ends("unlisted")
-    assert result(listed, unlisted) == ("unknown", "token_data_incomplete", ["current"], None)
-    assert result(unlisted, listed) == ("unknown", "token_data_incomplete", ["baseline"], None)
-    assert result(_without_response(listed), unlisted) == ("unknown", "token_data_incomplete", ["current"], None)
-    # An earlier difference does not depend on the stop token, and neither does a longer reply.
-    assert result(ends("before", "<|end|>", text="5"), unlisted) == ("different", None, [], 1)
-    assert result(unlisted, reply("longer", "4", "2", "<|end|>", text="42")) == ("different", None, [], 2)
-    assert result(unlisted, reply("cut off", "4", "2", finish_reason="length")) == ("different", None, [], 2)
+
+@pytest.mark.parametrize("first,second,position", [
+    (ends("a", "<eos>", text="5"), ends("b"), 1),
+    (ends("a"), ends("b", text="5"), 1),
+    (ends("a"), reply("b", "4", "2", "<eos>", text="42"), 2),
+    (ends("a"), reply("b", "4", "2", text="42", completion_tokens=3), 2),
+    (ends("a", "<eos>"), reply("b", "4", "2", finish_reason="length"), 2),
+    # A reply that was cut off has no stop token.
+    (reply("a", reported=[{"id": 1}, {"id": 2}], text="4", finish_reason="length"),
+     reply("b", reported=[{"id": 1}, {"id": 3}], text="4", finish_reason="length"), 2),
+])
+def test_a_difference_in_the_reply_itself_is_definite(first, second, position):
+    for before, after in ((first, second), (second, first)):
+        row = compare([before], [after])
+        assert (row["status"], row["reason"], row["first_difference"]) == ("different", None, position)
+        row = compare([_without_response(before)], [_without_response(after)])
+        assert (row["status"], row["reason"]) == ("different", "sequence_not_saved")
+
+
+def test_repeated_replies_with_different_endings_are_unknown():
+    varied = [reply("a", *STORY), reply("b", *STORY, finish_reason="length")]
+    for repeats in (varied, varied[::-1]):
+        row = compare([reply("steady", *STORY)], repeats)
+        assert (row["status"], row["reason"], row["sides"]) == ("unknown", "replies_vary", ["current"])
+
+
+@pytest.mark.parametrize("counts", [(1, 2), (2, 1)])
+def test_the_order_of_repeated_replies_does_not_matter(counts):
+    steady, varied = [ends("a", "<eos>")], [ends(f"b{count}", completion_tokens=count) for count in counts]
+    for before, after, side in ((steady, varied, "current"), (varied, steady, "baseline")):
+        row = compare(before, after)
+        assert (row["status"], row["reason"], row["sides"]) == ("unknown", "replies_vary", [side])
 
 
 def test_a_stop_token_id_from_only_one_run_is_unknown():
@@ -167,7 +197,8 @@ def test_token_evidence_does_not_keep_the_reply():
     record = reply("x", reported=entries("<think>", "why", "</think>", "think"), reasoning="why", text="think")
     assert record.answer_tokens.count == 4
     saved = _without_response(record).answer_tokens.model_dump(exclude_none=True)
-    assert set(saved) == {"request_sha256", "identity", "count", "sha256", "text_sha256"}
+    assert set(saved) == {"request_sha256", "identity", "count", "sha256", "sha256_without_stop",
+                          "text_sha256"}
 
 
 def test_ids_without_text_need_a_matching_token_count():
@@ -206,11 +237,14 @@ def test_token_id_field_decides_over_equal_bytes():
     assert compare([numbered("before", 42)], [numbered("after", 42)])["status"] == "identical"
 
 
+STOPS = (b"<|end|>", b"<|eot|>")
+
+
 def simulated_replies():
     """Every (true tokens, whether the stop token was listed, reply) that these server habits produce."""
-    stops = [("<|end|>",), ("<|eot|>",), ("",), ()]
-    thoughts = [(), ("<think>", "two", "</think>"), ("<think>", "4", "</think>"), ("<think>", "two", " two", "</think>")]
-    answers = [(" 4",), ("4",), (" 4", " 2"), ("think",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B")]
+    stops = [*((stop,) for stop in STOPS), ()]
+    thoughts = [(), ("<think>", "two", "</think>"), ("<think>", "4", "</think>")]
+    answers = [(" 4",), (" 4", " 2"), ("think",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B")]
     calls = [(), ("<call>", "weather", "(Rome)"), ("<call>", "weather", "(Oslo)")]
     numbers = {}
 
@@ -219,13 +253,17 @@ def simulated_replies():
 
     for thought, answer, call, stop in itertools.product(thoughts, answers, calls, stops):
         truth = tuple(raw(thought + answer + call + stop))
-        for *habits, ids in itertools.product(*[[True, False]] * 9, ["all", "none", "reply", "stop"]):
-            (show_thought, list_thought, list_markers, list_call, list_stop, merge, strip, count_thought,
-             report_thought) = habits
+        for *habits, ids, stop_as in itertools.product(*[[True, False]] * 8, ["all", "none", "reply", "stop"],
+                                                       ["text", "empty", "unlisted", "uncounted"]):
+            show_thought, list_thought, list_markers, list_call, merge, strip, count_thought, report_thought = habits
+            list_stop = stop_as in {"text", "empty"}
             # A habit that changes nothing here would only repeat a reply.
             if (not thought and not all((show_thought, list_thought, list_markers, count_thought, report_thought))
-                    or not call and not list_call or not stop and not list_stop or merge and b"\xf0\x9f" not in answer
+                    or not call and not list_call or not stop and stop_as != "text" or merge and b"\xf0\x9f" not in answer
                     or ids in {"reply", "stop"} and not (stop and list_stop)):
+                continue
+            # A missing part of a character would look like the stop token. No known server does both.
+            if merge and stop_as == "uncounted":
                 continue
             # Nothing in such a reply shows that reasoning took place.
             if thought and not (show_thought or count_thought or report_thought):
@@ -234,12 +272,13 @@ def simulated_replies():
             listed += [b"\xf0\x9f\x98\x80", b"A" if "A" in answer else b"B"] if merge else raw(answer)
             listed += raw(call) * list_call
             with_id = [ids in {"all", "reply"}] * len(listed) + [ids in {"all", "stop"}] * len(stop) * list_stop
-            listed += raw(stop) * list_stop
+            listed += [piece if stop_as == "text" else b"" for piece in raw(stop)] * list_stop
+            names = [*listed[:len(listed) - len(stop) * list_stop], *raw(stop) * list_stop]
             text = b"".join(raw(answer)).decode()
             record = reply("x", reasoning="".join(thought[1:-1]) if show_thought else "", text=text.strip() if strip else text,
-                           reported=[{"bytes": list(piece), **({"id": numbers.setdefault(piece, len(numbers))} if named else {})}
-                                     for piece, named in zip(listed, with_id, strict=True)],
-                           completion_tokens=len(truth) - (0 if count_thought else len(thought)),
+                           reported=[{"bytes": list(piece), **({"id": numbers.setdefault(name, len(numbers))} if named else {})}
+                                     for piece, name, named in zip(listed, names, with_id, strict=True)],
+                           completion_tokens=len(truth) - (0 if count_thought else len(thought)) - (stop_as == "uncounted"),
                            reasoning_tokens=len(thought) if report_thought else None,
                            finish_reason="tool_calls" if call else "stop" if stop else "length",
                            tool_calls=[{"id": "x", "type": "function", "function": {
@@ -259,24 +298,43 @@ def test_every_definite_result_matches_the_true_tokens():
     for ((first, first_stop, _), before), ((second, second_stop, _), after) in pairs:
         if before[0].answer_tokens.identity != after[0].answer_tokens.identity:
             continue  # Always unknown.
-        # Once retention has removed the replies, the evidence may say less but never something else.
-        for old, new in zip(before, after):
-            row = _compare({"baseline": [old], "current": [new]})
-            results.add(row["status"])
-            if row["status"] == "identical":
-                # A stop token that neither server lists is taken to match, as the docs say.
-                shown = -1 if old.finish_reason == "stop" and not (first_stop or second_stop) else None
-                assert first[:shown] == second[:shown], (first, second)
-            elif row["status"] == "different":
-                assert first != second
-                if row["first_difference"] is not None:
-                    position = row["first_difference"] - 1
-                    assert first[:position] == second[:position], (first, second)
-                    assert first[position:position + 1] != second[position:position + 1], (first, second)
+        # Once retention has removed the replies, only the position may be lost.
+        kept, removed = (_compare({"baseline": [old], "current": [new]}) for old, new in zip(before, after))
+        assert kept["status"] == removed["status"]
+        results.add(kept["status"])
+        if kept["status"] == "identical":
+            # A stop token that neither server lists is taken to match, as the docs say.
+            if not (first_stop or second_stop):
+                first, second = (truth[:-1] if truth[-1] in STOPS else truth for truth in (first, second))
+            assert first == second
+        elif kept["status"] == "different":
+            assert first != second
+            if kept["first_difference"] is not None:
+                position = kept["first_difference"] - 1
+                assert first[:position] == second[:position], (first, second)
+                assert first[position:position + 1] != second[position:position + 1], (first, second)
     assert results == {"identical", "different", "unknown"}
     # The rule must still accept complete lists, or this test would prove nothing.
     truths = {truth for truth, _, _ in simulated_replies()}
     assert {truth for truth, _, _ in definite} == truths
+
+
+def test_no_result_depends_on_the_order_of_replies_or_runs():
+    usable = {}
+    for truth, _, record in simulated_replies():
+        if record.answer_tokens.reason is None and b"two" not in truth and b"(Oslo)" not in truth:
+            evidence = record.answer_tokens.model_dump_json(), record.completion_tokens, record.finish_reason
+            usable.setdefault(truth, {}).setdefault(evidence, record)
+    others = [next(iter(records.values())) for records in usable.values()]
+    for records in usable.values():
+        for one, two in itertools.combinations(records.values(), 2):
+            row, swapped = (_compare({"baseline": [old], "current": [new]}) for old, new in ((one, two), (two, one)))
+            assert {**row, "sides": None} == {**swapped, "sides": None}
+            for other in (one, *others[:6]):
+                # The repeats disagree, so their run cannot be compared, whichever reply comes first.
+                for repeats in ([one, two], [two, one]):
+                    assert _compare({"baseline": [other], "current": repeats})["status"] == "unknown"
+                    assert _compare({"baseline": repeats, "current": [other]})["status"] == "unknown"
 
 
 def tool_reply(name, city, **changes):
@@ -391,6 +449,10 @@ def test_every_reply_count_is_checked(counts):
     steady = [reply("steady", *STORY, completion_tokens=4)]
     for before, after in ((steady, varied), (varied, steady)):
         row = compare(before, after)
+        assert (row["status"], row["reason"]) == ("unknown", "replies_vary")
+    # Each run agrees with itself, but the servers count the same list differently.
+    for before, after in itertools.permutations(varied):
+        row = compare([before], [after])
         assert (row["status"], row["reason"]) == ("unknown", "token_counts_differ")
 
 
@@ -593,8 +655,8 @@ def test_server_without_token_data_is_unknown(monkeypatch, tmp_path, capsys, loc
 @pytest.mark.parametrize("damaged", [
     {"request_sha256": "x"}, {"request_sha256": "x", "reason": "unheard_of"},
     {"request_sha256": "x", "reason": "request_failed", "count": 3},
-    {"request_sha256": "x", "identity": "id", "count": -4, "sha256": "x", "text_sha256": "x"},
-    {"request_sha256": "x", "identity": "id", "count": 2, "sha256": "x", "text_sha256": "x", "sequence": ["1"]},
+    {"request_sha256": "x", "identity": "id", "count": -4, "sha256": "x", "sha256_without_stop": "x", "text_sha256": "x"},
+    {"request_sha256": "x", "identity": "id", "count": 2, "sha256": "x", "sha256_without_stop": "x", "text_sha256": "x", "sequence": ["1"]},
 ])
 def test_damaged_token_evidence_is_a_clear_error(tmp_path, capsys, damaged):
     path = write_report(token_report("before", *STORY), tmp_path / "before")

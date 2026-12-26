@@ -611,9 +611,12 @@ token short, Giraffe takes the missing token to be the stop token. The server do
 not confirm that. The result is therefore unknown when a server hides reasoning,
 leaves out the markers around it, lists a character made of several tokens (such
 as some emoji) as one entry, or does not list the tokens of a tool call. Ollama
-does the second and third, so its reasoning replies are unknown. It is also
-unknown when two replies match but only one run lists the stop token, which can
-happen when the runs use different servers.
+does the second and third, so its reasoning replies are unknown.
+
+Servers also report the stop token in different ways, so it never decides the
+result on its own. When two replies differ only in a last token that may be the
+stop token, the result is unknown. This mostly happens when the runs use different
+servers.
 
 The result is information only. It never changes a check, the baseline verdict or
 the exit code, because a new quantization or build can change tokens on purpose.
