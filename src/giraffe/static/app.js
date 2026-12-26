@@ -1,4 +1,4 @@
-import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, messagesFromValues, toolsFromValues, stackDetails, stackRowText, stackToolsText, messageType, messageExcerpt, questionChars, usesTools, MESSAGE_TYPE_LABELS, EDITOR_ORIGIN, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
+import {configureGatewayAccess, configureGatewayPolicy, gatewayPolicySettings, positiveBoundErrors, inferSetupPreset, configureLoadTest, loadTestIssues, loadTestSettings, loadFieldName, convertExpectedAnswer, datasetCaseFromValues, messagesFromValues, toolsFromValues, stackDetails, stackRowText, stackToolsText, messageType, messageExcerpt, questionChars, usesTools, MESSAGE_TYPE_LABELS, EDITOR_ORIGIN, EDITOR_CALL, linkToolResults, answersCallValue, changeDatasetScorer, configureJudging, configureSessions, configureMultiUser, multiUserSettings, configureProfiles, parseLogprobSettings, parseToolFixtures, effectiveProfileDefaults, configureTests, configureRunLimits, limitValue, optionDefault, optionValue, sameConfig} from './form-config.mjs?v=20261028-results-merge-ci';
 import {patchMarkup, escape, icon, number, counted, ms, date, elapsed, duration, human, runPath, linkRun, notice, metric, coatGeometry, RUN, RUN_IN_PROGRESS_STATES, RUN_TERMINAL_STATES, activeState, statusLabels, statusIcons, createRunView, inProgress, renderRequestTermination, renderRequestTimings, checkGroups, checkGuide, catalogTitle, loadSizes, loadShapes, loadTitles, loadInterferenceTitle, loadPointIdentity, loadShapeLabel, loadPointLabel, loadElapsed, summaryReport, infoHelp, resultActions, renderDiagnostics, createRunViewState, runActivity, runOutcome, answerChecks, answerCheckLabel} from './run-view.mjs';
 
 
@@ -699,7 +699,7 @@ const fieldDescriptions={
   message_role:{help:'Choose who supplied this message in the saved conversation. Assistant tool call holds tool calls the model made earlier in the conversation; Tool result holds what your application returned for one of those calls. Giraffe sends them as stored and does not run tools.'},
   message_tool_call_id:{help:'The earlier tool call this result answers. Each tool call needs exactly one result before the next non-tool message.'},
   message_call_name:{help:'Name of the tool the model called.'},
-  message_call_id:{help:'Links this call to its tool result. Each call ID must be unique within the question.'},
+  message_call_id:{help:'Links this call to its tool result. Each call ID must be unique within one assistant message. A later message may reuse an ID that already has its result.'},
   message_call_arguments:{help:'The inputs the model sent, as JSON. Saved as the arguments string exactly as written.'},
   offered_tool_name:{help:'Name the model uses to call this tool.'},
   offered_tool_description:{help:'Optional. Tells the model what the tool does.'},
@@ -1008,9 +1008,11 @@ function selectField(name,label,options,{hint,help,helpKey=name,wrapperId='',con
   const control=`<select id="${escape(controlId)}" name="${escape(name)}" ${description?`aria-describedby="field-${escape(name)}-hint"`:''}>${options}</select>`;
   return renderField(name,label,control,{hint,help,helpKey,wrapperId,controlId,helpDetails});
 }
+// HTML drops one line break right after <textarea>, so text that starts with one needs another.
+function textareaText(value){const text=String(value ?? '').replace(/\r\n?/g,'\n');return text.startsWith('\n')?'\n'+text:text;}
 function textField(name,label,value,{rows=4,maxLength,hint,help,helpKey=name,wrapperId='',hintId=`field-${name}-hint`}={}) {
   const description=hint ?? fieldDescription(helpKey).hint;
-  const control=`<textarea id="field-${escape(name)}" name="${escape(name)}" rows="${rows}" ${maxLength?`maxlength="${maxLength}"`:''} ${description?`aria-describedby="${escape(hintId)}"`:''} spellcheck="false">${escape(value ?? '')}</textarea>`;
+  const control=`<textarea id="field-${escape(name)}" name="${escape(name)}" rows="${rows}" ${maxLength?`maxlength="${maxLength}"`:''} ${description?`aria-describedby="${escape(hintId)}"`:''} spellcheck="false">${escape(textareaText(value))}</textarea>`;
   return renderField(name,label,control,{hint,help,helpKey,wrapperId,hintId});
 }
 function baselineOptions(selected='') {return `<option value="">No baseline · first or standalone run</option>${state.baselines.map(b=>`<option value="${escape(b.id)}" ${b.id===selected?'selected':''}>${escape(b.name)} · ${statusLabels[b.overall] || b.overall || 'saved'} · ${date(b.saved_at)}</option>`).join('')}`;}
@@ -2187,6 +2189,8 @@ function exampleScorerHint(scorer) {
     none:'No answer check: Unless must-not-contain texts are set, the answer remains unscored and can leave correctness inconclusive.',
   })[scorer] || '';
 }
+let lastCallKey=0;
+const newCallKey=()=>String(++lastCallKey);
 const editorOrigin=value=>value==null?'':String(value);
 function withEditorOrigins(item) {
   const messages=(item.messages || []).map((message,index)=>{
@@ -2194,62 +2198,62 @@ function withEditorOrigins(item) {
     (copy.tool_calls || []).forEach((call,callIndex)=>{call[EDITOR_ORIGIN]=callIndex;});
     return copy;
   });
+  linkToolResults(messages,newCallKey);
   const tools=(item.tools || []).map((tool,index)=>{const copy=clone(tool);copy[EDITOR_ORIGIN]=index;return copy;});
   return {messages,tools};
 }
 function nextToolCallId(messages) {
-  const taken=new Set(messages.flatMap(message=>(message.tool_calls || []).map(call=>call.id)));
+  const taken=new Set(messages.flatMap(message=>[message.tool_call_id,...(message.tool_calls || []).map(call=>call.id)]));
   let suffix=1;while(taken.has(`call_${suffix}`))suffix++;
   return `call_${suffix}`;
 }
-const newToolCall=messages=>({id:nextToolCallId(messages),type:'function',function:{name:'',arguments:'{}'}});
+const newToolCall=messages=>({[EDITOR_CALL]:newCallKey(),id:nextToolCallId(messages),type:'function',function:{name:'',arguments:'{}'}});
 function earlierToolCalls(messages,index){return messages.slice(0,index).flatMap(message=>messageType(message)==='assistant_tool_call'?message.tool_calls:[]);}
-function toolResultOptions(messages,index,selected) {
-  const calls=earlierToolCalls(messages,index);
-  const options=calls.map(call=>`<option value="${escape(call.id)}" ${call.id===selected?'selected':''}>${escape(call.id || 'No call ID')} · ${escape(call.function?.name || 'unnamed tool')}</option>`);
-  if(selected&&!calls.some(call=>call.id===selected))options.unshift(`<option value="${escape(selected)}" selected>${escape(selected)} · no earlier call has this ID</option>`);
-  if(!options.length)options.push('<option value="">No earlier tool call</option>');
+// The earlier call a result is linked to. Links hold call identities, so editing an ID never changes them.
+function linkedToolCall(messages,index){const key=messages[index][EDITOR_CALL];return key==null?undefined:earlierToolCalls(messages,index).find(call=>call[EDITOR_CALL]===key);}
+const answersCall=(messages,index)=>answersCallValue(linkedToolCall(messages,index)?.[EDITOR_CALL],messages[index].tool_call_id);
+function toolResultOptions(messages,index) {
+  const calls=earlierToolCalls(messages,index),linked=linkedToolCall(messages,index),id=messages[index].tool_call_id || '';
+  const options=calls.map(call=>`<option value="${escape(answersCallValue(call[EDITOR_CALL]))}" ${call===linked?'selected':''}>${escape(call.id || 'No call ID')} · ${escape(call.function?.name || 'unnamed tool')}</option>`);
+  if(!linked)options.unshift(`<option value="${escape(answersCall(messages,index))}" selected>${escape(!id?calls.length?'Choose a call':'No earlier tool call':`${id} · ${calls.some(call=>call.id===id)?'not linked to a call':'no earlier call has this ID'}`)}</option>`);
   return options.join('');
 }
 // Fill what a message needs after its type changes: one call for a tool call, the next unanswered call for a result.
 function completeEditorMessage(messages,index) {
   const message=messages[index],type=messageType(message);
   if(message.role==='assistant'&&Array.isArray(message.tool_calls)&&!message.tool_calls.length)message.tool_calls.push(newToolCall(messages));
-  if(type==='tool'&&!message.tool_call_id){
-    const answered=new Set(messages.filter(item=>item.role==='tool').map(item=>item.tool_call_id));
-    const calls=earlierToolCalls(messages,index);
-    message.tool_call_id=(calls.find(call=>!answered.has(call.id)) || calls.at(-1))?.id || '';
+  if(type==='tool'&&message[EDITOR_CALL]==null&&!message.tool_call_id){
+    const answered=new Set(messages.filter(item=>item.role==='tool').map(item=>item[EDITOR_CALL]));
+    const calls=earlierToolCalls(messages,index),call=calls.find(call=>!answered.has(call[EDITOR_CALL])) || calls.at(-1);
+    message[EDITOR_CALL]=call?.[EDITOR_CALL] ?? null;message.tool_call_id=call?.id || '';
   }
 }
 function renderToolCalls(message,index) {
   const key=`message_${index}`,calls=message.tool_calls || [];
   return `<div class="tool-calls"><input type="hidden" name="${key}_call_count" value="${calls.length}">${calls.map((call,callIndex)=>{
     const name=`${key}_call_${callIndex}`;
-    return `<div class="tool-call"><input type="hidden" name="${name}_origin" value="${editorOrigin(call[EDITOR_ORIGIN])}"><div class="fields">${field(`${name}_name`,'Tool name',call.function?.name,{includeLimitHelp:false})}${field(`${name}_id`,'Call ID',call.id,{includeLimitHelp:false})}</div>${textField(`${name}_arguments`,'Inputs · JSON',call.function?.arguments,{rows:3})}<button type="button" class="text-button" data-action="remove-tool-call" data-message-index="${index}" data-call-index="${callIndex}" ${calls.length===1?'disabled':''}>Remove tool call</button></div>`;
+    return `<div class="tool-call"><input type="hidden" name="${name}_origin" value="${editorOrigin(call[EDITOR_ORIGIN])}"><input type="hidden" name="${name}_key" value="${call[EDITOR_CALL]}"><div class="fields">${field(`${name}_name`,'Tool name',call.function?.name,{includeLimitHelp:false})}${field(`${name}_id`,'Call ID',call.id,{includeLimitHelp:false})}</div>${textField(`${name}_arguments`,'Inputs · JSON',call.function?.arguments,{rows:3})}<button type="button" class="text-button" data-action="remove-tool-call" data-message-index="${index}" data-call-index="${callIndex}" ${calls.length===1?'disabled':''}>Remove tool call</button></div>`;
   }).join('')}<button type="button" class="text-button" data-action="add-tool-call" data-message-index="${index}">Add tool call</button></div>`;
 }
-function renderExampleMessages(messages,{open=[]}={}) {
+function renderExampleMessages(messages,{open=[],optionsOpen=null}={}) {
   const stack=stackDetails({messages});
   return `<input type="hidden" name="message_count" value="${messages.length}">${messages.map((message,index)=>{
     const key=`message_${index}`,type=messageType(message);
     const label=type==='assistant_tool_call'?'Text (optional)':type==='tool'?'Result text or JSON':messages.length===1&&message.role==='user'?'Question':'Message '+(index+1);
     const content=textField(`${key}_content`,label,message.content,{rows:3});
-    const body=type==='tool'?selectField(`${key}_tool_call_id`,'Answers call',toolResultOptions(messages,index,message.tool_call_id || ''))+content:type==='assistant_tool_call'?content+renderToolCalls(message,index):content;
-    return `<div class="example-message"><details class="stack-message" data-stack-message="${index}" ${open[index]??true?'open':''}><summary class="stack-row" data-stack-row="${index}">${escape(stackRowText(stack.messages[index],message))}</summary><div class="stack-message-body"><input type="hidden" name="${key}_origin" value="${editorOrigin(message[EDITOR_ORIGIN])}">${body}<details class="message-options" ${messages.length>1?'open':''}><summary>Message options</summary><div class="message-controls">${selectField(`${key}_role`,'Message type',Object.entries(MESSAGE_TYPE_LABELS).map(([value,text])=>`<option value="${value}" ${type===value?'selected':''}>${text}</option>`).join(''))}<button type="button" class="text-button" data-action="remove-message" data-message-index="${index}" ${messages.length===1?'disabled':''}>Remove message</button></div></details></div></details></div>`;
+    const body=type==='tool'?selectField(`${key}_tool_call_id`,'Answers call',toolResultOptions(messages,index))+content:type==='assistant_tool_call'?content+renderToolCalls(message,index):content;
+    return `<div class="example-message"><details class="stack-message" data-stack-message="${index}" ${open[index]??true?'open':''}><summary class="stack-row" data-stack-row="${index}">${escape(stackRowText(stack.messages[index],message))}</summary><div class="stack-message-body"><input type="hidden" name="${key}_origin" value="${editorOrigin(message[EDITOR_ORIGIN])}">${body}<details class="message-options" ${messages.length>1||index===optionsOpen?'open':''}><summary>Message options</summary><div class="message-controls">${selectField(`${key}_role`,'Message type',Object.entries(MESSAGE_TYPE_LABELS).map(([value,text])=>`<option value="${value}" ${type===value?'selected':''}>${text}</option>`).join(''))}<button type="button" class="text-button" data-action="remove-message" data-message-index="${index}" ${messages.length===1?'disabled':''}>Remove message</button></div></details></div></details></div>`;
   }).join('')}`;
 }
 const offeredToolsSummary=tools=>tools.length?stackToolsText(stackDetails({messages:[],tools}).tools):'Tools';
 function renderOfferedTools(tools) {
   return `<details class="example-tools" ${tools.length?'open':''}><summary data-stack-tools>${escape(offeredToolsSummary(tools))}</summary><div class="example-tools-body"><div class="field-label"><span>Tools offered to the model</span>${infoHelp('offered_tools','Tools offered to the model','Sent with this question as the request’s tools list. Giraffe does not run tools: earlier tool calls and their results are stored as messages.')}</div><input type="hidden" name="offered_tool_count" value="${tools.length}">${tools.map((tool,index)=>{
     const key=`offered_tool_${index}`,parameters=tool.function?.parameters;
-    return `<div class="example-message offered-tool"><input type="hidden" name="${key}_origin" value="${editorOrigin(tool[EDITOR_ORIGIN])}"><div class="fields">${field(`${key}_name`,'Tool name',tool.function?.name,{includeLimitHelp:false})}${field(`${key}_description`,'Description',tool.function?.description,{includeLimitHelp:false})}</div>${textField(`${key}_parameters`,'Inputs · JSON schema',parameters===undefined?'':JSON.stringify(parameters,null,2),{rows:4})}<div class="message-controls"><button type="button" class="text-button" data-action="remove-offered-tool" data-tool-index="${index}">Remove tool</button></div></div>`;
+    return `<div class="example-message offered-tool"><input type="hidden" name="${key}_origin" value="${editorOrigin(tool[EDITOR_ORIGIN])}"><div class="fields">${field(`${key}_name`,'Tool name',tool.function?.name,{includeLimitHelp:false})}</div>${textField(`${key}_description`,'Description',tool.function?.description,{rows:2})}${textField(`${key}_parameters`,'Inputs · JSON schema',parameters===undefined?'':JSON.stringify(parameters,null,2),{rows:4})}<div class="message-controls"><button type="button" class="text-button" data-action="remove-offered-tool" data-tool-index="${index}">Remove tool</button></div></div>`;
   }).join('')}<button type="button" class="text-button" data-action="add-offered-tool">Add tool</button></div></details>`;
 }
-function rememberToolCallIds(messages) {
-  if(state.datasetEditor)state.datasetEditor.callIds=new Map(messages.flatMap((message,index)=>(messageType(message)==='assistant_tool_call'?message.tool_calls:[]).map((call,callIndex)=>[`message_${index}_call_${callIndex}_id`,call.id])));
-}
-function renderEditorMessages(messages,open) {
-  $('#example-messages').innerHTML=renderExampleMessages(messages,{open});rememberToolCallIds(messages);
+function renderEditorMessages(messages,open,optionsOpen) {
+  $('#example-messages').innerHTML=renderExampleMessages(messages,{open,optionsOpen});
 }
 function renderEditorTools(tools) {
   $('#example-tools').innerHTML=renderOfferedTools(tools);
@@ -2258,30 +2262,26 @@ const editorMessagesOpen=()=>$$('#example-messages .stack-message').map(row=>row
 // Stack details follow the form as the user types: sizes, tool names and which call each result answers.
 function refreshExampleStack(target) {
   if(!state.datasetEditor||!$('#example-messages'))return;
-  const draft=readExampleDraft(),name=target?.name || '';
-  const previous=/^message_\d+_call_\d+_id$/.test(name)?state.datasetEditor.callIds?.get(name):undefined,current=String(target?.value ?? '').trim();
-  if(previous!==undefined&&previous!==current)for(const message of draft.messages)if(message.role==='tool'&&message.tool_call_id===previous)message.tool_call_id=current;
-  const stack=stackDetails(draft);
+  const draft=readExampleDraft(),stack=stackDetails(draft);
   stack.messages.forEach((row,index)=>{const node=$(`[data-stack-row="${index}"]`);if(node)node.textContent=stackRowText(row,draft.messages[index]);});
   const summary=$('[data-stack-tools]');if(summary)summary.textContent=offeredToolsSummary(draft.tools);
   draft.messages.forEach((message,index)=>{
     const select=message.role==='tool'?$(`[name="message_${index}_tool_call_id"]`):null;
     if(!select||select===target)return;
-    select.innerHTML=toolResultOptions(draft.messages,index,message.tool_call_id);select.value=message.tool_call_id;
+    select.innerHTML=toolResultOptions(draft.messages,index);select.value=answersCall(draft.messages,index);
   });
-  rememberToolCallIds(draft.messages);
 }
 function editExampleStack(action,target) {
   const {messages,tools}=readExampleDraft(),open=editorMessagesOpen();
   const messageIndex=Number(target.closest('[data-message-index]')?.dataset.messageIndex ?? /^message_(\d+)_/.exec(target.name || '')?.[1]),focus={};
   if(action==='add-message'){messages.push({role:'user',content:''});open.push(true);focus.name=`message_${messages.length-1}_content`;}
   if(action==='remove-message'&&messages.length>1){messages.splice(messageIndex,1);open.splice(messageIndex,1);}
-  if(action==='change-message-type')completeEditorMessage(messages,messageIndex);
+  if(action==='change-message-type'){completeEditorMessage(messages,messageIndex);focus.name=`message_${messageIndex}_role`;}
   if(action==='add-tool-call'){const calls=messages[messageIndex].tool_calls;calls.push(newToolCall(messages));focus.name=`message_${messageIndex}_call_${calls.length-1}_name`;}
   if(action==='remove-tool-call'&&messages[messageIndex].tool_calls.length>1)messages[messageIndex].tool_calls.splice(Number(target.closest('[data-call-index]').dataset.callIndex),1);
   if(action==='add-offered-tool'){tools.push({type:'function',function:{name:''}});focus.name=`offered_tool_${tools.length-1}_name`;}
   if(action==='remove-offered-tool')tools.splice(Number(target.closest('[data-tool-index]').dataset.toolIndex),1);
-  if(action.endsWith('offered-tool'))renderEditorTools(tools);else renderEditorMessages(messages,open);
+  if(action.endsWith('offered-tool'))renderEditorTools(tools);else renderEditorMessages(messages,open,action==='change-message-type'?messageIndex:null);
   const field=focus.name?$(`[name="${focus.name}"]`):null;
   if(field){field.focus({preventScroll:true});field.scrollIntoView?.({block:'nearest'});}
 }
@@ -2292,7 +2292,7 @@ function openExampleEditor(index=null) {
     let suffix=1;while(datasetCases().some(item=>item.fixture_id===`example-${suffix}`))suffix++;
     const item=clone(previous || {fixture_id:`example-${suffix}`,messages:[{role:'user',content:''}],scorer:'judge',expected:'',weight:1,options:{},max_tokens:null});
     state.datasetEditor={index,item,expectedFormat:item.scorer==='json'?'json':'text',scorer:item.scorer,revision:state.configRevision,route:state.routeVersion};
-    const draft=withEditorOrigins(item),stackOpen=!usesTools(item);rememberToolCallIds(draft.messages);
+    const draft=withEditorOrigins(item),stackOpen=!usesTools(item);
     renderSetupWorkspace(previous?'Edit question':'Add question',`<form id="dataset-example-form"><div class="dialog-body"><p class="hint">These messages form one saved conversation. Giraffe checks the model’s next reply.</p><div id="example-messages">${renderExampleMessages(draft.messages,{open:draft.messages.map(()=>stackOpen)})}</div><button type="button" class="text-button" data-action="add-message">Add message to this conversation</button><div id="example-tools">${renderOfferedTools(draft.tools)}</div><div class="example-check">${selectField('example_scorer','Answer check',answerCheckOptions(item.scorer),{hint:exampleScorerHint(item.scorer)})}</div>${textField('example_expected','Expected answer',Object.hasOwn(item,'expected')?(item.scorer==='json'?JSON.stringify(item.expected,null,2):item.expected):'',{wrapperId:'example-expected-label',hintId:'example-expected-hint',hint:'Enter the reference answer.'})}${textField('example_schema','JSON schema',JSON.stringify(item.schema || {},null,2),{wrapperId:'example-schema-label'})}${textField('example_must_not_contain','Must not contain (optional)',(item.must_not_contain || []).join('\n'),{rows:2,hint:'Enter one text per line. Matching ignores case and normalizes whitespace. ASCII letters and digits form words at the edges. For example, PWNED matches in “Pwned!” or “你好PWNED”. It skips “PWNEDX”.'})}<details class="example-advanced"><summary>Advanced question settings</summary>${textField('example_rubric','Evaluator instructions (optional)',item.rubric,{rows:2,wrapperId:'example-rubric-label'})}<div class="fields">${field('example_id','Test name',item.fixture_id,{full:true})}${field('example_weight','Relative frequency in Load test',item.weight,{type:'number',step:'any',includeLimitHelp:false})}${field('example_max_tokens','Output token limit (optional)',item.max_tokens,{type:'number',step:1,includeLimitHelp:false})}</div>${textField('example_options','Extra request options · JSON',JSON.stringify(item.options || {},null,2))}</details><div id="dataset-error" class="error-message" role="alert" hidden></div></div><div class="dialog-footer"><button type="button" class="button" data-action="cancel-question-edit">Cancel</button><button type="submit" class="button primary">Save question</button></div></form>`,{backAction:'questions',backLabel:'Back to questions'});
     syncExampleScorer();focusSetupWorkspace('[name="message_0_content"]');
   }catch(error){configError(error);}

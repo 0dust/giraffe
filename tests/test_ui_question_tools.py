@@ -37,6 +37,19 @@ PLAIN_QUESTION = {"fixture_id": "plain", "messages": [{"role": "user", "content"
                   "scorer": "exact", "expected": "Paris", "weight": 1}
 
 
+def tool_editor(body, config):
+    """Run `body` in the question editor harness, with helpers to read which call a result answers."""
+    return navigation_browser(r"""
+const editor=()=>document.querySelector('#dataset-example-form');
+const answers=(form,index)=>{const select=form.elements[`message_${index}_tool_call_id`];return select.querySelectorAll('option').find(option=>option.getAttribute('value')===select.value)?.textContent;};
+const openQuestion=async id=>{renderNew();await click('manage-questions');
+ await listeners.click({target:document.querySelectorAll('[data-action="edit-example"]').find(node=>datasetCases()[Number(node.dataset.caseIndex)].fixture_id===id),preventDefault(){}});return editor();};
+const press=(action,index)=>listeners.click({target:document.querySelectorAll(`[data-action="${action}"]`).find(node=>node.dataset.messageIndex===String(index)),preventDefault(){}});
+const save=async()=>{await submit(editor());await until(()=>state.setupWorkspace?.view==='questions');};
+const pick=(index,label)=>{const select=editor().elements[`message_${index}_tool_call_id`];change(select,select.querySelectorAll('option').find(option=>option.textContent===label).getAttribute('value'));};
+""" + body, config)
+
+
 def compact_len(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")))
 
@@ -97,7 +110,7 @@ def test_stack_details_match_the_cli_formula_and_python_helper():
 
 
 def test_editor_shows_stack_rows_and_saves_a_tool_question_unchanged():
-    result = navigation_browser(r"""
+    result = tool_editor(r"""
 renderNew();await click('manage-questions');
 const row=document.querySelector('.question-table tbody tr');
 assert.match(row.textContent,/5 messages · uses tools/);
@@ -108,7 +121,7 @@ const rows=form.querySelectorAll('.stack-row').map(node=>node.textContent);
 const tools=form.querySelector('[data-stack-tools]').textContent;
 const closed=form.querySelectorAll('.stack-message').every(node=>!node.open);
 assert.equal(form.elements.message_2_call_0_arguments.value,ARGS);
-assert.equal(form.elements.message_3_tool_call_id.value,'call_1');
+assert.equal(answers(form,3),'call_1 · get_order');
 const before=JSON.stringify(state.config.request_pack.cases[0]);
 await submit(form);await until(()=>state.setupWorkspace?.view==='questions');
 const sent=requests.at(-1).body.request_pack.cases[0];
@@ -135,7 +148,7 @@ console.log(JSON.stringify({rows,tools,closed,before,after:JSON.stringify(state.
 
 
 def test_editor_builds_tool_call_result_and_tools_and_sizes_follow_typing():
-    result = navigation_browser(r"""
+    result = tool_editor(r"""
 renderNew();await click('manage-questions');
 const edit=document.querySelectorAll('[data-action="edit-example"]').find(node=>datasetCases()[Number(node.dataset.caseIndex)].fixture_id==='plain');
 await listeners.click({target:edit,preventDefault(){}});
@@ -150,11 +163,10 @@ assert.equal(form.elements.message_1_call_0_id.value,'call_1');
 type(form.elements.message_1_call_0_name,'track');type(form.elements.message_1_call_0_arguments,'{"id": 7}');
 await click('add-message');form=document.querySelector('#dataset-example-form');
 change(form.elements.message_2_role,'tool');form=document.querySelector('#dataset-example-form');
-const picker=form.elements.message_2_tool_call_id;
-assert.equal(picker.value,'call_1');assert.match(picker.textContent,/call_1 · track/);
+assert.equal(answers(form,2),'call_1 · track');
 type(form.elements.message_2_content,'shipped');
 type(form.elements.message_1_call_0_id,'call_x');
-assert.equal(form.elements.message_2_tool_call_id.value,'call_x','Renaming a call keeps its result linked');
+assert.equal(answers(form,2),'call_x · track','Renaming a call keeps its result linked');
 await click('add-message');form=document.querySelector('#dataset-example-form');type(form.elements.message_3_content,'Thanks');
 await click('add-offered-tool');form=document.querySelector('#dataset-example-form');
 type(form.elements.offered_tool_0_name,'track');type(form.elements.offered_tool_0_parameters,'{"type":"object"}');
@@ -309,9 +321,224 @@ const previous={fixture_id:'a',scorer:'none',messages:[{role:'developer',content
 const values=new Map(Object.entries({message_count:'3',message_0_origin:'0',message_0_role:'developer',message_0_content:'Be brief.',
   message_1_origin:'1',message_1_role:'assistant_tool_call',message_1_content:'',message_1_call_count:'1',message_1_call_0_origin:'0',
   message_1_call_0_id:'c',message_1_call_0_name:'n',message_1_call_0_arguments:'',
-  message_2_origin:'2',message_2_role:'tool',message_2_content:'r',message_2_tool_call_id:'c'}));
+  message_2_origin:'2',message_2_role:'tool',message_2_content:'r',message_2_tool_call_id:'id:c'}));
 assert.deepEqual(messagesFromValues(previous,values),previous.messages);
 assert.equal(MESSAGE_TYPE_LABELS.developer,'Developer');
 values.set('message_1_call_0_arguments',' ');
 assert.throws(()=>messagesFromValues(previous,values),/must be valid JSON/);
 """)
+
+
+def tool_call(call_id, name, arguments="{}"):
+    return {"id": call_id, "type": "function", "function": {"name": name, "arguments": arguments}}
+
+
+def call_message(*calls, **fields):
+    return {"role": "assistant", **fields, "tool_calls": list(calls)}
+
+
+def tool_result(call_id, content):
+    return {"role": "tool", "tool_call_id": call_id, "content": content}
+
+
+def question(fixture_id, messages, **fields):
+    return {"fixture_id": fixture_id, "messages": messages, "scorer": "none", **fields}
+
+
+def questions_config(*cases):
+    return RunConfig(targets=[{"name": "local", "url": "http://localhost/v1", "model": "test"}],
+                     checks=["correctness"], request_source="request_pack",
+                     request_pack={"version": 1, "cases": list(cases)},
+                     judging={"judges": [{"name": "judge", "url": "http://localhost/v1", "model": "judge"}]})
+
+
+USER = {"role": "user", "content": "Go"}
+UNUSUAL = question(
+    "unusual",
+    [
+        {"role": "system", "content": "\nRules:\r\n- be brief\r\n", "name": "policy"},
+        {"role": "developer", "content": "\n\ntwo leading newlines"},
+        {"role": "user", "content": "\r\nWhere is A1?\rNow", "name": "ada"},
+        call_message(tool_call(" call 1 ", " spaced name ", '\n{\r\n  "a": 1.0,  "b": "é📦"}'), tool_call("call_2", "empty", ""),
+                     content="\nLooking.\r\n", name="agent"),
+        {**tool_result(" call 1 ", "\nleading\r\ncrlf"), "name": "get_order"},
+        tool_result("call_2", ""),
+        call_message(tool_call("call_2", "again")),
+        tool_result("call_2", "\n"),
+        call_message(tool_call("call_2", "blank"), content=""),
+        tool_result("call_2", "r"),
+        {"role": "assistant", "content": "\r\nDone.\r\n", "name": "agent"},
+        {"role": "user", "content": " Thanks "},
+    ],
+    tools=[{"type": "function", "function": {
+        "name": "get_order", "strict": True, "description": "\nLook up an order.\r\n\r\nArgs:\n  a: the id",
+        "parameters": {"type": "object", "properties": {"q": {"type": "string", "description": "one\r\ntwo"}}}}},
+        {"type": "function", "function": {"name": "blank", "description": ""}},
+        {"type": "function", "function": {"name": "bare", "strict": False}}],
+    scorer="judge", expected="\nyes\r\nor no", rubric=" be\r\nfair ", must_not_contain=[" PWNED "], options={"temperature": 0},
+)
+
+
+@pytest.mark.parametrize("case", [UNUSUAL, question("null expected", [USER], expected=None),
+                                  question(" spaced id ", [USER], scorer="json", schema={"type": "object"}, expected={"a": "\r\n"})],
+                         ids=["unusual text", "null expected", "json"])
+def test_opening_and_saving_a_question_changes_nothing(case):
+    from giraffe.models import RequestPackCase
+
+    config = questions_config(case)
+    before = config.model_dump(mode="json")["request_pack"]["cases"][0]
+    saved = tool_editor("""
+const id=datasetCases()[0].fixture_id;await openQuestion(id);await save();
+console.log(JSON.stringify(state.config.request_pack.cases[0]));
+""", config)
+    assert saved["messages"] == before["messages"] and saved.get("tools") == before.get("tools")
+    assert RequestPackCase.model_validate(saved).model_dump(mode="json") == before
+
+
+@pytest.mark.parametrize("field, value, path", [
+    ("message_0_content", "New rules", ("messages", 0, "content")),
+    ("message_4_content", "new result", ("messages", 4, "content")),
+    ("message_3_call_0_name", "renamed", ("messages", 3, "tool_calls", 0, "function", "name")),
+    ("message_3_call_0_arguments", '{"a":\n2}', ("messages", 3, "tool_calls", 0, "function", "arguments")),
+    ("offered_tool_0_description", "First\nsecond", ("tools", 0, "function", "description")),
+    ("offered_tool_0_name", "get_orders", ("tools", 0, "function", "name")),
+])
+def test_editing_one_field_changes_only_that_field(field, value, path):
+    config = questions_config(UNUSUAL)
+    expected = config.model_dump(mode="json")["request_pack"]["cases"][0]
+    # A structural edit redraws the form; unedited text must survive that too.
+    saved = tool_editor(f"const name={json.dumps(field)},value={json.dumps(value)};" + """
+await openQuestion('unusual');type(editor().elements[name],value);
+await click('add-message');await press('remove-message',12);await save();
+console.log(JSON.stringify(state.config.request_pack.cases[0]));
+""", config)
+    owner = expected
+    for key in path[:-1]:
+        owner = owner[key]
+    owner[path[-1]] = value
+    assert (saved["messages"], saved["tools"]) == (expected["messages"], expected["tools"])
+
+
+def test_deleting_a_leading_line_break_is_an_edit_and_a_type_change_drops_hidden_fields():
+    saved = tool_editor("""
+const form=await openQuestion('unusual');
+assert.equal(form.elements.message_1_content.value,'\\n\\ntwo leading newlines');
+type(form.elements.message_1_content,'\\ntwo leading newlines');
+type(form.elements.message_4_content,'leading\\ncrlf');
+change(form.elements.message_2_role,'system');await save();
+console.log(JSON.stringify(state.config.request_pack.cases[0].messages));
+""", questions_config(UNUSUAL))
+    assert saved[1] == {"role": "developer", "content": "\ntwo leading newlines"}
+    assert saved[2] == {"role": "system", "content": "\r\nWhere is A1?\rNow"}
+    assert (saved[0]["name"], saved[4]["name"], saved[4]["content"]) == ("policy", "get_order", "leading\ncrlf")
+
+
+TWO_CALLS = question("two", [USER, call_message(tool_call("call_1", "first"), tool_call("call_2", "second"), content=None),
+                             tool_result("call_1", "r1"), tool_result("call_2", "r2"), USER])
+REUSED = question("reused", [USER, call_message(tool_call("call_0", "first")), tool_result("call_0", "r1"),
+                             call_message(tool_call("call_0", "second")), tool_result("call_0", "r2"), USER])
+
+
+def test_renaming_a_call_through_another_calls_id_moves_only_its_own_result():
+    saved = tool_editor("""
+const form=await openQuestion('two'),id=form.elements.message_1_call_0_id;
+type(id,'call_2');
+assert.deepEqual([answers(form,2),answers(form,3)],['call_2 · first','call_2 · second'],'Both calls share an ID for a moment');
+type(id,'call_');type(id,'');type(id,'call_12');
+assert.deepEqual([answers(form,2),answers(form,3)],['call_12 · first','call_2 · second']);
+await save();console.log(JSON.stringify(state.config.request_pack.cases[0].messages));
+""", questions_config(TWO_CALLS))
+    assert [call["id"] for call in saved[1]["tool_calls"]] == ["call_12", "call_2"]
+    assert [saved[2]["tool_call_id"], saved[3]["tool_call_id"]] == ["call_12", "call_2"]
+
+
+@pytest.mark.parametrize("renamed, expected", [(1, ["x", "call_0"]), (3, ["call_0", "x"])])
+def test_ids_reused_across_turns_link_by_position(renamed, expected):
+    saved = tool_editor(f"const renamed={renamed};" + """
+const form=await openQuestion('reused');
+assert.deepEqual([answers(form,2),answers(form,4)],['call_0 · first','call_0 · second']);
+type(form.elements['message_'+renamed+'_call_0_id'],'x');
+await save();console.log(JSON.stringify(state.config.request_pack.cases[0].messages));
+""", questions_config(REUSED))
+    assert [saved[2]["tool_call_id"], saved[4]["tool_call_id"]] == expected
+
+
+def test_links_survive_structural_edits_made_while_ids_collide():
+    saved = tool_editor("""
+await openQuestion('two');
+const links=(...at)=>at.map(index=>answers(editor(),index));
+type(editor().elements.message_1_call_0_id,'call_2');
+await click('add-message');
+assert.deepEqual(links(2,3),['call_2 · first','call_2 · second'],'add message');
+type(editor().elements.message_5_content,'More');
+change(editor().elements.message_5_role,'developer');
+assert.deepEqual(links(2,3),['call_2 · first','call_2 · second'],'type change');
+await press('remove-message',0);
+assert.deepEqual(links(1,2),['call_2 · first','call_2 · second'],'remove message');
+await press('add-tool-call',0);
+type(editor().elements.message_0_call_2_name,'third');
+type(editor().elements.message_0_call_0_id,'a');type(editor().elements.message_0_call_1_id,'b');
+assert.deepEqual(links(1,2),['a · first','b · second'],'further renames');
+await listeners.click({target:document.querySelector('[data-action="remove-tool-call"][data-call-index="2"]'),preventDefault(){}});
+await save();console.log(JSON.stringify(state.config.request_pack.cases[0].messages));
+""", questions_config(TWO_CALLS))
+    assert [call["id"] for call in saved[0]["tool_calls"]] == ["a", "b"]
+    assert [saved[1]["tool_call_id"], saved[2]["tool_call_id"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize("remove", ["remove-tool-call", "remove-message", "change-type"])
+def test_removing_a_linked_call_clears_the_link_and_keeps_the_id_text(remove):
+    result = tool_editor(f"const remove={json.dumps(remove)};" + """
+await openQuestion('two');
+type(editor().elements.message_1_call_0_id,'gone');
+if(remove==='change-type'){change(editor().elements.message_1_role,'assistant');type(editor().elements.message_1_content,'Text');}
+else if(remove==='remove-tool-call')await press(remove,1);
+else await press(remove,1);
+const at=remove==='remove-message'?1:2;
+assert.equal(answers(editor(),at),'gone · no earlier call has this ID');
+if(remove==='remove-tool-call'){
+ assert.equal(answers(editor(),3),'call_2 · second');
+ type(editor().elements.message_1_call_0_id,'gone');
+ assert.equal(answers(editor(),2),'gone · not linked to a call','Typing an ID never links a result');
+ type(editor().elements.message_1_call_0_id,'other');
+ assert.equal(answers(editor(),2),'gone · no earlier call has this ID');
+ pick(2,'other · second');type(editor().elements.message_1_call_0_id,'last');
+ assert.equal(answers(editor(),2),'last · second','A choice links the result');
+}
+await submit(editor());console.log(JSON.stringify(requests.at(-1).body.request_pack.cases[0].messages));
+""", questions_config(TWO_CALLS))
+    ids = [message["tool_call_id"] for message in result if message["role"] == "tool"]
+    assert ids == {"remove-tool-call": ["last", "last"]}.get(remove, ["gone", "call_2"])
+
+
+def test_a_new_result_links_to_the_first_unanswered_call_when_ids_repeat():
+    saved = tool_editor("""
+await openQuestion('reused');
+change(editor().elements.message_4_role,'user');change(editor().elements.message_4_role,'tool');
+assert.equal(answers(editor(),4),'call_0 · second');
+type(editor().elements.message_3_call_0_id,'z');await save();
+console.log(JSON.stringify(state.config.request_pack.cases[0].messages));
+""", questions_config(REUSED))
+    assert [saved[2]["tool_call_id"], saved[4]["tool_call_id"]] == ["call_0", "z"]
+
+
+def test_changing_the_message_type_keeps_focus_and_message_options_open():
+    tool_editor("""
+const form=await openQuestion('plain'),options=form.querySelector('.message-options');
+assert(!options.open);options.open=true;
+for(const type of ['assistant_tool_call','system','user']){
+ const select=editor().elements.message_0_role;select.focus({preventScroll:true});change(select,type);
+ assert.notEqual(editor().elements.message_0_role,select,'The form was redrawn');
+ assert.equal(document.activeElement,editor().elements.message_0_role);
+ assert(document.activeElement.closest('.message-options').open);assert(document.activeElement.closest('.stack-message').open);
+}
+""", tool_config())
+
+
+def test_call_id_help_states_the_rule_that_saving_applies():
+    tool_editor("""
+const form=await openQuestion('refund');
+assert.match(form.outerHTML,/Each call ID must be unique within one assistant message\\./);
+assert.doesNotMatch(form.outerHTML,/unique within the question/);
+assert.equal(form.elements.offered_tool_0_description.tagName,'TEXTAREA');
+""", tool_config())

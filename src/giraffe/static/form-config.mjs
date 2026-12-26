@@ -492,6 +492,8 @@ export function configureSessions(source, values, defaults, {allowInvalid=false}
 // giraffe.question_stack (Python): code points of content plus compact JSON of tool calls.
 export const MESSAGE_TYPE_LABELS = {system:'System', developer:'Developer', user:'User', assistant:'Assistant', assistant_tool_call:'Assistant tool call', tool:'Tool result'};
 export const EDITOR_ORIGIN = Symbol('editor origin');
+// Identity of a tool call while its question is open: a call's own, or that of the call a result answers.
+export const EDITOR_CALL = Symbol('editor call');
 const STACK_OPENING = 60;
 const codePoints = value => Array.from(value).length;
 export function messageType(message) {
@@ -557,40 +559,72 @@ export function messageExcerpt(message) {
 
 const fieldValue = (values, name) => { const value = values.get(name); return value == null ? '' : String(value); };
 const originIndex = (values, name) => { const value = values.get(name); return value == null || value === '' ? null : Number(value); };
-// Browsers normalize textarea line breaks and drop one leading newline; both still count as unchanged.
-const sameText = (raw, original) => typeof original === 'string' && [original, original.replace(/\r\n?/g, '\n')].some(text => raw === text || raw === text.replace(/^\n/, ''));
+const lineFeeds = text => text.replace(/\r\n?/g, '\n');
+// Browsers change every textarea line break to a line feed, and remove line breaks from one-line
+// inputs. Text that differs only that way is unedited, so it keeps its stored string.
+const storedText = (raw, original) => typeof original === 'string' && lineFeeds(raw) === lineFeeds(original) ? original : raw;
+const storedLine = (raw, original) => typeof original === 'string' && raw === original.replace(/[\r\n]/g, '') ? original : raw.trim();
+
+// Link each tool result to the call it answers. A later turn may reuse an answered ID, so the
+// latest earlier call with that ID is the one giraffe.models.validate_stack pairs it with.
+// Runs once, on the messages as loaded.
+export function linkToolResults(messages, newCallKey) {
+  const latest = new Map();
+  for (const message of messages) {
+    for (const call of message.tool_calls || []) {
+      call[EDITOR_CALL] = newCallKey();
+      latest.set(call.id, call[EDITOR_CALL]);
+    }
+    if (message.role === 'tool') message[EDITOR_CALL] = latest.get(message.tool_call_id) ?? null;
+  }
+}
+// A result's "Answers call" value: `call:<identity>` when linked, else `id:<the ID it keeps>`.
+export const answersCallValue = (key, id) => key == null ? `id:${id ?? ''}` : `call:${key}`;
+// Call IDs by identity, including calls of a message whose type just changed: a result keeps the ID text of a removed call.
+function editorCallIds(sources, values) {
+  const ids = new Map();
+  for (let index = 0; index < Number(values.get('message_count')); index++) {
+    const origin = sources[originIndex(values, `message_${index}_origin`) ?? -1];
+    for (let call = 0; call < Number(values.get(`message_${index}_call_count`) || 0); call++) {
+      const name = `message_${index}_call_${call}`, source = origin?.tool_calls?.[originIndex(values, `${name}_origin`) ?? -1];
+      if (values.get(`${name}_key`) != null) ids.set(String(values.get(`${name}_key`)), storedLine(fieldValue(values, `${name}_id`), source?.id));
+    }
+  }
+  return ids;
+}
 
 // Rebuild saved messages from the question editor. `previous` is the question as loaded;
-// unchanged tool-call inputs keep their original arguments string byte for byte.
+// unedited text keeps its stored string, and fields the form does not show stay while the type is unchanged.
 export function messagesFromValues(previous, values, {strict = true, keepOrigins = false} = {}) {
-  const sources = previous?.messages || [];
+  const sources = previous?.messages || [], callIds = editorCallIds(sources, values);
   return Array.from({length: Number(values.get('message_count'))}, (_, index) => {
-    const key = `message_${index}`, type = values.get(`${key}_role`), text = fieldValue(values, `${key}_content`);
+    const key = `message_${index}`, type = values.get(`${key}_role`);
     const at = originIndex(values, `${key}_origin`), origin = at == null ? undefined : sources[at];
-    let message;
+    const text = storedText(fieldValue(values, `${key}_content`), origin?.content), sameType = messageType(origin) === type;
+    const message = {...structuredClone(sameType ? origin : {}), role: type === 'assistant_tool_call' ? 'assistant' : type};
     if (type === 'assistant_tool_call') {
-      message = {role: 'assistant'};
       if (text) message.content = text;
-      else if (messageType(origin) !== 'assistant_tool_call') message.content = null;
-      else if (Object.hasOwn(origin, 'content')) message.content = origin.content === null || origin.content === '' ? origin.content : null;
+      else if (!sameType || origin.content) message.content = null;
       message.tool_calls = Array.from({length: Number(values.get(`${key}_call_count`) || 0)}, (_, call) => {
         const name = `${key}_call_${call}`, callAt = originIndex(values, `${name}_origin`);
         const source = callAt == null ? undefined : origin?.tool_calls?.[callAt];
         const raw = fieldValue(values, `${name}_arguments`);
-        const args = source && sameText(raw, source.function?.arguments) ? source.function.arguments : raw;
-        if (strict && args === raw && raw) {
+        const stored = source?.function?.arguments, args = storedText(raw, stored);
+        if (strict && args !== stored && raw) {
           try { JSON.parse(raw); }
           catch { throw new Error(`Message [${index}]: inputs for tool call ${fieldValue(values, `${name}_id`) || call + 1} must be valid JSON. Use {} for no inputs.`); }
         }
-        const result = {...structuredClone(source || {}), id: fieldValue(values, `${name}_id`).trim(), type: source?.type ?? 'function',
-          function: {...structuredClone(source?.function || {}), name: fieldValue(values, `${name}_name`).trim(), arguments: args}};
-        if (keepOrigins) result[EDITOR_ORIGIN] = callAt;
+        const result = {...structuredClone(source || {}), id: storedLine(fieldValue(values, `${name}_id`), source?.id), type: source?.type ?? 'function',
+          function: {...structuredClone(source?.function || {}), name: storedLine(fieldValue(values, `${name}_name`), source?.function?.name), arguments: args}};
+        if (keepOrigins) Object.assign(result, {[EDITOR_ORIGIN]: callAt, [EDITOR_CALL]: values.get(`${name}_key`)});
         return result;
       });
     } else if (type === 'tool') {
-      message = {role: 'tool', content: text, tool_call_id: fieldValue(values, `${key}_tool_call_id`)};
+      const [, kind, answers] = /^(call|id):([^]*)$/.exec(fieldValue(values, `${key}_tool_call_id`)) || [];
+      Object.assign(message, {content: text, tool_call_id: (kind === 'call' ? callIds.get(answers) : answers) ?? ''});
+      if (keepOrigins) message[EDITOR_CALL] = kind === 'call' ? answers : null;
     } else {
-      message = {role: type, content: text};
+      message.content = text;
     }
     if (keepOrigins) message[EDITOR_ORIGIN] = at;
     return message;
@@ -602,13 +636,13 @@ export function toolsFromValues(previous, values, {strict = true, keepOrigins = 
   const sources = previous?.tools || [];
   return Array.from({length: Number(values.get('offered_tool_count') || 0)}, (_, index) => {
     const key = `offered_tool_${index}`, at = originIndex(values, `${key}_origin`), source = at == null ? undefined : sources[at];
-    const name = fieldValue(values, `${key}_name`).trim(), description = fieldValue(values, `${key}_description`);
+    const name = fieldValue(values, `${key}_name`).trim(), description = storedText(fieldValue(values, `${key}_description`), source?.function?.description);
     const raw = fieldValue(values, `${key}_parameters`), stored = source?.function?.parameters;
     const fn = {...structuredClone(source?.function || {}), name};
     if (description === '' && fn.description !== '') delete fn.description;
     else fn.description = description;
     if (!raw.trim()) delete fn.parameters;
-    else if (!(stored !== undefined && sameText(raw, JSON.stringify(stored, null, 2)))) {
+    else if (stored === undefined || lineFeeds(raw) !== JSON.stringify(stored, null, 2)) {
       try { fn.parameters = JSON.parse(raw); }
       catch {
         if (strict) throw new Error(`Tool ${name || index + 1}: inputs must be a JSON schema object, such as {"type": "object", "properties": {}}.`);
@@ -622,7 +656,7 @@ export function toolsFromValues(previous, values, {strict = true, keepOrigins = 
 
 export function datasetCaseFromValues(previous, values) {
   const item = structuredClone(previous || {});
-  item.fixture_id = String(values.get('example_id') || '').trim();
+  item.fixture_id = storedLine(fieldValue(values, 'example_id'), previous?.fixture_id);
   item.messages = messagesFromValues(previous, values);
   if (values.get('offered_tool_count') != null) {
     const tools = toolsFromValues(previous, values);
@@ -634,9 +668,10 @@ export function datasetCaseFromValues(previous, values) {
   if (item.scorer === 'json') {
     item.schema = JSON.parse(values.get('example_schema') || '{}');
     if (expected.trim()) item.expected = JSON.parse(expected);
-  } else if (item.scorer !== 'none') item.expected = expected;
-  const rubric = String(values.get('example_rubric') || '').trim();
-  if (item.scorer === 'judge' && rubric) item.rubric = rubric;
+  } else if (item.scorer !== 'none') item.expected = storedText(expected, previous?.expected);
+  else if (previous?.scorer === 'none' && Object.hasOwn(previous, 'expected')) item.expected = previous.expected;
+  const rubric = fieldValue(values, 'example_rubric');
+  if (item.scorer === 'judge' && rubric.trim()) item.rubric = rubric === lineFeeds(previous?.rubric ?? '') ? previous.rubric : rubric.trim();
   // Keep each nonblank line verbatim, even when a different term changes. Match Python's
   // whitespace set here since JavaScript trim() would discard a literal U+FEFF.
   const forbidden = String(values.get('example_must_not_contain') || '').split(/\r\n?|\n/)
