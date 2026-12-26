@@ -4558,15 +4558,15 @@ def _improvement_sentence(entries: list[tuple], shown: list[dict], *, multi_targ
              and any(covers(gain, entry) for gain in improved)]
     if drops:
         first = min(drops, key=lambda entry: not covers(named, entry))
-        together = {row["metric"]: row for row, _ in (entry for entry in drops if scope_key(entry) == scope_key(first))}
-        if "valid_completion_rate" in together:
-            together.pop("error_rate", None)  # The same lost requests, counted the other way.
         where = "the same scope" if scope_key(first) == scope_key(named) else first[0]["scope"]
         text += f" In {where}, " + "; ".join(
-            f"{row['label']}: {row['baseline']} → {row['current']} ({row['verdict']})" for row in together.values()) + "."
+            f"{entry[0]['label']}: {entry[0]['baseline']} → {entry[0]['current']} ({entry[0]['verdict']})"
+            for entry in drops if scope_key(entry) == scope_key(first)) + "."
         # Checks that reuse one request sample record the same drop.
-        if any(entry[1].get("evidence_ids") != first[1].get("evidence_ids") for entry in drops):
-            text += " Correct answers or valid responses also dropped in other scopes."
+        elsewhere = dict.fromkeys(f"{display['label']} ({display['verdict']})" for display, row in drops
+                                  if row.get("evidence_ids") != first[1].get("evidence_ids"))
+        if elsewhere:
+            text += f" Worse in other scopes: {', '.join(elsewhere)}."
     if sum(row["verdict"] == "Improvement detected" for row in shown) > 1:
         text += " Other measurements also improved."
     return text

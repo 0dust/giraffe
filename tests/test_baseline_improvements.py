@@ -39,6 +39,12 @@ def lose(records):
         record.status, record.valid, record.score, record.http_status = "timeout", False, None, None
 
 
+def exhaust(records):
+    for record in records:
+        record.valid, record.score, record.finish_reason, record.output = False, None, "length", ""
+        record.error, record.error_code = "reasoning exhausted the output budget before an answer", "reasoning_budget_exhausted"
+
+
 def test_established_improvement_is_named_and_marked_without_changing_the_verdict():
     result = compared(run_with(around(FAST)))
     summary = comparison_summary(result)
@@ -93,7 +99,8 @@ def test_faster_survivors_do_not_hide_lost_requests():
     lose(current.requests[-2:])
     summary = comparison_summary(compared(current))
     assert summary["comparison_status"] == "pass"
-    assert "In the same scope, Completed valid responses: 100.0% → 75.0% (Inconclusive)." in summary["improvement"]
+    assert ("In the same scope, Completed valid responses: 100.0% → 75.0% (Inconclusive); "
+            "Request errors: 0.0% → 25.0% (Inconclusive).") in summary["improvement"]
 
 
 def test_lost_requests_in_another_improved_scope_are_named_with_that_scope():
@@ -108,7 +115,7 @@ def test_lost_requests_in_another_improved_scope_are_named_with_that_scope():
     improvement = comparison_summary(compare_baseline(current, two_scopes(STEADY, "before")))["improvement"]
     named, drop = improvement.split(" In ")
     assert "Warm-up" in named and "same scope" not in improvement
-    assert drop.startswith("Answer correctness · Z other, Completed valid responses: 100.0% → 75.0% (Inconclusive).")
+    assert drop.startswith("Answer correctness · Z other, Completed valid responses: 100.0% → 75.0% (Inconclusive); ")
 
 
 def test_drop_with_too_few_scored_answers_is_still_named():
@@ -125,8 +132,40 @@ def test_correctness_and_delivery_drops_are_both_named():
     current.requests[0].score = False
     improvement = comparison_summary(compared(current, 16))["improvement"]
     assert ("In the same scope, Correct answers: 100.0% → 92.3% (Inconclusive); "
-            "Completed valid responses: 100.0% → 81.2% (Inconclusive).") in improvement
-    assert "Request errors" not in improvement and "other scopes" not in improvement
+            "Completed valid responses: 100.0% → 81.2% (Inconclusive); "
+            "Request errors: 0.0% → 18.8% (Inconclusive).") in improvement
+    assert "other scopes" not in improvement
+
+
+def test_request_error_regression_is_named_when_valid_responses_are_inconclusive():
+    # Exhausted reasoning budgets count against valid responses but not as request errors.
+    before = run_with(around(STEADY, 16), "before")
+    exhaust(before.requests[-3:])
+    current = run_with(around(FAST, 16))
+    lose(current.requests[-5:])
+    summary = comparison_summary(compare_baseline(current, before))
+    assert summary["comparison_status"] == "fail"
+    assert ("In the same scope, Request errors: 0.0% → 31.2% (Regression detected); "
+            "Completed valid responses: 81.2% → 68.8% (Inconclusive).") in summary["improvement"]
+
+
+def test_only_the_measurements_that_got_worse_on_another_target_are_named():
+    def two_targets(latency, run_id, failures):
+        report = run_with(around(latency, 32), run_id)
+        report.manifest["config"]["targets"].append({**report.manifest["config"]["targets"][0], "name": "second"})
+        report.checks.append(report.checks[0].model_copy(update={"target": "second"}))
+        for record in report.requests[16:]:
+            record.target = "second"
+        lose(report.requests[14:16] if run_id == "current" else [])
+        failures(report.requests[-5:])
+        return report
+
+    result = compare_baseline(two_targets(FAST, "current", lose), two_targets(STEADY, "before", exhaust))
+    second = {row["metric"]: row for row in result.baseline["targets"][1]["comparisons"]}
+    assert second["valid_completion_rate"]["baseline"] == second["valid_completion_rate"]["current"]
+    improvement = comparison_summary(result)["improvement"]
+    assert "(local · Answer correctness · Warm-up)" in improvement
+    assert "Worse in other scopes: Request errors (Regression detected)." in improvement
 
 
 def test_drops_beyond_the_named_scope_are_disclosed():
@@ -139,8 +178,9 @@ def test_drops_beyond_the_named_scope_are_disclosed():
     current = two_scopes(FAST, "current")
     lose([*current.requests[6:8], *current.requests[-2:]])
     improvement = comparison_summary(compare_baseline(current, two_scopes(STEADY, "before")))["improvement"]
-    assert "In the same scope, Completed valid responses: 100.0% → 75.0% (Inconclusive)." in improvement
-    assert "Correct answers or valid responses also dropped in other scopes." in improvement
+    assert "In the same scope, Completed valid responses: 100.0% → 75.0% (Inconclusive); " in improvement
+    assert ("Worse in other scopes: Completed valid responses (Inconclusive), Request errors (Inconclusive)."
+            in improvement)
 
 
 def test_single_request_access_recovery_is_not_an_improvement():
