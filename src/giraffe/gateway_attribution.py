@@ -338,7 +338,7 @@ async def _execute(run, target, client, *, deferred=False):
             observation.update(state=states.GATEWAY_ATTRIBUTION_UNVERIFIED, planned_requests=planned, observed_requests=0,
                                collection_attempts=0, collection_complete=False,
                                reason="Gateway spend-log reader preflight was interrupted.")
-            labels[target.name] = [_run_stopped(run, target)]
+            labels[target.name] = _INTERRUPTED
             if reason == states.STOP_MAX_DURATION and not run.stop.is_set():
                 observation.update(reason_code="time_limited",
                                    reason="The run deadline interrupted the gateway spend-log reader preflight.")
@@ -392,7 +392,7 @@ async def _execute(run, target, client, *, deferred=False):
             labels[target.name] = [rc.reason("time_limited")]
         else:
             assessment.update(reason="Gateway identity probes were interrupted before attribution completed.")
-            labels[target.name] = [_run_stopped(run, target)]
+            labels[target.name] = _INTERRUPTED
         run.observations[target.name][CHECK] = assessment
         for record in records:
             record._gateway_key_hash = None
@@ -511,7 +511,7 @@ async def _execute(run, target, client, *, deferred=False):
         cancelled = True
         if assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED:
             assessment.update(reason="Gateway evidence collection was interrupted.")
-            labels[target.name] = [_run_stopped(run, target)]
+            labels[target.name] = _INTERRUPTED
         raise
     except httpx.InvalidURL:
         assessment.update(state=states.GATEWAY_ATTRIBUTION_UNAVAILABLE,
@@ -543,6 +543,11 @@ async def _execute(run, target, client, *, deferred=False):
             source="litellm_spend_logs_v2",
             evidence_scope="Exact generated request markers; aggregate counters and counter resets are not used.")
         run.observations[target.name][CHECK] = assessment
+
+
+# The label of an interrupted sentence. A cancellation reaches this phase before the runner latches
+# the run's stop cause, so result() reads the cause.
+_INTERRUPTED = object()
 
 
 def _run_stopped(run, target):
@@ -577,7 +582,7 @@ def result(run, target):
     else:
         # The label written with the observation's sentence; a missing one is a labelling bug (G1).
         carried = run.gateway_attribution_reasons.get(target.name) or [None]
-        why = rc.lead(carried[0], carried[1:])
+        why = [_run_stopped(run, target)] if carried is _INTERRUPTED else rc.lead(carried[0], carried[1:])
     status = states.GATEWAY_ATTRIBUTION_CHECK_STATUS[data["state"]]
     configured = (run.config.gateway_attribution is not None and target.gateway is not None
                   and target.gateway.profile == "litellm")

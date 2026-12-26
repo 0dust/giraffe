@@ -791,3 +791,21 @@ def test_a_failed_restart_keeps_the_causes_found_before_any_probe(monkeypatch):
     assert_reason_codes(gateway_access.result(run, target), [
         "restart_not_ready", ("restart_hook_failed", {"exit_status": 1}),
         ("identity_credentials_unavailable", {"identity": "denied"})])
+
+
+def test_a_configuration_problem_leads_a_failed_restart(monkeypatch):
+    """The summary states the configuration problem, which a working restart would not remove; the restart follows."""
+    from giraffe import gateway_access, gateway_policy
+    from tests.test_gateway_policy import configuration
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    one_sided, default_pool = access_config(), configuration("priority_rpm")
+    del one_sided.gateway_access.cases[1]
+    default_pool.gateway_policy.users[1].priority = "default_pool"
+    for module, cfg, code in ((gateway_access, one_sided, ("access_matrix_incomplete", {"expected_values": ["allow"]})),
+                              (gateway_policy, default_pool, "priority_default_pool_declared")):
+        run, target = _Run(cfg, None, None), cfg.targets[0]
+        run.restart_reasons[target.name] = rc.reason("restart_hook_failed", exit_status=1)
+        if module is gateway_access:
+            gateway_access.record_unstarted(run, target)
+        assert_reason_codes(module.result(run, target), [
+            code, "restart_not_ready", ("restart_hook_failed", {"exit_status": 1})])

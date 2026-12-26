@@ -1702,6 +1702,39 @@ def test_cancelling_reader_keeps_probe_counts_and_clears_transient_hashes(monkey
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("phase", ["probe", "spend_log", "spend_log_after_request_limit"])
+@pytest.mark.parametrize("stopped", ["forced_by_user", "task_cancelled"])
+def test_an_interrupted_attribution_names_the_cause_the_run_records(monkeypatch, stopped, phase):
+    """Cancellation reaches the check before the runner latches its cause: the reason must still name that cause."""
+    async def scenario():
+        reached = asyncio.Event()
+
+        async def hang(*_):
+            reached.set()
+            await asyncio.Event().wait()
+
+        cfg, _, _ = setup(monkeypatch, hang, before_marked=hang if phase == "probe" else None)
+        if phase == "spend_log_after_request_limit":
+            cfg.gateway_attribution.samples, cfg.max_requests = 2, 3
+        stop = asyncio.Event()
+        task = asyncio.create_task(run_suite(cfg, stop_event=stop))
+        await asyncio.wait_for(reached.wait(), 5)
+        if stopped == "forced_by_user":  # The web worker's forced stop sets the event, then cancels the task.
+            stop.set()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError) as interrupted:
+            await task
+        report = interrupted.value.giraffe_report
+        check = next(check for check in report.checks if check.id == "gateway_attribution")
+        kind = "user" if stopped == "forced_by_user" else "cancelled"
+        assert report.observations["stop_cause"]["kind"] == kind
+        assert "interrupted" in check.summary
+        assert_reason_codes(check, ["run_stopped_by_user" if kind == "user"
+                                    else ("run_stopped", {"stop_kind": "cancelled"})])
+
+    run_virtual(monkeypatch, scenario())
+
+
 @pytest.mark.parametrize("rejected", ["expired", "connection"])
 def test_identity_failure_does_not_change_shared_health_or_stop_other_work(monkeypatch, rejected):
     async def scenario():

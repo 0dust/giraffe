@@ -252,7 +252,7 @@ def summarize(settings, observation, records, why=None, stop=(), stopped_by="non
     summary["response_cache_hit_reported"] = bool(cached)
     if settings.capability == "priority_rpm" and any(user.priority == "default_pool" for user in settings.users):
         return outcome(states.GATEWAY_POLICY_UNVERIFIED, "LiteLLM reserves default_pool for unreserved traffic. Use distinct named reservations.",
-                       label=[rc.reason("priority_default_pool_declared")])
+                       label=[rc.reason("priority_default_pool_declared"), *restart])
     if not records:
         return outcome(states.GATEWAY_POLICY_UNEXERCISED, "No policy traffic was dispatched.",
                        label=restart or [rc.reason("gateway_not_exercised", stopped_by=stopped_by)])

@@ -111,7 +111,9 @@ such as `policy_limit_exceeded` or `rejection_not_attributed_to_policy`. Gateway
 attribution uses `attribution_mismatch` for a difference and
 `attribution_evidence_incomplete` when some marked requests lack matching evidence.
 Access and attribution name a run stop with the same code as the other checks. When a
-failed restart skips the gateway probes, all three checks lead with `restart_not_ready`.
+failed restart skips the gateway probes, all three checks report `restart_not_ready`
+and its cause. A configuration problem that alone leaves the verdict inconclusive, such as
+`access_matrix_incomplete` or `priority_default_pool_declared`, stays first.
 Case rows, policy users, and identities remain in the check metrics.
 
 ## Baseline comparability
