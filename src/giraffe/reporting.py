@@ -55,6 +55,7 @@ from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evid
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
+from .traffic import load_rate_text
 from .transport import inference_header_bindings
 
 logger = logging.getLogger(__name__)
@@ -299,11 +300,6 @@ def _load_point_comparability(load_tests):
                 for row in (load_tests or {}).get("points", [])
                 if row.get("acceptance_change") == states.LOAD_ACCEPTANCE_WORK_CHANGED]
     return states.worst_baseline_comparability(verdicts)
-
-
-def _blocks_load_comparison(row):
-    """Whether the baseline sent requests at a level that the current run did not match."""
-    return bool(row.get("unmatched") and (row["baseline"] or {}).get("dispatched"))
 
 
 def _recorded_url(value: Any) -> SplitResult | None:
@@ -1423,7 +1419,7 @@ def _compare_load_tests(
     if current is None and old is None:
         return None
     result = {
-        "status": "inconclusive", "reason": "", "points": [], "summary_counts": {},
+        "status": "inconclusive", "reason": "", "points": [], "summary_counts": {}, "unmatched_levels": 0,
         "current_highest_accepted": (current or {}).get("highest_accepted", []),
         "baseline_highest_accepted": (old or {}).get("highest_accepted", []),
         "method": "Matched workload, source, traffic pattern, overlays and tested level/rate; "
@@ -1591,15 +1587,17 @@ def _compare_load_tests(
                 row["unmatched"] = f"No requests were sent in the {'baseline' if point.get('dispatched') else 'current'} run."
             elif mix_changed and not before == after == "pass":
                 row["unmatched"] = "Request mix shifted by more than 10 percentage points."
+        # Only a baseline whose records confirm it sent nothing leaves no level to verify.
+        if row.get("unmatched") and previous and (previous.get("dispatched") or records_for(baseline, previous) is None):
+            result["unmatched_levels"] += 1
         result["points"].append(row)
     counts = Counter(row["acceptance_change"] for row in result["points"])
     result["summary_counts"] = {states.LOAD_ACCEPTANCE_GAINED: counts[states.LOAD_ACCEPTANCE_GAINED], states.LOAD_ACCEPTANCE_LOST: counts[states.LOAD_ACCEPTANCE_LOST], **counts}
     unverified = any(row["baseline_acceptance"] == "pass" and row["acceptance_change"] in {
         states.LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_CURRENT, states.LOAD_ACCEPTANCE_NOT_TESTED_IN_CURRENT, states.LOAD_ACCEPTANCE_WORK_CHANGED} for row in result["points"])
-    unmatched_levels = sum(map(_blocks_load_comparison, result["points"]))
     if counts[states.LOAD_ACCEPTANCE_LOST]:
         result["status"] = "fail"
-    elif unverified or unmatched_levels:
+    elif unverified or result["unmatched_levels"]:
         result["status"] = "inconclusive"
     elif counts[states.LOAD_ACCEPTANCE_UNCHANGED_ACCEPTED] or counts[states.LOAD_ACCEPTANCE_GAINED]:
         result["status"] = "pass"
@@ -1622,8 +1620,8 @@ def _compare_load_tests(
     result["reason"] = "; ".join(summary) + "."
     if unverified:
         result["reason"] += " Preservation of previously accepted load is unverified."
-    if unmatched_levels:
-        result["reason"] += (f" {unmatched_levels} load level(s) could not be matched between the runs. Rerun both with matching "
+    if result["unmatched_levels"]:
+        result["reason"] += (f" {result['unmatched_levels']} load level(s) could not be matched between the runs. Rerun both with matching "
                              "requests to compare them; longer load windows help saved prompts match.")
     if result.get("reason_code") == "no_accepted_baseline":
         result["reason"] += " No accepted baseline level can be assessed."
@@ -3739,7 +3737,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                  not_established_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_ESTABLISHED_IN_CURRENT, 0),
                                  not_tested_in_current=acceptance_counts.get(states.LOAD_ACCEPTANCE_NOT_TESTED_IN_CURRENT, 0),
                                  work_changed=acceptance_counts.get(states.LOAD_ACCEPTANCE_WORK_CHANGED, 0),
-                                 unmatched_levels=sum(map(_blocks_load_comparison, load_tests["points"])))]
+                                 unmatched_levels=load_tests["unmatched_levels"])]
         elif not primary and not point_count:
             status = "inconclusive"
             show_no_verdict_metrics = True
@@ -4190,7 +4188,7 @@ def _comparison_load_label(point, values=None):
         traffic = "maintained concurrency" + (f" {values or point['level']}" if point.get("level") is not None else "")
     label += " · " + traffic
     if point.get("rate") is not None:
-        label += f" · {values or format(point['rate'], 'g')} requests/second"
+        label += f" · {values or load_rate_text(point['rate'])} requests/second"
     if point.get("bursts") and pattern != "bursts":
         label += " + bursts"
     if pattern == "interference":
@@ -4482,7 +4480,7 @@ def load_level_sentences(target: dict[str, Any]) -> list[str]:
         labels = []
         for (kind, _, reason), points in groups.items():
             values = [point["level"] if point["pattern"] == "concurrent" else point["rate"] for point in points]
-            label = _comparison_load_label(points[0], ", ".join(f"{value:g}" for value in values if value is not None))
+            label = _comparison_load_label(points[0], ", ".join(load_rate_text(value) for value in values if value is not None))
             if kind == "stress":  # its shapes can also run as input/output combinations
                 label = f"Token stress · {label}"
             labels.append(label + (f" ({reason.rstrip('.')})" if reason else ""))

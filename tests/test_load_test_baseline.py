@@ -1056,6 +1056,20 @@ def test_level_with_requests_from_one_run_blocks_only_when_the_baseline_sent_the
     assert [row.params['unmatched_levels'] for row in reasons] == ([1] if status == 'inconclusive' else [])
 
 
+@pytest.mark.parametrize('dispatched', [None, 0])
+def test_baseline_dispatch_count_that_its_records_contradict_cannot_pass(dispatched):
+    old, current = concurrent_report(), concurrent_report()
+    set_acceptance(old, 'fail', 4)
+    set_acceptance(current, 'fail', 4)
+    change_prompts(current, 4)
+    old.checks[0].metrics['points'][1]['dispatched'] = dispatched
+    target, sentences, reasons = compared_levels(current, old)
+    assert target['status'] == target['load_test']['status'] == 'inconclusive'
+    assert sentences == [f'Load levels compared: {SCOPE}1.',
+                         f'Load levels not compared: {SCOPE}4 (Dispatched request metadata is incomplete).']
+    assert reasons[0].params['unmatched_levels'] == 1
+
+
 def test_matched_level_with_too_little_evidence_keeps_the_verdict():
     old, current = concurrent_report(), concurrent_report()
     for run in (old, current):
@@ -1098,9 +1112,10 @@ def test_load_level_sentences_group_rates_bursts_and_reasons():
     scope = 'Short input → Short output · constant arrivals · '
     assert load_level_sentences({'load_test': {'points': [
         row(1, 'compared'), row(2.5, 'compared'), row(1, 'compared', bursts={'factor': 2}),
-        row(5, 'excluded', unmatched='First.'), row(10, 'excluded', unmatched='Second.')]}}) == [
-        f'Load levels compared: {scope}1, 2.5 requests/second; {scope}1 requests/second + bursts.',
-        f'Load levels not compared: {scope}5 requests/second (First); {scope}10 requests/second (Second).']
+        row(5.0, 'compared'), row(5.000001, 'excluded', unmatched='First.'),
+        row(10, 'excluded', unmatched='Second.')]}}) == [
+        f'Load levels compared: {scope}1, 2.5, 5 requests/second; {scope}1 requests/second + bursts.',
+        f'Load levels not compared: {scope}5.000001 requests/second (First); {scope}10 requests/second (Second).']
 
 
 def test_load_level_sentences_separate_workloads_that_share_a_shape():
