@@ -146,9 +146,14 @@ def test_a_target_without_a_placement_record_is_unverified(observation):
     assert_unverified(check, "not_observed", "Placement was not read for this target.")
 
 
-def response(target="local", named=None):
+def response(target="local", named=None, status=200):
     """A reply that carried these names, by where it named them."""
-    return SimpleNamespace(target=target, _named=named or {})
+    return SimpleNamespace(target=target, _named=named or {}, http_status=status)
+
+
+def ids(backend=None, replica=None, body=None):
+    named = {"x-backend-id": backend, "x-replica-id": replica, "backend_id": body}
+    return {source: {name} for source, name in named.items() if name}
 
 
 def test_one_reading_cannot_cover_several_servers():
@@ -157,37 +162,49 @@ def test_one_reading_cannot_cover_several_servers():
                          (config(), [response(named=ids("a")), response(named=ids("b"))])]:
         assert_unverified(evaluate(reading("cpu"), cfg, records=records), "replicas_unresolved", REPLICAS)
     # One backend, or another target's backends, leave this endpoint a single server.
-    records = [response(named=ids("a")), response(), response("other", ids("b"))]
+    records = [response(named=ids("a")), response("other", ids("b"))]
     assert evaluate(reading("gpu"), records=records, read=ids("a")).status == "pass"
 
 
-def ids(backend=None, replica=None, body=None):
-    named = {"x-backend-id": backend, "x-replica-id": replica, "backend_id": body}
-    return {source: {name} for source, name in named.items() if name}
-
-
-@pytest.mark.parametrize(("answers", "read", "one_server"), [
-    ([ids("a")], ids("a"), True), ([ids("a")], ids("b"), False),
-    # A reading that names no server is only enough while no reply names one either.
-    ([{}], {}, True), ([ids("a")], {}, False), ([ids(body="a")], {}, False),
-    ([], ids("b"), True), ([{}, ids("a")], ids("a"), True),
-    # A shared pool name does not make two replicas one server.
-    ([ids("pool", "a")], ids("pool", "a"), True), ([ids("pool", "a")], ids("pool", "b"), False),
-    ([ids("pool", "a"), ids("pool", "b")], {}, False), ([ids("pool", "a")], ids("pool"), True),
-    # Names from different sources compare only by value.
-    ([ids(replica="a")], ids("a"), True), ([ids(replica="a")], ids("b"), False), ([ids("a"), ids(replica="b")], {}, False),
-    ([ids("node", body="worker")], ids("node"), True), ([ids(body="worker")], ids("node"), False),
-    ([{"backend_id": {"a", "b"}}], {}, False),
-    # Different names that redaction would make equal.
-    ([ids("sk-worker-1"), ids("sk-worker-2")], {}, False), ([ids("sk-worker-1")], ids("sk-worker-2"), False)])
-def test_reading_must_come_from_the_server_that_answered(answers, read, one_server):
-    records = [response(named=named) for named in answers]
-    check = evaluate(reading("gpu"), records=records, read=read)
-    if one_server:
+@pytest.mark.parametrize(("reply", "read", "tied"), [
+    # No reply and no reading names a server: Ollama and llama.cpp reached directly.
+    ({}, {}, True),
+    # Only one side names a server.
+    (ids("a"), {}, False), (ids(replica="a"), {}, False), (ids(body="a"), {}, False),
+    ({}, ids("a"), False), ({}, ids(replica="a"), False),
+    # Both name one, in the same place.
+    (ids("a"), ids("a"), True), (ids("a"), ids("b"), False),
+    (ids(replica="a"), ids(replica="a"), True), (ids(replica="a"), ids(replica="b"), False),
+    # Both name one, in different places.
+    (ids(replica="a"), ids("a"), False), (ids(body="a"), ids("a"), False),
+    # A shared proxy or pool ID says nothing about an ID that only one side carries.
+    (ids("worker", "edge"), ids(replica="edge"), False), (ids("pool", "a"), ids("pool"), False),
+    (ids(replica="edge"), ids("worker", "edge"), False), (ids("node", body="worker"), ids("node"), False),
+    # Two IDs on both sides.
+    (ids("pool", "a"), ids("pool", "a"), True), (ids("pool", "a"), ids("pool", "b"), False),
+    (ids("a", "edge"), ids("b", "edge"), False),
+    # Different IDs that redaction would make equal.
+    (ids("sk-worker-1"), ids("sk-worker-2"), False)])
+def test_reply_and_reading_must_carry_the_same_server_ids(reply, read, tied):
+    check = evaluate(reading("gpu"), records=[response(named=reply)], read=read)
+    if tied:
         assert check.status == "pass"
     else:
         assert_unverified(check, "replicas_unresolved", REPLICAS)
         assert "sk-" not in check.model_dump_json()
+
+
+@pytest.mark.parametrize(("other", "tied"), [
+    (response(named=ids("a")), True), (response(named=ids("b")), False), (response(), False),
+    # A proxy can answer an error, or nothing at all, without reaching a server.
+    (response(status=503), True), (response(status=None), True), (response(named=ids("b"), status=503), False),
+    (response(named={"x-backend-id": {"a"}, "backend_id": {"a", "b"}}), False)])
+def test_every_reply_must_come_from_the_server_behind_the_reading(other, tied):
+    check = evaluate(reading("gpu"), records=[response(named=ids("a")), other], read=ids("a"))
+    if tied:
+        assert check.status == "pass"
+    else:
+        assert_unverified(check, "replicas_unresolved", REPLICAS)
 
 
 @pytest.mark.parametrize(("names", "runtime", "matches"), [
@@ -452,7 +469,9 @@ def test_cached_reading_is_stale(monkeypatch, headers, cached):
     ([ids("sk-worker-1"), ids("sk-worker-2")], {}, False), ([ids("sk-worker-1")], ids("sk-worker-2"), False),
     ([ids("pool", "a")], ids("pool", "b"), False), ([ids("pool", "a")], ids("pool", "a"), True),
     # A balancer that names the server behind each reply but merges every server's models into one unnamed list.
-    ([ids("a")], {}, False), ([{}], {}, True),
+    ([ids("a")], {}, False), ([{}], {}, True), ([{}], ids("a"), False),
+    # The same balancer behind a proxy that puts one ID on everything.
+    ([ids("worker", "edge")], ids(replica="edge"), False),
     # Two proxies in a row can each add the header: that is one path, not two replicas.
     ([{"x-backend-id": ["edge", "a"]}], {"x-backend-id": ["edge", "a"]}, True),
     ([{"x-backend-id": ["edge", "a"]}], {"x-backend-id": ["edge", "b"]}, False)])

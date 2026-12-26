@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from itertools import combinations
 
 from . import reason_codes as rc, states
 from .deployment import SERVER_ID_HEADERS, _same_ollama_model, sanitize, unknown_placement
@@ -37,26 +36,29 @@ def _collected_after(fact: dict, record: dict) -> bool:
         return False
 
 
-def _server_ids(named: dict) -> frozenset:
-    return frozenset((source, name) for source in (*SERVER_ID_HEADERS, "backend_id") for name in named.get(source, ()))
+def _server_ids(named: dict) -> set:
+    return {(source, name) for source in (*SERVER_ID_HEADERS, "backend_id") for name in named.get(source, ())}
 
 
-def _several_servers(config, target, answers, read) -> bool:
+def _another_server(config, target, records, read) -> bool:
+    """Whether some reply may come from a server other than the one behind the reading.
+
+    Every reply must carry exactly the server IDs of the reading, none included: an ID on one side alone, such as a
+    worker's beside a shared proxy's, leaves the other side's server open. Only an error without IDs is passed over,
+    because a proxy can write that itself.
+    """
     if (target.route == "gateway" or target.gateway is not None
             or any(other.parent == target.name for other in config.targets)):
         return True
-    seen = {ids for ids in map(_server_ids, answers) if ids} | {_server_ids(read)}
-    sources = [source for source, _ in frozenset().union(*seen)]
-    # One server keeps one name per source, and every reply that names a server shares a name with the others and
-    # with the reading: once replies name servers, a reading that names none may describe any of them.
-    return len(sources) > len(set(sources)) or any(
-        {name for _, name in one}.isdisjoint(name for _, name in other) for one, other in combinations(seen, 2))
+    expected = _server_ids(read)
+    return any(ids != expected and (ids or record.http_status is not None and record.http_status < 300)
+               for record in records for ids in [_server_ids(record._named)])
 
 
-def _other_models(target, runtime, answers, read) -> list[str]:
+def _other_models(target, runtime, replies, read) -> list[str]:
     """Models named by responses that are neither the requested one nor the one whose placement was read."""
     known = {target.model, *read.get("model", ())}
-    names = set().union(*(named.get("model", ()) for named in answers)) - known
+    names = set().union(*(reply._named.get("model", ()) for reply in replies)) - known
     return sorted(name for name in names if not (runtime == "ollama" and _same_ollama_model(name, target.model)))
 
 
@@ -77,12 +79,12 @@ def evaluate_placement(config, target, observation: dict, records, read: dict) -
     # The end reading names a server restarted during the run; a run out of time never takes it.
     version = (_runtime_fact(end, "runtime.version") or _runtime_fact(deployment, "runtime.version")).get("value")
 
-    answers = [r._named for r in records if r.target == target.name]
-    others = _other_models(target, record.get("runtime"), answers, read)
+    replies = [r for r in records if r.target == target.name]
+    others = _other_models(target, record.get("runtime"), replies, read)
     cause = why = None
     if record.get("state") != "observed":
         cause, why = "not_observed", record.get("reason")
-    elif _several_servers(config, target, answers, read):
+    elif _another_server(config, target, replies, read):
         cause, why = "replicas_unresolved", ("the placement reading cannot be tied to the server that answered. "
                                              "Test each server as its own target.")
     elif others:
