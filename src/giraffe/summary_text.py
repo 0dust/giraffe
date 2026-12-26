@@ -16,7 +16,7 @@ from .conditions import condition_display_name, condition_for
 from .display_format import elapsed, memory_size, number, plain_number, quantity
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
-from .models import CHECK_NAMES
+from .models import CHECK_NAMES, PREFILL_SOURCES
 from .reporting import _CACHE_SPLIT_METRICS, PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
 
 if TYPE_CHECKING:  # annotations only
@@ -365,9 +365,11 @@ def _response_warnings(data: dict, _target: str) -> tuple[str, list[SectionLine]
     title = titled("Response warnings", f"{count} request{'s' if count != 1 else ''}")
     subject = "The reply" if count == 1 else "Replies"
     ending = ", ".join(endings) + " or both" if count > 1 and len(endings) > 1 else " and ".join(endings)
+    score_note = ("A reply that repeated text until the output cap can count as a wrong answer."
+                  if "repeated_tail" in data["observed"] else "These warnings do not affect scores.")
     return title, [
         (0, f"{subject} ended with {ending}. Reported tokens still count toward throughput. "
-            "These warnings do not affect scores."),
+            + score_note),
         (0, "Select “Show flagged requests” in the report or look for response_warnings in report.json."),
     ]
 
@@ -422,7 +424,8 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
                           f"(new {number(row.get('processed_tokens_median'))}"
                           f" / cached {number(row.get('cached_tokens_median'))})")
                 measurement = f"{rate} · " if condition == "cold" else ""
-                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · llama.cpp timings · per request"))
+                engine = " ".join(filter(None, (PREFILL_SOURCES[row["source"]], row.get("engine_version"))))
+                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · {engine} timings · per request"))
                 if condition == "cache_hit":
                     prompt_ms = row.get("prompt_ms_median")
                     time = f" · prompt time {number(prompt_ms, 1)} ms" if prompt_ms is not None else ""

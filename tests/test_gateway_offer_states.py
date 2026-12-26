@@ -221,12 +221,19 @@ def test_access_finalization_checks_unrun_rows(field, value, monkeypatch):
         run.observations["proxy"]["gateway_access"] = {"cases": [row]}
         return gateway_access.result(run, cfg.targets[0])
 
-    strict = finalize()
+    # The state guards record the value; the verdict reason then refuses it.
+    with pytest.raises(rc.ReasonViolation):
+        finalize()
     violations = take_violations()
     assert violations and all(v.startswith("Undeclared gateway access") for v in violations)
     assert any(repr(value) in v for v in violations)
+    # A production run keeps its verdict, and the undeclared value never enters the reasons.
     monkeypatch.setattr(states, "STRICT_TRANSITIONS", False)
-    assert finalize() == strict
+    check = finalize()
+    assert check.status == ("fail" if field == "observed" else "inconclusive")
+    assert [reason.code for reason in check.reasons] == (
+        ["access_policy_mismatch"] if field == "observed" else ["access_matrix_incomplete", "unmapped_cause"])
+    assert value not in str(check.reasons)
 
 
 def test_production_access_finalization_accepts_rows_without_reason(monkeypatch):
