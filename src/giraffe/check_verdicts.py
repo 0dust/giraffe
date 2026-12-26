@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from decimal import Decimal
 
+from .display_format import plain_number
 from .fixtures import RECALL_MISS_TEXT, final_answer, is_context_recall, is_refusal
 from .models import RequestRecord
 from .request_outcome import request_outcome
@@ -26,10 +27,6 @@ def user_stop_summary(retained: int, planned: int | None) -> str:
     if planned is None:
         return f"Stopped by you after {retained} requests. This duration-based workload has no fixed request count."
     return f"Stopped by you after {retained} of {max(planned, retained)} planned requests."
-
-
-def _plain(value: float) -> str:
-    return f"{value:,.0f}" if value >= 100 else f"{value:,.3g}"
 
 
 def _percent(value: float) -> str:
@@ -696,13 +693,13 @@ def timing_pass(check_id: str, metrics: dict, limits, *, precise: bool = False) 
             ("slowest generation pace", metrics.get("generation_tokens_per_second_min"),
              limits.min_output_tokens_per_second, "tokens/s", True)])
     def number(value: float) -> str:
-        return str(value).removesuffix(".0") if precise else _plain(value)
+        return str(value).removesuffix(".0") if precise else plain_number(value)
 
     limited = [f"{name} {number(value)} {unit} {'≥' if minimum else '≤'} {number(allowed)} {unit} limit"
                for name, value, allowed, unit, minimum in rows if value is not None and allowed is not None]
     if limited:
         return f"{_cap('; '.join(limited))} ({_count(metrics)})."
-    measured = [f"{name} {_plain(value)} {unit}" for name, value, _, unit, _ in rows if value is not None]
+    measured = [f"{name} {plain_number(value)} {unit}" for name, value, _, unit, _ in rows if value is not None]
     text = _cap("; ".join(measured)) + f" ({_count(metrics)})" if measured else "Timing observed"
     return text + "; no acceptance limit configured."
 
@@ -757,9 +754,9 @@ def cancellation_pass(metrics: dict, server_stopped: dict) -> str:
         parts.append("the stop sequence ended the answer")
     delay = metrics.get("followup_delay") or {}
     if delay.get("followup_first_output_ms") is not None and delay.get("baseline_first_output_ms") is not None:
-        parts.append(f"follow-up first answer {_plain(delay['followup_first_output_ms'])} ms vs "
-                     f"{_plain(delay['baseline_first_output_ms'])} ms before cancellation "
-                     f"(limit {_plain(delay['threshold_ms'])} ms)")
+        parts.append(f"follow-up first answer {plain_number(delay['followup_first_output_ms'])} ms vs "
+                     f"{plain_number(delay['baseline_first_output_ms'])} ms before cancellation "
+                     f"(limit {plain_number(delay['threshold_ms'])} ms)")
     parts.append("server released capacity" if server_stopped["status"] == "pass" else
                  f"server-side stop {server_stopped['status']} ({_low(server_stopped['summary'].rstrip('.'))})")
     return _cap("; ".join(parts)) + "."
@@ -778,7 +775,7 @@ def load_pass(metrics: dict, criteria) -> str:
                                    ("completion p95", "completion_p95_ms", "max_completion_ms", "ms")):
         value, allowed = worst(key), getattr(criteria, limit, None)
         if value is not None:
-            parts.append(f"worst {name} {_plain(value)} {unit}" + (f" ≤ {_plain(allowed)} {unit} limit" if allowed else ""))
+            parts.append(f"worst {name} {plain_number(value)} {unit}" + (f" ≤ {plain_number(allowed)} {unit} limit" if allowed else ""))
     if (error := worst("error_percent")) is not None:
         parts.append(f"highest error rate {error:.3g}% (allowed {criteria.max_error_percent:g}%)")
     if (correct := worst("correct_percent", low=True)) is not None:

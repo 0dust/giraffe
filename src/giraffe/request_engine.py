@@ -21,6 +21,7 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
+from .display_format import plain_number
 from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
@@ -1064,7 +1065,7 @@ def check_endpoint_watchdog(run: _Run, target):
         since = health["first_attempt_seconds"]
     silence = clock.monotonic() - run.start - since if since is not None else 0
     if silence >= run.config.unresponsive_for_seconds:
-        health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {silence:.3g}s "
+        health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {plain_number(silence)}s "
             f"after {health['consecutive_failures']} consecutive failed requests")
         run.endpoint_abort_reasons[target] = rc.reason(
             "endpoint_unresponsive", silence_seconds=float(silence),

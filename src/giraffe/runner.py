@@ -1806,7 +1806,7 @@ def _deadline_guidance(config):
     minimum = _deadline_remediation(config).get("minimum")
     if minimum is not None:
         return f"Raise --max-duration (max_duration_seconds) to at least {minimum} seconds or select fewer checks."
-    current = f" (current {config.max_duration_seconds:.3g} s)" if config.max_duration_seconds is not None else ""
+    current = f" (current {config.max_duration_seconds:,g} s)" if config.max_duration_seconds is not None else ""
     return f"Increase --max-duration{current} or select fewer checks."
 
 

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import states
 from .conditions import condition_display_name, condition_for
-from .display_format import elapsed, memory_size, number
+from .display_format import elapsed, memory_size, number, plain_number, quantity
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
@@ -450,7 +450,8 @@ def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, 
     for window in users.get("windows", []):
         if window.get("phase") != "measurement":
             continue
-        add(0, f"{window['population']} users · {window.get('duration_seconds', 0):.3g} / {window['planned_duration_seconds']:g} planned seconds")
+        add(0, f"{window['population']} users · {plain_number(window.get('duration_seconds', 0))} / "
+               f"{window['planned_duration_seconds']:,g} planned seconds")
         if window.get("role"):
             add(1, " · ".join(str(window[key]) for key in ("scenario", "role", "trigger", "heavy_profile") if window.get(key)))
         if counts := window.get("offer_accounting"):
@@ -506,15 +507,15 @@ def _multi_user(users: dict, target: str, *, detail: bool = True) -> tuple[str, 
                 add(2, f"{reason}")
         for user in window.get("users", []):
             rate = user.get("output_tokens_per_second")
-            delivery = f"{rate:.3g} tok/s" if rate is not None else "unknown tok/s"
+            delivery = quantity(rate, "tok/s") if rate is not None else "unknown tok/s"
             outcome = user.get("outcomes", {})
             latency = user.get("latency", {})
             first = latency.get("ready_first_answer_ms", {}).get("p95")
             completion = latency.get("ready_completion_ms", {}).get("p95")
-            timing = " / ".join(f"{value:.3g}" if value is not None else "unknown" for value in (first, completion))
+            timing = " / ".join(quantity(value, "ms") if value is not None else "unknown" for value in (first, completion))
             add(1, f"{user['user_id']} · {user['profile']} · {user['status']} · {delivery} · "
                    f"{outcome.get('completed', 0)}/{outcome.get('attempted', 0)} completed · "
-                   f"{outcome.get('errors', 0)} errors · ready first/completion p95 {timing} ms · "
+                   f"{outcome.get('errors', 0)} errors · ready first/completion p95 {timing} · "
                    f"{user.get('coverage', {}).get('status', 'unknown')}")
             for item in user.get("conversations", []) if detail else ():
                 add(2, f"Conversation {item['id']} · {item['mode']} · "

@@ -90,7 +90,7 @@ async def test_target_setup_error_does_not_replace_existing_failure_or_specific_
         ("fail", "Observed invalid responses"), ("blocked", "Specific check setup unavailable")]
 
 
-def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None, targets=("service",)):
+def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None, targets=("service",), silence=1):
     """A passed serving check per target interrupted by the memory limit or an endpoint abort, through run_suite.
 
     ``stop_first(run, target)`` latches another stop before the memory sample reports 3 MiB over a 1 MiB limit,
@@ -108,7 +108,7 @@ def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None
         else:
             health = run.endpoint_health[target.name]
             health.update(consecutive_failures=3, first_attempt_seconds=0)
-            await asyncio.sleep(2)  # the run's own watchdog stops the target after 1 s of silence
+            await asyncio.sleep(silence + 1)  # the run's own watchdog stops the target after ``silence`` seconds
 
     def checks(run, target):
         if not record_reason:  # the trigger stays set; the cause's reason is lost
@@ -121,7 +121,7 @@ def _interrupted_pass(monkeypatch, cause, *, record_reason=True, stop_first=None
     report = run_virtual(monkeypatch, runner.run_suite(config(
         targets=[Target(name=name, model="local", url="http://localhost:1234") for name in targets],
         checks=["serving"], max_memory_mb=1 if cause == "memory" else 0,
-        unresponsive_after_failures=3, unresponsive_for_seconds=1)))
+        max_duration_seconds=silence + 4, unresponsive_after_failures=3, unresponsive_for_seconds=silence)))
     return report, states.EXIT_CODES[report.overall]
 
 
@@ -141,6 +141,13 @@ def test_memory_limit_and_endpoint_abort_differ_only_by_reason(monkeypatch, caus
                        sentence="Endpoint service unresponsive: no response for 1s after 3 consecutive failed requests",
                        consecutive_failures=3)
         assert check.reasons[0].params["silence_seconds"] == pytest.approx(1)
+
+
+def test_a_long_endpoint_silence_reads_without_an_exponent(monkeypatch):
+    from tests.reasons import assert_reasons
+    report, _ = _interrupted_pass(monkeypatch, "endpoint", silence=1200)
+    assert_reasons(report.checks[0], "endpoint_unresponsive", consecutive_failures=3,
+                   sentence="Endpoint service unresponsive: no response for 1,200s after 3 consecutive failed requests")
 
 
 def test_memory_limit_and_endpoint_abort_are_otherwise_identical(monkeypatch):
