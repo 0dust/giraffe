@@ -50,22 +50,29 @@ vllm serve Qwen/Qwen2.5-1.5B-Instruct --max-model-len 4096 --max-num-seqs 8 \
   --speculative-config '{"method":"ngram","num_speculative_tokens":3}'
 ```
 
-The selector describes intent. A simultaneous change such as
-`--max-num-seqs 16` can confound the comparison. Read the full redacted
-deployment diff for additional changes and unknowns. Captured metadata and
-sampled discovery have limited scope and cannot verify all settings, continuity
-between samples, or replicas. The model operand in the recorded launch can be
-redacted even if the served model is known from other evidence.
+The selector describes intent. Declaring the whole `serving.launch_arguments`
+field would accept every argument change there, including a simultaneous
+change to `--max-num-seqs 16`. Use the individual selector to expose that
+extra change.
 
-Check both arms before applying either setting. These commands send no test
-traffic.
+Start a private directory for this experiment. Copy the exact inputs once
+and use those copies throughout. Keep credentials out of the files. Stop if
+the directory already exists or the copy fails.
+
+```sh
+mkdir -p runs && mkdir -m 700 runs/speculation &&
+  cp examples/experiments-speculation-off.yaml examples/experiments-speculation-on.yaml \
+    docs/experiments/support-pack.json runs/speculation/
+```
+
+Check both arms before applying either setting. These commands send no test traffic.
 
 ```sh
 for arm in off on; do
-  giraffe validate --config "examples/experiments-speculation-$arm.yaml" \
-    --request-pack docs/experiments/support-pack.json
-  giraffe preview --config "examples/experiments-speculation-$arm.yaml" \
-    --request-pack docs/experiments/support-pack.json
+  giraffe validate --config "runs/speculation/experiments-speculation-$arm.yaml" \
+    --request-pack runs/speculation/support-pack.json
+  giraffe preview --config "runs/speculation/experiments-speculation-$arm.yaml" \
+    --request-pack runs/speculation/support-pack.json
 done
 ```
 
@@ -87,24 +94,32 @@ with the same arm, apply that server setting, wait until the model is ready,
 and repeat the same preparation. For this recipe, start a fresh process, wait
 10 seconds after readiness, then start Giraffe without sending any extra
 inference requests. For a warmed workload, choose the same warm-up requests,
-order and wait times in advance and apply them to every run. Record the
-preparation, cache policy and any change in other traffic. An isolated server
-reduces interference. If other traffic cannot be controlled, record that
-uncertainty.
+order and wait times in advance and apply them to every run. A fresh process
+can still reuse a persistent cache.
+
+Record one row per attempt in `runs/speculation/notes.csv`, in actual run
+order. Use `unknown` for missing evidence. Keep redacted deployment evidence
+alongside the reports. Put run labels and preparation notes outside deployment
+metadata so they do not count as configuration changes.
+
+```csv
+sequence,folder,arm,preparation,cache policy and state,other traffic,deployment evidence
+1,aa1-a1,off,fresh process and 10 s wait,prefix caching enabled and initial state unknown,unknown,aa1-a1/report.json
+```
 
 Define these shell functions once from the repository root. Each output
 directory must be new or empty.
 
 ```sh
 run_a() {
-  giraffe run --config examples/experiments-speculation-off.yaml \
-    --request-pack docs/experiments/support-pack.json \
+  giraffe run --config runs/speculation/experiments-speculation-off.yaml \
+    --request-pack runs/speculation/support-pack.json \
     --output "runs/speculation/$1"
 }
 
 run_b() {
-  giraffe run --config examples/experiments-speculation-on.yaml \
-    --request-pack docs/experiments/support-pack.json \
+  giraffe run --config runs/speculation/experiments-speculation-on.yaml \
+    --request-pack runs/speculation/support-pack.json \
     --output "runs/speculation/$1"
 }
 ```
@@ -125,31 +140,34 @@ the labels refer to the first and second runs using the same A configuration.
 Each run contributes to at most one pair per comparison. Copies and extra
 measurement windows from the same run do not create independent repetitions.
 
+### Save the comparisons
+
 Compare the A/A controls first. Use `AB` as the chronological order of the
-two files for each control.
+two files for each control. For terminal output, omit `--json` and the
+redirection from either command. Both forms read the same saved reports.
 
 ```sh
 giraffe experiment --target vllm --point load_primary_combinations_short_short_constant_r2 \
   --pair AB runs/speculation/aa1-a1 runs/speculation/aa1-a2 \
-  --pair AB runs/speculation/aa2-a1 runs/speculation/aa2-a2
+  --pair AB runs/speculation/aa2-a1 runs/speculation/aa2-a2 \
+  --json > runs/speculation/controls.json
 ```
 
-Then compare the off/on pairs. Pass `--json` to the same command to export
-the structured result. Save the redacted arm configurations, exact request
-pack, deployment evidence, preparation notes, pairing command, run IDs and
-all reports together.
+Then compare the off/on pairs. Keep both commands with your notes. The
+exports record each pair's order, paths and run IDs.
 
 ```sh
 giraffe experiment --target vllm --point load_primary_combinations_short_short_constant_r2 \
   --pair AB runs/speculation/ab1-a runs/speculation/ab1-b \
   --pair BA runs/speculation/ba1-a runs/speculation/ba1-b \
   --pair AB runs/speculation/ab2-a runs/speculation/ab2-b \
-  --pair BA runs/speculation/ba2-a runs/speculation/ba2-b
+  --pair BA runs/speculation/ba2-a runs/speculation/ba2-b \
+  --json > runs/speculation/off-on.json
 ```
 
-The two-report [baseline comparison](running.md#compare-with-a-baseline) also
-works on the saved runs, with A as the baseline even for BA. Its regression
-tolerance can allow a slowdown to pass.
+Use the two-report [baseline comparison](running.md#compare-with-a-baseline)
+to check whether the same Load point still passes. Keep A as the baseline
+even for BA. Both arms can meet the limits while one is slower.
 
 ```sh
 giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
@@ -157,14 +175,23 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
 
 ### Read the evidence
 
-- Start with each arm's acceptance outcome and the pair's qualification. Check
-  scheduled or planned work, dispatch, sent requests, transport completions,
-  valid responses, scored responses and recorded work. A dispatch may end
-  before the request leaves the client. A completed transport can carry an
-  invalid response. An incompatible workload or incomplete window can leave
-  the pair without a comparative delta. For example, if B delivers only 40
-  of the 60 scheduled requests because the client could not keep up, a higher
-  token rate alone leaves the comparison inconclusive.
+- Start with each arm's acceptance outcome and the pair's qualification. In
+  each pair, use `a.observation.counts` and `b.observation.counts` to reconcile
+  the 60 scheduled requests with dispatches, sends, transport completions,
+  valid responses, scores and recorded requests. The run-wide totals in
+  `report.json` under `observations.request_counts` can also include preflight
+  and setup probes. A dispatch may end before the request leaves the client.
+  A completed transport can carry an invalid response. An incompatible
+  workload or incomplete window can leave the pair without a comparative
+  delta. For example, if B delivers only 40 of the 60 scheduled requests
+  because the client could not keep up, a higher token rate alone leaves
+  the comparison inconclusive.
+- In each export, open `pairs[].deployment_differences`. Review the complete
+  redacted `fields` diff and `launch_comparison` settings and warnings. Check
+  `confounded`, `unknown_fields` and `continuity` even for a matched pair.
+  The model operand can be redacted even when the served model is known.
+  Missing settings, continuity between samples and other replicas remain
+  unverified. A clean diff cannot prove only speculation changed.
 - Use `--skip-preflight` for both arms or neither. Even a target tested later
   can warm the server during preflight. For targets sharing a scheme, host
   and port, Giraffe withholds deltas when recorded inference preflights,
@@ -191,30 +218,43 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
   Differences in lengths, completions and drain can explain the arithmetic.
   Their underlying cause can remain unknown even in A/A controls.
 - Read first-answer and completion timing, generation pace, throughput,
-  errors and correctness with their sample counts and point scope. Report
+  errors and correctness with their sample counts and point scope. Short
+  answers can arrive in a single chunk. Giraffe withholds the pace delta
+  unless both arms have qualified pace for every valid response. Report
   correct, timely answers/s only with a configured timing limit and measured
-  scoring, timing and observation time. Partial scoring limits the result to
-  the scored subset. If failures leave different questions or materially
-  different mixes among valid responses, Giraffe withholds timing and
-  correctness differences for the affected groups and the overall point.
+  scoring, timing and observation time. If either arm has partial scoring,
+  accuracy covers only scored answers and Giraffe withholds the accuracy
+  delta. If failures leave different questions or materially different mixes
+  among valid responses, Giraffe withholds timing and correctness differences
+  for the affected groups and the overall point.
   Delivery rates and error rates still describe the attempted work. Comparing
   answer lengths requires comparable completions and complete output token
   counts. Positive deltas favor B for objective metrics. The
   calculation is B minus A for higher-is-better metrics and A minus B for
   lower-is-better metrics. Check the pair order and the A/A spread before
   interpreting a small change or relying on the direction of a single pair.
-  Keep invalid and inconclusive attempts in the record. The experiment
-  reports observed differences with no automatic setting recommendation. Its
-  exit code 0 means analysis finished. Use the pair qualification and each
-  run's acceptance status when interpreting the result.
-- Read speculation telemetry in each report's **Server observations**.
-  vLLM draft, proposal and acceptance counters describe activity over valid
-  scrape intervals and can include requests from other clients. High token
-  acceptance does not establish speedup. Server isolation alone does not
-  establish request-linked attribution. For SGLang the latest fresh
-  scheduler gauges describe one sample at a time. A workload-window acceptance
-  rate would require additional evidence. See
+  Using both orders can reduce order effects. Repetition cannot prove causality.
+- At this constant arrival rate, the baseline compares Load acceptance.
+  The experiment's timing percentiles describe the observed samples. A
+  p95 delta has no cross-run confidence interval or regression verdict here.
+  Where a baseline metric uses a regression threshold, insufficient samples
+  or an uncertainty interval crossing the threshold can leave it inconclusive.
+  Exit code 0 from `experiment` means analysis finished. Read each pair's
+  reasons, warnings and individual run results before drawing conclusions.
+- Compare each arm's `serving_telemetry` in the export with **Server observations**
+  in its HTML report. vLLM counters cover valid scrape intervals that can extend
+  beyond the Load window and include other clients. Isolating the server
+  reduces interference but cannot link counters to individual requests.
+  SGLang's latest scheduler gauges can describe an earlier interval, even
+  after a fresh scrape. Keep series separate and never treat a gauge as a
+  run-wide acceptance rate. See
   [speculative-decoding telemetry and coverage](workloads.md#serving-statistics).
+
+**Inconclusive example.** In a simulated matched pair, only one of two vLLM
+scrape intervals was usable. The server accepted 27 of 30 proposed draft
+tokens (90%) in that interval, but none of B's valid answers had scores. Both
+`deltas.correct_fraction` and `deltas.correct_work_per_second` are `null`.
+The acceptance ratio establishes neither a speedup nor preserved correctness.
 
 The historical variation reported in [issue #195](https://github.com/0dust/giraffe/issues/195)
 remains unexplained without the original reports and their workload settings.
