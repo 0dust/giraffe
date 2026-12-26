@@ -5,7 +5,7 @@ import json
 import httpx
 import pytest
 
-from giraffe import runner
+from giraffe import answer_evaluation, runner
 from giraffe.answer_evaluation import CORRECTNESS_REASSESSMENT_KEY, recheck_correctness
 from giraffe.cli_parser import load_report
 from giraffe.measurement_text import recheck_lines
@@ -144,7 +144,7 @@ def test_saved_correctness_does_not_relax_an_unfinished_check_to_pass(saved_run)
     assert "budget" in result["revised"]["reason"].lower()
 
 
-@pytest.mark.parametrize("tamper", ["score", "membership", "published_reason", "version", "unfinished", "old_schema", "journal"])
+@pytest.mark.parametrize("tamper", ["score", "membership", "published_reason", "saved_reason", "status", "version", "unfinished", "old_schema", "journal"])
 def test_saved_correctness_rejects_incompatible_evidence(saved_run, tamper):
     _, saved, _ = saved_run()
     verdict = check(saved, "correctness")
@@ -155,6 +155,10 @@ def test_saved_correctness_rejects_incompatible_evidence(saved_run, tamper):
         saved.requests.append(saved.requests[0])
     elif tamper == "published_reason":
         verdict.finding_summary = "Different reason"
+    elif tamper == "saved_reason":
+        data["reason"] = "Different reason"
+    elif tamper == "status":
+        verdict.status = "pass"
     elif tamper == "version":
         data["version"] = True
     elif tamper == "unfinished":
@@ -165,6 +169,17 @@ def test_saved_correctness_rejects_incompatible_evidence(saved_run, tamper):
         saved.observations["interrupted"] = True
     with pytest.raises(ValueError):
         recheck(saved, .9)
+
+
+def test_recheck_survives_reworded_verdicts(saved_run, monkeypatch):
+    _, saved, _ = saved_run(wrong=0, original_min=.9)
+    published = check(saved, "correctness").summary
+    monkeypatch.setattr(answer_evaluation, "correctness_sentence", lambda *args, **kwargs: "New wording")
+    result = recheck(saved, .8)
+
+    assert result["original"]["status"] == result["revised"]["status"] == "pass"
+    assert result["original"]["reason"] == published
+    assert result["revised"]["reason"].startswith("New wording")
 
 
 @pytest.mark.parametrize("minimum", [True, "0.5", -.01, 1.01, float("nan"), float("inf")])

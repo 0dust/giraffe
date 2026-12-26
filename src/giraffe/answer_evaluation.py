@@ -466,7 +466,8 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
     old_status, old_reason, old_metrics = _assess(records, limits, execution, facts)
     verified = {*_COUNT_KEYS, "accuracy", "evidenced_overlap", "low_confidence", "reason_code",
                 "concurrency_evidence", "configured_concurrency", "evidenced_overlap_capped_at"}
-    if (old_status != check.status or old_reason != saved["reason"]
+    # The verdict must reproduce, not its wording; the saved wording is covered by the inputs hash above.
+    if (old_status != check.status
             or any(type(old_metrics.get(key)) is not type(check.metrics.get(key))
                    or old_metrics.get(key) != check.metrics.get(key) for key in verified)):
         raise ValueError("Saved evidence does not reproduce the original Answer correctness result.")
