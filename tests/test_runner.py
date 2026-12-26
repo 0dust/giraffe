@@ -736,7 +736,9 @@ def test_load_stop_cause_does_not_depend_on_the_target_name(monkeypatch, client,
             type(self).sent += 1
             if stop != "endpoint" or self.sent == 1:
                 return await super().execute(spec, **kwargs)
-            await asyncio.sleep(.084)
+            # Two quick failures, then a request still open when the watchdog aborts the endpoint.
+            # Without one in flight, the event order decides whether the abort text is recorded.
+            await asyncio.sleep(.01 if self.sent <= 3 else 60)
             return RequestRecord(id=uuid.uuid4().hex, target=self.target.name, fixture_id=spec.fixture_id,
                 scenario=spec.scenario, check_ids=spec.check_ids, started_at="now", status="failed",
                 valid=False, error="connect error", error_code=rc.REQUEST_FAILED, exception_class="ConnectError")
