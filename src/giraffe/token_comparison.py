@@ -17,8 +17,6 @@ SIDES = ("baseline", "current")
 CHECKS = frozenset({"correctness", "json", "context"})
 # Options that only ask the server to report more leave the generated tokens unchanged.
 _EVIDENCE_OPTIONS = frozenset({"logprobs", "top_logprobs", "stream_options"})
-# Servers leave out the tokens that mark where reasoning starts and ends. Known formats use at most 10.
-_REASONING_MARKER_TOKENS = 16
 _REPLACEMENT_CHARACTER = "\ufffd".encode()
 
 # Why a prompt has no result, and what to change. A null step means the reason already says it.
@@ -34,8 +32,11 @@ REASONS: dict[str, tuple[str, str | None]] = {
         "llama.cpp needs request_options logprobs: true and top_logprobs: 1. "
         "mlx-lm needs stream: false and request_options.logprobs: true."),
     "token_identity_missing": ("The server did not give every token an ID or exact bytes", None),
-    "token_count_missing": ("The server did not say how many tokens it generated", None),
-    "token_data_incomplete": ("The token data does not cover the whole reply", None),
+    "token_count_missing": (
+        "The server did not say how many tokens it generated",
+        "Set request_options.stream_options.include_usage to true. Giraffe adds it on its own unless the server "
+        "refuses it or request_options sets stream_options."),
+    "token_data_incomplete": ("The token data does not match every token the server counted", None),
     "identity_differs": ("The runs identify tokens in different ways", None),
     "replies_vary": ("Repeated replies differ within one run", None),
     "text_differs": ("The reported tokens match but the reply text differs", None),
@@ -74,21 +75,25 @@ def _reply_text(record: RequestRecord) -> bytes:
 
 
 def _covers_reply(record: RequestRecord, pieces: list[bytes | None], text: bytes, stop_listed: bool) -> bool:
-    """Whether every token the server counted is listed, or is one that servers are known to leave out."""
-    if (record.reasoning_tokens or 0) > record.completion_tokens:
-        return False  # The count leaves out reasoning, so it cannot show whether the list does too.
+    """Whether the server listed every token it counted. One missing token makes every later position wrong."""
     unlisted = record.completion_tokens - len(pieces) - stop_listed
     joined = None if None in pieces else b"".join(pieces)
+    if (record.reasoning_tokens or 0) > record.completion_tokens:
+        return False  # The count leaves out reasoning, so it cannot show whether the list does too.
     if joined != text:
         # Reasoning markers and stripped spaces keep a complete list from spelling the text exactly.
         return unlisted == 0 and (joined is None or all(
             part.strip().encode() in joined for part in (record.reasoning, record.output)))
     if record.tool_calls or record.finish_reason not in {"stop", "length"}:
         return False  # The list holds the text only, so nothing shows the call.
-    # One entry can hold a character built from several tokens.
-    merged = sum(len(raw) - 1 for raw in pieces if not raw.isascii())
-    unlisted_stop = record.finish_reason == "stop" and not stop_listed
-    return unlisted <= merged + unlisted_stop + (_REASONING_MARKER_TOKENS if record.reasoning else 0)
+    if record.reasoning_tokens and not record.reasoning:
+        from .fixtures import final_answer
+        if not final_answer(record.output)[1]:
+            return False  # The server counted reasoning that the reply does not show.
+    if record.finish_reason == "stop" and not stop_listed and not record.reasoning and not record.reasoning_tokens:
+        # Servers count the stop token but may not list it. It comes last, so it moves no position.
+        return unlisted in {0, 1}
+    return unlisted == 0
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],

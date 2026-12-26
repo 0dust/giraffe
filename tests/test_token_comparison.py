@@ -222,14 +222,34 @@ def test_conflicting_ids_and_partial_bytes_are_unknown():
         assert reply("x", *STORY, reported=reported).answer_tokens.reason == "token_identity_missing"
 
 
-def test_tokens_servers_are_known_to_leave_out():
-    """Counts seen on Ollama: the stop token, reasoning markers, and one entry for a character of several tokens."""
-    assert reply("stop", *STORY, completion_tokens=5).answer_tokens.reason is None
-    thinking = dict(reported=entries("two", " 4"), reasoning="two", text=" 4")
-    assert reply("markers", completion_tokens=7, **thinking).answer_tokens.reason is None
-    assert reply("hidden", completion_tokens=40, **thinking).answer_tokens.reason == "token_data_incomplete"
-    assert reply("emoji", "a", "😀", completion_tokens=6).answer_tokens.reason is None
-    assert reply("hidden", "a", "😀", completion_tokens=7).answer_tokens.reason == "token_data_incomplete"
+@pytest.mark.parametrize("changes,complete", [
+    ({"pieces": STORY}, True),
+    ({"pieces": STORY, "finish_reason": "length"}, True),
+    # Servers count the stop token but may not list it.
+    ({"pieces": STORY, "completion_tokens": 5}, True),
+    ({"pieces": STORY, "completion_tokens": 5, "finish_reason": "length"}, False),
+    ({"pieces": STORY, "completion_tokens": 6}, False),
+    # The server lists more tokens than it counted.
+    ({"pieces": STORY, "completion_tokens": 1}, False),
+    ({"pieces": STORY, "completion_tokens": 3}, False),
+    # A counted reasoning token that the reply does not show is not the stop token.
+    ({"pieces": ("4",), "completion_tokens": 2, "reasoning_tokens": 1}, False),
+    ({"pieces": ("4",), "completion_tokens": 1, "reasoning_tokens": 1}, False),
+    ({"pieces": ("😀",), "completion_tokens": 4, "reasoning_tokens": 3, "finish_reason": "length"}, False),
+    ({"pieces": ("<think>", "two", "</think>", "4"), "completion_tokens": 4, "reasoning_tokens": 1}, True),
+    # One entry holds a character built from two tokens, so later positions are wrong.
+    ({"pieces": ("😀", "A"), "completion_tokens": 3, "finish_reason": "length"}, False),
+    ({"pieces": ("😀", "A"), "completion_tokens": 4}, False),
+    ({"pieces": ("😀", "A"), "completion_tokens": 3}, True),
+    # Ollama counts the markers around reasoning but does not list them.
+    ({"pieces": ("two", "4"), "reasoning": "two", "text": "4", "completion_tokens": 7}, False),
+    ({"pieces": ("two", "4"), "reasoning": "two", "text": "4", "completion_tokens": 3}, False),
+    ({"pieces": ("<think>", "two", "</think>", "4"), "reasoning": "two", "text": "4"}, True),
+])
+def test_every_counted_token_must_be_listed(changes, complete):
+    changes = dict(changes)
+    record = reply("x", *changes.pop("pieces"), **changes)
+    assert record.answer_tokens.reason == (None if complete else "token_data_incomplete")
 
 
 @pytest.mark.parametrize("counts", [(4, 5), (5, 4)])
@@ -299,7 +319,7 @@ def token_report(name, *pieces, retention="all"):
     report.manifest["config"]["retention"] = retention
     for record in report.requests:
         record.sent, record.reasoning, record.output = True, "", "".join(pieces)
-        record.completion_tokens = len(pieces)
+        record.completion_tokens, record.reasoning_tokens, record.finish_reason = len(pieces), None, "stop"
         record.answer_tokens = answer_tokens(record, PAYLOAD, entries(*pieces))
     return report
 
@@ -342,7 +362,7 @@ def test_tokens_never_change_the_verdict(after):
 
 
 def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all", prompt="Tell a story",
-                 deltas=None, finish="stop", count=None, **options):
+                 deltas=None, finish="stop", count=None, reasoning_tokens=0, **options):
     """One saved question asked through the real client, stream parser and runner.
 
     ``deltas`` replaces the reply with (delta, listed tokens) pairs. ``count`` is the server's own token count.
@@ -364,7 +384,8 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
         total = len(output.split()) + 1 if count is None else count
         if total and mode != "logprob_rejected":
             events.insert(-1, data({"choices": [], "usage": {
-                "prompt_tokens": 5, "completion_tokens": total, "total_tokens": 5 + total}}))
+                "prompt_tokens": 5, "completion_tokens": total, "total_tokens": 5 + total,
+                "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}}))
         yield from events
 
     with monkeypatch.context() as patch, SimEndpoint(mode=mode, first_token_delay=.01) as endpoint:
@@ -461,6 +482,7 @@ def city_call(city):
 
 @pytest.mark.parametrize("reason,first,second,server", [
     ("token_data_incomplete", {}, {}, {"count": 33}),
+    ("token_data_incomplete", {}, {}, {"count": 2, "reasoning_tokens": 1}),
     ("token_count_missing", {}, {}, {"count": 0}),
     ("token_data_incomplete", {"function_call": city_call("Rome")}, {"function_call": city_call("Oslo")}, {"count": 1}),
     ("token_data_incomplete", {"function_call": city_call("Rome")}, {"function_call": city_call("Oslo")},
@@ -468,7 +490,7 @@ def city_call(city):
     ("token_data_incomplete", {"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": city_call("Rome")}]},
      {"tool_calls": [{"index": 0, "id": "b", "type": "function", "function": city_call("Oslo")}]},
      {"count": 9, "finish": "tool_calls"}),
-], ids=["hidden_reasoning", "no_count", "function_call", "function_call_cut_off", "tool_call"])
+], ids=["hidden_reasoning", "one_hidden_reasoning_token", "no_count", "function_call", "function_call_cut_off", "tool_call"])
 def test_streamed_replies_with_unlisted_content_are_unknown(monkeypatch, local_tokenizer, reason, first, second, server):
     runs = [measured_run(monkeypatch, "Checking", deltas=[({"content": "Checking"}, ["Checking"]), (extra, None)], **server)
             for extra in (first, second)]
