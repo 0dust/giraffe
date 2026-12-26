@@ -300,22 +300,51 @@ def test_ollama_rates_compare_only_on_one_reported_version(monkeypatch, before, 
     assert (row["tokens_per_second"] is None) is (reason is not None)
 
 
-def test_ollama_version_changed_during_a_run_withholds_the_comparison(monkeypatch):
+def fail_show_after_traffic(monkeypatch):
+    """Fail the end-of-run /api/show, which discovery needs before it keeps the version."""
+    original = _Scenario.post_other
+
+    def post_other(self, path):
+        if path == "/api/show" and self.endpoint.requests:
+            yield from self._json(503, {"error": "unavailable"})
+        else:
+            yield from original(self, path)
+
+    monkeypatch.setattr(_Scenario, "post_other", post_other)
+
+
+@pytest.mark.parametrize("final_version", ["0.40.17", "0.40.26"])
+@pytest.mark.parametrize("show_fails", [False, True])
+def test_ollama_version_must_be_read_unchanged_at_the_end_of_the_run(monkeypatch, final_version, show_fails):
     original = _Scenario.get
 
     def upgraded_after_traffic(self, path):
         if path == "/api/version" and self.endpoint.requests:
-            yield from self._json(200, {"version": "0.40.26"})
+            yield from self._json(200, {"version": final_version})
         else:
             yield from original(self, path)
 
     set_prefill_nonces(monkeypatch, 6)
     old, = runs(monkeypatch, ollama_plan())
     monkeypatch.setattr(_Scenario, "get", upgraded_after_traffic)
+    if show_fails:
+        fail_show_after_traffic(monkeypatch)
     current, = runs(monkeypatch, ollama_plan())
     row = rates(compare_baseline(saved(current), saved(old)))[1024]
-    assert row["tokens_per_second"] is None
-    assert row["exclusions"] == {"prefill_engine_version_unavailable": 3}
+    withheld = show_fails or final_version != "0.40.17"
+    assert row["exclusions"] == ({"prefill_engine_version_unavailable": 3} if withheld else {})
+    assert (row["tokens_per_second"] is None) is withheld
+
+
+@pytest.mark.parametrize(("middle", "matched"), [
+    ({}, 3), ({"runtime.version": {"reported": {"value": "0.40.26", "provenance": "runtime-reported"}}}, 0),
+], ids=["failed", "different"])
+def test_ollama_version_read_during_the_run_may_fail_but_not_differ(monkeypatch, middle, matched):
+    set_prefill_nonces(monkeypatch, 6)
+    old, current = runs(monkeypatch, ollama_plan(), ollama_plan())
+    observation, = current.observations["targets"].values()
+    observation["deployment_history"].insert(0, {"fields": middle})
+    assert rates(compare_baseline(saved(current), saved(old)))[1024]["matched"] == matched
 
 
 def test_identical_per_position_builds_do_not_make_a_mixed_build_cohort_comparable(monkeypatch):

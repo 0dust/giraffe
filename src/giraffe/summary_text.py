@@ -422,7 +422,8 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
                           f"(new {number(row.get('processed_tokens_median'))}"
                           f" / cached {number(row.get('cached_tokens_median'))})")
                 measurement = f"{rate} · " if condition == "cold" else ""
-                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · {PREFILL_SOURCES[row['source']]} timings · per request"))
+                engine = " ".join(filter(None, (PREFILL_SOURCES[row["source"]], row.get("engine_version"))))
+                lines.append((0, f"{scope}: {measurement}{samples} · {counts}{first} · {engine} timings · per request"))
                 if condition == "cache_hit":
                     prompt_ms = row.get("prompt_ms_median")
                     time = f" · prompt time {number(prompt_ms, 1)} ms" if prompt_ms is not None else ""

@@ -23,7 +23,7 @@ from .performance import UnavailableKpis, default_window_summaries
 from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
                       PREFILL_SCOPE, THRESHOLDS, saved_settings,
                       summary_text as prefill_summary_text, validated_condition_summary)
-from .reporting import comparison_summary, request_count_breakdown, request_count_summary
+from .reporting import comparison_summary, ollama_version, request_count_breakdown, request_count_summary
 from .server_errors import server_error_lines
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
@@ -118,6 +118,7 @@ def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
             for entry in raw_entries:
                 if isinstance(entry, dict) and type(length := entry.get("requested_input_tokens")) is int:
                     entries[length].append(entry)
+        version = ollama_version(report, check.target)
         lengths = []
         for length in settings.input_tokens:
             candidates = entries[length]
@@ -128,6 +129,9 @@ def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
                     known_definition, records_by_condition[check.target, length, PLANNED_CACHE[condition]])
                 for condition, planned in ((COLD, settings.cold_repeats), (CACHE_HIT, 1))
             }
+            for row in measurements.values():
+                if version and row["state"] == states.PREFILL_MEASURED and row["source"] == "ollama.timings":
+                    row["engine_version"] = version
             lengths.append({"requested_input_tokens": length, "conditions": measurements})
         summary = prefill_summary_text(lengths)
         if isinstance(note := prefill.get("note"), str) and note:

@@ -13,7 +13,7 @@ from giraffe.run_wire import api_report
 from giraffe.summary_model import build_run_summary
 from giraffe.summary_text import extra_section
 from tests.test_prefill import LLAMACPP, OLLAMA, check, plan, runs, terminal_lines
-from tests.test_prefill_comparison import set_prefill_nonces
+from tests.test_prefill_comparison import fail_show_after_traffic, set_prefill_nonces
 from tests.test_prefill_execution import run_prefill_context_rejection
 from tests.test_report_export import rendered_text
 from tests.test_ux_results import run_render_checks
@@ -266,26 +266,36 @@ def test_saved_baseline_renders_matched_rates_and_withheld_sibling(monkeypatch, 
 
 
 @pytest.mark.realtime(reason="renders the Ollama results and comparison from the standalone report in Node")
-def test_ollama_source_and_missing_version_are_visible_everywhere(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("discovery", "show_fails", "version"), [
+    ("ollama", False, "0.40.17"), ("ollama", True, None), ("none", False, None),
+], ids=["reported", "end-read-failed", "no-discovery"])
+def test_ollama_source_and_version_are_visible_everywhere(monkeypatch, tmp_path, discovery, show_fails, version):
     set_prefill_nonces(monkeypatch, 6)
-    options = {"timings": OLLAMA, "settings": {"input_tokens": [1024]}, "stream": True}
+    if show_fails:
+        fail_show_after_traffic(monkeypatch)
+    options = {"timings": {**OLLAMA, "version": "0.40.17"}, "settings": {"input_tokens": [1024]}, "stream": True,
+               "target": {"deployment": {"discovery": discovery}}}
     baseline, current = runs(monkeypatch, plan(**options), plan(**options))
     write_report(compare_baseline(current, baseline), tmp_path)
     restored = RunReport.model_validate_json((tmp_path / "report.json").read_text())
-    source, reason = "Ollama timings · per request", "Ollama version not reported or changed during the run (3)"
+    source = f"Ollama {version} timings · per request" if version else "Ollama timings · per request"
+    reason = "Ollama version not reported or changed during the run (3)"
 
     _, lines = terminal_lines(restored)
     assert sum(source in line for _, line in lines) == 2
     assert (1, "Ollama reports whole milliseconds, so this rate may be overstated by up to about 25%.") in lines
     summary = build_run_summary(restored)
     _, compared = extra_section(summary, next(section for section in summary.sections if section.kind == "baseline"))
-    assert (2, reason) in compared
+    assert ((2, reason) in compared) is (version is None)
 
     display = next(row for row in api_report(restored)["checks"] if row["id"] == "prefill")
+    measured = display["metrics"]["prefill"]["lengths"][0]["conditions"].values()
+    assert [row.get("engine_version") for row in measured] == [version] * 2
     run_render_checks(r"""
 const savedCheck = %s, html = renderCheck(savedCheck, report([savedCheck]));
 assert.equal(html.split(%s).length, 3);
 """ % (json.dumps(display), json.dumps(source)))
     assert write_report_html(tmp_path).status == WRITTEN
     assert source in rendered_text(tmp_path)
-    assert reason in rendered_text(tmp_path, hash="#results/comparison", selector="#main", checks=False)
+    comparison = rendered_text(tmp_path, hash="#results/comparison", selector="#main", checks=False)
+    assert (reason in comparison) is (version is None)

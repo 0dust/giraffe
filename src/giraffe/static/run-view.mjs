@@ -759,7 +759,8 @@ export function renderPrefillResults(p){
     if(!measured)return `<tr>${cells}<td>Unavailable${infoHelp(key,heading,row.reason||'No qualified sample.',notes?`<p>${escape(notes)}</p>`:'')}</td><td>${samples}</td><td>—</td><td>—</td><td>${first}</td><td>—</td></tr>`;
     const rate=prefillRate(row.median_tokens_per_second);
     const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${rate} for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
-    return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${prefillSources[row.source]||'Engine'} timings · per request</td></tr>`;
+    const engine=[prefillSources[row.source]||'Engine',row.engine_version].filter(Boolean).join(' ');
+    return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${escape(engine)} timings · per request</td></tr>`;
   }));
   return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }

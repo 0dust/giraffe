@@ -2948,22 +2948,30 @@ def _prefill_saved_positions(run, target, settings):
     return positions, None
 
 
-def _prefill_engine_build(run, target, record):
-    """Identify the source and build behind a rate, or None unless Ollama itself reported one version for the run."""
-    source = record.prefill.source
-    if source == "llamacpp.timings":
-        return source, record.prefill_build_sha256
+def ollama_version(run, target) -> str | None:
+    """Return the one version Ollama itself reported, if discovery read it at both the start and end of the run."""
     try:
-        deployment = run.observations["targets"][target]["deployment"]
+        observation = run.observations["targets"][target]
+        history = observation["deployment_history"]
         reported = [snapshot["fields"].get("runtime.version", {}).get("reported")
-                    for snapshot in (deployment, *(deployment.get("observed_changes") or ()))]
+                    for snapshot in (observation["deployment"], *history)]
+        # A read during the run can time out under load. Without the last one, a version change could go unseen.
+        if not history or reported[0] is None or reported[-1] is None:
+            return None
         # A configured collector can replace the version Ollama reported with a stale one.
         (provenance, version), = {(fact["provenance"], fact["value"]) for fact in reported if fact is not None}
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
-    if provenance != "runtime-reported" or not isinstance(version, str) or not version:
-        return None
-    return source, version
+    return version if provenance == "runtime-reported" and isinstance(version, str) and version else None
+
+
+def _prefill_engine_build(run, target, record):
+    """Identify the source and build behind a rate, or None when the Ollama version is not established."""
+    source = record.prefill.source
+    if source == "llamacpp.timings":
+        return source, record.prefill_build_sha256
+    version = ollama_version(run, target)
+    return None if version is None else (source, version)
 
 
 def _compare_prefill_rates(report, baseline, target, config, old_config, traffic, *, settings_differ):

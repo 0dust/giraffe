@@ -735,7 +735,8 @@ workload positions on the same reported build with comparable token counts,
 request settings, routing and traffic. Ollama responses carry no version, so
 both runs need `deployment: {discovery: ollama}` and Ollama itself must report the
 same, unchanged version. A configured or collector-supplied version does not
-qualify. Compare saved runs with
+qualify. Discovery must read the version at both the start and end of the run,
+and measured Ollama rows then show it. Compare saved runs with
 `giraffe compare runs/after --baseline runs/before` to see the rates, matched
 sample counts, and reasons for unavailable comparisons. Rerun older Prefill
 baselines with the v4 measurement definition before comparing rates.
