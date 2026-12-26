@@ -145,9 +145,10 @@ def test_multi_user_warm_up_is_neither_named_nor_the_default_window():
     assert value.performance["targets"][0]["default_window"] == "full:multi_user_2_measurement"
 
 
-def test_window_is_not_named_when_its_label_does_not_identify_it():
+@pytest.mark.parametrize("scored", ["tool_order_id", "tool_order__id", "tool_order-id_"])
+def test_window_is_not_named_when_its_label_does_not_identify_it(scored):
     # Both fixture ids read "Tool order id" in the menu, with the same times and counts.
-    replies = (tool("failed", "tool_order-id", 2000, status="failed", valid=False), tool("scored", "tool_order_id", 3000, score=True))
+    replies = (tool("failed", "tool_order-id", 2000, status="failed", valid=False), tool("scored", scored, 3000, score=True))
     value = run(generation(start=0, end=1000), *replies)
     assert len({label(value, f"full:{reply.scenario}") for reply in replies}) == 1
     assert not assert_window_advice(value)

@@ -9,6 +9,11 @@ NAMED = re.compile(r'Choose "(.+)" in the Measurement menu\.')
 UNNAMED = re.compile(r"\b(?:choose|pick|select|open)\b[^.\"]*\bwindow\b|Measurement menu", re.I)
 
 
+def shown(text):
+    """Text as a browser displays it, with each run of whitespace as one space."""
+    return " ".join(text.split())
+
+
 def menu(target, selected):
     """The other windows ``performanceWindowOptions`` (run-view.mjs) lists while ``selected`` is open."""
     hidden = {cohort["id"] for cohort in target["cohorts"] if cohort["measurement_scope"] is False}
@@ -40,7 +45,7 @@ def assert_window_advice(value):
                 if not match or key is None:
                     continue  # The shared line only stands for rows with the same action, checked here themselves.
                 assert len(action) <= LIMITS["action"], action
-                found = [window for window in menu(target, wid) if window["selection_label"] == match[1]]
+                found = [window for window in menu(target, wid) if shown(window["selection_label"]) == shown(match[1])]
                 assert [window["id"] for window in found] == [row["action_window"]], (wid, key, action, "not one menu entry")
                 window, rule = found[0], RULES.get(key)
                 other = opened[window["id"]]["summaries"][window["id"]]["metrics"][key]

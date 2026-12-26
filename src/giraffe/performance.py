@@ -1158,6 +1158,7 @@ def _window_catalog(name, records, observation):
     cohorts = []
     for key, group in groups.items():
         check, label = _cohort_label(group, observation)
+        label = " ".join(label.split())  # As a browser shows it: "order__id" would read the same as "order-id".
         cohorts.append(dict(id=key, label=label, check=check, request_count=len(group),
             valid_completions=sum(request_outcome(row) == "ok" for row in group),
             preparation=all(_preparation(row) for row in group),
