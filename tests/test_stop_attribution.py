@@ -9,7 +9,7 @@ import threading
 import httpx
 import pytest
 
-from giraffe import conditions, judging, runner, states, summary_model, web
+from giraffe import conditions, judging, reason_codes as rc, runner, states, summary_model, web
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe.models import RunReport, Target
 from giraffe.stop_cause import StopSignal
@@ -414,6 +414,30 @@ def test_shutdown_recheck_keeps_the_published_sentence(monkeypatch, client):
     saved = RunReport.model_validate_json(report.model_dump_json())
     result = recheck_correctness(saved, target="service", min_correctness=.5)
     assert result["original"]["reason"] == result["revised"]["reason"] == row.summary
+
+
+@pytest.mark.parametrize("event_type", [UserStop, Shutdown])
+@pytest.mark.parametrize("check", ["first_output", "correctness"])
+def test_recheck_rejects_a_contradicted_stop_explanation(monkeypatch, client, check, event_type):
+    from giraffe.answer_evaluation import recheck_correctness
+    from giraffe.first_answer import recheck_first_answer
+
+    def recheck(**edit):
+        saved = report.model_copy(deep=True)
+        for name, value in edit.items():
+            setattr(next(row for row in saved.checks if row.id == check), name, value)
+        saved = RunReport.model_validate_json(saved.model_dump_json())
+        if check == "correctness":
+            return recheck_correctness(saved, target="service", min_correctness=.5)
+        return recheck_first_answer(saved, target="service", first_output_ms=500)
+
+    report, _ = stop_during(monkeypatch, check, event_type)
+    assert recheck()["original"]["status"] == "inconclusive"
+    other = "cancelled" if event_type is Shutdown else "shutdown"
+    for edit in ({"summary": "Run deadline reached before this check finished."}, {"reasons": []},
+                 {"reasons": [rc.reason("time_limited")]}, {"reasons": [rc.reason("run_stopped", stop_kind=other)]}):
+        with pytest.raises(ValueError, match="inconsistent stop explanation"):
+            recheck(**edit)
 
 
 # --- 5. Request records follow the latched cause ---
