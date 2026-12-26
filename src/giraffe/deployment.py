@@ -326,9 +326,12 @@ class _ResponseTooLarge(ValueError):
     """A discovery response body exceeded its byte bound."""
 
 
-async def _read(client, url, *, body=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
+async def _read(client, url, *, body=None, limit=MAX_DEPLOYMENT_BODY_BYTES, headers=None):
+    """The JSON body; ``headers``, when given, is filled with the response's own."""
     async with client.stream("POST" if body is not None else "GET", url, json=body) as response:
         response.raise_for_status()
+        if headers is not None:
+            headers.update(response.headers)
         data = bytearray()
         async with aclosing(response.aiter_bytes()) as chunks:
             async for chunk in chunks:
@@ -553,7 +556,8 @@ class _RunStopped(Exception):
     """The run stopped or its deadline passed before a runtime route could be read."""
 
 
-async def _read_runtime_route(target, config, route, *, deadline=None, stop=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
+async def _read_runtime_route(target, config, route, *, deadline=None, stop=None, limit=MAX_DEPLOYMENT_BODY_BYTES,
+                              headers=None):
     """GET one route on the target's origin within the run budget; no inference request."""
     from .client import _headers
 
@@ -568,7 +572,7 @@ async def _read_runtime_route(target, config, route, *, deadline=None, stop=None
         client = await asyncio.to_thread(_discovery_client, config, remaining)
         async with client:
             client.headers.update(_headers(target))
-            return await _read(client, url, limit=limit)
+            return await _read(client, url, limit=limit, headers=headers)
 
 
 async def model_residency(target, config, *, deadline=None, stop=None):
@@ -617,6 +621,7 @@ _PLACEMENT_INVALID_VALUES = "Runtime reported invalid placement values."
 _PLACEMENT_NOT_LOADED = "Requested model was not loaded when placement was observed."
 _PLACEMENT_AMBIGUOUS = "Runtime listed the requested model more than once; placement is ambiguous."
 _PLACEMENT_OBSERVED = "Runtime reported placement for the requested model."
+_PLACEMENT_CACHED = "Runtime placement came from an HTTP cache, so it may predate this run."
 
 
 class _PlacementUnavailable(Exception):
@@ -632,7 +637,8 @@ def unknown_placement(target, reason):
 
 
 def _byte_count(value):
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    # Runtimes report signed 64-bit sizes; anything larger is not a measurement and cannot be displayed.
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 63
 
 
 def _single_match(matches):
@@ -768,10 +774,18 @@ async def model_placement(target, config, *, deadline=None, stop=None):
         return unknown_placement(target, _PLACEMENT_UNREPORTED[discovery])
     result = unknown_placement(target, _PLACEMENT_INVALID_INVENTORY)
     result["source"] = f"{discovery} {route}"
+    headers = {}
     try:
         payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop,
-                                            limit=MAX_PLACEMENT_BODY_BYTES)
+                                            limit=MAX_PLACEMENT_BODY_BYTES, headers=headers)
         result["collected_at"] = now()
+        if target.deployment.expected_placement:
+            # A verdict needs a reading of the server that answered, taken now.
+            backend, age = headers.get("x-backend-id") or headers.get("x-replica-id"), headers.get("age", "")
+            if backend:
+                result["backend_id"] = sanitize(backend)
+            if age.isdigit() and age.strip("0"):
+                raise _PlacementUnavailable(_PLACEMENT_CACHED)
         try:
             parsed = _PLACEMENT_PARSERS[discovery](payload, target)
         except (TypeError, AttributeError, KeyError):
@@ -1042,6 +1056,11 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, digest_by_
                                 result["fields"].setdefault(f"{category}.{key}", {})["reported"] = (
                                     _fact(value, "runtime-reported", deployment.scope, now())
                                 )
+                    if deployment.expected_placement:
+                        # A collector replaces "reported" below; the placement verdict needs the runtime's own identity.
+                        result["runtime_reported"] = {path: result["fields"][path]["reported"]
+                                                      for path in ("model.digest", "runtime.version")
+                                                      if "reported" in result["fields"].get(path, {})}
                 if deployment.collector_url:
                     # Separate configured collector never inherits inference credentials.
                     client.headers.clear()

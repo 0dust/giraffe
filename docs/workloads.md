@@ -1737,11 +1737,14 @@ The result is inconclusive, never a CPU verdict, when:
 
 - Placement was not observed: any unavailable or memory-only reading described above.
 - The target can reach several servers: a gateway route, a target that another target
-  names as `parent`, or responses from more than one backend ID. Test each server as its
-  own target.
+  names as `parent`, or more than one backend ID across the responses and the placement
+  reading. Test each server as its own target.
+- Responses name a model that is neither the requested one nor the one whose placement was read.
+- The placement reading came from an HTTP cache (a positive `Age` header).
 - The loaded model's digest differs from a declared `deployment.model.digest`, or from the
   one the runtime reports at the end of the run. Case and a `sha256:` prefix are ignored,
-  and 12 or more declared hex characters match as a prefix. A missing digest is not a mismatch.
+  and 12 or more declared hex characters match as a prefix. A missing digest is not a mismatch,
+  and a collector's digest is never used here.
 - llama.cpp reports a split and `gpu` is expected. It keeps some weights in host memory even
   with every layer on the GPU, so use `partial`.
 - llama.cpp keeps every weight in host memory but allocated GPU memory for context or compute

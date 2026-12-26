@@ -50,15 +50,15 @@ def reading(placement="gpu", *, digest=None, basis="total_allocation", **changes
             **({"digest": digest} if digest else {}), **changes}
 
 
-def reported(value, at=AFTER, provenance="runtime-reported"):
-    return {"reported": {"value": value, "provenance": provenance, "collected_at": at}}
+def reported(value, at=AFTER):
+    return {"value": value, "provenance": "runtime-reported", "collected_at": at}
 
 
 def evaluate(record, cfg=None, *, declared=None, end=None, records=()):
     cfg = cfg or config()
     fields = {} if declared is None else {"model.digest": {"configured": {"value": declared}}}
     observation = {"deployment": {"fields": fields, "model_placement": record},
-                   "deployment_history": [] if end is None else [{"fields": end}]}
+                   "deployment_history": [] if end is None else [{"runtime_reported": end}]}
     return evaluate_placement(cfg, cfg.targets[0], observation, records)
 
 
@@ -145,8 +145,8 @@ def test_a_target_without_a_placement_record_is_unverified(observation):
     assert_unverified(check, "not_observed", "Placement was not read for this target.")
 
 
-def responses(*backends, target="local"):
-    return [SimpleNamespace(target=target, backend_id=backend) for backend in backends]
+def responses(*backends, target="local", model=None):
+    return [SimpleNamespace(target=target, backend_id=backend, observed_model=model) for backend in backends]
 
 
 def test_one_reading_cannot_cover_several_servers():
@@ -157,6 +157,32 @@ def test_one_reading_cannot_cover_several_servers():
     # One backend, or another target's backends, leave this endpoint a single server.
     records = [*responses("a", None, "a"), *responses("b", target="other")]
     assert evaluate(reading("gpu"), records=records).status == "pass"
+
+
+@pytest.mark.parametrize(("answered", "read", "passes"), [
+    ("a", "b", False), ("a", "a", True), ("a", None, True), (None, "b", True)])
+def test_reading_must_come_from_the_server_that_answered(answered, read, passes):
+    check = evaluate(reading("gpu", **({"backend_id": read} if read else {})), records=responses(answered))
+    if passes:
+        assert check.status == "pass"
+    else:
+        assert_unverified(check, "replicas_unresolved", REPLICAS)
+
+
+@pytest.mark.parametrize(("named", "runtime", "matches"), [
+    # Ollama repeats the requested name; llama.cpp's router answers with the canonical one it listed.
+    (None, "ollama", True), ("tiny", "ollama", True), ("library/Tiny:latest", "ollama", True),
+    ("tiny:latest", "llamacpp", True), ("other", "ollama", False), ("tiny:1b", "ollama", False),
+    ("TINY", "llamacpp", False)])
+def test_responses_must_name_the_model_whose_placement_was_read(named, runtime, matches):
+    records = [*responses(None, model=named), *responses(None, target="other", model="unrelated")]
+    check = evaluate(reading("gpu", runtime=runtime), records=records)
+    if matches:
+        assert check.status == "pass" and "Model named in responses" not in check.detail
+    else:
+        assert_unverified(check, "identity_mismatch",
+                          "responses named a different model than the one whose placement was read.")
+        assert f"Model named in responses: {named!r}" in check.detail
 
 
 @pytest.mark.parametrize(("declared", "matches"), [
@@ -181,7 +207,7 @@ def test_missing_loaded_digest_is_not_a_mismatch():
 
 @pytest.mark.parametrize(("fact", "stale"), [
     (reported("cd" * 32), True), (reported("sha256:" + DIGEST.upper()), False),
-    (reported("cd" * 32, at=BEFORE), False), (reported("cd" * 32, provenance="configured-collector"), False),
+    (reported("cd" * 32, at=BEFORE), False),
     # Later as text, earlier as a time.
     (reported("cd" * 32, at="2026-12-26T11:00:00+05:30"), False), (reported("cd" * 32, at=None), False)])
 def test_model_replaced_after_the_reading_makes_it_stale(fact, stale):
@@ -350,6 +376,73 @@ def test_untagged_model_replaced_during_the_run_is_stale(monkeypatch):
     assert "model.digest" not in observation["deployment"]["fields"]
     plain, _, _ = run(monkeypatch, ollama_server(name="fake-model:latest"), expected=None)
     assert "model.digest" not in plain.observations["targets"]["local"]["deployment_history"][-1]["fields"]
+
+
+@RUN
+@pytest.mark.parametrize("replaced", [True, False])
+def test_collector_metadata_never_stands_in_for_the_runtime_identity(monkeypatch, replaced):
+    # A collector adds one more snapshot before the placement reading.
+    server = ollama_server(digests=(*[DIGEST] * 5, "cd" * 32 if replaced else DIGEST))
+
+    async def respond(request, endpoint):
+        if request.url.host == "collector":
+            return httpx.Response(200, json={"model": {"digest": DIGEST if replaced else "cd" * 32},
+                                             "runtime": {"version": "collector"}})
+        return await server(request, endpoint)
+    report, _, _ = run(monkeypatch, respond, deployment={"collector_url": "http://collector/metadata"})
+    end = report.observations["targets"]["local"]["deployment_history"][-1]
+    assert end["fields"]["model.digest"]["reported"]["provenance"] == "configured-collector"
+    if replaced:
+        assert_unverified(row(report), "identity_mismatch", "the model was replaced after placement was read.")
+    else:
+        assert row(report).status == "pass"
+    assert "Runtime: ollama, version 0.12.5" in row(report).detail
+
+
+@RUN
+@pytest.mark.parametrize(("headers", "cached"), [
+    ({"Age": "86400", "Cache-Control": "max-age=60"}, True), ({"Age": "0"}, False), ({"Age": "soon"}, False)])
+def test_cached_reading_is_stale(monkeypatch, headers, cached):
+    server = ollama_server()
+
+    async def respond(request, endpoint):
+        response = await server(request, endpoint)
+        response.headers.update(headers)
+        return response
+    report, _, _ = run(monkeypatch, respond)
+    if cached:
+        assert_unverified(row(report), "not_observed",
+                          "Runtime placement came from an HTTP cache, so it may predate this run.")
+    else:
+        assert row(report).status == "pass"
+
+
+@RUN
+def test_reading_from_another_backend_is_unverified(monkeypatch):
+    from giraffe.runner import _Run
+    server, observe = ollama_server(), _Run._observe_placement
+
+    async def respond(request, endpoint):
+        response = await server(request, endpoint)
+        response.headers["X-Backend-Id"] = "b"
+        return response
+
+    def answered_by_a(self, target, record):
+        record.backend_id = "a"
+        return observe(self, target, record)
+    monkeypatch.setattr(_Run, "_observe_placement", answered_by_a)
+    report, _, _ = run(monkeypatch, respond)
+    assert_unverified(row(report), "replicas_unresolved", REPLICAS)
+
+
+@RUN
+@pytest.mark.parametrize("size", [1 << 63, 10 ** 36, 10 ** 400], ids=["int64", "decimal", "float"])
+def test_impossible_size_never_loses_the_report(monkeypatch, tmp_path, size):
+    report, _, _ = run(monkeypatch, ollama_server(size=size, vram=size))
+    assert_unverified(row(report), "not_observed", "Runtime reported invalid placement values.")
+    from giraffe.reporting import write_report
+    write_report(report, tmp_path)
+    assert json.loads((tmp_path / "report.json").read_text())["overall"] == "inconclusive"
 
 
 @RUN

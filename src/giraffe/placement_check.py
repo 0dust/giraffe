@@ -6,7 +6,7 @@ import re
 from datetime import datetime
 
 from . import reason_codes as rc, states
-from .deployment import unknown_placement
+from .deployment import _same_ollama_model, sanitize, unknown_placement
 from .models import CheckResult
 from .summary_text import _placement_time, placement_memory, placement_text, titled
 
@@ -26,8 +26,7 @@ def _same_digest(declared: str, loaded: str) -> bool:
 
 def _runtime_fact(snapshot: dict, path: str) -> dict:
     """The runtime's own report of a field; a collector's value never identifies the loaded model."""
-    fact = snapshot.get("fields", {}).get(path, {}).get("reported") or {}
-    return fact if fact.get("provenance") == "runtime-reported" else {}
+    return snapshot.get("runtime_reported", {}).get(path) or {}
 
 
 def _collected_after(fact: dict, record: dict) -> bool:
@@ -37,10 +36,19 @@ def _collected_after(fact: dict, record: dict) -> bool:
         return False
 
 
-def _several_servers(config, target, records) -> bool:
+def _several_servers(config, target, record, records) -> bool:
+    backends = {sanitize(r.backend_id) for r in records if r.target == target.name and r.backend_id}
     return (target.route == "gateway" or target.gateway is not None
             or any(other.parent == target.name for other in config.targets)
-            or len({r.backend_id for r in records if r.target == target.name and r.backend_id}) > 1)
+            or len(backends | ({record["backend_id"]} if record.get("backend_id") else set())) > 1)
+
+
+def _other_models(target, record, records) -> list[str]:
+    """Models named by responses that are neither the requested one nor the one whose placement was read."""
+    known = (record.get("requested_model"), record.get("model"))
+    names = {sanitize(r.observed_model) for r in records if r.target == target.name and r.observed_model}
+    return sorted(name for name in names if name not in known and not (
+        record.get("runtime") == "ollama" and _same_ollama_model(name, target.model)))
 
 
 def evaluate_placement(config, target, observation: dict, records) -> CheckResult:
@@ -57,12 +65,15 @@ def evaluate_placement(config, target, observation: dict, records) -> CheckResul
     # The end reading names a server restarted during the run; a run out of time never takes it.
     version = (_runtime_fact(end, "runtime.version") or _runtime_fact(deployment, "runtime.version")).get("value")
 
+    others = _other_models(target, record, records)
     cause = why = None
     if record.get("state") != "observed":
         cause, why = "not_observed", record.get("reason")
-    elif _several_servers(config, target, records):
+    elif _several_servers(config, target, record, records):
         cause, why = "replicas_unresolved", ("this route can reach several servers and one reading covers only one of "
                                              "them. Test each server as its own target.")
+    elif others:
+        cause, why = "identity_mismatch", "responses named a different model than the one whose placement was read."
     elif loaded and declared and not _same_digest(declared, loaded):
         cause, why = "identity_mismatch", "the loaded model's digest differs from the declared one."
     elif loaded and later and later != loaded:
@@ -93,6 +104,7 @@ def evaluate_placement(config, target, observation: dict, records) -> CheckResul
         f"Expected: {EXPECTED[expected]}",
         f"Observed: {placement_text({**record, 'source': None, 'collected_at': None})}",
         f"Model: {name}, " + (f"digest {record['digest']}" if loaded else "digest not reported"),
+        *([f"Model named in responses: {', '.join(repr(other[:256]) for other in others[:8])}"] if others else []),
         *([f"Declared digest: {declared}"] if declared else []),
         *([f"Digest after the reading: {later}"] if later and later != loaded else []),
         f"Runtime: {record.get('runtime')}, " + (f"version {version}" if version else "version not reported"),
