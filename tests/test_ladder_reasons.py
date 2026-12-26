@@ -224,6 +224,22 @@ def test_refused_restart_carries_the_refusal_cause(monkeypatch, name):
         assert expected.code == "endpoint_unresponsive" and expected.params["consecutive_failures"] == 2
 
 
+HALT_KINDS = {
+    "user": "user",
+    "time_limit": "duration",
+    "memory": "memory",
+    "error_threshold": "error_threshold",
+    "rate_limit": "rate_limit",
+    "cancelled": "cancelled",
+    "endpoint": "endpoints_unresponsive",
+    "endpoint_then_user": "endpoints_unresponsive",
+    "request_budget": "request_budget",
+    "target_quota": "none",
+    "budget_then_user": "user",
+    "nothing": "none",
+}
+
+
 @pytest.mark.parametrize("name", [*REFUSALS, "nothing"])
 def test_refusal_and_halt_reasons_match_allowed_and_stop_reason(monkeypatch, name):
     """allowed(t) is false iff refusal_reason(t) is not None (read after allowed(), which latches the budget stop);
@@ -239,12 +255,14 @@ def test_refusal_and_halt_reasons_match_allowed_and_stop_reason(monkeypatch, nam
         refusal = run.refusal_reason("service")
         halted = run.stop_reason("service")
         halt = run.halt_reason("service")
-        return allowed, refusal, halted, halt
-    allowed, refusal, halted, halt = run_virtual(monkeypatch, scenario())
+        return allowed, refusal, halted, halt, run.halt_kind("service")
+    allowed, refusal, halted, halt, kind = run_virtual(monkeypatch, scenario())
     assert (not allowed) == (refusal is not None), (name, allowed, refusal)
     assert bool(halted) == (halt is not None), (name, halted, halt)
     assert (name == "nothing") == allowed
     assert (name in {"nothing", "target_quota"}) == (halt is None)
+    assert kind == HALT_KINDS[name]
+    assert (kind == "none") == (halt is None)
 
 
 def test_restart_hook_wait_cut_by_the_run_deadline_is_the_time_limit(monkeypatch):

@@ -93,6 +93,14 @@ def nonnegative(value: str) -> int:
     return number
 
 
+def pair_value(value: str) -> str:
+    """Reject an option in place of a pair value; newer argparse releases consume it for a fixed nargs."""
+    if value.startswith("-"):
+        raise argparse.ArgumentTypeError(f"expected ORDER A_REPORT B_REPORT, got {value!r}; "
+                                         "start a path that begins with - with ./")
+    return value
+
+
 def cleanup_size(value: str) -> int:
     try:
         size = parse_size(value)
@@ -203,6 +211,7 @@ def parser() -> argparse.ArgumentParser:
     from giraffe.init_config import ENGINES
     init.add_argument("--engine", choices=list(ENGINES), default="ollama")
     init.add_argument("--url", help="Endpoint to discover the served model from")
+    init.add_argument("--model", help="Served model ID to write; with --url, checked against the served model list")
     init.add_argument("--output", type=Path, default=Path("giraffe.yaml"))
     init.add_argument("--force", action="store_true", help="Replace an existing configuration")
     # Parents of the `runs` subcommands; they are not commands themselves.
@@ -372,7 +381,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     )
     experiment.add_argument("--target", required=True, metavar="NAME", help="Target shared by both runs")
     experiment.add_argument("--point", required=True, metavar="ID", help="Load point ID shared by both runs")
-    experiment.add_argument("--pair", required=True, action="append", nargs=3,
+    experiment.add_argument("--pair", required=True, action="append", nargs=3, type=pair_value,
                             metavar=("ORDER", "A_REPORT", "B_REPORT"),
                             help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
     for command in (idle, score, recheck, experiment):

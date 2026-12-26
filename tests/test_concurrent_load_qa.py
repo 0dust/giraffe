@@ -112,12 +112,14 @@ def test_nonpassing_final_summary_names_only_deciding_points_and_limits_them(sta
     from giraffe.runner import _Run
     configured = configuration()
     run = _Run(configured, None, None)
+    code = {"fail": "error_rate", "inconclusive": "insufficient_responses", "blocked": "context_exceeded"}[status]
     points = [{"id": f"point-{i}", "source": "primary", "type": "combinations", "workload": "short_short",
                "shape": "short_short", "pattern": "concurrent", "level": i + 1, "rate": None,
-               "bursts": None, "status": status if i < 5 else "pass", "reason": f"Deciding reason {i}"}
+               "bursts": None, "status": status if i < 5 else "pass", "reason": f"Deciding reason {i}",
+               "reason_code": code if i < 5 else "criteria_met"}
               for i in range(6)]
-    run.observations['local']['load_test'] = {'points': points}
-    monkeypatch.setattr(load_test, 'assess_point', lambda *_: None)
+    run.observations['local']['load_test'] = {'points': points, 'context_windows': {'local': 4096}}
+    monkeypatch.setattr(load_test, '_assess_point', lambda *_: {})
     monkeypatch.setattr(load_test, 'publish_point', lambda *_: None)
     summary = result(run, configured.targets[0]).summary
     assert summary.startswith('5 of 6 load conditions ')
