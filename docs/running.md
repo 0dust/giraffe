@@ -432,7 +432,8 @@ prompt** requests (at least half reused) and **mostly uncached prompt** requests
 (less than half reused, including none), so fast cache hits cannot hide an
 uncached slowdown. Chat templates and shared prefixes often reuse a few tokens,
 so a small hit stays in the mostly uncached group. A row is inconclusive when the
-prompt tokens left to process differ between runs. Each split row checks its own requests' workload, and a
+prompt tokens left to process differ between runs by more than the regression
+threshold (`regression_percent`). Each split row checks its own requests' workload, and a
 regression in either can fail the baseline check. A slowdown that already fails the
 combined first-output median counts as one regression. Split rows do not add
 coverage or change the comparable and not-comparable metric counts. Responses
