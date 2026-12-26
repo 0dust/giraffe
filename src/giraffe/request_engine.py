@@ -361,12 +361,25 @@ def _qualify_prefill(run: _Run, target: Target, record: RequestRecord) -> None:
         run.ollama_targets.add(target.name)
     candidate = record._prefill_candidate
     record._prefill_candidate = None
-    if candidate is None:
+    if candidate is None and fingerprint != "fp_ollama":
         return
     if not PrefillEvidence.request_is_eligible(status=record.status, http_status=record.http_status,
                                               identity=record.identity, scenario=record.scenario):
         return
     engines = target_engines(run, target)
+    if fingerprint == "fp_ollama":
+        if engines <= {"ollama"} and record.check_ids == ["prefill"]:
+            # Ollama's prompt_n counts the whole prompt. Only its usage reports the reused part.
+            total, cached = candidate.processed_tokens if candidate else None, record.cached_prompt_tokens
+            counts = {
+                "source": "ollama.timings", "cached_tokens": cached,
+                "processed_tokens": None if None in (total, cached, record.input_tokens) else total - cached,
+            }
+            if isinstance(candidate, PrefillEvidence):
+                record.prefill = PrefillEvidence(scope="per_request", duration_ms=candidate.duration_ms, **counts)
+            else:
+                record.prefill_prompt_counts = PrefillPromptCounts(**counts)
+        return
     if engines and engines != {"llamacpp"}:
         return
     # A response can identify its own engine when a target mixes backends.

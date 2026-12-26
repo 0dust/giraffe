@@ -289,26 +289,76 @@ async def execute(run, target, client):
         run.finish_condition(target.name, "gateway_access")
 
 
-def evaluate_access(settings, rows, records):
+# Params of an unverified case's code, from its row (the code comes from GATEWAY_ACCESS_CASE_REASONS).
+_CASE_PARAMS = {
+    "identity_unavailable": lambda row: {"identity": row["identity"]},
+    "identity_changed": lambda row: {"identity": row["identity"]},
+    "auth_header_unverified": lambda row: {"identity": row["identity"]},
+    "fallback_reported": lambda row: {"request_id": row["request_id"]},
+    "model_group_mismatch": lambda row: {"request_id": row["request_id"]},
+    "incomplete_or_unsupported_response": lambda row: {
+        "request_id": row["request_id"],
+        **({"http_status": row["http_status"]} if row["http_status"] is not None else {})},
+}
+
+
+# Case reasons of a probe that never started.
+_UNSTARTED_REASONS = frozenset({
+    states.GATEWAY_ACCESS_REASON_NOT_RUN, states.GATEWAY_ACCESS_REASON_RUN_DEADLINE,
+    states.GATEWAY_ACCESS_REASON_RUN_STOPPED, states.GATEWAY_ACCESS_REASON_REQUEST_BUDGET_EXHAUSTED,
+})
+
+
+def _unverified_reasons(cases, stopped, restart):
+    """The distinct case reason of every unverified case, in order (the first case's params).
+
+    ``stopped`` is the reason of this target's own stop, which a run_stopped case carries. ``restart`` holds the
+    reasons of a failed restart: it skipped every probe, whatever stopped the run afterwards.
+    """
+    first = {}
+    for row in cases:
+        if row["observed"] == states.GATEWAY_ACCESS_UNVERIFIED and not (
+                restart and row.get("reason") in _UNSTARTED_REASONS):
+            first.setdefault(row.get("reason"), row)
+    return [*restart, *(stopped if reason == states.GATEWAY_ACCESS_REASON_RUN_STOPPED else
+                        rc.mapped_reason(rc.GATEWAY_ACCESS_CASE_REASONS, reason,
+                                         **_CASE_PARAMS.get(reason, lambda row: {})(row))
+                        for reason, row in first.items())]
+
+
+def evaluate_access(settings, rows, records, *, stopped, restart=()):
+    """The access verdict with its reasons; see _unverified_reasons for ``stopped`` and ``restart``."""
     cases = []
     for row in rows:
         states.check_gateway_access_observation(row["observed"], row.get("reason"))
         case_status = states.gateway_access_case_status(row["expected"], row["observed"])
         cases.append({**row, "status": case_status})
-    matrix = {case["expected"] for case in cases} == {states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_DENY}
+    expected = {case["expected"] for case in cases}
+    matrix = expected == {states.GATEWAY_ACCESS_ALLOW, states.GATEWAY_ACCESS_DENY}
     complete = matrix and all(case["observed"] != states.GATEWAY_ACCESS_UNVERIFIED for case in cases)
-    status = ("fail" if any(case["status"] == "fail" for case in cases) else
-              "pass" if complete else "inconclusive")
-    summary = ("Observed access differs from the declared policy." if status == "fail" else
-               "Declared allow and deny cases matched the observed responses." if status == "pass" else
-               "Access policy unverified: configure a supported profile and complete allow/deny cases with available test identities.")
+    failed = [case for case in cases if case["status"] == "fail"]
+    if failed:
+        status, summary = "fail", "Observed access differs from the declared policy."
+        why = [rc.reason("access_policy_mismatch", count=len(failed),
+                         evidence=list(dict.fromkeys(case.get("reason") for case in failed)))]
+    elif complete:
+        status, summary, why = "pass", "Declared allow and deny cases matched the observed responses.", []
+    else:
+        status = "inconclusive"
+        summary = ("Access policy unverified: configure a supported profile and complete allow/deny cases "
+                   "with available test identities.")
+        # No cases leads with the missing configuration, a one-sided matrix with the missing side.
+        why = ([rc.reason("gateway_not_configured")] if not cases else
+               [rc.reason("access_matrix_incomplete", expected_values=sorted(expected)),
+                *_unverified_reasons(cases, stopped, restart)] if not matrix else
+               _unverified_reasons(cases, stopped, restart))
     if (reason := preparation_failure_reason(records)) and status == "pass":
-        status, summary = "inconclusive", reason
+        status, summary, why = "inconclusive", reason, [rc.reason("not_dispatched")]
     metrics = {"evidence_version": EVIDENCE_VERSION,
                "profile": settings.profile if settings else "unknown", "cases": cases,
                "coverage_complete": complete, "has_allow_and_deny": matrix,
                "qualification": QUALIFICATION}
-    return status, summary, metrics
+    return status, summary, metrics, why
 
 
 def result(run, target):
@@ -316,7 +366,10 @@ def result(run, target):
     observation = run.observations[target.name].get("gateway_access", {})
     records = [record for record in run.records if record.target == target.name
                and "gateway_access" in record.check_ids]
-    status, summary, metrics = evaluate_access(settings, observation.get("cases", []), records)
+    status, summary, metrics, why = evaluate_access(
+        settings, observation.get("cases", []), records,
+        stopped=run.halt_reason(target.name) or rc.reason("run_stopped", stop_kind=run.halt_kind(target.name)),
+        restart=run.failed_restart_reasons(target.name))
     cases = metrics["cases"]
     # The report also saves the target's case ledger alongside the check metrics.
     if "cases" in observation:
@@ -325,4 +378,4 @@ def result(run, target):
                        status=status, summary=summary, metrics={"gateway_access": metrics},
                        required=bool(settings and settings.profile == "litellm" and settings.cases)
                                 or any(case["request_id"] for case in cases) or run.config.checks == ["gateway_access"],
-                       evidence_ids=[case["request_id"] for case in cases if case["request_id"]])
+                       evidence_ids=[case["request_id"] for case in cases if case["request_id"]], reasons=why)
