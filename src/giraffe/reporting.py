@@ -1248,11 +1248,6 @@ def _live_input_work_changed(current, old, threshold, *, compare_output=False):
         return (latest is not None and previous is not None
                 and abs(latest - previous)*100 > previous*threshold)
 
-    def turn_differs(latest, previous):
-        return (latest.request_hash and previous.request_hash and latest.request_hash != previous.request_hash
-                or differs(latest.input_tokens, previous.input_tokens)
-                or compare_output and any(map(differs, output_work(latest), output_work(previous))))
-
     live = [[record for record in records if not record.intentional and record.workload.get("mode") == "live"]
             for records in (current, old)]
     if not any(live):
@@ -1263,8 +1258,12 @@ def _live_input_work_changed(current, old, threshold, *, compare_output=False):
         histories.append({position: record for record in turns
                           if (position := _live_position(record)) is not None and repeats[position] == 1})
     shared = histories[0].keys() & histories[1].keys()
-    if any(turn_differs(*(history[position] for history in histories)) for position in shared):
-        return _WORK_DIFFERS
+    for position in shared:
+        latest, previous = (history[position] for history in histories)
+        if (latest.request_hash and previous.request_hash and latest.request_hash != previous.request_hash
+                or differs(latest.input_tokens, previous.input_tokens)
+                or compare_output and any(map(differs, output_work(latest), output_work(previous)))):
+            return _WORK_DIFFERS
     unrecorded = _work_unrecorded(*[
         all(record.request_hash and record.input_tokens is not None for record in turns)
         and not (compare_output and any(None in output_work(history[position]) for position in shared))
@@ -1286,36 +1285,40 @@ def _live_input_work_changed(current, old, threshold, *, compare_output=False):
     def observed_turn(turn, record):
         return turn, record.fixture_id, record.request_hash or None, record.input_tokens, *output_work(record)
 
+    def fields(turn):
+        return tuple(index for index, value in enumerate(turn) if value is not None)
+
     results = [unrecorded]
     shorter, longer = sorted(histories, key=len)
+    # Witnesses that record the same fields can be looked up together by those fields.
+    witnesses = defaultdict(set)
+    for (_, turn), record in shorter.items():
+        if _user_valid_completion(record):
+            witness = observed_turn(turn, record)
+            witnesses[fields(witness)].add(witness)
 
-    def could_match(record, extra, position, witness):
-        # The witness already matches the longer run's turn at its own position, so a
-        # repetition of it must match that turn too, whatever the witness is missing.
-        counterpart = longer[position]
-        pair = (record, counterpart) if longer is histories[0] else (counterpart, record)
-        return (all(None in values or values[0] == values[1] for values in zip(extra, witness))
-                and not turn_differs(*pair))
+    @cache
+    def witnessed(recorded, compared):
+        return {tuple(witness[index] for index in compared) for witness in witnesses[recorded]}
 
-    witnesses = {position: observed_turn(position[1], record) for position, record in shorter.items()
-                 if _user_valid_completion(record)}
     for (sequence, turn), record in longer.items():
         if (sequence, turn) in shorter:
             continue
         extra = observed_turn(turn, record)
         completed = _user_valid_completion(record)
         recall = completed and record.workload.get("task_type") == "exact_repeat" and record.score is True
-        candidates = [witness for position, witness in witnesses.items()
-                      if could_match(record, extra, position, witness)] if completed and not recall else []
-        if None not in extra and (recall or extra in candidates):
+        candidates = []  # whether each kind of witness this turn could repeat is fully recorded
+        for recorded in witnesses if completed and not recall else ():
+            compared = tuple(index for index in recorded if extra[index] is not None)
+            if tuple(extra[index] for index in compared) in witnessed(recorded, compared):
+                candidates.append(len(recorded) == len(extra))
+        if None not in extra and (recall or True in candidates):
             continue
         if completed and not recall and not candidates:
-            results.append(_WORK_DIFFERS)
-            continue
+            return _WORK_DIFFERS
         # Only this turn and the turns it could still match decide which run lacks evidence.
-        results.append(_work_unrecorded(*[
-            None not in extra if history is longer else all(None not in witness for witness in candidates)
-            for history in histories]) or _WORK_DIFFERS)
+        results.append(_work_unrecorded(*[None not in extra if history is longer else all(candidates)
+                                          for history in histories]) or _WORK_DIFFERS)
 
     cohorts = []
     for history in histories:

@@ -1066,8 +1066,8 @@ def test_extra_live_repetition_without_output_does_not_hide_changed_inputs(chang
 
 @pytest.mark.parametrize("missing,extra,known", [
     ({}, {"request_hash": "unseen"}, True), ({}, {}, False),
-    ({"input_tokens": None}, {"input_tokens": 175}, True), ({"input_tokens": None}, {}, False)], ids=[
-    "unseen_history", "could_repeat", "unseen_input_missing_witness", "could_repeat_missing_witness"])
+    ({"input_tokens": None}, {"request_hash": "unseen"}, True), ({"input_tokens": None}, {}, False)], ids=[
+    "unseen_history", "could_repeat", "unseen_history_missing_witness", "could_repeat_missing_witness"])
 def test_missing_live_output_only_covers_turns_it_could_match(missing, extra, known):
     from tests.test_multi_user_reporting import live_user_report
 
@@ -1088,6 +1088,52 @@ def test_missing_live_output_only_covers_turns_it_could_match(missing, extra, kn
     side = None if missing else "baseline"
     assert _codes(target) == [("user_delivery_differs", None) if known else ("user_delivery_incomplete", side)]
     assert target["comparability"] == ("not_comparable" if known else "unknown")
+
+
+@pytest.mark.parametrize("current_is_longer", [False, True])
+@pytest.mark.parametrize("output,matches", [
+    (81, {False: True, True: False}), (119, {False: True, True: True}), (121, {False: False, True: True})])
+def test_extra_live_turns_keep_the_baseline_as_the_tolerance_denominator(output, matches, current_is_longer):
+    from giraffe.reporting import _live_input_work_changed
+    from tests.test_multi_user_reporting import live_user_report
+
+    turns = [record for record in _user_requests(live_user_report()) if record.workload["turn_id"] == 0][:2]
+    for record in turns:
+        record.workload["task_type"] = "chat"
+        _set_requests([record], {"request_hash": "turn-0", "output_tokens": 100, "completion_tokens": None})
+    single = turns[0].model_copy(deep=True)
+    # The lone turn is within or outside 20% of the first repetition; the extra repetition equals it exactly.
+    _set_requests([single, turns[1]], {"output_tokens": output})
+    runs = (turns, [single]) if current_is_longer else ([single], turns)
+    assert (_live_input_work_changed(*runs, 20, compare_output=True) is None) is matches[current_is_longer]
+
+
+def test_matching_extra_live_turns_does_not_scan_every_recorded_turn():
+    from giraffe.reporting import _live_input_work_changed
+    from tests.test_multi_user_reporting import live_user_report
+
+    class Text(str):
+        compared = 0
+
+        def __eq__(self, other):
+            Text.compared += 1
+            return str.__eq__(self, other)
+
+        __hash__ = str.__hash__
+
+    template = _user_requests(live_user_report())[0]
+    runs = []
+    for count in (100, 200):
+        run = []
+        for index in range(count):
+            record = template.model_copy(deep=True, update={"id": f"{count}-{index}"})
+            record.workload.update(task_type="chat", conversation_sequence=index + 1)
+            record.request_hash = Text(f"history-{index % 100}")
+            run.append(record)
+        runs.append(run)
+    assert _live_input_work_changed(*runs, 20, compare_output=True) is None
+    # 100 extra turns against 100 recorded ones: a scan needs 10,000 comparisons.
+    assert Text.compared < 2_000
 
 
 def test_missing_live_hash_does_not_hide_different_recorded_turns():
