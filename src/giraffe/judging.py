@@ -15,6 +15,7 @@ from . import question_data
 from .caps import MAX_JUDGE_REASON_CHARS
 from giraffe.client import LLMClient
 from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer, unscored_code
+from giraffe.message_content import without_images
 from giraffe.models import (
     JUDGE_PROMPT_VERSION, JudgeEndpoint, JudgeVote, RequestJudgement,
     RequestRecord, RequestSpec, RunConfig, Target,
@@ -81,7 +82,7 @@ def _request(spec: RequestSpec, record: RequestRecord, config: RunConfig) -> Req
         fixture_id=spec.fixture_id, scenario="judging", check_ids=[], stream=False,
         max_tokens=config.judging.max_output_tokens,
         messages=[{"role": "system", "content": _policy()}, {"role": "user", "content": json.dumps({
-            "messages": spec.messages, "reference_answer": spec.expected,
+            "messages": without_images(spec.messages), "reference_answer": spec.expected,
             "generated_answer": final_answer(record.output)[0], "rubric": spec.rubric,
         }, ensure_ascii=False)}],
     )

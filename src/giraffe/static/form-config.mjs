@@ -486,7 +486,7 @@ export function configureSessions(source, values, defaults, {allowInvalid=false}
 }
 
 // Saved-question messages: types, sizes and stack details. The size formula matches
-// giraffe.question_stack (Python): code points of content plus compact JSON of tool calls.
+// giraffe.question_stack (Python): code points of the text plus compact JSON of tool calls; images are counted, not sized.
 export const MESSAGE_TYPE_LABELS = {system:'System', developer:'Developer', user:'User', assistant:'Assistant', assistant_tool_call:'Assistant tool call', tool:'Tool result'};
 export const EDITOR_ORIGIN = Symbol('editor origin');
 // Identity of a tool call while its question is open: a call's own, or that of the call a result answers.
@@ -498,9 +498,16 @@ const codePoints = value => Array.from(value).length;
 export function messageType(message) {
   return message?.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length ? 'assistant_tool_call' : message?.role;
 }
+export function contentText(message) {
+  const content = message?.content;
+  return Array.isArray(content) ? content.filter(part => part.type === 'text').map(part => part.text).join('\n') : typeof content === 'string' ? content : '';
+}
+export function imageCount(message) {
+  return Array.isArray(message?.content) ? message.content.filter(part => part.type === 'image_url').length : 0;
+}
+const imagesLabel = count => `${count} ${count === 1 ? 'image' : 'images'}`;
 export function messageChars(message) {
-  const content = typeof message?.content === 'string' ? codePoints(message.content) : 0;
-  return content + (message?.tool_calls?.length ? codePoints(JSON.stringify(message.tool_calls)) : 0);
+  return codePoints(contentText(message)) + (message?.tool_calls?.length ? codePoints(JSON.stringify(message.tool_calls)) : 0);
 }
 export function toolsChars(tools) {
   return tools?.length ? codePoints(JSON.stringify(tools)) : 0;
@@ -520,7 +527,8 @@ export function stackDetails(item) {
     return {
       index, role: message?.role, label: MESSAGE_TYPE_LABELS[messageType(message)] || String(message?.role ?? ''),
       chars: messageChars(message),
-      opening: typeof message?.content === 'string' ? Array.from(message.content).slice(0, STACK_OPENING).join('') : '',
+      opening: Array.from(contentText(message)).slice(0, STACK_OPENING).join(''),
+      ...(imageCount(message) ? {images: imageCount(message)} : {}),
       tool_names: toolCalls.map(call => call?.function?.name ?? ''),
       answers_call: answers, answers_tool: answers == null ? null : calls.get(answers) ?? null,
     };
@@ -538,8 +546,9 @@ const quoted = (text, chars) => {
 };
 // One stack row as text, e.g. `[3] Tool result · 412 chars · answers call_1 (get_order) · "{…"`.
 export function stackRowText(row, message) {
-  const contentChars = typeof message?.content === 'string' ? codePoints(message.content) : 0;
+  const contentChars = codePoints(contentText(message));
   const parts = [`[${row.index}] ${row.label}`, `${row.chars.toLocaleString('en-US')} chars`];
+  if (row.images) parts.push(imagesLabel(row.images));
   const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
   if (calls.length) parts.push(calls.map(call => `${call?.function?.name || 'unnamed tool'} (${call?.id || 'no call ID'})`).join(', '));
   if (row.role === 'tool') parts.push(`answers ${row.answers_call || 'no call'}${row.answers_tool ? ` (${row.answers_tool})` : ''}`);
@@ -550,9 +559,10 @@ export function stackRowText(row, message) {
 export function stackToolsText(tools) {
   return `Tools · ${tools.count.toLocaleString('en-US')} ${tools.count === 1 ? 'tool' : 'tools'} · ${tools.chars.toLocaleString('en-US')} chars${tools.names.length ? ' · ' + tools.names.join(', ') : ''}`;
 }
-// One-line excerpt of a saved message for lists: its text, or the tool calls it made.
+// One-line excerpt of a saved message for lists: its images and text, or the tool calls it made.
 export function messageExcerpt(message) {
-  if (typeof message?.content === 'string' && message.content) return message.content;
+  const images = imageCount(message), text = contentText(message);
+  if (images || text) return [images ? `[${imagesLabel(images)}]` : '', text].filter(Boolean).join(' ');
   return message?.tool_calls?.length ? message.tool_calls.map(call => call?.function?.name || 'tool call').join(', ') : '';
 }
 
@@ -599,6 +609,8 @@ export function messagesFromValues(previous, values, {strict = true, keepOrigins
   return Array.from({length: Number(values.get('message_count'))}, (_, index) => {
     const key = `message_${index}`, type = values.get(`${key}_role`);
     const at = originIndex(values, `${key}_origin`), origin = at == null ? undefined : sources[at];
+    // The form shows a message with images read-only, so it is kept exactly as loaded.
+    if (imageCount(origin)) return keepOrigins ? {...structuredClone(origin), [EDITOR_ORIGIN]: at} : structuredClone(origin);
     const text = storedText(fieldValue(values, `${key}_content`), origin?.content), sameType = messageType(origin) === type;
     const message = {...structuredClone(sameType ? origin : {}), role: type === 'assistant_tool_call' ? 'assistant' : type};
     if (type === 'assistant_tool_call') {

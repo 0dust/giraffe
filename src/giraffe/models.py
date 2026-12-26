@@ -21,6 +21,7 @@ from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationErr
 
 
 from . import __version__, states
+from .message_content import accepted_content, image_count, images_omitted
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -1224,17 +1225,6 @@ def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,
 _RESPONSE_ONLY_FIELDS = ("refusal", "audio", "function_call", "annotations", "reasoning", "reasoning_content")
 
 
-def _single_text_part(parts: list[Any]) -> str:
-    """The text of a one-part message. Anything else could change the prompt, so it is refused."""
-    if any(not isinstance(part, dict) or part.get("type") != "text" for part in parts) or not parts:
-        raise ValueError("message content parts must be text")
-    if len(parts) > 1:
-        raise ValueError("servers join content parts differently; combine them into one text")
-    if set(parts[0]) != {"type", "text"} or not isinstance(parts[0]["text"], str):
-        raise ValueError('a text content part must be exactly {"type": "text", "text": "..."}')
-    return parts[0]["text"]
-
-
 def _without_call_index(call: Any) -> Any:
     # Streamed calls carry their position. Requests do not send it.
     if isinstance(call, dict) and type(call.get("index")) is int:
@@ -1254,7 +1244,7 @@ class RequestPackMessage(Model):
     # Captured messages load as they are. Fields that carry no meaning are dropped. Anything
     # that can change the prompt is kept and sent.
     role: Literal["system", "developer", "user", "assistant", "tool"]
-    content: str | None = None
+    content: str | list[dict[str, Any]] | None = None
     name: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
@@ -1276,7 +1266,7 @@ class RequestPackMessage(Model):
         if isinstance(data.get("tool_calls"), list):
             data["tool_calls"] = [_without_call_index(call) for call in data["tool_calls"]]
         if isinstance(data.get("content"), list):
-            data["content"] = _single_text_part(data["content"])
+            data["content"] = accepted_content(data["content"])
         return data
 
     @model_serializer(mode="wrap")
@@ -1290,6 +1280,10 @@ class RequestPackMessage(Model):
     def nonempty_text(self):
         if self.name is not None and (not self.name.strip() or not self.name.isprintable()):
             raise ValueError("message name must be printable text")
+        if image_count(self.content):
+            if self.role != "user":
+                raise ValueError("only user messages can include images")
+            return self
         # Tool calls and tool results are checked per stack, where the index is known.
         if self.role != "tool" and self.tool_calls is None and self.tool_call_id is None and (
                 not isinstance(self.content, str) or not self.content.strip()):
@@ -1759,6 +1753,14 @@ class RequestPack(Model):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False, hide_input_in_errors=True)
     version: Literal[1]
     cases: list[RequestPackCase] = Field(min_length=1, max_length=MAX_REQUEST_PACK_CASES)
+
+    @property
+    def has_images(self) -> bool:
+        return any(image_count(message.content) for case in self.cases for message in case.messages)
+
+    @property
+    def images_omitted(self) -> bool:
+        return any(images_omitted(message.content) for case in self.cases for message in case.messages)
 
     @model_validator(mode="after")
     def validate_pack(self):
@@ -2269,11 +2271,20 @@ class RunConfig(Model):
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
+        self.validate_pack_images()
         return self
 
     def validate_request_pack_presence(self) -> None:
         if self.request_pack is None:
             raise ValueError("request_pack is required for the selected request source")
+
+    def validate_pack_images(self) -> None:
+        if (self.request_source == "request_pack" and self.request_pack
+                and {"load", "correctness"}.intersection(self.checks) and self.request_pack.images_omitted):
+            raise PydanticCustomError("request_pack_images_omitted",
+                "These questions come from a saved run, which does not keep image data. "
+                "Load the original request pack (--request-pack FILE) before running them.",
+                {"fields": ["request_pack"]})
 
     def validate_active_judges(self) -> None:
         if (self.request_source == "request_pack" and self.request_pack
@@ -2489,7 +2500,14 @@ class DraftTarget(Target):
     model: str
 
 
-class ConfigDraft(RunConfig):
+class SavedConfig(RunConfig):
+    """A configuration read back from a saved run, which does not keep image data. Never executed."""
+
+    def validate_pack_images(self) -> None:
+        pass
+
+
+class ConfigDraft(SavedConfig):
     """Editable configuration; validate as RunConfig before any execution."""
 
     targets: list[DraftTarget] = Field(min_length=1)
@@ -2506,6 +2524,7 @@ class ConfigDraft(RunConfig):
 
 
 class RequestSpec(Model):
+    model_config = ConfigDict(hide_input_in_errors=True)
     _gateway_access_credential_digest: bytes | None = PrivateAttr(default=None)
     identity: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$",
         description="Explicit gateway probe identity. Probes retain numeric response evidence, not response text.")

@@ -27,6 +27,7 @@ from referencing.exceptions import Unresolvable
 from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
+from giraffe.message_content import accepted_content, image_count, images_omitted, without_images
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence,
                            RecallDiagnostic, RequestPackCase, RequestRecord, RequestSpec, ResponseWarning, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation,
@@ -1275,7 +1276,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         "recall_diagnostic": None,
         "forbidden_matches": None,
         "evaluation": EvaluationEvidence(
-            messages=spec.messages, scorer=spec.scorer, expected=spec.expected,
+            messages=without_images(spec.messages), scorer=spec.scorer, expected=spec.expected,
             expected_provided=spec.expected_provided or spec.expected is not None,
             rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
             must_not_contain=spec.must_not_contain,
@@ -1461,6 +1462,8 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
     cannot override target, messages, streaming, token budgets or response count.
     Explicit request token budgets and timeouts are independent of suite defaults.
     """
+    from giraffe.question_stack import images_workload, message_chars
+
     try:
         raw = Path(path).read_bytes()
         data = json.loads(raw.decode("utf-8"))
@@ -1488,13 +1491,20 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
                 raise ValueError("scenario must be non-empty")
             if not spec.check_ids or set(spec.check_ids) - set(CHECK_NAMES):
                 raise ValueError("check_ids must contain supported check names")
+            for message in spec.messages:
+                if isinstance(message.get("content"), list):
+                    message["content"] = accepted_content(message["content"])
             if not spec.messages or any(
                 message.get("role") not in {"system", "user", "assistant"}
-                or not isinstance(message.get("content"), str)
-                or not message["content"].strip()
+                or not image_count(message.get("content")) and (
+                    not isinstance(message.get("content"), str) or not message["content"].strip())
                 for message in spec.messages
             ):
                 raise ValueError("messages must contain non-empty text and system/user/assistant roles")
+            if any(image_count(message["content"]) and message["role"] != "user" for message in spec.messages):
+                raise ValueError("only user messages can include images")
+            if any(images_omitted(message["content"]) for message in spec.messages):
+                raise ValueError("image data was removed when a run was saved; use the original image")
             if _RESERVED_OPTIONS.intersection(spec.options):
                 raise ValueError("options cannot override model/messages/stream/token budget/n")
             if spec.scorer in {"exact", "contains"} and (
@@ -1505,8 +1515,9 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
                 raise ValueError("json scorer requires a schema")
             if spec.schema_ is not None:
                 validated_json_schema(spec.schema_)
-            spec.input_chars = sum(len(message["content"]) for message in spec.messages)
-            spec.workload = {**spec.workload, "request_source": "custom_fixtures"}
+            spec.input_chars = sum(map(message_chars, spec.messages))
+            spec.workload = {**spec.workload, "request_source": "custom_fixtures",
+                             **images_workload(spec.messages)}
             ids.add(spec.fixture_id)
             fixtures.append(spec)
         except (ValueError, TypeError, SchemaError, ModelValidationError) as error:

@@ -34,6 +34,7 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
+from giraffe.message_content import without_echoed_images
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
@@ -258,8 +259,11 @@ def _redact_credential_echoes(message: str, secrets: Iterable[str]) -> str | Non
     return "".join(parts)
 
 
-def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = ()) -> str | None:
-    """A one-line, credential-redacted excerpt of a non-2xx response's own error message, or None."""
+def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = (),
+                         messages: Iterable[dict[str, Any]] = ()) -> str | None:
+    """A one-line excerpt of a non-2xx response's own error message, or None.
+
+    Credentials and image data quoted from the request's messages are redacted."""
     media_type = (content_type or "").partition(";")[0].strip().lower()
     is_json = media_type == "application/json" or media_type.endswith("+json")
     if not is_json and media_type not in {"", "text/plain", "text/html", "text/event-stream"}:
@@ -283,7 +287,7 @@ def server_error_message(body: bytes, content_type: str | None, *, secrets: Iter
         return None
     if message is None:
         return None
-    message = _redact_credential_echoes(_single_line(message), secrets)
+    message = _redact_credential_echoes(without_echoed_images(_single_line(message), messages), secrets)
     if message is None:
         return None
     message = _LABELLED_AUTH.sub(REDACTED, message)
@@ -1576,7 +1580,8 @@ class LLMClient:
                             # from the server's own state.
                             if secrets or response.status_code not in {401, 403}:
                                 record.server_message = server_error_message(
-                                    error_body, response.headers.get("content-type"), secrets=secrets)
+                                    error_body, response.headers.get("content-type"), secrets=secrets,
+                                    messages=spec.messages)
                         if access_probe and response.status_code in (401, 403):
                             custom_header = self.config.gateway_access.auth_header
                             anonymous = (selected_headers.keys() == {"Accept"}

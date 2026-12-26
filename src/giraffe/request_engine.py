@@ -21,6 +21,7 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
+from .message_content import content_text
 from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
@@ -462,7 +463,7 @@ async def request(
             run.attempted += 1
         output_cap = spec.max_tokens if spec.max_tokens is not None else run.config.max_output_tokens
         request_parameters = {**(request_parameters or {}),
-            "input_chars": spec.input_chars or sum(len(str(message.get("content") or "")) for message in spec.messages),
+            "input_chars": spec.input_chars or sum(len(content_text(message.get("content"))) for message in spec.messages),
             "request_timeout_seconds": spec.request_timeout_seconds or run.config.request_timeout_seconds,
             "output_tokens": output_cap, "requested_input_tokens": spec.requested_input_tokens}
         condition, condition_id = run._request_condition(target, spec, request_parameters)

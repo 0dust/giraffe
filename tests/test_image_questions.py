@@ -1,0 +1,545 @@
+"""Saved questions with images: validation, sending, scoring, and what is kept of the image data."""
+
+import base64
+import hashlib
+import json
+import shlex
+import shutil
+import subprocess
+import threading
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from giraffe.cli import main
+from giraffe.client import server_error_message
+from giraffe.fixtures import load_custom_fixtures
+from giraffe.message_content import without_images
+from giraffe.models import ConfigDraft, RequestPackCase, RunConfig, SavedConfig
+from giraffe.cli_parser import load_report
+from giraffe.request_pack import pack_identity, pack_preview, pack_specs
+from tests.test_report_export import page_payload
+
+STATIC = Path(__file__).parents[1] / "src/giraffe/static"
+IMAGE = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+DATA = base64.b64encode(IMAGE).decode()
+CANARY = DATA[24:64]
+OMITTED = f"omitted:image/png;bytes={len(IMAGE)};sha256={hashlib.sha256(IMAGE).hexdigest()}"
+
+
+def data_url(data=IMAGE):
+    return "data:image/png;base64," + base64.b64encode(data).decode()
+
+
+def image(url=None, **extra):
+    return {"type": "image_url", "image_url": {"url": url or data_url(), **extra}}
+
+
+def text(value):
+    return {"type": "text", "text": value}
+
+
+def user(*parts):
+    return {"role": "user", "content": list(parts)}
+
+
+# Every order a server can see: text first, image first, two images, an image alone.
+MESSAGES = [
+    {"role": "system", "content": "Answer in one word."},
+    user(text("Which fruit?"), image(detail="low"), text("Name é only."), image(data_url(b"second"))),
+    {"role": "assistant", "content": "Pear"},
+    user(image()),
+]
+
+
+def case(messages=None, **updates):
+    return {"fixture_id": "fruit", "messages": messages or MESSAGES, "scorer": "exact", "expected": "apple", **updates}
+
+
+def pack_config(cases=None, model=RunConfig, **updates):
+    return model(**{"targets": [{"name": "local", "url": "http://local", "model": "test"}],
+                    "checks": ["correctness"], "request_source": "request_pack",
+                    "request_pack": {"version": 1, "cases": cases or [case()]}, **updates})
+
+
+def custom_file(tmp_path, messages=None, **updates):
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps([{"fixture_id": "fruit", "scenario": "custom", "check_ids": ["correctness"],
+                                 "messages": messages or MESSAGES, "scorer": "exact", "expected": "apple", **updates}]))
+    return str(path)
+
+
+@contextmanager
+def server(answer="apple", *, reject=False):
+    """A loopback chat server that keeps the exact bytes of every request."""
+    bodies = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, status, body, content_type="application/json"):
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self.reply(404, b"{}")
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if not self.path.endswith("/chat/completions"):
+                return self.reply(404, b"{}")
+            bodies.append(raw)
+            payload = json.loads(raw)
+            if reject:
+                message = f"model does not support images: {json.dumps(payload['messages'])}"
+                return self.reply(400, json.dumps({"error": {"message": message}}).encode())
+            if not payload.get("stream"):
+                return self.reply(200, json.dumps({"choices": [{
+                    "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}]}).encode())
+            events = [{"choices": [{"delta": {"content": answer}, "finish_reason": None}]},
+                      {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                      {"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 1, "total_tokens": 901}}]
+            self.reply(200, b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
+                       + b"data: [DONE]\n\n", "text/event-stream")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http:
+        thread = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": .01})
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{http.server_port}", bodies
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def write_config(tmp_path, url, source, messages=None, **updates):
+    values = {"config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}],
+              "checks": ["correctness"], **updates}
+    if source == "pack":
+        values.update(request_source="request_pack", request_pack={"version": 1, "cases": [case(messages)]})
+    else:
+        values["custom_fixtures"] = custom_file(tmp_path, messages)
+    path = tmp_path / "giraffe.json"
+    path.write_text(json.dumps(values))
+    return str(path)
+
+
+@pytest.fixture(autouse=True)
+def keep_journal(monkeypatch):
+    """A finished run deletes its journal, but a run that is killed leaves it behind."""
+    unlink = Path.unlink
+    monkeypatch.setattr(Path, "unlink", lambda path, *args, **kwargs:
+                        None if path.name == "evidence.jsonl" else unlink(path, *args, **kwargs))
+
+
+def assert_no_image_data(directory):
+    """No file of the run holds the image data, including the packed payload of the HTML page."""
+    files = [path for path in directory.rglob("*") if path.is_file()]
+    assert {"report.json", "report.html", "evidence.jsonl"} <= {path.name for path in files}
+    for path in files:
+        content = path.read_text()
+        assert CANARY not in content, path
+        if path.suffix == ".html":
+            page = json.dumps(page_payload(content))
+            assert CANARY not in page and OMITTED in page
+
+
+# --- Validation ---------------------------------------------------------------------------------
+
+
+def test_packs_and_fixtures_keep_image_messages_as_given(tmp_path):
+    assert RequestPackCase.model_validate(case()).model_dump()["messages"] == MESSAGES
+    assert pack_specs(pack_config())[0].messages == MESSAGES
+    spec, = load_custom_fixtures(custom_file(tmp_path))
+    assert spec.messages == MESSAGES
+    # Two sources of the same question report the same size: its text, and how many images it has.
+    for value in (spec, pack_specs(pack_config())[0]):
+        assert value.workload["images"] == 3
+        assert value.input_chars == len("Answer in one word.Which fruit?\nName é only.Pear")
+
+
+REFUSED = {
+    "remote": ([user(image("https://example.org/a.png"))], "remote and other URLs are not supported"),
+    "file": ([user(image("file:///etc/passwd"))], "remote and other URLs are not supported"),
+    "not an image": ([user(image("data:text/plain;base64," + DATA))], "remote and other URLs are not supported"),
+    "not base64": ([user(image("data:image/png," + DATA))], "remote and other URLs are not supported"),
+    "bad base64": ([user(image("data:image/png;base64," + DATA[:-3] + "*"))], "non-empty, valid base64"),
+    "line break": ([user(image("data:image/png;base64," + DATA + "\n"))], "non-empty, valid base64"),
+    "empty": ([user(image("data:image/png;base64,"))], "non-empty, valid base64"),
+    "no url": ([user({"type": "image_url", "image_url": {}})], "an image content part must be"),
+    "url beside type": ([user({"type": "image_url", "image_url": data_url()})], "an image content part must be"),
+    "extra image field": ([user(image(format="png"))], "an image content part must be"),
+    "extra part field": ([user({**image(), "cache_control": {}})], "an image content part must be"),
+    "extra text field": ([user(image(), {**text("Hi"), "cache_control": {}})], "a text content part must be exactly"),
+    "audio": ([user(image(), {"type": "input_audio", "input_audio": {"data": DATA}})], "must be text or image_url"),
+    "system": ([{"role": "system", "content": [image()]}, user(image())], "only user messages can include images"),
+    "assistant": ([{"role": "assistant", "content": [image()]}], "only user messages can include images"),
+}
+
+
+@pytest.mark.parametrize("messages,reason", REFUSED.values(), ids=REFUSED)
+def test_other_image_content_is_refused_without_quoting_it(tmp_path, messages, reason):
+    with pytest.raises(ValidationError) as pack_error:
+        RequestPackCase.model_validate(case(messages))
+    with pytest.raises(ValueError) as fixture_error:
+        load_custom_fixtures(custom_file(tmp_path, messages))
+    assert reason in str(pack_error.value) and reason in str(fixture_error.value)
+    assert CANARY not in str(fixture_error.value)
+
+
+@pytest.mark.parametrize("source", ["pack", "fixtures"])
+def test_cli_errors_do_not_quote_image_data(tmp_path, capsys, source):
+    messages = [user(image("data:image/png;base64," + DATA + "*"))]
+    assert main(["validate", "--config", write_config(tmp_path, "http://127.0.0.1:9", source, messages)]) == 4
+    output = "".join(capsys.readouterr())
+    assert "non-empty, valid base64" in output and CANARY not in output
+
+
+# --- Sending and scoring ------------------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("source", ["pack", "fixtures"])
+def test_run_sends_the_exact_bytes_scores_the_reply_and_saves_no_image(tmp_path, capsys, source, stream):
+    output = tmp_path / "run"
+    with server() as (url, bodies):
+        config = write_config(tmp_path, url, source, stream=stream)
+        main(["run", "--config", config, "--output", str(output)])
+    assert main(["report", str(output), "--html"]) == 0
+    printed = "".join(capsys.readouterr())
+    # The client writes compact UTF-8 JSON. The messages must be in the body byte for byte.
+    sent = b'"messages":' + json.dumps(MESSAGES, ensure_ascii=False, separators=(",", ":")).encode()
+    questions = [body for body in bodies if b"Which fruit?" in body]
+    assert questions and all(sent in body for body in questions)
+
+    assert_no_image_data(output)
+    assert CANARY not in printed
+    scored = [record for record in load_report(output).requests if record.fixture_id.endswith("fruit")]
+    assert scored and all(record.score is True and record.output == "apple" for record in scored)
+    for record in scored:
+        assert record.evaluation.messages == without_images(MESSAGES)
+        assert record.workload["images"] == 3 and record.requested_input_tokens is None
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+def test_a_wrong_reply_to_an_image_fails(tmp_path):
+    output = tmp_path / "run"
+    with server("pear") as (url, _):
+        assert main(["run", "--config", write_config(tmp_path, url, "pack"), "--output", str(output)]) == 1
+    check = next(row for row in json.loads((output / "report.json").read_text())["checks"] if row["id"] == "correctness")
+    assert check["status"] == "fail"
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+def test_a_server_error_that_quotes_the_request_is_saved_without_the_image(tmp_path, capsys):
+    output = tmp_path / "run"
+    with server(reject=True) as (url, _):
+        main(["run", "--config", write_config(tmp_path, url, "pack"), "--skip-preflight", "--output", str(output)])
+    assert_no_image_data(output)
+    assert CANARY not in "".join(capsys.readouterr())
+    records = json.loads((output / "report.json").read_text())["requests"]
+    messages = [record["server_message"] for record in records if record.get("server_message")]
+    assert messages and all("model does not support images" in message for message in messages)
+    assert all("data:image/png;base64,[image data omit" in message for message in messages)
+
+
+def test_only_requests_with_images_have_long_tokens_removed_from_server_errors():
+    # A server may cut the data it quotes, so a short run after the data URL prefix goes too.
+    body = json.dumps({"error": f"bad url data:image/png;base64,{DATA[:12]} and {DATA[8:80]} at offset 7"}).encode()
+    redacted = server_error_message(body, "application/json", messages=MESSAGES)
+    assert redacted == ("bad url data:image/png;base64,[image data omitted] and [image data omitted] at offset 7")
+    assert DATA[8:80] in server_error_message(body, "application/json", messages=[{"role": "user", "content": "Hi"}])
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+def test_an_unused_pack_is_saved_without_its_images(tmp_path):
+    output = tmp_path / "run"
+    with server() as (url, bodies):
+        config = write_config(tmp_path, url, "pack", checks=["access"])
+        main(["run", "--config", config, "--skip-preflight", "--output", str(output)])
+    assert bodies and not any(CANARY.encode() in body for body in bodies)
+    assert_no_image_data(output)
+    assert RunConfig.model_validate(json.loads((output / "report.json").read_text())["manifest"]["config"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.realtime(reason="opens the real HTTP client over a mock transport")
+async def test_judges_receive_the_omitted_image(monkeypatch):
+    from giraffe.judging import judge_records
+    from tests.test_judging import configuration, record, response, transport
+
+    received = []
+
+    def handler(request):
+        received.append(request.content.decode())
+        return response('{"reason":"Same fruit.","verdict":"PASS"}')
+
+    transport(monkeypatch, handler)
+    judged = case(scorer="judge", rubric="Names the fruit.")
+    spec = pack_specs(pack_config([judged], judging=configuration().judging.model_dump()))[0]
+    await judge_records(configuration(), [record().model_copy(update={"fixture_id": spec.fixture_id})], [spec])
+    assert received and all(CANARY not in body and OMITTED in body for body in received)
+
+
+@pytest.mark.realtime(reason="uses the real Web app lifecycle")
+async def test_web_run_and_saved_config_hold_no_image_data(tmp_path):
+    from tests.test_web import browser, finished, start
+
+    with server() as (url, bodies):
+        values = json.loads(Path(write_config(tmp_path, url, "pack")).read_text())
+        runs = tmp_path / "runs"
+        runs.mkdir()
+        async with browser(runs) as client:
+            identifier = await start(client, values)
+            assert CANARY not in (await client.get(f"/api/runs/{identifier}")).text
+            for _ in range(20):
+                detail = await finished(client, identifier)
+                if detail["state"] not in {"queued", "running", "stopping"}:
+                    break
+            assert detail["state"] == "completed", detail
+            saved = (await client.get(f"/api/runs/{identifier}/config.json")).json()
+            requests = [await client.get(f"/api/runs/{identifier}/requests/{row['id']}")
+                        for row in detail["report"]["requests"]]
+            again = await client.post("/api/runs", json={"config": saved})
+    assert any(CANARY.encode() in body for body in bodies)
+    assert CANARY not in json.dumps([detail, saved, [response.text for response in requests]])
+    assert saved["request_pack"]["cases"][0]["messages"] == without_images(MESSAGES)
+    assert again.status_code == 422 and "does not keep image data" in again.text
+    for path in runs.rglob("*"):
+        assert not path.is_file() or CANARY not in path.read_text(), path
+
+
+# --- Running saved questions again ---------------------------------------------------------------
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+def test_a_saved_image_run_needs_its_original_questions(tmp_path, capsys):
+    first, second, third = (tmp_path / name for name in ("first", "second", "third"))
+    questions = tmp_path / "questions.json"
+    questions.write_text(json.dumps({"version": 1, "cases": [case()]}))
+    with server() as (url, bodies):
+        main(["run", "--config", write_config(tmp_path, url, "pack"), "--output", str(first)])
+        capsys.readouterr()
+        before = len(bodies)
+        assert main(["run", "--from", str(first), "--output", str(second)]) == 4
+        assert "--request-pack FILE" in "".join(capsys.readouterr()) and len(bodies) == before
+        assert main(["run", "--from", str(first), "--request-pack", str(questions), "--output", str(second)]) != 4
+        other = [MESSAGES[0], user(image(data_url(b"another image")))]
+        main(["run", "--config", write_config(tmp_path, url, "pack", other), "--output", str(third)])
+    assert any(CANARY.encode() in body for body in bodies[before:])
+    old, new = (json.loads((path / "report.json").read_text())["manifest"]["config"] for path in (first, second))
+    assert old["request_pack"] == new["request_pack"]
+
+    # Runs with the same images are the same workload. Another image is another workload.
+    for path, differs in ((second, False), (third, True)):
+        capsys.readouterr()
+        assert main(["compare", str(path), "--baseline", str(first)]) != 4
+        assert ("Request pack identity differs" in "".join(capsys.readouterr())) is differs
+
+    page = page_payload((first / "report.html").read_text())["next_run"]
+    assert page["needs_questions"] is True and page["portable"] is None
+    assert page["from"] == f"giraffe run --from {shlex.quote(str(first.resolve()))} --request-pack <questions-file>"
+    # The missing images do not block other checks from being added.
+    assert page["needs_settings"]["json"] is None and page["needs_settings"]["scale_down"]
+
+
+def test_an_inline_pack_with_its_images_still_conflicts_with_a_pack_file(tmp_path, capsys):
+    questions = tmp_path / "questions.json"
+    questions.write_text(json.dumps({"version": 1, "cases": [case()]}))
+    assert main(["validate", "--config", write_config(tmp_path, "http://127.0.0.1:9", "pack"),
+                 "--request-pack", str(questions)]) == 4
+    assert "Do not combine an inline request_pack" in "".join(capsys.readouterr())
+
+
+def test_the_omitted_form_loads_only_where_nothing_is_sent(tmp_path):
+    omitted = without_images(MESSAGES)
+    assert without_images(omitted) == omitted
+    with pytest.raises(ValidationError, match="does not keep image data"):
+        pack_config([case(omitted)])
+    for model in (SavedConfig, ConfigDraft):
+        assert pack_config([case(omitted)], model=model).request_pack.images_omitted
+    assert pack_config([case(omitted)], checks=["access"]).request_pack.images_omitted
+    with pytest.raises(ValueError, match="use the original image"):
+        load_custom_fixtures(custom_file(tmp_path, omitted))
+
+
+# --- Identity ------------------------------------------------------------------------------------
+
+
+def test_history_keys_match_between_live_and_saved_runs_and_change_with_the_image():
+    from giraffe.arrival_history import workload_keys
+    from giraffe.correctness_history import fixture_keys
+    from giraffe.deployment import safe_config
+    from giraffe.request_pack import judging_identity
+
+    def keys(messages, model=RunConfig, saved=False):
+        judge = {"judges": [{"name": "j", "url": "http://judge", "model": "m"}]}
+        config = pack_config([case(messages, scorer="judge", rubric="Names it.")], model=model,
+                             checks=["load", "correctness"], judging=judge)
+        if saved:
+            config = SavedConfig.model_validate(safe_config(config.model_dump(mode="json")))
+        return workload_keys(config), fixture_keys(config), judging_identity(config)
+
+    live = keys(MESSAGES)
+    assert all(live) and keys(MESSAGES, saved=True) == live
+    changed = keys([user(text("Which fruit?"), image(data_url(b"another image")))])
+    original = keys([user(text("Which fruit?"), image())])
+    for before, after in zip(original, changed, strict=True):
+        assert before != after
+    assert pack_identity(pack_config([case([user(image())])]))["sha256"] != \
+        pack_identity(pack_config([case([user(image(data_url(b"another image")))])]))["sha256"]
+
+
+def test_text_question_identity_is_unchanged():
+    # The value before images were supported: a change would break every saved comparison.
+    messages = [{"role": "user", "content": "Name the fruit."}]
+    config = pack_config([{"fixture_id": "text", "messages": messages, "scorer": "judge", "expected": "apple",
+                           "rubric": "Names it"}], judging={"judges": [{"name": "j", "url": "http://judge", "model": "m"}]})
+    assert pack_identity(config)["sha256"] == "fcc6b299458b20f38cb86440a9d83ae1cb66d6e2f505611c2cf38563c9192c31"
+
+
+# --- Preview, plan and Load ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("source", ["pack", "fixtures"])
+def test_validate_and_preview_say_an_image_is_included(tmp_path, capsys, source):
+    config = write_config(tmp_path, "http://127.0.0.1:9", source)
+    notice = "1 saved question includes images. Prompt sizes and time estimates count text only"
+    outputs = {}
+    for name, arguments in {"text": [], "json": ["--output-format", "json"], "shown": ["--show-config"]}.items():
+        assert main(["validate", "--config", config, *arguments]) == 0
+        outputs[name] = "".join(capsys.readouterr())
+    for form in ("json", "text"):
+        assert main(["preview", "--config", config, "--output-format", form]) == 0
+        outputs["preview " + form] = "".join(capsys.readouterr())
+    for name, output in outputs.items():
+        assert notice in output and CANARY not in output, name
+    if source == "pack":
+        assert OMITTED in outputs["json"] and OMITTED in outputs["shown"] and OMITTED in outputs["preview json"]
+
+
+def test_pack_preview_counts_images_beside_the_text_size():
+    row, = pack_preview(pack_config())["cases"]
+    assert row["images"] == 3 and row["input_chars"] == pack_specs(pack_config())[0].input_chars
+    plain, = pack_preview(pack_config([case([{"role": "user", "content": "Hi"}])]))["cases"]
+    assert "images" not in plain
+
+
+def test_load_never_guesses_the_size_of_an_image_question():
+    from giraffe.load_test import _shape_sources, saved_shape_warnings
+    from giraffe.planning import request_plan
+
+    long_text = case([{"role": "user", "content": "x" * 8192}], fixture_id="long")
+    short_text = case([{"role": "user", "content": "Hi"}], fixture_id="short")
+    pictured = case([user(text("Which fruit?"), image())], fixture_id="pictured")
+
+    def loaded(*cases, shape="long_long"):
+        return pack_config(list(cases), checks=["load"],
+                           load_test={"workloads": {"combinations": {"selected": [shape]}}})
+
+    def chosen(*cases, shape="long_long"):
+        config = loaded(*cases, shape=shape)
+        return [spec.workload["case_id"] for spec in
+                _shape_sources(config.load_test, shape.split("_")[0], pack_specs(config))]
+
+    # A question of known size that fits is used; then one of unknown size; a known misfit comes last.
+    assert chosen(long_text, pictured, short_text) == ["long"]
+    assert chosen(short_text, pictured) == ["pictured"]
+    assert chosen(short_text, pictured, shape="short_short") == ["short"]
+    assert chosen(short_text) == ["short"]
+    # Text of 12 characters would claim "too short for Long". The image makes the size unknown.
+    assert saved_shape_warnings(loaded(pictured)) == []
+    assert saved_shape_warnings(loaded(short_text))
+    plan = [item if isinstance(item, str) else item["msg"] for item in request_plan(loaded(pictured))["warnings"]]
+    assert any("use a file with only image questions" in item for item in plan)
+
+
+# --- Browser -------------------------------------------------------------------------------------
+
+
+def node(script):
+    executable = shutil.which("node")
+    if not executable:
+        pytest.skip("Node is needed to check the browser code")
+    result = subprocess.run([executable, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+@pytest.mark.realtime(reason="runs the UI modules in a Node subprocess")
+def test_browser_stack_rows_match_python_and_the_editor_keeps_image_messages():
+    from giraffe.question_stack import stack_text
+
+    question = RequestPackCase.model_validate(case())
+    result = node(f"const m=await import({json.dumps((STATIC / 'form-config.mjs').as_uri())});"
+                  f"const item={json.dumps(case())};" """
+const values=new Map([['message_count',String(item.messages.length)],...item.messages.flatMap((message,i)=>[
+ [`message_${i}_role`,m.messageType(message)],[`message_${i}_origin`,String(i)],[`message_${i}_content`,m.contentText(message)]])]);
+console.log(JSON.stringify({rows:m.stackDetails(item).messages.map((row,i)=>m.stackRowText(row,item.messages[i])),
+ excerpts:item.messages.map(m.messageExcerpt),kept:m.messagesFromValues(item,values)}));""")
+    assert result["rows"] == stack_text(question).splitlines()[1:]
+    assert "2 images" in result["rows"][1] and "1 image" in result["rows"][3]
+    assert result["excerpts"][1] == "[2 images] Which fruit?\nName é only." and result["excerpts"][3] == "[1 image]"
+    assert result["kept"] == MESSAGES
+
+
+@pytest.mark.realtime(reason="runs the UI harness in a Node subprocess")
+def test_question_editor_shows_image_messages_read_only_and_saves_them_unchanged():
+    from tests.test_ui_question_tools import tool_editor
+
+    result = tool_editor(r"""
+let form=await openQuestion('fruit');
+const field=index=>form.elements[`message_${index}_content`];
+const locked=[0,1,2,3].map(index=>field(index).hasAttribute('readonly'));
+const rows=form.querySelectorAll('.stack-row').map(node=>node.textContent);
+const markup=form.innerHTML;
+type(form.elements.example_expected,'pear');await save();
+const saved=datasetCases().find(item=>item.fixture_id==='fruit');
+console.log(JSON.stringify({locked,rows,markup,messages:saved.messages,expected:saved.expected}));
+""", pack_config())
+    assert result["locked"] == [False, True, False, True]
+    assert "2 images" in result["rows"][1] and CANARY not in result["markup"]
+    assert result["messages"] == MESSAGES and result["expected"] == "pear"
+
+
+@pytest.mark.realtime(reason="runs the UI harness in a Node subprocess")
+def test_results_show_the_image_was_sent_without_estimating_its_tokens():
+    from tests.test_ux_catalogue import browser_logic
+
+    messages = json.dumps(without_images([user(text("Which fruit?"), image())]))
+    browser_logic(r"""
+nodes['#request-dialog']={showModal(){this.shown=true;}};
+const record={id:'request-one',target:'local',fixture_id:'pack:fruit',scenario:'pack_control',check_ids:['correctness'],status:'completed',valid:true,score:true,elapsed_ms:30,output:'apple',output_chars:5,input_chars:12,tool_calls:[],workload:{images:1},evaluation:{scorer:'exact',expected:'apple',expected_provided:true,messages:MESSAGES}};
+state.detail={report:{manifest:{config:{retention:'all'}},requests:[record]}};
+openRequest('request-one');
+const markup=nodes['#request-dialog'].innerHTML;
+assert.match(markup,/12 characters · 1 image/);
+assert.doesNotMatch(markup,/12 characters · ~/);
+assert.match(markup,/Which fruit\?\n\[Image · omitted:image\/png;bytes=\d+;sha256=[0-9a-f]{64}\]/);
+""".replace("MESSAGES", messages))
+
+
+def test_live_failure_excerpt_and_rerun_hint_name_the_images(tmp_path):
+    from tests.test_check_intent_round2_core import record
+    from tests.test_live_progress import LiveProgress, Stream, check, condition, report
+
+    settings = pack_config([case([user(text("Which fruit?"), image())])])
+    settings.targets[0].name = "alpha"
+    view = LiveProgress(Stream(tty=True), settings)
+    view({"event": "request_completed", "target": "alpha", "condition_id": "c", "condition_summary": {"failed": 1},
+          "request": {"id": "one", "score": False, "status": "completed", "check_ids": ["correctness"]}})
+    view.observe_record(record("one", target="alpha", condition_id="c", score=False, output="pear", evaluation={
+        "messages": without_images([user(text("Which fruit?"), image())]), "scorer": "exact", "expected": "apple",
+        "expected_provided": True}))
+    view(condition("c", "failed", check_id="correctness"))
+    assert "Prompt  [1 image] Which fruit?" in "\n".join(view.inspection.lines(settings))
+    view.finish(report([check("correctness", "fail").model_copy(update={"target": "alpha"})]))
+    assert view.rerun_hint(tmp_path, skip_preflight=False).endswith("--request-pack <questions-file>")

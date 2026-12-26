@@ -372,6 +372,52 @@ several answers. The report keeps the expected letter with the question
 and shows the detected letter when response retention permits it. The
 summary may still show that letter if storage limits remove the response body.
 
+### Images in saved questions
+
+A user message in a request pack or custom fixture file can hold a list of `text` and
+`image_url` parts, as in an OpenAI chat request:
+
+```json
+{
+  "fixture_id": "fruit",
+  "scorer": "contains",
+  "expected": "apple",
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Which fruit is this?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+  ]}]
+}
+```
+
+Giraffe sends the list unchanged: the same parts in the same order, with the optional
+text `detail` beside `url`. It scores the text reply as for any other question.
+
+- **Embed the image** as `data:image/<type>;base64,<data>`. Remote (`https://`) and file
+  URLs are refused, because the server would download the image during the measured
+  request and the content behind a URL can change between runs. Giraffe checks that the
+  data is valid base64. It does not open the image, so the server decides which types and
+  sizes it accepts.
+- **Size limit:** a request pack is limited to 1 MiB in total, and base64 adds a third.
+  That leaves about 750 KB for the image files of all cases together. A custom fixture
+  file (`custom_fixtures`) has no such limit.
+- **What is saved:** the type, size and SHA-256 of each image, as
+  `omitted:image/png;bytes=1234;sha256=...`. The image data is not written to reports,
+  the run journal or logs, and is not shown in results or by `giraffe validate` and
+  `giraffe preview`. If the server quotes the request in an error, Giraffe removes the
+  image data from the saved message. Files and commands you ask for that must run again
+  keep the images: `--save-config`, imported datasets, and in the UI the configuration
+  export and **Copy CLI** before a run.
+- **Run again:** `giraffe run --from RUN_DIR` needs the original questions, so add
+  `--request-pack FILE`. Two runs count as the same workload only if their images are
+  identical.
+- **Sizes and tokens:** previews and results show the text characters and the number of
+  images. Giraffe does not estimate image tokens. Load test picks questions by input length,
+  so it uses an image question only when no question of known size fits the length. The
+  server's token counts decide whether the length was met. To load-test images, use a
+  file with only image questions.
+- **AI judges** see the text, the reference answer and the omitted form, not the image.
+  Write the reference answer or rubric so that it can be judged without the image.
+
 ### Tool messages in saved questions
 
 A saved question can hold the tools offered to the model (case `tools`), assistant
@@ -412,8 +458,9 @@ Messages captured from an API load with these changes:
 - Anything that can change the prompt is kept and sent: a message `name`, the
   `developer` role, and empty tool-call `arguments`.
 - Content written as one text part (`[{"type": "text", "text": "..."}]`) becomes that
-  text. Several parts are refused, because servers join them differently. Combine them
-  into one text. Images and other parts are refused.
+  text. Several text parts are refused, because servers join them differently. Combine
+  them into one text. A list with [images](#images-in-saved-questions) is sent as it is.
+  Other parts, such as audio, are refused.
 
 Tool-check fixtures accept only plain system, user and assistant text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.

@@ -164,13 +164,22 @@ def _source_tokens(source, records=()):
     if measured:
         return median(measured)
     # Used only to choose unchanged saved questions, never to qualify results.
+    if source.workload.get("images"):
+        return None  # Only the server knows how many tokens an image takes.
     chars = source.input_chars or sum(len(str(m.get("content") or "")) for m in source.messages)
     return chars / 4
 
 
+def _input_class_indices(settings, size, estimates):
+    """Saved questions for an input class: those that fit, else those of unknown length, else all."""
+    return ([i for i, tokens in enumerate(estimates) if _in_input_class(settings, size, tokens)]
+            or [i for i, tokens in enumerate(estimates) if tokens is None]
+            or list(range(len(estimates))))
+
+
 def _shape_sources(settings, size, sources, records=()):
-    matching = [source for source in sources if _in_input_class(settings, size, _source_tokens(source, records))]
-    return matching or sources
+    return [sources[i] for i in _input_class_indices(
+        settings, size, [_source_tokens(source, records) for source in sources])]
 
 
 def _saved_shape_sources(run, settings, point, shape, sources):
@@ -195,14 +204,15 @@ def stress_budget_reason(settings, budget):
 
 def saved_shape_warnings(config):
     from giraffe.fixtures import load_custom_fixtures
-    from giraffe.question_stack import message_chars, tools_chars
+    from giraffe.question_stack import images_workload, message_chars, tools_chars
 
     if "load" not in config.checks:
         return []
     estimates = []
     budgets = []
     if config.request_source == "request_pack" and config.request_pack is not None:
-        estimates = [(sum(map(message_chars, case.messages)) + tools_chars(case.tools)) / 4
+        estimates = [None if images_workload(case.messages) else
+                     (sum(map(message_chars, case.messages)) + tools_chars(case.tools)) / 4
                      for case in config.request_pack.cases]
         cap = config.effective_check("load").get("max_output_tokens", config.max_output_tokens)
         budgets = [case.max_tokens or cap for case in config.request_pack.cases]
@@ -220,7 +230,7 @@ def saved_shape_warnings(config):
     warnings = []
     settings = config.load_test
     for size in dict.fromkeys(shape.split("_")[0] for shape in running_shapes(settings)):
-        if any(_in_input_class(settings, size, tokens) for tokens in estimates):
+        if any(tokens is None or _in_input_class(settings, size, tokens) for tokens in estimates):
             continue
         shapes = [" → ".join(part.title() for part in s.split("_")) for s in running_shapes(settings) if s.startswith(size + "_")]
         phrase = "long enough" if size == "long" else "in the length class"
@@ -229,8 +239,7 @@ def saved_shape_warnings(config):
         for shape in settings.workloads.stress.cases:
             if not shape.endswith("_long"):
                 continue
-            eligible = [i for i, tokens in enumerate(estimates)
-                        if _in_input_class(settings, shape.split("_")[0], tokens)] or list(range(len(estimates)))
+            eligible = _input_class_indices(settings, shape.split("_")[0], estimates)
             for budget in sorted({budgets[i] for i in eligible if budgets[i] < stress_output_floor(settings)}):
                 warnings.append(f"{load_shape_label(shape)}: {stress_budget_reason(settings, budget)}. Results will be inconclusive; saved budgets are preserved.")
     return list(dict.fromkeys(warnings))

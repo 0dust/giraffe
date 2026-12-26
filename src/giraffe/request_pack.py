@@ -12,13 +12,14 @@ from typing import Any
 from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
                      RequestPack, RequestSpec, RunConfig)
 from .pack_results import CACHE_NOTE
+from .message_content import content_text, without_images
 from .question_data import parse_request_pack, read_question_bytes
-from .question_stack import message_chars, tools_chars
+from .question_stack import images_workload, message_chars, tools_chars
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
 CONTROL_POLICY = "one-serial-request-per-case-v1"
 INPUT_RETENTION_NOTICE = (
-    "Requests and expected answers are saved with the run. "
+    "Requests and expected answers are saved with the run. For images, only the type, size and SHA-256 are saved. "
     "Response retention applies only to model outputs."
 )
 
@@ -38,7 +39,7 @@ def pack_warnings(pack: RequestPack) -> list[str]:
     return [f"Case {case.fixture_id!r}: expected text appears verbatim in its messages"
             + ("." if case.must_not_contain else "; an echo would pass.")
             for case in pack.cases if case.scorer in {"exact", "contains"}
-            and any(case.expected in (message.content or "") for message in case.messages)]
+            and any(case.expected in content_text(message.content) for message in case.messages)]
 
 
 def active_pack(config: RunConfig) -> bool:
@@ -117,7 +118,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
             deadline_source="load" if consumer == "load" else "check" if timeout_check else "run",
             timeout_check=timeout_check,
             input_chars=sum(map(message_chars, case.messages)) + tools_chars(case.tools),
-            workload={"case_id": case.fixture_id, "request_source": "request_pack"},
+            workload={"case_id": case.fixture_id, "request_source": "request_pack", **images_workload(messages)},
             must_not_contain=case.must_not_contain,
         ))
     return specs
@@ -153,7 +154,7 @@ def judging_identity(config: RunConfig) -> dict[str, Any] | None:
     settings["judges"] = sorted(settings["judges"], key=lambda judge: judge["name"])
     identity = {"prompt_version": JUDGE_PROMPT_VERSION, "voting_rule": JUDGE_VOTING_RULE,
                 "settings": settings,
-                "cases": [{"fixture_id": case.fixture_id, "messages": [message.model_dump() for message in case.messages],
+                "cases": [{"fixture_id": case.fixture_id, "messages": without_images([message.model_dump() for message in case.messages]),
                            "expected": case.expected, "rubric": case.rubric}
                           for case in sorted(judged, key=lambda case: case.fixture_id)]}
     return {"sha256": _digest(identity), "prompt_version": JUDGE_PROMPT_VERSION,
@@ -254,7 +255,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
         if set(config.checks) - {"load", "correctness"} and (config.max_requests is not None or config.max_duration_seconds is not None):
             warnings.append("Other selected checks consume additional shared request and time budget; their requests are not included in the pack subtotal.")
     if judging["active"]:
-        warnings.append("AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.")
+        warnings.append("AI judging runs after target traffic. Messages (without images), golden answers and generated answers are sent to every configured judge.")
         if judging["readiness_errors"]:
             warnings.append("Configure at least one judge with a name, URL and model before running judge-scored cases.")
     effective_requests = {_digest({"messages": spec.messages, **_effective(spec)}) for spec in specs}
@@ -264,6 +265,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
             "cases": [{"fixture_id": spec.workload["case_id"], "scorer": spec.scorer,
                        "weight": cases[spec.workload["case_id"]].weight,
                        "input_chars": spec.input_chars,
+                       **({"images": spec.workload["images"]} if "images" in spec.workload else {}),
                        "requested": {"max_tokens": cases[spec.workload["case_id"]].max_tokens,
                                      "options": cases[spec.workload["case_id"]].options},
                        "effective": _effective(spec),
