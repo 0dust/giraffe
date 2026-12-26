@@ -1833,7 +1833,7 @@ def automatic_cleanup(root: Path | str, policy: dict, *, active_id: str,
                          active_id=active_id, stop_requested=stop_requested, **policy)
 
 
-def check_start(root: Path | str, limits: dict) -> None:
+def check_start(root: Path | str, limits: dict, *, web: bool = False) -> None:
     configured = DEFAULT_LIMITS | limits
     maximum, minimum = configured["max_total_storage"], configured["min_free_disk"]
     if not maximum and not minimum:
@@ -1844,8 +1844,26 @@ def check_start(root: Path | str, limits: dict) -> None:
         raise ValueError(f"Saved runs use {summary['runs_bytes']} bytes on disk, exceeding the "
                          f"{maximum}-byte limit. Use giraffe runs cleanup or Clean up in Runs before starting.")
     if minimum and summary["free_bytes"] < minimum:
-        raise ValueError(f"Free disk is {summary['free_bytes']} bytes, below the {minimum}-byte minimum. "
-                         "Use giraffe runs cleanup or Clean up in Runs before starting.")
+        from .handoff import shell_word
+
+        short = minimum - summary["free_bytes"]
+        # Suggest cleanup only when the suggested command would free enough to start.
+        try:
+            cleanup_helps = cleanup_plan(root, older_than_days=0)["bytes_freed"] >= short
+        except OSError:
+            cleanup_helps = False  # A folder that cannot be planned must not hide the low-disk error.
+        if web:
+            advice = ("On the machine running giraffe ui, free up space on that disk, or restart giraffe ui with "
+                      "--runs-dir on another disk or a lower --min-free-disk (0 disables it).")
+            cleanup = " Or use Clean up in Runs to delete saved runs."
+        else:
+            advice = ("Save to a new folder on another disk with --output OTHER_DISK/NEW_RUN, or lower the minimum "
+                      "with --min-free-disk (0 disables it).")
+            cleanup = (" Or preview deleting all unprotected saved runs with: "
+                       f"giraffe runs cleanup --runs-dir {shell_word(str(root))} --older-than 0")
+        raise ValueError(f"Not enough free disk space in {root}: {format_size(summary['free_bytes'])} free, "
+                         f"{format_size(minimum)} required ({format_size(short)} short). "
+                         f"{advice}{cleanup if cleanup_helps else ''}")
 
 
 def cleanup_plan(root: Path | str, *, older_than_days: int | None = None, keep_latest: int | None = None,

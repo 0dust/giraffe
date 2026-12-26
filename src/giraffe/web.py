@@ -3019,7 +3019,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             if guard["errors"]:
                 raise HTTPException(422, detail=guard["errors"])
             try:
-                await run_in_threadpool(check_start, root, limits)
+                await run_in_threadpool(check_start, root, limits, web=True)
             except ValueError as error:
                 raise HTTPException(507, str(error)) from None
             from giraffe.local_tokenizer import TokenizerUnavailable, ensure_tokenizers
