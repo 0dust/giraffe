@@ -248,6 +248,7 @@ export function comparisonOutputs(target) {
   return rows;
 }
 export function comparisonChange(row) {
+  if(row.change_withheld)return 'Not comparable';
   if(row.metric==='attribution_outcome'||(row.metric==='policy_acceptance'&&row.check==='gateway_access')){
     return row.status==='inconclusive'?'Not comparable':row.current===row.baseline?'Same outcome':'Outcome changed';
   }
@@ -261,7 +262,7 @@ export function comparisonChange(row) {
   return `${percent>0?'+':''}${number(percent,1)}%`;
 }
 export function comparisonMetricLabel(row) {
-  return ({attribution_outcome:'Attribution outcome',correctness_rate:'Correct answers',valid_completion_rate:'Completed valid responses',error_rate:'Request errors',latency_ms:'Full response time',latency_p95_ms:'Full response time · p95',first_output_ms:'First useful output',first_output_p95_ms:'First useful output · p95',max_stream_gap_ms:'Longest pause per response',max_stream_gap_p95_ms:'Longest pause per response · p95',output_tokens_per_second:'Output rate, including initial wait',generation_tokens_per_second:'Generation pace',output_tokens:'Answer length · tokens',output_chars:'Answer length · characters'})[row.metric]||human(row.metric);
+  return ({attribution_outcome:'Attribution outcome',correctness_rate:'Correct answers',valid_completion_rate:'Completed valid responses',error_rate:'Request errors',latency_ms:'Full response time',latency_p95_ms:'Full response time · p95',first_output_ms:'First useful output',first_output_p95_ms:'First useful output · p95',first_output_uncached_ms:'First useful output · mostly uncached prompt',first_output_cached_ms:'First useful output · mostly cached prompt',max_stream_gap_ms:'Longest pause per response',max_stream_gap_p95_ms:'Longest pause per response · p95',output_tokens_per_second:'Output rate, including initial wait',generation_tokens_per_second:'Generation pace',output_tokens:'Answer length · tokens',output_chars:'Answer length · characters'})[row.metric]||human(row.metric);
 }
 export function comparisonWarnings(row) {
   return row.warnings?.length?row.warnings.map(w=>w.message):row.status==='inconclusive'?[row.reason||'Insufficient evidence to interpret this change.']:[];
@@ -280,6 +281,8 @@ export function comparisonWarningSummary(row) {
     else if(warning.code==='input_work_changed')notes.push('Input workload differs.');
     else if(warning.code==='missing_timing')notes.push('Some response timings are missing.');
     else if(warning.code==='timing_version')notes.push('Timing measurement methods differ.');
+    else if(warning.code==='cache_evidence_missing')notes.push('Some responses lack prompt-cache evidence.');
+    else if(warning.code==='cache_share_changed')notes.push('Share of mostly cached requests changed between runs.');
     else notes.push(warning.message);
   }
   return [...new Set(notes.length?notes:comparisonWarnings(row))];
@@ -298,7 +301,7 @@ export function comparisonTable(rows) {
     else if(commonWindow)label=row.status==='fail'?'Observed decrease':warnings.length?'Warning':'Observed';
     else if(row.descriptive)label='Observed';
     else label=row.status==='fail'?'Regression detected':warnings.length?'Warning':'No material regression';
-    return `<article class="comparison-measurement"${row.evidenceId?` id="${escape(row.evidenceId)}" tabindex="-1"`:''} data-metric="${escape(row.metric)}"><div class="comparison-measurement-heading"><h4>${escape(comparisonMetricLabel(row))}</h4><small>${aggregation} · ${escape(label)}</small></div><dl class="comparison-value-grid"><div><dt>Baseline</dt><dd>${comparisonValue(row,row.baseline)}</dd><small>n=${number(row.baseline_samples)}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.baseline_outcomes):''}</div><div><dt>Current</dt><dd>${comparisonValue(row,row.current)}</dd><small>n=${number(row.current_samples)}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.current_outcomes):''}</div><div><dt>Change</dt><dd>${comparisonChange(row)}</dd></div></dl>${showReason?`<p class="hint">${escape(row.reason)}</p>`:''}${commonWindow&&row.method?`<p class="hint">${escape(row.method)}</p>`:''}${warnings.length?`<div class="comparison-brief-warning">${shortWarnings.map(w=>`<p>${escape(w)}</p>`).join('')}<details class="comparison-support"><summary>Why this warning?</summary><ul>${warnings.map(w=>`<li>${escape(w)}</li>`).join('')}</ul></details></div>`:''}${row.worsening_interval_95?`<details class="comparison-statistics"><summary>Statistical details</summary><p>95% interval for worsening: ${row.worsening_interval_95.map(v=>number(v,1)).join(' to ')} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Threshold: ${number(row.threshold,1)} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Warnings still apply.</p></details>`:''}</article>`;
+    return `<article class="comparison-measurement"${row.evidenceId?` id="${escape(row.evidenceId)}" tabindex="-1"`:''} data-metric="${escape(row.metric)}"><div class="comparison-measurement-heading"><h4>${escape(comparisonMetricLabel(row))}</h4><small>${aggregation} · ${escape(label)}</small></div><dl class="comparison-value-grid"><div><dt>Baseline</dt><dd>${comparisonValue(row,row.baseline)}</dd><small>n=${number(row.baseline_samples)}${row.cache_unknown_samples?.baseline?` · ${number(row.cache_unknown_samples.baseline)} unknown cache`:''}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.baseline_outcomes):''}</div><div><dt>Current</dt><dd>${comparisonValue(row,row.current)}</dd><small>n=${number(row.current_samples)}${row.cache_unknown_samples?.current?` · ${number(row.cache_unknown_samples.current)} unknown cache`:''}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.current_outcomes):''}</div><div><dt>Change</dt><dd>${comparisonChange(row)}</dd></div></dl>${showReason?`<p class="hint">${escape(row.reason)}</p>`:''}${commonWindow&&row.method?`<p class="hint">${escape(row.method)}</p>`:''}${warnings.length?`<div class="comparison-brief-warning">${shortWarnings.map(w=>`<p>${escape(w)}</p>`).join('')}<details class="comparison-support"><summary>Why this warning?</summary><ul>${warnings.map(w=>`<li>${escape(w)}</li>`).join('')}</ul></details></div>`:''}${row.worsening_interval_95?`<details class="comparison-statistics"><summary>Statistical details</summary><p>95% interval for worsening: ${row.worsening_interval_95.map(v=>number(v,1)).join(' to ')} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Threshold: ${number(row.threshold,1)} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Warnings still apply.</p></details>`:''}</article>`;
   }).join('')}</div>`;
 }
 export function comparisonCohort(row){return row.load_point?['source','type','workload','shape','pattern','level','rate','bursts','phase','role'].map(name=>row.load_point[name]):row.scenario;}
@@ -1275,7 +1278,12 @@ function timingFailureReason(record,check,report,violations) {
 }
 function inlineAnswerRequests(check,report) {
   if(check.status==='pass'||unselectedCheck(check,report))return [];
-  const violations=checkViolationIds(check,report),rows=findingRequests(check,report).filter(r=>r.score===false||r.evaluation||r.evaluation_error||['correctness','json','context','tools'].includes(check.id));
+  const records=findingRequests(check,report);
+  if(check.reasons?.some(reason=>reason.code==='near_limit_recall_missed')){
+    const exampleId=check.metrics?.near_limit_miss_example?.request_id;
+    return records.filter(record=>record.id===exampleId);
+  }
+  const violations=checkViolationIds(check,report),rows=records.filter(r=>r.score===false||r.evaluation||r.evaluation_error||['correctness','json','context','tools'].includes(check.id));
   // A failed check lists its failing requests; passing ones appear only when nothing failed per request.
   const failing=rows.filter(r=>isFailingRequest(r,violations));
   return (failing.length?failing:rows).slice(0,3);
@@ -1308,8 +1316,8 @@ function requestAnswerDifference(record) {
   if(record.forbidden_matches?.length)return `<span class="answer-difference"><span><strong>Forbidden text found:</strong> ${escape(forbiddenTexts(record.forbidden_matches))}</span></span>`;
   const exact=storedAnswerDiff(record);
   if(exact&&(hasBody||exact.diff.kind==='empty'))return `<span class="answer-difference"><span><strong>Expected:</strong> <span class="answer-diff-text">${markedAnswer(exact.expected,exact.diff.expected,'Expected',exact.diff,{preview:true})}</span></span><span><strong>Received:</strong> <span class="answer-diff-text">${markedAnswer(exact.output,exact.diff.received,'Received',exact.diff,{preview:true,spans:exact.spans})}</span>${note?`<small class="hint">${escape(note)}</small>`:''}</span>${exact.diff.summary?`<small class="answer-diff-summary">${escape(exact.diff.summary)}</small>`:''}</span>`;
-  const choiceSummary=evaluation.scorer==='choice'&&!toolCallReply(record)&&record.score_message;
-  return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span>${choiceSummary?`<small class="answer-diff-summary">${escape(choiceSummary)}</small>`:''}</span>`;
+  const scoreSummary=(evaluation.scorer==='choice'&&!toolCallReply(record)||record.recall_diagnostic)&&record.score_message;
+  return `<span class="answer-difference"><span>${requirement}${!hasExpected&&(schema||rubric)&&(record.score_message||record.evaluation_error)?`<small>${escape(record.score_message||record.evaluation_error)}</small>`:''}</span><span><strong>Received:</strong> ${body}</span>${scoreSummary?`<small class="answer-diff-summary">${escape(scoreSummary)}</small>`:''}</span>`;
 }
 function renderLoadAcceptance(targets,sectionPrefix='results') {
   const tested=targets.map((target,index)=>({target,index})).filter(({target})=>target.load_test||target.load_exclusions?.length);
