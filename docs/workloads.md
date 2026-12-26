@@ -613,6 +613,8 @@ Giraffe uses the first source available for a response and records it as
    automatically. Each entry is one generated token, so the count at a read is
    the number of answer logprob entries received up to it. Setting `logprobs`
    explicitly in `request_options` disables the automatic request.
+   If the endpoint refuses the first probe with HTTP 400 or 422, Giraffe
+   probes again with fewer options to find which ones it accepts.
 
 Some servers, including Ollama, count the end-of-sequence token in
 `completion_tokens` without streaming it. When a response finished with `stop`

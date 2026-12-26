@@ -667,7 +667,7 @@ Where you see it: the same response's `context_window_reason`. It is null when a
 | Value | Meaning | Terminal? |
 | --- | --- | --- |
 | `not_probed` | No compatibility probe result has been observed. | No |
-| `probing` | An option was rejected; another bounded probe may try the remaining options. | No |
+| `probing` | A probe was refused; another bounded probe may try a different set of options. | No |
 | `observed` | A stream completed; inspect the field states for usable evidence. | Yes |
 | `unavailable` | Probing could not complete, exhausted its attempts, or had no remaining budget. | Yes |
 
@@ -685,10 +685,10 @@ The probe scheduler stops requesting probes after an observed or unavailable res
 | Value | Meaning |
 | --- | --- |
 | `unverified` | No completed probe establishes support. |
-| `supported` | The probe returned the requested token boundaries or both usage counts. |
-| `partial` | The probe returned only one of the two usage counts. |
+| `supported` | A completed probe returned the requested token boundaries or both usage counts. |
+| `partial` | A completed probe returned only one of the two usage counts. |
 | `not_returned` | A completed probe omitted the requested evidence. |
-| `rejected` | The endpoint rejected the corresponding request options. |
+| `rejected` | The endpoint named the option when it refused a probe, or it refused a probe with the option and then completed one without it. |
 
 Where you see it: `report.json` `observations.targets.*.token_evidence.logprobs` and `.usage`.
 
