@@ -1,6 +1,6 @@
 """Compare the speculative decoding requested at launch with what the server's metrics show."""
 
-from .launch_settings import SPECULATIVE_METHODS, requested_speculation
+from .launch_settings import LAUNCH_FIELD, SETTING_FIELDS, SPECULATIVE_METHODS, requested_speculation
 from .telemetry import OPTIONAL_SPEC_DECODE, _families_truncated, _fresh_families, _whole_counters, derive_server_metrics
 
 SCOPE_NOTE = "Server-wide; attribution to the selected request window is not established."
@@ -10,6 +10,8 @@ RECORD_REQUEST = ('targets[].deployment.extension.requested_speculative_config: 
                   '{"method": "eagle3", "num_speculative_tokens": 3}')
 _FAMILIES = {family for family, _, _ in OPTIONAL_SPEC_DECODE.values()}
 _DRAFTS, _SGLANG = "spec_decode_drafts", "spec_decode_sglang_acceptance_length"
+# The sources read again during a run: where their facts are kept, and the name recorded when they answer.
+_REREAD = {"configured": "local metadata file", "reported": "configured-collector"}
 
 
 def _text(value, digits=2):
@@ -64,6 +66,19 @@ def _proposals(request, derived):
     return "Proposal length differs" if differs else "Active", text
 
 
+def _request_varies(request, snapshots):
+    """Whether a source changed what it records about speculation between its answers, or contradicts the request."""
+    for source, name in _REREAD.items():
+        answered = [snap for snap in snapshots
+                    if {"status": "available", "source": name} in snap.get("discovery", [])]
+        for field in (SETTING_FIELDS["--speculative-config"], LAUNCH_FIELD):
+            said = [requested_speculation({"fields": {field: {source: snap["fields"].get(field, {}).get(source)}}})
+                    for snap in answered]
+            if any(one != said[0] or one[0] not in (None, request) for one in said):
+                return True
+    return False
+
+
 def observe_speculation(observation, derived=None):
     """Judge one target's recorded request against its saved telemetry, without inferring a cause."""
     request, unreadable = requested_speculation(observation.get("deployment"))
@@ -74,13 +89,11 @@ def observe_speculation(observation, derived=None):
             if unreadable else "No readable speculative-decoding request is recorded for this server.",
             state="not_collected", cause="not_configured", summary=unreadable,
             action=f"{'Record' if unreadable else 'If speculation is on, record'} the request as {RECORD_REQUEST}")
-    # A later snapshot counts only if the collector answered; an outage is not a change.
-    answered = {"status": "available", "source": "configured-collector"}
-    if any(answered in later.get("discovery", []) and requested_speculation(later)[0] != request
-           for later in observation.get("deployment_history", [])):
-        return _result("The collector did not report the same speculative-decoding request throughout the run, so Giraffe "
+    if _request_varies(request, [observation["deployment"], *observation.get("deployment_history", [])]):
+        return _result("The recorded speculative-decoding request changed during the run or differs between sources, so Giraffe "
                        "cannot tell which request the metrics describe.", cause="data_missing",
-                       action="Rerun with unchanged launch settings and a collector that reports the speculative request every time.")
+                       action="Rerun with unchanged launch settings, and keep the speculative request in the metadata file and "
+                              "collector the same throughout the run.")
     telemetry = observation.get("serving_telemetry") or {}
     snapshots = telemetry.get("snapshots", [])
     derived = derived or telemetry.get("derived") or {}

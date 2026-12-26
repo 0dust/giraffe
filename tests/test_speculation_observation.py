@@ -329,9 +329,13 @@ async def test_each_target_uses_its_own_request_and_metrics():
 
 
 class ChangingEndpoint(SimEndpoint):
-    """Counts one proposed token per draft, and answers the first collector read with one export and later reads with another."""
+    """Counts one proposed token per draft, and answers the first collector read with one export and later reads with another.
+
+    Each metrics read first calls scraped, so a test can edit a file mid-run.
+    """
     exports = ({}, {})
-    metrics_text = property(lambda self: scrape_text(self.metrics_reads), lambda self, value: None)
+    scraped = staticmethod(lambda: None)
+    metrics_text = property(lambda self: self.scraped() or scrape_text(self.metrics_reads), lambda self, value: None)
     discovery_export = property(lambda self: self.exports[self.collector_reads > 1], lambda self, value: None)
 
 
@@ -345,31 +349,59 @@ def asking(count):
 
 
 VERSIONED = EXTENSION | {"runtime": {"version": "0.30.0"}}
+THREE, ONE = ({"launch_command": launch("eagle3", count)} for count in (3, 1))
+NO_OPTION, HIDDEN = {"launch_command": ["vllm", "serve", "m"]}, {"launch_command": REDACTED}
 COLLECTOR_FAILED = None  # not an object, so the collector is recorded as unavailable
+
+
+def check_changing_run(monkeypatch, endpoint, withheld, **metadata):
+    target = Target(name="local", model="fake-model", url=endpoint.url, metrics_profile="vllm-v1",
+                    metrics_url=endpoint.url.removesuffix("/v1") + "/metrics", deployment=metadata)
+    config = endpoint_config(endpoint, targets=[target], metrics=True, metrics_interval_seconds=.1,
+                             gpu_min_observation_seconds=0)
+    row = observed(run_virtual(monkeypatch, runner.run_suite(config), exporter=True), "local")
+    assert row["value"] == (None if withheld else "Proposal length differs"), row["reason"]
+    assert ("changed during the run or differs between sources" in row["reason"]) == withheld
 
 
 @pytest.mark.parametrize("first,later,metadata,withheld", [
     (EXTENSION, asking(1), {}, True),
-    ({"launch_command": launch("eagle3")}, {"launch_command": launch("eagle3", 1)}, {}, True),
+    (THREE, ONE, {}, True),
     (EXTENSION, {}, {}, True),
-    ({"launch_command": launch("eagle3")}, {"launch_command": ["vllm", "serve", "m"]}, {}, True),
+    (THREE, NO_OPTION, {}, True),
     (COLLECTOR_FAILED, asking(1), EXTENSION, True),
-    ({"launch_command": launch("eagle3")}, {"launch_command": [*launch("eagle3"), "--port", "8001"]}, {}, False),
+    (THREE, {"launch_command": [*launch("eagle3"), "--port", "8001"]}, {}, False),
     (VERSIONED, COLLECTOR_FAILED, {"discovery": "vllm"}, False),
-], ids=["extension", "command", "extension-omitted", "option-omitted", "first-read-failed", "unrelated-option", "outage"])
+    (THREE, NO_OPTION, THREE, True),
+    (NO_OPTION, THREE, THREE, True),
+    (THREE, ONE, EXTENSION | HIDDEN, True),
+    (ONE, ONE, EXTENSION | HIDDEN, True),
+    (COLLECTOR_FAILED, HIDDEN, THREE, False),
+], ids=["extension", "command", "extension-omitted", "option-omitted", "first-read-failed", "unrelated-option", "outage",
+        "omitted-with-local", "added-with-local", "changed-with-redacted-local", "contradicts-local", "redacted-after-outage"])
 def test_a_request_that_changes_during_the_run_is_not_compared(monkeypatch, first, later, metadata, withheld):
     with ChangingEndpoint(first_token_delay=.03) as endpoint:
         endpoint.exports = (first, later)
-        origin = endpoint.url.removesuffix("/v1")
-        target = Target(name="local", model="fake-model", url=endpoint.url, metrics_url=origin + "/metrics",
-                        metrics_profile="vllm-v1", deployment={"collector_url": origin + "/configuration", **metadata})
-        config = endpoint_config(endpoint, targets=[target], metrics=True, metrics_interval_seconds=.1,
-                                 gpu_min_observation_seconds=0)
-        result = run_virtual(monkeypatch, runner.run_suite(config), exporter=True)
+        check_changing_run(monkeypatch, endpoint, withheld, **metadata,
+                           collector_url=endpoint.url.removesuffix("/v1") + "/configuration")
     assert endpoint.collector_reads > 1
-    row = observed(result, "local")
-    assert row["value"] == (None if withheld else "Proposal length differs"), row["reason"]
-    assert ("did not report the same speculative-decoding request" in row["reason"]) == withheld
+
+
+@pytest.mark.parametrize("edited", [True, False], ids=["edited", "deleted"])
+def test_a_metadata_file_that_changes_during_the_run(monkeypatch, tmp_path, edited):
+    path = tmp_path / "metadata.json"
+    path.write_text(json.dumps(THREE))
+
+    def change():
+        if edited:
+            path.write_text(json.dumps(ONE))
+        else:
+            path.unlink(missing_ok=True)
+
+    with ChangingEndpoint(first_token_delay=.03) as endpoint:
+        endpoint.scraped = change
+        check_changing_run(monkeypatch, endpoint, edited, discovery="vllm", metadata_file=str(path))
+    assert endpoint.metrics_reads > 1
 
 
 def flat(text):
