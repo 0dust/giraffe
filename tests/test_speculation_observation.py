@@ -13,10 +13,12 @@ from giraffe.models import RunConfig, Target
 from giraffe.performance import build_performance, refresh_performance
 from giraffe.speculation import NOT_COMPARED, RECORD_REQUEST, SHARED_TRAFFIC
 from giraffe.summary_model import build_run_summary
+from tests.sim_endpoint import SimEndpoint
 from tests.summary_fixtures import render_summary
 from tests.test_performance import record, report, summary
 from tests.test_runner import FakeClient, config as runner_config
 from tests.test_ux_results import run_render_checks
+from tests.test_workloads import config as endpoint_config
 from tests.virtual_clock import run_virtual
 
 ROW = "spec_decode_request"
@@ -324,6 +326,50 @@ async def test_each_target_uses_its_own_request_and_metrics():
     assert observed(value)["reason"] == MISSING
     assert observed(value, "u")["value"] == "Proposal length differs"
     assert list(build_run_summary(value).speculation) == ["u"]
+
+
+class ChangingEndpoint(SimEndpoint):
+    """Counts one proposed token per draft, and answers the first collector read with one export and later reads with another."""
+    exports = ({}, {})
+    metrics_text = property(lambda self: scrape_text(self.metrics_reads), lambda self, value: None)
+    discovery_export = property(lambda self: self.exports[self.collector_reads > 1], lambda self, value: None)
+
+
+def scrape_text(read):
+    return ('vllm:num_requests_running{engine="0"} 1\n' + generated('engine="0"', read * 50)
+            + spec(read * 10, read * 10, read * 6))
+
+
+def asking(count):
+    return {"extension": {"requested_speculative_config": {"method": "eagle3", "num_speculative_tokens": count}}}
+
+
+VERSIONED = EXTENSION | {"runtime": {"version": "0.30.0"}}
+COLLECTOR_FAILED = None  # not an object, so the collector is recorded as unavailable
+
+
+@pytest.mark.parametrize("first,later,metadata,withheld", [
+    (EXTENSION, asking(1), {}, True),
+    ({"launch_command": launch("eagle3")}, {"launch_command": launch("eagle3", 1)}, {}, True),
+    (EXTENSION, {}, {}, True),
+    ({"launch_command": launch("eagle3")}, {"launch_command": ["vllm", "serve", "m"]}, {}, True),
+    (COLLECTOR_FAILED, asking(1), EXTENSION, True),
+    ({"launch_command": launch("eagle3")}, {"launch_command": [*launch("eagle3"), "--port", "8001"]}, {}, False),
+    (VERSIONED, COLLECTOR_FAILED, {"discovery": "vllm"}, False),
+], ids=["extension", "command", "extension-omitted", "option-omitted", "first-read-failed", "unrelated-option", "outage"])
+def test_a_request_that_changes_during_the_run_is_not_compared(monkeypatch, first, later, metadata, withheld):
+    with ChangingEndpoint(first_token_delay=.03) as endpoint:
+        endpoint.exports = (first, later)
+        origin = endpoint.url.removesuffix("/v1")
+        target = Target(name="local", model="fake-model", url=endpoint.url, metrics_url=origin + "/metrics",
+                        metrics_profile="vllm-v1", deployment={"collector_url": origin + "/configuration", **metadata})
+        config = endpoint_config(endpoint, targets=[target], metrics=True, metrics_interval_seconds=.1,
+                                 gpu_min_observation_seconds=0)
+        result = run_virtual(monkeypatch, runner.run_suite(config), exporter=True)
+    assert endpoint.collector_reads > 1
+    row = observed(result, "local")
+    assert row["value"] == (None if withheld else "Proposal length differs"), row["reason"]
+    assert ("did not report the same speculative-decoding request" in row["reason"]) == withheld
 
 
 def flat(text):

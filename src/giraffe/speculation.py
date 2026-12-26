@@ -74,6 +74,13 @@ def observe_speculation(observation, derived=None):
             if unreadable else "No readable speculative-decoding request is recorded for this server.",
             state="not_collected", cause="not_configured", summary=unreadable,
             action=f"{'Record' if unreadable else 'If speculation is on, record'} the request as {RECORD_REQUEST}")
+    # A later snapshot counts only if the collector answered; an outage is not a change.
+    answered = {"status": "available", "source": "configured-collector"}
+    if any(answered in later.get("discovery", []) and requested_speculation(later)[0] != request
+           for later in observation.get("deployment_history", [])):
+        return _result("The collector did not report the same speculative-decoding request throughout the run, so Giraffe "
+                       "cannot tell which request the metrics describe.", cause="data_missing",
+                       action="Rerun with unchanged launch settings and a collector that reports the speculative request every time.")
     telemetry = observation.get("serving_telemetry") or {}
     snapshots = telemetry.get("snapshots", [])
     derived = derived or telemetry.get("derived") or {}
