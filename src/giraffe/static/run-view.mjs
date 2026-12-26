@@ -2425,7 +2425,7 @@ const reasoningOffResults={
   mismatch:['Mismatch','The server or model may not support this setting.'],
   not_observed:['No reasoning observed',''],
   unverified_setting:['Unverified','Giraffe cannot confirm what this setting does on this server.'],
-  unverified_reply:['Unverified','The response did not complete.'],
+  unverified_reply:['Unverified','The reply did not complete with an answer.'],
   unverified_usage:['Unverified','The server reported reasoning tokens but returned no reasoning text.']
 };
 function renderReasoningOff(record) {

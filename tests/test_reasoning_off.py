@@ -25,7 +25,7 @@ def reply(message, *, usage=None, finish="stop"):
         body = {"usage": usage} if usage else {}
         if not payload["stream"]:
             return httpx.Response(200, json={**body, "choices": [{"message": message, "finish_reason": finish}]})
-        rows = [{"choices": [{"delta": {key: value}, "finish_reason": None}]} for key, value in message.items()]
+        rows = [{"choices": [{"delta": message, "finish_reason": None}]}]
         rows.append({**body, "choices": [{"delta": {}, "finish_reason": finish}]})
         return httpx.Response(200, headers={"content-type": "text/event-stream"},
                               text="".join(f"data: {json.dumps(row)}\n\n" for row in rows) + "data: [DONE]\n\n")
@@ -52,6 +52,7 @@ def found(record):
     ({"reasoning": "Two and two.", "content": "4"}, ["field"]),
     ({"content": "<think>Two and two.</think>4"}, ["inline"]),
     ({"content": "Two and two.</think>4"}, ["inline"]),
+    ({"reasoning_content": "\n", "reasoning": "Two and two.", "content": "4"}, ["field"]),
 ])
 def test_reasoning_in_a_correct_answer_is_a_mismatch(monkeypatch, message, evidence, stream):
     record, _ = ask(monkeypatch, reply(message), EFFORT_NONE, stream=stream)
@@ -93,6 +94,30 @@ def test_reported_tokens_without_text_are_unverified(monkeypatch):
     usage = {"prompt_tokens": 5, "completion_tokens": 9, "completion_tokens_details": {"reasoning_tokens": 8}}
     record, _ = ask(monkeypatch, reply({"content": "4"}, usage=usage), EFFORT_NONE)
     assert found(record)[1:] == ("unverified_usage", [])
+
+
+def test_tokens_reported_before_the_final_usage_event_still_count(monkeypatch):
+    usage = {"prompt_tokens": 5, "completion_tokens": 12}
+    rows = [{"choices": [{"delta": {"content": "4"}, "finish_reason": None}],
+             "usage": {**usage, "completion_tokens_details": {"reasoning_tokens": 10}}},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}]}, {"choices": [], "usage": usage}]
+    record, _ = ask(monkeypatch, lambda _: httpx.Response(
+        200, headers={"content-type": "text/event-stream"},
+        text="".join(f"data: {json.dumps(row)}\n\n" for row in rows) + "data: [DONE]\n\n"), EFFORT_NONE, stream=True)
+    assert record.reasoning_tokens is None and record.score is True
+    assert found(record)[1:] == ("unverified_usage", [])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("content,expected", [
+    ("4<think>", ("unverified_reply", [])),
+    ("<think>", ("unverified_reply", [])),
+    ("4<think>Two", ("mismatch", ["inline"])),
+])
+def test_an_unclosed_tag_counts_only_the_text_after_it(monkeypatch, content, expected, finish, stream):
+    record, _ = ask(monkeypatch, reply({"content": content}, finish=finish), EFFORT_NONE, stream=stream)
+    assert not record.valid and found(record)[1:] == expected
 
 
 @pytest.mark.parametrize("body", ['{"error": {"param": "reasoning_effort", "message": "unsupported"}}', "not json"])

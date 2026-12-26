@@ -593,22 +593,25 @@ def _reasoning_off_setting(options: dict[str, Any]) -> tuple[str, bool] | None:
     return found and (found[0], found[1] and not contradicted)
 
 
-def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, inline: bool) -> ReasoningOff:
+def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, reported_tokens: int | None) -> ReasoningOff:
     """Compare a request for no reasoning with the reasoning the reply shows."""
     text, recognized = setting
+    # Text before an unclosed tag is not reasoning, although it is not a final answer either.
+    spans, _ = _answer_spans(record.output, stream_stack=[])
+    output = _mask_reasoning_tags(record.output)
     evidence: list[Literal["field", "inline"]] = []
     if _mask_reasoning_tags(record.reasoning).strip():
         evidence.append("field")
-    if inline:
+    if any(output[a:b].strip() for a, b in _reasoning_spans(spans, len(output))):
         evidence.append("inline")
     result: ReasoningOffResult
     if not recognized:
         result = "unverified_setting"
     elif evidence:
         result = "mismatch"
-    elif record.reasoning_tokens:
+    elif reported_tokens:
         result = "unverified_usage"
-    elif record.status != states.REQUEST_COMPLETED:
+    elif not record.valid:
         result = "unverified_reply"
     else:
         result = "not_observed"
@@ -1419,6 +1422,9 @@ class LLMClient:
                                                           spec.workload["top_logprobs"])
             if not access_probe:
                 reasoning = _text(content.get("reasoning_content") or content.get("reasoning"))
+                if not reasoning.strip():
+                    # A blank field must not hide text in the other one.
+                    reasoning = _text(content.get("reasoning") or reasoning)
             now = observed_at
             if streaming:
                 token_evidence = choice.get("logprobs")
@@ -1899,7 +1905,8 @@ class LLMClient:
             if reasoning_off_setting is not None:
                 record.reasoning_off = _reasoning_off(
                     reasoning_off_setting, record,
-                    inline=any(reasoning_output[a:b].strip() for a, b in reasoning_spans))
+                    # A final usage event can omit the count that an earlier one reported.
+                    reported_tokens=record.reasoning_tokens or previous_reasoning)
             # Inline reasoning is known only once all fragments/tags have been
             # parsed. Reclassify bounded metadata without retaining extra text.
             answer_events = 0

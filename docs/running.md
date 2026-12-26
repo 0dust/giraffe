@@ -202,7 +202,8 @@ mismatch if the reply still has reasoning, in a separate field or in inline reas
 tags. This does not change the answer score. The result is **Unverified** for
 `think: false`, `enable_thinking: false`, `chat_template_kwargs: {thinking: false}`,
 `thinking: {type: disabled}` and `reasoning: {effort: none}`, for opposite settings
-sent together, and for replies that did not complete or only report reasoning tokens.
+sent together, and for replies that did not complete with an answer or only report
+reasoning tokens.
 Requests without one of these settings show no result. `report.json` keeps it in
 `requests[].reasoning_off` with every retention setting.
 
