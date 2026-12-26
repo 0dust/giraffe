@@ -273,12 +273,12 @@ def test_input_message_labels_match_the_editor_and_keep_call_ids_uncapitalized()
 
 
 def test_correctness_card_shows_error_count_on_its_visible_reason_line():
-    run_render_checks(r"""
-const summary='One request at a time: request-pack answers failed. See concurrent requests for the second pass. 3 errors, not counted as wrong answers. Concurrent requests sent 4 requests.';
-assert.deepEqual(cardReason(summary),{summary:'One request at a time: request-pack answers failed. See concurrent requests for the second pass. 3 errors, not counted as wrong answers.',rest:'Concurrent requests sent 4 requests.'});
-assert.deepEqual(cardReason('First. Second. 1 error, not counted as wrong answers.'),{summary:'First. Second. 1 error, not counted as wrong answers.',rest:''});
-assert.deepEqual(cardReason('First. Second. Third.'),shortReason('First. Second. Third.'));
+    from giraffe.pack_results import pack_verdict_text
+
+    pack = {"repeat_label": "Concurrent requests", "errors": 3, "cases": []}
+    summary = pack_verdict_text(pack, "control_fail")
+    run_render_checks(f"const summary={json.dumps(summary)};" + r"""
 const html=detail(report([check('correctness','fail',{summary})],{overall:'fail'}));
-assert(html.includes('<p class="finding-check-reason">'+escape(cardReason(summary).summary)+'</p>'),'error count on the visible card line');
-assert(html.includes('<details><summary>Details</summary><p>Concurrent requests sent 4 requests.</p></details>'));
+assert(html.includes('<p class="finding-check-reason">One request at a time: request-pack answers failed. 3 errors, not counted as wrong answers.</p>'),'error count on the visible card line');
+assert(html.includes('<details><summary>Details</summary><p>See concurrent requests for the second pass.</p></details>'));
 """)

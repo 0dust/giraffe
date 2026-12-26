@@ -701,13 +701,6 @@ export function shortReason(reason) {
   const summary=sentences.slice(0,2).join('').trim();
   return {summary,rest:sentences.slice(2).join('').trim()};
 }
-// A results card keeps the error count on its visible reason line, as the CLI prints it.
-const ERROR_COUNT=/^\s*\d+ errors?, not counted as wrong answers\.$/;
-export function cardReason(reason) {
-  const {summary,rest}=shortReason(reason),sentences=rest.match(/[\s\S]+?(?:[.!?]+(?=\s|$)|$)/g)||[];
-  const count=sentences.filter(sentence=>ERROR_COUNT.test(sentence));
-  return count.length?{summary:`${summary} ${count.join('').trim()}`,rest:sentences.filter(sentence=>!ERROR_COUNT.test(sentence)).join('').trim()}:{summary,rest};
-}
 export function storageOmission(report) {
   const storage=report.manifest?.storage;if(!storage||!storage.response_bodies_omitted&&!storage.limit_exceeded)return '';
   return notice(`Storage limit on disk: ${number(storage.response_bodies_omitted)} response ${storage.response_bodies_omitted===1?'body':'bodies'} omitted. ${storage.reason || 'Request metadata, scores and timing were preserved.'}${storage.limit_exceeded?' Request metadata alone exceeds the configured limit on disk.':''}`,'warning');
@@ -2294,7 +2287,7 @@ function renderChecks(report) {
   const attention=selected.filter(c=>c.status!=='pass'),passed=selected.filter(c=>c.status==='pass');
   const item=c=>{
     const key=`${c.target}:${c.id}`,excerpts=inlineAnswerRequests(c,report);
-    const reason=cardReason(c.summary);
+    const reason=shortReason(c.summary);
     return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${reason.rest||c.detail?`<details><summary>Details</summary>${reason.rest?`<p>${escape(reason.rest)}</p>`:''}${detailBody(c.detail)}</details>`:''}${renderCaveat(c,key)}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small>${findingOutcome(r,report)}</div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
   };
   const available=checkGroups.flatMap(group=>group.checks).filter(id=>!source.bootstrap?.checks||source.bootstrap.checks.some(check=>check.id===id));

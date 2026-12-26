@@ -717,3 +717,38 @@ def test_an_echoing_server_cannot_put_the_request_into_shared_output(monkeypatch
     for place, text in shared.items():
         for name, secret in secrets.items():
             assert secret not in text, (place, name)
+
+
+@pytest.mark.parametrize("failing", ["some", "all"])
+def test_errors_only_in_the_repeat_pass_are_counted_in_the_verdict(failing):
+    from giraffe import runner
+
+    config = pack_config([case()], default_concurrency=2)
+    run = runner._Run(config, None, None)
+    target, spec = config.targets[0], run.pack_specs[0]
+    base = {"target": target.name, "fixture_id": spec.fixture_id, "check_ids": ["correctness"],
+            "started_at": "2026-12-06T00:00:00Z", "workload": dict(spec.workload)}
+    good = {"status": "completed", "valid": True, "score": True}
+    bad = {"status": "failed", "valid": False, "http_status": 500, "error_code": "server_rejected",
+           "error": "Server rejected the request: HTTP 500"}
+    run.records = [RequestRecord(id="quiet", scenario="pack_control", **good, **base),
+                   RequestRecord(id="one", scenario="pack_loaded", **bad, **base),
+                   RequestRecord(id="two", scenario="pack_loaded", **(bad if failing == "all" else good), **base)]
+    pack, _ = runner._pack_results(run, target)
+    count = 2 if failing == "all" else 1
+    assert pack["cases"][0]["quiet"]["errors"] == 0
+    assert pack["errors"] == pack["cases"][0]["loaded"]["errors"] == count
+    check = next(check for check in runner._checks(run, target) if check.id == "correctness")
+    sentence = f"{count} {'error' if count == 1 else 'errors'}, not counted as wrong answers."
+    assert check.status != "pass" and check.summary.split(". ", 1)[1].startswith(sentence), check.summary
+
+
+def test_every_pack_verdict_puts_the_error_count_second_and_old_packs_have_none():
+    from giraffe.pack_results import pack_verdict_text
+
+    for outcome in ("control_fail", "control_incomplete", "repeat_fail", "repeat_incomplete", "pass"):
+        pack = {"repeat_label": "Concurrent requests", "cases": []}
+        plain = pack_verdict_text(pack, outcome)
+        assert "error" not in plain and pack_verdict_text({**pack, "errors": 0}, outcome) == plain
+        counted = pack_verdict_text({**pack, "errors": 2}, outcome)
+        assert counted.split(". ", 1)[1].startswith("2 errors, not counted as wrong answers.")

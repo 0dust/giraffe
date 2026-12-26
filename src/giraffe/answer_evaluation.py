@@ -15,7 +15,7 @@ from .first_answer import (FIRST_ANSWER_TIMINGS, REASSESSMENT_KEY, TIMING_MEASUR
 from .fixtures import without_answer_excerpts
 from .models import CURRENT_SCHEMA, Limits, Reason, RequestRecord, RunReport
 from .overlap import NEEDS_STREAM, max_evidenced_overlap
-from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_overlap_missing, pack_verdict_text
+from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_error_sentence, pack_overlap_missing, pack_verdict_text
 from .request_outcome import preparation_failure_reason, request_outcome
 from .response_evaluation import ordinary_check_records, ordinary_response_records
 from .stats import cannot_meet_correctness
@@ -184,6 +184,7 @@ def evaluate_pack(target_records, specs, limits, concurrency, delays, *,
                      else "inconclusive")
     pack = {"control_status": control_status, "loaded_status": loaded_status, "coverage_complete": coverage,
             "all_cases_scored": all_scored, "cases": cases,
+            "errors": sum(case["quiet"]["errors"] + case["loaded"]["errors"] for case in cases),
             "workload_note": CACHE_NOTE,
             "unique_effective_requests": preview["unique_effective_requests"],
             "repeated_requests_per_target": preview["repeated_requests_per_target"]}
@@ -213,9 +214,8 @@ def pack_verdict(status: str, summary: str, pack: dict, why: list[Reason], contr
                else rc.reason("pack_coverage_incomplete", phase="repeat")]
     elif status == "pass":
         summary = pack_verdict_text(pack, "pass")
-    errors = sum(case["quiet"]["errors"] + case["loaded"]["errors"] for case in pack["cases"])
-    if errors:
-        summary += f" {errors} {'error' if errors == 1 else 'errors'}, not counted as wrong answers."
+    else:
+        summary += pack_error_sentence(pack)
     return status, summary + observed_pack_traffic(pack), why
 
 
