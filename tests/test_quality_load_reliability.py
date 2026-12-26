@@ -118,7 +118,7 @@ async def test_configured_concurrency_without_observed_overlap_is_inconclusive(c
         assert result.caveat["label"] == "Concurrency not tested"
         # No engine is declared, so no engine-specific setting is named.
         assert "OLLAMA_NUM_PARALLEL" not in result.caveat["next_step"]
-        assert "reply timing could not show whether answers overlapped" in result.caveat["text"]
+        assert "Whether any scored answers overlapped is unknown." in result.caveat["text"]
         assert result.metrics["concurrency_evidence"].startswith("not observed")
 
 

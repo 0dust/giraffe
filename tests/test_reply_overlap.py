@@ -4,6 +4,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+from giraffe import runner
 from giraffe.answer_evaluation import reply_overlap
 from giraffe.ci_output import _md_lines, write_junit
 from giraffe.runner import _checks, _Run
@@ -133,17 +134,23 @@ def test_pack_with_load_test_has_no_line():
 
 
 @pytest.mark.parametrize("check_id", ["correctness", "json"])
-@pytest.mark.parametrize("first,stream,text,step", [
-    (10, True, "but no two streamed answers overlapped", "runs requests one at a time"),
-    (None, True, "but reply timing could not show whether answers overlapped, so correctness under concurrent load is unverified.",
+@pytest.mark.parametrize("total,first,stream,text,step", [
+    (6, 10, True, "but no two streamed answers overlapped", "runs requests one at a time"),
+    (6, None, True, "Whether any scored answers overlapped is unknown.",
      "If a proxy buffers responses, disable that. If the endpoint runs requests one at a time, raise the parallel request limit"),
-    (None, False, "but streaming was off", "Enable streaming"),
+    (6, None, False, "but streaming was off", "Enable streaming"),
+    *((1, first, stream, "Only 1 answer was scored, so overlap could not be observed.", step)
+      for first, stream, step in ((10, True, "Rerun with at least 2 scored answers."),
+                                  (None, True, "Rerun with at least 2 scored answers."),
+                                  (None, False, "Rerun with at least 2 scored answers and streaming on"))),
 ])
-def test_caveat_distinguishes_serial_answers_from_missing_timing_and_replaces_the_line(check_id, first, stream, text, step):
-    rows = replies(1, first=first, stream=stream, check_ids=[check_id], scenario=f"{check_id}_c4")
+def test_caveat_distinguishes_serial_answers_from_missing_timing_and_replaces_the_line(check_id, total, first, stream, text, step):
+    rows = replies(1, total, first=first, stream=stream, check_ids=[check_id], scenario=f"{check_id}_c4")
     result = checked(rows, check_id, explicit=False, stream=stream)
     assert result.status == "pass" and result.caveat["label"] == "Concurrency not tested"
-    assert "up to 4 requests" in result.caveat["text"] and text in result.caveat["text"] and step in result.caveat["next_step"]
+    assert "up to 4 requests" in result.caveat["text"].lower() and text in result.caveat["text"] and step in result.caveat["next_step"]
+    if total == 1:
+        assert "parallel request limit" not in result.caveat["next_step"] and "proxy" not in result.caveat["next_step"]
     assert "text" not in result.metrics.get("reply_overlap", {})
     assert ("reply_overlap" in result.metrics) is (check_id == "correctness")
     row = next(row for row in build_run_summary(report([result])).checks if row.id == check_id)
@@ -189,3 +196,13 @@ const open=nodes['#main'].innerHTML;
 assert(open.includes('finding-expanded')&&!open.includes('reply_overlap'));
 assert(!detail(report([check('correctness','pass')])).includes('finding-check-overlap'));
 """ % json.dumps(line))
+
+
+@pytest.mark.parametrize("check_id", ["correctness", "json"])
+@pytest.mark.parametrize("total,server_advice", [(1, False), (2, True)])
+def test_explicit_limit_blames_the_server_only_when_answers_could_overlap(check_id, total, server_advice):
+    result = checked(replies(1, total, check_ids=[check_id], scenario=f"{check_id}_c4"), check_id)
+    summary = runner._verdict_summary(result, configuration(checks=[check_id], concurrency=4), [], "", None)
+    assert result.status == "inconclusive"
+    assert ("raise the parallel request limit" in summary) is server_advice
+    assert ("rerun with at least 2 scored answers" in summary) is not server_advice

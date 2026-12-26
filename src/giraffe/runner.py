@@ -56,6 +56,7 @@ from .check_verdicts import (
     mechanism_remedy,
     misses,
     misses_text,
+    one_answer_remedy,
     parallel_remedy,
     remedy_engine,
     user_stop_summary,
@@ -1635,8 +1636,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 summary = summary.removesuffix(".") + "; " + misses_text(metrics["answer_misses"]) + "."
                 detail = "" if pack_active else _concurrency_role(run, metrics, records, warm, all_records)
             if "concurrency_evidence" in metrics:
-                caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target),
-                                            complete=replies["complete"])
+                caveat = concurrency_caveat(metrics, config.stream, remedy_engine(run, target), overlap=replies)
         elif check_id == "cancellation":
             from .stress_evaluation import evaluate_cancellation
             options = run.config.effective_check("cancellation")
@@ -2035,9 +2035,12 @@ def _verdict_summary(check, config, records, budget, engine=None):
                     "The recorded streaming/client timing did not expose overlapping answers; server concurrency is unverified."
                     if config.stream else " Plain words: streaming was disabled, so answers could not be checked under concurrent load; server parallelism is unverified.")
         # The shared engine-aware remedy: names a setting only for an engine Giraffe identified directly.
-        remedy = (parallel_remedy(engine, metrics.get("configured_concurrency") or config.concurrency).rstrip(".")
-                  + ("" if config.stream else " with streaming on (stream: true, omit --no-stream)")
-                  + "; or rerun with --simultaneous-limit 1 --default-concurrency 1 to check answers sequentially, which does not test concurrent load")
+        if metrics.get("scored") == 1:
+            remedy = one_answer_remedy(config.stream).rstrip(".")
+        else:
+            remedy = (parallel_remedy(engine, metrics.get("configured_concurrency") or config.concurrency).rstrip(".")
+                      + ("" if config.stream else " with streaming on (stream: true, omit --no-stream)"))
+        remedy += "; or rerun with --simultaneous-limit 1 --default-concurrency 1 to check answers sequentially, which does not test concurrent load"
     elif check.status == "inconclusive" and (reason == "client_delayed" or (
             reason is None and "scheduling delay" in text and metrics.get("timing_quality", {}).get("status") == "client_delayed")):
         remedy = "rerun from an idle load-generator machine and reduce competing client work so streaming timing can be measured"
