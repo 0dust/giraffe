@@ -1222,7 +1222,7 @@ class LLMClient:
                     prefill_candidate = None
                     if record.check_ids == ["prefill"]:
                         counts = PrefillPromptCounts(processed_tokens=processed, cached_tokens=cached)
-                        if counts.has_counts:
+                        if counts.has_evidence:
                             prefill_candidate = counts
             backend = data.get("backend_id")
             if isinstance(backend, str) and backend:
