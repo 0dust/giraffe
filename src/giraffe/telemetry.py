@@ -1358,7 +1358,7 @@ def _derive_spec_decode(snapshots):
     eligible = max(0, len(snapshots) - 1)
     totals = dict.fromkeys(families, 0.0)
     raw, positions = defaultdict(float), defaultdict(lambda: [0.0, 0.0])
-    windows, position_windows, generated = [], [], None
+    windows, position_windows, generated = [], [], 0.0
     for left, right in zip(snapshots, snapshots[1:]):
         intervals, _ = _counter_intervals([left, right], families)
         if not intervals:
@@ -1376,8 +1376,9 @@ def _derive_spec_decode(snapshots):
                for family, counters in deltas.items()):
             continue
         windows.append((left["elapsed_seconds"], right["elapsed_seconds"]))
-        for _, tokens in _counter_intervals([left, right], ["generated_tokens"])[0]:
-            generated = (generated or 0.0) + sum(tokens["generated_tokens"].values())
+        # Zero drafts mean something only if the same engines generated, so one unproven interval voids the total.
+        tokens, _ = _counter_intervals([left, right], [families[0], "generated_tokens"])
+        generated += sum(tokens[0][1]["generated_tokens"].values()) if tokens else math.nan
         for family, counters in deltas.items():
             for labels, value in counters.items():
                 totals[family] += value
@@ -1404,7 +1405,7 @@ def _derive_spec_decode(snapshots):
     activity = "observed" if drafts else "not_observed" if windows else "unknown"
     details = coverage(windows) | {
         "activity": activity,
-        "generated_tokens": generated,
+        "generated_tokens": generated if windows and generated.is_integer() else None,
         "attribution": "Server-wide counters may include unrelated shared traffic; not request-linked or evidence of speedup.",
         "activity_scope": "Activity describes valid observed intervals only; zero or missing counters do not establish disabled speculative decoding.",
     }

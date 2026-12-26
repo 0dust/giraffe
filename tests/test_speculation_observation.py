@@ -21,9 +21,11 @@ from tests.virtual_clock import run_virtual
 
 ROW = "spec_decode_request"
 MISSING = "No readable speculative-decoding request is recorded for this server."
-UNREADABLE = "no single readable value, so the request is unknown"
+UNREADABLE = ("no single readable value, so the request is unknown. "
+              "Giraffe reads the methods draft_model, eagle, eagle3, mtp, ngram.")
 NO_ACTIVITY = "but the server reported no speculative activity."
 NO_DRAFTS = "but the server proposed no drafts while it generated"
+NO_GENERATION = "no usable record of the same engines generating tokens in the same intervals"
 
 
 def launch(method="ngram", count=3, **extra):
@@ -107,12 +109,18 @@ def spoken(value, target="t"):
 ZERO = spec(0, 0, 0)
 
 
+def engine_one(generated, drafts=""):
+    return (drafts + f'vllm:generation_tokens_total{{engine="0"}} {generated}\n').replace('engine="0"', 'engine="1"')
+
+
 @pytest.mark.parametrize("command,snapshots,value,needles", [
     (launch(), scrapes("", ""), "No activity reported", ["(ngram, 3 tokens per draft)", NO_ACTIVITY]),
     (launch(), scrapes(""), "No activity reported", [NO_ACTIVITY]),
     (launch(), [*scrapes(""), failed(states.TELEMETRY_CONNECTION_FAILURE)], "No activity reported", [NO_ACTIVITY]),
     (launch(count=1), scrapes(ZERO, ZERO), "No drafts proposed", ["1 token per draft", NO_DRAFTS + " 500 tokens."]),
     (launch(), [scrape(0, ZERO), scrape(1, ZERO, generated=5000)], "No drafts proposed", [NO_DRAFTS + " 5,000 tokens."]),
+    (launch(), scrapes(ZERO + engine_one(0, ZERO), ZERO + engine_one(500, ZERO), generated=0), "No drafts proposed",
+     [NO_DRAFTS + " 500 tokens."]),
     (launch("eagle3"), scrapes(ZERO, spec(100, 300, 93)), "Active",
      ["Requested at launch: eagle3, 3 tokens per draft.",
       "3 tokens per draft on average, which matches the request. It accepted 31% of proposed tokens. A low acceptance rate limits any speed-up."]),
@@ -144,8 +152,14 @@ ABSENT = "Metrics endpoint http://localhost:8000/metrics returned HTTP 404."
 
 
 @pytest.mark.parametrize("snapshots,state,reason", [
-    (scrapes(ZERO, ZERO, generated=False), "insufficient_evidence", "no recorded token generation"),
-    (scrapes(ZERO, ZERO, generated=7), "insufficient_evidence", "no recorded token generation"),
+    (scrapes(ZERO, ZERO, generated=False), "insufficient_evidence", NO_GENERATION),
+    (scrapes(ZERO, ZERO, generated=7), "insufficient_evidence", NO_GENERATION),
+    (scrapes(ZERO + engine_one(0), ZERO + engine_one(500), generated=False), "insufficient_evidence", NO_GENERATION),
+    (scrapes(ZERO + engine_one(0), ZERO + engine_one(500), generated=0), "insufficient_evidence", NO_GENERATION),
+    ([scrape(0, ZERO), scrape(1, ZERO, generated=0.001)], "insufficient_evidence", NO_GENERATION),
+    ([scrape(0, ZERO), scrape(1, ZERO), scrape(2, ZERO, generated=False)], "insufficient_evidence", NO_GENERATION),
+    ([scrape(index, ZERO, generated=count) for index, count in enumerate((100, 900, 50, 700))],
+     "insufficient_evidence", NO_GENERATION),
     ([scrape(0, ZERO), scrape(1, ZERO), failed("connection_failure", index=2), scrape(3, spec(9, 27, 9)),
       scrape(4, spec(9, 27, 9))], "insufficient_evidence", "changed outside them"),
     ([scrape(0, spec(9, 27, 9)), scrape(1, ZERO), scrape(2, ZERO)], "insufficient_evidence", "changed outside them"),
@@ -171,6 +185,8 @@ async def test_evidence_that_cannot_answer_is_never_called_inactive(snapshots, s
     assert spoken(result).startswith(f"{NOT_COMPARED} {row['reason']}")
 
 
+READABLE = launch("eagle3")
+HUGE = 10**310
 QUOTED = "vllm serve m --speculative-config '{\"method\": \"ngram\", \"num_speculative_tokens\": 3}'"
 
 
@@ -183,6 +199,20 @@ QUOTED = "vllm serve m --speculative-config '{\"method\": \"ngram\", \"num_specu
     (["vllm", "serve", "m", "--spec-method", "ngram"], {}, None, UNREADABLE),
     (["vllm", "serve", "m", "--speculative_config", "{}"], {}, None, UNREADABLE),
     (launch("eagle3", 5), EXTENSION, None, UNREADABLE),
+    (None, {"extension": {"requested_speculative_config": {"method": "suffix", "num_speculative_tokens": 3}}}, None, UNREADABLE),
+    (READABLE + REDACTED[3:], {}, None, UNREADABLE),
+    (REDACTED + READABLE[3:], {}, None, UNREADABLE),
+    (READABLE + ["--speculative-config.num_speculative_tokens", "1"], {}, None, UNREADABLE),
+    (READABLE + ["--speculative_config.num_speculative_tokens=1"], {}, None, UNREADABLE),
+    (launch("eagle3", HUGE), {}, None, UNREADABLE),
+    (None, {"extension": {"requested_speculative_config": {"method": "eagle3", "num_speculative_tokens": HUGE}}},
+     None, UNREADABLE),
+    (launch("ngram") + REDACTED[3:], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
+    (REDACTED + launch("ngram")[3:], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
+    (launch("ngram") + ["--speculative-config.method", "eagle3"], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
+    (launch("ngram") + ["--speculative_config.method=eagle3"], EXTENSION, "No activity reported", "eagle3, 3 tokens"),
+    (READABLE + READABLE[3:], {}, "No activity reported", "eagle3, 3 tokens"),
+    (READABLE + ["--spec-model", "X"], {}, "No activity reported", "eagle3, 3 tokens"),
     (REDACTED, EXTENSION, "No activity reported", "eagle3, 3 tokens"),
     (None, EXTENSION, "No activity reported", "eagle3, 3 tokens"),
     (launch("eagle3"), EXTENSION, "No activity reported", "eagle3, 3 tokens"),
@@ -200,6 +230,14 @@ async def test_only_one_readable_request_is_compared(command, metadata, value, n
         assert (spoken(result) is None) == (needle == MISSING)
 
 
+async def test_missing_activity_is_partial_when_a_scrape_failed():
+    recorded = await saved_deployment(launch())
+    lost = [*scrapes(""), failed(states.TELEMETRY_CONNECTION_FAILURE)]
+    for snapshots, partial in ((lost, True), (scrapes("", ""), False)):
+        row = observed(saved(recorded, snapshots))
+        assert (row["value"], row["partial"]) == ("No activity reported", partial)
+
+
 async def test_saved_drafts_without_generated_tokens_need_a_rerun():
     snapshots = scrapes(ZERO, ZERO)
     derived = telemetry.derive_server_metrics({"snapshots": snapshots})
@@ -208,7 +246,7 @@ async def test_saved_drafts_without_generated_tokens_need_a_rerun():
     value.observations["targets"]["t"]["serving_telemetry"]["derived"] = derived
     refresh_performance(value, force=True)
     assert observed(value)["value"] is None
-    assert "no recorded token generation" in spoken(value)
+    assert NO_GENERATION in spoken(value)
 
 
 def test_generated_tokens_cover_only_the_accepted_draft_intervals():

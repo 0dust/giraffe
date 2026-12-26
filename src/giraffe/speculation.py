@@ -1,6 +1,6 @@
 """Compare the speculative decoding requested at launch with what the server's metrics show."""
 
-from .launch_settings import requested_speculation
+from .launch_settings import SPECULATIVE_METHODS, requested_speculation
 from .telemetry import OPTIONAL_SPEC_DECODE, _families_truncated, derive_server_metrics
 
 SCOPE_NOTE = "Server-wide; attribution to the selected request window is not established."
@@ -64,7 +64,8 @@ def observe_speculation(observation, derived=None):
     request, unreadable = requested_speculation(observation.get("deployment"))
     if request is None:
         return _result(
-            "A speculative-decoding option is recorded for this server, but it has no single readable value, so the request is unknown."
+            "A speculative-decoding option is recorded for this server, but it has no single readable value, so the request is unknown. "
+            f"Giraffe reads the methods {', '.join(sorted(SPECULATIVE_METHODS))}."
             if unreadable else "No readable speculative-decoding request is recorded for this server.",
             state="not_collected", cause="not_configured", summary=unreadable,
             action=f"{'Record' if unreadable else 'If speculation is on, record'} the request as {RECORD_REQUEST}")
@@ -92,9 +93,9 @@ def observe_speculation(observation, derived=None):
                            action="Rerun with uninterrupted metrics collection and no server restart.", **intervals)
         generated = drafts["details"].get("generated_tokens")
         if not generated:
-            return _result("No drafts were counted, but Giraffe has no recorded token generation for the same intervals, "
-                           "so it cannot tell whether speculation was idle.", cause="data_missing",
-                           action="Rerun with traffic during metrics collection.", **intervals)
+            return _result("No drafts were counted, but Giraffe has no usable record of the same engines generating tokens in "
+                           "the same intervals, so it cannot tell whether speculation was idle.", cause="data_missing",
+                           action="Rerun with traffic, uninterrupted metrics collection and no server restart.", **intervals)
         return _result(f"{requested} proposed no drafts while it generated {_tokens(generated)}.",
                        value="No drafts proposed", **intervals)
 
@@ -117,7 +118,7 @@ def observe_speculation(observation, derived=None):
             _families_truncated(snap, _FAMILIES) or _FAMILIES.intersection(snap.get("invalid_families", []))
             or any(sample.get("family") in _FAMILIES for sample in snap.get("samples", [])) for snap in snapshots):
         return _result(f"{requested} reported no speculative activity.", value="No activity reported",
-                       samples=readable, eligible=len(snapshots),
+                       samples=readable, eligible=len(snapshots), partial=readable < len(snapshots),
                        note=f"{readable} / {len(snapshots)} metrics scrapes · {SCOPE_NOTE}")
 
     sglang = any(snap.get("profile") == "sglang" for snap in snapshots)

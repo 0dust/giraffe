@@ -75,7 +75,7 @@ def _speculation(value, *, metadata=False):
     if "k" in value and "num_speculative_tokens" in value:
         raise ValueError("ambiguous speculative token count")
     count = value.get("num_speculative_tokens", value.get("k"))
-    if type(count) is not int or count <= 0:
+    if type(count) is not int or not 0 < count < 2**53:
         raise ValueError("unsupported speculative token count")
     return {"method": value["method"], "num_speculative_tokens": count}
 
@@ -215,32 +215,36 @@ def _sources(snapshot, field):
 
 def requested_speculation(deployment):
     """Return the one readable recorded request, and whether an option is recorded without one."""
-    snapshot, recorded, readable = deployment or {}, False, []
+    snapshot, recorded, declared, launched = deployment or {}, False, [], []
 
     def read(value, **kwargs):
         try:
-            readable.append(_speculation(value, **kwargs))
+            return _speculation(value, **kwargs)
         except (ValueError, TypeError, RecursionError):
-            pass
+            return None
 
     for row in _sources(snapshot, SETTING_FIELDS["--speculative-config"]).values():
         if row.get("value") is not None:
             recorded = True
-            read(row["value"], metadata=True)
+            declared.append(read(row["value"], metadata=True))
     for row in _sources(snapshot, LAUNCH_FIELD).values():
         args = row.get("value")
         try:
             args = shlex.split(args) if isinstance(args, str) else args
         except ValueError:
             recorded = True
+            launched.append(None)
             continue
         for arg in args if isinstance(args, list) else []:
             name, _, value = str(arg).partition("=")
             name = name.replace("_", "-")
             if name.startswith(("--speculative-", "--spec-")):
                 recorded = True
-                if name == "--speculative-config":
-                    read(value)
+                # vLLM rejects a --spec-* option that repeats a config key, so only these can override the config.
+                if name.startswith("--speculative-"):
+                    launched.append(read(value) if name == "--speculative-config" else None)
+    # One unreadable option may override the readable ones, so only the declared request can settle the command.
+    readable = [value for value in declared + ([] if None in launched else launched) if value]
     request = readable[0] if readable and all(value == readable[0] for value in readable) else None
     return request, recorded and request is None
 
