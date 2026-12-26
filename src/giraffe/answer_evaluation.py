@@ -238,7 +238,9 @@ def reply_overlap(records: list[RequestRecord], limit: int, delays) -> dict | No
         text = "Requests were sent one at a time (limit 1)."
     else:
         few = f"Only {len(scored)} were scored, so {limit} together could not be observed." if len(scored) < limit else None
-        if not any(r.stream for r in scored):
+        if len(scored) == 1:
+            seen = "Only 1 answer was scored, so overlap could not be observed."
+        elif not any(r.stream for r in scored):
             seen = "Streaming was off, so whether answers overlapped is unknown."
         elif reached:
             seen = f"{peak} scored answers overlapped at once, reaching the limit."

@@ -41,6 +41,10 @@ def delay(start, end):
     ([*replies(1), record("late", first=None)], 4, 1, False, "Whether any scored answers overlapped is unknown."),
     (replies(4, first=19.5), 4, 1, False, "Whether any scored answers overlapped is unknown."),
     (replies(4, stream=False), 4, 1, False, "Streaming was off, so whether answers overlapped is unknown."),
+    (replies(1, 1), 4, 1, True, "Only 1 answer was scored, so overlap could not be observed."),
+    (replies(1, 1, first=None), 4, 1, False, "Only 1 answer was scored, so overlap could not be observed."),
+    ([*replies(1, 1, stream=False), record("cut", stream=False, score=None)], 4, 1, False,
+     "Only 1 answer was scored, so overlap could not be observed."),
     ([*replies(2), *(record(f"unscored{i}", score=None) for i in range(3))], 4, 2, True,
      "At most 2 scored answers overlapped. 4 together were not observed."),
 ])
