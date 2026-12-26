@@ -10,7 +10,7 @@ from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
 from .summary_model import CheckLine, RunSummary, TaskResult, build_run_summary, check_name, detail_lines
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
-                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label,
+                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label, task_target_label,
                            check_status_label, load_workload_lines, load_workloads_title, report_files,
                            telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows, unselected_hint)
@@ -94,7 +94,7 @@ def _md(value: object, *, table_cell: bool = False) -> str:
 
 def _md_target(name: str) -> str:
     """Keep a target name literal even if it contains Markdown links, pipes or backticks."""
-    text = _text(name).replace("\r", " ").replace("\n", " ").replace("|", r"\|")
+    text = task_target_label(name).replace("|", r"\|")
     fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
     return f"{fence} {text} {fence}"
 

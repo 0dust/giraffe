@@ -469,13 +469,10 @@ def target_names(report: RunReport) -> list[str]:
     return [name for name in configured if name] or list(dict.fromkeys(check.target for check in report.checks))
 
 
-def user_task_results(report: RunReport, entries: list[list[str]]) -> tuple[TaskResult, ...]:
-    """Bind external outcomes to this summary without creating endpoint checks."""
-    targets = target_names(report)
+def user_task_results(entries: list[list[str]]) -> tuple[TaskResult, ...]:
+    """Validate supplied outcomes before opening or recovering a run."""
     results = {}
     for target, task_id, outcome in entries:
-        if targets.count(target) != 1:
-            raise ValueError("--task-result TARGET must match exactly one target in the report.")
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", task_id):
             raise ValueError("--task-result TASK_ID must start with a letter or digit and contain "
                              "1–64 ASCII letters, digits, dots, underscores or hyphens.")

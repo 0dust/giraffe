@@ -102,10 +102,24 @@ def _report_published(directory: Path | None, report: RunReport) -> bool:
         return False
 
 
-def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> RunReport:
+def _report_for_render(path: Path, deferred: list[OSError] | None = None, *,
+                       task_results: tuple[TaskResult, ...] = ()) -> RunReport:
     """Load (or recover) a run's report for rendering. A failed .web.json update is
     appended to ``deferred`` rather than raised, so the caller still renders and prints
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
+    def check_targets(report: RunReport) -> None:
+        if task_results:
+            from .summary_model import target_names
+
+            targets = target_names(report)
+            if any(targets.count(task.target) != 1 for task in task_results):
+                raise ValueError("--task-result TARGET must match exactly one target in the report.")
+
+    def loaded(report: RunReport) -> RunReport:
+        check_targets(report)
+        _defer(deferred, _reconcile, path)
+        return report
+
     try:
         report = load_report(path)
     except ValueError as error:
@@ -128,8 +142,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 except FileNotFoundError:
                     pass
                 else:
-                    _defer(deferred, _reconcile, path)
-                    return report
+                    return loaded(report)
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
                 except OSError:
@@ -163,22 +176,20 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 report = load_report(path)  # e.g. the web sweep recovered it meanwhile
             except FileNotFoundError:
                 raise error from None
-            _defer(deferred, _reconcile, path)
-            return report
+            return loaded(report)
+        # Publishing changes cleanup eligibility and consumes the automatic HTML render.
+        check_targets(recovered)
         # The single recovery publisher (C1): under the run's lock it backs off when a
         # valid report.json was published (by the web sweep) after the journal read.
         with run_folder_lock(path):
             if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
-                report = load_report(path)
-                _defer(deferred, _reconcile, path)
-                return report
+                return loaded(load_report(path))
             _defer(deferred, _reconcile, path, alive=False, published=True)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         recovered._recovered_now = True
         return recovered
-    _defer(deferred, _reconcile, path)
-    return report
+    return loaded(report)
 
 
 def _corrupt_report_with_journal(path: Path) -> bool:
@@ -879,8 +890,8 @@ def _main(argv: list[str] | None = None) -> int:
             if args.output and not args.html:
                 raise ValueError("--output requires --html")
             deferred: list[OSError] = []
-            report = _report_for_render(args.run_dir, deferred)
-            tasks = user_task_results(report, args.task_result) if args.task_result else ()
+            tasks = user_task_results(args.task_result or [])
+            report = _report_for_render(args.run_dir, deferred, task_results=tasks)
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             html_path = None
             from giraffe.report_html import (INTERRUPTED, companion_html, default_html_path, output_collision,
