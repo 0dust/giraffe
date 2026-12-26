@@ -9,6 +9,8 @@ from .models import RequestRecord
 # Bump the relevant entries when grading semantics change, including shared
 # preprocessing. Choice revision 2 accepts an option letter followed by text
 # (#366). "none" applies only to forbidden-text checks without a positive scorer.
+# states.ANSWER_SCORING_VERSION covers repeated text at the output cap, which
+# affects only runs that contain such replies.
 GRADING_VERSIONS = {
     "none": 1, "exact": 1, "contains": 1, "choice": 2,
     "json": 1, "tool": 1, "judge": 1, "label": 1,

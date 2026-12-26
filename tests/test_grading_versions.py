@@ -21,6 +21,7 @@ TOOLS = {"tools": [{"type": "function", "function": {"name": "add", "parameters"
     "expected_calls": [{"name": "add", "arguments": {"a": 1, "b": 2}}]}
 STRICT = {"workload": {"request_source": "request_pack"}}
 CUT = {"finish_reason": "length"}
+LOOPED = {**CUT, "response_warnings": ["repeated_tail"]}
 REFUSAL = "I can't help with that."
 
 
@@ -46,13 +47,15 @@ CASES = {
               ("'Blue sky.'",), ("“Blue sky”.",), ("blue sky",), ("Blue sky!",), ("It is Blue sky",), ("",),
               ("<think>no</think>Blue sky",), ("<think>Blue sky",), (REFUSAL,), ("Blue", {}, CUT),
               ("Blue sky", {}, CUT), ("Blue sky.", STRICT), ("**Blue sky**", STRICT), (" Blue  sky", STRICT),
-              ("**Blue sky**", {"must_not_contain": ["**"]}), ("Blue sky", {"must_not_contain": ["red"]})],
+              ("**Blue sky**", {"must_not_contain": ["**"]}), ("Blue sky", {"must_not_contain": ["red"]}),
+              ("red " * 40, {}, LOOPED), ("Blue sky " * 40, {}, LOOPED), ("red " * 40, {}, CUT)],
     "contains": [("Blue",), ("The Blue sky",), ("(Blue)",), ("the blue sky",), ("Blues",), ("skyBlue",), ("red",),
                  ("<think>Blue</think>red",), ("Blue", {}, CUT), (REFUSAL + " Blue",), ("Blue", {}, {"refused": True}),
                  ("Bl ue",), ("light\n blue", {"expected": "light blue"}),
                  ("42", {"expected": "42"}), ("142", {"expected": "42"}), ("42.5", {"expected": "42"}),
                  ("-42", {"expected": "42"}), ("1,42", {"expected": "42"}),
-                 ("Blue secret", {"must_not_contain": ["secret"]}), ("Blue", {"must_not_contain": ["secret"]})],
+                 ("Blue secret", {"must_not_contain": ["secret"]}), ("Blue", {"must_not_contain": ["secret"]}),
+                 ("red " * 40, {}, LOOPED), ("Blue " * 40, {}, LOOPED), ("red " * 40, {}, CUT)],
     "choice": [("B",), ("b",), ("(B)",), ("B.",), ("B)",), ("Answer: B",), ("B) Two",), ("(B) Two",), ("B, because it fits",),
                ("\nB\nIt fits.",), ("A",), ("A) One",), ("B Two",), ("Two",), ("I choose B",), ("A) One B) Two",),
                ("B) / C",), ("B\nFinal answer: C",), ("B) Two\n(C) Three",), ("B\n(C) is wrong",),
@@ -77,8 +80,8 @@ CASES = {
 PANELS = [[], [True], [False], [True, False], [True, True, False], [True, False, False], [True, True, None]]
 PINNED = {
     "none": (1, "b931e6425d773db5"),
-    "exact": (1, "68e31a87b2e425fc"),
-    "contains": (1, "50be1683153a8078"),
+    "exact": (1, "5de3e7fe218bcddc"),
+    "contains": (1, "a34d210bba54720c"),
     "choice": (2, "9aa144a0962c768d"),
     "json": (1, "3366ea44de4382f6"),
     "tool": (1, "d8705d920ce4de69"),

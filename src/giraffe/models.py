@@ -2619,7 +2619,7 @@ class RequestRecord(PersistedModel):
                      "identity", "gateway_evidence",
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
-                     "forbidden_matches", "choice_diagnostic", "recall_diagnostic",
+                     "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
                      "error_code", "exception_class", "server_message",
                      "question_version", "response_constraints_sha256", "answer_checked", "answer_occurrence"):
             if getattr(self, name) is None:
@@ -2730,6 +2730,8 @@ class RequestRecord(PersistedModel):
     valid: bool = False
     score: bool | None = None
     score_message: str | None = None
+    # Machine-readable reason (reason_codes.SCORE_CODES); readers use it, never the sentence.
+    score_code: str | None = None
     answer_diff: AnswerDiff | None = None
     # must_not_contain texts found in the final answer: None when not checked, [] when checked clean.
     forbidden_matches: list[str] | None = None
