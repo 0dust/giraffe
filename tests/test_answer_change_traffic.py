@@ -180,6 +180,24 @@ def test_custom_fixture_metadata_is_not_a_traffic_role(tmp_path, monkeypatch, sc
     assert unmatched(changes) == (0, 0)
 
 
+@pytest.mark.parametrize("metadata", ["selected", "followup"])
+def test_a_custom_fixture_cannot_claim_a_cancellation_role(tmp_path, monkeypatch, metadata):
+    fixtures = tmp_path / "fixtures.json"
+    fixtures.write_text(json.dumps([{
+        "fixture_id": "basic", "messages": [{"role": "user", "content": "Return 42"}],
+        "scorer": "exact", "expected": "42", "workload": {"cancellation_role": metadata},
+    }]))
+    reports = [run_virtual(monkeypatch, saved_run(tmp_path / user, multi_user(
+        "cancellation", duration_seconds=.1, cancellation={"user_id": user}) | {"custom_fixtures": str(fixtures)}))
+        for user in ("user-01", "user-02")]
+    for user, report in zip(("user-01", "user-02"), reports, strict=True):
+        rows = [row for row in report.requests if row.fixture_id == "basic"]
+        assert {row.workload["user_id"] for row in rows} == {"user-01", "user-02"}
+        assert all(("cancellation_role" in row.workload) is (row.workload["user_id"] == user) for row in rows)
+    changes = changes_between(*reversed(reports))
+    assert changes["attempts"]["paired"] == 0 and all(unmatched(changes))
+
+
 def test_overlapping_targets_pair_within_their_own_windows(tmp_path, monkeypatch):
     settings = multi_user("repeated_requests", levels=[1, 2], duration_seconds=.3) | {"overlap_models": True}
     models = {"local-a": "model-a", "local-b": "model-b"}

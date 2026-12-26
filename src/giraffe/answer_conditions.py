@@ -118,7 +118,6 @@ def _multi_user_position(record: RequestRecord) -> AnswerPosition | None:
         conversation, turn = work["conversation_sequence"], work["turn_id"]
         return position((*role, work["mode"]), (conversation, turn), *labels,
                         user=user, conversation=conversation, turn=turn + 1)
-    # A custom fixture's own metadata stays on the request wherever the scenario does not overwrite it.
+    # Repeated requests have no matched sequence, and a custom fixture can carry its own.
     sequence = work["request_sequence" if scenario == "repeated_requests" else "matched_work_sequence"]
-    selected = scenario == "cancellation" and work.get("cancellation_role") in ("selected", "followup")
-    return position((*role, selected), (sequence,), *labels, user=user, attempt=sequence)
+    return position((*role, "cancellation_role" in work), (sequence,), *labels, user=user, attempt=sequence)
