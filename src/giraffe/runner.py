@@ -83,7 +83,6 @@ from .fixtures import (
     custom_fixtures_used,
     reasoning_budget,
     score_response,
-    without_response_images,
 )
 from .fixtures import builtin_fixtures as _builtin_fixtures
 from .identities import gateway_identities_only
@@ -323,9 +322,9 @@ class _Run:
     _spec = staticmethod(_spec)
     _now = staticmethod(_now)
 
-    def _score_request(self, spec, record):
-        # Scored as received; everything that saves the response or sends it to a judge uses this result.
-        return without_response_images(spec, score_response(spec, record), self.images)
+    @staticmethod
+    def _score_request(spec, record):
+        return score_response(spec, record)
 
     def _request_check_ids(self, spec):
         stress = self._stress(spec.scenario)

@@ -13,6 +13,8 @@ import re
 from collections.abc import Collection, Iterable
 from typing import Any
 
+from pydantic import BaseModel
+
 _IMAGE_SHAPE = '{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,<data>"}}'
 _DATA_URL = re.compile(r"data:(image/[A-Za-z0-9.+-]+);base64,")
 _OMITTED = re.compile(r"omitted:image/[A-Za-z0-9.+-]+;bytes=\d+;sha256=[0-9a-f]{64}")
@@ -129,6 +131,9 @@ def without_quoted_images(value: Any, images: Collection[str]) -> Any:
         return {key: without_quoted_images(item, images) for key, item in value.items()}
     if isinstance(value, list):
         return [without_quoted_images(item, images) for item in value]
+    if isinstance(value, BaseModel):
+        return value.model_copy(update={name: without_quoted_images(getattr(value, name), images)
+                                        for name in type(value).model_fields})
     if not isinstance(value, str):
         return value
 

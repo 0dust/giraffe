@@ -17,9 +17,9 @@ from pydantic import ValidationError
 
 from giraffe.cli import main
 from giraffe.client import server_error_message
-from giraffe.fixtures import load_custom_fixtures, score_response, without_response_images
+from giraffe.fixtures import load_custom_fixtures, remove_quoted_images, score_response
 from giraffe.message_content import image_data, without_images, without_quoted_images
-from giraffe.models import ConfigDraft, RequestPackCase, RunConfig, SavedConfig
+from giraffe.models import ConfigDraft, RequestPackCase, RequestRecord, RunConfig, SavedConfig
 from giraffe.cli_parser import load_report
 from giraffe.request_pack import pack_identity, pack_preview, pack_specs
 from tests.test_report_export import page_payload
@@ -67,7 +67,9 @@ def pack_config(cases=None, model=RunConfig, **updates):
 
 
 def scored_response(spec, record, *, images):
-    return without_response_images(spec, score_response(spec, record), images)
+    scored = score_response(spec, record)
+    remove_quoted_images(scored, images)
+    return scored
 
 
 def custom_file(tmp_path, messages=None, **updates):
@@ -78,7 +80,7 @@ def custom_file(tmp_path, messages=None, **updates):
 
 
 @contextmanager
-def server(answer="apple", *, reject=False):
+def server(answer="apple", *, reject=False, finish="stop"):
     """A loopback chat server that keeps the exact bytes of every request."""
     bodies = []
 
@@ -108,9 +110,9 @@ def server(answer="apple", *, reject=False):
                 return self.reply(400, json.dumps({"error": {"message": message}}).encode())
             if not payload.get("stream"):
                 return self.reply(200, json.dumps({"choices": [{
-                    "message": {"role": "assistant", "content": answer}, "finish_reason": "stop"}]}).encode())
+                    "message": {"role": "assistant", "content": answer}, "finish_reason": finish}]}).encode())
             events = [{"choices": [{"delta": {"content": answer}, "finish_reason": None}]},
-                      {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+                      {"choices": [{"delta": {}, "finish_reason": finish}]},
                       {"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 1, "total_tokens": 901}}]
             self.reply(200, b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
                        + b"data: [DONE]\n\n", "text/event-stream")
@@ -149,12 +151,11 @@ def assert_no_image_data(directory):
     """No file of the run holds the image data, including the packed payload of the HTML page."""
     files = [path for path in directory.rglob("*") if path.is_file()]
     assert {"report.json", "report.html", "evidence.jsonl"} <= {path.name for path in files}
-    for path in files:
-        content = path.read_text()
-        assert CANARY not in content, path
-        if path.suffix == ".html":
-            page = json.dumps(page_payload(content))
-            assert CANARY not in page and OMITTED in page
+    contents = {path.name: path.read_text() for path in files}
+    page = json.dumps(page_payload(contents["report.html"]))
+    # Names only: pytest would compare the whole text line by line.
+    assert [name for name, content in {**contents, "HTML payload": page}.items() if CANARY in content] == []
+    assert (OMITTED in page) is True
 
 
 # --- Validation ---------------------------------------------------------------------------------
@@ -281,7 +282,7 @@ def test_an_image_returned_to_another_question_is_removed(tmp_path, fault, reten
     output, path = tmp_path / "run", tmp_path / "giraffe.json"
     faulty = server(reject=f"Incorrect image source. Got {DATA}. Failed with") if fault == "batch error" else (
         server(f"apple {data_url()}"))
-    with faulty as (url, _), server('{"reason":"Same fruit.","verdict":"PASS"}') as (judge_url, judged):
+    with faulty as (url, _), server('{"reason":"Same fruit.","verdict":true}') as (judge_url, judged):
         path.write_text(json.dumps({
             "config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}], "checks": ["correctness"],
             "request_source": "request_pack", "request_pack": {"version": 1, "cases": questions}, "retention": retention,
@@ -291,9 +292,61 @@ def test_an_image_returned_to_another_question_is_removed(tmp_path, fault, reten
     assert bool(judged) == (fault == "swapped answer") and not any(CANARY.encode() in body for body in judged)
     records = {record.fixture_id: record for record in load_report(output).requests if record.fixture_id.startswith("pack:")}
     assert set(records) == {"pack:first", "pack:second", "pack:text"}
-    if fault == "batch error" and retention == "all":
+    if fault == "swapped answer":
+        assert {record.judgement.status for record in records.values()} == {"pass"}
+    elif retention == "all":
         assert {record.server_message for record in records.values()} == {
             "Incorrect image source. Got [image data omitted]. Failed with"}
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("retention", ["all", "none"])
+def test_a_completion_reason_that_quotes_the_image_is_saved_without_it(tmp_path, stream, retention):
+    output = tmp_path / "run"
+    with server(finish=f"bad input {data_url()}") as (url, _):
+        main(["run", "--config", write_config(tmp_path, url, "pack", stream=stream, retention=retention),
+              "--skip-preflight", "--output", str(output)])
+    assert_no_image_data(output)
+    record = next(record for record in load_report(output).requests if record.fixture_id == "pack:fruit")
+    assert record.finish_reason == "bad input data:image/png;base64,[image data omitted]"
+    assert record.error == ("endpoint did not finish a usable answer "
+                            "(finish_reason='bad input data:image/png;base64,[image data omitted]'...)")
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("failing", ["scoring", "removal"])
+def test_an_internal_error_does_not_save_the_image(tmp_path, monkeypatch, failing):
+    from giraffe import request_engine, runner
+
+    def fail(*_):
+        raise OverflowError("internal")
+
+    monkeypatch.setattr(*((runner, "score_response") if failing == "scoring" else
+                          (request_engine, "remove_quoted_images")), fail)
+    output = tmp_path / "run"
+    with server(f"apple {data_url()}") as (url, _):
+        assert main(["run", "--config", write_config(tmp_path, url, "pack", retention="all"),
+                     "--skip-preflight", "--output", str(output)]) != 0
+    assert [path.name for path in output.rglob("*") if path.is_file() and CANARY in path.read_text()] == []
+    answers = [record.output for record in load_report(output).requests]
+    assert answers == (["apple data:image/png;base64,[image data omitted]"] if failing == "scoring" else [])
+
+
+def test_no_field_of_a_record_keeps_the_image():
+    from giraffe.models import ToolCheckOutcome, ToolEvaluation
+    from tests.test_judging import record
+
+    outcome = ToolCheckOutcome(status="fail", message=data_url())
+    quoting = record(tool_evaluation=ToolEvaluation(protocol=outcome, calls=outcome, content=outcome),
+                     response_events=[{"kind": data_url()}], workload={"echo": [data_url()]})
+    for name, field in RequestRecord.model_fields.items():
+        if field.annotation in (str, str | None):
+            setattr(quoting, name, f"see {data_url()}")
+    assert quoting.model_dump_json().count(CANARY) > 30
+    remove_quoted_images(quoting, image_data(MESSAGES))
+    assert CANARY not in quoting.model_dump_json()
+    assert quoting.tool_evaluation.calls.message == quoting.workload["echo"][0] == "data:image/png;base64,[image data omitted]"
 
 
 SLASHES = b"\xff" * 60 + bytes(range(200, 256)) + b"\xfb\xef\xbe" * 20
@@ -438,7 +491,7 @@ async def test_judges_receive_the_omitted_image(monkeypatch, answer):
 
     def handler(request):
         received.append(request.content.decode())
-        return response('{"reason":"Same fruit.","verdict":"PASS"}')
+        return response('{"reason":"Same fruit.","verdict":true}')
 
     transport(monkeypatch, handler)
     judged = case(scorer="judge", rubric="Names the fruit.")
@@ -446,6 +499,7 @@ async def test_judges_receive_the_omitted_image(monkeypatch, answer):
     answered = scored_response(spec, record(output=answer).model_copy(update={"fixture_id": spec.fixture_id}),
                               images=image_data(spec.messages))
     await judge_records(configuration(), [answered], [spec])
+    assert answered.judgement.status == "pass"
     assert received and all(CANARY not in body and OMITTED in body for body in received)
 
 

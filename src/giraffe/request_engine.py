@@ -21,6 +21,7 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
+from .fixtures import remove_quoted_images
 from .message_content import content_text
 from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
 from .response_evaluation import timeout_exempt_scenario
@@ -835,7 +836,7 @@ async def request(
             # A child can finish cancellation before the suite can latch its
             # stop cause. Remember which sent requests that cancellation cut.
             run.host_requests_cut_by_cancellation[target.name] += 1
-        propagating_error = False
+        propagating_error = keep_record = False
         try:
             try:
                 record = score(spec, record)
@@ -844,6 +845,9 @@ async def request(
             except Exception as exc:
                 failure = failure or exc
             finally:
+                # Judges, live progress and every saved file use the record only after this step.
+                remove_quoted_images(record, run.images)
+                keep_record = True
                 run.records.append(record)
                 run._observe_placement(target, record)
                 _qualify_prefill(run, target, record)
@@ -947,7 +951,8 @@ async def request(
                 logger.exception("Could not finalize terminal request %s", record.id)
             finally:
                 try:
-                    run.record_finished(record)
+                    if keep_record:
+                        run.record_finished(record)
                 except Exception:
                     logger.exception("Could not persist terminal request %s", record.id)
 

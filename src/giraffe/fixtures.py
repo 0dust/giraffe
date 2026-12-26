@@ -1257,24 +1257,25 @@ def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
     return rc.ANSWER_REASONING_ONLY if reasoning else rc.ANSWER_TRUNCATED
 
 
-def without_response_images(spec: RequestSpec, record: RequestRecord, images: Collection[str]) -> RequestRecord:
-    """A scored response without data it quoted from these images.
+def remove_quoted_images(record: RequestRecord, images: Collection[str]) -> None:
+    """Remove data quoted from these images from every field of a finished record.
 
-    A faulty server can return one question's data to another, so a run passes the images of all its questions."""
+    A server can put it in any field, and a faulty one can return one question's data to another."""
     if not images:
-        return record
-    # The fields that hold response text; reporting._without_response empties the same ones.
-    updates: dict[str, Any] = {name: without_quoted_images(getattr(record, name), images)
-                               for name in ("output", "reasoning", "tool_calls", "assistant_message", "score_message")}
-    cleaned = record.model_copy(update=updates)
-    if cleaned.output != record.output:
-        if record.logprob_evidence:
-            # Kept tokens always rebuild the output, from their text or their bytes.
-            cleaned.logprob_evidence = record.logprob_evidence.model_copy(update={"tokens": []})
-        if record.answer_diff:
-            # Its positions point into the output.
-            cleaned.answer_diff = record_answer_difference(cleaned, spec.scorer, spec.expected)[1]
-    return cleaned
+        return
+    output, evidence = record.output, record.logprob_evidence
+    record.logprob_evidence = None  # Split into tokens, so it is not searched but dropped with the output's data.
+    for name in type(record).model_fields:
+        value = getattr(record, name)
+        cleaned = without_quoted_images(value, images)
+        if cleaned != value:
+            setattr(record, name, cleaned)
+    changed = record.output != output
+    # Kept tokens always rebuild the output, from their text or their bytes.
+    record.logprob_evidence = evidence.model_copy(update={"tokens": []}) if evidence and changed else evidence
+    if record.answer_diff and changed:
+        # Its positions point into the output.
+        record.answer_diff = record_answer_difference(record, record.evaluation.scorer, record.evaluation.expected)[1]
 
 
 def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
