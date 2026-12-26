@@ -2,13 +2,16 @@
 
 When a result is definite:
 
-1. Every reply in both runs has complete evidence. The list is as long as the server's own token count. Only a
-   stop token may be missing, when the listed text is exactly the reply. The list also has to hold the whole reply:
-   - Tokens with bytes, with or without IDs: the bytes hold everything the reply shows, in order. That is the
-     reasoning, a marker that ends it, the answer, and the name and arguments of each call.
+1. Every reply in both runs is a plain answer with complete evidence. A reply with separate reasoning or a tool call
+   is unknown, because servers do not show which tokens they leave out around those. The list has to be as long as
+   the server's own token count, and it has to be the whole answer:
+   - Tokens with bytes, with or without IDs: the listed text equals the answer. Only spaces around it and one
+     last token, which may be the stop token, can be extra. When the text matches exactly and one counted token
+     is not listed, that is taken to be the stop token.
    - Tokens with IDs only: nothing shows which text an ID stands for, so only the count speaks for the list.
-     That is enough for a plain answer, but never for a reply with reasoning or a tool call.
-   Tokens that a server neither shows, counts nor lists cannot be noticed.
+     An answer with reasoning inside is unknown.
+   The server's count is trusted. Tokens that it neither shows, counts nor lists cannot be noticed, and neither can
+   a count that is too low by as many tokens as the list leaves out or merges.
 2. All replies in one run agree on their tokens, text, token count and finish reason.
 3. Servers report the stop token in different ways, so it never decides a result. When the last listed token may be
    the stop token, the reply has two readings: with that token and without it. The runs are different only
@@ -42,6 +45,10 @@ _REPLACEMENT_CHARACTER = "\ufffd".encode()
 REASONS: dict[str, tuple[str, str | None]] = {
     "temperature_not_zero": ("Temperature was not 0", "Set request_options.temperature to 0."),
     "request_failed": ("A request did not complete", None),
+    "reasoning_or_tool_call": (
+        "The reply has separate reasoning or a tool call, so nothing shows that every token is listed",
+        "To compare reasoning, have the server return it inside the answer: start llama.cpp with "
+        "--reasoning-format none, or vLLM without --reasoning-parser."),
     "logprobs_not_requested": (
         "The request did not ask for token data",
         "Set request_options.logprobs to true. Giraffe adds it on its own only to streamed plain-text requests "
@@ -86,38 +93,10 @@ def _entry(value: Any) -> tuple[int | None, bytes | None]:
     return ids[0] if ids else None, raw
 
 
-def _reply_text(record: RequestRecord) -> bytes:
-    """What the reply said, without the call IDs a server makes up for each reply."""
-    text = record.reasoning + record.output
-    if record.tool_calls:
-        text += json.dumps([call["function"] for call in record.tool_calls], sort_keys=True)
-    return text.encode()
-
-
-def _shows_reply(record: RequestRecord, pieces: list[bytes]) -> bool:
-    """Whether the listed text holds all the reply shows: reasoning, the marker that ends it, answer and calls."""
-    # A marker's text may be empty. A byte that no text contains keeps its place in the list.
-    joined = b"".join(piece or b"\xff" for piece in pieces)
-    start = joined.find(record.reasoning.encode())
-    end = start + len(record.reasoning.encode())
-    position = joined.find(record.output.encode(), end)
-    if start < 0 or position < 0:
-        return False
-    if record.reasoning:
-        if not record.output.strip():
-            # Call syntax looks like a marker, so only reasoning that was cut off needs none.
-            return record.finish_reason == "length" and not record.tool_calls
-        if not joined[end:position].strip():
-            return False
-    # Servers change the spaces in arguments.
-    rest = b"".join(joined[position + len(record.output.encode()):].split())
-    for call in record.tool_calls:
-        for part in (call["function"]["name"], call["function"].get("arguments") or ""):
-            text = b"".join(part.encode().split())
-            if not text or text not in rest:
-                return False
-            rest = rest.partition(text)[2]
-    return True
+def _spells(pieces: list[bytes], answer: bytes) -> bool:
+    """Whether the listed text is the answer. Servers may strip the spaces around the answer they show."""
+    listed = b"".join(pieces)
+    return listed.strip() == answer.strip() and answer in listed
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],
@@ -139,19 +118,13 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         return unusable("temperature_not_zero")
     if record.status != "completed":
         return unusable("request_failed")
+    if record.reasoning or record.reasoning_tokens or earlier_reasoning_tokens or record.tool_calls:
+        return unusable("reasoning_or_tool_call")
     if not reported:
         return unusable("logprobs_not_returned" if payload.get("logprobs") is True else "logprobs_not_requested")
     if record.completion_tokens is None:
         return unusable("token_count_missing")
-    from .fixtures import final_answer
-    answer, inline_reasoning, _ = final_answer(record.output)
-    reasoning_tokens = record.reasoning_tokens or earlier_reasoning_tokens or 0
-    if (unread_content or not usage_consistent
-            # A call that the record does not hold.
-            or record.finish_reason not in {"stop", "length"} and not record.tool_calls
-            # Reasoning that the server counted but does not show, or left out of the count.
-            or reasoning_tokens and not (record.reasoning.strip() or inline_reasoning)
-            or reasoning_tokens + bool(answer.strip()) > record.completion_tokens):
+    if unread_content or not usage_consistent or record.finish_reason not in {"stop", "length"}:
         return unusable("token_data_incomplete")
 
     entries = [_entry(value) for value in reported]
@@ -171,19 +144,22 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
 
     # The server has to list every token it counted. One missing token makes every later position wrong.
     unlisted = record.completion_tokens - len(pieces)
-    # Servers count the stop token but may not list it. It comes last, so it moves no position.
-    # An entry without text may be the stop token itself, and then something else is missing.
-    only_stop_unlisted = (unlisted == 1 and record.finish_reason == "stop"
-                          and all(pieces) and b"".join(pieces) == record.output.encode())
-    ids_only = None in pieces
-    covered = (not (record.reasoning or inline_reasoning or record.tool_calls) if ids_only
-               else _shows_reply(record, pieces))
-    if not (unlisted == 0 or only_stop_unlisted) or not covered:
+    stopped = record.finish_reason == "stop"
+    if identity == "id":
+        from .fixtures import final_answer
+        if final_answer(record.output)[1]:
+            return unusable("reasoning_or_tool_call")  # Only listed text shows that the list holds it.
+        complete = unlisted == 0
+        may_end_with_stop = stopped and len(pieces) > 1
+    else:
+        answer = record.output.encode()
+        may_end_with_stop = stopped and _spells(pieces[:-1], answer)
+        complete = unlisted == 0 and (may_end_with_stop or _spells(pieces, answer))
+        # Servers count the stop token but may not list it. It comes last, so it moves no position.
+        # An entry without text may be the stop token itself, and then something else is missing.
+        complete |= unlisted == 1 and stopped and all(pieces) and b"".join(pieces) == answer
+    if not complete:
         return unusable("token_data_incomplete")
-
-    # The last token is certainly not the stop token when the reply was cut off or needs that token.
-    may_end_with_stop = record.finish_reason != "length" and (
-        len(pieces) > 1 if ids_only else _shows_reply(record, pieces[:-1]))
 
     def digest(tokens: list[str]) -> str:
         return hashlib.sha256("\n".join(tokens).encode()).hexdigest()
@@ -193,7 +169,7 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     return AnswerTokens(request_sha256=request_sha256, identity=identity, count=len(sequence), sequence=sequence,
                         sha256=digest(sequence),
                         sha256_without_stop=digest(sequence[:-1] if may_end_with_stop else sequence),
-                        text_sha256=hashlib.sha256(_reply_text(record)).hexdigest())
+                        text_sha256=hashlib.sha256(record.output.encode()).hexdigest())
 
 
 def _first_difference(old: list[str], new: list[str]) -> int:

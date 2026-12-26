@@ -606,22 +606,25 @@ their bytes match.
 
 The number of tokens listed has to equal the server's own token count, because one
 missing token makes every later position wrong. The one exception is the final stop
-token: when a reply without separate reasoning ends normally and the list is one
-token short, Giraffe takes the missing token to be the stop token. The server does
-not confirm that. The result is therefore unknown when a server hides reasoning,
-leaves out the markers around it, lists a character made of several tokens (such
-as some emoji) as one entry, or does not list the tokens of a tool call. Ollama
-does the second and third, so its reasoning replies are unknown.
+token: when the reply ends normally and the list is one token short, Giraffe takes
+the missing token to be the stop token. The server does not confirm that. The result
+is therefore unknown when a server lists a character made of several tokens, such as
+some emoji, as one entry. Ollama does this.
 
-The list also has to cover everything the reply shows:
+The listed text also has to equal the answer. Only spaces around it and a final
+stop token can be extra. mlx-lm sends token IDs without text, so there only the
+token count is checked.
 
-| Token data | What shows that it covers the reply |
-|---|---|
-| Bytes, with or without IDs (vLLM, SGLang, Ollama, llama.cpp) | The bytes hold the reasoning, the marker that ends it, the answer, and the name and arguments of each tool call. |
-| IDs only (mlx-lm) | Nothing shows which text an ID stands for, so only a plain answer can be compared. Replies with reasoning or a tool call are unknown. |
+Giraffe trusts the server's count. It cannot notice a token that the server neither
+shows, counts nor lists. A server that counts too few tokens and also leaves as many
+out of its list, or merges them, could still give a wrong position. No server is
+known to do that.
 
-A reply whose reasoning is followed directly by a tool call is also unknown. Giraffe
-cannot notice a token that the server neither shows, counts nor lists.
+Only plain answers are compared. A reply with separate reasoning or a tool call is
+unknown, because servers do not show which tokens they leave out around those. To
+compare reasoning, have the server return it inside the answer: start llama.cpp
+with `--reasoning-format none`, or vLLM without `--reasoning-parser`. This does not
+work for mlx-lm.
 
 Servers also report the stop token in different ways, so it never decides the
 result on its own. When two replies differ only in a last token that may be the
@@ -641,7 +644,7 @@ no extra options for plain-text requests. Set these `request_options` for others
 |---|---|
 | llama.cpp | `logprobs: true`, `top_logprobs: 1` |
 | mlx-lm | `logprobs: true`, with `stream: false` in the run configuration |
-| Structured output, tools, or `stream: false` | `logprobs: true` |
+| Structured output, or `stream: false` | `logprobs: true` |
 
 ## Previous wrong answers
 

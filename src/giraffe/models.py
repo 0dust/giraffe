@@ -752,15 +752,15 @@ class LogprobEvidence(PersistedModel):
 class AnswerTokens(PersistedModel):
     """Which tokens the server reported for one reply; token_comparison.py defines the values."""
     request_sha256: str = Field(description="Digest of the messages and the options that can change the reply.")
-    reason: Literal["temperature_not_zero", "request_failed", "logprobs_not_requested", "logprobs_not_returned",
-                    "token_identity_missing", "token_count_missing", "token_data_incomplete"] | None = Field(
+    reason: Literal["temperature_not_zero", "request_failed", "reasoning_or_tool_call", "logprobs_not_requested",
+                    "logprobs_not_returned", "token_identity_missing", "token_count_missing", "token_data_incomplete"] | None = Field(
         default=None, description="Why the tokens cannot be compared.")
     identity: Literal["id+bytes", "id", "bytes"] | None = None
     count: int | None = Field(default=None, ge=0)
     sha256: str | None = None
     sha256_without_stop: str | None = Field(
         default=None, description="Digest without the last token when that may be the stop token, else the same digest.")
-    text_sha256: str | None = Field(default=None, description="Digest of the reasoning and answer text.")
+    text_sha256: str | None = Field(default=None, description="Digest of the answer text.")
     sequence: list[str] | None = Field(default=None, repr=False,
                                        description="Token identities in order. Kept only with the response text.")
 
