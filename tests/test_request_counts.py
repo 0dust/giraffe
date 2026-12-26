@@ -374,6 +374,7 @@ async def test_non_guard_preparation_failure_keeps_charged_terminal_slot(inferen
     config = configuration()
     events = []
     run = runner._Run(config, events.append, None)
+    run.start_condition("local", "initial", planned=1)
     async with LLMClient(config.targets[0], config) as client:
         monkeypatch.setattr(client, "_supports_rate_limit_control", False)
         def fail(*args, **kwargs):
@@ -381,6 +382,11 @@ async def test_non_guard_preparation_failure_keeps_charged_terminal_slot(inferen
         monkeypatch.setattr(client._client, "build_request", fail)
         record = await run.request(config.targets[0], client, request_spec())
     assert_terminal_slot(events, record, "failed")
+    assert record.not_dispatched
+    for event in events:
+        if event["event"] in {"request_started", "request_completed"}:
+            row = event["condition_summary"]
+            assert (row["started"], row["sent"], row["not_sent"]) == (1, 0, 1)
     counts = assert_reconciles(run, inference_posts)
     assert counts["budget_counted"] == counts["budget_counted_unsent"] == run.counted_attempted == 1
 
@@ -420,6 +426,9 @@ async def test_unsent_pool_lane_wait_ends_its_original_tile(inference_posts, mon
         finally:
             client._client._slots.release()
     assert_terminal_slot(events, record, "timeout" if cause == "timeout" else "cancelled")
+    condition, = run.conditions.values()
+    assert (condition["started"], condition["sent"], condition["not_sent"]) == (1, 0, None)
+    assert not record.not_dispatched
     counts = assert_reconciles(run, inference_posts)
     assert counts["budget_counted"] == counts["budget_counted_unsent"] == 1
 
@@ -462,6 +471,7 @@ async def test_dense_budget_slots_survive_exempt_refund_drop_and_unsent_attempt(
     events = []
     run = runner._Run(config, events.append, None)
     target = config.targets[0]
+    run.plan_condition(target.name, "initial", planned=3)
     async with LLMClient(target, config) as client:
         await run.request(target, client, request_spec("readiness"), budget_exemption="restart_readiness")
         build = client._client.build_request
@@ -481,6 +491,9 @@ async def test_dense_budget_slots_survive_exempt_refund_drop_and_unsent_attempt(
         monkeypatch.setattr(client._client, "build_request", build)
         sent = await run.request(target, client, request_spec())
     assert [unsent._budget_request_slot, sent._budget_request_slot] == [0, 1]
+    run.finish_condition(target.name, "initial")
+    condition = run.conditions[target.name, "initial"]
+    assert (condition["started"], condition["sent"], condition["not_sent"]) == (2, 1, 2)
     starts = [event["budget_request_slot"] for event in events if event["event"] == "request_started"
               and event["budget_request_slot"] is not None]
     ends = [event["budget_request_slot"] for event in events if event["event"] == "request_completed"

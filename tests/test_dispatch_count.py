@@ -50,7 +50,10 @@ def test_load_group_dispatch_excludes_preparation_failures(monkeypatch, pattern,
             return await asyncio.wait_for(perform(c, client), 5)
 
     run, check, _, _ = run_virtual(monkeypatch, scenario())
-    group = point(check)["groups"][0]
+    level = point(check)
+    assert level["dispatched"] == len(reached)
+    assert level["dispatched"] + level["not_dispatched"] == len(level["request_ids"])
+    group = level["groups"][0]
     rows = [r for r in run.records if r.load_point.get("shape") == group["shape"]]
     prepared_failures = sum(r.not_dispatched for r in rows)
     assert prepared_failures == group["not_dispatched"] > 0

@@ -584,11 +584,8 @@ async def request(
                 run.counted_attempted += 1
                 _request_budget_slot.set((run, budget_request_slot))
             if condition is not None:
-                condition["sent"] += 1
                 condition["started"] += 1
                 condition["running"] += 1
-                if condition["planned"] is not None:
-                    condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
             run.counts[target.name] += 1
             run.active[key] += 1
             run.peak[key] = max(run.peak[key], run.active[key])
@@ -610,6 +607,11 @@ async def request(
             run.note_sent(target.name, budget_exemption)
             sent = True
             if not already_sent:
+                # An attempt can start before preparation or a connection wait.
+                if condition is not None:
+                    condition["sent"] += 1
+                    if condition["planned"] is not None:
+                        condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
                 host_memory.note_activity(run.host_tracker, target.name, started=True)
 
         sent_observer = getattr(client, "_supports_sent_observer", False) is True
