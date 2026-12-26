@@ -221,6 +221,83 @@ remains unexplained without the original reports and their workload settings.
 The calculations above illustrate how to read new reports. This recipe carries
 no live vLLM performance result.
 
+## Alternate two models in one run
+
+Use `giraffe compare-models` to compare the answer times of two models when the
+server or laptop drifts during the run. One run sends the same questions to both
+models in alternating order, then reports a median ratio and a win count for
+each question.
+
+Save a run configuration with exactly two targets. The first is A and the second
+is B:
+
+```yaml
+targets:
+  - name: small
+    url: http://127.0.0.1:11434/v1
+    model: llama3.2:1b
+  - name: large
+    url: http://127.0.0.1:11434/v1
+    model: llama3.2:3b
+```
+
+```bash
+giraffe compare-models --config compare.yaml --preview
+giraffe compare-models --config compare.yaml --rounds 8
+giraffe compare-models --config compare.yaml --rounds 8 --json > comparison.json
+```
+
+The questions are the ones Answer correctness sends: the built-in questions, your
+`custom_fixtures`, or a request pack from the configuration or `--request-pack`.
+Each round sends every question to both models, one request at a time. The model
+that goes first alternates by round and by question.
+
+An unmeasured warm-up request goes to the same model before every measured
+request, with a different short question and at most 32 output tokens. On a server
+that holds one model at a time, the load happens during the warm-up and stays out
+of the measured time. Each switch then costs a full model load, so the run takes
+longer. Giraffe names the model in each request and leaves loading it to the
+server. If a model never answers a warm-up, the result says so with the server's
+response. A server set to unload a model after every reply, such as Ollama with
+`keep_alive: 0`, isn't supported because the measured request would load it again.
+
+### Read the comparison
+
+- **Median ratio** is the middle value of B time / A time over the complete
+  pairs. Above 1, A was faster. The time is the full request, from sending it to
+  the last byte.
+- **Faster** counts the pairs each model won. A ratio near 1 with mixed wins shows
+  no clear difference.
+- **Complete pairs** need a valid reply from both models. A failed request, a
+  timeout or a failed warm-up removes only that pair. A pair with one reply cut at
+  the output limit is also left out, because its time is to the limit. Pairs with
+  both replies cut stay in and are counted separately.
+- **Output tokens**, including reasoning, show whether a model was faster because it
+  wrote less. Giraffe asks a streaming server to report them. Set
+  `stream_options: null` under `request_options` for a server that rejects the field.
+- **Correct answers** cover every measured reply. Questions that need a judge show
+  as not scored.
+
+Each question needs at least 6 complete pairs. With 6, two equally fast models
+have a 3% chance of one winning every pair; with 5, it is 6%. With fewer the
+question is inconclusive, though its numbers are still shown. The whole result is
+`measured` with exit code 0 only when every question has enough pairs and every
+round finished. Otherwise it is `inconclusive` with exit code 2. Ctrl+C reports the
+pairs finished so far with exit code 130. `measured` means there was enough
+evidence, not that one model is better.
+
+Giraffe also reports an inconclusive result when one server answers to both model
+names with the same reported model. A server that repeats the requested name in its
+reply can't be detected this way. Rounds repeat the same questions, so a prompt
+cache can make later rounds faster for both models. To see how much your setup
+varies by itself, use the same model for both targets.
+
+Request options, output and time limits, `max_requests`, `max_duration_seconds` and
+`stop_after_errors` apply as in `giraffe run`. Warm-ups count toward
+`max_requests`. The command ignores `checks`, `samples`, concurrency settings,
+`overlap_models`, `restart_target`, metrics and judging. It prints the result
+without saving a run folder, and it isn't available in the UI.
+
 ## Recheck First answer from a saved report
 
 Run First answer once to collect ordinary serial timing, or use a supported

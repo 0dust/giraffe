@@ -290,6 +290,10 @@ See [Prompt processing speed](https://github.com/0dust/giraffe/blob/main/docs/wo
 For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)
 to measure how the same supplied reply scores across replays and model versions.
 
+To compare two models while the server or laptop drifts, use
+[`giraffe compare-models`](https://github.com/0dust/giraffe/blob/main/docs/experiments.md#alternate-two-models-in-one-run).
+It alternates them over the same questions and reports a median time ratio and win count for each.
+
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)
 after supplying existing test identity environment references. Network failures

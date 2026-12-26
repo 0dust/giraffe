@@ -1,0 +1,263 @@
+"""Exercise compare-models from CLI parsing through alternating requests and final output."""
+
+import asyncio
+import json
+
+import httpx
+import pytest
+
+from giraffe.cli import main
+from tests.virtual_clock import run_virtual
+
+LOAD_SECONDS = 5
+
+
+class Server:
+    """An OpenAI-compatible server that holds one model at a time and answers on the virtual clock."""
+
+    def __init__(self, seconds, *, cases, reply=None):
+        self.seconds, self.reply = seconds, reply or (lambda model, case, number: {})
+        self.cases, self.loaded, self.loads = cases, None, 0
+        self.sent, self.bodies, self.paths = [], [], set()
+
+    async def __call__(self, request):
+        self.paths.add(request.url.path)
+        body = json.loads(request.content)
+        model, prompt = body["model"], body["messages"][-1]["content"]
+        case = self.cases.get(prompt)
+        number = sum(entry == (model, case) for entry in self.sent)
+        self.sent.append((model, case))
+        self.bodies.append(body)
+        custom = self.reply(model, case, number)
+        if "status" in custom:
+            return httpx.Response(custom["status"], json={"error": {"message": "model not found"}})
+        if self.loaded != model:
+            self.loaded, self.loads = model, self.loads + 1
+            await asyncio.sleep(LOAD_SECONDS)
+        await asyncio.sleep(custom.get("seconds", self.seconds[model]))
+        reported = custom.get("model", model)
+        finish = custom.get("finish", "stop")
+        if body.get("stream"):
+            delta = {"content": "yes", "reasoning_content": "Thinking."}
+            event = {"model": reported, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            chunks = [event, *([{"model": reported, "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}]
+                              if (body.get("stream_options") or {}).get("include_usage") else [])]
+            text = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+            return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={
+            "model": reported, "choices": [{"index": 0, "finish_reason": finish,
+                                            "message": {"role": "assistant", "content": custom.get("text", "yes")}}],
+            "usage": {"prompt_tokens": 5, "completion_tokens": custom.get("tokens", 3)}})
+
+    @property
+    def measured(self):
+        return [entry for entry in self.sent if entry[1] is not None]
+
+
+@pytest.fixture
+def compare(tmp_path, monkeypatch, capsys):
+    """Run the command against a server; return its exit code, JSON result and the server."""
+    def run(*arguments, seconds=None, reply=None, cases=("q1",), config=None):
+        questions = {f"Question {name}": name for name in cases}
+        server = Server(seconds or {"alpha": .2, "beta": .3}, cases=questions, reply=reply)
+        pack = {"version": 1, "cases": [
+            {"fixture_id": name, "messages": [{"role": "user", "content": prompt}], "scorer": "exact", "expected": "yes"}
+            for prompt, name in questions.items()]}
+        values = {"targets": [{"name": "first", "url": "http://localhost:9/v1", "model": "alpha"},
+                              {"name": "second", "url": "http://localhost:9/v1", "model": "beta"}],
+                  "stream": False, "request_source": "request_pack", "request_pack": pack} | (config or {})
+        path = tmp_path / "compare.json"
+        path.write_text(json.dumps(values), encoding="utf-8")
+        monkeypatch.setattr(asyncio, "run", lambda coro: run_virtual(monkeypatch, coro))
+        client = httpx.AsyncClient
+        with monkeypatch.context() as patch:
+            patch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(server), **kw))
+            code = main(["compare-models", "--config", str(path), *arguments])
+        output = capsys.readouterr()
+        return code, json.loads(output.out) if "--json" in arguments else output.out, server
+    return run
+
+
+def test_models_alternate_and_pairs_give_the_median_ratio_and_wins(compare):
+    # Beta takes 1.5x as long, except in its second and third measured answers to q1.
+    slow = {1: .1, 2: .1}
+    code, result, server = compare(
+        "--rounds", "7", "--json", cases=("q1", "q2"), config={"targets": [
+            {"name": name, "url": "http://localhost:9/v1", "model": model, "deployment": {"discovery": "ollama"}}
+            for name, model in (("first", "alpha"), ("second", "beta"))]},
+        reply=lambda model, case, number: {"seconds": slow[number]} if (model, case) == ("beta", "q1") and number in slow else {})
+
+    assert code == 0 and result["kind"] == "compare-models" and result["outcome"] == "measured"
+    # Each measured request follows a warm-up to the same model, and the first model alternates by round and case.
+    a1, b1, a2, b2 = ("alpha", "q1"), ("beta", "q1"), ("alpha", "q2"), ("beta", "q2")
+    assert server.measured == ([a1, b1, b2, a2, b1, a1, a2, b2] * 4)[:28]
+    assert [entry for entry in server.sent[::2]] == [(model, None) for model, _ in server.measured]
+    assert server.sent[1::2] == server.measured
+    # Nothing else, such as a model placement read, runs beside a measured request.
+    assert server.paths == {"/v1/chat/completions"}
+
+    report = result["report"]
+    assert report["requests"] == {"planned": 56, "sent": 56}
+    q1, q2 = report["cases"]
+    assert q1["case"] == "pack:q1" and q1["complete_pairs"] == 7
+    assert q1["median_ratio"] == pytest.approx(1.5) and q1["wins"] == {"a": 5, "b": 2, "ties": 0}
+    assert [pair["ratio"] for pair in q1["pairs"][:3]] == pytest.approx([1.5, .5, .5])
+    assert [pair["first"] for pair in q1["pairs"][:3]] == ["a", "b", "a"]
+    assert q2["wins"] == {"a": 7, "b": 0, "ties": 0}
+    # The server reloaded a model for almost every pair, and no load reached a measured time.
+    assert server.loads > 14
+    assert q1["a"]["median_ms"] == pytest.approx(200) and q1["b"]["median_ms"] == pytest.approx(300)
+    assert q1["a"]["median_completion_tokens"] == 3 and q1["a"]["correct"] == q1["a"]["scored"] == 7
+
+
+@pytest.mark.parametrize("rounds, code, status", [(5, 2, "inconclusive"), (6, 0, "measured")])
+def test_too_few_rounds_are_inconclusive(compare, rounds, code, status):
+    exit_code, result, _ = compare("--rounds", str(rounds), "--json")
+    report = result["report"]
+    assert exit_code == code and result["outcome"] == report["status"] == report["cases"][0]["status"] == status
+    assert report["cases"][0]["median_ratio"] == pytest.approx(1.5)
+    assert report["reasons"] == ([] if code == 0 else ["1 of 1 cases have fewer than 6 complete pairs."])
+
+
+@pytest.mark.parametrize("rounds, status", [(6, "inconclusive"), (7, "measured")])
+@pytest.mark.parametrize("bad, field, outcome", [
+    ({"status": 500}, "outcomes", "failed"), ({"finish": "length"}, "one_reply_cut", "ok")])
+def test_a_failed_or_cut_reply_removes_only_its_pair(compare, rounds, status, bad, field, outcome):
+    # A 1 second answer that is cut or failed must not reach the ratio or the medians.
+    _, result, server = compare(
+        "--rounds", str(rounds), "--json",
+        reply=lambda model, case, number: {"seconds": 1, **bad} if (model, case, number) == ("beta", "q1", 2) else {})
+    case = result["report"]["cases"][0]
+    assert case["status"] == status and case["complete_pairs"] == rounds - 1
+    assert case["pairs"][2]["ratio"] is None and case["pairs"][2]["b"]["outcome"] == outcome
+    assert case["pairs"][2]["a"]["outcome"] == "ok"
+    assert case["wins"] == {"a": rounds - 1, "b": 0, "ties": 0} and case["median_ratio"] == pytest.approx(1.5)
+    assert case["one_reply_cut"] == (field == "one_reply_cut")
+    assert len(server.measured) == 2 * rounds
+
+
+def test_medians_describe_only_the_counted_pairs(compare):
+    # Most of beta's replies are slow and cut, so a median over every reply would be 1,000 ms.
+    _, result, _ = compare("--rounds", "13", "--json", reply=lambda model, case, number: (
+        {"seconds": 1, "finish": "length", "tokens": 99} if model == "beta" and case and number < 7 else {}))
+    case = result["report"]["cases"][0]
+    assert case["complete_pairs"] == 6 and case["one_reply_cut"] == 7
+    assert case["b"]["median_ms"] == pytest.approx(300) and case["b"]["median_completion_tokens"] == 3
+    assert case["b"]["scored"] == 13
+
+
+def test_pairs_with_both_replies_cut_are_counted_and_labelled(compare):
+    code, output, _ = compare("--rounds", "6", reply=lambda model, case, number: {"finish": "length"})
+    assert code == 0 and "6 pairs had both replies cut" in output
+
+
+def test_a_model_the_server_cannot_load_is_named_and_not_measured(compare):
+    code, result, server = compare("--rounds", "6", "--json", reply=lambda model, case, number: (
+        {"status": 404} if model == "beta" else {}))
+    report = result["report"]
+    assert code == 2 and report["status"] == "inconclusive"
+    assert "second never answered a warm-up request for 'beta' (last: HTTP 404, 'model not found')" in report["reasons"][0]
+    assert "leaves loading it to the server" in report["reasons"][0]
+    assert ("beta", "q1") not in server.sent
+    assert report["cases"][0]["b"]["outcomes"] == {"warmup_failed": 6}
+    assert report["cases"][0]["a"]["outcomes"] == {"ok": 6}
+    assert report["cases"][0]["median_ratio"] is None
+
+
+def test_retention_none_keeps_the_server_message_out(compare):
+    _, result, _ = compare("--rounds", "6", "--json", config={"retention": "none"},
+                           reply=lambda model, case, number: {"status": 404})
+    assert "HTTP 404" in result["report"]["reasons"][0] and "model not found" not in json.dumps(result)
+
+
+def test_a_server_that_ignores_the_model_name_is_inconclusive(compare):
+    code, result, _ = compare("--rounds", "6", "--json", reply=lambda model, case, number: {"model": "only-one"})
+    report = result["report"]
+    assert code == 2 and "reported 'only-one' for requests naming 'alpha' and 'beta'" in report["reasons"][0]
+    assert report["cases"][0]["status"] == "inconclusive" and report["cases"][0]["complete_pairs"] == 6
+
+
+def test_a_drifting_server_favors_neither_model(compare):
+    """Both models slow down by 10% per answer: alternating cancels it, running one after the other would not."""
+    calls = iter(range(100))
+    _, result, _ = compare("--rounds", "8", "--json", reply=lambda model, case, number: (
+        {"seconds": .1 * 1.1 ** next(calls)} if case else {}))
+    case = result["report"]["cases"][0]
+    assert case["wins"] == {"a": 4, "b": 4, "ties": 0} and case["median_ratio"] == pytest.approx(1, abs=.01)
+
+
+@pytest.mark.parametrize("config, reason", [
+    ({"max_requests": 28}, "maximum request budget reached"),
+    ({"max_duration_seconds": 30}, "maximum run duration reached"),
+    ({"stop_after_errors": 2}, "error threshold reached"),
+])
+def test_a_run_limit_ends_the_schedule_and_keeps_finished_pairs(compare, config, reason):
+    fail = {"status": 500} if "stop_after_errors" in config else {}
+    code, result, server = compare("--rounds", "50", "--json", config=config, reply=lambda model, case, number: (
+        fail if model == "beta" and number > 6 else {}))
+    report = result["report"]
+    assert code == 2 and report["reasons"][0].startswith("Stopped in round ") and reason in report["reasons"][0]
+    case = report["cases"][0]
+    assert 0 < case["complete_pairs"] < 50 and len(server.sent) < 200
+    assert case["a"]["outcomes"]["not_sent"] and case["median_ratio"] == pytest.approx(1.5)
+
+
+def test_ctrl_c_reports_the_finished_pairs(compare):
+    def reply(model, case, number):
+        if case and number == 6 and model == "alpha":
+            asyncio.get_running_loop().call_soon(main_task.cancel)
+            return {"seconds": 60}
+        return {}
+
+    main_task = None
+
+    def capture(model, case, number):
+        nonlocal main_task
+        main_task = main_task or next(task for task in asyncio.all_tasks() if task.get_coro().__name__ == "compare_models")
+        return reply(model, case, number)
+
+    code, result, _ = compare("--rounds", "9", "--json", reply=capture)
+    report = result["report"]
+    assert code == 130 and result["outcome"] == "interrupted" and report["interrupted"]
+    assert report["status"] == "inconclusive" and report["cases"][0]["complete_pairs"] == 6
+    assert report["cases"][0]["median_ratio"] == pytest.approx(1.5)
+
+
+@pytest.mark.parametrize("options, sent, tokens", [
+    ({}, {"include_usage": True}, 7),
+    ({"stream_options": {"include_usage": False}}, {"include_usage": False}, None),
+    ({"stream_options": None}, None, None),
+])
+def test_streamed_answers_request_a_token_count_unless_configured(compare, options, sent, tokens):
+    _, result, server = compare("--rounds", "6", "--json", config={
+        "stream": True, "request_options": options, "request_source": "builtin", "request_pack": None})
+    measured = server.bodies[1::2]
+    assert {json.dumps(body.get("stream_options")) for body in measured} == {json.dumps(sent)}
+    assert result["report"]["cases"][0]["b"]["median_completion_tokens"] == tokens
+
+
+def test_built_in_questions_are_the_ones_answer_correctness_sends(compare):
+    _, output, server = compare("--preview", "--rounds", "3", config={
+        "request_source": "builtin", "request_pack": None})
+    assert not server.sent
+    assert "36 requests: 3 cases x 3 rounds x 2 models" in output
+    assert "correctness.arithmetic.v1" in output
+    assert "3 rounds can't reach the 6 complete pairs" in output
+
+
+def test_text_result_states_the_ratio_direction_and_counts(compare):
+    code, output, _ = compare("--rounds", "6")
+    assert code == 0
+    for text in ("Model comparison: measured", "A: first (alpha)", "B: second (beta)", "Median ratio 1.5 over 6 complete pairs",
+                 "Faster: A 6, B 0", "A: 200 ms median, 3 output tokens, 6 of 6 correct", "above 1, A was faster"):
+        assert text in output
+
+
+@pytest.mark.parametrize("arguments, config, message", [
+    ([], {"targets": [{"name": "one", "url": "http://localhost:9/v1", "model": "alpha"}]}, "exactly two targets"),
+    (["--rounds", "0"], None, "--rounds must be from 1 to 100"),
+    (["--rounds", "101"], None, "--rounds must be from 1 to 100"),
+])
+def test_unusable_input_is_a_usage_error(compare, arguments, config, message):
+    code, result, server = compare("--json", *arguments, config=config)
+    assert code == 4 and message in result["errors"][0]["message"] and not server.sent
