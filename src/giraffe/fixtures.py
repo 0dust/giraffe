@@ -1257,16 +1257,10 @@ def unscored_code(record: RequestRecord, *, reasoning: bool = False) -> str:
     return rc.ANSWER_REASONING_ONLY if reasoning else rc.ANSWER_TRUNCATED
 
 
-def score_response(spec: RequestSpec, record: RequestRecord, *, images: Collection[str] = ()) -> RequestRecord:
-    """Score a response as received, then return it without data it quoted from these images.
+def without_response_images(spec: RequestSpec, record: RequestRecord, images: Collection[str]) -> RequestRecord:
+    """A scored response without data it quoted from these images.
 
-    A faulty server can return one question's data to another, so a run passes the images of all its questions.
-
-    Everything that saves the response or sends it to a judge uses the returned record."""
-    return _without_response_images(spec, _score_response(spec, record), images)
-
-
-def _without_response_images(spec: RequestSpec, record: RequestRecord, images: Collection[str]) -> RequestRecord:
+    A faulty server can return one question's data to another, so a run passes the images of all its questions."""
     if not images:
         return record
     # The fields that hold response text; reporting._without_response empties the same ones.
@@ -1283,7 +1277,7 @@ def _without_response_images(spec: RequestSpec, record: RequestRecord, images: C
     return cleaned
 
 
-def _score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
+def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
     """Score only a valid, completed answer; return a new record.
 
     Exact checks compare the complete case-sensitive answer after whitespace

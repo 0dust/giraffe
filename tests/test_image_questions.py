@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from giraffe.cli import main
 from giraffe.client import server_error_message
-from giraffe.fixtures import load_custom_fixtures, score_response
+from giraffe.fixtures import load_custom_fixtures, score_response, without_response_images
 from giraffe.message_content import image_data, without_images, without_quoted_images
 from giraffe.models import ConfigDraft, RequestPackCase, RunConfig, SavedConfig
 from giraffe.cli_parser import load_report
@@ -64,6 +64,10 @@ def pack_config(cases=None, model=RunConfig, **updates):
     return model(**{"targets": [{"name": "local", "url": "http://local", "model": "test"}],
                     "checks": ["correctness"], "request_source": "request_pack",
                     "request_pack": {"version": 1, "cases": cases or [case()]}, **updates})
+
+
+def scored_response(spec, record, *, images):
+    return without_response_images(spec, score_response(spec, record), images)
 
 
 def custom_file(tmp_path, messages=None, **updates):
@@ -328,7 +332,7 @@ def test_json_that_quotes_wrapped_image_data_stays_valid():
     answer = json.dumps({"fruit": "apple", "data": "\n" + lines})
     expected = {"fruit": "apple", "data": "\n[image data omitted]" * 4}
     spec = pack_specs(pack_config([case([user(text("Which fruit?"), image(data_url(SLASHES)))])]))[0]
-    assert json.loads(score_response(spec, record(output=answer), images=image_data(spec.messages)).output) == expected
+    assert json.loads(scored_response(spec, record(output=answer), images=image_data(spec.messages)).output) == expected
     error = server_error_message(json.dumps({"error": answer}).encode(), "application/json", images=image_data(spec.messages))
     assert json.loads(error) == expected
 
@@ -341,13 +345,13 @@ def test_answers_keep_long_text_that_is_not_the_image():
 
     answer = f"{own} {path} {OMITTED[-64:]}"
     call = {"id": "c", "type": "function", "function": {"name": "show", "arguments": json.dumps({"url": data_url(), "to": path})}}
-    scored = score_response(spec, record(output=answer, reasoning=f"I see {DATA}", tool_calls=[call]), images=image_data(spec.messages))
+    scored = scored_response(spec, record(output=answer, reasoning=f"I see {DATA}", tool_calls=[call]), images=image_data(spec.messages))
     assert scored.output == answer
     assert scored.reasoning == "I see [image data omitted]"
     assert json.loads(scored.tool_calls[0]["function"]["arguments"]) == {
         "url": "data:image/png;base64,[image data omitted]", "to": path}
     text_only = pack_specs(pack_config([case([{"role": "user", "content": "Hi"}])]))[0]
-    assert score_response(text_only, record(output=DATA), images=image_data(MESSAGES)).output == "[image data omitted]"
+    assert scored_response(text_only, record(output=DATA), images=image_data(MESSAGES)).output == "[image data omitted]"
 
 
 GIF = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
@@ -367,14 +371,14 @@ def test_every_saved_form_of_a_response_loses_the_image():
     for quoted in (data, wrapped, data_url(GIF)):
         answer = record(output=f"apple {quoted}", reasoning=quoted, logprob_evidence=evidence,
                         assistant_message={"role": "assistant", "content": quoted, "refusal": None})
-        scored = score_response(spec, answer, images=image_data(spec.messages))
+        scored = scored_response(spec, answer, images=image_data(spec.messages))
         saved = scored.model_dump_json()
         assert not any(data[at:at + 20] in saved for at in range(len(data) - 20)), quoted
         assert scored.output.startswith("apple ") and "[image data omitted]" in scored.output
         assert scored.logprob_evidence.tokens == [] and scored.assistant_message["refusal"] is None
         # The marked difference still points into the saved text.
         assert scored.score is False and scored.answer_diff.received.length == len(scored.output)
-    plain = score_response(spec, record(output="pear", logprob_evidence=evidence.model_copy(update={"tokens": evidence.tokens[:2]})),
+    plain = scored_response(spec, record(output="pear", logprob_evidence=evidence.model_copy(update={"tokens": evidence.tokens[:2]})),
                            images=image_data(spec.messages))
     assert len(plain.logprob_evidence.tokens) == 2
 
@@ -390,7 +394,7 @@ def test_the_answer_is_scored_as_received(answer, check, score):
     from tests.test_judging import record
 
     question = {key: value for key, value in {**case(), **check}.items() if key != "expected" or "expected" in check}
-    scored = score_response(pack_specs(pack_config([question]))[0], record(output=answer), images=image_data(MESSAGES))
+    scored = scored_response(pack_specs(pack_config([question]))[0], record(output=answer), images=image_data(MESSAGES))
     assert scored.score is score
     assert CANARY not in scored.model_dump_json() and "[image data omitted]" in scored.output
 
@@ -439,7 +443,7 @@ async def test_judges_receive_the_omitted_image(monkeypatch, answer):
     transport(monkeypatch, handler)
     judged = case(scorer="judge", rubric="Names the fruit.")
     spec = pack_specs(pack_config([judged], judging=configuration().judging.model_dump()))[0]
-    answered = score_response(spec, record(output=answer).model_copy(update={"fixture_id": spec.fixture_id}),
+    answered = scored_response(spec, record(output=answer).model_copy(update={"fixture_id": spec.fixture_id}),
                               images=image_data(spec.messages))
     await judge_records(configuration(), [answered], [spec])
     assert received and all(CANARY not in body and OMITTED in body for body in received)
