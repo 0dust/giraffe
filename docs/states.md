@@ -104,6 +104,18 @@ code as the other checks, such as `error_threshold_reached` or
 while other targets continue. `run_stopped` remains for stops without a code of
 their own, with the cause in `stop_kind`.
 
+Gateway access uses `access_policy_mismatch` with the number of cases that differ
+from the declared policy. Without a mismatch, it lists each distinct cause that left
+a case unverified, in case order. Gateway policy labels each sentence of its summary,
+such as `policy_limit_exceeded` or `rejection_not_attributed_to_policy`. Gateway
+attribution uses `attribution_mismatch` for a difference and
+`attribution_evidence_incomplete` when some marked requests lack matching evidence.
+Access and attribution name a run stop with the same code as the other checks. When a
+failed restart skips the gateway probes, all three checks report `restart_not_ready`
+and its cause. A configuration problem that alone leaves the verdict inconclusive, such as
+`access_matrix_incomplete` or `priority_default_pool_declared`, stays first.
+Case rows, policy users, and identities remain in the check metrics.
+
 ## Baseline comparability
 
 `report.json` exposes `baseline.targets[].comparability` and the worst target verdict
