@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from giraffe.handoff import shell_word
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, check_start, cleanup_plan,
                              parse_size, run_size, set_kept, storage_summary)
 
@@ -199,9 +200,35 @@ def test_start_refuses_total_or_free_disk_and_zero_disables(tmp_path, monkeypatc
     with pytest.raises(ValueError, match=rf"{size} bytes on disk.*1-byte.*cleanup"):
         check_start(tmp_path, {"max_total_storage": 1, "min_free_disk": 0})
     monkeypatch.setattr("giraffe.storage.shutil.disk_usage", lambda path: SimpleNamespace(free=2))
-    with pytest.raises(ValueError, match="2 bytes.*3-byte.*cleanup"):
+    with pytest.raises(ValueError, match="2 B free, 3 B required"):
         check_start(tmp_path, {"max_total_storage": 0, "min_free_disk": 3})
     check_start(tmp_path, {"max_total_storage": 0, "min_free_disk": 0})
+
+
+@pytest.mark.parametrize("web", [False, True])
+@pytest.mark.parametrize("case", ["missing", "cleanable", "kept", "too small"])
+def test_low_disk_error_names_folder_and_only_advice_that_helps(tmp_path, monkeypatch, web, case):
+    root = tmp_path / "saved runs"
+    minimum = 3 * 1024 ** 3
+    free = minimum // 2
+    if case != "missing":
+        run = saved(root, "run")
+        if case == "kept":
+            set_kept(run, True)
+        free = minimum - run_size(run) - (case == "too small")
+    monkeypatch.setattr("giraffe.storage.shutil.disk_usage", lambda path: SimpleNamespace(free=free))
+    with pytest.raises(ValueError) as caught:
+        check_start(root, {"max_total_storage": 0, "min_free_disk": minimum}, web=web)
+    error = str(caught.value)
+    size = "1.5 GiB" if case == "missing" else "3 GiB"
+    assert f"in {root.resolve()}: {size} free, 3 GiB required." in error
+    assert "--min-free-disk (0 disables it)" in error
+    assert ("--runs-dir on another disk" in error) == web
+    assert ("--output OTHER_DISK/NEW_RUN" in error) == (not web)
+    command = f"giraffe runs cleanup --runs-dir {shell_word(str(root.resolve()))} --older-than 0"
+    assert ("Clean up in Runs" in error) == (web and case == "cleanable")
+    assert error.endswith(command) == (not web and case == "cleanable")
+    assert ("giraffe runs cleanup" in error) == (not web and case == "cleanable")
 
 
 @pytest.mark.parametrize("layout", ["directory", "file"])
