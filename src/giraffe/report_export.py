@@ -158,8 +158,8 @@ def _evidence_order(report: RunReport) -> list:
 def embedded_request_ids(report: RunReport) -> list[str]:
     """Full records the view opens without paging: inline answers and first failures.
 
-    Inline answers use at most three requests of each check that needs attention,
-    taken from its evidence in failing-first order; a margin per check is embedded.
+    Embed each check's chosen example when present, then its evidence in
+    failing-first order. Inline answers show at most three requests per check.
     The total is bounded by the checks in the run, never by its request count.
     """
     by_id = {record.id: record for record in report.requests}
@@ -169,8 +169,11 @@ def embedded_request_ids(report: RunReport) -> list[str]:
             continue
         ids = list(dict.fromkeys([*check.evidence_ids, *sorted(check_timing_violation_ids(check))]))
         records = [by_id[rid] for rid in ids if rid in by_id]
-        records.sort(key=lambda r: -2 if r.score is False else -1 if (
-            r.evaluation_error or r.valid is False or r.status in {"failed", "timeout"}) else 0)
+        example_id = (check.metrics.get("near_limit_miss_example") or {}).get("request_id")
+        records.sort(key=lambda r: (
+            r.id != example_id,
+            -2 if r.score is False else -1 if (
+                r.evaluation_error or r.valid is False or r.status in {"failed", "timeout"}) else 0))
         for record in records[:FINDING_RECORDS_PER_CHECK]:
             chosen[record.id] = None
     for record in _evidence_order(report)[:DEFAULT_HTML_REQUEST_DETAILS]:

@@ -9,6 +9,7 @@ import yaml
 from giraffe import load_test
 from giraffe.models import RunConfig
 from giraffe.runner import _Run
+from tests.reasons import assert_reasons
 from tests.test_load_test_phase_a import TARGET, record
 from tests.virtual_clock import run_virtual
 
@@ -172,8 +173,14 @@ def test_displayed_completion_slowdown_agrees_with_measured_limit(
         assert point["interference"]["baseline"]["completion_median_ms"] == pytest.approx(100)
         assert point["interference"]["probe"]["completion_median_ms"] == pytest.approx(probe_seconds * 1000)
         assert point["status"] == expected_status, point["reason"]
+        assert check.status == expected_status
         if expected_status == "fail":
             assert point["reason_code"] == "interference_slowdown"
+            assert_reasons(check, "interference_slowdown_exceeded",
+                           sentence="short-answer completion slowdown exceeded the workload limit",
+                           slowdown=pytest.approx(probe_seconds / .1), max_slowdown=limit)
+        else:
+            assert not check.reasons
         workload, = check.metrics["workloads"]
         completion = next(line for line in workload["key_results"] if line["label"] == "Completion median")
         shown = {item["name"]: item["value_text"] for item in completion["items"]}
@@ -193,7 +200,11 @@ def test_unexercised_long_answer_cannot_pass(monkeypatch, client_options):
         run = _Run(config, None, None)
         point, = (await load_test.execute(run, config.targets[0], StreamingClient(**client_options)))["points"]
         assert point["status"] == "inconclusive", point["reason"]
-        workload, = load_test.result(run, config.targets[0]).metrics["workloads"]
+        check = load_test.result(run, config.targets[0])
+        assert check.status == "inconclusive"
+        assert_reasons(check, "interference_comparison", sentence="comparison workload not sufficiently exercised",
+                       causes=["long_answers_not_exercised"])
+        workload, = check.metrics["workloads"]
         assert "slowdown exceeded" not in workload["reason"]
 
     run_virtual(monkeypatch, scenario())
@@ -240,6 +251,9 @@ def test_delayed_matched_slowdown_reports_client_delay(monkeypatch):
         point, = check.metrics["points"]
         assert point["interference"]["timing_quality"]["affected_request_ids"]
         assert point["status"] == "inconclusive" and "scheduling delay" in point["reason"]
+        assert check.status == "inconclusive"
+        assert_reasons(check, "client_delayed", sentence="client scheduling delay", slowdown=pytest.approx(4),
+                       max_slowdown=config.load_test.workloads.interference.max_slowdown)
         assert "client scheduling delay" in check.metrics["workloads"][0]["reason"]
 
     run_virtual(monkeypatch, scenario())
@@ -307,11 +321,19 @@ def test_different_short_work_cannot_be_reported_as_interference(difference):
                  ])
     run = _Run(config, None, None)
     run.records = baseline + [short, long]
-    load_test.assess_point(run, config.targets[0], config.load_test, point, run.records)
+    target = config.targets[0]
+    for row in run.records:
+        row.load_point["point_id"] = point["id"]
+    load_test.assess_point(run, target, config.load_test, point, run.records)
     assert point["interference"]["slowdown"] == 10
     assert point["status"] == "inconclusive", point["reason"]
     assert "comparable" in point["reason"].lower()
-    workload = load_test._workload_summary(run, config.targets[0], [point], config.load_test, {})
+    run.observations[target.name]["load_test"] = {"points": [point]}
+    check = load_test.result(run, target)
+    assert check.status == "inconclusive"
+    assert_reasons(check, "interference_comparison", sentence="Matched short work is not comparable",
+                   causes=["work_mismatch"])
+    workload, = check.metrics["workloads"]
     assert workload["reason"].endswith(point["interference"]["work_comparison"]["reason"])
 
 

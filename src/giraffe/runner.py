@@ -123,6 +123,7 @@ from .response_evaluation import (
     evaluate_context,
     evaluate_generation,
     evaluate_serving,
+    has_answer_mismatch_detail,
     initial_records,
     ordinary_check_records,
     ordinary_response_records,
@@ -783,6 +784,12 @@ class _Run:
         if self.endpoint_health[target]["abort_reason"]:
             return self.endpoint_abort_reasons.get(target)
         return self.stop_cause_reason(target) if self.stop_cause is not None else None
+
+    def halt_kind(self, target: str) -> str:
+        """Read the target's stop kind, giving its own endpoint abort precedence."""
+        if self.endpoint_health[target]["abort_reason"]:
+            return states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
+        return self.stop_cause.kind if self.stop_cause is not None else "none"
 
     def refusal_reason(self, target: str):
         """The reason form of ``not allowed(target)``, read after ``allowed()`` (which latches the budget stop)."""
@@ -1968,13 +1975,19 @@ def _verdict_summary(check, config, records, budget, engine=None):
         # Stated in the default summary; the texts themselves are in the detail and request evidence.
         summary += " " + forbidden_sentence(forbidden)
     if check.status == "fail" or answer_failed:
-        mismatch = next((r for r in records if r.score is False and r.evaluation
-                         and (r.forbidden_matches or r.evaluation.expected_provided)), None)
+        near_limit_miss = any(reason.code == "near_limit_recall_missed" for reason in check.reasons)
+        example = metrics.get("near_limit_miss_example") or {}
+        example_id = example.get("request_id")
+        mismatch = next((r for r in records if (not near_limit_miss or r.id == example_id)
+                         and has_answer_mismatch_detail(r)), None)
         if mismatch:
             from .fixtures import excerpt_lines, forbidden_message, record_answer_difference
             # A forbidden-text failure never compared the expected answer, so it has no diff to show.
             difference = (" " + forbidden_message(mismatch) if mismatch.forbidden_matches else
-                          record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected)[0])
+                          record_answer_difference(mismatch, mismatch.evaluation.scorer, mismatch.evaluation.expected,
+                                                   include_exact_summary=not near_limit_miss)[0])
+            if difference and config.retention != "none" and (label := example.get("label")):
+                difference = f" Example from {label}." + difference
             if check.detail is not None:
                 check.detail = (check.detail + "\n" + excerpt_lines(difference)).strip()
             else:

@@ -422,10 +422,14 @@ async def test_preparation_callback_preserves_diagnostic_and_retains_local_failu
     assert next(event for event in events if event["event"] == "request_completed")["request"]["outcome"] == "not_dispatched"
 
 
-@pytest.mark.parametrize("status", ["pass", "fail", "blocked", "skipped", "inconclusive"])
-def test_preparation_guard_preserves_nonpassing_check_status_and_prose(monkeypatch, status):
+@pytest.mark.parametrize(("status", "reason_code"), [
+    ("pass", None), ("fail", "timing_limit_exceeded"), ("blocked", "internal_error"),
+    ("skipped", "not_selected"), ("inconclusive", "missing_timing"),
+])
+def test_preparation_guard_preserves_nonpassing_check_status_and_prose(monkeypatch, status, reason_code):
     from giraffe import load_test
-    from giraffe.models import CheckResult
+    from giraffe.models import CheckResult, Reason
+    from tests.reasons import assert_reasons
 
     target = Target(name="service", url="http://service", model="test")
     run = runner._Run(RunConfig(targets=[target], checks=["load"]), None, None)
@@ -433,12 +437,13 @@ def test_preparation_guard_preserves_nonpassing_check_status_and_prose(monkeypat
     monkeypatch.setattr(load_test, "result", lambda *args: CheckResult(
         id="load", target=target.name, title="Load", status=status,
         summary="Original result explanation.", finding_summary="Original finding.",
-        metrics={"reason_code": "original_reason"}))
+        metrics={"reason_code": "original_reason"}, reasons=[Reason(code=reason_code)] if reason_code else []))
     check = next(check for check in runner._checks(run, target) if check.id == "load")
     assert check.status == ("inconclusive" if status == "pass" else status)
     if status == "pass":
-        assert "could not be prepared locally" in check.summary
+        assert_reasons(check, "not_dispatched", sentence="could not be prepared locally")
     else:
+        assert_reasons(check, reason_code, sentence="Original result explanation.")
         assert check.summary == "Original result explanation."
         assert check.finding_summary == "Original finding."
         assert check.metrics["reason_code"] == "original_reason"
