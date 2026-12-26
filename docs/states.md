@@ -110,7 +110,8 @@ a case unverified, in case order. Gateway policy labels each sentence of its sum
 such as `policy_limit_exceeded` or `rejection_not_attributed_to_policy`. Gateway
 attribution uses `attribution_mismatch` for a difference and
 `attribution_evidence_incomplete` when some marked requests lack matching evidence.
-Access and attribution name a run stop with the same code as the other checks.
+Access and attribution name a run stop with the same code as the other checks. When a
+failed restart skips the gateway probes, all three checks lead with `restart_not_ready`.
 Case rows, policy users, and identities remain in the check metrics.
 
 ## Baseline comparability

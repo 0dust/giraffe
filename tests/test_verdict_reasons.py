@@ -955,8 +955,8 @@ def test_gateway_attribution_sentences_carry_their_labels():
     ("gateway_attribution.py", '        labels[:] = [rc.reason("attribution_mismatch", '
                                'mismatched_requests=totals["mismatched_requests"])]\n', "",
      "_assess writes a sentence without its label"),
-    ("runner.py", '        run.gateway_attribution_reasons[target.name] = rc.lead(\n'
-                  '            rc.reason("restart_not_ready"), [restart_reason] if restart_reason is not None else [])\n', "",
+    ("runner.py", '        run.gateway_attribution_reasons[target.name] = (\n'
+                  '            run.failed_restart_reasons(target.name) or [rc.reason("restart_not_ready")])\n', "",
      "_deferred_attribution writes a sentence without its label"),
 ])
 def test_gateway_attribution_label_gate_bites(module, old, new, problem):

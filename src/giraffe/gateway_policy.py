@@ -178,10 +178,10 @@ def _proven_admission(record):
             and record.http_status is not None and 200 <= record.http_status < 300)
 
 
-def summarize(settings, observation, records, why=None, stop=(), stopped_by="none"):
+def summarize(settings, observation, records, why=None, stop=(), stopped_by="none", restart=()):
     """The policy evidence summary. ``why`` (a list) receives the verdict reasons in sentence order;
     ``stop`` is the label of the stop sentence (credential issue or request limit), ``stopped_by`` the
-    latched stop kind."""
+    latched stop kind and ``restart`` the reasons of a failed restart, which skipped the traffic."""
     users = []
     for user in settings.users if settings else []:
         own = [record for record in records if record.identity == user.identity]
@@ -255,7 +255,7 @@ def summarize(settings, observation, records, why=None, stop=(), stopped_by="non
                        label=[rc.reason("priority_default_pool_declared")])
     if not records:
         return outcome(states.GATEWAY_POLICY_UNEXERCISED, "No policy traffic was dispatched.",
-                       label=[rc.reason("gateway_not_exercised", stopped_by=stopped_by)])
+                       label=restart or [rc.reason("gateway_not_exercised", stopped_by=stopped_by)])
     start, end = summary["start_ms"], summary["end_ms"]
     # Completion bounds when the gateway might have admitted a request. A
     # client dispatch alone cannot place that admission inside this window.
@@ -524,7 +524,8 @@ def result(run, target):
     why = []
     summary = summarize(run.config.gateway_policy, observation, records, why,
                         stop=run.gateway_policy_reasons.get(target.name, []),
-                        stopped_by=run.halt_kind(target.name))
+                        stopped_by=run.halt_kind(target.name),
+                        restart=run.failed_restart_reasons(target.name))
     return CheckResult(id="gateway_policy", title="Gateway quotas & priorities", target=target.name,
         status=summary["status"], summary=" ".join(summary["reasons"]), metrics={"gateway_policy": summary},
         required=summary["qualification"] != states.GATEWAY_POLICY_UNAVAILABLE or run.config.checks == ["gateway_policy"],

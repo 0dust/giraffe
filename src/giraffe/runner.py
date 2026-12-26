@@ -794,6 +794,11 @@ class _Run:
             return states.STOP_KIND_ENDPOINTS_UNRESPONSIVE
         return self.stop_cause.kind if self.stop_cause is not None else "none"
 
+    def failed_restart_reasons(self, target: str) -> list:
+        """restart_not_ready, then the recorded cause; empty unless this target's restart failed."""
+        cause = self.restart_reasons.get(target)
+        return rc.lead(rc.reason("restart_not_ready"), [cause]) if cause is not None else []
+
     def refusal_reason(self, target: str):
         """The reason form of ``not allowed(target)``, read after ``allowed()`` (which latches the budget stop)."""
         halt = self.halt_reason(target)
@@ -1415,9 +1420,8 @@ async def _deferred_attribution(run, target, *, deferred=True):
     restart = observations["restart"]
     if run.config.restart_target == target.name and (not restart or restart["status"] != states.RESTART_READY):
         observations[CHECK] = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution did not run because restart readiness was not established.")
-        restart_reason = run.restart_reasons.get(target.name)
-        run.gateway_attribution_reasons[target.name] = rc.lead(
-            rc.reason("restart_not_ready"), [restart_reason] if restart_reason is not None else [])
+        run.gateway_attribution_reasons[target.name] = (
+            run.failed_restart_reasons(target.name) or [rc.reason("restart_not_ready")])
         run.finish_checks(target.name, {CHECK})
         return
     run.emit("scenario_started", target.name, CHECK)

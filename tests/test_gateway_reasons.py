@@ -754,3 +754,40 @@ def test_access_run_stopped_case_names_this_targets_endpoint_abort(monkeypatch, 
     assert (("run_stopped", {"stop_kind": "endpoints_unresponsive"}) if aborted
             else ("error_threshold_reached", {"max_errors": 1})) in [
         (reason.code, reason.params) for reason in check.reasons]
+
+
+# --- A failed restart skips every deferred gateway probe: the restart is the cause ---------------------------
+
+@pytest.mark.parametrize("later_stop", [False, True])
+def test_a_failed_restart_is_the_cause_of_every_skipped_gateway_check(monkeypatch, later_stop):
+    from giraffe import gateway_access, gateway_attribution, gateway_policy
+    from tests.test_gateway_attribution import config as attribution_config
+    from tests.test_gateway_policy import configuration
+    for module, cfg, name in ((gateway_access, access_config(), "access"), (gateway_policy, configuration(), "policy"),
+                              (gateway_attribution, attribution_config(), "attribution")):
+        run, target = _Run(cfg, None, None), cfg.targets[0]
+        run.restart_reasons[target.name] = rc.reason("restart_hook_failed", exit_status=1)
+        if later_stop:  # Another target's traffic reached the deadline after this target was skipped.
+            run.deadline = run.start - 1
+            assert run.stop_reason(target.name) == states.STOP_MAX_DURATION
+        if name == "access":
+            monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+            monkeypatch.setenv("DENY_KEY", "deny-secret")
+            gateway_access.record_unstarted(run, target)
+        check = module.result(run, target)
+        assert check.status == "inconclusive"
+        assert_reason_codes(check, ["restart_not_ready", ("restart_hook_failed", {"exit_status": 1})])
+
+
+def test_a_failed_restart_keeps_the_causes_found_before_any_probe(monkeypatch):
+    """An unavailable credential is found locally, so the restart does not explain that case."""
+    from giraffe import gateway_access
+    monkeypatch.setenv("ALLOW_KEY", "allow-secret")
+    monkeypatch.delenv("DENY_KEY", raising=False)
+    cfg = access_config()
+    run, target = _Run(cfg, None, None), cfg.targets[0]
+    run.restart_reasons[target.name] = rc.reason("restart_hook_failed", exit_status=1)
+    gateway_access.record_unstarted(run, target)
+    assert_reason_codes(gateway_access.result(run, target), [
+        "restart_not_ready", ("restart_hook_failed", {"exit_status": 1}),
+        ("identity_credentials_unavailable", {"identity": "denied"})])

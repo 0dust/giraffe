@@ -571,7 +571,7 @@ def result(run, target):
         why = [rc.reason("not_selected")]
     elif not data:
         data = _state(states.GATEWAY_ATTRIBUTION_UNVERIFIED, "Gateway attribution was not exercised.")
-        why = [_not_exercised(run, target)]
+        why = run.failed_restart_reasons(target.name) or [_not_exercised(run, target)]
     elif data["state"] == states.GATEWAY_ATTRIBUTION_VERIFIED:
         why = []
     else:

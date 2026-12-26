@@ -302,23 +302,32 @@ _CASE_PARAMS = {
 }
 
 
-def _unverified_reasons(cases, stopped):
+# Case reasons of a probe that never started.
+_UNSTARTED_REASONS = frozenset({
+    states.GATEWAY_ACCESS_REASON_NOT_RUN, states.GATEWAY_ACCESS_REASON_RUN_DEADLINE,
+    states.GATEWAY_ACCESS_REASON_RUN_STOPPED, states.GATEWAY_ACCESS_REASON_REQUEST_BUDGET_EXHAUSTED,
+})
+
+
+def _unverified_reasons(cases, stopped, restart):
     """The distinct case reason of every unverified case, in order (the first case's params).
 
-    ``stopped`` is the reason of this target's own stop, which a run_stopped case carries.
+    ``stopped`` is the reason of this target's own stop, which a run_stopped case carries. ``restart`` holds the
+    reasons of a failed restart: it skipped every probe, whatever stopped the run afterwards.
     """
     first = {}
     for row in cases:
-        if row["observed"] == states.GATEWAY_ACCESS_UNVERIFIED:
+        if row["observed"] == states.GATEWAY_ACCESS_UNVERIFIED and not (
+                restart and row.get("reason") in _UNSTARTED_REASONS):
             first.setdefault(row.get("reason"), row)
-    return [stopped if reason == states.GATEWAY_ACCESS_REASON_RUN_STOPPED else
-            rc.mapped_reason(rc.GATEWAY_ACCESS_CASE_REASONS, reason,
-                             **_CASE_PARAMS.get(reason, lambda row: {})(row))
-            for reason, row in first.items()]
+    return [*restart, *(stopped if reason == states.GATEWAY_ACCESS_REASON_RUN_STOPPED else
+                        rc.mapped_reason(rc.GATEWAY_ACCESS_CASE_REASONS, reason,
+                                         **_CASE_PARAMS.get(reason, lambda row: {})(row))
+                        for reason, row in first.items())]
 
 
-def evaluate_access(settings, rows, records, *, stopped):
-    """The access verdict with its reasons; ``stopped`` is the reason a run_stopped case carries."""
+def evaluate_access(settings, rows, records, *, stopped, restart=()):
+    """The access verdict with its reasons; see _unverified_reasons for ``stopped`` and ``restart``."""
     cases = []
     for row in rows:
         states.check_gateway_access_observation(row["observed"], row.get("reason"))
@@ -341,7 +350,8 @@ def evaluate_access(settings, rows, records, *, stopped):
         # No cases leads with the missing configuration, a one-sided matrix with the missing side.
         why = ([rc.reason("gateway_not_configured")] if not cases else
                [rc.reason("access_matrix_incomplete", expected_values=sorted(expected)),
-                *_unverified_reasons(cases, stopped)] if not matrix else _unverified_reasons(cases, stopped))
+                *_unverified_reasons(cases, stopped, restart)] if not matrix else
+               _unverified_reasons(cases, stopped, restart))
     if (reason := preparation_failure_reason(records)) and status == "pass":
         status, summary, why = "inconclusive", reason, [rc.reason("not_dispatched")]
     metrics = {"evidence_version": EVIDENCE_VERSION,
@@ -358,7 +368,8 @@ def result(run, target):
                and "gateway_access" in record.check_ids]
     status, summary, metrics, why = evaluate_access(
         settings, observation.get("cases", []), records,
-        stopped=run.halt_reason(target.name) or rc.reason("run_stopped", stop_kind=run.halt_kind(target.name)))
+        stopped=run.halt_reason(target.name) or rc.reason("run_stopped", stop_kind=run.halt_kind(target.name)),
+        restart=run.failed_restart_reasons(target.name))
     cases = metrics["cases"]
     # The report also saves the target's case ledger alongside the check metrics.
     if "cases" in observation:
