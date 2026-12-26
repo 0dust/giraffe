@@ -13,9 +13,9 @@ from giraffe.cli_parser import configuration, parser
 from giraffe.dataset_import import try_example_config
 from giraffe.first_request import first_request_lines
 from giraffe.invocation import cli_invocation
-from giraffe.models import ConfigDraft, RunConfig
+from giraffe.models import ConfigDraft, RequestRecord, RunConfig
 from giraffe.planning import request_plan
-from giraffe.request_pack import pack_preview, pack_specs
+from giraffe.request_pack import pack_preview, pack_specs, restart_first_spec
 from giraffe.run_wire import api_report
 from tests.test_gateway_attribution_review import restart_hook
 from tests.test_server_error_message import mock_http
@@ -235,11 +235,70 @@ def test_it_is_never_scored_judged_or_counted_with_the_saved_questions(monkeypat
            *[lambda body: answer(body, "PARIS")] * 20)
     report, _, _ = run(monkeypatch, configured())
     first = report.requests[0]
-    assert first.fixture_id == "capital" and first.score is None
-    assert first.fixture_id not in {spec.fixture_id for spec in pack_specs(configured())}
+    assert first.workload["case_id"] == "capital" and first.score is None
     correctness = next(check for check in report.checks if check.id == "correctness")
     assert first.id not in correctness.evidence_ids
     assert correctness.metrics["request_pack"]["cases"][0]["quiet"]["offered"] == 1
+
+
+def test_a_question_id_that_mimics_another_ones_request_id_is_not_judged_as_it(monkeypatch):
+    # Question IDs are free text: the scored request of "other" is "pack:other", which is also a valid question ID.
+    from giraffe.judging import judge_records
+    pack = {"version": 1, "cases": [
+        {"fixture_id": "pack:other", "messages": [{"role": "user", "content": "Say hi."}], "scorer": "none"},
+        {"fixture_id": "other", "messages": [{"role": "user", "content": QUESTION}], "scorer": "judge",
+         "expected": "Paris"}]}
+    config = configured(request_pack=pack, restart_first_case="pack:other",
+                        judging={"judges": [{"name": "judge", "url": "http://judge", "model": "j"}]})
+    record = RequestRecord(id="r", target="local", fixture_id=restart_first_spec(config).fixture_id,
+                           scenario=states.SETUP_PROBE_READINESS, check_ids=["access"], status="completed", valid=True,
+                           started_at="2026-12-27T00:00:00Z", output="hi", finish_reason="stop")
+    summary = asyncio.run(judge_records(config, [record], pack_specs(config)))
+    assert (summary["eligible_requests"], summary["judge_calls_total"], record.judgement) == (0, 0, None)
+
+
+def test_settings_of_a_check_that_is_not_selected_do_not_apply(monkeypatch):
+    settings = {"request_pack": {"version": 1, "cases": [PACK["cases"][1]]}, "restart_first_case": "other",
+                "max_output_tokens": 128, "test_options": {
+                    "correctness": {"request_timeout_seconds": 1, "max_output_tokens": 2}}}
+    server = Server(monkeypatch, 3)
+    _, observed, lines = run(monkeypatch, configured(checks=["access"], **settings))
+    assert server.wire[0]["max_tokens"] == 128 and len(observed["readiness_requests"]) == 1
+    assert lines[2].startswith("First attempt: answered. First visible answer after 3s")
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 422])
+@pytest.mark.parametrize("failure", ["timeout", "disconnect"])
+def test_a_rejection_whose_body_breaks_off_is_still_a_rejection(monkeypatch, status, failure):
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"{"
+            if failure == "timeout":
+                await asyncio.sleep(1000)
+            raise httpx.ReadError("gone")
+    server = Server(monkeypatch, lambda body: httpx.Response(status, stream=Body()))
+    _, observed, _ = run(monkeypatch, configured())
+    assert len(server.wire) == 1 and observed["restart"]["status"] == states.RESTART_BLOCKED
+
+
+def test_which_verdicts_the_first_request_reaches(monkeypatch):
+    checks = {"checks": ["access", "serving", "first_output"], "limits": {"first_output_ms": 100}, "samples": 5}
+
+    def verdicts(report):
+        return {check.id: check for check in report.checks}
+    with monkeypatch.context() as patch:
+        Server(patch, 4)
+        slow, _, _ = run(patch, configured(**checks))
+    result = verdicts(slow)
+    first = slow.requests[0].id
+    assert first in result["access"].evidence_ids and first in result["serving"].evidence_ids
+    # Judged on the later requests alone: a slow first request is reported, not failed.
+    assert result["first_output"].status == "pass" and result["first_output"].metrics["first_output_p95_ms"] < 100
+    with monkeypatch.context() as patch:
+        Server(patch, lambda body: stream({"reasoning_content": "Hmm"}, finish="length"))
+        capped, _, _ = run(patch, configured(**checks))
+    assert {name: verdicts(capped)[name].status for name in checks["checks"]} == {
+        "access": "pass", "serving": "inconclusive", "first_output": "pass"}
 
 
 def test_every_report_surface_carries_the_same_lines(monkeypatch, tmp_path):
@@ -351,4 +410,7 @@ value.first_request={title:'First request after restart',targets:{local:['Questi
 const html=detail(value);
 assert.match(html,/<strong>First request after restart<\/strong>/);
 assert.match(html,/<p>Question: &lt;b&gt;<\/p><p>Retry: answered\.<\/p>/);
+// The request itself opens as the question that was sent, even when another question's ID looks like its own.
+value.manifest={config:{request_pack:{cases:[{fixture_id:'restart:other',messages:[{role:'user',content:'Wrong'}]},{fixture_id:'other',messages:[{role:'user',content:'Say ok.'}]}]}}};
+assert.equal(requestQuestion({id:'r',fixture_id:'restart:other',workload:{case_id:'other'}},value),'Say ok.');
 """)

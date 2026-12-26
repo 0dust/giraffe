@@ -26,7 +26,7 @@ from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
-from giraffe.request_pack import active_pack, pack_summary, pack_settings, sends_restart_first_case
+from giraffe.request_pack import active_pack, pack_summary, pack_settings, restart_first_spec, sends_restart_first_case
 from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, prefix_admitted, prefix_history_input_chars, prefix_trial_input_chars
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
@@ -1265,9 +1265,10 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                           f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
     first_case = config.restart_first_case if sends_restart_first_case(config) else None
     if first_case is not None:
-        limit = next(row for row in pack_settings(config)["execution"]["case_output_limits"]
-                     if row["fixture_id"] == first_case)
-        warn_output_space("First request after restart", limit["value"], config.context_limit, limit["source"])
+        index, case = next((index, case) for index, case in enumerate(config.request_pack.cases)
+                           if case.fixture_id == first_case)
+        warn_output_space("First request after restart", restart_first_spec(config).max_tokens, config.context_limit,
+                          "max_output_tokens" if case.max_tokens is None else f"request_pack.cases.{index}.max_tokens")
     if initial_batch:
         add("initial", initial_batch.count,
             "One generated request checks the connection. Time to first text uses this same request.",

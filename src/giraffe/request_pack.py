@@ -99,14 +99,15 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
 def restart_first_spec(config: RunConfig) -> RequestSpec | None:
     """The saved question chosen as the first request after a restart, or None for the built-in readiness request.
 
-    It is sent exactly as the question is sent in a test, but it measures the restart: it has no answer check, and
-    its fixture ID lacks the ``pack:`` prefix that scoring and judging select on.
+    It is sent exactly as the question is sent in a test, but it measures the restart: it has no answer check.
+    Scoring, judging and baseline checks find a question's requests by their ``pack:<ID>`` fixture ID, and a
+    question ID may itself start with ``pack:``, so this request has a prefix of its own.
     """
     if config.restart_first_case is None:
         return None
     case = next(case for case in config.request_pack.cases if case.fixture_id == config.restart_first_case)
     return _case_specs(config, [case])[0].model_copy(update={
-        "fixture_id": case.fixture_id, "scorer": "none", "expected": None, "expected_provided": False,
+        "fixture_id": f"restart:{case.fixture_id}", "scorer": "none", "expected": None, "expected_provided": False,
         "rubric": None, "schema_": None, "must_not_contain": None})
 
 
@@ -115,8 +116,9 @@ def sends_restart_first_case(config: RunConfig) -> bool:
 
 
 def _case_specs(config: RunConfig, cases: list[RequestPackCase]) -> list[RequestSpec]:
-    consumer = "load" if "load" in config.checks else "correctness"
-    effective = config.effective_check(consumer)
+    # Settings saved for a check that is not selected do not apply; without either check, the run's defaults do.
+    consumer = next((check for check in ("load", "correctness") if check in config.checks), None)
+    effective = config.effective_check(consumer) if consumer else {}
     cap = effective.get("max_output_tokens", config.max_output_tokens)
     check_options = config.test_options.get(consumer)
     timeout_check = (consumer if consumer != "load" and check_options

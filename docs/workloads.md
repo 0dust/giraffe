@@ -652,14 +652,19 @@ giraffe cold-start --config giraffe.yaml --restart local --first-case refund-pol
 ```
 
 Giraffe then sends that question first, with its own messages, tools, options and
-output cap. No built-in inference, warm-up or capability probe precedes it; health
-polls and metrics reads are GET requests. The report's **First request after restart**
-section names the question and gives its time to first visible answer and completion
-time, separately from the time from restart to ready.
+output cap. Its other settings come from the selected Load test or Answer correctness
+check, or from the run's defaults when neither is selected. No built-in inference,
+warm-up or capability probe precedes it; health polls and metrics reads are GET
+requests. The report's **First request after restart** section names the question and
+gives its time to first visible answer and completion time, separately from the time
+from restart to ready.
 
-- The request is not scored. The question still runs normally in the checks that use
-  your questions. Like the built-in question, a successful attempt counts for the
-  Endpoint response, Response validity and First answer checks you selected.
+- The request is not scored, and an AI judge never sees it. The question still runs
+  normally in the checks that use your questions.
+- As with the built-in question, the attempt that made the server ready counts toward
+  Endpoint response and Response validity when they are selected. **First answer does
+  not judge it:** that verdict and its p95 come from the later, warm requests, so a slow
+  first request does not fail your first-answer limit. Read its time in this section.
 - If the first attempt times out, loses its connection, or gets HTTP 429 or 5xx, the
   report keeps that outcome and Giraffe sends the question once more, shown as
   **Retry**, while readiness time remains. Other failures are not sent again. A retry
@@ -667,8 +672,9 @@ time, separately from the time from restart to ready.
 - Readiness time limits both attempts. With the default limits (`readiness_timeout_seconds`
   180, `request_timeout_seconds` 300) a load that outlasts readiness leaves no time for a
   retry. Raise `readiness_timeout_seconds` above the slowest load you expect.
-- A reply that spends its whole output cap on reasoning proves the server is ready, but
-  leaves the checks above inconclusive, as it would in any run.
+- A reply that spends its whole output cap on reasoning proves the server is ready. It
+  makes Response validity inconclusive, as it would in any run. Endpoint response can
+  still pass on the later requests.
 - The report says whether the model was loaded only when `deployment.discovery: ollama`
   let Giraffe read that just before the first attempt. Otherwise it is reported as
   unknown; a restart or a slow first answer does not establish it.

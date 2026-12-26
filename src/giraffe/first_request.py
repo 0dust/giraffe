@@ -20,11 +20,15 @@ def server_answered(record: RequestRecord | None) -> bool:
 
 
 def may_retry(record: RequestRecord | None) -> bool:
-    """Only a sent request that failed as a starting server's would: a timeout, lost connection, 429 or 5xx."""
+    """Only a sent request that failed as a starting server's would: a timeout, lost connection, 429 or 5xx.
+
+    A received error status decides alone: a rejection stays one even if reading its body then times out.
+    """
     if record is None or not record.sent or record.not_dispatched:
         return False
-    return (record.status == "timeout" or record.error_code == rc.REQUEST_FAILED or record.http_status == 429
-            or record.http_status is not None and record.http_status >= 500)
+    if record.http_status is not None and record.http_status != 200:
+        return record.http_status == 429 or record.http_status >= 500
+    return record.status == "timeout" or record.error_code == rc.REQUEST_FAILED
 
 
 def first_request_lines(report: RunReport) -> dict[str, list[str]]:

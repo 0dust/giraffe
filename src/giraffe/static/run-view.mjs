@@ -1371,7 +1371,8 @@ function renderRequestCounts(report,detail=null) {
 function requestWithEvidence(record) {return viewState.findingEvidence.id===source.detail?.id?viewState.findingEvidence.records.get(record.id)||record:record;}
 function requestQuestion(record,report) {
   const value=requestWithEvidence(record),config=reportConfig(report);
-  const question=config.request_pack?.cases?.find(item=>value.fixture_id===`pack:${item.fixture_id}`||value.fixture_id===item.fixture_id);
+  const caseID=value.workload?.case_id;
+  const question=config.request_pack?.cases?.find(item=>caseID!=null?item.fixture_id===caseID:value.fixture_id===`pack:${item.fixture_id}`||value.fixture_id===item.fixture_id);
   const messages=value.evaluation?.messages || value.messages || question?.messages || [];
   const content=[...messages].reverse().find(message=>message.role==='user')?.content;
   const text=(typeof content==='string'?content:Array.isArray(content)?content.filter(part=>part.type==='text').map(part=>part.text).join(' '):value.prompt || '').replace(/\s+/g,' ').trim();
