@@ -1,5 +1,6 @@
 """Exact token comparison between two runs at temperature 0."""
 
+import functools
 import itertools
 import json
 from typing import get_args
@@ -115,8 +116,8 @@ def test_matching_tokens_with_other_evidence_that_disagrees():
     assert (row["status"], row["reason"]) == ("unknown", "token_counts_differ")
     row = compare([reply("before", *STORY)], [reply("after", *STORY, finish_reason="length")])
     assert (row["status"], row["reason"], row["first_difference"]) == ("different", "finish_reason_differs", None)
-    # Counts prove these lists complete, but a server that strips spaces reports " 1" and "1" alike.
-    row = compare([reply("before", "1", text=" 1", completion_tokens=1)], [reply("after", "1", completion_tokens=1)])
+    # Servers strip spaces from the reply or keep them.
+    row = compare([reply("before", " 1", text=" 1")], [reply("after", " 1", text="1")])
     assert (row["status"], row["reason"]) == ("unknown", "text_differs")
 
 
@@ -132,6 +133,11 @@ def test_ids_decide_over_equal_bytes_and_bytes_over_equal_ids():
 
 def ends(name, *stop, text="4", **changes):
     return reply(name, text, *stop, text=text, **{"completion_tokens": 2, **changes})
+
+
+def calls(*arguments):
+    return {"finish_reason": "tool_calls", "tool_calls": [
+        {"id": "x", "type": "function", "function": {"name": "city", "arguments": value}} for value in arguments]}
 
 
 OK_IDS = [1, 2]
@@ -159,6 +165,8 @@ def test_the_stop_token_never_decides_the_result(first, second, keep):
     (ends("a"), reply("b", "4", "2", "<eos>", text="42"), 2),
     (ends("a"), reply("b", "4", "2", text="42", completion_tokens=3), 2),
     (ends("a", "<eos>"), reply("b", "4", "2", finish_reason="length"), 2),
+    # A plain answer has at least one token of its own.
+    (reply("a", reported=[{"id": 4}], text="4"), reply("b", reported=[{"id": 5}], text="5"), 1),
     # A reply that was cut off has no stop token.
     (reply("a", reported=[{"id": 1}, {"id": 2}], text="4", finish_reason="length"),
      reply("b", reported=[{"id": 1}, {"id": 3}], text="4", finish_reason="length"), 2),
@@ -190,6 +198,13 @@ def test_a_stop_token_id_from_only_one_run_is_unknown():
     with_id = reply("before", reported=[*entries("OK"), *entries("<eos>", ids=[2])], text="OK")
     row = compare([with_id], [reply("after", "OK", "<eos>", text="OK")])
     assert (row["status"], row["reason"]) == ("unknown", "token_identity_missing")
+
+
+def test_a_saved_reply_without_a_token_count_is_unknown():
+    before, after = reply("before", *STORY), reply("after", *STORY)
+    after.completion_tokens = None
+    row = compare([before], [after])
+    assert (row["status"], row["reason"], row["sides"]) == ("unknown", "token_count_missing", ["current"])
 
 
 def test_token_evidence_does_not_keep_the_reply():
@@ -237,62 +252,103 @@ def test_token_id_field_decides_over_equal_bytes():
     assert compare([numbered("before", 42)], [numbered("after", 42)])["status"] == "identical"
 
 
-STOPS = (b"<|end|>", b"<|eot|>")
+STOP_TEXTS = ("<|end|>", "<|eot|>")
+STOPS = tuple(stop.encode() for stop in STOP_TEXTS)
 
 
-def simulated_replies():
-    """Every (true tokens, whether the stop token was listed, reply) that these server habits produce."""
-    stops = [*((stop,) for stop in STOPS), ()]
-    thoughts = [(), ("<think>", "two", "</think>"), ("<think>", "4", "</think>")]
-    answers = [(" 4",), (" 4", " 2"), ("think",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B")]
-    calls = [(), ("<call>", "weather", "(Rome)"), ("<call>", "weather", "(Oslo)")]
-    numbers = {}
+THOUGHTS = [(), ("<think>", "two", "</think>"), ("<think>", "4", "</think>")]
+ANSWERS = [(" 4",), (" 4", " 2"), ("think",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B"), ()]
+CALLS = [(), ("<call>", "weather", "(Rome)"), ("<call>", "weather", "(Oslo)")]
+# How servers report the same tokens. Everything that the token check reads from one reply varies here, except what
+# other tests cover: earlier usage events, content that the record does not keep, and requests without evidence.
+REPORTING = {
+    "evidence": ["ids and bytes", "bytes", "ids", "stop without id", "only stop has id", "stop without bytes"],
+    "stop": ["listed", "listed without text", "counted only", "neither"],
+    "thought_shown": ["separate", "separate, only spaces", "inside the answer", "no"],
+    "thought_listed": [True, False], "markers_listed": [True, False],
+    "thought_counted": [True, False], "thought_tokens_reported": [True, False],
+    "call_listed": ["all", "name only", "no"],
+    "merged_character": [False, True], "answer_stripped": [False, True],
+}
 
+
+def reported_reply(thought, answer, call, stop, habit):
     def raw(pieces):
         return [piece if isinstance(piece, bytes) else piece.encode() for piece in pieces]
 
-    for thought, answer, call, stop in itertools.product(thoughts, answers, calls, stops):
-        truth = tuple(raw(thought + answer + call + stop))
-        for *habits, ids, stop_as in itertools.product(*[[True, False]] * 8, ["all", "none", "reply", "stop"],
-                                                       ["text", "empty", "unlisted", "uncounted"]):
-            show_thought, list_thought, list_markers, list_call, merge, strip, count_thought, report_thought = habits
-            list_stop = stop_as in {"text", "empty"}
-            # A habit that changes nothing here would only repeat a reply.
-            if (not thought and not all((show_thought, list_thought, list_markers, count_thought, report_thought))
-                    or not call and not list_call or not stop and stop_as != "text" or merge and b"\xf0\x9f" not in answer
-                    or ids in {"reply", "stop"} and not (stop and list_stop)):
-                continue
-            # A missing part of a character would look like the stop token. No known server does both.
-            if merge and stop_as == "uncounted":
-                continue
-            # Nothing in such a reply shows that reasoning took place.
-            if thought and not (show_thought or count_thought or report_thought):
-                continue
-            listed = [piece for piece in raw(thought) if (list_markers if piece[:1] == b"<" else list_thought)]
-            listed += [b"\xf0\x9f\x98\x80", b"A" if "A" in answer else b"B"] if merge else raw(answer)
-            listed += raw(call) * list_call
-            with_id = [ids in {"all", "reply"}] * len(listed) + [ids in {"all", "stop"}] * len(stop) * list_stop
-            listed += [piece if stop_as == "text" else b"" for piece in raw(stop)] * list_stop
-            names = [*listed[:len(listed) - len(stop) * list_stop], *raw(stop) * list_stop]
-            text = b"".join(raw(answer)).decode()
-            record = reply("x", reasoning="".join(thought[1:-1]) if show_thought else "", text=text.strip() if strip else text,
-                           reported=[{"bytes": list(piece), **({"id": numbers.setdefault(name, len(numbers))} if named else {})}
-                                     for piece, name, named in zip(listed, names, with_id, strict=True)],
-                           completion_tokens=len(truth) - (0 if count_thought else len(thought)) - (stop_as == "uncounted"),
-                           reasoning_tokens=len(thought) if report_thought else None,
-                           finish_reason="tool_calls" if call else "stop" if stop else "length",
-                           tool_calls=[{"id": "x", "type": "function", "function": {
-                               "name": "weather", "arguments": call[2]}}] if call else [])
-            yield truth, bool(stop) and list_stop, record
+    listed = [(name, name) for name in raw(thought)
+              if habit["markers_listed" if name.startswith(b"<") else "thought_listed"]]
+    pieces = [b"\xf0\x9f\x98\x80", *raw(answer[2:])] if habit["merged_character"] else raw(answer)
+    listed += [(name, name) for name in pieces]
+    listed += [(name, name) for name in raw(call[:{"all": 3, "name only": 2, "no": 0}[habit["call_listed"]]])]
+    reported = [{"id": name, "bytes": list(piece)} for name, piece in listed]
+    if stop and habit["stop"].startswith("listed"):
+        reported.append({"id": stop[0].encode(), "bytes": list(stop[0].encode()) if habit["stop"] == "listed" else []})
+        last = reported[-1:]
+    else:
+        last = []
+    for entry in reported:
+        is_stop = any(entry is item for item in last)
+        if habit["evidence"] in {"bytes", "stop without id" if is_stop else "only stop has id"}:
+            del entry["id"]
+        if habit["evidence"] in {"ids", "stop without bytes" if is_stop else ""}:
+            del entry["bytes"]
+        if "id" in entry:
+            entry["id"] = int.from_bytes(entry["id"], "big")
+    text, inner = b"".join(raw(answer)).decode(), "".join(thought[1:-1])
+    text = text.strip() if habit["answer_stripped"] else text
+    if thought and habit["thought_shown"] == "inside the answer":
+        text = "".join(thought) + text
+    shown = {"separate": inner, "separate, only spaces": "\n\n"}.get(habit["thought_shown"], "") if thought else ""
+    truth = tuple(raw(thought + answer + call + stop))
+    return truth, bool(last), reply(
+        "x", reasoning=shown, text=text, reported=reported,
+        completion_tokens=len(truth) - (not habit["thought_counted"]) * len(thought) - (habit["stop"] == "neither") * len(stop),
+        reasoning_tokens=len(thought) if habit["thought_tokens_reported"] else None,
+        finish_reason="tool_calls" if call else "stop" if stop else "length",
+        tool_calls=[{"id": "x", "type": "function", "function": {"name": "weather", "arguments": call[2]}}] if call else [])
+
+
+@functools.cache
+def simulated_evidence():
+    """The true tokens of every simulated reply, and one reply for each usable evidence they lead to."""
+    truths, usable = set(), {}
+    for truth, stop_listed, record in simulated_replies():
+        truths.add(truth)
+        if record.answer_tokens.reason is None:
+            evidence = record.answer_tokens.model_dump_json(), record.finish_reason, record.completion_tokens
+            usable.setdefault((truth, stop_listed, evidence), record)
+    return truths, usable
+
+
+def simulated_replies():
+    """Every (true tokens, whether the stop token was listed, reply) that these ways of reporting produce."""
+    for thought, answer, call, stop in itertools.product(THOUGHTS, ANSWERS, CALLS, [*((stop,) for stop in STOP_TEXTS), ()]):
+        if not (answer or call or thought and not stop):
+            continue  # Such a reply does not complete.
+        if call and answer not in {ANSWERS[0], ()}:
+            continue  # Other answers before a call add time and no new case.
+        # A habit that changes nothing in this reply keeps its first value.
+        applies = {"stop": stop, "call_listed": call, "merged_character": len(answer) == 3,
+                   "answer_stripped": answer and str(answer[0]).startswith(" ")}
+        varied = {key: values if applies.get(key, thought if key.startswith(("thought", "markers")) else True) else values[:1]
+                  for key, values in REPORTING.items()}
+        if not thought:
+            varied["thought_tokens_reported"] = [False]
+        for values in itertools.product(*varied.values()):
+            habit = dict(zip(varied, values, strict=True))
+            if habit["merged_character"] and habit["stop"] == "neither":
+                continue  # A missing part of a character would look like the stop token. No known server does both.
+            if thought and habit["thought_shown"] == "no" and not (
+                    habit["thought_counted"] or habit["thought_tokens_reported"]):
+                continue  # Nothing in such a reply shows that reasoning took place.
+            yield reported_reply(thought, answer, call, stop, habit)
 
 
 def test_every_definite_result_matches_the_true_tokens():
     """Unknown is always allowed. Identical and a position are not, unless they are true."""
-    definite = {}
-    for truth, stop_listed, record in simulated_replies():
-        if record.answer_tokens.reason is None:
-            evidence = record.answer_tokens.model_dump_json(), record.finish_reason, record.completion_tokens
-            definite.setdefault((truth, stop_listed, evidence), (record, _without_response(record)))
+    truths, usable = simulated_evidence()
+    definite = {key: (record, _without_response(record)) for key, record in usable.items()}
     results = set()
     pairs = itertools.combinations_with_replacement(definite.items(), 2)
     for ((first, first_stop, _), before), ((second, second_stop, _), after) in pairs:
@@ -315,15 +371,15 @@ def test_every_definite_result_matches_the_true_tokens():
                 assert first[position:position + 1] != second[position:position + 1], (first, second)
     assert results == {"identical", "different", "unknown"}
     # The rule must still accept complete lists, or this test would prove nothing.
-    truths = {truth for truth, _, _ in simulated_replies()}
-    assert {truth for truth, _, _ in definite} == truths
+    never = truths - {truth for truth, _, _ in definite}
+    # Nothing can show the end of reasoning when a call follows it directly.
+    assert all(truth[2:4] == (b"</think>", b"<call>") for truth in never)
 
 
 def test_no_result_depends_on_the_order_of_replies_or_runs():
     usable = {}
-    for truth, _, record in simulated_replies():
-        if record.answer_tokens.reason is None and b"two" not in truth and b"(Oslo)" not in truth:
-            evidence = record.answer_tokens.model_dump_json(), record.completion_tokens, record.finish_reason
+    for (truth, _, evidence), record in simulated_evidence()[1].items():
+        if b"two" not in truth and b"(Oslo)" not in truth:
             usable.setdefault(truth, {}).setdefault(evidence, record)
     others = [next(iter(records.values())) for records in usable.values()]
     for records in usable.values():
@@ -352,11 +408,16 @@ def test_text_beside_a_tool_call_does_not_prove_the_call(finish, count):
 
 
 def test_tool_call_covered_by_the_token_list():
-    covered = {"reported": entries("Checking", "<call>", "weather"), "completion_tokens": 3}
-    before = tool_reply("before", "Rome", **covered)
-    assert compare([before], [tool_reply("after", "Rome", **covered)])["status"] == "identical"
-    row = compare([before], [tool_reply("after", "Oslo", **covered)])
-    assert (row["status"], row["reason"]) == ("unknown", "text_differs")
+    def covered(name, city, listed_city):
+        # The server writes the arguments with other spaces than the model did.
+        reported = entries("Checking", "<call>", "weather", '{"city":', f'"{listed_city}"', "}", "</call>")
+        return tool_reply(name, city, reported=reported, completion_tokens=len(reported))
+
+    before = covered("before", "Rome", "Rome")
+    assert compare([before], [covered("after", "Rome", "Rome")])["status"] == "identical"
+    row = compare([before], [covered("after", "Oslo", "Oslo")])
+    assert (row["status"], row["first_difference"]) == ("different", 5)
+    assert covered("wrong", "Oslo", "Rome").answer_tokens.reason == "token_data_incomplete"
 
 
 def numbered(name, ids, *, key="token_id", exact_bytes=True):
@@ -420,7 +481,28 @@ def test_conflicting_ids_and_partial_bytes_are_unknown():
     ({"pieces": ("two", "</think>", "4"), "text": "4", "completion_tokens": 4}, False),
     # The server counts more reasoning than the whole reply. IDs alone cannot show what the list leaves out.
     ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "reasoning": "two", "text": "4", "reasoning_tokens": 3}, False),
-    ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "reasoning": "two", "text": "4", "reasoning_tokens": 1}, True),
+    ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "reasoning": "two", "text": "4", "reasoning_tokens": 1}, False),
+    # IDs alone are enough for a plain answer only.
+    ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "text": "4 2"}, True),
+    ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "reasoning": "two", "text": "4"}, False),
+    ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "reasoning": "\n\n", "text": "4"}, False),
+    ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "text": "<think>two</think>4"}, False),
+    # Reasoning that is only spaces is still reasoning, and its marker has to be listed.
+    ({"pieces": ("4", "<eos>"), "reasoning": "\n\n", "text": "4"}, False),
+    ({"pieces": ("\n\n", "4", "<eos>"), "reasoning": "\n\n", "text": "4"}, False),
+    ({"pieces": ("<think>", "\n\n", "</think>", "\n\n", "4", "<eos>"), "reasoning": "\n\n", "text": "4"}, True),
+    # A reply that was cut off while reasoning has no marker yet.
+    ({"pieces": ("<think>", "two"), "reasoning": "two", "text": "", "finish_reason": "length"}, True),
+    ({"pieces": ("<think>", "two"), "reasoning": "two", "text": "", "finish_reason": "stop"}, False),
+    # The server counts every token as reasoning, but the reply also has an answer.
+    ({"pieces": ("<think>", "two", "</think>", "4"), "reasoning": "two", "text": "4", "reasoning_tokens": 4}, False),
+    # Each call has to be listed, with its arguments.
+    ({"pieces": ("Hi", "<call>", "city", "(Rome)"), "text": "Hi", **calls("(Rome)")}, True),
+    ({"pieces": ("Hi", "<call>", "city", "(Rome)"), "text": "Hi", **calls("(Rome)", "(Rome)")}, False),
+    ({"pieces": ("Hi", "<call>", "city"), "text": "Hi", **calls("")}, False),
+    ({"pieces": ("<think>", "two", "<call>", "city", "(Rome)"), "reasoning": "two", "text": "",
+      **calls("(Rome)"), "finish_reason": "length"}, False),
+    ({"pieces": (), "reported": [{"id": 1}, {"id": 2}], "text": "Hi", **calls("(Rome)")}, False),
     # The server says it made a call, but the reply holds none.
     ({"pieces": STORY, "finish_reason": "tool_calls"}, False),
     # One listed token cannot be both the reasoning and the answer.

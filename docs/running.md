@@ -613,6 +613,16 @@ leaves out the markers around it, lists a character made of several tokens (such
 as some emoji) as one entry, or does not list the tokens of a tool call. Ollama
 does the second and third, so its reasoning replies are unknown.
 
+The list also has to cover everything the reply shows:
+
+| Token data | What shows that it covers the reply |
+|---|---|
+| Bytes, with or without IDs (vLLM, SGLang, Ollama, llama.cpp) | The bytes hold the reasoning, the marker that ends it, the answer, and the name and arguments of each tool call. |
+| IDs only (mlx-lm) | Nothing shows which text an ID stands for, so only a plain answer can be compared. Replies with reasoning or a tool call are unknown. |
+
+A reply whose reasoning is followed directly by a tool call is also unknown. Giraffe
+cannot notice a token that the server neither shows, counts nor lists.
+
 Servers also report the stop token in different ways, so it never decides the
 result on its own. When two replies differ only in a last token that may be the
 stop token, the result is unknown. This mostly happens when the runs use different

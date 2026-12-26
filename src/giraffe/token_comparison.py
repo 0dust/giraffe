@@ -2,8 +2,13 @@
 
 When a result is definite:
 
-1. Every reply in both runs has complete evidence. The server listed every token it counted, and the list
-   holds the whole reply. Only a stop token may be missing from the list.
+1. Every reply in both runs has complete evidence. The list is as long as the server's own token count. Only a
+   stop token may be missing, when the listed text is exactly the reply. The list also has to hold the whole reply:
+   - Tokens with bytes, with or without IDs: the bytes hold everything the reply shows, in order. That is the
+     reasoning, a marker that ends it, the answer, and the name and arguments of each call.
+   - Tokens with IDs only: nothing shows which text an ID stands for, so only the count speaks for the list.
+     That is enough for a plain answer, but never for a reply with reasoning or a tool call.
+   Tokens that a server neither shows, counts nor lists cannot be noticed.
 2. All replies in one run agree on their tokens, text, token count and finish reason.
 3. Servers report the stop token in different ways, so it never decides a result. When the last listed token may be
    the stop token, the reply has two readings: with that token and without it. The runs are different only
@@ -90,23 +95,28 @@ def _reply_text(record: RequestRecord) -> bytes:
 
 
 def _shows_reply(record: RequestRecord, pieces: list[bytes]) -> bool:
-    """Whether the listed text holds the reasoning, the marker that ends it, the answer and the called functions."""
+    """Whether the listed text holds all the reply shows: reasoning, the marker that ends it, answer and calls."""
     # A marker's text may be empty. A byte that no text contains keeps its place in the list.
     joined = b"".join(piece or b"\xff" for piece in pieces)
-    # Servers strip spaces from the reply, and list markers and call syntax that it does not hold.
-    reasoning, answer = record.reasoning.strip().encode(), record.output.strip().encode()
-    start = joined.find(reasoning)
-    end = start + len(reasoning)
-    position = joined.find(answer, end)
-    if start < 0 or position < 0 or (reasoning and answer and not joined[end:position].strip()):
+    start = joined.find(record.reasoning.encode())
+    end = start + len(record.reasoning.encode())
+    position = joined.find(record.output.encode(), end)
+    if start < 0 or position < 0:
         return False
-    position += len(answer)
-    for call in record.tool_calls:
-        name = call["function"]["name"].encode()
-        position = joined.find(name, position)
-        if position < 0:
+    if record.reasoning:
+        if not record.output.strip():
+            # Call syntax looks like a marker, so only reasoning that was cut off needs none.
+            return record.finish_reason == "length" and not record.tool_calls
+        if not joined[end:position].strip():
             return False
-        position += len(name)
+    # Servers change the spaces in arguments.
+    rest = b"".join(joined[position + len(record.output.encode()):].split())
+    for call in record.tool_calls:
+        for part in (call["function"]["name"], call["function"].get("arguments") or ""):
+            text = b"".join(part.encode().split())
+            if not text or text not in rest:
+                return False
+            rest = rest.partition(text)[2]
     return True
 
 
@@ -165,11 +175,15 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     # An entry without text may be the stop token itself, and then something else is missing.
     only_stop_unlisted = (unlisted == 1 and record.finish_reason == "stop"
                           and all(pieces) and b"".join(pieces) == record.output.encode())
-    if not (unlisted == 0 or only_stop_unlisted) or (None not in pieces and not _shows_reply(record, pieces)):
+    ids_only = None in pieces
+    covered = (not (record.reasoning or inline_reasoning or record.tool_calls) if ids_only
+               else _shows_reply(record, pieces))
+    if not (unlisted == 0 or only_stop_unlisted) or not covered:
         return unusable("token_data_incomplete")
 
-    # The last token is certainly not the stop token when the reply was cut off or needs that token's text.
-    may_end_with_stop = record.finish_reason != "length" and (None in pieces or _shows_reply(record, pieces[:-1]))
+    # The last token is certainly not the stop token when the reply was cut off or needs that token.
+    may_end_with_stop = record.finish_reason != "length" and (
+        len(pieces) > 1 if ids_only else _shows_reply(record, pieces[:-1]))
 
     def digest(tokens: list[str]) -> str:
         return hashlib.sha256("\n".join(tokens).encode()).hexdigest()
@@ -194,6 +208,8 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
     for reason in REASONS:
         if sides := [side for side in SIDES if any(reply.answer_tokens.reason == reason for reply in replies[side])]:
             return result(UNKNOWN, reason, sides)
+    if sides := [side for side in SIDES if any(reply.completion_tokens is None for reply in replies[side])]:
+        return result(UNKNOWN, "token_count_missing", sides)
     if len({reply.answer_tokens.identity for side in SIDES for reply in replies[side]}) > 1:
         return result(UNKNOWN, "identity_differs")
     if sides := [side for side in SIDES if len({
