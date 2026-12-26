@@ -6,10 +6,14 @@ import pytest
 from pydantic import ValidationError
 
 from giraffe.cli import main
+from giraffe.fixtures import score_response
 from giraffe.models import RunConfig, RunReport
+from giraffe.question_identity import GRADING_VERSIONS, finalize_question_version
 from giraffe.reporting import (
     _settings_reasons, compare_baseline, write_report,
 )
+from giraffe.scoring_facts import response_constraint_digest
+from tests.test_answer_changes import question_spec
 from tests.test_reporting import baseline_check, make_report
 from tests.test_web import browser, finished
 
@@ -130,6 +134,16 @@ async def test_web_saved_baseline_comparison_persists_completed_run(version, tmp
     previous = tmp_path / "previous"
     write_report(baseline, previous)
     current = make_report()
+    current.manifest["grading_versions"] = dict(GRADING_VERSIONS)
+    current.observations["targets"] = {
+        "local": {"conditions": [{"condition": {"id": "warm", "parameters": {"concurrency": 1}}}]},
+    }
+    spec = question_spec("What is 6 × 7?", "42", scenario="warm")
+    for cycle, record in enumerate(current.requests):
+        record.condition_id = "warm"
+        record.answer_occurrence = cycle
+        record.response_constraints_sha256 = response_constraint_digest({})
+        current.requests[cycle] = finalize_question_version(score_response(spec, record))
     calls = []
 
     async def run(configuration, **kwargs):
@@ -157,7 +171,25 @@ async def test_web_saved_baseline_comparison_persists_completed_run(version, tmp
             assert_ineligible(persisted, VERSION_REASON)
         else:
             assert baseline_check(persisted).status == "pass"
-        assert detail["report"]["baseline"] == persisted.baseline
+        wire_baseline = detail["report"]["baseline"]
+        wire_target, = wire_baseline["targets"]
+        saved_target, = persisted.baseline["targets"]
+        wire_changes = wire_target["answer_changes"]
+        saved_changes = saved_target["answer_changes"]
+        assert wire_baseline == {**persisted.baseline, "targets": [{**saved_target, "answer_changes": wire_changes}]}
+        for field in ("counts", "scorable", "coverage", "unmatched", "changes"):
+            assert wire_changes[field] == saved_changes[field]
+        assert saved_changes["coverage"] == {"baseline": "known", "current": "known"}
+        assert saved_changes["scorable"] == {"baseline": 8, "current": 8}
+        reasons = saved_changes["unmatched"]["reasons"]
+        assert reasons["missing_identity"] == {"baseline": 8, "current": 0}
+        assert reasons["only_in_one_run"] == {"baseline": 0, "current": 8}
+        rerun = "Rerun the baseline target with this Giraffe version to record question and grading identity."
+        assert wire_changes["coverage_rerun"] == rerun
+        assert detail["report"]["comparison_summary"]["answer_changes"]["coverage_rerun"] == rerun
+        assert not any(saved_changes["counts"].values())
+        assert not any(wire_changes["changes"].values())
+        assert wire_changes["no_comparable_grades"] is True
         assert (await client.get(f"/api/runs/{identifier}/report.json")).status_code == 200
         row = next(item for item in (await client.get("/api/runs")).json()["runs"]
                    if item["id"] == identifier)

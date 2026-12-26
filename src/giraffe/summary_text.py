@@ -17,7 +17,7 @@ from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
 from .models import CHECK_NAMES
-from .reporting import PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
+from .reporting import PREFILL_RATE_EXCLUSION_LABELS
 
 if TYPE_CHECKING:  # annotations only
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
@@ -540,6 +540,56 @@ def comparison_verdict_label(status: str) -> str:
     return {"pass": "No material regression", "fail": "Regression detected"}.get(status, "Inconclusive")
 
 
+ANSWER_CHANGE_LIST_LIMIT = 10
+ANSWER_CHANGE_LABELS = {"correct_to_incorrect": "correct → incorrect", "incorrect_to_correct": "incorrect → correct"}
+
+
+def answer_change_counts(changes: dict) -> str:
+    """One line of per-question counts, worded the same in the terminal, CI and the run view."""
+    counts = changes["counts"]
+    headline = ("No comparable grades" if changes["no_comparable_grades"] else
+                f"Answer changes · {counts['correct_to_incorrect']} correct → incorrect, "
+                f"{counts['incorrect_to_correct']} incorrect → correct, {changes['unchanged_grades']} unchanged")
+    return f"{headline} · {changes['coverage_text']}"
+
+
+def answer_change_lines(targets: list[dict], multi: bool) -> list[SectionLine]:
+    """Render explicit comparison details with up to ten examples per target and direction."""
+    from .terminal_summary import visible_text
+
+    lines: list[SectionLine] = []
+    for target in targets:
+        baseline_only = target["baseline_only"]
+        name = target["target"]
+        changes = target["answer_changes"]
+        label = visible_text(name) if multi or baseline_only else ""
+        lines.append((0, titled(label, "Baseline only" if baseline_only else "", answer_change_counts(changes))))
+        lines.extend((1, text) for text in (changes["candidate_text"], changes["coverage_rerun"],
+                                            changes["context_note"]) if text)
+        lines.extend((1, item["text"]) for item in changes["unmatched_reasons"])
+        for category, label in ANSWER_CHANGE_LABELS.items():
+            items = changes["changes"][category]
+            for item in items[:ANSWER_CHANGE_LIST_LIMIT]:
+                phase = item.get("phase_label")
+                if not phase:
+                    try:
+                        phase = condition_display_name(item["scenario"])
+                    except ValueError:
+                        phase = item["scenario"]
+                check = CHECK_NAMES.get(item["check"], item["check"])
+                scope = " · ".join(dict.fromkeys(filter(None, (check, phase))))
+                repeats = f" · repeated ×{item['repeats']}" if item["repeats"] > 1 else ""
+                representative = " · representative requests" if item.get("representative") else ""
+                baseline_id = item["baseline"]["request_id"]
+                baseline = f"baseline {baseline_id}" if baseline_id is not None else "baseline request unavailable"
+                lines.append((1, visible_text(f"{label} · {item['fixture_id']} ({scope}{repeats}{representative}) "
+                                              f"{baseline} → "
+                                              f"current {item['current']['request_id']}")))
+            if (more := len(items) - ANSWER_CHANGE_LIST_LIMIT) > 0:
+                lines.append((1, f"{more} more in the --output-format json result."))
+    return lines
+
+
 def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> list[SectionLine]:
     """Render the public Prefill rate comparison rows shared by run and compare."""
     lines: list[SectionLine] = [(0, titled("Matched prompt processing rates", target or ""))]
@@ -573,8 +623,14 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                          f"({row['change']}); {row['verdict']}"))
     if comparison["omitted_rows"]:
         lines.append((0, f"{comparison['omitted_rows']} more comparisons in the full report."))
+    if changes := comparison.get("answer_changes"):
+        lines.append((0, changes["text"]))
+        lines.extend((1, changes[key]) for key in ("candidate_text", "coverage_rerun") if changes[key])
+        path = summary.html_path or summary.json_path
+        where = str(path.resolve()) if path else "the saved report"
+        lines.append((1, f"Answer change details: {where}"))
     for target in data["targets"]:
-        if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
+        if rates := target.get("prefill_rates"):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
         diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
         if not (diff or placement or host_memory):

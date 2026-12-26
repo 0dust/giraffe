@@ -36,6 +36,7 @@ from .caps import (
 )
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
+from .scoring_facts import response_constraint_digest
 from giraffe.logprobs import LogprobBudget, LogprobCollector
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
@@ -1897,6 +1898,10 @@ class LLMClient:
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")
+            if spec.answer_checked:
+                record.response_constraints_sha256 = response_constraint_digest(request_options)
+                # Truncation can remove meaningful content after padding has changed.
+                record._question_requires_exact_messages = "truncate_prompt_tokens" in request_options
             if spec.identity is not None:
                 from .identities import discard_identity_response
                 discard_identity_response(record)

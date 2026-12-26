@@ -1,8 +1,91 @@
 """Bounded, private scoring evidence for saved-report availability explanations."""
+import hashlib
+import json
 from collections import Counter
+from typing import Any
+
+from referencing.jsonschema import DRAFT202012, specification_with
 
 
 SCORERS = frozenset({"none", "exact", "contains", "choice", "json", "tool", "judge", "label"})
+# Known serving and generation options may change the reply to the same task.
+# Include all other effective options, since an unknown option can constrain
+# the question input or allowed responses.
+_EXECUTION_OPTIONS = frozenset({
+    "model", "messages", "stream", "max_tokens", "max_completion_tokens", "n",
+    "min_tokens", "min_new_tokens", "max_new_tokens", "ignore_eos",
+    "stop", "stop_token_ids", "include_stop_str_in_output", "stop_regex",
+    "temperature", "top_p", "top_k", "min_p", "typical_p", "seed",
+    "frequency_penalty", "presence_penalty", "repetition_penalty",
+    "logprobs", "top_logprobs", "prompt_logprobs", "return_token_ids", "return_prompt_text",
+    "cache_salt", "prompt_cache_key", "prompt_cache_retention",
+})
+_STREAM_TELEMETRY_OPTIONS = {"include_usage", "continuous_usage_stats", "include_obfuscation"}
+EMPTY_RESPONSE_CONSTRAINTS = hashlib.sha256(b"response-constraints-v1:{}").hexdigest()
+
+
+def normalize_answer_text(text: str) -> str:
+    return " ".join(text.split())
+
+
+def strict_exact(workload: dict[str, Any]) -> bool:
+    """Built-in fixtures tolerate limited formatting. Custom cases and pack cases stay strict."""
+    return workload.get("request_source") in ("request_pack", "custom_fixtures")
+
+
+def _property_orders(schema, path=(), dialect=DRAFT202012):
+    """Record key order at schema nodes using the dialect's existing traversal rules."""
+    if not isinstance(schema, dict):
+        return
+    properties = schema.get("properties")
+    if isinstance(properties, dict) and len(properties) > 1:
+        yield json.dumps(path), list(properties)
+    if isinstance(schema.get("$schema"), str):
+        dialect = specification_with(schema["$schema"], default=dialect)
+    try:
+        children = {id(child) for child in dialect.subresources_of(schema) if isinstance(child, dict)}
+    except (AttributeError, TypeError):
+        return  # An invalid schema can still be sent by the client.
+    if children:
+        for key, value in schema.items():
+            if id(value) in children:
+                yield from _property_orders(value, (*path, key), dialect)
+            else:
+                items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+                for name, child in items:
+                    if id(child) in children:
+                        yield from _property_orders(child, (*path, key, name), dialect)
+
+
+def response_constraint_digest(options: dict[str, Any]) -> str:
+    """Fingerprint task options after client overrides and removals."""
+    selected = {key: value for key, value in options.items() if key not in _EXECUTION_OPTIONS and value is not None}
+    if "truncate_prompt_tokens" not in selected:
+        selected.pop("truncation_side", None)
+    stream_options = selected.get("stream_options")
+    if isinstance(stream_options, dict):
+        unknown = {key: value for key, value in stream_options.items() if key not in _STREAM_TELEMETRY_OPTIONS}
+        if unknown:
+            selected["stream_options"] = unknown
+        else:
+            selected.pop("stream_options")
+    if not selected:
+        return EMPTY_RESPONSE_CONSTRAINTS
+    encoded = json.dumps(selected, sort_keys=True, separators=(",", ":"))
+    schema_options = {}
+    response_format = selected.get("response_format")
+    json_schema = response_format.get("json_schema") if isinstance(response_format, dict) else None
+    if isinstance(json_schema, dict):
+        schema_options["response_format"] = json_schema.get("schema")
+    structured = selected.get("structured_outputs")
+    if isinstance(structured, dict):
+        schema_options["structured_outputs"] = structured.get("json")
+    orders = dict(order for key, schema in schema_options.items() for order in _property_orders(schema, (key,)))
+    if orders:
+        # Key order can determine the generated text. Leave all other mappings order-independent.
+        encoded += ":" + json.dumps(orders, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(f"response-constraints-v1:{encoded}".encode("ascii")).hexdigest()
+
 
 def _score_message_code(message):
     from .fixtures import REASONING_WITHOUT_ANSWER, REFUSAL_SCORE_MESSAGE, TRUNCATED_ANSWER

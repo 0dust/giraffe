@@ -12,6 +12,7 @@ from collections import Counter
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import asdict, replace
+from functools import partial
 from typing import TYPE_CHECKING, Callable
 
 import httpx
@@ -814,6 +815,7 @@ async def request(
                         "transport_timeout", "request_deadline",
                     })))
         record.intentional = intentional
+        record.answer_checked = spec.answer_checked
         if (sent and not intentional and record.status == states.REQUEST_CANCELLED
                 and (transport_interrupted or record.error_code == rc.EXTERNAL_CANCELLATION)
                 and run.suite_cancel_requested is not None and run.suite_cancel_requested()
@@ -954,6 +956,8 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
         next_index = 0
         failed = False
         workers = []
+        def annotate_occurrence(record: RequestRecord, cycle: int):
+            record.answer_occurrence = cycle
 
         async def worker():
             nonlocal next_index, failed
@@ -969,8 +973,11 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
                     # Repeated questions use planned position regardless of completion order.
                     spec.workload = {**spec.workload, "request_index": index, "concurrency": concurrency}
                 try:
+                    finalize_record = (partial(annotate_occurrence, cycle=index // len(specs))
+                                       if spec.answer_checked and scenario not in ("pack_loaded", "pack_control")
+                                       else None)
                     results[index] = await run.request(
-                        target, client, spec, request_parameters=request_parameters)
+                        target, client, spec, request_parameters=request_parameters, finalize_record=finalize_record)
                 except BaseException:
                     failed = True
                     current = asyncio.current_task()

@@ -314,6 +314,9 @@ async def run_stage(
         record.traffic_rate_rps = rate_rps
         record.traffic_class = kind
         record.scheduled_offset_ms = offset * 1000
+        if check_id == "load" or scenario == "scale_down_followup":
+            # Offsets can repeat, and dropped offers leave gaps in the schedule.
+            record.answer_occurrence = index
         if run_start is not None and record.scheduled_ms is not None:
             clock_start = record.timing_start_ms if record.timing_start_ms is not None else record.dispatch_ms
             if clock_start is not None:

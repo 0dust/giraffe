@@ -64,7 +64,7 @@ from .caps import (
 from giraffe.configuration_errors import configuration_errors as _configuration_errors
 from giraffe.capabilities import capabilities
 from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, condition_aggregate, planned_conditions
-from giraffe.deployment import probe_context_windows, safe_config
+from giraffe.deployment import probe_context_windows, safe_config, sanitize
 from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
 from giraffe.latency import load_observations
 from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model, PrefillEvidence,
@@ -74,7 +74,9 @@ from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
 from giraffe.preflight import APIKeyInput, ConnectionTest, ModelDiscovery, PreflightError, TokenizerSelection, attach_api_key
 from giraffe.preflight import check_connection as _check_connection, discover_models as _discover_models
-from giraffe.reporting import (refresh_saved_observations, compare_baseline, report_write_warning, reproduction_export,
+from giraffe.reporting import (_safe_answer_request_id, _saved_answer_change_rows,
+                               compare_baseline, comparison_target_name, refresh_saved_observations,
+                               report_write_warning, reproduction_export,
                                retained_check, save_failure_summary, write_comparison_report, write_report)
 from giraffe.report_stream import expanded_report_chunks
 from giraffe.request_pack import pack_preview
@@ -2482,6 +2484,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             report.manifest["open_files"] = job["open_files"]
             if baseline is not None:
                 report = compare_baseline(report, baseline)
+                if baseline_id := job["meta"].get("baseline_id"):
+                    report.baseline["saved_baseline_id"] = baseline_id
             merged = run_wire.merged_condition_rows(condition_rows, report.conditions,
                 terminal=True, reason=report.abort_reason)
             targets = report.observations.setdefault("targets", {})
@@ -3399,6 +3403,83 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if record is None:
             raise HTTPException(404, "Unknown request")
         return run_wire.public_request_record(record)
+
+    @app.get("/api/runs/{identifier}/requests/{current_request_id}/baseline")
+    def baseline_request_evidence(identifier: str, current_request_id: str, reference: str | None = Query(None, max_length=4096)):
+        from .answer_changes import CHANGED, answer_change_context, answer_changes
+
+        unavailable = HTTPException(404, "Baseline request evidence is unavailable.")
+        if not _safe_answer_request_id(current_request_id):
+            raise unavailable
+        try:
+            directory = _directory(root, identifier)
+            current = _report(directory / "report.json")
+            comparison = current.baseline or {}
+            reference_id = comparison.get("run_id")
+            if not isinstance(reference_id, str) or not reference_id or reference_id == current.run_id:
+                raise unavailable
+            targets = comparison.get("targets")
+            if not isinstance(targets, list):
+                raise unavailable
+            pairs = [
+                (index, entry.get("target"), direction, row)
+                for index, entry in enumerate(targets) if isinstance(entry, dict)
+                for direction in CHANGED
+                for row in _saved_answer_change_rows(entry.get("answer_changes"), direction)
+            ]
+            matches = [pair for pair in pairs if pair[-1].get("current_id") == current_request_id]
+            if len(matches) != 1:
+                raise unavailable
+            index, label, direction, expected = matches[0]
+            target = comparison_target_name(current, index, label)
+            old_request_id = expected.get("baseline_id")
+            if (target is None or not _safe_answer_request_id(old_request_id)
+                    or sum(row.get("baseline_id") == old_request_id for _, _, _, row in pairs) != 1):
+                raise unavailable
+
+            snapshot_id = comparison.get("saved_baseline_id")
+            if snapshot_id is None:
+                snapshot_id = metadata(directory).get("baseline_id")
+            started_at, finished_at = comparison.get("source_started_at"), comparison.get("source_finished_at")
+            expected_reference = [snapshot_id, reference_id, started_at, finished_at, direction]
+            if reference is not None and json.loads(reference) != expected_reference:
+                raise unavailable
+            if snapshot_id is not None:
+                if not isinstance(snapshot_id, str):
+                    raise unavailable
+                path = _directory(baseline_root, snapshot_id) / "report.json"
+            else:
+                sources = [row["id"] for row in list_runs_saved({})["runs"]
+                           if row.get("run_id") == reference_id]
+                if len(sources) != 1:
+                    raise unavailable
+                path = _directory(root, sources[0]) / "report.json"
+            baseline = _report(path)
+            if (baseline.run_id, baseline.started_at, baseline.finished_at) != (reference_id, started_at, finished_at):
+                raise unavailable
+        except (HTTPException, OSError, ValueError, RecursionError) as error:
+            raise unavailable from error
+
+        current_context, baseline_context = answer_change_context(current), answer_change_context(baseline)
+        old = baseline_context.references.get(old_request_id)
+        latest = current_context.references.get(current_request_id)
+        if old is None or latest is None or old.target != target or latest.target != target:
+            raise unavailable
+        # Use the same matcher that made the comparison, including occurrence and sibling
+        # ambiguity, with each run's own saved context.
+        verified = answer_changes(current.requests, baseline.requests, target,
+                                  current_context=current_context, baseline_context=baseline_context)
+        keys = ("current_id", "baseline_id", "check", "repeats", "representative")
+        labels = ("fixture_id", "scenario")
+        if not any(all(row.get(key) == expected.get(key) for key in keys)
+                   and all(expected.get(key) in (row[key], sanitize(row[key], bounded=False)) for key in labels)
+                   for row in _saved_answer_change_rows(verified, direction)):
+            raise unavailable
+        record = run_wire.public_request_record(old)
+        for key in labels + ("target",):
+            record[key] = sanitize(record[key], bounded=False)
+        retention = baseline_context.retention
+        return {"record": record, "retention": retention if retention in ("all", "failures", "none") else None}
 
     @app.get("/api/runs/{identifier}/conditions/{condition_id}/requests")
     async def condition_requests(identifier: str, condition_id: str, status: str | None = None,

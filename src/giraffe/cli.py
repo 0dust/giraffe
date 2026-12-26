@@ -930,7 +930,9 @@ def _main(argv: list[str] | None = None) -> int:
             return 0
         if args.command == "compare":
             from giraffe.baselines import resolve_reference
-            from giraffe.reporting import compare_baseline, comparison_summary, comparison_target_for_display
+            from giraffe.reporting import (compare_baseline, comparison_summary, comparison_target_for_display,
+                                          project_comparison_answer_change_targets)
+            from giraffe.summary_text import answer_change_lines, host_memory_comparison_lines, prefill_comparison_lines
 
             path, reference = resolve_reference(args.baseline, args.baseline_name, args.runs_dir)
             current = load_report(args.report)
@@ -939,7 +941,8 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError("Choose two completed runs to compare")
             if current.run_id == baseline.run_id:
                 raise ValueError("Choose a baseline from a different run")
-            compared = compare_baseline(current, baseline)
+            link_display = {}
+            compared = compare_baseline(current, baseline, link_display=link_display)
             if reference:
                 compared.baseline.update(saved_baseline_id=reference["id"], saved_baseline_name=reference["name"])
             summary = comparison_summary(compared)
@@ -949,14 +952,25 @@ def _main(argv: list[str] | None = None) -> int:
             host_memory = {target.get("target"): target.get("host_memory") for target in targets}
             prefill_rates = {target["target"]: rates for target in targets if "prefill_rates" in target
                              and (rates := comparison_target_for_display(target).get("prefill_rates"))}
+            answer_changes = list(project_comparison_answer_change_targets(compared, link_display=link_display))
             if json_output:
                 details = {"prefill_rates": prefill_rates} if prefill_rates else {}
+                if answer_changes:
+                    details["answer_changes"] = [
+                        {"target": target["target"], "answer_changes": target["answer_changes"]}
+                        for target in answer_changes
+                    ]
                 emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory, **details)
             else:
-                from giraffe.summary_text import host_memory_comparison_lines, prefill_comparison_lines
+                from giraffe.terminal_summary import Terminal
+
+                multi = len(targets) > 1 or any(target["baseline_only"] for target in answer_changes)
+                answer_lines = answer_change_lines(answer_changes, multi)
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                if answer_lines:
+                    print(Terminal(sys.stdout).render([f"{'  ' * indent}{line}" for indent, line in answer_lines]))
                 for name, rates in prefill_rates.items():
                     for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
                         print(f"{'  ' * indent}{line}")

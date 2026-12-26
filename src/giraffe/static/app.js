@@ -45,6 +45,7 @@ const runViewEnv={get document(){return document;},get window(){return window;},
 // Server reads for the run report: the same endpoints and JSON shapes the report always used.
 const runViewData={
   loadPerformance:(target,window)=>{const params=Object.entries({target,window}).filter(([,value])=>value!=null).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&');return api(`${runPath(state.detail.id)}/performance${params?'?'+params:''}`);},
+  loadBaselineRequest:(id,reference)=>api(`${runPath(state.detail.id)}/requests/${encodeURIComponent(id)}/baseline?reference=${encodeURIComponent(JSON.stringify(reference))}`),
   loadRequest:id=>api(`${runPath(state.detail.id)}/requests/${encodeURIComponent(id)}`),
   loadConditionRequests:({conditionId,target,status,page,pageSize})=>api(`${runPath(state.detail.id)}/conditions/${encodeURIComponent(conditionId)}/requests?${Object.entries({target,status,page,page_size:pageSize}).map(([key,value])=>`${key}=${encodeURIComponent(value)}`).join('&')}`),
   loadFindingEvidence:ids=>ids.map(id=>runViewData.loadRequest(id))};
@@ -313,7 +314,8 @@ async function refreshRuns({includeStorage=true,current=()=>true}={}) {
   const data=runs.value;state.runs=data.runs || [];if(state.listOwed&&start>state.listOwed)state.listOwed=null;
   // A storage scan may see a folder that History omits, or one created after this list read began.
   listedDirectoryIds=new Set([...diskRowsAtStart,...state.runs].map(row=>row.id));
-  state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();return data;
+  state.diskActive=data.disk_active_id || null;setActive(data.active_run_id);$('#run-count').textContent=state.runs.length || '';renderRailRuns();
+  return data;
 }
 async function runEvents(id, after=0, generation=state.pollGeneration) {
   cancelLiveFetch();
@@ -425,7 +427,9 @@ async function route() {
       state.detail=null;
       $('#main').innerHTML='<div class="loading">Loading run…</div>';
       const detail=reconcileRunDetail(await fetchRunDetail(id,{handoff:true}));if(version!==state.routeVersion)return;
-      state.detail=detail;runViewState.failingRequestsOnly=false;runViewState.mosaicPage=0;runViewState.mosaicFollow=true;runViewState.mosaicAutoFocus=null;runViewState.selectedCheck=null;runViewState.checkNavigatorOpen=false;runViewState.tab='checks';runViewState.comparisonFilter=null;runViewState.comparisonCheck='all';runViewState.reportView.id=null;renderDetail();enterRoute();if(destination?.section)revealReportSection(destination.section);
+      state.detail=detail;runViewState.failingRequestsOnly=false;runViewState.mosaicPage=0;runViewState.mosaicFollow=true;runViewState.mosaicAutoFocus=null;runViewState.selectedCheck=null;runViewState.checkNavigatorOpen=false;runViewState.tab='checks';runViewState.comparisonFilter=null;runViewState.comparisonCheck='all';runViewState.reportView.id=null;
+      renderDetail();enterRoute();
+      if(destination.section)revealReportSection(destination.section);
       if(runViewState.reportView.tab==='performance'&&typeof fetch==='function')loadPerformance({force:true});
       if(destination?.requestId)await openRequest(destination.requestId);
       if(version!==state.routeVersion)return;

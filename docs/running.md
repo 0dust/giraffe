@@ -479,6 +479,38 @@ correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
 
+**Answer changes** show where saved grades differ. If two runs get five of
+the same six questions right and miss different questions, the comparison
+shows one gain, one loss and four unchanged pairs. Acceptance and regression
+verdicts are evaluated separately. See [issue #293](https://github.com/0dust/giraffe/issues/293).
+
+Giraffe pairs attempts at the same target when the fixture source and ID,
+saved question version, effective task constraints, grading rules, and
+workload occurrence agree. Serial samples use their planned occurrence.
+Scheduled traffic uses the planned offer index and offset, including slots
+for dropped offers. Sessions and Multi-user conversations use their recorded
+turns and history. Scale-down pairs verified attempts within their own phases.
+Serving conditions can differ between paired attempts, so a changed grade
+alone cannot establish what caused the change.
+
+Each shared request counts once. The counts cover measured work with scoring
+enabled. A pair can show a gain or loss when both grades are usable. Missing
+grades and inconclusive evaluations can count as unscored pairs. Partial
+reports can show verified changes alongside unmatched attempts and unknown
+coverage. Older reports can still show known attempt totals when they lack
+the question or grading identity needed to pair those attempts. Rerun the
+indicated baseline or current target with this Giraffe version to capture
+that evidence.
+
+Expand either direction in the browser to see individual changes. Baseline
+evidence opens in the same request dialog once Giraffe verifies the request.
+Named baselines use the snapshot, even after the original run leaves History.
+Other comparisons use a uniquely identifiable saved run in History. The
+comparison remains readable when evidence is unavailable. Text output from
+`giraffe compare` shows up to 10 examples per target and direction.
+Use `--output-format json` for all available examples under `answer_changes`.
+Run summaries and CI show counts and coverage.
+
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.

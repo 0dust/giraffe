@@ -33,6 +33,8 @@ from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagn
 from giraffe.question_data import case as question_case
 from giraffe.question_data import data as question_data
 from giraffe.question_data import pack as question_pack
+from giraffe.scoring_facts import normalize_answer_text as _normalized
+from giraffe.scoring_facts import strict_exact
 from giraffe.tool_schema import (MAX_TOOL_JSON_BYTES, ToolSchemaBudgetExceeded, bounded_json_tree,
                                 bounded_tool_schema)
 
@@ -43,9 +45,6 @@ _RESERVED_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completio
 _CONTEXT_POSITION_SEPARATION = 32
 REASONING_WITHOUT_ANSWER = "reasoning without final answer"
 TRUNCATED_ANSWER = "truncated before a complete answer"
-# Built-in exact fixtures tolerate one trailing period and one layer of emphasis/code/quote
-# wrapping. User request packs and custom fixtures (marked by request_source) stay strict.
-STRICT_EXACT_SOURCES = {"request_pack", "custom_fixtures"}
 _WRAPPERS = (("**", "**"), ("`", "`"), ('"', '"'), ("'", "'"), ("\u201c", "\u201d"))
 
 
@@ -292,10 +291,6 @@ def traffic_fixtures(config: RunConfig) -> dict[str, list[RequestSpec]]:
     }
 
 
-def _normalized(text: str) -> str:
-    return " ".join(text.split())
-
-
 def _answer_spans(output: str) -> tuple[list[tuple[int, int]], bool, bool]:
     """Spans of ``output`` that make up the final answer, whether reasoning was stripped, and
     whether it was unclosed. ``final_answer`` joins these spans, so evidence offsets taken
@@ -361,7 +356,7 @@ def exact_matches(actual: str, expected: str, workload: dict | None = None) -> t
     actual, expected = _normalized(actual), _normalized(expected)
     if actual == expected:
         return True, False
-    lenient = (workload or {}).get("request_source") not in STRICT_EXACT_SOURCES
+    lenient = not strict_exact(workload or {})
     return (True, True) if lenient and lenient_exact(actual, expected) == expected else (False, False)
 
 
@@ -1190,7 +1185,12 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
             rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
             must_not_contain=spec.must_not_contain,
         ).model_copy(deep=True),
+        "answer_checked": spec.answer_checked,
     })
+    if spec.answer_checked:
+        record._pending_question_version = (
+            True if record._question_requires_exact_messages else spec._question_input or True
+        )
     answer, stripped, unclosed = final_answer(record.output)
     if stripped:
         record = record.model_copy(update={"reasoning_stripped": True})
