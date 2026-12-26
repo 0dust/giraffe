@@ -3854,7 +3854,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         token_comparison = compare_tokens([record for record in report.requests if record.target == name],
                                           [record for record in baseline.requests if record.target == name])
         if token_comparison:
-            entry["token_comparison"] = token_comparison
+            entry["token_comparison"] = describe_token_comparison(token_comparison)
         if show_no_verdict_metrics:
             separate = [label for label, compared in (
                 ("Prompt processing rates", any(row["tokens_per_second"] is not None for row in prefill_rates)),
@@ -4478,8 +4478,6 @@ def comparison_target_for_display(target: dict) -> dict:
         target = dict(target)
         if rates := _public_prefill_rates(target.pop("prefill_rates")):
             target["prefill_rates"] = rates
-    if "token_comparison" in target:
-        target = {**target, "token_comparison": describe_token_comparison(target["token_comparison"])}
     if "host_memory" in target:
         target = {**target, "host_memory": public_host_memory_comparison(target["host_memory"])}
     old = "Target url differs or is unknown."

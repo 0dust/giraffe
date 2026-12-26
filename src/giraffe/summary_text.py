@@ -595,8 +595,7 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
         if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
         if "token_comparison" in target:
-            lines.extend(token_comparison_lines(comparison_target_for_display(target)["token_comparison"],
-                                                target.get("target") if summary.multi else None))
+            lines.extend(token_comparison_lines(target["token_comparison"], target.get("target") if summary.multi else None))
         diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
         if not (diff or placement or host_memory):
             continue

@@ -964,8 +964,8 @@ def _main(argv: list[str] | None = None) -> int:
             host_memory = {target.get("target"): target.get("host_memory") for target in targets}
             prefill_rates = {target["target"]: rates for target in targets if "prefill_rates" in target
                              and (rates := comparison_target_for_display(target).get("prefill_rates"))}
-            token_comparisons = {target["target"]: comparison_target_for_display(target)["token_comparison"]
-                                 for target in targets if "token_comparison" in target}
+            token_comparisons = {target["target"]: target["token_comparison"] for target in targets
+                                 if "token_comparison" in target}
             if json_output:
                 details = {"prefill_rates": prefill_rates} if prefill_rates else {}
                 if token_comparisons:
