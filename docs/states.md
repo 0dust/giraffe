@@ -110,6 +110,18 @@ code as the other checks, such as `error_threshold_reached` or
 while other targets continue. `run_stopped` remains for stops without a code of
 their own, with the cause in `stop_kind`.
 
+Gateway access uses `access_policy_mismatch` with the number of cases that differ
+from the declared policy. Without a mismatch, it lists each distinct cause that left
+a case unverified, in case order. Gateway policy labels each sentence of its summary,
+such as `policy_limit_exceeded` or `rejection_not_attributed_to_policy`. Gateway
+attribution uses `attribution_mismatch` for a difference and
+`attribution_evidence_incomplete` when some marked requests lack matching evidence.
+Access and attribution name a run stop with the same code as the other checks. When a
+failed restart skips the gateway probes, all three checks report `restart_not_ready`
+and its cause. A configuration problem that alone leaves the verdict inconclusive, such as
+`access_matrix_incomplete` or `priority_default_pool_declared`, stays first.
+Case rows, policy users, and identities remain in the check metrics.
+
 ## Baseline comparability
 
 `report.json` exposes `baseline.targets[].comparability` and the worst target verdict
@@ -673,7 +685,7 @@ Where you see it: the same response's `context_window_reason`. It is null when a
 | Value | Meaning | Terminal? |
 | --- | --- | --- |
 | `not_probed` | No compatibility probe result has been observed. | No |
-| `probing` | An option was rejected; another bounded probe may try the remaining options. | No |
+| `probing` | A probe was refused; another bounded probe may try a different set of options. | No |
 | `observed` | A stream completed; inspect the field states for usable evidence. | Yes |
 | `unavailable` | Probing could not complete, exhausted its attempts, or had no remaining budget. | Yes |
 
@@ -691,10 +703,10 @@ The probe scheduler stops requesting probes after an observed or unavailable res
 | Value | Meaning |
 | --- | --- |
 | `unverified` | No completed probe establishes support. |
-| `supported` | The probe returned the requested token boundaries or both usage counts. |
-| `partial` | The probe returned only one of the two usage counts. |
+| `supported` | A completed probe returned the requested token boundaries or both usage counts. |
+| `partial` | A completed probe returned only one of the two usage counts. |
 | `not_returned` | A completed probe omitted the requested evidence. |
-| `rejected` | The endpoint rejected the corresponding request options. |
+| `rejected` | The endpoint named the option when it refused a probe, or it refused a probe with the option and then completed one without it. |
 
 Where you see it: `report.json` `observations.targets.*.token_evidence.logprobs` and `.usage`.
 
@@ -755,12 +767,13 @@ measured rates.
 | --- | --- |
 | `no_engine_timing` | The request lacks request-linked engine timing. |
 | `no_engine_build` | The response lacks a well-formed, consistent llama.cpp build fingerprint. |
-| `mixed_engine_builds` | Otherwise eligible rates for the condition report different llama.cpp build fingerprints. |
+| `mixed_engine_builds` | Otherwise eligible rates for the condition come from different engines or llama.cpp build fingerprints. |
 | `inconsistent_timing` | Timing or counts are invalid, timing and usage counts conflict, or prefill time exceeds a measured first generated token, reasoning, answer or completion time beyond the timing tolerance. |
 | `partial_reuse` | Reuse exceeds 10% for a unique prompt or falls below 50% for an exact repeat. |
 | `failed` | The request failed to complete successfully. |
 | `cancelled` | The request was cancelled after sending. |
 | `context_rejected` | The endpoint rejected the request for context length. |
+| `context_truncated` | Ollama counted under 75% of the prepared input tokens, so it shortened the prompt to fit its context window. |
 | `window_exceeded` | The prepared prompt plus output cap exceeds the known context window. |
 | `not_sent` | The planned request was left unsent. |
 

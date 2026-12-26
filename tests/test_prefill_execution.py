@@ -14,7 +14,7 @@ from giraffe.reporting import compare_baseline
 from giraffe.runner import run_suite
 from tests.sim_endpoint import SimEndpoint
 from tests.test_gpu_reliability import NAMES as GPU_METRIC_NAMES
-from tests.test_prefill import FailingLongPrompts, LLAMACPP, lengths, plan, runs
+from tests.test_prefill import FailingLongPrompts, LLAMACPP, OLLAMA, lengths, plan, runs
 from tests.test_workloads import check, config
 from tests.virtual_clock import run_virtual
 
@@ -199,6 +199,21 @@ def test_prefill_context_rejection_on_final_exact_repeat_keeps_cold_measurement(
     assert cold["request_ids"] == [record.id for record in prefill_rows[:-1]]
     assert (repeat["planned"], repeat["n"], repeat["excluded"]) == (1, 0, {"context_rejected": 1})
     assert repeat["request_ids"] == [prefill_rows[-1].id]
+    assert check(report, "prefill").status == "inconclusive"
+
+
+def test_prompt_shortened_by_ollama_reports_no_measurement_for_that_length(monkeypatch):
+    report, = runs(monkeypatch, plan(timings={**OLLAMA, "context": 2048}, settings={"input_tokens": [1024, 4096]}, stream=True))
+    shortened = [record for record in report.requests if record.workload.get("prefill_length") == 4096]
+    assert [(record.http_status, record.input_tokens) for record in shortened] == [(200, 1026)] * 4
+    # The first shortened prompt reuses almost nothing, so its cache counts alone look cold.
+    assert shortened[0].cached_prompt_tokens == 4
+    measured, unmeasured = (lengths(report)[length]["conditions"] for length in (1024, 4096))
+    assert (measured["cold"]["n"], measured["cache_hit"]["n"]) == (3, 1)
+    for condition, planned in (("cold", 3), ("cache_hit", 1)):
+        row = unmeasured[condition]
+        assert (row["n"], row["first_output_n"], row["excluded"]) == (0, 0, {"context_truncated": planned})
+        assert row["reason"] == f"input shortened to fit the context window in {planned} of {planned}"
     assert check(report, "prefill").status == "inconclusive"
 
 

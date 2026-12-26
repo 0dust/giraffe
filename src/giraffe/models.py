@@ -2509,20 +2509,24 @@ _PrefillTokenCount = Annotated[int | None, BeforeValidator(_exact_prefill_count)
 
 
 class PrefillPromptCounts(PersistedModel):
-    """Private engine counts when a dedicated request has no usable prompt duration."""
+    """Private engine evidence when a dedicated request has no usable prompt duration."""
 
+    source: Literal["ollama.timings"] | None = None
     processed_tokens: _PrefillTokenCount = None
     cached_tokens: _PrefillTokenCount = None
 
     @property
-    def has_counts(self) -> bool:
-        return self.processed_tokens is not None or self.cached_tokens is not None
+    def has_evidence(self) -> bool:
+        return any(value is not None for value in (self.source, self.processed_tokens, self.cached_tokens))
+
+
+PREFILL_SOURCES = {"llamacpp.timings": "llama.cpp", "ollama.timings": "Ollama"}
 
 
 class PrefillEvidence(PersistedModel):
     """Engine-reported prompt processing for one completed request."""
 
-    source: Literal["llamacpp.timings"]
+    source: Literal["llamacpp.timings", "ollama.timings"]
     scope: Literal["per_request"]
     duration_ms: float = Field(gt=0)
     processed_tokens: _PrefillTokenCount = None
@@ -2592,7 +2596,7 @@ class RequestRecord(PersistedModel):
             evidence = handler(value)
         except ValidationError:
             return None
-        if counts_only and not evidence.has_counts:
+        if counts_only and not evidence.has_evidence:
             return None
         return evidence
 
