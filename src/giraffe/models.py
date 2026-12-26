@@ -2730,6 +2730,8 @@ class RequestRecord(PersistedModel):
         result = handler(self)
         if not self.response_warnings:
             result.pop("response_warnings", None)
+        if not self.tool_call_reply:
+            result.pop("tool_call_reply", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
                      "identity", "gateway_evidence",
                      "retry_after_seconds", "sent",
@@ -2838,6 +2840,9 @@ class RequestRecord(PersistedModel):
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
+    # A saved question answered with complete tool calls, with or without text beside them.
+    # The client decides this once. It stays when response bodies are not kept.
+    tool_call_reply: bool = False
     response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
@@ -3003,6 +3008,8 @@ class RequestRecord(PersistedModel):
             return "not_complete", "A valid completed reply is required."
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
+        if self.tool_call_reply:
+            return "tool_call", "Tool-call replies have no answer-token stream to time."
         if self.output_tokens is None:
             if self.completion_tokens is None:
                 return "no_usage", "Reply carried no token counts."

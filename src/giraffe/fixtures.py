@@ -43,6 +43,7 @@ _RESERVED_OPTIONS = {"model", "messages", "stream", "max_tokens", "max_completio
 _CONTEXT_POSITION_SEPARATION = 32
 REASONING_WITHOUT_ANSWER = "reasoning without final answer"
 TRUNCATED_ANSWER = "truncated before a complete answer"
+TOOL_CALL_REPLY = "Answered with a tool call"
 # Built-in exact fixtures tolerate one trailing period and one layer of emphasis/code/quote
 # wrapping. User request packs and custom fixtures (marked by request_source) stay strict.
 STRICT_EXACT_SOURCES = {"request_pack", "custom_fixtures"}
@@ -1033,17 +1034,6 @@ def is_refusal(record: RequestRecord, answer: str) -> bool:
     return record.refused or bool(_REFUSAL_OPENING.match(answer))
 
 
-def tool_call_reply(record: RequestRecord) -> bool:
-    """A completed saved-question reply that made tool calls, with or without text beside them.
-
-    Same rule as the client: a call cut off by the output limit is not a tool-call reply; it
-    follows the truncation rules.
-    """
-    return (record.status == "completed" and record.valid and bool(record.tool_calls)
-            and record.finish_reason != "length"
-            and record.workload.get("request_source") == "request_pack")
-
-
 # Read an explicit selection, never a letter found by searching the explanation.
 # Models often repeat the option text after the letter, as in "B) Two" or
 # "(B) Two"; a closing parenthesis marks the letter as the selection.
@@ -1217,9 +1207,15 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         return record.model_copy(update={
             "score": None, "score_message": "Answer not scored: request did not complete validly.",
         })
-    if tool_call_reply(record):
-        # An answer check counts a tool-call reply as not correct, even with text beside it.
-        from giraffe.client import TOOL_CALL_REPLY
+    if record.tool_call_reply:
+        # Text beside the calls can still fail on forbidden text. It can never pass: with only
+        # must_not_contain set, the calls' arguments were not checked, so there is no score.
+        if spec.must_not_contain is not None:
+            record = record.model_copy(update={"forbidden_matches": forbidden_matches(answer, spec.must_not_contain)})
+            if record.forbidden_matches:
+                return record.model_copy(update={"score": False, "score_message": forbidden_message(record)})
+            if spec.scorer == "none":
+                return record.model_copy(update={"score": None, "score_message": TOOL_CALL_REPLY})
         return record.model_copy(update={"score": False, "score_message": TOOL_CALL_REPLY})
     if unclosed or (stripped and not answer.strip() and spec.scorer != "tool"):
         return record.model_copy(update={"score": None, "score_message": REASONING_WITHOUT_ANSWER})
@@ -1316,6 +1312,8 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
 
 def record_answer_difference(record: RequestRecord, scorer: str, expected) -> tuple[str, AnswerDiff | None]:
     """The scorer's mismatch sentence for a record, and its stored difference for exact checks."""
+    if record.tool_call_reply:
+        return f" {TOOL_CALL_REPLY}.", None
     tokens = record.completion_tokens if record.completion_tokens is not None else record.output_tokens
     if scorer == "choice":
         # Report the decision and selected letter already recorded by the scorer, never the prose.

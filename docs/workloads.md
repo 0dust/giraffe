@@ -404,9 +404,21 @@ arguments must be JSON text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.
 
 Scoring applies to the final answer. A reply that makes tool calls, with or without
-text beside them, shows "Answered with a tool call" with the calls; a question with an
-answer check counts it as not correct, it is never sent to AI judges, and its
-first-output timing is unknown. When the server answers with an HTTP error, the
+text beside them, shows "Answered with a tool call" with the calls. An answer check
+counts it as not correct, and it is never sent to AI judges. Forbidden text beside the
+calls still fails **Must not contain**. When that is the only check and nothing is
+found, the reply stays unscored, because the calls' arguments were not checked.
+
+First answer is the first text or tool-call output, so first-answer limits apply to
+these replies too. Three limits remain:
+
+- A pace or pause limit cannot be judged on a reply that only makes tool calls. The
+  result stays inconclusive.
+- A call that arrives in one network read has no time span to compare. It cannot show
+  that responses overlapped, so results at concurrency 2 or more stay inconclusive.
+- Non-streamed replies have no such time span either.
+
+When the server answers with an HTTP error, the
 request shows "Server rejected the request" with the server's reason (for example
 llama.cpp without `--jinja`: `HTTP 500: tools param requires --jinja flag`). It
 counts as an error, not a wrong answer, and is left out of the pass rate; the error

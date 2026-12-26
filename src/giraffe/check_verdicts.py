@@ -37,6 +37,7 @@ def _percent(value: float) -> str:
 
 
 FORBIDDEN_KIND = "contained forbidden text"
+TOOL_CALL_KIND = "answered with a tool call"
 
 
 def forbidden_fixtures(records: list) -> str:
@@ -59,6 +60,8 @@ def miss_kind(record: RequestRecord) -> str:
         # Configured texts are not repeated here; the request evidence names them.
         return (f"{FORBIDDEN_KIND} (cut off at the output cap)" if record.finish_reason == "length"
                 else FORBIDDEN_KIND)
+    if record.tool_call_reply:
+        return TOOL_CALL_KIND
     answer = final_answer(record.output or "")[0]
     normalized = " ".join(answer.split())
     evaluation = record.evaluation

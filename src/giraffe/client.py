@@ -59,7 +59,6 @@ _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
-TOOL_CALL_REPLY = "Answered with a tool call"
 SERVER_REJECTED = "Server rejected the request"
 # Statuses that keep their own meaning (auth, rate limit, unavailable) rather than a rejection.
 _NOT_REJECTIONS = frozenset({401, 403, 408, 429, 502, 503, 504})
@@ -1021,7 +1020,6 @@ class LLMClient:
         tool_parts: dict[int, dict] = {}
         last_answer: float | None = None
         tool_output: float | None = None
-        tool_call_reply = False
         # Last content event's cumulative counts per read; trailers cannot backfill.
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
@@ -1710,11 +1708,10 @@ class LLMClient:
                             and record.finish_reason != "length"
                             and spec.workload.get("request_source") == "request_pack"):
                         # A saved question answered with a complete tool call, with or without
-                        # text beside it: a valid reply that is scored as such, with no
-                        # first-answer timing. A call cut off by the output budget follows
-                        # the truncation rules below.
+                        # text beside it. A call cut off by the output budget follows the
+                        # truncation rules below.
                         check_tool_calls()
-                        tool_call_reply = True
+                        record.tool_call_reply = True
                         record.status, record.valid = "completed", True
                         return record
                     if spec.scorer != "tool" and not final.strip():
@@ -1910,9 +1907,6 @@ class LLMClient:
                 if tool_output is None:
                     record.last_output_ms = (last_read - start) * 1000 if last_read is not None else None
             record.reasoning_read_timestamps_ms.sort()
-            if tool_call_reply:
-                record.first_output_ms = record.last_output_ms = record.first_token_ms = None
-                record.first_token_reason = TOOL_CALL_REPLY
             if record.valid and record.status == "completed":
                 answer = final
                 if record.workload.get("equality") == "whitespace":

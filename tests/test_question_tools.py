@@ -1,6 +1,11 @@
 """Saved questions with tool messages: validation, sending, replies and stack details."""
 
+import asyncio
 import json
+import os
+import socket
+import threading
+from datetime import datetime, timezone
 
 import httpx
 import pytest
@@ -12,6 +17,8 @@ from giraffe.fixtures import score_response
 from giraffe.models import ConfigDraft, RequestPackCase, RequestPackMessage, RequestRecord, RunConfig, Target
 from giraffe.question_stack import message_chars, stack_details, stack_text, tools_chars
 from giraffe.request_pack import pack_specs
+from giraffe.storage import write_metadata
+from tests.test_web import browser, finished, report as web_report, start
 from tests.virtual_clock import run_virtual
 
 TOOLS = [{"type": "function", "function": {
@@ -113,8 +120,9 @@ def test_tools_live_only_in_the_case_field():
 
 
 def pack_config(cases, **updates):
-    return RunConfig(targets=[Target(name="local", url="http://local", model="test")], checks=["correctness"],
-                     request_source="request_pack", request_pack={"version": 1, "cases": cases}, **updates)
+    return RunConfig(**{"targets": [Target(name="local", url="http://local", model="test")],
+                        "checks": ["correctness"], "request_source": "request_pack",
+                        "request_pack": {"version": 1, "cases": cases}, **updates})
 
 
 def test_pack_specs_send_tools_and_messages_as_stored():
@@ -167,7 +175,9 @@ def test_tool_call_reply_completes_and_counts_as_not_correct(monkeypatch, stream
     assert calls[0]["tools"] == TOOLS and calls[0]["messages"] == VALID
     assert record.status == "completed" and record.valid and record.error is None
     assert record.tool_calls[0]["function"]["name"] == "get_order"
-    assert record.first_output_ms is None and record.first_token_ms is None
+    assert record.tool_call_reply and record.first_output_ms is not None
+    assert (record.first_token_ms is not None) is stream
+    assert "tool call" not in (record.first_token_reason or "")
     scored = score_response(spec, record)
     assert scored.score is False and scored.score_message == "Answered with a tool call"
     unscored = case(scorer="none")
@@ -180,6 +190,7 @@ def test_tool_call_reply_outside_saved_questions_is_unchanged(monkeypatch):
     plain = pack_specs(pack_config([case()]))[0].model_copy(update={"workload": {}})
     record, _, _ = execute(monkeypatch, tool_call_reply, spec=plain)
     assert record.status == "failed" and record.error == "response contained no useful answer output"
+    assert not record.tool_call_reply and "tool_call_reply" not in record.model_dump()
 
 
 @pytest.mark.parametrize("status", [400, 500])
@@ -292,7 +303,7 @@ async def test_tool_call_reply_is_never_sent_to_judges():
     spec = pack_specs(config)[0]
     record = RequestRecord(id="r", target="local", fixture_id=spec.fixture_id, scenario="pack_control",
                            check_ids=["correctness"], started_at="2026-12-06T00:00:00Z", status="completed",
-                           valid=True, tool_calls=[call("call_2")], workload=dict(spec.workload))
+                           valid=True, tool_call_reply=True, tool_calls=[call("call_2")], workload=dict(spec.workload))
     record = score_response(spec, record)
     summary = await judge_records(config, [record], [spec])
     assert summary["eligible_requests"] == 0 and summary["judge_calls_total"] == 0
@@ -311,7 +322,7 @@ def test_tool_call_reply_with_blank_or_reasoning_text_is_still_a_tool_call_reply
                                                       "finish_reason": "tool_calls"}]})
 
     record, _, spec = execute(monkeypatch, reply)
-    assert record.status == "completed" and record.valid and record.first_token_reason == "Answered with a tool call"
+    assert record.status == "completed" and record.valid and record.tool_call_reply
     assert score_response(spec, record).score_message == "Answered with a tool call"
 
 
@@ -326,19 +337,19 @@ def test_truncated_tool_call_follows_the_length_rules(monkeypatch, reasoning, er
         *chunks, {"choices": [{"delta": {"tool_calls": [cut]}, "finish_reason": None}]},
         {"choices": [{"delta": {}, "finish_reason": "length"}]}), stream=True)
     assert not record.valid and record.error == error
-    assert record.first_token_reason != "Answered with a tool call"
+    assert not record.tool_call_reply
     assert score_response(spec, record).score is None
 
 
 def test_text_then_tool_call_cut_at_length_follows_the_truncation_rules(monkeypatch):
-    from giraffe.fixtures import TRUNCATED_ANSWER, tool_call_reply as is_tool_call_reply
+    from giraffe.fixtures import TRUNCATED_ANSWER
 
     cut = {"index": 0, "id": "call_2", "type": "function", "function": {"name": "get_order", "arguments": '{"order_'}}
     record, _, spec = execute(monkeypatch, lambda payload: streamed(
         {"choices": [{"delta": {"content": "It was refunded. Checking"}, "finish_reason": None}]},
         {"choices": [{"delta": {"tool_calls": [cut]}, "finish_reason": None}]},
         {"choices": [{"delta": {}, "finish_reason": "length"}]}), stream=True)
-    assert record.first_token_reason != "Answered with a tool call" and not is_tool_call_reply(record)
+    assert not record.tool_call_reply
     scored = score_response(spec, record)
     assert scored.score is None and scored.score_message == TRUNCATED_ANSWER
 
@@ -454,12 +465,9 @@ def test_tool_call_reply_with_text_beside_it_is_a_tool_call_reply(monkeypatch, s
 
     record, _, spec = execute(monkeypatch, reply, stream=stream)
     assert record.status == "completed" and record.valid and record.output == "Let me look that up."
-    assert record.first_token_reason == "Answered with a tool call"
-    assert record.first_output_ms is None and record.first_token_ms is None
+    assert record.tool_call_reply and record.first_output_ms is not None
     scored = score_response(spec, record)
     assert scored.score is False and scored.score_message == "Answered with a tool call"
-    from giraffe.fixtures import tool_call_reply as is_tool_call_reply
-    assert is_tool_call_reply(scored)  # judges skip it
 
 
 def test_unscored_tool_call_reply_keeps_its_marker_when_calls_are_not_retained(monkeypatch):
@@ -471,7 +479,7 @@ def test_unscored_tool_call_reply_keeps_its_marker_when_calls_are_not_retained(m
     record, _, _ = execute(monkeypatch, tool_call_reply, spec=spec)
     stripped = _without_response(score_response(spec, record))
     assert stripped.score is None and stripped.tool_calls == []
-    assert stripped.first_token_reason == "Answered with a tool call"
+    assert stripped.tool_call_reply and RequestRecord.model_validate(stripped.model_dump(mode="json")).tool_call_reply
 
 
 def test_tools_size_counts_large_integers_as_the_browser_writes_them():
@@ -489,3 +497,190 @@ def test_tools_size_counts_large_integers_as_the_browser_writes_them():
     kept = RequestPackCase.model_validate(case(tools=[{"type": "function", "function": {
         "name": "get_order", "parameters": {"maximum": 10**21}}}]))
     assert kept.model_dump(mode="json")["tools"][0]["function"]["parameters"]["maximum"] == 10**21
+
+
+@pytest.mark.parametrize("scorer,text,score,message,matches", [
+    ("contains", "Card 4111 found.", False, "forbidden", ["4111"]),
+    ("none", "Card 4111 found.", False, "forbidden", ["4111"]),
+    ("contains", "It was refunded.", False, "Answered with a tool call", []),
+    ("judge", "It was refunded.", False, "Answered with a tool call", []),
+    # The calls' arguments were not checked, so a clean reply is not a pass.
+    ("none", "It was refunded.", None, "Answered with a tool call", []),
+])
+def test_must_not_contain_on_a_tool_call_reply(monkeypatch, scorer, text, score, message, matches):
+    question = case(scorer=scorer, must_not_contain=["4111"])
+    if scorer == "none":
+        del question["expected"]
+    spec = pack_specs(pack_config([question], **({"judging": {"judges": [
+        {"name": "j", "url": "http://judge", "model": "m"}]}} if scorer == "judge" else {})))[0]
+    record, _, _ = execute(monkeypatch, lambda payload: httpx.Response(200, json={"choices": [{
+        "message": {"content": text, "tool_calls": [call("call_2")]}, "finish_reason": "tool_calls"}]}), spec=spec)
+    scored = score_response(spec, record)
+    assert scored.score is score and scored.forbidden_matches == matches
+    assert message in scored.score_message.lower() or message == scored.score_message
+
+
+def test_tool_call_reply_has_its_own_pace_reason_before_the_read_counts(monkeypatch):
+    record, _, _ = execute(monkeypatch, tool_call_reply, stream=True)
+    for tokens in (1, 20):
+        reply = record.model_copy(update={"completion_tokens": tokens, "output_tokens": tokens, "answer_reads": 1})
+        assert reply.generation_pace_reason[0] == "tool_call"
+
+
+# --- Whole runs against a simulated server -----------------------------------------------------
+
+def tool_server(monkeypatch, *, text="", spread=True):
+    """Answer requests that offer tools with a call, over several network reads or in one."""
+    from tests.fake_endpoint import _head, _Scenario
+
+    def reply(self, payload, mode):
+        yield ("wait", .02)
+        yield _head(200, [("Content-Type", "text/event-stream"), ("Connection", "close")])
+        first = {"tool_calls": [{"index": 0, "id": "call_2", "type": "function",
+                                 "function": {"name": "get_order", "arguments": '{"order_id":'}}]}
+        rest = {"tool_calls": [{"index": 0, "function": {"arguments": '"A1"}'}}]}
+        chunks = [*([{"content": text}] if text else []), first, rest]
+        rows = [{"choices": [{"delta": delta, "finish_reason": None}]} for delta in chunks]
+        rows.append({"choices": [{"delta": {}, "finish_reason": "tool_calls"}],
+                     "usage": {"prompt_tokens": 20, "completion_tokens": 12}})
+        events = [f"data: {json.dumps(row)}\n\n".encode() for row in rows]
+        events[-1] += b"data: [DONE]\n\n"
+        if not spread:
+            yield ("data", b"".join(events))
+            return
+        yield ("data", events[0])
+        for event in events[1:]:
+            yield ("wait", .02)
+            yield ("data", event)
+
+    monkeypatch.setattr(_Scenario, "_tools", reply)
+
+
+def simulate(monkeypatch, cases, **updates):
+    from giraffe.runner import run_suite
+    from tests.sim_endpoint import SimEndpoint
+
+    with SimEndpoint(first_token_delay=.02, chunk_delay=.02) as endpoint:
+        config = pack_config(cases, max_memory_mb=0, **updates)
+        config.targets[0].url, config.targets[0].model = endpoint.url, "fake-model"
+        with monkeypatch.context() as clock:
+            return run_virtual(clock, run_suite(config, preflight_counts={}))
+
+
+def load_report_for(monkeypatch, cases, *, level=2):
+    report = simulate(monkeypatch, cases, checks=["load"], load_test={
+        "workloads": {"combinations": {"selected": ["short_short"]}},
+        "patterns": {"concurrent": {"enabled": True, "levels": [level]}, "constant": {"enabled": False}},
+        "schedule": {"duration_seconds": 5}, "pass_criteria": {"min_correct_percent": 0}})
+    return report, next(check for check in report.checks if check.id == "load")
+
+
+@pytest.mark.parametrize("reply", ["tool only", "mixed", "text beside the call"])
+def test_load_test_is_conclusive_for_tool_call_replies(monkeypatch, reply):
+    tool_server(monkeypatch, text="Let me look." if reply == "text beside the call" else "")
+    cases = [case()]
+    if reply == "mixed":
+        cases.append({"fixture_id": "plain", "scorer": "contains", "expected": "OK", "messages": [
+            {"role": "user", "content": "Copy exactly: OK"}]})
+    report, check = load_report_for(monkeypatch, cases)
+    assert check.status == "pass", check.summary
+    replies = [record for record in report.requests if record.load_point and record.tool_call_reply]
+    assert replies and all(record.first_output_ms >= 20 for record in replies)
+    if reply == "mixed":
+        assert any(record.load_point and not record.tool_call_reply for record in report.requests)
+
+
+def test_load_test_stays_inconclusive_when_each_call_arrives_in_one_read(monkeypatch):
+    # One network read has no time span, so overlap at concurrency 2 cannot be shown.
+    tool_server(monkeypatch, spread=False)
+    _, check = load_report_for(monkeypatch, [case()])
+    assert check.status == "inconclusive" and "overlap" in f"{check.summary} {check.detail}".lower(), check.summary
+
+
+def test_correctness_verdict_and_unavailable_measures_name_the_tool_call(monkeypatch):
+    from giraffe.performance import build_performance
+
+    tool_server(monkeypatch)
+    report = simulate(monkeypatch, [case()], default_concurrency=2)
+    check = next(check for check in report.checks if check.id == "correctness")
+    assert check.status == "fail"
+    text = f"{check.summary}\n{check.detail or ''}"
+    assert "Answered with a tool call." in text
+    assert "Expected:" not in text and "received:" not in text.lower()
+    performance = json.dumps(build_performance(report, target="local"))
+    assert "No request in this window received answer text" not in performance
+    assert "single network read" not in performance
+    assert "Tool-call replies" in performance
+
+
+def test_miss_kind_names_the_tool_call():
+    from giraffe.check_verdicts import misses
+
+    record = RequestRecord(id="r", target="local", fixture_id="pack:refund", scenario="pack_control",
+                           check_ids=["correctness"], started_at="2026-12-06T00:00:00Z", status="completed",
+                           valid=True, score=False, tool_call_reply=True)
+    assert misses([record])[0]["kinds"] == {"answered with a tool call": 1}
+
+
+def test_live_rows_the_journal_and_compact_rows_keep_the_tool_call_mark(monkeypatch):
+    from giraffe.run_wire import COMPACT_REQUEST_FIELDS
+    from giraffe.runner import run_suite
+    from tests.sim_endpoint import SimEndpoint
+
+    tool_server(monkeypatch)
+    progress = []
+    with SimEndpoint() as endpoint:
+        config = pack_config([case()], max_memory_mb=0)
+        config.targets[0].url, config.targets[0].model = endpoint.url, "fake-model"
+        run_virtual(monkeypatch, run_suite(config, progress=progress.append))
+    rows = [event["request"] for event in progress if event["event"] == "request_completed"
+            and event["scenario"] == "pack_control"]
+    assert rows and all(row["tool_call_reply"] is True and "tool_calls" not in row for row in rows)
+    assert "tool_call_reply" in COMPACT_REQUEST_FIELDS
+
+
+def judged_tool_reply():
+    """A finished tool-call reply that is too short to give a pace."""
+    return RequestRecord(
+        id="r", target="local", fixture_id="pack:refund", scenario="pack_control", check_ids=["correctness"],
+        started_at=datetime.now(timezone.utc).isoformat(), status="completed", valid=True, score=False,
+        tool_call_reply=True, tool_calls=[call("call_2")], stream=True, timing_schema=1, dispatch_ms=0,
+        timing_start_ms=0, completed_ms=60, elapsed_ms=60, first_output_ms=20, first_token_ms=20, stream_end_ms=60,
+        output_tokens=1, completion_tokens=1, answer_reads=0)
+
+
+@pytest.mark.realtime(reason="uses the real Web app lifecycle")
+async def test_recovered_journal_rows_keep_the_tool_call_mark(tmp_path):
+    config = pack_config([case()]).model_dump(mode="json")
+    now = datetime.now(timezone.utc).isoformat()
+    directory = tmp_path / "live-tool"
+    write_metadata(directory, {"id": "live-tool", "state": "running", "started_at": now, "heartbeat_at": now,
+                               "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config,
+                               "targets": [{"name": "local", "model": "test", "url": "http://local"}]})
+    lines = [{"type": "header", "schema_version": "8", "manifest": {"config": config}},
+             {"type": "record", "budget_request_slot": 0, "record": judged_tool_reply().model_dump(mode="json")}]
+    (directory / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
+    async with browser(tmp_path) as client:
+        row, = (await client.get("/api/runs/live-tool")).json()["live_requests"]
+    assert row["tool_call_reply"] is True and "tool_calls" not in row
+
+
+@pytest.mark.realtime(reason="uses the real Web app lifecycle")
+async def test_live_performance_gives_the_tool_call_reason(tmp_path, monkeypatch):
+    ready = threading.Event()
+
+    async def waiting(configuration, *, progress, stop_event):
+        progress({"event": "request_completed", "target": "local", "scenario": "pack_control", "request_slot": 0,
+                  "budget_request_slot": 0, "request": judged_tool_reply().model_dump(mode="json")})
+        ready.set()
+        await stop_event.wait()
+        return web_report(configuration, cancelled=True)
+
+    monkeypatch.setattr("giraffe.web.run_suite", waiting)
+    async with browser(tmp_path) as client:
+        identifier = await start(client)
+        assert await asyncio.to_thread(ready.wait, 2)
+        performance = (await client.get(f"/api/runs/{identifier}/performance")).text
+        await client.post(f"/api/runs/{identifier}/cancel", json={})
+        await finished(client, identifier)
+    assert "Tool-call replies (1/1) have no answer-token stream to time." in performance

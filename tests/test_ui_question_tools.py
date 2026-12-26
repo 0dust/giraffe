@@ -202,10 +202,10 @@ assert.equal(questionChars({messages:[{role:'user',content:'👩‍👩‍👧'}
 def test_tool_call_reply_rejection_and_pack_errors_render_in_results():
     run_render_checks(r"""
 const call={id:'call_9',type:'function',function:{name:'get_order',arguments:'{"order_id":"A1"}'}};
-const scored={id:'scored',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:false,score_message:'Answered with a tool call',first_token_reason:'Answered with a tool call',elapsed_ms:30,output:'<think>Look it up.</think>\n',tool_calls:[call],evaluation:{scorer:'contains',expected:'refunded',expected_provided:true}};
+const scored={id:'scored',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:false,score_message:'Answered with a tool call',tool_call_reply:true,elapsed_ms:30,output:'<think>Look it up.</think>\n',tool_calls:[call],evaluation:{scorer:'contains',expected:'refunded',expected_provided:true}};
 const unscored={...scored,id:'unscored',score:null,score_message:'No semantic scorer.',output:'  ',evaluation:{scorer:'none'}};
 // The backend's decision, not the answer text, marks a tool-call reply.
-assert(!toolCallReply({...scored,score_message:'Answer does not contain the expected text.',first_token_reason:null,output:''}));
+assert(!toolCallReply({...scored,tool_call_reply:undefined}),'The label text alone is not the decision');
 assert(toolCallReply({...unscored,output:undefined}));
 const rejected={id:'rejected',target:'local',check_ids:['correctness'],status:'failed',valid:false,score:null,elapsed_ms:4,output_chars:0,error:'Server rejected the request: HTTP 500',server_message:'tools param requires --jinja flag'};
 const value=report([check('correctness','fail',{evidence_ids:['scored','unscored','rejected'],metrics:{correct:0,scored:1,request_pack:{cases:[{case_id:'refund',quiet:{status:'fail',correct:0,scored:1,valid:1,errors:2},loaded:{status:'fail',attempted:3,completed:1,correct:0,scored:1,errors:1}},{case_id:'plain',quiet:{status:'pass',correct:1,scored:1,valid:1,errors:0}}]}}})],{overall:'fail',requests:[scored,unscored,rejected]});
@@ -235,7 +235,7 @@ def test_tool_call_reply_label_survives_retention_and_keeps_text_beside_calls():
     run_render_checks(r"""
 const call={id:'call_9',type:'function',function:{name:'get_order',arguments:'{}'}};
 // Default retention dropped the calls of an unscored reply; the backend marker stays.
-const stripped={id:'stripped',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:null,score_message:'No semantic scorer.',first_token_reason:'Answered with a tool call',elapsed_ms:30,output:'',output_chars:0,tool_calls:[],evaluation:{scorer:'none'}};
+const stripped={id:'stripped',target:'local',check_ids:['correctness'],status:'completed',valid:true,score:null,score_message:'No semantic scorer.',tool_call_reply:true,elapsed_ms:30,output:'',output_chars:0,tool_calls:[],evaluation:{scorer:'none'}};
 const texted={...stripped,id:'texted',score:false,score_message:'Answered with a tool call',output:'Let me look that up.',output_chars:20,tool_calls:[call],evaluation:{scorer:'contains',expected:'refunded',expected_provided:true}};
 assert(toolCallReply(stripped));
 const value=report([check('correctness','fail',{evidence_ids:['stripped','texted'],metrics:{correct:0,scored:1}})],{overall:'fail',requests:[stripped,texted]});
@@ -251,7 +251,7 @@ assert.match(both,/Answered with a tool call<small class="tool-call-reply">get_o
     browser_logic(r"""
 nodes['#request-dialog']={showModal(){this.shown=true;}};
 const call={id:'call_9',type:'function',function:{name:'get_order',arguments:'{}'}};
-const record={id:'request-one',target:'local',fixture_id:'refund',scenario:'pack_control',check_ids:['correctness'],status:'completed',valid:true,score:null,score_message:'No semantic scorer.',first_token_reason:'Answered with a tool call',elapsed_ms:30,output:'',output_chars:0,tool_calls:[],evaluation:{scorer:'none'}};
+const record={id:'request-one',target:'local',fixture_id:'refund',scenario:'pack_control',check_ids:['correctness'],status:'completed',valid:true,score:null,score_message:'No semantic scorer.',tool_call_reply:true,elapsed_ms:30,output:'',output_chars:0,tool_calls:[],evaluation:{scorer:'none'}};
 state.detail={report:{manifest:{config:{retention:'failures'}},requests:[record]}};
 openRequest('request-one');
 let markup=nodes['#request-dialog'].innerHTML;
