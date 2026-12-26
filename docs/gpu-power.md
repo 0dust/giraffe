@@ -43,7 +43,7 @@ distinguish four quantities.
 | `DCGM_FI_DEV_BOARD_POWER_WATTS` | Board draw. [DCGM 4.8.0](https://github.com/NVIDIA/DCGM/blob/1af5aebcfd6ba86c99088ef3d3cb3c8041b36c54/dcgmlib/src/DcgmCacheManager.cpp#L13482-L13489) calls NVML's `nvmlDeviceGetPowerUsage`. For these architectures the expected value is a one-second average. |
 | `DCGM_FI_DEV_BOARD_POWER_LIMIT_REQUESTED_WATTS` | Configured board limit in W, disabled in the default CSV. |
 | `DCGM_FI_DEV_BOARD_POWER_LIMIT_ENFORCED_WATTS` | Effective board limit in W after other constraints, also disabled by default. |
-| `DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL` | Cumulative GPU J since driver reload. The underlying [DCGM field 156](https://docs.nvidia.com/datacenter/dcgm/latest/dcgm-api/dcgm-api-field-ids.html) uses mJ. Do not convert the exported J again. |
+| `DCGM_FI_DEV_GPU_ENERGY_JOULES_TOTAL` | The [exporter maps this counter](https://github.com/NVIDIA/go-dcgm/blob/v1.4801.1/pkg/dcgm/const_fields.go#L2993) to [DCGM field 1611](https://github.com/NVIDIA/DCGM/blob/1af5aebcfd6ba86c99088ef3d3cb3c8041b36c54/dcgmlib/dcgm_fields.h#L3724-L3727), cumulative GPU joules since driver reload. Use the value directly. |
 
 [Local nvidia-smi](https://docs.nvidia.com/deploy/nvidia-smi/index.html) distinguishes
 last measured board W from the last second's average. [NVML](https://docs.nvidia.com/deploy/nvml-api/620/api/group__nvmlDeviceQueries.html)
@@ -112,9 +112,13 @@ for GPU draw.
    stay separate from GPU presence, freshness and verdict decisions.
 2. **Distinguish sample time from scrape time.** Giraffe polls every second by
    default. The [exporter collects every 30 s by default](https://docs.nvidia.com/datacenter/dcgm/latest/reference/command-line-reference/dcgm-exporter.html).
-   Ten identical scrapes in a ten-second run could all describe one cached
-   pre-run reading. Keep source timestamps, averaging intervals, sample counts
-   and age. Count a repeated source timestamp once. Flag unknown timing.
+   The [4.10.0 Prometheus renderer](https://github.com/NVIDIA/dcgm-exporter/blob/4.10.0/internal/pkg/rendermetrics/render_metrics.go#L272-L290)
+   omits source timestamps. The default endpoint alone cannot establish sample
+   age or distinguish a cached reading from a fresh one with the same value.
+   Ten identical scrapes in a ten-second run could all describe one pre-run
+   reading. Record scrape counts separately from known sample counts. When a
+   source supplies timestamps, keep them and count each timestamp once per
+   series. Preserve known averaging intervals and flag unknown timing.
    Treat absent, denied, stale, conflicting, truncated or invalid values
    (including blank sentinels) as missing, never zero.
 3. **Match the interval.** The default 30 s minimum GPU observation can extend
