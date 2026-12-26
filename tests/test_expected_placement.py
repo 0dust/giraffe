@@ -51,17 +51,20 @@ def reading(placement="gpu", *, digest=None, basis="total_allocation", **changes
             **({"digest": digest} if digest else {}), **changes}
 
 
-def reported(value, at=AFTER):
-    return {"value": value, "provenance": "runtime-reported", "collected_at": at}
+def digest_fact(value, at=AFTER, named=None):
+    return {"path": "model.digest", "value": value, "collected_at": at, "named": named or {}}
 
 
-def evaluate(record, cfg=None, *, declared=None, end=None, records=(), read=None):
+def version_fact(value, named=None):
+    return {"path": "runtime.version", "value": value, "collected_at": AFTER, "named": named or {}}
+
+
+def evaluate(record, cfg=None, *, declared=None, facts=(), records=(), read=None):
     cfg = cfg or config()
     fields = {} if declared is None else {"model.digest": {"configured": {"value": declared}}}
-    observation = {"deployment": {"fields": fields, "model_placement": record},
-                   "deployment_history": [] if end is None else [{"runtime_reported": end}]}
+    observation = {"deployment": {"fields": fields, "model_placement": record}}
     return evaluate_placement(cfg, cfg.targets[0], observation, records,
-                              {"model": {record["model"]}} if read is None else read)
+                              {"model": {record["model"]}} if read is None else read, facts)
 
 
 def assert_unverified(check, cause, why, expected="gpu"):
@@ -91,7 +94,7 @@ def test_observed_placement_is_compared_with_the_expectation(expected, observed,
 
 def test_detail_and_metrics_state_the_evidence():
     check = evaluate(reading("mixed", digest="sha256:" + DIGEST), declared=DIGEST[:12],
-                     end={"runtime.version": reported("0.12.5")})
+                     facts=[version_fact("0.12.5")])
     assert check.detail.split("\n") == [
         "Expected: full GPU placement", "Observed: Mixed · 25% CPU / 75% GPU",
         f"Model: tiny:latest (requested tiny), digest sha256:{DIGEST}", f"Declared digest: {DIGEST[:12]}",
@@ -143,13 +146,15 @@ def test_missing_evidence_is_never_a_placement(reason, expected):
                                          {"deployment": {"fields": {}}}])
 def test_a_target_without_a_placement_record_is_unverified(observation):
     cfg = config()
-    check = evaluate_placement(cfg, cfg.targets[0], observation, [], {})
+    check = evaluate_placement(cfg, cfg.targets[0], observation, [], {}, [])
     assert_unverified(check, "not_observed", "Placement was not read for this target.")
 
 
-def response(target="local", named=None, status=200):
-    """A reply that carried these names, by where it named them."""
-    return SimpleNamespace(target=target, _named=named or {}, http_status=status)
+def response(target="local", named=None, status=200, body=None):
+    """A reply that carried these names, by where it named them; ``body`` is its ``backend_id``."""
+    named = named or {}
+    header = next((name for source in ("x-backend-id", "x-replica-id") for name in named.get(source, ())), None)
+    return SimpleNamespace(target=target, _named=named, http_status=status, backend_id=body or header)
 
 
 def ids(backend=None, replica=None):
@@ -207,6 +212,30 @@ def test_every_reply_must_come_from_the_server_behind_the_reading(other, tied):
         assert_unverified(check, "replicas_unresolved", REPLICAS)
 
 
+@pytest.mark.parametrize("vram", ["gpu", "cpu"])
+@pytest.mark.parametrize(("bodies", "named", "tied"), [
+    (("worker2", "worker3"), {}, False), (("worker2", "worker3"), ids(replica="edge"), False),
+    # One server's body ID needs no confirmation from the reading, which never carries one.
+    (("worker2", "worker2"), {}, True), (("worker2", None), {}, True)])
+def test_replies_answered_by_different_servers_are_never_judged(vram, bodies, named, tied):
+    check = evaluate(reading(vram), records=[response(named=named, body=body) for body in bodies], read=named)
+    if tied:
+        assert check.status == ("pass" if vram == "gpu" else "fail")
+    else:
+        assert_unverified(check, "replicas_unresolved", REPLICAS)
+
+
+def test_only_the_same_servers_version_and_digest_count():
+    def check(*facts):
+        return evaluate(reading("gpu", digest=DIGEST), records=[response(named=ids("a"))], read=ids("a"), facts=facts)
+    other = check(version_fact("1", ids("a")), digest_fact("cd" * 32, named=ids("b")), version_fact("2", ids("b")),
+                  digest_fact("cd" * 32), version_fact("3"))
+    assert other.status == "pass" and other.metrics["runtime_version"] == "1" and "cd" * 32 not in other.detail
+    assert "version not reported" in check(version_fact("2", ids("b"))).detail
+    assert_unverified(check(digest_fact("cd" * 32, named=ids("a"))), "identity_mismatch",
+                      "the model was replaced after placement was read.")
+
+
 @pytest.mark.parametrize(("names", "runtime", "matches"), [
     # Ollama repeats the requested name; llama.cpp's router answers with the canonical one it listed.
     ((), "ollama", True), (("tiny",), "ollama", True), (("library/Tiny:latest", "tiny"), "ollama", True),
@@ -247,17 +276,17 @@ def test_unquoted_integer_digest_can_match():
 
 
 def test_missing_loaded_digest_is_not_a_mismatch():
-    check = evaluate(reading("gpu"), declared=DIGEST, end={"model.digest": reported("cd" * 32)})
+    check = evaluate(reading("gpu"), declared=DIGEST, facts=[digest_fact("cd" * 32)])
     assert check.status == "pass" and "Model: tiny:latest (requested tiny), digest not reported" in check.detail
 
 
 @pytest.mark.parametrize(("fact", "stale"), [
-    (reported("cd" * 32), True), (reported("sha256:" + DIGEST.upper()), False),
-    (reported("cd" * 32, at=BEFORE), False),
+    (digest_fact("cd" * 32), True), (digest_fact("sha256:" + DIGEST.upper()), False),
+    (digest_fact("cd" * 32, at=BEFORE), False),
     # Later as text, earlier as a time.
-    (reported("cd" * 32, at="2026-12-26T11:00:00+05:30"), False), (reported("cd" * 32, at=None), False)])
+    (digest_fact("cd" * 32, at="2026-12-26T11:00:00+05:30"), False), (digest_fact("cd" * 32, at=None), False)])
 def test_model_replaced_after_the_reading_makes_it_stale(fact, stale):
-    check = evaluate(reading("gpu", digest=DIGEST), end={"model.digest": fact})
+    check = evaluate(reading("gpu", digest=DIGEST), facts=[fact])
     if stale:
         assert_unverified(check, "identity_mismatch", "the model was replaced after placement was read.")
         assert f"Digest after the reading: {'cd' * 32}" in check.detail
@@ -517,6 +546,29 @@ def test_impossible_size_never_loses_the_report(monkeypatch, tmp_path, size):
     from giraffe.reporting import write_report
     write_report(report, tmp_path)
     assert json.loads((tmp_path / "report.json").read_text())["overall"] == "inconclusive"
+
+
+@RUN
+@pytest.mark.parametrize(("headers", "used"), [
+    ({"X-Backend-ID": "b"}, False), ({}, False), ({"X-Backend-ID": "a", "Age": "86400"}, False),
+    ({"X-Backend-ID": "a"}, True)])
+def test_end_of_run_facts_count_only_fresh_and_from_the_same_server(monkeypatch, headers, used):
+    from tests import fake_endpoint
+    head = fake_endpoint._head
+    monkeypatch.setattr(fake_endpoint, "_head", lambda status, sent: head(status, [*sent, ("X-Backend-ID", "a")]))
+    # The end snapshot alone sees the second version and digest.
+    server = ollama_server(digests=(*[DIGEST] * 4, "cd" * 32), versions=("0.12.5", "0.12.6"))
+
+    async def respond(request, endpoint):
+        response = await server(request, endpoint)
+        response.headers.update(headers if server.seen["version"] > 1 else {"X-Backend-ID": "a"})
+        return response
+    report, _, _ = run(monkeypatch, respond)
+    assert row(report).metrics["runtime_version"] == ("0.12.6" if used else "0.12.5")
+    if used:
+        assert_unverified(row(report), "identity_mismatch", "the model was replaced after placement was read.")
+    else:
+        assert row(report).status == "pass"
 
 
 @RUN

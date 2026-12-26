@@ -24,11 +24,6 @@ def _same_digest(declared: str, loaded: str) -> bool:
     return declared == loaded or (re.fullmatch(r"[0-9a-f]{12,}", declared) is not None and loaded.startswith(declared))
 
 
-def _runtime_fact(snapshot: dict, path: str) -> dict:
-    """The runtime's own report of a field; a collector's value never identifies the loaded model."""
-    return snapshot.get("runtime_reported", {}).get(path) or {}
-
-
 def _collected_after(fact: dict, record: dict) -> bool:
     try:
         return datetime.fromisoformat(fact["collected_at"]) > datetime.fromisoformat(record["collected_at"])
@@ -45,10 +40,12 @@ def _another_server(config, target, records, read) -> bool:
 
     Every reply must carry exactly the server IDs of the reading, none included: an ID on one side alone, such as a
     worker's beside a shared proxy's, leaves the other side's server open. Only an error without IDs is passed over,
-    because a proxy can write that itself.
+    because a proxy can write that itself. ``backend_id``, which a response body can also set, is shown as the
+    server that answered: no reading can confirm it, but two of them mean two servers.
     """
     if (target.route == "gateway" or target.gateway is not None
-            or any(other.parent == target.name for other in config.targets)):
+            or any(other.parent == target.name for other in config.targets)
+            or len({record.backend_id for record in records if record.backend_id}) > 1):
         return True
     expected = _server_ids(read)
     return any(ids != expected and (ids or record.http_status is not None and record.http_status < 300)
@@ -62,22 +59,24 @@ def _other_models(target, runtime, replies, read) -> list[str]:
     return sorted(name for name in names if not (runtime == "ollama" and _same_ollama_model(name, target.model)))
 
 
-def evaluate_placement(config, target, observation: dict, records, read: dict) -> CheckResult:
+def evaluate_placement(config, target, observation: dict, records, read: dict, runtime_facts) -> CheckResult:
     """The verdict on ``deployment.expected_placement``, from the target's one placement reading.
 
     ``read`` holds the model and server names behind that reading, as ``RequestRecord._named`` does for a reply.
+    ``runtime_facts`` are the versions and digests the runtime reported, oldest first; see ``deployment.snapshot``.
     """
     expected = target.deployment.expected_placement
     deployment = observation.get("deployment") or {}
-    end = (observation.get("deployment_history") or [{}])[-1]
     record = deployment.get("model_placement") or unknown_placement(target, "Placement was not read for this target.")
     observed = record.get("placement")
     loaded = _normalized(record.get("digest"))
     declared = _normalized(deployment.get("fields", {}).get("model.digest", {}).get("configured", {}).get("value"))
-    later_fact = _runtime_fact(end, "model.digest")
-    later = _normalized(later_fact.get("value")) if _collected_after(later_fact, record) else ""
-    # The end reading names a server restarted during the run; a run out of time never takes it.
-    version = (_runtime_fact(end, "runtime.version") or _runtime_fact(deployment, "runtime.version")).get("value")
+    # Another server's version or digest says nothing about this one. The last value counts: the server can restart
+    # or replace the model during the run, and a run out of time never takes the end reading.
+    own = [fact for fact in runtime_facts if _server_ids(fact["named"]) == _server_ids(read)]
+    version = next((fact["value"] for fact in reversed(own) if fact["path"] == "runtime.version"), None)
+    later = next((_normalized(fact["value"]) for fact in reversed(own)
+                  if fact["path"] == "model.digest" and _collected_after(fact, record)), "")
 
     replies = [r for r in records if r.target == target.name]
     others = _other_models(target, record.get("runtime"), replies, read)

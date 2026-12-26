@@ -625,6 +625,16 @@ _PLACEMENT_OBSERVED = "Runtime reported placement for the requested model."
 _PLACEMENT_CACHED = "Runtime placement came from an HTTP cache, so it may predate this run."
 
 
+def _server_names(headers):
+    """The server IDs a response's headers carry, unredacted, by header."""
+    return {header: {headers[header]} for header in SERVER_ID_HEADERS if headers.get(header)}
+
+
+def _from_cache(headers):
+    """Only a cache sends Age, and zero means it just fetched the answer."""
+    return bool(headers.get("age", "").strip("0, "))
+
+
 class _PlacementUnavailable(Exception):
     """Carries the neutral reason a placement could not be classified."""
 
@@ -786,9 +796,8 @@ async def model_placement(target, config, *, deadline=None, stop=None, named=Non
                                             limit=MAX_PLACEMENT_BODY_BYTES, headers=headers)
         result["collected_at"] = now()
         if named is not None:
-            named.update({header: {headers[header]} for header in SERVER_ID_HEADERS if headers.get(header)})
-            # Only a cache sends Age, and zero means it just fetched the answer.
-            if headers.get("age", "").strip("0, "):
+            named.update(_server_names(headers))
+            if _from_cache(headers):
                 raise _PlacementUnavailable(_PLACEMENT_CACHED)
         try:
             parsed = _PLACEMENT_PARSERS[discovery](payload, target)
@@ -884,10 +893,19 @@ def _same_ollama_model(name, model):
         return False
 
 
-async def snapshot(target, config, deadline, stop, *, run_start=None, digest_by_tag=False):
-    """``digest_by_tag`` also reads the digest of an untagged model Ollama lists as ``name:latest``."""
+async def snapshot(target, config, deadline, stop, *, run_start=None, runtime_facts=None):
+    """``runtime_facts``, given for a declared placement, receives the runtime's own version and model digests.
+
+    Each comes with the server IDs of the response that reported it, and cached responses are left out. They stay
+    out of the report, where a collector's value can replace the runtime's.
+    """
     import time
     from giraffe.client import _headers, models_url
+
+    def note_fact(path, value, headers):
+        if runtime_facts is not None and value is not None and not _from_cache(headers):
+            runtime_facts.append({"path": path, "value": sanitize(value), "collected_at": now(),
+                                  "named": _server_names(headers)})
 
     deployment = target.deployment
     lifecycle_enabled = scale_down_enabled(target, config)
@@ -973,11 +991,11 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, digest_by_
         async with asyncio.timeout(remaining) as budget:
             client = await asyncio.to_thread(_discovery_client, config, remaining)
             async with client:
-                reported = {}
+                reported, version_headers = {}, {}
                 if deployment.discovery != "none":
                     client.headers.update(_headers(target))
                     if deployment.discovery == "ollama":
-                        version = await _read(client, origin + "/api/version")
+                        version = await _read(client, origin + "/api/version", headers=version_headers)
                         model = await _read(
                             client, origin + "/api/show", body={"model": target.model}
                         )
@@ -993,13 +1011,13 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, digest_by_
                             )
                         for route in ("/api/tags", "/api/ps"):
                             try:
-                                inventory = await _read(client, origin + route)
+                                headers = {}
+                                inventory = await _read(client, origin + route, headers=headers)
                                 for entry in inventory.get("models", []):
                                     name = entry.get("model", entry.get("name"))
+                                    if isinstance(entry.get("digest"), str) and _same_ollama_model(name, target.model):
+                                        note_fact("model.digest", entry["digest"], headers)
                                     if name != target.model:
-                                        if (digest_by_tag and isinstance(entry.get("digest"), str)
-                                                and _same_ollama_model(name, target.model)):
-                                            reported["model"]["digest"] = entry["digest"]
                                         continue
                                     if isinstance(entry.get("digest"), str):
                                         reported["model"]["digest"] = entry["digest"]
@@ -1024,20 +1042,20 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, digest_by_
                             {"status": "available", "source": "ollama /api/version and /api/show"}
                         )
                     elif deployment.discovery == "sglang":
-                        info = await _read(client, origin + "/get_server_info")
+                        info = await _read(client, origin + "/get_server_info", headers=version_headers)
                         reported = _sglang_metadata(info)
                         result["discovery"].append(
                             {"status": "available", "source": "sglang /get_server_info"}
                         )
                     elif deployment.discovery in ENGINE_DISCOVERY_ROUTES:
                         route = ENGINE_DISCOVERY_ROUTES[deployment.discovery]
-                        info = await _read(client, origin + route)
+                        info = await _read(client, origin + route, headers=version_headers)
                         reported = _engine_metadata(deployment.discovery, info, target.model)
                         result["discovery"].append(
                             {"status": "available", "source": deployment.discovery + " " + route}
                         )
                     else:
-                        version = await _read(client, origin + "/version")
+                        version = await _read(client, origin + "/version", headers=version_headers)
                         reported = {
                             "runtime": {"engine": "vllm", "version": version.get("version")}
                         }
@@ -1062,11 +1080,7 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, digest_by_
                                 result["fields"].setdefault(f"{category}.{key}", {})["reported"] = (
                                     _fact(value, "runtime-reported", deployment.scope, now())
                                 )
-                    if deployment.expected_placement:
-                        # A collector replaces "reported" below; the placement verdict needs the runtime's own identity.
-                        result["runtime_reported"] = {path: result["fields"][path]["reported"]
-                                                      for path in ("model.digest", "runtime.version")
-                                                      if "reported" in result["fields"].get(path, {})}
+                    note_fact("runtime.version", reported.get("runtime", {}).get("version"), version_headers)
                 if deployment.collector_url:
                     # Separate configured collector never inherits inference credentials.
                     client.headers.clear()

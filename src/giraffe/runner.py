@@ -426,6 +426,8 @@ class _Run:
         self.preparation_residency = {}
         self.placement_tasks: dict[str, asyncio.Task | None] = {}
         self.placement_named: dict[str, dict[str, set[str]]] = {}
+        self.runtime_facts: dict[str, list[dict]] = {t.name: [] for t in config.targets
+                                                     if t.deployment.expected_placement}
         self.unfinished = defaultdict(set)
         self.session_stop_codes: dict[str, str] = {}
         self.observations = {t.name: {
@@ -1108,7 +1110,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             run.unfinished[target.name].update(enabled)
             return
         run.observations[target.name]["deployment"] = await deployment.snapshot(target, config, run.deadline, run.stop,
-                    **({"run_start": run.start} if "scale_down" in config.checks else {}))
+                    **({"run_start": run.start} if "scale_down" in config.checks else {}),
+                    **({"runtime_facts": run.runtime_facts[target.name]} if target.name in run.runtime_facts else {}))
         run.observations[target.name]["deployment"]["model_residency"] = {
             states.RESIDENCY_BEFORE_PREPARATION: run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
             states.RESIDENCY_AFTER_PREPARATION: deployment.unknown_residency(target, "Preparation did not reach the second observation."),
@@ -1327,7 +1330,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             if current and (target.deployment.discovery != "none" or target.deployment.collector_url):
                 end = await deployment.snapshot(target, config, run.deadline, run.stop,
                     **({"run_start": run.start} if "scale_down" in config.checks else {}),
-                    **({"digest_by_tag": True} if target.deployment.expected_placement else {}))
+                    **({"runtime_facts": run.runtime_facts[target.name]} if target.name in run.runtime_facts else {}))
                 run.observations[target.name]["deployment_history"].append(end)
                 observations = [current, *run.observations[target.name]["deployment_history"]]
                 initial_signature = deployment.observed_signature(current)
@@ -2520,7 +2523,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     if any(target.deployment.expected_placement for target in config.targets):
         from .placement_check import evaluate_placement
         checks.extend(evaluate_placement(config, target, run.observations[target.name], run.records,
-                                         run.placement_named.get(target.name, {}))
+                                         run.placement_named.get(target.name, {}), run.runtime_facts[target.name])
                       for target in config.targets if target.deployment.expected_placement)
     gateway_conditions = []
     for check in checks:
