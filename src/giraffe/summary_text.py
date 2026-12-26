@@ -433,7 +433,12 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
             if first and row["first_output_text"]:
                 lines.append((1, row["first_output_text"]))
             lines.extend((1, note) for note in row["notes"])
-    lines.append((0, "Rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
+        if row := entry.get("server_wide"):
+            scope = f"Server-wide · {length:,} tokens"
+            lines.append((0, f"{scope}: Unavailable · {row['reason']}" if row["state"] == states.PREFILL_UNAVAILABLE else
+                          f"{scope}: {_prefill_rate(row['tokens_per_second'])} · {number(row['computed_tokens'])} new tokens in "
+                          f"{number(row['prefill_seconds'], 2)} s over {number(row['requests'])} unique prompts · vLLM metrics"))
+    lines.append((0, "Median rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
                      "Latest-request readings need a verified request match."))
     return title, lines
 

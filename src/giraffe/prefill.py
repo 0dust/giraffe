@@ -26,6 +26,7 @@ from giraffe.request_measurements import (
 from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection
 from giraffe.stats import median
+from giraffe.telemetry import PROMPT_SOURCE_COUNTER, VLLM_PREFILL_SERIES, read_vllm_prefill
 
 COLD, CACHE_HIT = "cold", "cache_hit"
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
@@ -33,6 +34,7 @@ CONDITION_LABELS = {COLD: "Cold", CACHE_HIT: "Cache hit"}
 PLANNED_LABELS = {COLD: "Unique prompt", CACHE_HIT: "Exact repeat"}
 DEFINITION_ID = "prefill-v4"
 PREFILL_SCOPE = "per_request"
+SERVER_WIDE_SOURCE, SERVER_WIDE_SCOPE = "vllm.metrics", "server_wide"
 THRESHOLDS = {"cold_max_cached_fraction": .10, "cache_hit_min_cached_fraction": .50}
 INPUT_TOKEN_TOLERANCE = .1
 # Ollama keeps about half its context window when it shortens a prompt; complete prompts stay near the prepared count.
@@ -145,6 +147,36 @@ def _context_window(config, target, observation):
     return context_window(target, observation)
 
 
+def _reports_vllm(run, target):
+    from giraffe.check_verdicts import target_engines
+
+    if engines := target_engines(run, target):
+        return "vllm" in engines
+    # A later failed scrape forgets the detected profile, so look at every snapshot.
+    return any(str(snapshot.get("profile")).startswith("vllm")
+               for snapshot in run.observations[target.name]["serving_telemetry"]["snapshots"])
+
+
+def _server_wide_reading(before, after):
+    """What vLLM's counters recorded between two reads, or why they cannot supply a rate."""
+    if reason := before.get("reason") or after.get("reason"):
+        return {"reason": reason}
+    old, new = before["counters"], after["counters"]
+    if any(old[name].keys() != new[name].keys() or any(new[name][labels] < value for labels, value in old[name].items())
+           for name in new):
+        return {"reason": "vLLM's prefill counters were reset or changed series during the measurement."}
+    deltas = {name: sum(new[name].values()) - sum(old[name].values()) for name in new}
+    computed, requests, seconds, timed = (deltas[name] for name in VLLM_PREFILL_SERIES)
+    if requests != timed:
+        return {"reason": "vLLM's prefill time and token histograms cover different requests."}
+    # A disaggregated decode worker reports the prefill worker's cached count, so its histogram
+    # can claim tokens it never computed. vLLM before 0.16.0 has neither that override nor this counter.
+    if new[PROMPT_SOURCE_COUNTER] and deltas[PROMPT_SOURCE_COUNTER] != computed:
+        return {"reason": "vLLM's computed-token histogram and counter disagree. Other traffic or a separate prefill "
+                          "worker can cause this."}
+    return {"requests": int(requests), "computed_tokens": int(computed), "prefill_seconds": seconds}
+
+
 async def execute(run, target, client):
     from giraffe.local_tokenizer import prepare_messages
 
@@ -152,6 +184,7 @@ async def execute(run, target, client):
     settings = config.prefill
     observation = run.observations[target.name]
     entries = observation["prefill"] = {}
+    server_wide = observation.setdefault("prefill_server_wide", {}) if _reports_vllm(run, target) else None
     window, window_source = _context_window(run.config, target, observation)
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
@@ -188,8 +221,11 @@ async def execute(run, target, client):
             unique_messages = chain(
                 [preparation["messages"]], (builder(preparation["filler_chars"]) for builder in builders[1:]),
             )
+            before = await read_vllm_prefill(run, target) if server_wide is not None else None
             for request in length_requests(config, length, unique_messages, counts, tokenizer=entry["tokenizer"],
                                            token_count_scope=entry["token_count_scope"]):
+                if before is not None and request.workload["planned_cache"] == PLANNED_CACHE[CACHE_HIT]:
+                    server_wide[length] = _server_wide_reading(before, await read_vllm_prefill(run, target))
                 record = await run.request(target, client, request)
                 if record is None:
                     run.unfinished[target.name].add("prefill")
@@ -340,6 +376,43 @@ def _condition(rows, condition, planned, entry):
     }
 
 
+def _server_wide_exclusion(reading, records, planned):
+    if reason := reading.get("reason"):
+        return reason
+    requests, computed, seconds = (reading.get(key) for key in ("requests", "computed_tokens", "prefill_seconds"))
+    if (type(requests) is not int or type(computed) is not int or type(seconds) is not float
+            or not math.isfinite(seconds) or computed <= 0 or seconds <= 0):
+        return "vLLM recorded no usable prefill work for this length."
+    if len(records) != planned or any(
+            record.sent is not True or record.status != states.REQUEST_COMPLETED or record.http_status != 200
+            or not record.input_tokens for record in records):
+        return "Not every unique prompt completed with token usage."
+    if requests != planned:
+        return (f"vLLM recorded {requests:,} finished requests while Giraffe sent {planned:,}. "
+                + ("Other requests finished on this server." if requests > planned else
+                   "The metrics endpoint does not cover every request."))
+    prompt_tokens = sum(record.input_tokens for record in records)
+    if computed > prompt_tokens or not cache_matches(PLANNED_CACHE[COLD], computed, prompt_tokens - computed):
+        return f"vLLM computed {computed:,} of the {prompt_tokens:,} prompt tokens, so these prompts were not cold."
+    # Each prefill ends at the first token, so it cannot outlast the client's earliest mark.
+    longest = sum(min(mark for mark in (record.first_token_ms, record.first_reasoning_ms, record.first_output_ms,
+                                        record.elapsed_ms) if mark is not None) + WINDOW_TOLERANCE_MS for record in records)
+    if not seconds * 1000 <= longest:
+        return "vLLM's prefill time exceeds the time Giraffe measured for these requests."
+    return None
+
+
+def server_wide_row(reading, records, planned):
+    """vLLM's pooled rate over one length's unique prompts. Never a sample, and never compared."""
+    reason = _server_wide_exclusion(reading, records, planned)
+    row = {"state": states.PREFILL_UNAVAILABLE if reason else states.PREFILL_MEASURED,
+           "source": SERVER_WIDE_SOURCE, "scope": SERVER_WIDE_SCOPE, "reason": reason}
+    if reason is None:
+        row.update({key: reading[key] for key in ("requests", "computed_tokens", "prefill_seconds")},
+                   tokens_per_second=reading["computed_tokens"] / reading["prefill_seconds"])
+    return row
+
+
 @dataclass(frozen=True)
 class ValidatedCondition:
     expected: dict
@@ -410,6 +483,7 @@ def summary_text(lengths):
 def result(run, target):
     settings = _check_config(run.config, "prefill").prefill
     entries = run.observations[target.name].get("prefill", {})
+    server_wide = run.observations[target.name].get("prefill_server_wide")
     records = [record for record in run.records if record.target == target.name and "prefill" in record.check_ids]
     lengths = []
     context_rejected_at = next((length for length, entry in entries.items()
@@ -425,6 +499,11 @@ def result(run, target):
             **{key: entry.get(key) for key in ("local_input_tokens", "tokenizer", "token_count_scope", "window", "window_source")},
             "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry),
                            CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry)},
+            **({} if server_wide is None else {"server_wide": server_wide_row(
+                server_wide.get(length) or {"reason": entry.get("reason") or "The run stopped before this length finished."},
+                [record for record in rows if record.workload.get("planned_cache") == PLANNED_CACHE[COLD]],
+                settings.cold_repeats,
+            )}),
         })
     metrics = {"prefill": {"definition": {"id": DEFINITION_ID, "thresholds": dict(THRESHOLDS)}, "lengths": lengths}}
     summary = summary_text(lengths)

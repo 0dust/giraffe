@@ -136,6 +136,10 @@ ENGINE_METRIC_REFERENCES = {
     "tensorrt-llm": "Native /metrics iteration JSON is not a Prometheus contract; use a separate Prometheus exporter for GPU observations.",
     "mlx-lm": "mlx_lm.server does not expose a Prometheus /metrics endpoint; use a separate host/GPU exporter for system observations.",
 }
+# vLLM v1/metrics/{stats,loggers}.py observes both histograms once per finished request: the time from first
+# scheduled to first token, and the prompt tokens not taken from a cache (vLLM 0.13.0 or later).
+VLLM_PREFILL_SERIES = ("vllm:request_prefill_kv_computed_tokens_sum", "vllm:request_prefill_kv_computed_tokens_count",
+                       "vllm:request_prefill_time_seconds_sum", "vllm:request_prefill_time_seconds_count")
 CLOCK_EVENTS_METRIC = "DCGM_EXP_CLOCK_EVENTS_COUNT"
 GPU = {
     "DCGM_FI_DEV_FB_USED_BYTES": ("memory", "gauge", "bytes"),
@@ -935,6 +939,35 @@ async def read_runtime_metrics(config, target, url, timeout, parse_body):
             reason=f"Statistics unavailable ({type(exc).__name__}); instrumentation state unknown.",
         )
     return result
+
+
+def _parse_vllm_prefill(body, target, config):
+    counters = {name: {} for name in (*VLLM_PREFILL_SERIES, PROMPT_SOURCE_COUNTER)}
+    for line in body.decode("utf-8").splitlines():
+        match = LINE.fullmatch(line)
+        if not match or match[1] not in counters:
+            continue
+        name, labels, value, _ = match.groups()
+        if name == PROMPT_SOURCE_COUNTER and (strict_labels(labels) or {}).get("source") != "local_compute":
+            continue
+        if labels in counters[name] or not math.isfinite(float(value)):
+            return {"reason": "The metrics endpoint returned duplicate or invalid vLLM prefill series."}
+        counters[name][labels] = float(value)
+    if not all(counters[name] for name in VLLM_PREFILL_SERIES):
+        return {"reason": "The metrics endpoint lacks vLLM's prefill time and computed-token histograms. They need "
+                          "vLLM 0.13.0 or later with statistics logging on."}
+    return {"counters": counters}
+
+
+async def read_vllm_prefill(run, target):
+    """One read of vLLM's cumulative prefill counters by series, or the reason there is none."""
+    remaining = min(run.config.metrics_timeout_seconds, run.deadline - clock.monotonic())
+    if run.stop.is_set() or remaining <= 0:
+        return {"reason": "Run stopped or deadline reached."}
+    reading = await read_runtime_metrics(run.config, target, runtime_metrics_url(target), remaining, _parse_vllm_prefill)
+    if "reason" not in reading and reading["http_status"] != 200:
+        return {"reason": f"Expected a complete metrics response (HTTP 200), got HTTP {reading['http_status']}."}
+    return reading
 
 
 async def _scrape_runtime(run, target, phase, *, force=False):

@@ -22,7 +22,7 @@ from .models import CHECK_NAMES, PREFILL_SOURCES, CheckResult, RequestRecord, Re
 from .performance import UnavailableKpis, default_window_summaries
 from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
                       PREFILL_SCOPE, THRESHOLDS, saved_settings,
-                      summary_text as prefill_summary_text, validated_condition_summary)
+                      server_wide_row, summary_text as prefill_summary_text, validated_condition_summary)
 from .reporting import comparison_summary, ollama_version, request_count_breakdown, request_count_summary
 from .server_errors import server_error_lines
 
@@ -88,6 +88,16 @@ def _prefill_measurement(candidate: Any, condition: str, length: int, planned: i
     return result
 
 
+def _prefill_server_wide(saved: Any, planned: int, known_definition: bool, records: list[RequestRecord]) -> dict:
+    """Recompute the saved server-wide row so altered or outdated evidence cannot show a rate."""
+    row = saved if isinstance(saved, dict) else {}
+    if row.get("state") == states.PREFILL_UNAVAILABLE and isinstance(row.get("reason"), str) and row["reason"]:
+        return server_wide_row({"reason": row["reason"]}, records, planned)
+    expected = server_wide_row(row, records, planned)
+    return expected if known_definition and row == expected else server_wide_row(
+        {"reason": _PREFILL_INCONSISTENT}, records, planned)
+
+
 def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
     """Project each saved Prefill check once, covering every configured length."""
     checks = [check for check in report.checks if check.id == "prefill"
@@ -132,7 +142,12 @@ def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
             for row in measurements.values():
                 if version and row["state"] == states.PREFILL_MEASURED and row["source"] == "ollama.timings":
                     row["engine_version"] = version
-            lengths.append({"requested_input_tokens": length, "conditions": measurements})
+            entry = {"requested_input_tokens": length, "conditions": measurements}
+            if len(candidates) == 1 and "server_wide" in candidates[0]:
+                entry["server_wide"] = _prefill_server_wide(
+                    candidates[0]["server_wide"], settings.cold_repeats, known_definition,
+                    records_by_condition[check.target, length, PLANNED_CACHE[COLD]])
+            lengths.append(entry)
         summary = prefill_summary_text(lengths)
         if isinstance(note := prefill.get("note"), str) and note:
             summary += f" · {note}"
