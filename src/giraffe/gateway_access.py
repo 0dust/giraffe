@@ -291,31 +291,34 @@ async def execute(run, target, client):
 
 # Params of an unverified case's code, from its row (the code comes from GATEWAY_ACCESS_CASE_REASONS).
 _CASE_PARAMS = {
-    "identity_unavailable": lambda row, stop_kind: {"identity": row["identity"]},
-    "identity_changed": lambda row, stop_kind: {"identity": row["identity"]},
-    "auth_header_unverified": lambda row, stop_kind: {"identity": row["identity"]},
-    "fallback_reported": lambda row, stop_kind: {"request_id": row["request_id"]},
-    "model_group_mismatch": lambda row, stop_kind: {"request_id": row["request_id"]},
-    "incomplete_or_unsupported_response": lambda row, stop_kind: {
+    "identity_unavailable": lambda row: {"identity": row["identity"]},
+    "identity_changed": lambda row: {"identity": row["identity"]},
+    "auth_header_unverified": lambda row: {"identity": row["identity"]},
+    "fallback_reported": lambda row: {"request_id": row["request_id"]},
+    "model_group_mismatch": lambda row: {"request_id": row["request_id"]},
+    "incomplete_or_unsupported_response": lambda row: {
         "request_id": row["request_id"],
         **({"http_status": row["http_status"]} if row["http_status"] is not None else {})},
-    "run_stopped": lambda row, stop_kind: {"stop_kind": stop_kind},
 }
 
 
-def _unverified_reasons(cases, stop_kind):
-    """The distinct case reason of every unverified case, in order (the first case's params)."""
+def _unverified_reasons(cases, stopped):
+    """The distinct case reason of every unverified case, in order (the first case's params).
+
+    ``stopped`` is the reason of this target's own stop, which a run_stopped case carries.
+    """
     first = {}
     for row in cases:
         if row["observed"] == states.GATEWAY_ACCESS_UNVERIFIED:
             first.setdefault(row.get("reason"), row)
-    return [rc.mapped_reason(rc.GATEWAY_ACCESS_CASE_REASONS, reason,
-                             **_CASE_PARAMS.get(reason, lambda row, stop_kind: {})(row, stop_kind))
+    return [stopped if reason == states.GATEWAY_ACCESS_REASON_RUN_STOPPED else
+            rc.mapped_reason(rc.GATEWAY_ACCESS_CASE_REASONS, reason,
+                             **_CASE_PARAMS.get(reason, lambda row: {})(row))
             for reason, row in first.items()]
 
 
-def evaluate_access(settings, rows, records, *, stop_kind="none"):
-    """The access verdict with its reasons; ``stop_kind`` is this target's stop, named by a run_stopped case."""
+def evaluate_access(settings, rows, records, *, stopped):
+    """The access verdict with its reasons; ``stopped`` is the reason a run_stopped case carries."""
     cases = []
     for row in rows:
         states.check_gateway_access_observation(row["observed"], row.get("reason"))
@@ -338,7 +341,7 @@ def evaluate_access(settings, rows, records, *, stop_kind="none"):
         # No cases leads with the missing configuration, a one-sided matrix with the missing side.
         why = ([rc.reason("gateway_not_configured")] if not cases else
                [rc.reason("access_matrix_incomplete", expected_values=sorted(expected)),
-                *_unverified_reasons(cases, stop_kind)] if not matrix else _unverified_reasons(cases, stop_kind))
+                *_unverified_reasons(cases, stopped)] if not matrix else _unverified_reasons(cases, stopped))
     if (reason := preparation_failure_reason(records)) and status == "pass":
         status, summary, why = "inconclusive", reason, [rc.reason("not_dispatched")]
     metrics = {"evidence_version": EVIDENCE_VERSION,
@@ -353,8 +356,9 @@ def result(run, target):
     observation = run.observations[target.name].get("gateway_access", {})
     records = [record for record in run.records if record.target == target.name
                and "gateway_access" in record.check_ids]
-    status, summary, metrics, why = evaluate_access(settings, observation.get("cases", []), records,
-                                                    stop_kind=run.halt_kind(target.name))
+    status, summary, metrics, why = evaluate_access(
+        settings, observation.get("cases", []), records,
+        stopped=run.halt_reason(target.name) or rc.reason("run_stopped", stop_kind=run.halt_kind(target.name)))
     cases = metrics["cases"]
     # The report also saves the target's case ledger alongside the check metrics.
     if "cases" in observation:

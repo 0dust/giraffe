@@ -1427,7 +1427,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
             "incomplete_or_unsupported_response": "incomplete_or_unsupported_response",
             "auth_header_unverified": "auth_header_unverified", "identity_conflict": "credentials_not_distinct",
             "unsupported_profile": "gateway_profile_unsupported", "run_deadline": "time_limited",
-            "run_stopped": "run_stopped", "request_budget_exhausted": "budget_limited",
+            "request_budget_exhausted": "budget_limited",
             "request_not_dispatched": "not_dispatched"},
         "ATTRIBUTION_READER_STATES": {"unsupported": "spend_logs_unsupported", "unavailable": "spend_logs_unavailable"},
     }

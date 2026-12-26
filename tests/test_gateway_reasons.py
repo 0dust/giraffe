@@ -273,7 +273,7 @@ def test_an_unprepared_probe_leads_and_the_stopped_case_names_the_stop(monkeypat
     check = _executed_access(monkeypatch, access_config(stop_after_errors=1), lambda client: monkeypatch.setattr(
         client._client, "build_request", invalid_request))
     assert_reasons(check, "not_dispatched", sentence="Access policy unverified: configure a supported profile")
-    assert_reason_codes(check, ["not_dispatched", ("run_stopped", {"stop_kind": "error_threshold"})])
+    assert_reason_codes(check, ["not_dispatched", ("error_threshold_reached", {"max_errors": 1})])
 
 
 def test_a_passed_matrix_with_an_unprepared_access_request_is_not_dispatched():
@@ -298,7 +298,8 @@ def test_a_passed_matrix_with_an_unprepared_access_request_is_not_dispatched():
 def test_the_access_case_table_covers_every_unverified_case_reason():
     """Every reason an unverified case row can hold is mapped (table B2); evidence literals never are."""
     assert rc.GATEWAY_ACCESS_EVIDENCE < set(states.GATEWAY_ACCESS_REASONS)
-    assert set(rc.GATEWAY_ACCESS_CASE_REASONS) == set(states.GATEWAY_ACCESS_REASONS) - rc.GATEWAY_ACCESS_EVIDENCE
+    assert set(rc.GATEWAY_ACCESS_CASE_REASONS) == (
+        set(states.GATEWAY_ACCESS_REASONS) - rc.GATEWAY_ACCESS_EVIDENCE - {"run_stopped"})
 
 
 # --- gateway_policy ---------------------------------------------------------------------------------
@@ -749,5 +750,7 @@ def test_access_run_stopped_case_names_this_targets_endpoint_abort(monkeypatch, 
         _abort_endpoint(run, target)
     check = result(run, target)
     assert check.summary.startswith("Access policy unverified:")
-    assert ("run_stopped", {"stop_kind": "endpoints_unresponsive" if aborted else "error_threshold"}) in [
+    # The hand-set abort records no reason, so only that case falls back to the stop kind.
+    assert (("run_stopped", {"stop_kind": "endpoints_unresponsive"}) if aborted
+            else ("error_threshold_reached", {"max_errors": 1})) in [
         (reason.code, reason.params) for reason in check.reasons]

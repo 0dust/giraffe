@@ -546,7 +546,7 @@ async def _execute(run, target, client, *, deferred=False):
 
 
 def _run_stopped(run, target):
-    return rc.reason("run_stopped", stop_kind=run.halt_kind(target.name))
+    return run.halt_reason(target.name) or rc.reason("run_stopped", stop_kind=run.halt_kind(target.name))
 
 
 def _not_exercised(run, target, planned=None):

@@ -984,7 +984,7 @@ async def test_access_only_counts_requests_admitted_to_transport(monkeypatch, li
     assert allowed["observed"] == "allow" and denied["observed"] == "unverified"
     assert denied["reason"] == case_reason and denied["request_id"] is None
     if limit == "stop":
-        assert_reasons(check, "run_stopped", sentence="Access policy unverified: configure a supported profile", stop_kind="user")
+        assert_reasons(check, "run_stopped_by_user", sentence="Access policy unverified: configure a supported profile")
     elif limit == "deadline":
         assert_reasons(check, "time_limited", sentence="Access policy unverified: configure a supported profile")
     else:

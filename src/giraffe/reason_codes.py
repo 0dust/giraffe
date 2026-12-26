@@ -570,8 +570,8 @@ LOAD_POINT_REASONS = {
     "correctness": "correctness_below_limit",
     "timing": "timing_limit_exceeded",
 }
-# gateway_access case ``reason`` of an unverified row (gateway_access.result); the five evidence
-# literals of allow / deny rows never reach it.
+# gateway_access case ``reason`` of an unverified row (gateway_access.evaluate_access); the five evidence
+# literals of allow / deny rows never reach it, and run_stopped carries the target's own stop reason.
 GATEWAY_ACCESS_CASE_REASONS = {
     "not_run": "unfinished",
     "request_cancelled": "cancelled",
@@ -584,7 +584,6 @@ GATEWAY_ACCESS_CASE_REASONS = {
     "identity_conflict": "credentials_not_distinct",
     "unsupported_profile": "gateway_profile_unsupported",
     "run_deadline": "time_limited",
-    "run_stopped": "run_stopped",
     "request_budget_exhausted": "budget_limited",
     "request_not_dispatched": "not_dispatched",
 }
