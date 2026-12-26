@@ -1706,7 +1706,7 @@ def test_baseline_load_acceptance_unverified_reason():
     check = baseline_check(compare_baseline(current, previous))
     assert_reasons(check, "baseline_load_acceptance_unverified",
                    sentence="1 not established in current. Preservation of previously accepted load is unverified.",
-                   not_established_in_current=1, not_tested_in_current=0, work_changed=0)
+                   not_established_in_current=1, not_tested_in_current=0, work_changed=0, unmatched_levels=0)
 
 
 @pytest.mark.usefixtures("local_tokenizer")

@@ -956,6 +956,8 @@ def _main(argv: list[str] | None = None) -> int:
                 from giraffe.summary_text import host_memory_comparison_lines, prefill_comparison_lines
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
+                for sentence in summary.get("load_levels", []):
+                    print(sentence)
                 print(f"Comparison: {status}. {summary['reason']}")
                 for name, rates in prefill_rates.items():
                     for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
