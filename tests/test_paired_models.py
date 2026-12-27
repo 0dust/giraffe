@@ -47,7 +47,7 @@ class Server:
         if body.get("stream"):
             delta = {"content": "yes", "reasoning_content": "Thinking."}
             event = {"model": reported, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-            chunks = [event, *([{"model": reported, "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}]
+            chunks = [event, *([{"model": custom.get("usage_model", reported), "choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 7}}]
                               if (body.get("stream_options") or {}).get("include_usage") else [])]
             text = "".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks) + "data: [DONE]\n\n"
             return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
@@ -229,10 +229,48 @@ def test_pairs_whose_warmup_another_model_answered_are_left_out(compare, rounds,
 @pytest.mark.parametrize("config, cap", [
     ({}, 32), ({"max_output_tokens": 4}, 4),
     ({"request_source": "builtin", "request_pack": None, "test_options": {"correctness": {"max_output_tokens": 4}}}, 4),
+    ({"request_pack": {"version": 1, "cases": [{"fixture_id": "q1", "messages": [{"role": "user", "content": "Question q1"}],
+                                                "scorer": "exact", "expected": "yes", "max_tokens": 4}]}}, 4),
 ])
 def test_warmups_stay_within_the_output_limit(compare, config, cap):
     _, _, server = compare("--rounds", "6", "--json", config=config)
     assert {body["max_tokens"] for body in server.bodies[::2]} == {cap}
+
+
+# A gateway names the served model in one stream event and the requested model in another, in either order.
+@pytest.mark.parametrize("served_first", [True, False])
+@pytest.mark.parametrize("served, left_out", [
+    (lambda model, case: f"{model}-2026", None),
+    (lambda model, case: "alpha" if case is None else model, "warmup_model_differs"),
+    (lambda model, case: "only-one", "same_model"),
+])
+def test_every_model_name_in_a_stream_counts(compare, served, left_out, served_first):
+    def reply(model, case, number):
+        names = [served(model, case), model]
+        return {"served": names[0]} | dict(zip(("model", "usage_model"), names if served_first else names[::-1], strict=True))
+    code, result, _ = compare("--rounds", "6", "--json", config={"stream": True}, reply=reply)
+    assert code == (2 if left_out else 0)
+    assert [pair["left_out"] for pair in result["report"]["cases"][0]["pairs"]] == [left_out] * 6
+
+
+def test_warmups_wait_as_long_as_the_question_they_precede(compare, tmp_path):
+    # Loading takes 5 seconds, longer than the run's own timeout.
+    builtin = {"request_source": "builtin", "request_pack": None, "request_timeout_seconds": 1}
+    override = {"test_options": {"correctness": {"request_timeout_seconds": 10}}}
+    code, result, _ = compare("--rounds", "6", "--json", config=builtin | override)
+    assert code == 0 and [case["complete_pairs"] for case in result["report"]["cases"]] == [6, 6, 6]
+
+    _, result, _ = compare("--rounds", "1", "--json", config=builtin | override, reply=lambda model, case, number: (
+        {"seconds": 60} if model == "beta" else {}))
+    assert "second never answered a warm-up request for 'beta' (last: timeout)" in result["report"]["reasons"][0]
+    assert "raise test_options.correctness.request_timeout_seconds" in result["report"]["reasons"][0]
+
+    path = tmp_path / "custom.json"
+    path.write_text(json.dumps([{"fixture_id": "mine", "messages": [{"role": "user", "content": "Question q1"}],
+                                 "scorer": "exact", "expected": "yes", "request_timeout_seconds": 10}]), encoding="utf-8")
+    _, result, _ = compare("--rounds", "6", "--json", config=builtin | {
+        "custom_fixtures": str(path), "stop_after_errors": 100})
+    assert {case["case"]: case["complete_pairs"] for case in result["report"]["cases"]}["mine"] == 6
 
 
 def test_an_invalid_target_url_is_a_usage_error(compare):
@@ -307,13 +345,15 @@ def test_the_starting_gpu_memory_limit_blocks_every_request(compare):
         "Target second: GPU 0 used 512 MiB before the run, above the 100 MiB limit.")
 
 
-@pytest.mark.parametrize("seconds, outcomes, pairs, reason", [
-    (60, {"ok": 6, "cancelled": 1}, 6, "Stopped in round 7 of 7, during a request to second"),
+@pytest.mark.parametrize("seconds, status, outcomes, pairs, reason", [
+    (60, 200, {"ok": 6, "cancelled": 1}, 6, "Stopped in round 7 of 7, during a request to second"),
     # The reply arrives before the next memory sample.
-    (.001, {"ok": 7}, 7, "A limit was passed before the last reply finished"),
+    (.001, 200, {"ok": 7}, 7, "A limit was passed before the last reply finished"),
+    # The same reply also reaches the error limit, which alone would leave a complete schedule.
+    (.001, 500, {"ok": 6, "failed": 1}, 6, "A limit was passed before the last reply finished"),
 ])
 def test_passing_the_memory_limit_during_the_last_request_is_inconclusive(
-        compare, monkeypatch, seconds, outcomes, pairs, reason):
+        compare, monkeypatch, seconds, status, outcomes, pairs, reason):
     rss, samplers = [0], []
     monkeypatch.setattr(resources, "current_rss_bytes", lambda: rss[0])
     monkeypatch.setattr(resources.PhaseSampler, "_poll", lambda self: samplers.append(self))
@@ -324,9 +364,10 @@ def test_passing_the_memory_limit_during_the_last_request_is_inconclusive(
         rss[0] = 20 * 1024**2
         if seconds == 60:
             samplers[0].sample()
-        return {"seconds": seconds}
+        return {"seconds": seconds} | ({"status": status} if status != 200 else {})
 
-    code, result, server = compare("--rounds", "7", "--json", config={"max_memory_mb": 15}, reply=reply)
+    code, result, server = compare("--rounds", "7", "--json", config={"max_memory_mb": 15, "stop_after_errors": 1},
+                                   reply=reply)
     report = result["report"]
     assert len(server.sent) == 28 and report["cases"][0]["b"]["outcomes"] == outcomes
     assert code == 2 and not report["interrupted"] and report["cases"][0]["complete_pairs"] == pairs

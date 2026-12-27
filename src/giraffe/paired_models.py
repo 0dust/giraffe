@@ -9,6 +9,7 @@ from itertools import product
 
 import httpx
 
+from . import states
 from .answer_workload import answer_specs
 from .check_verdicts import access_remedy
 from .client import LLMClient, completion_url
@@ -116,8 +117,8 @@ async def compare_models(config: RunConfig, rounds: int,
                         run.stop_reason()
                         sampler.sample()
                         apply_samples()
-                        if run.memory_limit_reached or "max_duration_seconds" in run.limits_reached:
-                            stopped = f"A limit was passed before the last reply finished: {run.reason}."
+                        if passed := _limits_passed(run):
+                            stopped = f"A limit was passed before the last reply finished: {'; '.join(passed)}."
         except asyncio.CancelledError:
             asyncio.current_task().uncancel()
             stopped, interrupted = "Stopped before every round finished.", True
@@ -128,6 +129,16 @@ async def compare_models(config: RunConfig, rounds: int,
         if last is not None and last.server_message and config.retention != "none":
             on_server_message(target.name, last.server_message)
     return summarize(config, cases, rounds, run.records, stopped=stopped, interrupted=interrupted)
+
+
+def _limits_passed(run: _Run) -> list[str]:
+    """The time and memory limits passed. ``run.reason`` keeps only the first cause, which may be another one."""
+    passed = [states.STOP_MAX_DURATION] if "max_duration_seconds" in run.limits_reached else []
+    if run.memory_limit_reached:
+        memory = run.memory_limit_reason.params
+        passed.append(f"memory limit reached: RAM grew by {memory['growth_mib']:,} MiB, "
+                      f"over the {memory['limit_mib']:,} MiB limit")
+    return passed
 
 
 def _client(run: _Run, target: Target) -> LLMClient:
@@ -149,6 +160,20 @@ async def _send_watched(run: _Run, schedule: Coroutine[None, None, str | None]) 
         await asyncio.gather(monitor, return_exceptions=True)
 
 
+def _warmup(question: RequestSpec, case: RequestSpec) -> RequestSpec:
+    """A short unscored question sent under the limits of the measured one that follows it.
+
+    Asking for the same stream events keeps the model names in the two replies comparable.
+    """
+    options = dict(question.options)
+    if "stream_options" in case.options:
+        options["stream_options"] = case.options["stream_options"]
+    return case.model_copy(update={
+        "scenario": WARMUP, "messages": question.messages, "input_chars": question.input_chars, "options": options,
+        "max_tokens": min(WARMUP_MAX_TOKENS, case.max_tokens), "scorer": "none", "expected": None,
+        "expected_provided": False, "rubric": None, "tool_expectation": None, "schema_": None, "must_not_contain": None})
+
+
 async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple[LLMClient, LLMClient],
                 on_round: Callable[[int], None]) -> str | None:
     """Send every pair in order, one request at a time. Return why it ended early, or None."""
@@ -160,14 +185,12 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
             return f"it used its share of max_requests ({run.quotas[target.name]} of {run.config.max_requests})"
         return "the request was not completed"
 
-    output_cap = _check_config(run.config, "correctness").max_output_tokens
-    warmup = short_fixtures(run.config)[0].model_copy(update={
-        "scenario": WARMUP, "check_ids": ["correctness"], "scorer": "none", "expected": None,
-        "expected_provided": False, "max_tokens": min(WARMUP_MAX_TOKENS, output_cap)})
+    question = short_fixtures(run.config)[0]
+    warmups = [_warmup(question, case) for case in cases]
     for number, case in product(range(rounds), range(len(cases))):
         for side in pair_order(number, case):
             target = run.config.targets[side]
-            for spec in (warmup, cases[case]):
+            for spec in (warmups[case], cases[case]):
                 record, interrupted = None, False
                 if stop_reason() is None:
                     try:
@@ -183,7 +206,7 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
                 if record is None or interrupted:
                     return (f"Stopped in round {number + 1} of {rounds}, {'during' if interrupted else 'before'} "
                             f"a request to {target.name}: {stop_reason() or unsent_reason(target)}.")
-                if spec is warmup and not _loaded(record):
+                if spec is warmups[case] and not _loaded(record):
                     break
         if case == len(cases) - 1:
             on_round(number + 1)
@@ -216,7 +239,7 @@ def summarize(config: RunConfig, cases: list[RequestSpec], rounds: int, records:
         reasons.append(f"The server reported the same model for requests naming {a.model!r} and {b.model!r}, so those "
                        "pairs are left out. It may ignore the requested name.")
     if any(case["warmup_model_differs"] for case in short):
-        reasons.append("The server reported one model for a warm-up and another for the measured request after it, so "
+        reasons.append("The server reported different models for a warm-up and the measured request after it, so "
                        "those pairs are left out. The measured time may include loading the model.")
     if short:
         reasons.append(f"{len(short)} of {len(results)} cases have fewer than {MINIMUM_PAIRS} complete pairs.")
@@ -249,8 +272,7 @@ def _case_result(sent: dict, rounds: int, case: int, *, one_endpoint: bool) -> d
         pairs.append(pair)
         if any(pair[side]["outcome"] != "ok" for side in SIDES):
             pair["left_out"] = "incomplete"
-        elif one_endpoint and records["a"].observed_model and (
-                records["a"].observed_model == records["b"].observed_model):
+        elif one_endpoint and records["a"]._observed_models & records["b"]._observed_models:
             pair["left_out"] = "same_model"
         elif any(_model_changed(sent[WARMUP, side, number, case], records[side]) for side in SIDES):
             pair["left_out"] = "warmup_model_differs"
@@ -277,7 +299,8 @@ def _case_result(sent: dict, rounds: int, case: int, *, one_endpoint: bool) -> d
 
 
 def _model_changed(warmup: RequestRecord, measured: RequestRecord) -> bool:
-    return bool(warmup.observed_model and measured.observed_model) and warmup.observed_model != measured.observed_model
+    names = warmup._observed_models, measured._observed_models
+    return all(names) and names[0] != names[1]
 
 
 def _side_result(counted: list[RequestRecord], measured: list[RequestRecord], outcomes: Counter) -> dict:

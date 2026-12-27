@@ -1223,8 +1223,9 @@ class LLMClient:
                     raise _ProtocolError(rc.INVALID_REQUEST_ID, "completion request ID changed during the response")
                 record.server_request_id = server_id
             model = data.get("model")
-            if isinstance(model, str) and model:
+            if isinstance(model, str) and model and model != record.observed_model:
                 record.observed_model = model
+                record._observed_models.add(model)
             fingerprint = data.get("system_fingerprint")
             if isinstance(fingerprint, str) and fingerprint:
                 if len(fingerprint) > MAX_SERVER_ID_CHARS:
