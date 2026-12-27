@@ -6,7 +6,7 @@ Section lines carry a depth (0 is the section's own level) and each renderer ind
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
@@ -16,13 +16,15 @@ from .conditions import condition_display_name, condition_for
 from .display_format import elapsed, memory_size, number
 from .handoff import shell_word
 from .launch_settings import comparison_warnings, setting_change_text
-from .models import CHECK_NAMES, PREFILL_SOURCES
+from .models import CHECK_NAMES, PREFILL_SOURCES, load_shape_label
 from .reporting import _CACHE_SPLIT_METRICS, PREFILL_RATE_EXCLUSION_LABELS, comparison_target_for_display
+from .traffic import load_rate_text
 
 if TYPE_CHECKING:  # annotations only
     from .summary_model import ExtraSection, PerformanceBlock, RunSummary
 
 SectionLine = tuple[int, str]
+LoadLine = tuple[int, str, Sequence[str]]  # depth, text and the parts of it that must not break when wrapped
 OPTIONAL_NOTE = "Unsupported measurements stay unknown; this does not establish a workload failure."
 TELEMETRY_QUALIFIER = "Freshness and other traffic are qualified in report.json."
 TELEMETRY_SENTENCES = {
@@ -80,17 +82,97 @@ def key_result_text(line: dict) -> str:
     return f"{line['label']}: " + " · ".join(key_result_items(line))
 
 
-def load_workload_lines(workloads: list[dict]) -> list[SectionLine]:
-    """Each workload's setup name and verdict, then its key results one level in.
+def _load_level_label(point: dict) -> str:
+    if point["level"]:
+        return f"{point['level']} concurrent"
+    pattern = _load_pattern_label(point["pattern"], point["bursts"])
+    return f"{load_rate_text(point['rate'])} req/s · {pattern}" if point["rate"] else pattern
+
+
+def _valid_count(measured: dict) -> str:
+    valid, dispatched = measured["valid"], measured["dispatched"]
+    return f"{number(valid)} valid" if valid == dispatched else f"{number(valid)} of {number(dispatched)} valid"
+
+
+def _load_figures(group: dict) -> list[str]:
+    """The saved figures of one result group, in the order the ``Rows:`` legend names them."""
+    if not group["dispatched"]:
+        return ["no requests sent"]
+    if not group["completed"]:
+        return ["no completed responses", _valid_count(group)]
+    times = [group["first_answer_p95_ms"], group["completion_p95_ms"]]
+    requests, tokens = group["completed_requests_per_second"], group["aggregate_output_tokens_per_second"]
+    return [
+        "response time unknown (no valid responses)" if times == [None, None]
+        else " / ".join("unknown" if value is None else number(value) for value in times) + " ms",
+        "req/s unknown" if requests is None else f"{_rate(requests)} req/s",
+        "tok/s unknown (answer token counts incomplete)" if tokens is None else f"{_rate(tokens)} tok/s",
+        _valid_count(group),
+    ]
+
+
+def _load_level_reason(point: dict) -> str:
+    if point["status"] == states.CHECK_INCONCLUSIVE and (point["cut_short"] or not point["dispatched"]):
+        # A cut-short interference level blames missing evidence; only its groups say that the test was truncated.
+        return next((group["reason"] for group in point["groups"] if group["status"] == states.CHECK_INCONCLUSIVE),
+                    point["reason"])
+    return point["reason"]
+
+
+def _load_level_lines(points: list[dict]) -> list[LoadLine]:
+    """One row per tested level of a workload, copied from its saved measurements."""
+    lines: list[LoadLine] = []
+
+    def add(depth: int, label: str, *parts: str, units: Sequence[str] = ()) -> None:
+        lines.append((depth, f"{label}: " + " · ".join(parts), units))
+
+    if any(point["dispatched"] and point["type"] != "interference" for point in points):
+        legend = ["p95 first answer / completion", "completed req/s", "output tok/s", "valid"]
+        add(1, "Rows", *legend, units=legend)
+    shape = None
+    for point in points:
+        sent, groups = point["dispatched"], point["groups"]
+        separate = point["type"] == "mixed" and sent and len({(g["status"], g["reason"]) for g in groups}) > 1
+        depth, units = 1, []
+        if point["type"] == "interference":
+            # Its groups pool the baseline and probe windows, so their figures describe neither.
+            figures = [f"{_valid_count(point)} · no single response time or throughput: this level compares two windows"
+                       if sent else "no requests sent"]
+        elif point["type"] == "mixed":
+            figures = units = [_valid_count(point) if sent else "no requests sent"]
+        else:
+            depth, figures = 2, _load_figures(groups[0])
+            units = figures
+            if point["shape"] != shape:
+                shape = point["shape"]
+                lines.append((1, load_shape_label(shape), ()))
+        notes = []
+        if point["cut_short"] and sent:
+            notes.append("stopped early")
+        if point["status"] != states.CHECK_PASS and not separate:
+            notes.append(_load_level_reason(point))
+        add(depth, _load_level_label(point), check_status_label(point["status"]), *figures, *notes, units=units)
+        if point["type"] == "mixed" and sent:
+            for group in groups:
+                figures = _load_figures(group)
+                verdict = [check_status_label(group["status"])] if separate else []
+                reason = [group["reason"]] if separate and group["status"] != states.CHECK_PASS else []
+                add(2, load_shape_label(group["shape"]), *verdict, *figures, *reason, units=figures)
+    return lines
+
+
+def load_workload_lines(workloads: list[dict]) -> list[LoadLine]:
+    """Each workload's setup name and verdict, then its key results and tested levels one level in.
 
     With one workload its finding is the check's own, already on the check row, so only the verdict is repeated."""
-    lines: list[SectionLine] = []
+    lines: list[LoadLine] = []
     for workload in workloads:
         head = f"{workload['title']}: {check_status_label(workload['status'])}"
         if len(workloads) > 1:
             head += f" · {workload['reason']}"
-        lines.append((0, head))
-        lines.extend((1, key_result_text(line)) for line in workload["key_results"])
+        lines.append((0, head, ()))
+        lines.extend((1, key_result_text(line), key_result_items(line)) for line in workload["key_results"])
+        lines.extend(_load_level_lines(workload["points"]))
     return lines
 
 
@@ -321,6 +403,10 @@ _LOAD_POINT = re.compile(r"^load_primary_(?:combinations|mixed|stress)_[a-z_]+?_
 LOAD_PATTERN_LABELS = {"constant": "Constant", "poisson": "Poisson", "bursts": "Bursts only"}
 
 
+def _load_pattern_label(pattern: str, bursts: Any) -> str:
+    return LOAD_PATTERN_LABELS[pattern] + (" + bursts" if bursts and pattern != "bursts" else "")
+
+
 def progress_stage_title(scenario: str, config=None, *, preparing: bool = False) -> str | None:
     """Stage name plus what distinguishes this condition within its check."""
     title = stage_name(scenario, config)
@@ -341,8 +427,7 @@ def progress_stage_title(scenario: str, config=None, *, preparing: bool = False)
         parts.append(f"{rate:g} req/s")
     if traffic and traffic["pattern"] != "concurrent":
         # The run page's traffic label (loadPointLabel in app.js): equal rates of two patterns stay distinct.
-        parts.append(LOAD_PATTERN_LABELS[traffic["pattern"]]
-                     + (" + bursts" if traffic["bursts"] and traffic["pattern"] != "bursts" else ""))
+        parts.append(_load_pattern_label(traffic["pattern"], traffic["bursts"]))
     return " · ".join(parts)
 
 
@@ -397,9 +482,13 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _rate(value: float) -> str:
+    """Two decimals, or three significant digits where those would show a measured rate as zero."""
+    return f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
+
+
 def _prefill_rate(value: float) -> str:
-    rendered = f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
-    return f"{rendered} tok/s"
+    return f"{_rate(value)} tok/s"
 
 
 def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
