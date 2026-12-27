@@ -76,6 +76,20 @@ def scheduling_delay_windows(run):
     return _delays(snapshot["windows"] + ([snapshot["overflow_window"]] if snapshot["overflow_window"] else []))
 
 
+def output_timing_complete(records, delay_windows=()):
+    """Every reply has a usable output window, and no scheduling delay touches its request. The whole request
+    counts, because a stall ending just before the first read records a late window."""
+    delays = _delays(delay_windows)
+    for record in records:
+        window = output_window(record)
+        if window is None or window[1] - window[0] < MIN_OVERLAP_MS:
+            return False
+        index = bisect_right(delays.ends, record.timing_start_ms)
+        if index < len(delays.windows) and delays.windows[index][0] < window[1]:
+            return False
+    return True
+
+
 def _overlap(a, b, delay_windows):
     if a is None or b is None:
         return False
