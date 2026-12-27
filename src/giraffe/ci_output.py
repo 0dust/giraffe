@@ -224,6 +224,8 @@ def _md_lines(summary: RunSummary) -> list[str]:
         if target in summary.telemetry:
             lines.extend([f"### {_md(telemetry_title(summary, target))}", ""])
             lines.extend(f"- {_md(sentence)}" for sentence in telemetry_sentences(summary.telemetry[target]))
+            if text := summary.speculation.get(target):
+                lines.append(f"- {_md(text)}")
             lines.append("")
     for target in summary.targets:
         if target in summary.placement:

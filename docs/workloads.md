@@ -1336,6 +1336,20 @@ values can describe an earlier scheduler interval even when a scrape succeeds.
 Zero or absent gauges do not prove speculation is disabled, and a positive gauge
 does not establish activity during this run, request attribution or speedup.
 
+**Speculative decoding, requested and observed** compares the speculative config
+recorded for the launch with these metrics. It can report that drafts were active,
+that vLLM's average proposal length differs from the request, that no drafts were
+proposed while tokens were generated, or that the server reported no speculative
+activity. For SGLang it can only report activity, because a zero gauge does not show
+whether speculation is off. The comparison cannot run without a readable request or
+usable metrics. If the config holds a model path or `prompt_lookup` settings, Giraffe
+redacts it. Record the method and token count instead, for example
+`targets[].deployment.extension.requested_speculative_config: {"method": "eagle3", "num_speculative_tokens": 3}`.
+Older vLLM versions that export `vllm:gpu_cache_usage_perc` are detected as
+`vllm-legacy`, which has no speculative counters in Giraffe. Set
+`metrics_profile: vllm-v1` for those servers. The result also appears in the terminal
+and CI summaries when a request is recorded. It never changes a verdict or exit code.
+
 To block inference traffic until every selected GPU has a fresh memory reading
 within a configured limit, see [Limit GPU memory before starting](running.md#limit-gpu-memory-before-starting).
 That preflight accepts both `DCGM_FI_DEV_FB_USED` (MiB) and
