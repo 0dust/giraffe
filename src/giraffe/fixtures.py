@@ -27,7 +27,8 @@ from referencing.exceptions import Unresolvable
 from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
-from giraffe.message_content import (ImageData, accepted_content, image_count, images_omitted, without_quoted_images)
+from giraffe.message_content import (ImageData, accepted_content, image_count, images_omitted, text_chars,
+                                     without_quoted_images)
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence,
                            RecallDiagnostic, RequestPackCase, RequestRecord, RequestSpec, ResponseWarning, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation,
@@ -1483,8 +1484,6 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
     cannot override target, messages, streaming, token budgets or response count.
     Explicit request token budgets and timeouts are independent of suite defaults.
     """
-    from giraffe.question_stack import message_chars
-
     try:
         raw = Path(path).read_bytes()
         data = json.loads(raw.decode("utf-8"))
@@ -1536,7 +1535,7 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
                 raise ValueError("json scorer requires a schema")
             if spec.schema_ is not None:
                 validated_json_schema(spec.schema_)
-            spec.input_chars = sum(map(message_chars, spec.messages))
+            spec.input_chars = sum(text_chars(message["content"]) for message in spec.messages)
             spec.workload = {**spec.workload, "request_source": "custom_fixtures"}
             ids.add(spec.fixture_id)
             fixtures.append(spec)

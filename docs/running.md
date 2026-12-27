@@ -412,7 +412,8 @@ its report was saved), or the report file it is given, and validates it like `--
 `--manifest`.
 Saved configurations keep API keys as environment-variable names, so define those
 variables first. They do not keep [images](workloads.md#images-in-saved-questions), so a run
-whose questions include images also needs `--request-pack FILE` with the original questions. The new run always gets its own output directory. In `report.html`,
+whose request pack includes images also needs `--request-pack FILE` with the original questions.
+Custom fixtures are read again from their file. The new run always gets its own output directory. In `report.html`,
 **Choose checks for next run** builds this command for the checks you pick, and offers
 a portable command for people without the run folder.
 

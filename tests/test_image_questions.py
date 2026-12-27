@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import random
 import shlex
 import shutil
 import subprocess
@@ -399,20 +400,75 @@ def test_every_part_of_an_image_is_found():
     data = base64.b64encode(hashlib.sha512(b"fruit").digest() * 3).decode()
     images = image_data([user(image("data:image/png;base64," + data), image())])
     for length in range(1, 41):
-        assert all(images.has_part_in(data[at:at + length]) for at in range(len(data) - length + 1)), length
-    # Other text can touch the data, on either side and in any amount.
-    for before, after in ((0, 1), (1, 0), (7, 90), (90, 7), (300, 300)):
-        assert all(images.has_part_in("x" * before + data[at:at + 20] + "y" * after) for at in range(len(data) - 19))
-    assert not images.has_part_in("a" * 20) and not images.has_part_in("fruit") and not images.has_part_in("xy" * 300)
+        assert all(images.parts_in(data[at:at + length]) == [(0, length)] for at in range(len(data) - length + 1)), length
+    assert images.parts_in("a" * 20) == images.parts_in("fruit") == images.parts_in("xy" * 300) == []
 
 
-@pytest.mark.parametrize("quoted", [DATA * 2, DATA * 4, DATA[:100] + DATA[200:300], DATA + "x" * 1000, "x" * 1000 + DATA,
-                                    base64.b64encode(b"another image" * 9).decode() + DATA],
-                         ids=["twice", "four times", "two parts", "text after", "text before", "two images"])
-def test_image_data_is_removed_whatever_it_touches(quoted):
+def test_exactly_the_characters_of_20_character_quotes_are_found():
+    pick = random.Random(367)
+    for alphabet in ("AB", "ABCD", "abcdefghijklmnopqrstuvwxyz") * 100:
+        def letters(low, high):
+            return "".join(pick.choices(alphabet, k=pick.randint(low, high)))  # noqa: B023
+
+        sent = [letters(20, 200) for _ in range(3)]
+        answer = letters(20, 40)
+        for _ in range(4):
+            source = pick.choice(sent)
+            start = pick.randrange(len(source))
+            answer += source[start:start + pick.randint(5, 80)] + letters(0, 30)
+        quoted = {at + offset for at in range(len(answer) - 19) for offset in range(20)
+                  if any(answer[at:at + 20] in data for data in sent)}
+        assert {at for start, end in ImageData(sent).parts_in(answer) for at in range(start, end)} == quoted
+
+
+@pytest.mark.parametrize("quoted,left", [
+    (DATA * 2, "*"), (DATA * 4, "*"), (DATA[:100] + DATA[200:300], "*"),
+    (base64.b64encode(b"another image" * 9).decode() + DATA, "*"),
+    (DATA + "x" * 1000, "*" + "x" * 1000), ("x" * 1000 + DATA, "x" * 1000 + "*"), (DATA[:300] + "x" * 1000, "*" + "x" * 1000),
+], ids=["twice", "four times", "two parts", "two images", "text after", "text before", "cut, then text"])
+def test_image_data_is_removed_whatever_it_touches(quoted, left):
     images = image_data([user(image(), image(data_url(b"another image" * 9)))])
     for prefix in ("", "data:image/png;base64,"):
-        assert without_quoted_images(f"see {prefix}{quoted} end", images) == f"see {prefix}[image data omitted] end"
+        assert without_quoted_images(f"see {prefix}{quoted} end", images) == (
+            f"see {prefix}{left.replace('*', '[image data omitted]')} end")
+
+
+def svg(shape, header='<svg width="9'):
+    return base64.b64encode(f'{header}"><{shape}/></svg>'.encode()).decode()
+
+
+def test_another_image_that_starts_with_the_same_header_is_kept():
+    question, answer = svg('rect fill="red"'), svg('circle r="4" fill="blue"', '<svg width="80')
+    assert question[:17] == answer[:17] and question[:18] != answer[:18]
+    images = image_data([user(image("data:image/svg+xml;base64," + question))])
+    assert without_quoted_images(answer, images) == answer
+
+    # A longer header cannot be told from a quote that was cut. It is removed, and the other image's own data stays.
+    header = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 9 9'
+    question, answer = svg('rect fill="red"', header), svg('circle r="4" fill="blue??>"', header)
+    images = image_data([user(image("data:image/svg+xml;base64," + question))])
+    own = answer[next(at for at in range(len(answer)) if answer[at] != question[at]):]
+    assert "/" in own and len(own) > 40
+    for slash in ("/", "\\/", "%2F"):
+        assert without_quoted_images(answer.replace("/", slash), images) == "[image data omitted]" + own.replace("/", slash)
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("retention", ["all", "none"])
+def test_judges_receive_another_image_the_model_made(tmp_path, retention):
+    question, answer = svg('rect fill="red"'), svg('circle r="4" fill="blue"', '<svg width="80')
+    asked = case([user(text("Draw a blue circle instead."), image("data:image/svg+xml;base64," + question))],
+                 scorer="judge", rubric="A blue circle.", expected="a circle")
+    output, path = tmp_path / "run", tmp_path / "giraffe.json"
+    with server(answer) as (url, _), server('{"reason":"Blue circle.","verdict":true}') as (judge_url, judged):
+        path.write_text(json.dumps({
+            "config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}], "checks": ["correctness"],
+            "request_source": "request_pack", "request_pack": {"version": 1, "cases": [asked]}, "retention": retention,
+            "judging": {"judges": [{"name": "judge", "url": judge_url, "model": "judge"}]}}))
+        main(["run", "--config", str(path), "--skip-preflight", "--output", str(output)])
+    assert judged and all(answer.encode() in body and question.encode() not in body for body in judged)
+    outputs = {record.output for record in load_report(output).requests if record.fixture_id == "pack:fruit"}
+    assert outputs == ({answer} if retention == "all" else {""})
 
 
 def test_a_run_reads_and_hashes_its_images_once(monkeypatch):
@@ -787,6 +843,23 @@ def test_a_fixture_label_named_images_does_not_make_it_an_image_question(tmp_pat
         return [spec.fixture_id for spec in _shape_sources(config.load_test, shape.split("_")[0], specs)]
 
     assert chosen(workload={"images": 2}) == chosen() == ["fruit", "plain"]
+
+
+def test_a_fixture_is_sized_by_its_message_text(tmp_path):
+    call = {"id": "one", "type": "function", "function": {"name": "find", "arguments": "x" * 3000}}
+    spec, = load_custom_fixtures(custom_file(tmp_path, [
+        {"role": "user", "content": "Which fruit?"}, {"role": "assistant", "content": "Looking.", "tool_calls": [call]},
+        {"role": "user", "content": "Well?"}]))
+    assert spec.input_chars == len("Which fruit?" "Looking." "Well?")
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+def test_a_custom_fixture_run_sends_its_images_again_from_the_original_file(tmp_path):
+    with server() as (url, bodies):
+        main(["run", "--config", write_config(tmp_path, url, "fixtures"), "--skip-preflight", "--output", str(tmp_path / "one")])
+        before = len(bodies)
+        assert main(["run", "--from", str(tmp_path / "one"), "--skip-preflight", "--output", str(tmp_path / "two")]) != 4
+    assert any(CANARY.encode() in body for body in bodies[before:])
 
 
 def test_load_never_guesses_the_size_of_an_image_question():

@@ -413,12 +413,15 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   `giraffe preview`. If the server quotes the image data in an error or an answer,
   Giraffe replaces it with `[image data omitted]` before saving it or sending it to a
   judge. Answers are scored as received. Each response is checked against every image of
-  the run. Fragments shorter than 20 characters that do not follow a data URL prefix are
+  the run, and only the matching characters are replaced. If the answer is another image,
+  a header of 20 or more characters that both share is replaced too, so a judge sees the
+  rest of that answer without it. Fragments shorter than 20 characters that do not follow a data URL prefix are
   not recognized. Files and commands you ask for that must run again keep the images:
   `--save-config`, imported datasets, and in the UI the configuration export and
   **Copy CLI** before a run.
-- **Run again:** `giraffe run --from RUN_DIR` needs the original questions, so add
-  `--request-pack FILE`. Two runs count as the same workload only if their images are
+- **Run again:** `giraffe run --from RUN_DIR` needs the original questions. For a request
+  pack, add `--request-pack FILE`. Custom fixtures are read again from their file, so keep
+  it in place and do not add the flag. Two runs count as the same workload only if their images are
   identical.
 - **Sizes and tokens:** previews and results show the text characters and the number of
   images. Giraffe does not estimate image tokens. Load test picks questions by input length,
