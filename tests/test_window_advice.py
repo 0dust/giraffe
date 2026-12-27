@@ -259,6 +259,23 @@ def test_plain_text_generation_window_is_named_only_with_an_itl_value():
         assert action == (f'Choose "{label(value, "full:generation")}" in the Measurement menu.' if has_value else None)
 
 
+def test_token_timing_and_reasoning_that_another_check_recorded_name_its_window():
+    events = [{"kind": "answer", "at_ms": at, "read_id": at, "token_count": 5} for at in (10, 100)]
+    unverified = record("tool", **{**PACE_BASE, "check_ids": ["tools"], "scenario": "tools", "tool_calls": [{"function": {"name": "test"}}],
+                                   "workload": {"token_evidence": {"logprobs": "shape_unverified"}}})
+    answer = record("answer", **{**PACE_BASE, "start": 2000, "end": 3000, "check_ids": ["correctness"], "scenario": "correctness_c1",
+                                 "output_events": events, "workload": {"token_evidence": {"logprobs": "supported"}}})
+    thought = record("thought", **{**PACE_BASE, "start": 4000, "end": 5500, "check_ids": ["json"], "scenario": "json_c1",
+                                   "reasoning": "private thought", "first_reasoning_ms": 5, "reasoning_tokens": 3})
+    value = run(unverified, answer, thought)
+    named = assert_window_advice(value)
+    for key in ("itl", "tpot_direct", "tpot", "generation_pace"):
+        assert named["full:tools", key] == "full:correctness_c1", key
+    assert named["full:tools", "first_reasoning"] == named["full:correctness_c1", "first_reasoning"] == "full:json_c1"
+    # Without a window that has it, the advice is still to run the check that would.
+    assert rows(run(unverified), "full:tools")["itl"]["action"].startswith("Run a plain-text Generation check: ")
+
+
 @pytest.mark.parametrize("updates", [
     {"status": "failed", "valid": False, "http_status": 429},
     {"status": "cancelled", "valid": False, "intentional": True, "error_code": "intentional_cancellation"}])
