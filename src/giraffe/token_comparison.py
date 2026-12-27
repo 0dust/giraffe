@@ -16,14 +16,18 @@ When a result is definite:
      An answer with reasoning inside is unknown.
    The server's count is trusted. Tokens that it neither shows, counts nor lists cannot be noticed, and neither can
    a count that is too low by as many tokens as the list leaves out or merges.
-2. All replies in one run agree on their tokens, text, token count and finish reason.
+2. All replies in one run agree on their tokens, text, token count and finish reason. The run has the readings of
+   rule 3 that any of its replies has.
 3. Servers report the stop token in different ways, so it never decides a result. The last listed token may
    be the stop token when the answer is complete without it or the request sets a stop option. Then the reply has
    two readings: with that token and without it. The runs are different only when no reading of one matches a
    reading of the other.
-4. The runs are identical only when their listed tokens, text, token counts and finish reasons all match, and the
-   tokens have IDs. Different tokens can have the same bytes, so without IDs the result is "same bytes", and a
-   position is the first token whose bytes differ.
+4. Tokens with IDs are compared by their IDs alone. Their bytes only show that the list is complete, because servers
+   can show a token's text with a later token, as llama.cpp does while the text may begin a stop string. For the
+   same reason, IDs in one run are never compared with bytes in the other.
+5. The runs are identical only when their token IDs, text, token counts and finish reasons all match. Different
+   tokens can have the same bytes, so without IDs the result is "same bytes", and a position is the first token
+   whose bytes differ.
    When only the finish reasons differ, the result is "same tokens, different ending".
 
 Everything else is unknown.
@@ -75,7 +79,9 @@ REASONS: dict[str, tuple[str, str | None]] = {
         "unless the server refuses it or request_options sets stream_options."),
     "token_data_incomplete": ("The token data does not match every token the server counted", None),
     "last_token_unclear": ("The replies match up to a last token that may be the stop token", None),
-    "identity_differs": ("The runs identify tokens in different ways", None),
+    "identity_differs": (
+        "Only some replies have token IDs",
+        "Token IDs cannot be compared with token bytes. Request token IDs in both runs or in neither."),
     "replies_vary": ("Repeated replies differ within one run", None),
     "text_differs": ("The reported tokens match but the reply text differs", None),
     "token_counts_differ": ("The reported tokens match but the server's token counts differ", None),
@@ -117,7 +123,7 @@ def _entry(value: Any, *separate: Any) -> tuple[int | None, bytes | None]:
     if not isinstance(value, dict):
         return None, None
     # llama.cpp and mlx-lm call it "id". Other servers call it "token_id".
-    ids = [item for item in (value.get("id"), value.get("token_id"), *separate) if item is not None]
+    ids = [*(item for item in (value.get("id"), value.get("token_id")) if item is not None), *separate]
     # vLLM's return_tokens_as_token_ids writes the ID in place of the token's text.
     if isinstance(token := value.get("token"), str) and (named := re.fullmatch("token_id:([0-9]{1,19})", token)):
         ids.append(int(named[1]))
@@ -184,8 +190,7 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     if len(has_id) > 1 or len(has_bytes) > 1:
         return unusable("token_identity_missing")
     if has_id == {True}:
-        # llama.cpp gives a character built from several tokens the last token's ID and all of its bytes.
-        identity = "id+bytes" if has_bytes == {True} else "id"
+        identity = "id"
     elif all(raw and _REPLACEMENT_CHARACTER not in raw for raw in pieces):
         identity = "bytes"
     else:
@@ -199,7 +204,7 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     # it, so the last token may be the stop token even when the answer needs it.
     sets_stop = any(value and "stop" in key for key, value in options.items())
     may_end_with_stop = stopped and sets_stop
-    if identity == "id":
+    if has_bytes == {False}:
         from .fixtures import final_answer
         if final_answer(record.output)[1]:
             return unusable("reasoning_or_tool_call")  # Only listed text shows that the list holds it.
@@ -216,8 +221,7 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     if not complete:
         return unusable("token_data_incomplete")
 
-    sequence = [f"{token_id}:{raw.hex()}" if identity == "id+bytes" else str(token_id) if identity == "id" else raw.hex()
-                for token_id, raw in entries]
+    sequence = [str(token_id) if identity == "id" else raw.hex() for token_id, raw in entries]
     return AnswerTokens(request_sha256=request_sha256, identity=identity, count=len(sequence), sequence=sequence,
                         sha256=tokens_sha256(sequence),
                         sha256_without_stop=tokens_sha256(sequence[:-1] if may_end_with_stop else sequence),
@@ -242,14 +246,15 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
     if len({reply.answer_tokens.identity for side in SIDES for reply in replies[side]}) > 1:
         return result(UNKNOWN, "identity_differs")
     if sides := [side for side in SIDES if len({
-            (reply.answer_tokens.sha256, reply.answer_tokens.sha256_without_stop, reply.answer_tokens.text_sha256,
-             reply.completion_tokens, reply.finish_reason) for reply in replies[side]}) > 1]:
+            (reply.answer_tokens.sha256, reply.answer_tokens.text_sha256, reply.completion_tokens, reply.finish_reason)
+            for reply in replies[side]}) > 1]:
         return result(UNKNOWN, "replies_vary", sides)
     # The replies in a run agree on all of that, so any one of them stands for the run.
     old, new = (replies[side][0] for side in SIDES)
     by_bytes = old.answer_tokens.identity == "bytes"
     if old.answer_tokens.sha256 != new.answer_tokens.sha256:
-        readings = ({reply.answer_tokens.sha256, reply.answer_tokens.sha256_without_stop} for reply in (old, new))
+        readings = ({digest for reply in replies[side] for digest in (
+            reply.answer_tokens.sha256, reply.answer_tokens.sha256_without_stop)} for side in SIDES)
         if set.intersection(*readings):
             return result(UNKNOWN, "last_token_unclear")
         sequences = {side: next((reply.answer_tokens.sequence for reply in replies[side]

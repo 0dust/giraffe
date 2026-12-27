@@ -759,7 +759,7 @@ class AnswerTokens(PersistedModel):
     reason: Literal["temperature_not_zero", "request_failed", "reasoning_or_tool_call", "logprobs_not_requested",
                     "logprobs_not_returned", "token_identity_missing", "token_count_missing", "token_data_incomplete"] | None = Field(
         default=None, description="Why the tokens cannot be compared.")
-    identity: Literal["id+bytes", "id", "bytes"] | None = None
+    identity: Literal["id", "bytes"] | None = None
     count: int | None = Field(default=None, ge=0)
     sha256: str | None = None
     sha256_without_stop: str | None = Field(

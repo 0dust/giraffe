@@ -616,7 +616,13 @@ the result is unknown. When a server returns only token bytes, Giraffe compares
 those. Different tokens can have the same bytes, so the result then says that it
 rests on bytes and never says "Identical". Ask for token IDs where the server offers
 them. Every list of IDs in a reply has to fit the rest of the token data, or the
-result is unknown. IDs from only one run cannot be compared with bytes from the other.
+result is unknown.
+
+When both runs have IDs, only the IDs decide, so two engines can be compared. Servers
+can show a token's text with a later token, as llama.cpp does while the text may begin
+a `stop` string. For the same reason, IDs from only one run are never compared with
+bytes from the other, and the result is unknown. When the IDs match but the replies
+differ, the result is also unknown, because the servers may number tokens differently.
 
 The number of tokens listed has to equal the server's own token count, because one
 missing token makes every later position wrong. The one exception is the final stop

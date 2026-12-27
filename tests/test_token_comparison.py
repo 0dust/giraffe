@@ -124,21 +124,60 @@ def test_matching_tokens_with_other_evidence_that_disagrees():
     assert (row["status"], row["reason"]) == ("unknown", "text_differs")
 
 
-def test_ids_decide_over_equal_bytes_and_bytes_over_equal_ids():
+def test_ids_decide_and_equal_ids_with_other_text_are_unknown():
     before = reply("before", *STORY, reported=entries(*STORY, ids=[1, 2, 3, 4]))
     row = compare([before], [reply("after", *STORY, reported=entries(*STORY, ids=[1, 2, 9, 4]))])
     assert (row["status"], row["first_difference"]) == ("different", 3)
-    # llama.cpp reports only the last token's ID for a character made of several tokens.
-    row = compare([reply("before", "a", "😀", reported=entries("a", "😀", ids=[1, 7]))],
-                  [reply("after", "a", "🦀", reported=entries("a", "🦀", ids=[1, 7]))])
-    assert (row["status"], row["first_difference"]) == ("different", 2)
+    # The servers may use the same IDs for different tokens.
+    row = compare([before], [reply("after", *STORY[:3], " ago", reported=entries(*STORY[:3], " ago", ids=[1, 2, 3, 4]))])
+    assert (row["status"], row["reason"]) == ("unknown", "text_differs")
+
+
+def test_ids_compare_with_or_without_text_but_not_with_bytes():
+    with_text, by_bytes = reply("a", *STORY, reported=entries(*STORY, ids=[1, 2, 3, 4])), reply("b", *STORY)
+    for ids, status, position in (((1, 2, 3, 4), "identical", None), ((1, 9, 3, 4), "different", 2)):
+        ids_only = reply("c", *STORY, reported=[{"id": value} for value in ids])
+        row = compare([with_text], [ids_only])
+        assert (row["status"], row["first_difference"], row["compared_by"]) == (status, position, "ids")
+        for runs in ((ids_only, by_bytes), (by_bytes, with_text)):
+            row = compare(*([record] for record in runs))
+            assert (row["status"], row["reason"]) == ("unknown", "identity_differs")
+
+
+def test_the_same_stop_token_id_matches_however_its_text_is_shown():
+    before, after = (reply("x", reported=entries("4", stop, ids=[1, 2]), text="4") for stop in ("<eos>", ""))
+    assert compare([before], [after])["status"] == "identical"
+
+
+def held(name, listed, ids=(16, 198, 17), *, text="1\n2", **changes):
+    """A reply whose entries show ``listed``. llama.cpp shows held back text with a later token."""
+    return reply(name, reported=entries(*listed, ids=ids), text=text, **{"finish_reason": "length", **changes})
+
+
+@pytest.mark.parametrize("keep", [True, False])
+@pytest.mark.parametrize("last,status,position", [(17, "identical", None), (18, "different", 3)])
+def test_text_shown_with_another_token_does_not_change_the_result(keep, last, status, position):
+    waited, direct = held("a", ["1", "", "\n2"]), held("b", ["1", "\n", "2"], (16, 198, last))
+    waited, direct = (record if keep else _without_response(record) for record in (waited, direct))
+    for before, after in ((waited, direct), (direct, waited)):
+        row = compare([before], [after])
+        assert (row["status"], row["first_difference"]) == (status, position if keep else None)
+        assert row["reason"] == (None if keep or status == "identical" else "sequence_not_saved")
+
+
+def test_repeats_that_show_text_with_another_token_agree():
+    # Only one of the two repeats shows the whole answer before its last token.
+    repeats = [held("a", ["4", ""], (1, 2), text="4", finish_reason="stop"),
+               held("b", ["", "4"], (1, 2), text="4", finish_reason="stop")]
+    for replies in (repeats, repeats[::-1]):
+        assert compare(replies, repeats[:1])["status"] == compare(repeats[1:], replies)["status"] == "identical"
+        # The last token may be the stop token in one of them, so it decides nothing in either.
+        row = compare(replies, [held("c", ["4"], (1,), text="4", finish_reason="stop")])
+        assert (row["status"], row["reason"]) == ("unknown", "last_token_unclear")
 
 
 def ends(name, *stop, text="4", **changes):
     return reply(name, text, *stop, text=text, **{"completion_tokens": 2, **changes})
-
-
-OK_IDS = [1, 2]
 
 
 @pytest.mark.parametrize("keep", [True, False])
@@ -147,7 +186,6 @@ OK_IDS = [1, 2]
     (ends("a", "<eos>"), ends("b")),
     (ends("a", "<eos>"), ends("b", completion_tokens=1)),
     (ends("a", "<eos>"), ends("b", "<|end|>")),
-    (reply("a", reported=entries("4", "<eos>", ids=OK_IDS), text="4"), reply("b", reported=entries("4", "", ids=OK_IDS), text="4")),
     (reply("a", reported=[{"id": 1}, {"id": 2}], text="4"), reply("b", reported=[{"id": 1}], text="4")),
 ])
 def test_the_stop_token_never_decides_the_result(first, second, keep):
@@ -348,7 +386,9 @@ STOPS = tuple(stop.encode() for stop in STOP_TEXTS)
 # The prompt can open the reasoning, and the model can close it at once.
 THOUGHTS = [(), ("<think>", "e", "</think>"), ("<think>", "4", "</think>"), ("</think>",)]
 # Some answers are also part of a marker or a stop token.
-ANSWERS = [(" 4",), (" 4", " 2"), ("think",), ("e",), ("end",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B"), ()]
+ANSWERS = [(" 4",), (" 4", " 2"), ("think",), ("e",), ("end",), (b"\xf0\x9f", b"\x98\x80", "A"), (b"\xf0\x9f", b"\x98\x80", "B"),
+           # The same last token as in the character before, after another first one.
+           (b"\xf2\x9f", b"\x98\x80", "A"), ()]
 # How servers report the same tokens. Everything that the token check reads from a plain answer varies here, except what
 # other tests cover: earlier usage events, content that the record does not keep, and requests without evidence.
 REPORTING = {
@@ -357,7 +397,7 @@ REPORTING = {
     "thought_shown": ["inside the answer", "separate", "separate, only spaces", "no"],
     "thought_listed": [True, False], "markers_listed": [True, False],
     "thought_counted": [True, False], "thought_tokens_reported": [False, True],
-    "merged_character": [False, True], "answer_stripped": [False, True],
+    "merged_character": [False, True], "text_shown_later": [False, True], "answer_stripped": [False, True],
     # Whether the request sets a stop option, and whether the answer then shows what ended it.
     "stop_option": ["not set", "set", "set and shown"],
 }
@@ -368,8 +408,12 @@ def reported_reply(thought, answer, stop, habit):
         return [piece if isinstance(piece, bytes) else piece.encode() for piece in pieces]
 
     listed = [name for name in raw(thought) if habit["markers_listed" if name.startswith(b"<") else "thought_listed"]]
-    listed += [b"\xf0\x9f\x98\x80", *raw(answer[2:])] if habit["merged_character"] else raw(answer)
+    listed += raw(answer[1:] if habit["merged_character"] else answer)
     reported = [{"id": name, "bytes": list(name)} for name in listed]
+    if habit["merged_character"]:  # One entry has the ID of the last token and the bytes of both.
+        reported[-2]["bytes"] = [*answer[0], *answer[1]]
+    if habit["text_shown_later"] and len(reported) > 1:
+        reported[-1]["bytes"], reported[-2]["bytes"] = reported[-2]["bytes"] + reported[-1]["bytes"], []
     last = []
     if stop and habit["stop"].startswith("listed"):
         last = [{"id": stop[0].encode(), "bytes": list(stop[0].encode()) if habit["stop"] == "listed" else []}]
@@ -413,6 +457,7 @@ def simulated_replies():
     for thought, answer, stop in itertools.product(THOUGHTS, ANSWERS, [*((stop,) for stop in STOP_TEXTS), ()]):
         # A habit that changes nothing in this reply keeps its first value.
         applies = {"evidence": True, "stop_option": True, "stop": stop, "merged_character": len(answer) == 3,
+                   "text_shown_later": len(answer) > 1,
                    "answer_stripped": answer and str(answer[0]).startswith(" ")}
         varied = {key: values if applies.get(key, thought) else values[:1] for key, values in REPORTING.items()}
         if not stop:
@@ -479,10 +524,12 @@ def test_no_result_depends_on_the_order_of_replies_or_runs():
             row, swapped = (_compare({"baseline": [old], "current": [new]}) for old, new in ((one, two), (two, one)))
             assert {**row, "sides": None} == {**swapped, "sides": None}
             for other in (one, *others[:6]):
-                # The repeats disagree, so their run cannot be compared, whichever reply comes first.
-                for repeats in ([one, two], [two, one]):
-                    assert _compare({"baseline": [other], "current": repeats})["status"] == "unknown"
-                    assert _compare({"baseline": repeats, "current": [other]})["status"] == "unknown"
+                results = [_compare({"baseline": before, "current": after}) for repeats in ([one, two], [two, one])
+                           for before, after in (([other], repeats), (repeats, [other]))]
+                assert len({(row["status"], row["reason"], row["first_difference"]) for row in results}) == 1
+                if row["status"] == "unknown":
+                    # The repeats disagree, so their run cannot be compared.
+                    assert results[0]["status"] == "unknown"
 
 
 @pytest.mark.parametrize("changes", [
@@ -544,7 +591,8 @@ def test_conflicting_ids_and_partial_bytes_are_unknown():
 @pytest.mark.parametrize("ids", [None, (1, 2, 3, 4)])
 @pytest.mark.parametrize("separate,reason", [
     ([[1, 2, 3, 4]], None), ([[1, 2, 3, 4], [1, 2, 3, 4]], None),
-    ([[1, 2, 3, 4], [1, 2, 9, 4]], "token_identity_missing"), ([[1, 2, 3, 4], [1, 2, 3]], "token_data_incomplete"),
+    ([[1, 2, 3, 4], [1, 2, 9, 4]], "token_identity_missing"), ([[1, 2, 3, 4], [1, 2, None, 4]], "token_identity_missing"),
+    ([[None] * 4], "token_identity_missing"), ([[1, 2, 3, 4], [1, 2, 3]], "token_data_incomplete"),
     ([[1, 2, "3", 4]], "token_identity_missing"), ([[1, 2, True, 4]], "token_identity_missing"),
     ([[1, 2, -3, 4]], "token_identity_missing"), ([[]], "token_data_incomplete"), ([[1, 2, 3]], "token_data_incomplete"),
     ([[1, 2, 3, 4, 5]], "token_data_incomplete"),
@@ -805,6 +853,21 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
                 "fixture_id": "story", "messages": [{"role": "user", "content": prompt}],
                 "scorer": "exact", "expected": answer}]})))
     return report if keep else _retained(report)
+
+
+def test_two_engines_are_compared_by_ids_alone(monkeypatch, tmp_path, capsys, local_tokenizer):
+    def run(name, listed, last=17, retention="all"):
+        choice = {"logprobs": {"content": entries(*listed, ids=(16, 198, last))}}
+        return saved(measured_run(monkeypatch, "1\n2", whole=choice, finish="length", count=3, retention=retention,
+                                  logprobs=True, stop=["\n\n"]), tmp_path / name)
+
+    # llama.cpp waits to see whether a newline begins the stop string. vLLM shows each token's own text.
+    waited, unsaved = (run(retention, ["1", "", "\n2"], retention=retention) for retention in ("all", "none"))
+    direct, other = run("direct", ["1", "\n", "2"]), run("other", ["1", "\n", "2"], last=18)
+    for paths in ((waited, direct), (direct, waited), (unsaved, direct)):
+        assert "Identical · 3 tokens" in compare_cli(capsys, *paths)[1]
+    for paths in ((waited, other), (other, waited)):
+        assert "First difference at token 3 · 3 → 3 tokens" in compare_cli(capsys, *paths)[1]
 
 
 def story_with_ids(monkeypatch, *ids, **changes):
