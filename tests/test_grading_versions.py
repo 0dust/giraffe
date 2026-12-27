@@ -9,7 +9,7 @@ from giraffe.fixtures import score_response
 from giraffe.judging import aggregate_votes
 from giraffe.models import JudgeVote, RequestRecord, RequestSpec
 from giraffe.question_identity import GRADING_VERSIONS
-from giraffe.reporting import compare_baseline
+from giraffe.reporting import compare_baseline, comparison_summary
 from tests.test_load_test_baseline import concurrent_report
 from tests.test_multi_user_reporting import user_report
 from tests.test_reporting import baseline_check, make_report
@@ -170,6 +170,18 @@ def test_changed_grading_withholds_only_correctness(older, wrong):
     assert "No comparable verdict metric for selected check(s): correctness." in summary
     assert "different grading rules" in summary
     assert "To conclude, collect" not in summary
+
+
+def test_changed_grading_is_never_called_an_improvement():
+    def improvement(revision):
+        current, previous = _pair()
+        current.manifest["grading_versions"]["exact"] += revision
+        for record in previous.requests:
+            record.score = False
+        return comparison_summary(compare_baseline(current, previous)).get("improvement")
+
+    assert improvement(0).startswith("Improvement: Correct answers")
+    assert improvement(1) is None
 
 
 def test_timing_regression_still_fails_when_grading_changed():

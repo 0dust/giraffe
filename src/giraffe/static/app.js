@@ -502,7 +502,7 @@ async function pollDetail(version,{generation=state.pollGeneration}={}) {
     if(completed&&!handoffOwed())state.handoff={id,version};
     if(completed&&!delta.reset){detail=reconcileRunDetail(await fetchRunDetail(id,{handoff:true}));if(!current()||state.detail?.id!==id||sequence<lastDetailSequence||reportRouteKey()!==key)return;}
     detail.state=nextLiveRunState(wasStopping?RUN.STOPPING:null,detail.state);
-    if([RUN.RUNNING,RUN.QUEUED].includes(detail.state)&&(epoch!==detailEpoch||state.stopPending?.id===id)){
+    if([RUN.RUNNING,RUN.QUEUED].includes(detail.state)&&(epoch!==detailEpoch||state.stopPending?.id===id&&!state.stopPending.settled)){
       applyPollMode(500);return;
     }
     if(!activeState(state.detail)&&activeState(detail))return;
@@ -3866,7 +3866,9 @@ async function stopRun(){
     if(!sameReportVisit(t)||epoch!==detailEpoch)return;
     state.stopPending=null;
     if(!activeState(state.detail))return;
-    if(state.detail.state!==RUN.STOPPING)state.detail.state=result.state || RUN.STOPPING;
+    // The outcome is fixed and the report is still being saved: keep Stop disabled until the run ends.
+    if(result.result==='already_finished'&&result.terminal===false)state.stopPending={id,settled:true};
+    else if(state.detail.state!==RUN.STOPPING)state.detail.state=result.state || RUN.STOPPING;
     renderDetail();applyPollMode(500);
   }catch(error){
     if(!sameReportVisit(t)||epoch!==detailEpoch)return;
@@ -3875,7 +3877,7 @@ async function stopRun(){
     state.liveError={id,message:error.message,sequence:detailSequence};
     renderDetail();
   }finally{
-    if(epoch===detailEpoch&&state.stopPending?.id===id)state.stopPending=null;
+    if(epoch===detailEpoch&&state.stopPending?.id===id&&!state.stopPending.settled)state.stopPending=null;
   }
 }
 // "New run" starts setup at step 1, even when the form is already open on a later step.

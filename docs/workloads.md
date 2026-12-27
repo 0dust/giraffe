@@ -313,6 +313,13 @@ p95 is effectively the maximum. JSON stores request `load_point` metadata and th
 Load test check's `metrics.points`, with per-shape result groups. Highest accepted
 concurrency/rate means the highest passing setting tested, not an absolute capacity limit.
 
+The terminal and CI summaries list every tested level with its verdict, p95 first answer
+and completion, completed requests and output tokens per second, and valid responses.
+Mixed traffic shows these figures for each input and output size. Response times start at
+the planned arrival for arrival-rate levels and at dispatch for concurrency levels.
+Interference levels show no single response time or throughput, because their responses
+come from two different windows.
+
 The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed` and
 `token_stress` check ids and the `concurrent_load`, `concurrent_workloads`, `buckets`,
 `traffic` and `arrivals` blocks are no longer accepted; validation names the
@@ -612,8 +619,14 @@ Without a comparable score, the cause remains unknown. A passing cancellation ve
 requires confirmed server stop.
 
 Built-in correctness and JSON with effective check concurrency above one require
-observed overlap of at least two scored requests; otherwise they are inconclusive
-("not exercised concurrently"). Effective concurrency one measures serial behavior.
+at least one scored reply observed overlapping any other reply from the same target;
+otherwise they are inconclusive ("not shown to run concurrently"). Effective
+concurrency one measures serial behavior.
+Answer correctness also reports the request limit and how many scored answers were
+seen overlapping at once for 1 ms or more, or that recorded timing cannot tell. Reaching the limit is
+not required to pass. When the "Concurrency not tested" caveat appears, it gives this
+information instead. A request pack counts only its second pass, and shows no line when
+Load test is selected.
 Request-pack correctness first sends one request at a time, then scores the same
 cases using the configured Load test traffic. Without Load test the second pass
 sends concurrent requests (one at a time again if concurrency is one), covering all cases and sending at
@@ -765,7 +778,7 @@ diagnostics do not change run acceptance or baseline verdicts.
 
 Select `prefill` to measure the median prompt processing rate at each prompt
 length on llama.cpp and Ollama. Giraffe evaluates the fingerprint, timing and
-counts reported by each response.
+counts reported by each response. vLLM gets a separate server-wide rate.
 
 For llama.cpp, the `system_fingerprint` must consistently report a
 build in the form `b<build>-<revision>`, with a positive decimal build number
@@ -783,6 +796,43 @@ Ollama can silently shorten a prompt that does not fit its context window. When
 usage counts under 75% of the prepared tokens, Giraffe reports the input as
 shortened and withholds the rate and first-answer sample, even without timings.
 A response without token usage gives no rate, and shortening is not detected.
+
+By default, vLLM responses carry no prefill timing, so its **Cold** and **Cache hit** rates stay
+unavailable. Each length instead gets a **Server-wide** row. Giraffe reads
+`/metrics` just before the first unique prompt and just after the last, then
+divides the increase in `vllm:request_prefill_kv_computed_tokens_sum` by the
+increase in `vllm:request_prefill_time_seconds_sum`. vLLM records both once per
+finished request. The tokens exclude cached ones. The time runs from first
+scheduling to the first token, so it excludes queueing but includes sampling
+that token and any slowdown from other requests in the batch.
+See the [metric definitions](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/stats.py)
+and [how they are recorded](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py).
+
+The row needs vLLM 0.16.0 or later with statistics logging on. It is unavailable
+unless the counters rose by exactly the unique prompts Giraffe sent, at most 10%
+of their tokens came from a cache, any cached counts in the responses agree, and
+the prefill time fits within the time Giraffe measured. The counters must also be
+valid and from the same engines in both reads. Any timestamps on them must fall
+within Giraffe's read, which rules out stamped copies from a caching exporter.
+A decode worker with a separate prefill worker leaves the row unavailable.
+
+The metrics must count these requests under one `model_name`, and every response
+must name that model. An adapter or a gateway alias answers under another name,
+so its row stays unavailable. Giraffe also withholds the rate when a process
+start time or counter creation time changes between reads, which shows a restart
+or another replica. vLLM publishes neither with several API server processes.
+
+These checks catch most other traffic and replicas, but cannot rule them out.
+Metrics do not name the requests they cover, so another replica of the same model
+with matching counts would look the same. Point `metrics_url` at the one server
+that answers. A request from other traffic that has not finished can still slow
+the rate.
+
+The row is never a sample, is never compared and does not change the check's
+status. After one failed `/metrics` read, Giraffe reads no more vLLM prefill
+counters during the check.
+Giraffe recognizes vLLM from its metrics or the target settings. If `/metrics`
+is missing, set `deployment: {runtime: {engine: vllm}}` to see the row and its reason.
 
 Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
 adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
@@ -835,7 +885,7 @@ comparison reports matched cold-rate differences.
 | `load_test.workloads` | Combinations, seeded mixed traffic, active-stream interference and token stress | Point tables report delivered windows, load evidence, errors, valid responses, latency, throughput and token coverage. |
 | `load_test.patterns` | Maintained concurrency, constant/Poisson arrivals and bursts | Arrival timing starts at the planned arrival, including dispatch delay. Reports distinguish scheduled, sent, locally dropped, late and unsent work. Local delivery gaps are not endpoint errors. |
 | `prefix` | Shared prefix plus deterministic independent prose controls, then increasing fixed history | Order, character shape, observed input tokens, separate first/repeat timing and `usage.prompt_tokens_details.cached_tokens` when provided. No cache flushing; first use is not proof of an empty cache. Missing cache usage means reuse is unverified; independent controls must report less than the reuse threshold. Controls match characters; observed token counts disclose tokenizer-dependent differences. |
-| `prefill` | Unique opening lines and an exact repeat at each configured length | New and reused token counts, server prefill time and the resulting rate when supported. |
+| `prefill` | Unique opening lines and an exact repeat at each configured length | New and reused token counts, server prefill time and the resulting rate when supported. vLLM supplies one server-wide rate per length. |
 | `sessions` | Fixed-history or live-response conversations, sequential turns and bounded concurrent sessions | Live history appends the completed final answer after stripping inline reasoning; fixed history uses the seeded session name at every turn. Sessions refill as each conversation finishes. Per-turn metrics, IDs, history/request hashes, requested delay and actual dispatch are saved. Failed/cancelled/truncated turns stop the session. Required history is never cropped. Conservative character admission can stop before the server context limit; actual tokens remain separate. |
 | `consistency` | Identical independent requests, sequentially then at selected load levels | SHA-256 answer hashes and modal agreement fraction are computed before retention removes bodies. Equality is byte-for-byte by default; whitespace normalization is explicit. Correctness, errors and repeatability stay separate. Variation is inconclusive unless `strict: true` makes it fail; full agreement can pass. Temperature/seed support is requested, not universally verified. |
 | `tool_calling` / `checks: [tools]` | Automatic tool selection using the built-in Delhi weather request or configured `tool_checks.fixtures` | Separate response protocol, tool-call and optional assistant-text outcomes. Calls must match the expected count, names, argument schemas and any exact argument values; call order is not enforced. No tool is executed. |
@@ -1335,6 +1385,20 @@ observations stay unavailable; older values are not carried forward. Exporter
 values can describe an earlier scheduler interval even when a scrape succeeds.
 Zero or absent gauges do not prove speculation is disabled, and a positive gauge
 does not establish activity during this run, request attribution or speedup.
+
+**Speculative decoding, requested and observed** compares the speculative config
+recorded for the launch with these metrics. It can report that drafts were active,
+that vLLM's average proposal length differs from the request, that no drafts were
+proposed while tokens were generated, or that the server reported no speculative
+activity. For SGLang it can only report activity, because a zero gauge does not show
+whether speculation is off. The comparison cannot run without a readable request or
+usable metrics. If the config holds a model path or `prompt_lookup` settings, Giraffe
+redacts it. Record the method and token count instead, for example
+`targets[].deployment.extension.requested_speculative_config: {"method": "eagle3", "num_speculative_tokens": 3}`.
+Older vLLM versions that export `vllm:gpu_cache_usage_perc` are detected as
+`vllm-legacy`, which has no speculative counters in Giraffe. Set
+`metrics_profile: vllm-v1` for those servers. The result also appears in the terminal
+and CI summaries when a request is recorded. It never changes a verdict or exit code.
 
 To block inference traffic until every selected GPU has a fresh memory reading
 within a configured limit, see [Limit GPU memory before starting](running.md#limit-gpu-memory-before-starting).

@@ -17,6 +17,7 @@ import sys
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -42,7 +43,7 @@ if _required_modules_available():
     import yaml
     from pydantic import ValidationError
 
-    from giraffe.stop_cause import cause_of, finished_fields, stopping_fields
+    from giraffe.stop_cause import StopSignal, cause_of, finished_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
     from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
@@ -266,29 +267,31 @@ async def _run(config: RunConfig, *, json_progress: bool = False, verbose: bool 
                live_progress: LiveProgress | None = None) -> RunReport:
     from giraffe.runner import run_suite, stop_cause_sink
 
-    stop = asyncio.Event()
+    stop = StopSignal()
     interrupted = False
 
-    def request_stop():
+    def request_stop(kind):
         nonlocal interrupted
         if interrupted:
             raise KeyboardInterrupt
         interrupted = True
-        stop.set()
+        stop.request(kind)
 
     loop = asyncio.get_running_loop()
     handlers = ExitStack()
-    for sig in (signal.SIGINT, signal.SIGTERM):
+    # A process manager sends SIGTERM; only Ctrl-C is the user's own stop.
+    for sig, kind in ((signal.SIGINT, states.STOP_KIND_USER), (signal.SIGTERM, states.STOP_KIND_SHUTDOWN)):
+        handler = partial(request_stop, kind)
         try:
             previous = signal.getsignal(sig)
-            loop.add_signal_handler(sig, request_stop)
+            loop.add_signal_handler(sig, handler)
         except NotImplementedError:
             if sys.platform != "win32":
                 continue
             # The Windows event loop has no signal handlers. A console interrupt
             # must still wake the loop and take the same partial-report path.
             try:
-                previous = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(request_stop))
+                previous = signal.signal(sig, lambda *_, handler=handler: loop.call_soon_threadsafe(handler))
             except ValueError:  # Embedded CLI running outside the main thread.
                 continue
             handlers.callback(signal.signal, sig, previous)
@@ -979,6 +982,8 @@ def _main(argv: list[str] | None = None) -> int:
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                if improvement := summary.get("improvement"):
+                    print(improvement)
                 if answer_targets:
                     print(Terminal(sys.stdout).render(
                         [f"{'  ' * indent}{line}" for indent, line in answer_change_lines(answer_targets)]))

@@ -300,7 +300,7 @@ export function comparisonTable(rows) {
     if(row.aggregation==='observed')label=row.status==='fail'?'Observed failure':warnings.length?'Unverified':'Observed';
     else if(commonWindow)label=row.status==='fail'?'Observed decrease':warnings.length?'Warning':'Observed';
     else if(row.descriptive)label='Observed';
-    else label=row.status==='fail'?'Regression detected':warnings.length?'Warning':'No material regression';
+    else label=row.status==='fail'?'Regression detected':warnings.length?'Warning':row.improved?'Improvement detected':'No material regression';
     return `<article class="comparison-measurement"${row.evidenceId?` id="${escape(row.evidenceId)}" tabindex="-1"`:''} data-metric="${escape(row.metric)}"><div class="comparison-measurement-heading"><h4>${escape(comparisonMetricLabel(row))}</h4><small>${aggregation} · ${escape(label)}</small></div><dl class="comparison-value-grid"><div><dt>Baseline</dt><dd>${comparisonValue(row,row.baseline)}</dd><small>n=${number(row.baseline_samples)}${row.cache_unknown_samples?.baseline?` · ${number(row.cache_unknown_samples.baseline)} unknown cache`:''}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.baseline_outcomes):''}</div><div><dt>Current</dt><dd>${comparisonValue(row,row.current)}</dd><small>n=${number(row.current_samples)}${row.cache_unknown_samples?.current?` · ${number(row.cache_unknown_samples.current)} unknown cache`:''}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.current_outcomes):''}</div><div><dt>Change</dt><dd>${comparisonChange(row)}</dd></div></dl>${showReason?`<p class="hint">${escape(row.reason)}</p>`:''}${commonWindow&&row.method?`<p class="hint">${escape(row.method)}</p>`:''}${warnings.length?`<div class="comparison-brief-warning">${shortWarnings.map(w=>`<p>${escape(w)}</p>`).join('')}<details class="comparison-support"><summary>Why this warning?</summary><ul>${warnings.map(w=>`<li>${escape(w)}</li>`).join('')}</ul></details></div>`:''}${row.worsening_interval_95?`<details class="comparison-statistics"><summary>Statistical details</summary><p>95% interval for worsening: ${row.worsening_interval_95.map(v=>number(v,1)).join(' to ')} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Threshold: ${number(row.threshold,1)} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Warnings still apply.</p></details>`:''}</article>`;
   }).join('')}</div>`;
 }
@@ -611,7 +611,7 @@ export function renderRequestTimings(record,baseline) {
     +metric('Server prefill time',requestMilliseconds(duration),hint(source.join(' · '),match?.prefill_ms));
 }
 export function renderRequestTermination(record) {
-  const labels={request_timeout:'Request timeout reached',user_stop:'Stopped by user',run_duration_limit:'Run traffic duration limit reached',memory_limit:'Memory guardrail reached',error_threshold:'Error threshold reached',rate_limit_threshold:'HTTP 429 rate limit threshold',intentional_deadline:'Intentional deadline probe'};
+  const labels={request_timeout:'Request timeout reached',user_stop:'Stopped by user',server_shutdown:'Stopped by shutdown',run_duration_limit:'Run traffic duration limit reached',memory_limit:'Memory guardrail reached',error_threshold:'Error threshold reached',rate_limit_threshold:'HTTP 429 rate limit threshold',intentional_deadline:'Intentional deadline probe'};
   const reason=record.termination_reason,limit=record.termination_limit_seconds,timeout=record.request_timeout_seconds;
   if(reason==null&&limit==null&&timeout==null)return '';
   return `<section class="request-termination"><h3>Request limits &amp; stop reason</h3><dl class="metrics-grid">${metric('Configured request timeout',timeout==null?'Not recorded':elapsed(timeout))}${reason?metric('Stop reason',labels[reason] || human(reason)):''}${limit!=null?metric('Effective deadline',elapsed(limit),'May be shortened by the remaining run duration or an intentional probe'):''}</dl>${record.error?`<p class="hint">${escape(record.error)}</p>`:''}</section>`;
@@ -760,6 +760,13 @@ export function renderPrefillResults(p){
   if(p.notice)return `<div class="metric-table prefill-results"><p class="hint">${escape(p.notice)}</p></div>`;
   if(!Array.isArray(p.lengths)||!p.lengths.length)return '';
   const tokens=value=>`${number(value)} tokens`;
+  const serverWide=entry=>{
+    const row=entry?.server_wide,length=entry?.requested_input_tokens;
+    if(!row)return [];
+    const measured=row.state==='measured'&&Number.isFinite(row.tokens_per_second);
+    const help=measured?`Pooled over ${number(row.requests)} unique prompts: ${number(row.computed_tokens)} new tokens in ${number(row.prefill_seconds,2)} s of vLLM prefill time. Unfinished requests from other traffic can slow it. It is not a sample and is never compared.`:row.reason||'No usable vLLM metrics.';
+    return [`<tr><td>${tokens(length)}</td><td>Server-wide</td><td>${measured?`${prefillRate(row.tokens_per_second)} pooled`:'Unavailable'}${infoHelp(`prefill-${length}-server-wide`,`Server-wide · ${tokens(length)}`,help)}</td><td>—</td><td>—</td><td>${measured?`${number(row.computed_tokens)} / —`:'—'}</td><td>—</td><td>vLLM metrics · server-wide</td></tr>`];
+  };
   const rows=p.lengths.flatMap(entry=>['cold','cache_hit'].map(condition=>{
     const length=entry?.requested_input_tokens;
     const row=entry?.conditions?.[condition]||{};
@@ -775,9 +782,9 @@ export function renderPrefillResults(p){
     const rate=prefillRate(row.median_tokens_per_second);
     const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${rate} for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
     const engine=[prefillSources[row.source]||'Engine',row.engine_version].filter(Boolean).join(' ');
-    return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${escape(engine)} timings · per request</td></tr>`;
-  }));
-  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+    return `<tr>${cells}<td>${condition==='cold'?`${rate} median`:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${escape(engine)} timings · per request</td></tr>`;
+  }).concat(serverWide(entry)));
+  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Median rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 export function comparisonLoadLabel(point) {
   const shape=point.shape||point.workload,shortDuringLong=point.interference_mode==='short_during_long';
@@ -801,7 +808,11 @@ export function detailBody(text) {
 }
 export function renderCaveat(check,key) {
   const caveat=check.caveat;if(!caveat?.label)return '';
-  return `<p class="hint finding-check-caveat"><strong>Caveat · ${escape(caveat.label)}</strong> ${escape(caveat.text||'')} ${infoHelp(`caveat-${String(key).replace(/[^\w-]/g,'-')}`,caveat.label,caveat.next_step||'')}</p>`;
+  return `<p class="hint finding-check-caveat"><strong>Caveat · ${escape(caveat.label)}</strong> ${escape(caveat.text||'')} ${infoHelp(`caveat-${encodeURIComponent(key)}`,caveat.label,caveat.next_step||'')}</p>`;
+}
+export function renderReplyOverlap(check,key) {
+  const text=check.metrics?.reply_overlap?.text;if(!text)return '';
+  return `<p class="hint finding-check-overlap">${escape(text)} ${infoHelp(`overlap-${encodeURIComponent(key)}`,'Overlapping answers','Counts scored answers arriving at the same moment, from first answer output to completion. Reasoning time and moments when Giraffe itself was delayed are not counted, nor are overlaps under 1 ms. Reaching the limit is not required to pass.')}</p>`;
 }
 export const comparisonSections=[['answers','Answers & correctness'],['timing','Response timing'],['delivery','Request completion'],['gateway-access-decisions','Gateway access decisions'],['gateway-attribution-outcomes','Gateway attribution outcomes'],['gateway-policy-outcomes','Gateway policy outcomes']];
 export function resultActions(report,{completePass=false,savedBaseline=null}={}) {
@@ -1182,8 +1193,8 @@ function renderPackResults(pack) {
 function reportConfig(report){return report?.manifest?.config || source.detail?.config || {};}
 const issueOrder=['fail','blocked','inconclusive'],attentionOrder=[...issueOrder,'not finished'];
 // Why the run stopped, in a few words (stop_label in summary_model.py); the full reason stays in Details.
-const stopLabels={user:'stopped by you',cancelled:'run cancelled',duration:'time limit reached',request_budget:'request limit reached',error_threshold:'error limit reached',rate_limit:'rate limit reached',endpoints_unresponsive:'endpoint stopped responding',memory:'memory limit reached'};
-const stopReasonKinds={'cancelled by user':'user','run cancelled':'cancelled','maximum run duration reached':'duration','maximum request budget reached':'request_budget','error threshold reached':'error_threshold','rate limit threshold reached':'rate_limit'};
+const stopLabels={user:'stopped by you',shutdown:'shut down',cancelled:'run cancelled',duration:'time limit reached',request_budget:'request limit reached',error_threshold:'error limit reached',rate_limit:'rate limit reached',endpoints_unresponsive:'endpoint stopped responding',memory:'memory limit reached'};
+const stopReasonKinds={'cancelled by user':'user','server shut down':'shutdown','run cancelled':'cancelled','maximum run duration reached':'duration','maximum request budget reached':'request_budget','error threshold reached':'error_threshold','rate limit threshold reached':'rate_limit'};
 function stopLabel(report){return stopLabels[report.observations?.stop_cause?.kind||stopReasonKinds[report.abort_reason]]||'run stopped';}
 const stoppedReasonCodes=['unfinished','cancelled','run_stopped','budget_limited','time_limited'];
 // Inconclusive only because the run stopped before it finished (unfinished_by_stop in summary_model.py).
@@ -1439,7 +1450,7 @@ function renderCheck(check,report) {
     if(current)metrics.push(metric('Generation pace · slowest (estimate)',m.generation_tokens_per_second_min==null?'Unmeasured':`${number(m.generation_tokens_per_second_min,1)} tok/s`,limits.min_output_tokens_per_second?`Every measurable request must reach ${limits.min_output_tokens_per_second} tok/s`:'No minimum generation rate set'));
     metrics.push(metric('End-to-end output rate · median',m.output_tokens_per_second_p50==null?'Not reported':`${number(m.output_tokens_per_second_p50,1)} tok/s`,current?'Includes waiting for first output; separate from generation pace':'Older report: the output-rate limit used this end-to-end definition'));
   }
-  const extras=Object.fromEntries(Object.entries(m).filter(([k,v])=>!['multi_user','gateway_policy','prefill'].includes(k)&&!(check.id==='gateway_attribution'&&k==='identities')&&(typeof v==='object'&&v!==null || ['backend_cancellation','near_limit_coverage','tls','tls_expiry'].includes(k))));
+  const extras=Object.fromEntries(Object.entries(m).filter(([k,v])=>!['multi_user','gateway_policy','prefill','reply_overlap'].includes(k)&&!(check.id==='gateway_attribution'&&k==='identities')&&(typeof v==='object'&&v!==null || ['backend_cancellation','near_limit_coverage','tls','tls_expiry'].includes(k))));
   return `<div class="check-detail-head"><div class="check-detail-heading"><h2>${escape(checkGuide[check.id]?.name || check.title)}</h2>${badge(check.status)}</div><p>${escape(check.summary)}</p>${!check.required?'<p class="hint">Optional check</p>':''}</div>
   ${check.id==='cancellation'&&check.status!=='skipped'?renderCancellationResults(m):''}
   ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check,report)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:(check.id==='prefill'?'':`<dl class="metrics-grid">${metrics.join('')}</dl>`)}
@@ -1496,6 +1507,7 @@ function renderBaselineSummary(report,absolute) {
     <h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${status==='inconclusive'?'':infoHelp('comparison-summary-reason','Baseline comparison',reason)}</h2>
     ${status==='inconclusive'?`<p class="comparison-summary-reason">${escape(reason)}</p>`:''}
     <div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance||baseline?.acceptance?.current||absolute))}</strong></p><p>Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong></p></div>
+    ${summary?.improvement?`<p class="comparison-summary-reason">${escape(summary.improvement)} ${infoHelp('comparison-summary-improvement','Improvement','Named when the whole 95% interval is better by at least the regression threshold. It compares the responses in these two runs, does not show that the gain will repeat, and does not change the comparison verdict.')}</p>`:''}
     <div class="comparison-summary-reference">Reference: <strong>${escape(name)}</strong>${run} · ${timestamp?`<time datetime="${escape(when)}">${escape(timestamp)}</time>`:'Date not recorded'} ${infoHelp('comparison-summary-reference','Reference run','Saving a reference does not approve its acceptance result.')}</div>
     ${summary?.answer_changes?`<p class="comparison-summary-answer-changes">${link('answer-changes',summary.answer_changes.headline)}</p>`:''}
     ${changes}<div class="comparison-summary-actions">${fallback||link('comparison','Open full comparison')}</div></section>`;
@@ -2352,7 +2364,7 @@ function renderChecks(report) {
   const item=c=>{
     const key=`${c.target}:${c.id}`,excerpts=inlineAnswerRequests(c,report);
     const reason=shortReason(c.summary);
-    return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${reason.rest||c.detail?`<details><summary>Details</summary>${reason.rest?`<p>${escape(reason.rest)}</p>`:''}${detailBody(c.detail)}</details>`:''}${renderCaveat(c,key)}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small>${findingOutcome(r,report)}</div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
+    return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${renderReplyOverlap(c,key)}${reason.rest||c.detail?`<details><summary>Details</summary>${reason.rest?`<p>${escape(reason.rest)}</p>`:''}${detailBody(c.detail)}</details>`:''}${renderCaveat(c,key)}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small>${findingOutcome(r,report)}</div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
   };
   const available=checkGroups.flatMap(group=>group.checks).filter(id=>!source.bootstrap?.checks||source.bootstrap.checks.some(check=>check.id===id));
   const configured=reportConfig(report).checks;

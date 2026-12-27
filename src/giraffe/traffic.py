@@ -19,7 +19,8 @@ from .models import MAX_PLANNED_ARRIVALS, Limits, RequestRecord, RequestSpec, Tr
 
 
 AUTHORITATIVE_TERMINATION_REASONS = {
-    "endpoint_unresponsive", "user_stop", "memory_limit", "error_threshold", "rate_limit_threshold", "run_duration_limit",
+    "endpoint_unresponsive", "user_stop", "server_shutdown", "memory_limit", "error_threshold", "rate_limit_threshold",
+    "run_duration_limit",
 }
 
 
