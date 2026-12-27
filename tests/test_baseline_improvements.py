@@ -182,13 +182,14 @@ def twelve(run_id, *changes):
     ("valid_completion_rate", [(unsent, 0, 6)], []),
     ("valid_completion_rate", [(cancel, 4, 12)], []),
     ("error_rate", [(lose, 0, 6)], [(unsent, 0, 6)]),
+    ("valid_completion_rate", [(unsent, 0, 8), (lose, 8, 12)], []),
 ], ids=["different-answers-scored", "wrong-answers-now-unscored", "baseline-never-sent", "baseline-half-sent",
-        "baseline-cancelled", "failing-requests-now-unsent"])
+        "baseline-cancelled", "failing-requests-now-unsent", "too-few-sent"])
 def test_a_rate_that_rose_through_unmeasured_requests_is_not_an_improvement(metric, before, after):
     result = compare_baseline(twelve("current", *after), twelve("before", *before))
     row = next(row for row in result.baseline["targets"][0]["comparisons"] if row["metric"] == metric)
     assert row["status"] == "pass" and row["worsening_interval_95"][1] <= -row["threshold"]
-    assert row["reason"].endswith("it depends on requests that were not measured.")
+    assert "The gain is not established" in row["reason"]
     assert "improvement" not in comparison_summary(result)
     assert not any("improved" in row for row in api_report(result)["baseline"]["targets"][0]["comparisons"])
 
@@ -202,6 +203,65 @@ def test_a_rate_that_rose_through_unmeasured_requests_is_not_an_improvement(metr
 def test_a_gain_larger_than_its_unmeasured_requests_is_still_named(label, before, after):
     improvement = comparison_summary(compare_baseline(twelve("current", *after), twelve("before", *before)))["improvement"]
     assert improvement.startswith(f"Improvement: {label} (")
+
+
+def survivors(run_id, kept, latency):
+    """Twenty-four different questions of which only ``kept`` finish; ``latency`` maps a question to its time."""
+    report = run_with([latency(index) for index in range(24)], run_id)
+    for index, record in enumerate(report.requests):
+        record.fixture_id = f"question-{index}"
+    lose([record for index, record in enumerate(report.requests) if index not in kept])
+    return report
+
+
+def test_different_surviving_requests_are_not_a_speedup():
+    # Half of the questions finish in each run. The only shared one got slower.
+    before = survivors("before", range(12), lambda index: 200)
+    current = survivors("current", range(11, 23), lambda index: 300 if index == 11 else 50)
+    result = compare_baseline(current, before)
+    row = next(row for row in result.baseline["targets"][0]["comparisons"] if row["metric"] == "latency_ms")
+    assert (row["status"], row["baseline"], row["current"]) == ("pass", 200, 50)
+    assert "improvement" not in comparison_summary(result)
+
+
+@pytest.mark.parametrize("count,lost", [(8, 1), (8, 2), (12, 2), (20, 3)])
+@pytest.mark.parametrize("side", ["current", "before", "both"])
+def test_a_few_lost_requests_do_not_hide_a_real_speedup(count, lost, side):
+    before, current = run_with(around(STEADY, count), "before"), run_with(around(FAST, count))
+    if side != "current":
+        lose(before.requests[:lost])
+    if side != "before":
+        lose(current.requests[-lost:])
+    improvement = comparison_summary(compare_baseline(current, before))["improvement"]
+    assert improvement.startswith("Improvement: Full response time · median (")
+
+
+def test_one_lost_request_leaves_the_slowest_responses_unknown():
+    current = run_with(around(FAST, 24))
+    lose(current.requests[-2:])
+    rows = compared(current, 24).baseline["targets"][0]["comparisons"]
+    improved = {row["metric"] for row in rows if row.get("improved")}
+    assert "latency_ms" in improved and "latency_p95_ms" not in improved
+
+
+def test_requests_in_the_other_cache_group_are_not_missing():
+    before, current = run_with(around(STEADY, 16), "before"), run_with(around(FAST, 16))
+    for report in (before, current):
+        for index, record in enumerate(report.requests):
+            record.input_tokens, record.cached_prompt_tokens = 100, 90 if index % 2 else 0
+    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
+    assert {"first_output_cached_ms", "first_output_uncached_ms"} <= {row["metric"] for row in rows if row.get("improved")}
+
+
+def test_a_comparison_saved_without_the_decision_claims_no_improvement():
+    result = compared(run_with(around(FAST)))
+    for row in result.baseline["targets"][0]["comparisons"]:
+        row.pop("improved", None)
+    wire = api_report(result)
+    assert "improvement" not in comparison_summary(result) and "improvement" not in wire["comparison_summary"]
+    assert "Improvement" not in _noscript(result, "report.json", wire["comparison_summary"])
+    assert not any("improved" in row for row in wire["baseline"]["targets"][0]["comparisons"])
+    assert result.baseline["status"] == "pass"
 
 
 def test_questions_without_an_answer_check_do_not_hide_a_correctness_gain():
@@ -286,7 +346,7 @@ def test_one_sample_shared_by_two_checks_is_one_improvement():
     report = make_report()
     row = {"scenario": "warm", "metric": "latency_ms", "aggregation": "median", "baseline": 200, "current": 100,
            "observed_change": -50, "status": "pass", "worsening": -50, "worsening_interval_95": [-55, -45],
-           "threshold": 20, "baseline_samples": 8, "current_samples": 8, "warnings": []}
+           "threshold": 20, "baseline_samples": 8, "current_samples": 8, "warnings": [], "improved": True}
     report.baseline = {"run_id": "old", "status": "pass", "targets": [{"target": "local", "comparisons": [
         {**row, "check": "serving"}, {**row, "check": "correctness"}]}]}
     summary = comparison_summary(report)
@@ -299,7 +359,8 @@ def test_improvement_stays_named_when_failures_fill_the_key_changes():
     failures = [{"check": "correctness", "scenario": f"s{index}", "metric": "latency_ms", "status": "fail",
                  "baseline": 100, "current": 200 + index} for index in range(3)]
     better = {"check": "correctness", "scenario": "warm", "metric": "first_output_ms", "status": "pass",
-              "baseline": 200, "current": 100, "worsening": -50, "worsening_interval_95": [-55, -45], "threshold": 20}
+              "baseline": 200, "current": 100, "worsening": -50, "worsening_interval_95": [-55, -45], "threshold": 20,
+              "improved": True}
     report.baseline = {"run_id": "old", "status": "fail",
                        "targets": [{"target": "local", "comparisons": [better, *failures]}]}
     summary = comparison_summary(report)
@@ -326,6 +387,32 @@ def test_newly_accepted_load_needs_a_measured_baseline(dispatched):
             f"Improvement: {label}: Fail → Pass (Gained; Baseline 12 dispatched · Current 12 dispatched).")
     else:
         assert "improvement" not in summary
+
+
+@pytest.mark.parametrize("group,scheduled,dispatched,criteria,improved", [
+    ({"reason_code": "error_rate", "outcome_counts": {"errors": 1}}, 100, 12, {"max_error_percent": 0}, True),
+    ({"reason_code": "error_rate", "outcome_counts": {"errors": 3}}, 100, 12, {"max_error_percent": 5}, False),
+    ({"reason_code": "error_rate", "outcome_counts": {"errors": 9}}, 100, 12, {"max_error_percent": 5}, True),
+    ({"reason_code": "correctness", "scored": 12, "correct": 9}, 100, 12, {"min_correct_percent": 95}, False),
+    ({"reason_code": "correctness", "scored": 12, "correct": 9}, 12, 12, {"min_correct_percent": 95}, True),
+    ({"reason_code": "timing"}, 100, 12, {}, True),
+    ({"reason_code": "timing"}, 12, 4, {}, False),
+], ids=["any-error-fails", "unsent-could-pass", "unsent-cannot-pass", "unscored-could-pass", "all-scored",
+        "one-slow-response-fails", "too-few-sent"])
+def test_newly_accepted_load_counts_unmeasured_requests_as_successes(group, scheduled, dispatched, criteria, improved):
+    before, current = concurrent_report(), concurrent_report()
+    point = before.checks[0].metrics["points"][1]
+    dropped = set(point["request_ids"][dispatched:])
+    before.requests = [record for record in before.requests if record.id not in dropped]
+    point.update(status="fail", scheduled=scheduled, dispatched=dispatched, not_sent=scheduled - dispatched,
+                 request_ids=point["request_ids"][:dispatched])
+    point["groups"][0].update(status="fail", scheduled=scheduled, **group)
+    for run in (before, current):
+        run.manifest["effective_checks"]["load"]["pass_criteria"].update(criteria)
+    result = compare_baseline(current, before)
+    row = result.baseline["targets"][0]["load_test"]["points"][1]
+    assert row["acceptance_change"] == "gained" and row.get("improved", False) is improved
+    assert ("Load acceptance" in comparison_summary(result).get("improvement", "")) is improved
 
 
 def test_every_surface_prints_the_same_sentence_and_exit_code_is_unchanged(monkeypatch, capsys, tmp_path):

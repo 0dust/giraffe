@@ -533,18 +533,20 @@ regression rule in the other direction, so fewer than `limits.min_samples` respo
 results and measurements with warnings never qualify. A load level also qualifies when it
 failed in the baseline after sending requests and is now accepted.
 
-A better rate must also survive the requests it did not measure: answers that were
-not scored, and requests that were never sent, were cancelled or, for the error rate,
-used up their output limit. Giraffe assumes the best for those in the baseline and the
-worst for those in the current run. If the gain no longer qualifies, it is not marked,
-because it could come from which requests were measured. Questions that neither run
-scored are left out.
+A gain must also not depend on which requests were measured. Requests can time out,
+go unscored, or never be sent, so two runs may measure different ones. Each run needs
+at least `limits.min_samples` measured requests, and the gain must still qualify when
+Giraffe assumes the best result for every unmeasured request in the baseline and the
+worst for every one in the current run. A few lost requests rarely hide a real gain in
+a median, but can hide one in a p95. For a load level, the baseline must still fail when its
+unmeasured requests count as successes. Questions that neither run measured are left out.
+The result is saved with the comparison, so comparisons saved by earlier versions show no
+improvement. Compare the runs again to check them.
 
 The summary names one improvement, choosing correct answers first, then response
 time, then first output, and says whether other measurements also improved. If
 correct answers, valid responses or request errors got worse in the same traffic,
 and that change is a regression or inconclusive, the summary names it next to the improvement.
-Timing covers valid responses only, so losing slow requests can look like a speedup.
 
 An improvement never changes the comparison verdict or exit code. It compares the
 responses in these two runs, does not show that the gain will repeat, and does not

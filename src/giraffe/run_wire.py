@@ -20,8 +20,7 @@ from fastapi import HTTPException
 from giraffe import states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
-from giraffe.reporting import (comparison_summary, comparison_target_for_display, mark_improvements,
-                               scenario_measurements)
+from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
 from giraffe.resources import public_host_memory
 from giraffe.scale_down_control import read_status
 from giraffe.server_errors import server_error_lines, server_error_text
@@ -164,7 +163,7 @@ def api_report(report: RunReport) -> dict:
     """The saved report as the wire shows it: dispatch/condition metadata, compact requests."""
     result = report.model_dump(mode="json", exclude={"requests"})
     if (baseline := result.get("baseline")) and baseline.get("targets"):
-        baseline["targets"] = [comparison_target_for_display(target) for target in mark_improvements(baseline)]
+        baseline["targets"] = [comparison_target_for_display(target) for target in baseline["targets"]]
     prefill = prefill_for_display(report)
     for check in result["checks"]:
         if check["id"] == "prefill" and check["target"] in prefill:

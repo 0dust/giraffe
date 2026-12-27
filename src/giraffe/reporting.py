@@ -1031,6 +1031,30 @@ def _output_tail_shifted(current: list[RequestRecord], old: list[RequestRecord],
     return False
 
 
+_HIGHER_IS_BETTER = {"correctness_rate", "valid_completion_rate", "output_tokens_per_second",
+                     "generation_tokens_per_second"}
+
+
+def _aggregate(name: str, data: list[float]) -> float:
+    if name.endswith("_rate"):
+        return sum(data) / len(data)
+    return percentile(data, .95) if name in _TAIL_TIMING_METRICS else median(data)
+
+
+def _worsening_interval(name: str, current: list[float], old: list[float], scale: float,
+                        *, assumed: tuple[list[float], list[float]] = ([], [])) -> list[float]:
+    """Bootstrap the measured values. ``assumed`` values stand in for unmeasured requests and stay fixed."""
+    # Fixed seed makes re-rendering/repeating the same comparison reproducible.
+    rng = random.Random(0)
+    direction = -1 if name in _HIGHER_IS_BETTER else 1
+    bootstrap = []
+    for _ in range(400):
+        c = _aggregate(name, rng.choices(current, k=len(current)) + assumed[0])
+        b = _aggregate(name, rng.choices(old, k=len(old)) + assumed[1])
+        bootstrap.append((c - b) * direction * scale)
+    return [percentile(bootstrap, 0.025), percentile(bootstrap, 0.975)]
+
+
 def _compare_metric(
     name: str, current: list[float], old: list[float], minimum: int, threshold: float,
     *, rate_threshold: float | None = None,
@@ -1043,10 +1067,8 @@ def _compare_metric(
     is_tail = name in _TAIL_TIMING_METRICS
     if is_tail:
         minimum = max(minimum, _P95_MINIMUM_SAMPLES)
-    aggregate = ((lambda data: sum(data) / len(data)) if is_rate else
-                 (lambda data: percentile(data, .95)) if is_tail else median)
-    current_value = aggregate(current) if current else None
-    old_value = aggregate(old) if old else None
+    current_value = _aggregate(name, current) if current else None
+    old_value = _aggregate(name, old) if old else None
     result.update(current=current_value, baseline=old_value,
                   aggregation="mean" if is_rate else "p95" if is_tail else "median",
                   change_unit="percentage_points" if is_rate else "percent")
@@ -1057,9 +1079,7 @@ def _compare_metric(
     if min(len(current), len(old)) < minimum:
         result["reason"] = f"Needs at least {minimum} measured samples in each run."
         return result
-    higher_is_better = name in {"correctness_rate", "valid_completion_rate", "output_tokens_per_second",
-                               "generation_tokens_per_second"}
-    direction = -1 if higher_is_better else 1
+    direction = -1 if name in _HIGHER_IS_BETTER else 1
     threshold = rate_threshold if is_rate and rate_threshold is not None else threshold
     # Rates use percentage points, avoiding undefined percentages for a zero baseline error rate.
     scale = 100 if is_rate else (100 / old_value if old_value > 0 else None)
@@ -1070,14 +1090,7 @@ def _compare_metric(
             result["reason"] = "A zero baseline does not support a relative timing comparison."
         return result
     worsening = (current_value - old_value) * direction * scale or 0.0
-    # Fixed seed makes re-rendering/repeating the same comparison reproducible.
-    rng = random.Random(0)
-    bootstrap = []
-    for _ in range(400):
-        c = aggregate(rng.choices(current, k=len(current)))
-        b = aggregate(rng.choices(old, k=len(old)))
-        bootstrap.append((c - b) * direction * scale)
-    low, high = percentile(bootstrap, 0.025), percentile(bootstrap, 0.975)
+    low, high = _worsening_interval(name, current, old, scale)
     result.update(worsening=worsening, worsening_interval_95=[low, high], threshold=threshold)
     if worsening > 0 and low is not None and low >= threshold:
         result.update(status="fail", reason="Material worsening exceeds observed sample uncertainty.")
@@ -1088,38 +1101,51 @@ def _compare_metric(
     return result
 
 
-def _clearly_better(row: dict[str, Any]) -> bool:
+def _better_beyond_threshold(row: dict[str, Any]) -> bool:
     """Whether the whole interval is better than the baseline by at least the regression threshold."""
-    interval, threshold = row.get("worsening_interval_95") or [], row.get("threshold")
-    return (len(interval) == 2 and interval[1] is not None and threshold is not None
-            and interval[1] <= -threshold and row.get("worsening", 0) < 0)
+    interval, threshold = row.get("worsening_interval_95"), row.get("threshold")
+    return bool(interval and threshold is not None and row["worsening"] < 0 and interval[1] <= -threshold)
 
 
-def _gain_needs_unmeasured_requests(
-    metric: str, current: list[RequestRecord], old: list[RequestRecord], *, check: str,
-    threshold: float, rate_threshold: float,
-) -> bool:
-    """Whether a better rate stops being clearly better once unmeasured requests count against it.
+def _gain_established(row: dict[str, Any], current: tuple, old: tuple, minimum: int) -> bool:
+    """Whether a better metric is an improvement, not a result of which requests were measured.
 
-    A rate can rise only because different requests were scored, sent or finished. Assume the best
-    for each unmeasured baseline request and the worst for each unmeasured current one."""
-    # A question that neither run scored, such as one without an answer check, favors neither run.
-    scorable = {record.fixture_id for record in current + old if record.score is not None}
-    # An exhausted output budget is a measured invalid response, but is left out of the error rate.
-    unmeasured = states.REQUEST_OUTCOME_EXCLUDED - (
-        {"budget_exhausted"} if metric == "valid_completion_rate" else set())
+    Each run needs ``minimum`` measured requests, and the gain must still clear the threshold when
+    unmeasured requests count against it: the best result in the baseline, the worst in the current run.
+    ``current`` and ``old`` are (all requests, measured requests, measured values)."""
+    if min(len(measured) for _, measured, _ in (current, old)) < minimum:
+        return False
+    metric = row["metric"]
+    # A question that neither run measured, such as one without an answer check, favors neither run.
+    known = {record.fixture_id for _, measured, _ in (current, old) for record in measured}
+    # Finite, so percentiles can interpolate, but beyond any real measurement.
+    high = 1.0 if metric.endswith("_rate") else 1e15
+    worst, best = (0.0, high) if metric in _HIGHER_IS_BETTER else (high, 0.0)
+    assumed = tuple([value] * (sum(record.fixture_id in known for record in records) - len(measured))
+                    for value, (records, measured, _) in ((worst, current), (best, old)))
+    if not any(assumed):
+        return True
+    scale = 100 if metric.endswith("_rate") else 100 / row["baseline"]
+    interval = _worsening_interval(metric, current[2], old[2], scale, assumed=assumed)
+    return interval[1] <= -row["threshold"]
 
-    def values(records, assumed):
-        if metric == "correctness_rate":
-            records = [record for record in records if record.fixture_id in scorable]
-            measured = [record for record in records if record.score is not None]
-        else:
-            measured = [record for record in records if request_outcome(record) not in unmeasured]
-        return _metric_values(measured, check=check)[metric] + [assumed] * (len(records) - len(measured))
 
-    best, worst = (0.0, 1.0) if metric == "error_rate" else (1.0, 0.0)
-    return not _clearly_better(_compare_metric(metric, values(current, worst), values(old, best), 1,
-                                               threshold, rate_threshold=rate_threshold))
+def _measured_for(metric: str, records: list[RequestRecord], values: list[float],
+                  timed: dict[str, list[RequestRecord]], *, check: str) -> tuple:
+    """(all requests, measured requests, measured values) behind one metric; see ``_gain_established``."""
+    if metric == "correctness_rate":
+        return records, [record for record in records if record.score is not None], values
+    if metric.endswith("_rate"):
+        # An exhausted output budget is a measured invalid response, but is left out of the error rate.
+        unmeasured = states.REQUEST_OUTCOME_EXCLUDED - (
+            {"budget_exhausted"} if metric == "valid_completion_rate" else set())
+        measured = [record for record in records if request_outcome(record) not in unmeasured]
+        return records, measured, _metric_values(measured, check=check)[metric]
+    if metric in _CACHE_SPLIT_METRICS:
+        # Requests known to belong to the other cache group are not missing from this one.
+        other = {record.id for name in _CACHE_SPLIT_METRICS if name != metric for record in timed[name]}
+        records = [record for record in records if record.id not in other]
+    return records, timed[_TAIL_TIMING_METRICS.get(metric, metric)], values
 
 
 _LOAD_POINT_FIELDS = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
@@ -1440,7 +1466,7 @@ def _server_limited_load(point):
 
 
 def _compare_load_tests(
-    report: RunReport, baseline: RunReport, target: str, reasons: list[str],
+    report: RunReport, baseline: RunReport, target: str, reasons: list[str], minimum: int,
 ) -> dict[str, Any] | None:
     """Compare established acceptance separately from statistical metric sampling."""
     def metrics(run):
@@ -1505,6 +1531,22 @@ def _compare_load_tests(
             return "pass"
         return states.LOAD_ACCEPTANCE_NOT_ESTABLISHED
 
+    def failure_established(point):
+        """Whether the level still fails if every request it did not measure had succeeded."""
+        failed = [group for group in point.get("groups", []) if group.get("status") == "fail"]
+        for group in failed:
+            if group.get("reason_code") == "error_rate":
+                bad, allowed = group["outcome_counts"]["errors"], old_criteria.get("max_error_percent", 0)
+            elif group.get("reason_code") == "correctness":
+                bad, allowed = group["scored"] - group["correct"], 100 - old_criteria.get("min_correct_percent", 100)
+            else:
+                return True  # One response over a limit fails the level whatever the others did.
+            # A concurrent level that was cut short has no planned request count.
+            planned = math.inf if point.get("cut_short") and point.get("pattern") == "concurrent" else group["scheduled"]
+            if allowed == 0 or bad * 100 > allowed * planned:
+                return True
+        return not failed
+
     def records_for(run, point):
         # Local preparation failures still identify requested work, but were never dispatched.
         references = point.get("request_ids", [])
@@ -1563,6 +1605,8 @@ def _compare_load_tests(
     def server_reason(point):
         return _server_limited_text(point)
 
+    old_criteria = baseline.manifest.get("effective_checks", {}).get("load", {}).get("pass_criteria") or (
+        baseline.manifest.get("config", {}).get("load_test") or {}).get("pass_criteria") or {}
     current_points, old_points = points(current), points(old)
     for cohort in dict.fromkeys([*old_points, *current_points]):
         point, previous = current_points.get(cohort), old_points.get(cohort)
@@ -1613,6 +1657,9 @@ def _compare_load_tests(
             if mix_changed and row["acceptance_change"] in {states.LOAD_ACCEPTANCE_GAINED, states.LOAD_ACCEPTANCE_LOST}:
                 row.update(acceptance_change=states.LOAD_ACCEPTANCE_WORK_CHANGED, status="inconclusive",
                            reason="Request mix shifted by more than 10 percentage points; acceptance change is not attributable.")
+            if (row["acceptance_change"] == states.LOAD_ACCEPTANCE_GAINED and failure_established(previous)
+                    and min(item.get("dispatched") or 0 for item in (point, previous)) >= minimum):
+                row["improved"] = True
         result["points"].append(row)
     counts = Counter(row["acceptance_change"] for row in result["points"])
     result["summary_counts"] = {states.LOAD_ACCEPTANCE_GAINED: counts[states.LOAD_ACCEPTANCE_GAINED], states.LOAD_ACCEPTANCE_LOST: counts[states.LOAD_ACCEPTANCE_LOST], **counts}
@@ -3379,7 +3426,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             check.id for run in (report, baseline) for check in run.checks
             if check.target == name and not check.required
         }
-        load_tests = (_compare_load_tests(report, baseline, name, target_reasons)
+        load_tests = (_compare_load_tests(report, baseline, name, target_reasons, minimum)
                       if "load" not in non_verdict_checks else None)
         load_exclusions = []
         observed_outputs = []
@@ -3515,10 +3562,6 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     row = _compare_metric(metric, values, old_metrics[metric],
                                           1 if check == "access" and metric in {"valid_completion_rate", "error_rate"} else minimum,
                                           threshold, rate_threshold=rate_threshold)
-                    if metric.endswith("_rate") and _clearly_better(row) and _gain_needs_unmeasured_requests(
-                            metric, *record_cohorts, check=check, threshold=threshold, rate_threshold=rate_threshold):
-                        row["gain_unproven"] = True
-                        row["reason"] += " The gain is not established because it depends on requests that were not measured."
                     current_samples, old_samples = record_cohorts
                     current_output, old_output = current_work, old_work
                     metric_work_reason, metric_mix_changed = None, mix_changed
@@ -3686,6 +3729,14 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                         if initial_uncertainty:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                         row["reason"] = " ".join(warning["message"] for warning in warnings)
+                    elif row["status"] == "pass" and _better_beyond_threshold(row):
+                        if _gain_established(
+                                row, _measured_for(metric, current_records, values, current_timing, check=check),
+                                _measured_for(metric, old_records, old_metrics[metric], old_timing, check=check), minimum):
+                            row["improved"] = True
+                        else:
+                            row["reason"] += (" The gain is not established: too few requests were measured, "
+                                              "or it depends on requests that were not.")
                     # Comparable but variable samples retain their computed interval.
                     if split and row["status"] == "inconclusive" and (warnings or "worsening_interval_95" not in row):
                         row["change_withheld"] = True
@@ -4313,7 +4364,7 @@ def _comparison_outputs(target):
     return outputs
 
 
-def _baseline_verdict(row: dict[str, Any], min_samples: int) -> tuple[str, str]:
+def _baseline_verdict(row: dict[str, Any]) -> tuple[str, str]:
     if row.get("descriptive"):
         return "Observed result", "muted"
     if row.get("status") == "fail":
@@ -4322,12 +4373,8 @@ def _baseline_verdict(row: dict[str, Any], min_samples: int) -> tuple[str, str]:
         return "Interpretation limited", "inconclusive"
     if row.get("status") != "pass":
         return "Not comparable", "inconclusive"
-    if row.get("acceptance_improved"):
-        return "Better", "pass"
-    # Access can fail on one request, but one request cannot establish an improvement.
-    if min(row.get(side) or 0 for side in ("current_samples", "baseline_samples")) < min_samples:
-        return "No material change", "muted"
-    if _clearly_better(row) and not row.get("gain_unproven"):
+    # Recorded only when the comparison established the gain, so a report without it claims nothing.
+    if row.get("improved"):
         return "Better", "pass"
     return "No material change", "muted"
 
@@ -4349,12 +4396,7 @@ def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> 
                              current=point.get("current_acceptance", after.get("status", "Unknown")), check="load",
                              baseline_samples=before.get("dispatched"), current_samples=after.get("dispatched"),
                              sample_basis="dispatched",
-                             scenario=point_label(after or before), point_id=(after or before).get("id"),
-                             # A level that failed before sending anything was never measured.
-                             acceptance_improved=bool(before.get("dispatched")) and (
-                                 point.get("acceptance_change") == states.LOAD_ACCEPTANCE_GAINED
-                                 if "acceptance_change" in point else point.get("status") == "pass"
-                                 and before.get("status") == "fail" and after.get("status") == "pass")))
+                             scenario=point_label(after or before), point_id=(after or before).get("id")))
         if not load.get("points"):
             rows.append(dict(load, metric="Tested load acceptance", baseline=None, current=None,
                              _evidence_id=f"comparison-load-{target_index}"))
@@ -4529,15 +4571,6 @@ def comparison_target_for_display(target: dict) -> dict:
     return result
 
 
-def mark_improvements(baseline: dict) -> list[dict]:
-    """The comparison targets with each established improvement flagged for the full comparison table."""
-    def improved(row):
-        return _baseline_verdict(row, baseline.get("min_samples") or 0)[0] == "Better"
-
-    return [{**target, "comparisons": [{**row, "improved": True} if improved(row) else row
-                                       for row in target.get("comparisons", [])]} for target in baseline["targets"]]
-
-
 def _comparison_blockers(targets: list[dict]) -> str:
     blockers = []
     for target in targets:
@@ -4682,7 +4715,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
                          "verdict": {"Observed result": "Observed result", "Worse": "Regression detected",
                              "Interpretation limited": "Interpretation limited", "Better": "Improvement detected",
                              "No material change": "No material regression"}.get(
-                                 _baseline_verdict(row, baseline.get("min_samples") or 0)[0], "Inconclusive"),
+                                 _baseline_verdict(row)[0], "Inconclusive"),
                          "reason": row_reason, "samples": " · ".join(
                              (f"{side.capitalize()} {row[side + '_samples']} dispatched" if row.get("sample_basis") == "dispatched"
                               else f"{side.capitalize()} n={row[side + '_samples']}"
