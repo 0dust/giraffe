@@ -1781,7 +1781,7 @@ main > #report-results { padding-top:20px; }
 .finding-check-heading h2 { margin:0; font-size:15px; }
 .finding-check-heading button { text-align:left; font:inherit; }
 .finding-check-reason { margin:6px 0 0; color:var(--text-2); font-size:13px; }
-.finding-check-caveat { margin:6px 0 0; }
+.finding-check-caveat, .finding-check-overlap { margin:6px 0 0; }
 /* Details reads at the card's own scale: one fact per line, conditions listed under their cause. */
 .finding-check > details { margin:6px 0 0; font-size:13px; color:var(--text-2); }
 .finding-check > details > summary { cursor:pointer; font-size:12px; }

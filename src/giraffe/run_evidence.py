@@ -21,7 +21,8 @@ def _recorded_stop_codes():
     rate_limit (states.STOP_KIND_RATE_LIMIT) has no run-level explanation.
     """
     from . import states
-    return {states.STOP_KIND_USER: "user_stop", states.STOP_KIND_CANCELLED: "user_stop",
+    return {states.STOP_KIND_USER: "user_stop", states.STOP_KIND_SHUTDOWN: "user_stop",
+            states.STOP_KIND_CANCELLED: "user_stop",
             states.STOP_KIND_MEMORY: "memory",
             states.STOP_KIND_ENDPOINTS_UNRESPONSIVE: "endpoint_unresponsive",
             states.STOP_KIND_DURATION: "max_duration",
