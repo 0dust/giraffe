@@ -2690,6 +2690,7 @@ class GatewayResponseEvidence(PersistedModel):
 
 ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
 ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
+ReasoningOffResult = Literal["mismatch", "not_observed", "unverified_setting", "unverified_reply", "unverified_usage"]
 RecallDiagnostic = Literal["different_casing", "extra_text", "wrong_value", "wrong_answer"]
 
 
@@ -2769,6 +2770,15 @@ class PrefillBuildEvidence(Model):
         return hashlib.sha256(binding.encode("ascii")).hexdigest()
 
 
+class ReasoningOff(PersistedModel):
+    """What a request for no reasoning asked for and what the reply showed."""
+
+    setting: str
+    result: ReasoningOffResult
+    # Where the reply carried reasoning text. It outlives the text, which retention may clear.
+    evidence: list[Literal["field", "inline"]]
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -2832,7 +2842,7 @@ class RequestRecord(PersistedModel):
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message"):
+                     "error_code", "exception_class", "server_message", "reasoning_off"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2936,6 +2946,8 @@ class RequestRecord(PersistedModel):
     output: str = ""
     reasoning: str = ""
     reasoning_stripped: bool = False
+    # Present only when the request asked for no reasoning. Never affects the score or validity.
+    reasoning_off: ReasoningOff | None = None
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
