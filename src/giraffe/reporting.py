@@ -44,7 +44,7 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
-                     GatewayAttribution, GatewayEvidence, GatewayPolicy, LoadTestSettings, RequestRecord, RunConfig, RunReport,
+                     GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .prefill import saved_settings as _prefill_settings
@@ -1131,10 +1131,6 @@ def _gain_established(metric: str, current: tuple, old: tuple, minimum: int, thr
         metric, current[2], old[2], minimum, threshold, rate_threshold=rate_threshold, assumed=assumed))
 
 
-def _in_sending_order(records: list[RequestRecord]) -> list[RequestRecord]:
-    return sorted(records, key=lambda record: (record.dispatch_ms is None, record.dispatch_ms or 0))
-
-
 def _shared_work(runs: tuple[RunReport, RunReport], target: str, check: str,
                  cohorts: tuple[list[RequestRecord], list[RequestRecord]]) -> list[tuple[list[RequestRecord], int]]:
     """Each run's requests within the work both runs set out to do, and how many of those it never sent.
@@ -1175,7 +1171,8 @@ def _shared_work(runs: tuple[RunReport, RunReport], target: str, check: str,
         repeats = first.scenario == "sustained"
     sizes = [len(cohort) for cohort in cohorts]
     count = min(sizes) if repeats else max(*planned, *sizes)
-    return [(_in_sending_order(cohort)[:count], max(0, count - len(cohort))) for cohort in cohorts]
+    return [(sorted(cohort, key=lambda record: (record.dispatch_ms is None, record.dispatch_ms or 0))[:count],
+             max(0, count - len(cohort))) for cohort in cohorts]
 
 
 def _measured_for(metric: str, work: tuple[list[RequestRecord], int], values: list[float],
@@ -1193,10 +1190,6 @@ def _measured_for(metric: str, work: tuple[list[RequestRecord], int], values: li
             {"budget_exhausted"} if metric == "valid_completion_rate" else set())
         measured = [record for record in records if request_outcome(record) not in unmeasured]
         return records, measured, _metric_values(measured, check=check)[metric], missing
-    if metric in _CACHE_SPLIT_METRICS:
-        # Requests known to belong to the other cache group are not missing from this one.
-        other = {record.id for name in _CACHE_SPLIT_METRICS if name != metric for record in timed[name]}
-        records = [record for record in records if record.id not in other]
     shared = {id(record) for record in records}
     measured = [(record, value) for record, value in zip(timed[_TAIL_TIMING_METRICS.get(metric, metric)], values)
                 if id(record) in shared]
@@ -1521,7 +1514,7 @@ def _server_limited_load(point):
 
 
 def _compare_load_tests(
-    report: RunReport, baseline: RunReport, target: str, reasons: list[str], minimum: int,
+    report: RunReport, baseline: RunReport, target: str, reasons: list[str],
 ) -> dict[str, Any] | None:
     """Compare established acceptance separately from statistical metric sampling."""
     def metrics(run):
@@ -1585,40 +1578,6 @@ def _compare_load_tests(
                 and all(group.get("status") in {"pass", "fail"} for group in point["groups"])):
             return "pass"
         return states.LOAD_ACCEPTANCE_NOT_ESTABLISHED
-
-    def failure_established(point, records, current_records):
-        """Whether the load scorer still fails the level when every request it did not measure had succeeded."""
-        from .load_test import score_group
-
-        if point.get("status") != "fail":
-            return True  # Limited by the server, which needs a fully delivered level.
-        load = (baseline.manifest.get("effective_checks") or {}).get("load") or baseline.manifest["config"].get("load_test")
-        try:
-            settings = LoadTestSettings.model_validate(load)
-        except ValidationError:
-            return False
-        for group in point.get("groups", []):
-            if group.get("status") != "fail" or group.get("scheduled") is None:
-                continue
-            planned, late = group["scheduled"], []
-            if point.get("pattern") == "concurrent":
-                # A slower server reaches fewer requests, so failures only the baseline reached do not count.
-                cohorts = [[record for record in cohort if (record.load_point or {}).get("shape") == group["shape"]]
-                           for cohort in (records, current_records)]
-                planned = min(map(len, cohorts))
-                late = _in_sending_order(cohorts[0])[planned:]
-            ignored = {record.id for record in late}
-            errors = group["outcome_counts"]["errors"] - sum(
-                request_outcome(record) in states.REQUEST_OUTCOME_ERRORS for record in late)
-            wrong = group["scored"] - group["correct"] - sum(
-                record.score is False and request_outcome(record) == "ok" for record in late)
-            best = {**group, "error_percent": errors / planned * 100 if planned else None,
-                    "correct_percent": (planned - wrong) / planned * 100 if planned else None,
-                    **{name: [item for item in group[name] if item not in ignored]
-                       for name in ("timing_violations", "unattributed_timing_violations")}}
-            if score_group(settings, point, best, [record for record in records if record.id not in ignored])["status"] == "fail":
-                return True
-        return False
 
     def records_for(run, point):
         # Local preparation failures still identify requested work, but were never dispatched.
@@ -1728,12 +1687,6 @@ def _compare_load_tests(
             if mix_changed and row["acceptance_change"] in {states.LOAD_ACCEPTANCE_GAINED, states.LOAD_ACCEPTANCE_LOST}:
                 row.update(acceptance_change=states.LOAD_ACCEPTANCE_WORK_CHANGED, status="inconclusive",
                            reason="Request mix shifted by more than 10 percentage points; acceptance change is not attributable.")
-            if row["acceptance_change"] == states.LOAD_ACCEPTANCE_GAINED:
-                if (min(item.get("dispatched") or 0 for item in (point, previous)) >= minimum
-                        and failure_established(previous, old_work, current_work)):
-                    row["improved"] = True
-                else:
-                    row["reason"] += _GAIN_NOT_ESTABLISHED
         result["points"].append(row)
     counts = Counter(row["acceptance_change"] for row in result["points"])
     result["summary_counts"] = {states.LOAD_ACCEPTANCE_GAINED: counts[states.LOAD_ACCEPTANCE_GAINED], states.LOAD_ACCEPTANCE_LOST: counts[states.LOAD_ACCEPTANCE_LOST], **counts}
@@ -3500,7 +3453,7 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             check.id for run in (report, baseline) for check in run.checks
             if check.target == name and not check.required
         }
-        load_tests = (_compare_load_tests(report, baseline, name, target_reasons, minimum)
+        load_tests = (_compare_load_tests(report, baseline, name, target_reasons)
                       if "load" not in non_verdict_checks else None)
         load_exclusions = []
         observed_outputs = []
@@ -3803,7 +3756,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                         if initial_uncertainty:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                         row["reason"] = " ".join(warning["message"] for warning in warnings)
-                    elif row["status"] == "pass" and _better_beyond_threshold(row):
+                    # Each run chooses its own cached requests, so a faster cache group may only hold other requests.
+                    elif row["status"] == "pass" and not split and _better_beyond_threshold(row):
                         current_side, old_side = (
                             _measured_for(metric, work, metrics[metric], timed, check=check)
                             for work, metrics, timed in zip(
@@ -4472,7 +4426,7 @@ def _baseline_display_rows(target: dict[str, Any], *, target_index: int = 0) -> 
                              current=point.get("current_acceptance", after.get("status", "Unknown")), check="load",
                              baseline_samples=before.get("dispatched"), current_samples=after.get("dispatched"),
                              sample_basis="dispatched",
-                             scenario=point_label(after or before), point_id=(after or before).get("id")))
+                             scenario=point_label(after or before)))
         if not load.get("points"):
             rows.append(dict(load, metric="Tested load acceptance", baseline=None, current=None,
                              _evidence_id=f"comparison-load-{target_index}"))
@@ -4665,7 +4619,7 @@ def _comparison_blockers(targets: list[dict]) -> str:
     return " ".join(dict.fromkeys(blockers))
 
 
-def _improvement_sentence(entries: list[tuple], shown: list[dict], *, multi_target: bool) -> str | None:
+def _improvement_sentence(entries: list[tuple], shown: list[dict]) -> str | None:
     """Name one established improvement, and the drops in delivery or correctness it could distract from.
 
     ``entries`` are all (display, recorded) rows in priority order; ``shown`` are those left after merging."""
@@ -4677,13 +4631,6 @@ def _improvement_sentence(entries: list[tuple], shown: list[dict], *, multi_targ
         display, row = entry
         return display["target"], display["check"], row.get("scenario")
 
-    def covers(gain, entry):
-        """Whether both rows describe the same traffic. Load acceptance covers every request shape at its level."""
-        if point_id := gain[1].get("point_id"):
-            return (gain[0]["target"] == entry[0]["target"]
-                    and (entry[1].get("load_point") or {}).get("point_id") == point_id)
-        return scope_key(gain) == scope_key(entry)
-
     def dropped(row):
         before, after = row.get("baseline"), row.get("current")
         if row.get("metric") not in {"correctness_rate", "valid_completion_rate", "error_rate"} or None in (before, after):
@@ -4692,16 +4639,14 @@ def _improvement_sentence(entries: list[tuple], shown: list[dict], *, multi_targ
 
     named = improved[0]
     display = named[0]
-    # A load acceptance label already names its level.
-    scope = (display["scope"] if display["evidence_section"] != "load-acceptance" else
-             display["target"] if multi_target else None)
-    text = (f"Improvement: {display['label']}{f' ({scope})' if scope else ''}: {display['baseline']} → "
+    text = (f"Improvement: {display['label']} ({display['scope']}): {display['baseline']} → "
             f"{display['current']} ({display['change']}; {display['samples']}).")
     # Timing covers valid responses only, so losing slow requests can look like a speedup.
+    scopes = {scope_key(entry) for entry in improved}
     drops = [entry for entry in entries if entry[0]["status"] != "pass" and dropped(entry[1])
-             and any(covers(gain, entry) for gain in improved)]
+             and scope_key(entry) in scopes]
     if drops:
-        first = min(drops, key=lambda entry: not covers(named, entry))
+        first = min(drops, key=lambda entry: scope_key(entry) != scope_key(named))
         where = "the same scope" if scope_key(first) == scope_key(named) else first[0]["scope"]
         text += f" In {where}, " + "; ".join(
             f"{entry[0]['label']}: {entry[0]['baseline']} → {entry[0]['current']} ({entry[0]['verdict']})"
@@ -4833,8 +4778,7 @@ def comparison_summary(report: RunReport) -> dict[str, Any]:
             break
     shown = len(selected) + sum(row.get("other_scopes", 0) for row in selected)
     result.update(rows=selected, total_rows=len(rows), omitted_rows=max(0, len(rows) - shown))
-    if improvement := _improvement_sentence([(display, row) for _, display, _, row in rows], list(unique.values()),
-                                            multi_target=multi_target):
+    if improvement := _improvement_sentence([(display, row) for _, display, _, row in rows], list(unique.values())):
         result["improvement"] = improvement
     return result
 

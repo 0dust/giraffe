@@ -527,11 +527,18 @@ Answer lengths are observations, not better/worse judgments.
 
 #### Established improvements
 
-A measurement is marked **Improvement detected** when its whole 95% interval is
-better than the baseline by at least the regression threshold. This is the
-regression rule in the other direction, so fewer than `limits.min_samples` responses, noisy
-results and measurements with warnings never qualify. A load level also qualifies when it
-failed in the baseline after sending requests and is now accepted.
+A measurement is marked **Improvement detected** when its whole 95% interval is better
+than the baseline by at least the regression threshold. This is the regression rule in
+the other direction, so fewer than `limits.min_samples` responses, noisy results and
+measurements with warnings never qualify.
+
+These measurements can qualify: correct answers, valid responses, request errors,
+response time, first output, longest pause, output rate and generation pace. Two results
+never do. Each run chooses its own cached prompts, so a faster cached or uncached group
+may only hold different requests. A load level that is newly accepted can pass because
+fewer answers were scored or more requests were sent. Both keep their values and their
+usual label, such as **Newly accepted**, and the measurements of all requests at that
+level can still qualify.
 
 A gain must also not depend on which requests were measured, because two runs may
 measure different ones. Giraffe repeats the comparison on the work both runs set out to
@@ -547,10 +554,9 @@ server reaches less of it. There Giraffe compares only as many requests, in send
 order, as both runs sent. Work that neither run reached and questions that neither run
 measured are left out, except scheduled requests, which always count.
 
-A few lost requests rarely hide a real gain in a median, but can hide one in a p95. For
-a load level, the baseline must still fail on the same terms, with its unmeasured
-requests counted as successes. The result is saved with the comparison, so comparisons
-saved by earlier versions show no improvement. Compare the runs again to check them.
+A few lost requests rarely hide a real gain in a median, but can hide one in a p95. The
+result is saved with the comparison, so comparisons saved by earlier versions show no
+improvement. Compare the runs again to check them.
 
 The summary names one improvement, choosing correct answers first, then response
 time, then first output, and says whether other measurements also improved. If
