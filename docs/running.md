@@ -534,16 +534,18 @@ results and measurements with warnings never qualify. A load level also qualifie
 failed in the baseline after sending requests and is now accepted.
 
 A gain must also not depend on which requests were measured. Requests can time out, go
-unscored, or never be sent, so two runs may measure different ones. Scheduled requests
-that Giraffe dropped and conversation turns skipped after a failure count as never sent.
-Each run needs at least `limits.min_samples` measured requests, and the gain must still
-qualify when Giraffe assumes the best result for every unmeasured request in the
-baseline and the worst for every one in the current run. A threshold of zero still needs
-a gain. A few lost requests rarely hide a real gain in a median, but can hide one in a
-p95. For a load level, the baseline must still fail when its unmeasured requests count
-as successes. Questions that neither run measured are left out. The result is saved with
-the comparison, so comparisons saved by earlier versions show no improvement. Compare
-the runs again to check them.
+unscored, or never be sent, so two runs may measure different ones. Never sent includes
+scheduled requests that Giraffe dropped, conversation turns skipped after a failure, and
+planned requests cut by a request limit. Traffic that repeats until its time is up has
+no planned number, so sending fewer requests does not count. Each run needs at least
+`limits.min_samples` measured requests, and the gain must still qualify when Giraffe
+assumes the best result for every unmeasured request in the baseline and the worst for
+every one in the current run. A threshold of zero still needs a gain. A few lost
+requests rarely hide a real gain in a median, but can hide one in a p95. For a load
+level, the baseline must still fail when its unmeasured requests count as successes.
+Questions that neither run measured are left out. The result is saved with the
+comparison, so comparisons saved by earlier versions show no improvement. Compare the
+runs again to check them.
 
 The summary names one improvement, choosing correct answers first, then response
 time, then first output, and says whether other measurements also improved. If

@@ -1102,6 +1102,10 @@ def _compare_metric(
     return result
 
 
+_GAIN_NOT_ESTABLISHED = (" The gain is not established: too few requests were measured, "
+                         "or it depends on requests that were not.")
+
+
 def _better_beyond_threshold(row: dict[str, Any]) -> bool:
     """Whether the whole interval is better than the baseline, by at least the regression threshold."""
     interval = row.get("worsening_interval_95")
@@ -1126,30 +1130,45 @@ def _gain_established(metric: str, current: tuple, old: tuple, minimum: int, thr
         metric, current[2], old[2], minimum, threshold, rate_threshold=rate_threshold, assumed=assumed))
 
 
-def _unrecorded_requests(report: RunReport, target: str, check: str, records: list[RequestRecord]) -> int:
+def _conversation_turns(records: list[RequestRecord]) -> set[tuple]:
+    return {(record.workload.get("mode"), record.workload.get("turn_id")) for record in records}
+
+
+def _unrecorded_requests(report: RunReport, target: str, check: str, records: list[RequestRecord],
+                         sent_turns: set[tuple]) -> int:
     """Planned requests of this result group that were never sent and so left no record.
 
-    Closed-loop traffic, such as maintained concurrency, has no planned count to miss."""
+    ``sent_turns`` are the conversation turns that either run sent. Traffic that repeats until its time
+    is up, such as maintained concurrency, has no planned count to miss."""
+    first = records[0]
     metrics = next((item.metrics for item in report.checks if item.id == check and item.target == target), {})
-    first = records[0].workload if records else {}
+    conversations = []
+    planned, recorded = 0, len(records)
     if check == "sessions":
-        # A conversation stops at its first failed turn.
-        items = (metrics.get("sessions") or {}).get("sessions", [])
-        return sum(item["mode"] == first.get("mode") and len(item["turns"]) <= first["turn_id"] < item["planned_turns"]
-                   for item in items) if "turn_id" in first else 0
-    if check == "multi_user":
-        planned = next((user.get("offer_accounting", {}).get("planned") or 0
-                        for window in (metrics.get("multi_user") or {}).get("windows", [])
-                        if window["id"] == first.get("window_id")
-                        for user in window["users"] if user["user_id"] == first.get("user_id")), 0)
-    elif check == "load" and records and records[0].load_point.get("pattern") != "interference":
-        point = records[0].load_point
-        planned = next((group.get("scheduled") or 0 for item in metrics.get("points", [])
-                        if item["id"] == point["point_id"]
-                        for group in item.get("groups", []) if group["shape"] == point.get("shape")), 0)
+        conversations = (metrics.get("sessions") or {}).get("sessions", [])
+    elif check == "multi_user":
+        user = next((user for window in (metrics.get("multi_user") or {}).get("windows", [])
+                     if window["id"] == first.workload.get("window_id")
+                     for user in window["users"] if user["user_id"] == first.workload.get("user_id")), {})
+        planned = user.get("offer_accounting", {}).get("planned") or 0
+        # The end of the window cuts a conversation without a failure, like any other repeated traffic.
+        conversations = [item for item in user.get("conversations", []) if item.get("stopped_before_cutoff")]
+    elif check == "load":
+        point = first.load_point
+        if point.get("pattern") != "interference":
+            planned = next((group.get("scheduled") or 0 for item in metrics.get("points", [])
+                            if item["id"] == point["point_id"]
+                            for group in item.get("groups", []) if group["shape"] == point.get("shape")), 0)
     else:
-        planned = 0
-    return max(0, planned - len(records))
+        conditions = report.observations.get("targets", {}).get(target, {}).get("conditions", [])
+        planned = next((row.get("planned") or 0 for row in conditions if row.get("planned_kind") == "exact"
+                        and row["condition"]["id"] == first.condition_id), 0)
+        recorded = sum(record.target == target and record.condition_id == first.condition_id
+                       for record in report.requests)
+    # A conversation stops at its first failed turn, so its later turns are never sent.
+    skipped = sum((item["mode"], turn) in sent_turns for item in conversations
+                  for turn in range(len(item["turns"]), item["planned_turns"]))
+    return max(0, planned - recorded) + skipped
 
 
 def _measured_for(metric: str, records: list[RequestRecord], values: list[float],
@@ -1684,10 +1703,12 @@ def _compare_load_tests(
             if mix_changed and row["acceptance_change"] in {states.LOAD_ACCEPTANCE_GAINED, states.LOAD_ACCEPTANCE_LOST}:
                 row.update(acceptance_change=states.LOAD_ACCEPTANCE_WORK_CHANGED, status="inconclusive",
                            reason="Request mix shifted by more than 10 percentage points; acceptance change is not attributable.")
-            if (row["acceptance_change"] == states.LOAD_ACCEPTANCE_GAINED
-                    and min(item.get("dispatched") or 0 for item in (point, previous)) >= minimum
-                    and failure_established(previous, old_work)):
-                row["improved"] = True
+            if row["acceptance_change"] == states.LOAD_ACCEPTANCE_GAINED:
+                if (min(item.get("dispatched") or 0 for item in (point, previous)) >= minimum
+                        and failure_established(previous, old_work)):
+                    row["improved"] = True
+                else:
+                    row["reason"] += _GAIN_NOT_ESTABLISHED
         result["points"].append(row)
     counts = Counter(row["acceptance_change"] for row in result["points"])
     result["summary_counts"] = {states.LOAD_ACCEPTANCE_GAINED: counts[states.LOAD_ACCEPTANCE_GAINED], states.LOAD_ACCEPTANCE_LOST: counts[states.LOAD_ACCEPTANCE_LOST], **counts}
@@ -3758,17 +3779,17 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                         row["reason"] = " ".join(warning["message"] for warning in warnings)
                     elif row["status"] == "pass" and _better_beyond_threshold(row):
+                        sent_turns = _conversation_turns([*current_records, *old_records])
                         current_side, old_side = (
                             _measured_for(metric, cohort, metrics[metric], timed, check=check,
-                                          unrecorded=_unrecorded_requests(run, name, check, cohort))
+                                          unrecorded=_unrecorded_requests(run, name, check, cohort, sent_turns))
                             for run, cohort, metrics, timed in (
                                 (report, current_records, current_metrics, current_timing),
                                 (baseline, old_records, old_metrics, old_timing)))
                         if _gain_established(metric, current_side, old_side, minimum, threshold, rate_threshold):
                             row["improved"] = True
                         else:
-                            row["reason"] += (" The gain is not established: too few requests were measured, "
-                                              "or it depends on requests that were not.")
+                            row["reason"] += _GAIN_NOT_ESTABLISHED
                     # Comparable but variable samples retain their computed interval.
                     if split and row["status"] == "inconclusive" and (warnings or "worsening_interval_95" not in row):
                         row["change_withheld"] = True

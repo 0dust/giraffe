@@ -265,22 +265,19 @@ def test_a_token_rate_gain_is_relative_to_the_assumed_baseline():
     assert "improved" not in row
 
 
-def scheduled_run(monkeypatch, answers, seconds):
-    """One user sends 12 scheduled questions through one slot; a slow endpoint makes Giraffe drop some."""
-    cfg = settings(levels=[1], scenarios=["arrivals"], duration_seconds=1, profile=PROFILE,
-                   arrivals={"requests_per_second": 12}).model_copy(update={"stream": True, "concurrency": 1})
+def user_run(monkeypatch, cfg, answer):
+    """Run the multi-user check on a simulated clock; ``answer`` returns (seconds, text) for a request."""
     target, reports = cfg.targets[0], []
 
     async def respond(request):
-        started = asyncio.get_running_loop().time()
+        seconds, text = answer(json.loads(request.content)["messages"], asyncio.get_running_loop().time())
         await asyncio.sleep(seconds)
-        body = {"choices": [{"delta": {"content": answers(round((started - respond.start) * 12))}}]}
+        body = {"choices": [{"delta": {"content": text}}]}
         end = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 64, "completion_tokens": 4}}
         return httpx.Response(200, text="".join(f"data: {json.dumps(part)}\n\n" for part in (body, end)) + "data: [DONE]\n\n")
 
     async def run():
         state = runner._Run(cfg, None, None)
-        respond.start = asyncio.get_running_loop().time()
         client = LLMClient(target, cfg)
         client._client = HTTPClientPool(lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)), 1)
         try:
@@ -296,6 +293,78 @@ def scheduled_run(monkeypatch, answers, seconds):
 
     run_virtual(monkeypatch, run())
     return reports[0]
+
+
+def scheduled_run(monkeypatch, answers, seconds):
+    """One user sends 12 scheduled questions through one slot; a slow endpoint makes Giraffe drop some."""
+    cfg = settings(levels=[1], scenarios=["arrivals"], duration_seconds=1, profile=PROFILE,
+                   arrivals={"requests_per_second": 12}).model_copy(update={"stream": True, "concurrency": 1})
+    start = []
+
+    def answer(_, now):
+        start.append(now)
+        return seconds, answers(round((now - start[0]) * 12))
+
+    return user_run(monkeypatch, cfg, answer)
+
+
+def conversation_run(monkeypatch, milliseconds, *, wrong=lambda *_: False, turns=8, last="Repeat.", duration=3):
+    """One user repeats fixed conversations; both functions take a conversation and turn number."""
+    prompts = [f"Turn {turn}. Repeat the name." for turn in range(turns - 1)] + [last]
+    cfg = settings(levels=[1], duration_seconds=duration, think_time_seconds={"values": [0]},
+                   conversations={"modes": ["fixed"], "turns": prompts}).model_copy(
+        update={"stream": True, "concurrency": 1, "context_limit": 4096})
+    conversations = []
+
+    def answer(messages, _):
+        turn = len(messages) // 2
+        if turn == 0:
+            conversations.append(messages)
+        position = len(conversations), turn
+        name = messages[0]["content"].split("session: ")[1].split(".")[0]
+        return milliseconds(*position) / 1000, "WRONG" if wrong(*position) else name
+
+    return user_run(monkeypatch, cfg, answer)
+
+
+def user_conversations(report):
+    return report.checks[0].metrics["multi_user"]["windows"][0]["users"][0]["conversations"]
+
+
+def test_conversation_turns_skipped_by_a_user_are_not_an_improvement(monkeypatch):
+    def slow_ends(conversation, turn):
+        return 100 if conversation in {2, 7, 12} and turn >= 2 else 10
+
+    before = conversation_run(monkeypatch, slow_ends)
+    current = conversation_run(monkeypatch, slow_ends, wrong=lambda *position: position in {(2, 1), (7, 1), (12, 1)})
+    assert sum(item.get("stopped_before_cutoff", False) for item in user_conversations(current)) == 3
+    outcome = compare_baseline(current, before)
+    row = next(row for row in outcome.baseline["targets"][0]["comparisons"] if row["metric"] == "latency_p95_ms")
+    # Every turn sent by both runs took the same time; the slow turns were skipped after wrong answers.
+    assert (row["status"], round(row["baseline"]), round(row["current"])) == ("pass", 100, 10)
+    assert "improvement" not in comparison_summary(outcome)
+
+
+@pytest.mark.parametrize("last,duration", [("Repeat.", 1.5), ("x" * 8000, 2)], ids=["window-end", "never-sent"])
+def test_conversations_cut_short_in_both_runs_can_still_improve(monkeypatch, last, duration):
+    """The window's end, or a turn that neither run could send, does not favor either run."""
+    before, current = (conversation_run(monkeypatch, lambda *_, ms=ms: ms, last=last, duration=duration) for ms in (20, 10))
+    assert any(len(item["turns"]) < item["planned_turns"] for item in user_conversations(before))
+    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
+    assert {row["metric"] for row in rows if row.get("improved")} >= {"latency_ms", "latency_p95_ms"}
+
+
+@pytest.mark.parametrize("planned,kind,improved", [(12, "exact", True), (30, "exact", False), (30, "upper_bound", True)])
+def test_requests_cut_by_a_request_limit_count_against_a_gain(planned, kind, improved):
+    """A target can use up its share of max_requests without ending the run."""
+    before, current = twelve("before", (wrong, 0, 6)), twelve("current")
+    for record in current.requests:
+        record.condition_id = record.scenario
+    current.observations = {"targets": {"local": {"conditions": [
+        {"condition": {"id": current.requests[0].scenario}, "planned": planned, "planned_kind": kind}]}}}
+    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
+    row = next(row for row in rows if row["metric"] == "correctness_rate")
+    assert row["status"] == "pass" and row.get("improved", False) is improved
 
 
 def test_requests_dropped_before_sending_are_not_an_improvement(monkeypatch):
@@ -534,6 +603,7 @@ def test_newly_accepted_load_counts_unmeasured_requests_as_successes(evidence, i
     result = compare_baseline(current, before)
     row = result.baseline["targets"][0]["load_test"]["points"][1]
     assert row["acceptance_change"] == "gained" and row.get("improved", False) is improved
+    assert ("The gain is not established" in row["reason"]) is not improved
     assert ("Load acceptance" in comparison_summary(result).get("improvement", "")) is improved
 
 
