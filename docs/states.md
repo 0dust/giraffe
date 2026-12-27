@@ -152,7 +152,9 @@ Noisy-neighbor exposure is compared per logical short request (the same prompt a
 settings). If any repeat of that work lacks evidence in either run, a changed exposure
 there is `user_delivery_incomplete`. Work with complete evidence in both runs can still
 confirm a difference, for example when it was exposed in only one of them. Changed
-proportions between requests stay incomplete while any request lacks evidence. A baseline
+proportions between requests stay incomplete while any request lacks evidence. A run left
+with no matched short request that overlapped heavy work is always incomplete, because a
+run that stopped early or lost its control requests looks the same. A baseline
 saved before runs recorded these gaps (`unresolved_probe_request_ids`) cannot confirm a
 difference.
 The report uses the worst target verdict:

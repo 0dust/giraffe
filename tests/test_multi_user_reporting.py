@@ -1745,6 +1745,36 @@ def test_work_exposed_in_only_one_run_is_a_difference_despite_other_gaps(missing
     assert target["comparability"] == "unknown"
 
 
+@pytest.mark.parametrize("emptied_run", ["current", "baseline"])
+@pytest.mark.parametrize("cause", ["cached_competitor", "missing_controls", "missing_summary"])
+def test_run_without_matched_overlap_never_confirms_changed_exposure(cause, emptied_run):
+    """Lost control requests and lost overlap both leave no pair, so neither is recorded as a difference."""
+    def prepare(requests):
+        if cause == "cached_competitor":
+            for item in requests:
+                item.cached_prompt_tokens = 0
+            _without("control", 1, {"input_tokens": None, "output_tokens": None})(requests)
+            _without("heavy", 2, {"cached_prompt_tokens": 192})(requests)
+        elif cause == "missing_controls":
+            requests[:] = [item for item in requests if item.workload["role"] != "control"]
+
+    def reused(requests):
+        for item in requests:
+            item.cached_prompt_tokens = 0
+
+    emptied = interference_report("AB", (1, 1), prepare=prepare)
+    window = emptied.checks[0].metrics["multi_user"]["windows"][1]
+    if cause == "missing_summary":
+        del window["interference"]
+    else:
+        assert window["interference"]["users"][0]["matched_samples"] == 0
+    runs = [emptied, interference_report("AB", (1, 1), prepare=reused if cause == "cached_competitor" else lambda requests: None)]
+    if emptied_run == "baseline":
+        runs.reverse()
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+
+
 @pytest.mark.parametrize("damaged_run", ["current", "baseline"])
 @pytest.mark.parametrize("damage", [
     lambda evidence: evidence.pop("control_request_ids"),
