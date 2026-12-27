@@ -86,7 +86,7 @@ PACE_BASE = dict(stream=True, timing_schema=1, answer_reads=2, first_output_ms=1
                           "workload": {"token_evidence": {"usage": "rejected"}}}, "endpoint_unsupported", "rejected"),
     ("tpot", {"first_read_output_tokens": None, "last_read_output_tokens": None}, "data_missing", "final token total"),
     ("tpot", {"output_tokens": 1, "completion_tokens": 1}, "too_few_samples", "Generation"),
-    ("tpot", {"answer_reads": 1}, "endpoint_unsupported", "single network read"),
+    ("tpot", {"answer_reads": 1}, "data_missing", "single network read"),
     ("tpot", {"first_output_ms": None}, "data_missing", "First/last"),
     ("tpot", {"reasoning": "private thought", "output_tokens": None}, "data_missing", "reasoning_tokens"),
     ("tpot", {"reasoning": "private thought", "reasoning_tokens": None}, "data_missing", "reasoning_tokens"),
@@ -118,7 +118,10 @@ def test_every_cause_branch_has_specific_copy(key, updates, cause, needle):
     assert row["cause"] == cause
     assert "5/5" in row["reason"]
     assert needle in (row["reason"] + " " + (row["action"] or ""))
-    assert row["action"]
+    if key == "first_reasoning" and cause == "not_applicable":
+        assert row["action"] is None
+    else:
+        assert row["action"]
     assert "private thought" not in str(row)
     assert key not in {"itl", "tpot_direct"} or "proxy" not in str(row)
 
@@ -231,7 +234,7 @@ def test_generation_pace_frozen_formula_on_synthetic_fixture():
 
 def test_checks_flag_is_authoritative_list():
     value = report([], config={"targets": [{"name": "t"}], "checks": ["access", "serving"]})
-    facts = WindowFacts(value, {}, [], [], [], [], None, [])
+    facts = WindowFacts(value, {}, [], [], [], None)
     assert facts.checks_flag("load") == "--checks access,serving,load"
     assert facts.checks_flag("load").removeprefix("--checks ").split(",") == ["access", "serving", "load"]
     assert all(check in CHECK_NAMES for check in facts.checks_flag("load").split(" ")[1].split(","))
@@ -241,7 +244,7 @@ def test_checks_flag_is_authoritative_list():
 
 
 def test_unknown_measure_degrades_with_observation_and_next_step():
-    facts = WindowFacts(report([]), {}, [], [], [], [], None, [])
+    facts = WindowFacts(report([]), {}, [], [], [], None)
     rows = {"future_measure": metric(label="Future measure", unit="", source="test", target="t", window="full")}
     explain_window(rows, {}, facts)
     assert rows["future_measure"]["cause"] == "unknown"
@@ -315,10 +318,10 @@ def test_recorded_load_and_legacy_aliases_are_authoritative():
     rows = summary(value)['metrics']
     assert rows['drops']['cause'] != 'check_not_selected'
     assert 'not selected' not in rows['drops']['reason']
-    facts = WindowFacts(value, {}, value.requests, value.requests, value.requests, [], 1, value.requests)
+    facts = WindowFacts(value, {}, value.requests, value.requests, value.requests, 1)
     assert facts.ran('load')
     alias_report = issue_report(selected=('access', 'fairness', 'buckets', 'mixed', 'token_stress', 'capacity', 'concurrency', 'arrivals'))
-    facts = WindowFacts(alias_report, {}, alias_report.requests, alias_report.requests, [], [], 1, [])
+    facts = WindowFacts(alias_report, {}, alias_report.requests, alias_report.requests, [], 1)
     hint = facts.checks_flag('load').split()[1].split(',')
     assert hint.count('load') == 1
     assert not {'fairness', 'buckets', 'mixed', 'token_stress', 'capacity', 'concurrency', 'arrivals'}.intersection(hint)
@@ -354,7 +357,7 @@ def test_stale_profile_support_and_counter_reset_classification():
 
 
 def test_goodput_not_pooled_has_a_matching_next_step():
-    facts = WindowFacts(issue_report(selected=('load',)), {}, [], [], [], [], 1, [])
+    facts = WindowFacts(issue_report(selected=('load',)), {}, [], [], [], 1)
     row = metric(label='Goodput', unit='req/s', source='test', target='t', window='full',
                  reason='Separate load-point rates are not pooled; select one load-point window.')
     # The pooling rule is about load-point scope, so supply a nonempty valid window.
@@ -421,7 +424,7 @@ def test_all_fixture_actions_respect_recorded_checks_and_stream_setting():
             for result in target['summaries'].values():
                 records = [r for r in fixture.requests if r.target == target['target']]
                 good = [r for r in records if r.valid and r.status == 'completed']
-                facts = WindowFacts(fixture, result['window'], records, good, good, [], 1, [])
+                facts = WindowFacts(fixture, result['window'], records, good, good, 1)
                 for row in _all_rows({'targets': [{'summaries': {'s': result}}]}):
                     if row['value'] is not None:
                         continue
@@ -451,7 +454,8 @@ def test_total_usage_selects_whichever_field_is_missing(missing):
     updates['input_tokens' if missing.endswith('prompt_tokens') else 'completion_tokens'] = None
     row = summary(issue_report(**updates))['metrics']['total_tokens']
     assert row['cause'] == 'data_missing'
-    assert all(missing in row[key] for key in ('reason', 'action', 'detail'))
+    assert missing in row['reason'] and missing in row['action']
+    assert row['detail'] is None
 
 
 def test_load_missing_limits_and_interference_name_actual_configuration():
@@ -572,9 +576,12 @@ def test_failed_reply_names_recorded_outcome_without_guessing_from_http_status(i
     value = report(records)
     row = summary(value)['metrics']['response_latency']
     assert row['cause'] == 'data_missing'
-    assert '6/6' in row['reason']
-    assert ('invalid' if invalid else 'failed') in row['reason'].lower()
-    assert 'HTTP' not in row['reason']
+    if invalid:
+        assert '6/6' in row['reason'] and 'invalid' in row['reason']
+        assert 'HTTP' not in row['reason']
+    else:
+        assert '4/6' in row['reason'] and 'HTTP 503' in row['reason']
+        assert '2/6' in row['reason'] and 'HTTP 401' in row['reason']
     assert 'Fix the failing requests' in row['action']
     assert len(row['reason']) <= 200
     assert 'secret' not in row['reason'] and 'password' not in row['reason']
@@ -597,7 +604,8 @@ def test_total_usage_names_every_missing_field(key):
     row = summary(value)['metrics'][key]
     assert row['cause'] == 'data_missing'
     for field in ('usage.prompt_tokens', 'usage.completion_tokens'):
-        assert field in row['reason'] and field in row['action'] and field in row['detail']
+        assert field in row['reason'] and field in (row.get('full_action') or row['action'])
+    assert row['detail'] is None
     assert len(row['reason']) <= 200 and len(row['action']) <= 170
 
 
@@ -684,8 +692,7 @@ def test_window_identity_is_cohort_scoped_and_never_vacuous(check, pattern, comp
         population = (records if window['kind'] == 'full' else
                       [r for r in records if window['start_ms'] <= r.dispatch_ms < window['sending_end_ms']])
         dispatched = population
-        facts = WindowFacts(value, window, population, population, population, [], window['duration_s'],
-                            population, cohort=records, dispatched=dispatched)
+        facts = WindowFacts(value, window, population, population, population, window['duration_s'], cohort=records, dispatched=dispatched)
         assert facts.owned_checks == frozenset({check})
         assert facts.identity.cohort == records and facts.identity.dispatched == population
         assert len(facts.nonstreaming_by_design) == len(records)
@@ -982,7 +989,7 @@ def test_specific_timing_and_baseline_evidence_never_becomes_a_guessed_failure()
     r = record()
     value = report([r], baseline={'status': 'inconclusive', 'targets': [
         {'target': 't', 'reasons': ['Input workload differs.']}]})
-    f = WindowFacts(value, {'kind': 'full', 'target': 't'}, [r], [r], [r], [], 1, [r])
+    f = WindowFacts(value, {'kind': 'full', 'target': 't'}, [r], [r], [r], 1)
     row = metric(label='Response latency', unit='ms', source='test', target='t', window='full')
     explain_window({'response_latency': row}, {}, f)
     assert row['cause'] == 'data_missing' and row['reason'] == 'Not recorded for 1/1 requests.'
@@ -1003,7 +1010,7 @@ def test_exporter_fallback_preserves_safe_route_and_uses_recorded_status():
     from giraffe.performance import metric
     r = record()
     value = report([r])
-    f = WindowFacts(value, {'kind': 'full', 'target': 't'}, [r], [r], [r], [], 1, [r])
+    f = WindowFacts(value, {'kind': 'full', 'target': 't'}, [r], [r], [r], 1)
     for status, needle in [('authentication_denied', 'credentials'), ('endpoint_absent', 'metrics_url'),
                            ('response_limit', 'response size')]:
         rows = {'server_probe': metric(label='Probe', unit='', source='', target='t', window='full',
@@ -1042,7 +1049,7 @@ def test_missing_saved_window_identity_keys_fall_back_to_cohort():
     value = identity_report()
     for window in value.performance['targets'][0]['windows']:
         old_window = {key: item for key, item in window.items() if key not in {'check_ids', 'cohort_check', 'target'}}
-        f = WindowFacts(value, old_window, [], [], [], [], 1, [], cohort=value.requests, dispatched=[])
+        f = WindowFacts(value, old_window, [], [], [], 1, cohort=value.requests, dispatched=[])
         assert f.owns('load') and f.identity.cohort == value.requests
 
 
@@ -1191,7 +1198,7 @@ def test_empty_window_stop_requires_unreached_schedule(start, affected):
     value = report([], abort_reason=states.STOP_MAX_DURATION, limits_reached=['max_duration_seconds'],
                    observations={'inference_duration_seconds': 1})
     f = WindowFacts(value, {'kind': 'stage', 'target': 't', 'start_ms': start, 'end_ms': 3000},
-                    [], [], [], [], 1, [], cohort=[], dispatched=[])
+                    [], [], [], 1, cohort=[], dispatched=[])
     assert f.stop_affected is affected
 
 
@@ -1218,7 +1225,7 @@ def test_memory_stop_ends_judging_despite_completed_request_budget():
 def test_completed_reply_without_completion_timestamp_is_not_stop_evidence():
     r = record(completed_ms=None)
     value = report([r], abort_reason=states.STOP_MAX_DURATION, limits_reached=['max_duration_seconds'])
-    f = WindowFacts(value, {'target': 't', 'kind': 'full'}, [r], [r], [], [], None, [], dispatched=[r])
+    f = WindowFacts(value, {'target': 't', 'kind': 'full'}, [r], [r], [], None, dispatched=[r])
     assert not f.stop_affected
     assert 'maximum duration' not in summary(value)['metrics']['client_ttft']['reason']
 
@@ -1230,12 +1237,12 @@ def test_unreached_target_stage_uses_target_stop_time_not_other_targets_duration
     value = report([a, b], config={'targets': [{'name': 'A'}, {'name': 'B'}]},
                    observations={'target_abort_reasons': {'A': 'private failure'}, 'inference_duration_seconds': 4})
     f = WindowFacts(value, {'target': 'A', 'kind': 'stage', 'start_ms': 2000, 'end_ms': 3000},
-                    [], [], [], [], 1, [], cohort=[a], dispatched=[])
+                    [], [], [], 1, cohort=[a], dispatched=[])
     assert f.stop_affected
     # A completed target is unaffected even when the run also has a duration flag.
     value.limits_reached = ['max_duration_seconds']
     f = WindowFacts(value, {'target': 'B', 'kind': 'full', 'start_ms': 0, 'end_ms': 4000},
-                    [b], [b], [b], [], 4, [b], cohort=[b], dispatched=[b])
+                    [b], [b], [b], 4, cohort=[b], dispatched=[b])
     assert not f.stop_affected
 
 

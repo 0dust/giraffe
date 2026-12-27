@@ -5,11 +5,14 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from giraffe import reason_codes as rc
+from giraffe.client import LLMClient
+from giraffe.measurement_reasons import record_engine_reasons
 from giraffe.models import RequestRecord, RunConfig, RunReport, Target
 from giraffe.performance import same_value_as
 from giraffe.runner import _Run
 from tests.test_client import spec
-from tests.test_event_timing import sse, streamed
+from tests.test_event_timing import TimedStream, sse, streamed
 from tests.test_performance import report, summary
 from tests.virtual_clock import run_virtual
 
@@ -128,6 +131,68 @@ def test_partial_timeout_keeps_measured_times_and_cannot_claim_no_answer(monkeyp
     record = streamed(monkeypatch, [(.1, sse({"content": "partial"})), (.2, httpx.ReadTimeout("late"))])
     assert record.first_output_ms == 100
     assert record.missing_reasons == {"outcome": "timed_out"}
+
+
+@pytest.mark.parametrize("kind,gap", [
+    ("one", "single_reasoning_read"), ("two", None), ("capped", "read_timestamps_capped"),
+    ("usage", "reasoning_untimed"),
+])
+def test_reasoning_timing_survives_partial_timeout(monkeypatch, kind, gap):
+    if kind == "capped":
+        monkeypatch.setattr("giraffe.client._MAX_CONTENT_READS", 1)
+    events = [(.1, sse({"reasoning_content": "thinking"}))]
+    if kind in {"two", "capped"}:
+        events.append((.2, sse({"reasoning_content": "..."})))
+    if kind == "usage":
+        events = [(.1, sse(usage={"completion_tokens_details": {"reasoning_tokens": 1}})),
+                  (.2, sse(usage={"completion_tokens": 2}))]
+    record = streamed(monkeypatch, [*events, (.3, httpx.ReadTimeout("late"))])
+    assert record.missing_reasons["outcome"] == "timed_out"
+    assert record.missing_reasons.get("reasoning_read_gaps_ms") == gap
+    if kind == "usage":
+        assert record.reasoning_tokens is None and record.first_reasoning_ms is None
+        assert record.missing_reasons["first_reasoning_ms"] == "reasoning_untimed"
+    else:
+        assert record.first_reasoning_ms == 100
+        assert "first_reasoning_ms" not in record.missing_reasons
+    plain = streamed(monkeypatch, [(.1, sse({"content": "answer"})), (.2, sse(finish="stop")),
+                                  (.3, b"data: [DONE]\n\n")])
+    rows = summary(report([plain, record], config={"targets": [{"name": "fake"}]}))["metrics"]
+    for key in ("first_reasoning", "reasoning_read_gap"):
+        assert rows[key]["state"] != "not_applicable"
+
+
+@pytest.mark.parametrize("status,updates,error_code", [
+    (503, {}, rc.HTTP_ERROR_STATUS),
+    (400, {"workload": {"request_source": "request_pack"}}, rc.SERVER_REJECTED),
+    (413, {"scenario": "context"}, rc.CONTEXT_LENGTH_REJECTED),
+    (503, {}, rc.TRANSPORT_TIMEOUT),
+])
+def test_recorded_http_failure_requires_a_completed_error_response(monkeypatch, status, updates, error_code):
+    async def scenario():
+        timeout = error_code == rc.TRANSPORT_TIMEOUT
+        response = (httpx.Response(status, stream=TimedStream([(.1, httpx.ReadTimeout("late"))], [0.0]))
+                    if timeout else httpx.Response(status, text="maximum context length exceeded"))
+        original = httpx.AsyncClient
+        monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: original(
+            transport=httpx.MockTransport(lambda request: response), **kw))
+        target = Target(name="service", url="http://service", model="test")
+        async with LLMClient(target, RunConfig(targets=[target])) as client:
+            record = await client.execute(spec().model_copy(update=updates))
+        assert record.http_status == status and record.error_code == error_code
+        assert record.missing_reasons == {"outcome": "timed_out" if timeout else "http_error_status"}
+
+    run_virtual(monkeypatch, scenario())
+
+
+@pytest.mark.parametrize("status,expected", [(399, "request_failed"), (503, "http_error_status"),
+                                             (600, "request_failed"), ("503", "request_failed")])
+def test_engine_http_failure_requires_a_bounded_status(status, expected):
+    from tests.test_performance import record
+
+    failed = record().model_copy(update={"valid": False, "status": "failed", "http_status": status})
+    record_engine_reasons(failed)
+    assert failed.missing_reasons["outcome"] == expected
 
 
 def test_reasoning_read_cap_does_not_erase_answer_timings(monkeypatch):

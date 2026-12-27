@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from giraffe.performance import build_performance
 from tests.test_performance import report
 from tests.test_ui_performance import render_assertions
@@ -107,3 +109,37 @@ assert(other.textContent.includes('Distinct endpoint evidence.'));
 assert(other.textContent.includes('Check distinct endpoint support.'));
 assert.equal(JSON.stringify(summary),before);
 ''')
+
+
+@pytest.mark.realtime(reason="Run the Performance view in a Node subprocess.")
+def test_card_exposes_only_the_short_hint_until_opened_and_keeps_distinct_advice():
+    run_render_checks(r"""
+const row={label:'Generation pace',value:null,cause:'data_missing',state:'insufficient_evidence',
+           reason:'Missing counts.',detail:'Missing counts.',action:'Check usage.'};
+for(const extra of [{full_reason:'Missing counts. More causes.'},{full_action:'Check usage. More advice.'}]){
+  const metric={...row,...extra};
+  assert(!performanceSharesAvailability(metric,row));
+  const main=$('#main');
+  main.innerHTML=performanceCard(metric,'test',{availability:row});
+  const card=main.querySelector('article'),tooltip=card.querySelector('.performance-info-popover');
+  const more=card.querySelector('details');
+  assert(more&&!more.hasAttribute('open'));
+  assert(more.querySelector('summary').textContent.length);
+  assert.equal(tooltip.textContent.split(row.reason).length-1,1);
+  const preview=card.querySelectorAll('p').filter(node=>!node.closest('details')).map(node=>node.textContent).join(' ');
+  assert(preview.includes(row.reason)&&preview.includes(row.action));
+  assert(!preview.includes('More'));
+  const full=metric.full_reason||metric.full_action;
+  assert(tooltip.textContent.includes(full)&&more.textContent.includes(full));
+}
+""", dom=True)
+
+
+@pytest.mark.realtime(reason="Run the Performance view in a Node subprocess.")
+def test_partial_first_reasoning_never_implies_equal_ttft_and_first_answer():
+    run_render_checks(r"""
+const metrics={first_reasoning:{state:'not_applicable'},client_ttft:{value:17},first_useful_output:{value:17}};
+assert.equal(sameValueAs(metrics,'client_ttft'),'first useful output');
+metrics.first_reasoning.partial=true;
+assert.equal(sameValueAs(metrics,'client_ttft'),null);
+""")

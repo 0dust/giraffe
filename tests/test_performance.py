@@ -687,12 +687,12 @@ def test_window_summary_exposes_shared_precondition_without_dropping_row_copy():
     failed = record('failed')
     failed = failed.model_copy(update={'status': 'failed', 'valid': False, 'http_status': 503})
     record_client_reasons(failed)
-    assert failed.missing_reasons['outcome'] == 'request_failed'
+    assert failed.missing_reasons['outcome'] == 'http_error_status'
     value = report([failed], config={'targets': [{'name': 't'}], 'checks': ['generation']})
     window = summary(value)
     note = window['availability']
     assert note['cause'] == 'data_missing'
-    assert '1/1' in note['reason'] and 'failed' in note['reason'] and '503' not in note['reason']
+    assert '1/1' in note['reason'] and 'failed' in note['reason'] and 'HTTP 503' in note['reason']
     assert 'Fix the failing requests' in note['action']
     for key in ('input_tokens', 'cached_tokens', 'itl'):
         row = window['metrics'][key]

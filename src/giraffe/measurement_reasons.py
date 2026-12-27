@@ -17,7 +17,7 @@ MeasurementField = Literal[
 ]
 MeasurementReason = Literal[
     "prepared_failed", "timed_out", "cancelled_by_stop", "cancelled", "intentional_stop",
-    "client_failed", "request_failed", "invalid_reply", "no_answer_text", "reasoning_budget_exhausted",
+    "client_failed", "request_failed", "http_error_status", "invalid_reply", "no_answer_text", "reasoning_budget_exhausted",
     "tool_only_reply", "tool_call", "not_streamed", "no_content_event", "no_reasoning",
     "reasoning_untimed", "single_reasoning_read", "read_timestamps_capped", "output_events_capped",
     "short_answer", "single_read", "single_arrival", "single_answer_read", "no_timing",
@@ -42,6 +42,9 @@ def _outcome_reason(record: RequestRecord) -> MeasurementReason | None:
             return "client_failed"
         if record.termination_reason == "connect_timeout":
             return "timed_out"
+        if (type(record.http_status) is int and 400 <= record.http_status <= 599
+                and record.error_code in {None, rc.HTTP_ERROR_STATUS, rc.SERVER_REJECTED, rc.CONTEXT_LENGTH_REJECTED}):
+            return "http_error_status"
         return "request_failed"
     return {"not_dispatched": "prepared_failed", "timeout": "timed_out", "cancelled": "cancelled",
             "intentional_stop": "intentional_stop", "budget_exhausted": "reasoning_budget_exhausted",
@@ -70,9 +73,22 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
     from . import states
 
     missing = record.missing_reasons
-    if reason := _outcome_reason(record):
-        # One outcome explains all measurements cut short by the same failure.
-        missing["outcome"] = reason
+    outcome = _outcome_reason(record)
+    # A partial reply can establish reasoning presence, never its absence.
+    reasoning = bool(reasoning_usage_seen or record.reasoning.strip() or record.reasoning_stripped or record.reasoning_tokens
+                     or record.first_reasoning_ms is not None or record.reasoning_read_timestamps_ms)
+    if reasoning or not outcome:
+        if record.first_reasoning_ms is None:
+            missing["first_reasoning_ms"] = "reasoning_untimed" if reasoning else "no_reasoning"
+        reads = len(record.reasoning_read_timestamps_ms)
+        if not record.stream:
+            missing["reasoning_read_gaps_ms"] = "not_streamed"
+        elif reasoning_reads_truncated or (record.read_timestamps_truncated and reads >= 2):
+            missing["reasoning_read_gaps_ms"] = "read_timestamps_capped"
+        elif reads < 2:
+            missing["reasoning_read_gaps_ms"] = missing.get("first_reasoning_ms", "single_reasoning_read")
+    if outcome:
+        missing["outcome"] = outcome
         return
 
     if record.elapsed_ms <= 0:
@@ -88,12 +104,8 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
     if record.cached_prompt_tokens is None:
         missing["cached_prompt_tokens"] = "no_cached_tokens"
     # A positive intermediate count establishes presence, never the final total.
-    reasoning = bool(reasoning_usage_seen or record.reasoning.strip() or record.reasoning_stripped or record.reasoning_tokens
-                     or record.first_reasoning_ms is not None or record.reasoning_read_timestamps_ms)
     if record.reasoning_tokens is None:
         missing["reasoning_tokens"] = "no_reasoning_tokens" if reasoning else "no_reasoning"
-    if record.first_reasoning_ms is None:
-        missing["first_reasoning_ms"] = "reasoning_untimed" if reasoning else "no_reasoning"
     # Whitespace alongside a call is not an answer-bearing read. A capped
     # stream resets answer_reads, so its zero cannot establish a tool-only reply.
     tool_only = bool(record.tool_calls and not record.answer_reads and not reads_truncated)
@@ -104,7 +116,7 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
     if record.first_token_ms is None:
         missing["first_token_ms"] = "no_content_event" if record.stream else "not_streamed"
     if not record.stream:
-        for key in ("answer_streaming_ms", "read_gaps_ms", "reasoning_read_gaps_ms", "generation_pace", "token_timing"):
+        for key in ("answer_streaming_ms", "read_gaps_ms", "generation_pace", "token_timing"):
             missing[key] = "not_streamed"
         return
     if reason := missing.get("last_output_ms") or missing.get("first_output_ms"):
@@ -117,10 +129,6 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
         missing["read_gaps_ms"] = "tool_only_reply" if tool_only else "no_answer_text"
     elif record.answer_reads == 1:
         missing["read_gaps_ms"] = "single_answer_read"
-    if reasoning_reads_truncated or (record.read_timestamps_truncated and len(record.reasoning_read_timestamps_ms) >= 2):
-        missing["reasoning_read_gaps_ms"] = "read_timestamps_capped"
-    elif len(record.reasoning_read_timestamps_ms) < 2:
-        missing["reasoning_read_gaps_ms"] = missing.get("first_reasoning_ms", "single_reasoning_read")
 
     # Keep the same eligibility and precedence as the value calculators. In
     # particular, a proven one-token answer has no interval even with capped reads.

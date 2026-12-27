@@ -101,7 +101,8 @@ def scenarios(tmp_path):
 
 
 def explanation(row):
-    return [row.get(k) for k in ("state", "cause", "reason", "action")]
+    return [row["state"], row.get("cause"), row.get("full_reason") or row.get("reason"),
+            row.get("full_action") or row.get("action")]
 
 
 def snapshot(tmp_path):

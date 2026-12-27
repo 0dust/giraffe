@@ -47,6 +47,9 @@ def test_shared_and_distinct_kpis_retain_every_count_in_terminal_and_ci(tmp_path
         expected = " ".join("1/6 — " + REASONS[code].reason for code in (*OUTCOMES[:-1], last))
         assert group.reason == row["full_reason"] == window["distributions"][key]["full_reason"] == expected
         assert terminal.count(expected) == ci.count(expected) == 1
+        steps = " ".join(dict.fromkeys(REASONS[code].action for code in (*OUTCOMES[:-1], last)))
+        assert group.action == row["full_action"] == window["distributions"][key]["full_action"] == steps
+        assert steps in terminal and steps in ci
 
 
 @pytest.mark.realtime(reason="Run the Performance view in a Node subprocess.")
@@ -57,16 +60,30 @@ def test_shared_and_distinct_browser_counts_are_visible_once_and_escaped():
                       ";const [shared,other]=" + json.dumps(rows) + r""";
 availability.full_reason = shared.full_reason += " <shared>";
 other.full_reason += " <other>";
+availability.full_action = shared.full_action = shared.action + " <advice>";
+other.full_action = other.action + " <step>";
+const main=$('#main');
+main.innerHTML=performanceAvailabilityNote([shared,other],availability) + performanceCard(shared,'a',{availability}) + performanceCard(other,'b',{availability});
+const common=main.querySelector('.hint'),cards=main.querySelectorAll('article');
+for(const field of ['full_reason','full_action']){
+  assert.equal(common.textContent.split(shared[field]).length-1,1);
+  assert(!cards[0].textContent.includes(shared[field]));
+  assert(cards[1].querySelector('details').textContent.includes(other[field]));
+  assert(cards[1].querySelector('.performance-info-popover').textContent.includes(other[field]));
+}
+assert(!cards[0].querySelector('details'));
+assert.equal(main.querySelector('other'),null);
+assert.equal(main.querySelector('step'),null);
 for(const html of [
-  performanceAvailabilityNote([shared,other],availability) + performanceCard(shared,'a',{availability}) + performanceCard(other,'b',{availability}),
   performanceMetricTable([shared,other],'Timing',availability),
   performanceDistributions({availability,distributions:{shared,other}},['shared','other'],'Timing')
 ]){
-  const main=$('#main');
   main.innerHTML=html;
-  assert.equal(main.querySelector('shared'),null);
-  assert.equal(main.querySelector('other'),null);
-  for(const row of [shared,other])assert.equal(main.textContent.split(row.full_reason).length-1,1);
+  for(const tag of ['shared','other','advice','step'])assert.equal(main.querySelector(tag),null);
+  for(const row of [shared,other]){
+    assert.equal(main.textContent.split(row.full_reason).length-1,1);
+    assert.equal(main.textContent.split(row.full_action).length-1,1);
+  }
   assert.equal(main.textContent.split(shared.reason).length-1,2);
   assert.doesNotMatch(main.textContent,/See details for all counts/);
 }

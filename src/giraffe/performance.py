@@ -771,7 +771,7 @@ def _window_summary(report, target, window, records, series, observation):
                                 if (reason := timing_exclusion(r.missing_reasons.get("token_timing"))))
     for key in ("itl", "tpot_direct"):
         metrics[key]["exclusion_reasons"] = dict(timing_exclusions)
-    facts = WindowFacts(report, window, population, good, rate_good, selected_series, duration, finished,
+    facts = WindowFacts(report, window, population, good, rate_good, duration,
                         cohort=records, dispatched=dispatched, cache_den=cache_den,
                         occupancy_average=own_occupancy["average"])
     availability = explain_window(metrics, distributions, facts)
@@ -1330,7 +1330,7 @@ def _saved_commands(row) -> tuple[str, ...]:
         return tuple(row["action_commands"] or ())
     from .models import CHECK_NAMES
     known = {*CHECK_NAMES}
-    action = row.get("action")
+    action = row.get("full_action") or row.get("action")
     issued = [found for found in _CHECKS_COMMAND.findall(action or "")
               if set(found.removeprefix("--checks ").split(",")) <= known]
     return tuple(action_commands(action, issued))
@@ -1341,7 +1341,8 @@ def same_value_as(metrics: dict, key: str) -> str | None:
 
     Client TTFT times the first token of any kind and first useful output the first answer or tool token; with no
     reasoning in the window they time the same token. Values that merely look alike never qualify."""
-    if key != "client_ttft" or (metrics.get("first_reasoning") or {}).get("state") != "not_applicable":
+    reasoning = metrics.get("first_reasoning") or {}
+    if key != "client_ttft" or reasoning.get("state") != "not_applicable" or reasoning.get("partial"):
         return None
     value, repeated = (metrics.get(key) or {}).get("value"), (metrics.get("first_useful_output") or {}).get("value")
     return "first useful output" if value is not None and value == repeated else None
@@ -1367,10 +1368,11 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
                 if (grouping := row.get("grouping")) and grouping["multi_token_arrivals"]:
                     note.append(f"about {grouping['tokens_per_arrival_mean']:.1f} tokens/arrival")
                 rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (f" ({'; '.join(note)})" if note else "")))
-            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "full_reason", "action")):
+            elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "full_reason", "action", "full_action")):
                 shared.append(row)
             else:
-                group = (_state_text(row["state"]), row.get("full_reason") or row.get("reason"), row.get("action"), _saved_commands(row))
+                group = (_state_text(row["state"]), row.get("full_reason") or row.get("reason"),
+                         row.get("full_action") or row.get("action"), _saved_commands(row))
                 groups.setdefault(group, []).append(row["label"])
         unavailable = [UnavailableKpis(state, labels, reason, action, commands=commands)
                        for (state, reason, action, commands), labels in groups.items()]
@@ -1379,7 +1381,7 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
             state = _state_text(next(iter(row_states))) if len(row_states) == 1 else "unavailable"
             unavailable.insert(0, UnavailableKpis(state, [row["label"] for row in shared],
                                                   availability.get("full_reason") or availability.get("reason"),
-                                                  availability.get("action"), shared=True,
+                                                  availability.get("full_action") or availability.get("action"), shared=True,
                                                   commands=_saved_commands(availability)))
         entries.append(DefaultWindowSummary(target["target"], wid, window.get("workload_label"), rows, unavailable))
     return entries

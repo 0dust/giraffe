@@ -39,8 +39,8 @@ class Explanation:
     action: str | None = None
     detail: str | None = None
     state: str | None = None
-    phase: str = "requests"
     full_reason: str | None = None
+    full_action: str | None = None
 
 
 def window_check_ids(window, cohort):
@@ -67,9 +67,7 @@ class WindowFacts:
     population: list
     good: list
     rate_good: list
-    selected_series: list
     duration: float | None
-    finished: list
     cohort: list | None = None
     dispatched: list | None = None
     cache_den: int | None = None
@@ -189,6 +187,7 @@ REASONS = {
     "cancelled": Explanation("data_missing", "The request was cancelled.", CHECK_OUTCOMES),
     "intentional_stop": Explanation("not_applicable", "The workload deliberately stopped the request.", "Use a workload that waits for completion."),
     "client_failed": Explanation("data_missing", "The client failed.", "Check the client error in Outcomes."),
+    "http_error_status": Explanation("data_missing", "The HTTP request failed.", "Fix the failing requests shown in Outcomes."),
     "request_failed": Explanation("data_missing", "The request failed.", "Fix the failing requests shown in Outcomes."),
     "invalid_reply": Explanation("data_missing", "The reply was invalid.", "Fix the failing requests shown in Outcomes."),
     "no_answer_text": Explanation("data_missing", "The reply contained no answer text.", "Check the finish reason and the returned answer."),
@@ -198,14 +197,14 @@ REASONS = {
     "tool_call": Explanation("not_applicable", "Tool-call replies lack a separate answer-token stream to time.", "Use a plain-text request."),
     "not_streamed": Explanation("not_applicable", "The reply was not streamed.", "Choose a streamed workload in the Measurement menu."),
     "no_content_event": Explanation("data_missing", "No qualifying streamed content event was observed.", "Check the streamed content events."),
-    "no_reasoning": Explanation("not_applicable", "The reply had no reasoning content.", "Use a model that emits reasoning to measure it."),
+    "no_reasoning": Explanation("not_applicable", "The reply had no reasoning content.", "No change is needed for replies without reasoning."),
     "reasoning_untimed": Explanation("data_missing", "Reasoning had no timestamp.", "Use a server parser that streams reasoning separately."),
     "single_reasoning_read": Explanation("too_few_samples", "Reasoning arrived in one network read.", "Check the reasoning read count."),
     "read_timestamps_capped": Explanation("data_missing", "The client reached its read timestamp cap.", "Collect a shorter response."),
     "output_events_capped": Explanation("data_missing", "Receipt-event evidence was truncated.", "Collect a shorter response."),
     "short_answer": Explanation("too_few_samples", "The answer had one token or fewer.", "Raise Output cap (--max-output-tokens) or request longer answers."),
-    "single_read": Explanation("endpoint_unsupported", "Answers arrived in a single network read (streaming is buffered by the server or a proxy), leaving no first-to-last interval.",
-                               "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering."),
+    "single_read": Explanation("data_missing", "Answer text arrived in a single network read, leaving no first-to-last interval.",
+                               "Request a longer answer. Check for buffering only if long answers still arrive all at once."),
     "single_arrival": Explanation("data_missing", "Every answer token arrived in one network read.", "Check the answer length and streamed token arrivals."),
     "single_answer_read": Explanation("too_few_samples", "Answer text arrived in one network read.", "Check the answer-read count."),
     "zero_elapsed": Explanation("too_few_samples", "The request had no positive elapsed time.", "Check the recorded client timing interval."),
@@ -221,7 +220,7 @@ REASONS = {
     "reasoning_unseparated": Explanation("data_missing", "Replies include reasoning without separate reasoning_tokens.",
                                          "Use an endpoint that reports usage.completion_tokens_details.reasoning_tokens."),
     "reasoning_inline": Explanation("data_missing", "Reasoning appeared inline in the answer.", "Use a server reasoning parser that separates reasoning."),
-    "final_only_usage": Explanation("data_missing", "Answer-read counts were missing or inconsistent, and a final token total alone cannot establish them.",
+    "final_only_usage": Explanation("data_missing", "The final token total cannot show how many tokens arrived between the first and last parts of the answer.",
                                     "Use streamed logprobs or enable request_options.stream_options.continuous_usage_stats on a compatible server."),
     "unproven_tokens": Explanation("data_missing", "Streamed logprobs did not account for every answer token or match usage.",
                                    "Check logprobs.content on every answer chunk against the usage counts."),
@@ -281,57 +280,85 @@ def _recorded_codes(record, fields):
     return codes or (reasons.get("outcome"),)
 
 
-def _counted(key, records, fields, f):
-    counts = Counter(code for record in records for code in _recorded_codes(record, fields))
-    code = counts.most_common(1)[0][0]
-    primary = REASONS.get(code)
-    reasons, actions = [], []
-    for current, count in counts.most_common():
-        item = REASONS.get(current)
-        fraction = f"{count}/{len(records)}"
-        reasons.append(f"{fraction} — {item.reason}" if item else f"Not recorded for {fraction} requests.")
-        if item and item.action not in actions:
-            actions.append(item.action)
+def _measurement_action(code, item, f):
+    if not item:
+        return CHECK_OUTCOMES
+    if code == "no_reasoning":
+        return None
     if code == "cancelled_by_stop" and f.run_stop:
-        reasons[0] = f"{f.run_stop[1]} {reasons[0]}"
-        actions[0] = run_stop_action(f.run_stop[0])
+        return run_stop_action(f.run_stop[0])
+    if code == "short_answer" and not f.ran("generation"):
+        return f"Add Generation, which requests a longer answer: {f.add_check('generation')}."
+    if code == "not_streamed" and not f.configured_stream and not all(f.nonstreaming_by_design):
+        return "Turn streaming on (omit --no-stream)."
+    if code == "not_scheduled" and not f.ran("load"):
+        return f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}."
+    return item.action
+
+
+# These outcomes explain a missing observation without establishing that the
+# reply had reasoning. Partial replies with reasoning have field-specific codes.
+INTERRUPTIONS = {"prepared_failed", "timed_out", "cancelled_by_stop", "cancelled", "intentional_stop",
+                 "client_failed", "request_failed", "http_error_status", "invalid_reply", "no_answer_text"}
+
+
+def _counted(key, records, fields, f):
+    counts = Counter()
+    for record in records:
+        for code in _recorded_codes(record, fields):
+            # A status is evidence only for an HTTP failure recorded at source.
+            status = record.http_status if code == "http_error_status" else None
+            if type(status) is not int or not 400 <= status <= 599:
+                status = None
+            counts[code, status] += 1
+    reasons, actions = [], []
+    ordered = counts.most_common()
+    for (code, status), count in ordered:
+        item = REASONS.get(code)
+        fraction = f"{count}/{len(records)}"
+        reason = f"{fraction} — {item.reason}" if item else f"Not recorded for {fraction} requests."
+        if status:
+            reason = f"{fraction} — The request failed with HTTP {status}."
+        if code == "cancelled_by_stop" and f.run_stop:
+            reason = f"{f.run_stop[1]} {reason}"
+        reasons.append(reason)
+        action = _measurement_action(code, item, f)
+        if action and action not in actions:
+            actions.append(action)
+
+    codes = {code for code, _ in counts}
+    if codes == {"no_cached_tokens"} and not f.ran("prefix"):
+        actions.append(f"To test prefix caching add Prompt cache evidence: {f.add_check('prefix')}.")
+    usage_only = codes <= {"no_usage_counts", "no_prompt_tokens"}
+    if usage_only and key in RATE_FIELDS and not f.ran("load"):
+        actions.append(f"Separately, to compare rates under traffic add Load test: {f.add_check('load')}.")
+
+    # Keep cards concise, but retain every count, action and complete command.
     reason = " ".join(reasons)
-    detail = None
-    full_reason = None
+    action = " ".join(actions) or None
+    full_reason = full_action = None
     if len(reason) > LIMITS["reason"]:
         full_reason, reason = reason, reasons[0]
+    if len(actions) > 1 and len(action) > LIMITS["action"]:
+        full_action, action = action, actions[0]
 
-    # Keep the complete action for the most frequent reason if the combined
-    # guidance won't fit. Never truncate a command or count.
-    action = " ".join(actions) or CHECK_OUTCOMES
-    if len(action) > LIMITS["action"]:
-        action = actions[0]
-    if code == "short_answer" and not f.ran("generation"):
-        action = f"Add Generation, which requests a longer answer: {f.add_check('generation')}."
-    elif code == "not_streamed" and not f.configured_stream and not all(f.nonstreaming_by_design):
-        action = "Turn streaming on (omit --no-stream)."
-    elif code == "not_scheduled" and not f.ran("load"):
-        action = f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}."
-    elif code == "no_cached_tokens" and len(counts) == 1 and not f.ran("prefix"):
-        action += f" To test prefix caching add Prompt cache evidence: {f.add_check('prefix')}."
-    elif counts.keys() <= {"no_usage_counts", "no_prompt_tokens"}:
-        detail = reason
-        if key in RATE_FIELDS and not f.ran("load"):
-            action += f" Separately, to compare rates under traffic add Load test: {f.add_check('load')}."
-    state = ("not_measured" if key in RATE_FIELDS and counts.keys() <= {"no_usage_counts", "no_prompt_tokens"} else None)
+    state = "not_measured" if key in RATE_FIELDS and usage_only else None
+    (primary_code, _), _ = ordered[0]
+    primary = REASONS.get(primary_code)
     cause = primary.cause if primary else "data_missing"
     if key in {"first_reasoning", "reasoning_read_gap", "reasoning_tokens", "reasoning_length"}:
-        # Plain replies cannot make reasoning in other replies inapplicable.
-        # Keep a specific cause only when all applicable observations agree.
-        causes = {REASONS[c].cause if c in REASONS else "data_missing" for c in counts}
-        causes.discard("not_applicable")
-        if causes:
-            cause = causes.pop() if len(causes) == 1 else "data_missing"
-    # The TTFT summary treats an inapplicable first-reasoning time as evidence
-    # that no request in this window produced reasoning.
-    if key == "first_reasoning" and cause == "not_applicable" and set(counts) != {"no_reasoning"}:
-        cause = "data_missing"
-    return Explanation(cause, reason, action, detail, state, full_reason=full_reason)
+        # A failed request cannot turn plain replies into missing reasoning
+        # evidence. Unknowns and observed reasoning still affect applicability.
+        if codes - INTERRUPTIONS == {"no_reasoning"}:
+            cause = "not_applicable"
+        else:
+            causes = {REASONS[c].cause if c in REASONS else "data_missing" for c in codes}
+            causes.discard("not_applicable")
+            if causes:
+                cause = causes.pop() if len(causes) == 1 else "data_missing"
+            elif key == "first_reasoning":
+                cause = "data_missing"
+    return Explanation(cause, reason, action, state=state, full_reason=full_reason, full_action=full_action)
 
 
 def no_replies(f):
@@ -554,8 +581,8 @@ def explain_window(metrics, distributions, facts):
     common = no_replies(facts)
     availability = ({name: getattr(common, name) for name in ("cause", "reason", "action")}
                     if common else None)
-    if common and common.full_reason:
-        availability["full_reason"] = common.full_reason
+    if common:
+        availability.update({k: getattr(common, k) for k in ("full_reason", "full_action") if getattr(common, k)})
 
     def issued():
         return facts.__dict__.get("issued_commands", ())
@@ -584,14 +611,18 @@ def explain_window(metrics, distributions, facts):
             }.get(explanation.cause, row["state"])
             row.update(cause=explanation.cause, reason=explanation.reason, action=explanation.action,
                        detail=explanation.detail, state=state)
-            if explanation.full_reason:
-                row["full_reason"] = explanation.full_reason
-        if row.get("action") and "action_commands" not in row and (commands := action_commands(row["action"], issued())):
+            for field in ("full_reason", "full_action"):
+                if getattr(explanation, field):
+                    row[field] = getattr(explanation, field)
+            if key == "first_reasoning" and state == "not_applicable" and len(facts.good) < facts.n:
+                row["partial"] = True
+        action = row.get("full_action") or row.get("action")
+        if "action_commands" not in row and (commands := action_commands(action, issued())):
             row["action_commands"] = commands
         if key in distributions and distributions[key]["value"] is None:
             distributions[key].update({field: row[field] for field in
-                                       ("cause", "reason", "full_reason", "action", "action_commands", "detail", "state") if field in row})
-    if availability and (commands := action_commands(availability["action"], issued())):
+                                       ("cause", "reason", "full_reason", "action", "full_action", "action_commands", "detail", "state", "partial") if field in row})
+    if availability and (commands := action_commands(availability.get("full_action") or availability["action"], issued())):
         availability["action_commands"] = commands
 
     return availability
