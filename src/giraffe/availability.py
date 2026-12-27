@@ -17,8 +17,6 @@ FORBIDDEN_TEXT = ("No eligible observations in this scope.", "Collect eligible o
     "No fresh compatible observations or nonzero measurement population.",
     "Collect at least two fresh compatible exporter samples during the workload.")
 LIMITS = {"reason": 200, "action": 170}
-STEADY_ARRIVALS = {"constant", "poisson"}
-ARRIVALS = STEADY_ARRIVALS | {"bursts"}
 # Multi-word commands that fixed action texts contain; ``--checks`` commands are recorded as they are built.
 # Renderers keep each one whole, so a hint never splits a flag from its value.
 ACTION_COMMANDS = ("--retention all", "giraffe run --baseline REPORT")
@@ -170,24 +168,18 @@ class WindowFacts:
             self.patterns = transition_patterns
         elif not self.patterns:
             self.patterns.update(transition_patterns)
-        self.enabled_patterns = {name for name, pattern in load.get("patterns", {}).items()
-                                 if isinstance(pattern, dict) and pattern.get("enabled")}
         if not self.patterns:
-            self.patterns = set(self.enabled_patterns)
-        # Interference always holds a fixed concurrency; only the other workloads use the arrival patterns.
-        workloads = load.get("workloads", {})
-        self.arrival_workload = any(workloads.get(name, {}).get("enabled", name == "combinations")
-                                    for name in ("combinations", "mixed", "stress"))
-        arrival_patterns = ARRIVALS | {"steady_with_bursts"}
+            self.patterns = {name for name, pattern in load.get("patterns", {}).items()
+                             if isinstance(pattern, dict) and pattern.get("enabled")}
+        arrival_patterns = {"constant", "poisson", "bursts", "steady_with_bursts"}
         if self.scheduled and not transition_patterns and not self.patterns.intersection(arrival_patterns):
             self.patterns.add("constant")
         self.arrival_pattern = bool(self.patterns.intersection(arrival_patterns))
         points = [r.load_point for r in self.cohort if r.load_point]
         self.bursts_only = "bursts" in self.patterns and self.patterns <= {"bursts", "concurrent"}
-        self.all_bursty = bool(points) and all(point.get("bursts") or point.get("pattern") == "bursts" for point in points)
+        arrivals = [point for point in points if point.get("pattern") != "concurrent"]
+        self.all_bursty = bool(arrivals) and all(point.get("bursts") or point.get("pattern") == "bursts" for point in arrivals)
         self.held_concurrency = self.load_window and not self.arrival_pattern
-        # Bursts are added to every arrival rate, so one such point means no rate was tested without them.
-        self.bursts_enabled = self.bursts_only or self.all_bursty or "bursts" in self.enabled_patterns
         criteria = load.get("pass_criteria", {})
         self.latency_limits = any(criteria.get(key) is not None for key in ("max_first_answer_ms", "max_completion_ms"))
         interference = load.get("workloads", {}).get("interference", {})
@@ -515,32 +507,12 @@ FIXED_CONCURRENCY = "This Load test window holds a fixed concurrency, so request
 LATENCY_ACTION = "Set Maximum completion time per response (ms) (load_test.pass_criteria.max_completion_ms)."
 
 
-def arrival_settings(key, f):
-    """The Load test settings to change so that a rerun has this arrival measure; None when they are already set."""
-    from .load_test import workload_title
-
-    # Any arrival has a delay. A rate needs steady arrivals, and an acceptable one is judged only without bursts.
-    patterns = STEADY_ARRIVALS if key in {"offered_rate", "highest_acceptable_rate"} else ARRIVALS
-    changes = []
-    if not f.arrival_workload:
-        changes.append(("enable", workload_title("combinations"), "workloads.combinations"))
-    if not f.enabled_patterns & patterns:
-        changes.append(("enable", "Constant arrivals", "patterns.constant"))
-    if key == "highest_acceptable_rate" and f.bursts_enabled:
-        changes.append(("disable", "Bursts", "patterns.bursts"))
-    if not changes:
-        return None
-
-    def sentence(paths):
-        *first, last = [f"{verb} {name}" + (f" (load_test.{path}.enabled)" if paths else "") for verb, name, path in changes]
-        text = (", ".join(first) + " and " if first else "") + last + " in Load test settings."
-        return text[0].upper() + text[1:]
-    # All three changes with their config paths do not fit the limit.
-    return sentence(True) if len(sentence(True)) <= LIMITS["action"] else sentence(False)
-
-
-def no_arrivals(key, reason, f):
-    return Explanation("not_applicable", reason, arrival_settings(key, f), elsewhere="full")
+def no_arrivals(key, reason):
+    """States what the measure requires. Whether other settings then validate, send requests or pass is not known here."""
+    steady = "Constant arrivals (load_test.patterns.constant.enabled) or Poisson arrivals"
+    needs = {"offered_rate": steady, "highest_acceptable_rate": steady + ", without Bursts,"}.get(
+        key, "Constant arrivals (load_test.patterns.constant.enabled), Poisson arrivals or Bursts")
+    return Explanation("not_applicable", reason, f"Requires {needs} in a Load test workload other than interference.", elsewhere="full")
 
 
 def goodput(key, row, f):
@@ -560,11 +532,11 @@ def goodput(key, row, f):
 
 def load_owned(key, row, f):
     if key in {"offered_rate", "drops", "highest_acceptable_rate"} and f.held_concurrency:
-        return no_arrivals(key, FIXED_CONCURRENCY, f)
-    if key == "highest_acceptable_rate" and f.bursts_enabled:
-        return no_arrivals(key, "Bursts were enabled, so this Load test tried no steady arrival rate without them.", f)
+        return no_arrivals(key, FIXED_CONCURRENCY)
+    if key == "highest_acceptable_rate" and (f.bursts_only or f.all_bursty):
+        return no_arrivals(key, "Bursts were enabled, so this Load test tried no steady arrival rate without them.")
     if key == "offered_rate" and f.bursts_only:
-        return no_arrivals(key, "Bursts do not define a single steady arrival rate for this Load test window.", f)
+        return no_arrivals(key, "Bursts do not define a single steady arrival rate for this Load test window.")
     if key == "latency_attainment":
         if not f.latency_limits:
             return Explanation("not_configured", "No first-answer or completion latency limit is configured for this Load test window.", LATENCY_ACTION)
@@ -621,14 +593,14 @@ def owner(check):
 
 def arrival(key, row, f):
     if f.held_concurrency:
-        return no_arrivals(key, FIXED_CONCURRENCY, f)
+        return no_arrivals(key, FIXED_CONCURRENCY)
     if f.scheduled:
         return Explanation("data_missing", "Arrival timestamps were not recorded for these requests.", "Rerun with a current Giraffe version to record scheduled arrival and dispatch timing.")
     if f.load_window and f.arrival_pattern:
         return Explanation("data_missing", "This Load test window enabled scheduled arrivals but recorded no scheduled arrival timestamps.",
                            "Rerun with the current Giraffe and check the recorded arrival schedule.")
     if f.ran("load"):
-        return no_arrivals(key, "This window has no scheduled arrival time, so arrival-relative delays do not exist.", f)
+        return no_arrivals(key, "This window has no scheduled arrival time, so arrival-relative delays do not exist.")
     return Explanation("not_applicable", "Requests were sent serially or at a held concurrency, with no scheduled arrival time, so arrival-relative delays do not exist.",
                        f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}.")
 

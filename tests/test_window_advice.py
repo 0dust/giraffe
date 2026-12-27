@@ -1,32 +1,26 @@
 """Advice for a missing measure never sends the user to a window that cannot show it (#259)."""
-import copy
-import itertools
 import json
-import re
 
 import pytest
 
 from giraffe import performance
-from giraffe.availability import LIMITS
 from giraffe.models import CHECK_NAMES, RunReport
 from giraffe.performance import build_performance
 from tests.test_performance import report, summary
 from tests.test_stage_invariants import _load_config, _suite, _summary
 from tests.test_unavailable_explanations import (PACE_BASE, _coverage_reports, identity_report, issue_report,
                                                  load_point_id, record)
-from tests.window_advice import NAMED, assert_window_advice
+from tests.window_advice import assert_window_advice
 
 PATTERNS = {"concurrent": {"enabled": False}, "constant": {"enabled": False}, "poisson": {"enabled": False},
             "bursts": {"enabled": False}}
 ARRIVAL_KEYS = ("client_wait", "dispatch_delay", "arrival_first_output", "arrival_completion")
-ENABLE_CONSTANT = "Enable Constant arrivals (load_test.patterns.constant.enabled) in Load test settings."
 
 
-def run(*records, checks=None, enabled=(), target="t", **extra):
+def run(*records, checks=None, target="t", **extra):
     selected = list(dict.fromkeys(checks or [check for row in records for check in row.check_ids]))
-    patterns = {name: {"enabled": name in enabled} for name in PATTERNS}
     value = report(list(records), config={"targets": [{"name": target}], "checks": selected, "stream": True,
-                                          "load_test": {"patterns": patterns}}, **extra)
+                                          "load_test": {"patterns": PATTERNS}}, **extra)
     value.manifest["effective_checks"] = {check: {} for check in selected}
     value.performance = build_performance(value)
     return value
@@ -180,73 +174,41 @@ def test_exported_report_embeds_every_window_its_advice_names(monkeypatch):
     assert exported["errors"] == {"t|full:tools": report_export.WINDOW_NOT_EMBEDDED}
 
 
-def test_arrival_advice_names_an_arrival_window_or_a_setting_that_is_off():
-    window = "full:gateway_access"
-    value = run(gateway(), load("load", "constant", scheduled=True), enabled=["constant"])
-    assert NAMED.fullmatch(rows(value, window)["client_wait"]["action"])[1].startswith("Load test")
-    held = load("load", "concurrent")
-    for enabled, action in ((["concurrent"], ENABLE_CONSTANT), (["concurrent", "constant"], None), (["poisson"], None)):
-        found = rows(run(gateway(), held, enabled=enabled), window)
-        assert [found[key]["action"] for key in ARRIVAL_KEYS] == [action] * 4, enabled
-
-
-def test_burst_window_does_not_suggest_enabling_constant_arrivals_twice():
-    burst = load("load", "bursts", scheduled=True)
-    for enabled, action in ((["bursts"], ENABLE_CONSTANT), (["bursts", "constant"], None)):
-        value = run(burst, enabled=enabled)
-        assert rows(value, value.performance["targets"][0]["default_window"])["offered_rate"]["action"] == action
-
-
-WORKLOADS = ("combinations", "mixed", "stress", "interference")
-# A setting's name in the advice -> its place in the Load test settings.
-SETTINGS = {"Input → output combinations": ("workloads", "combinations"), "Constant arrivals": ("patterns", "constant"),
-            "Bursts": ("patterns", "bursts")}
-CHANGE = re.compile(rf"(enable|disable) ({'|'.join(SETTINGS)})(?: \(load_test\.([a-z_.]+)\.enabled\))?", re.I)
+CONSTANT = "Constant arrivals (load_test.patterns.constant.enabled)"
+REQUIRES = {**dict.fromkeys(ARRIVAL_KEYS, f"{CONSTANT}, Poisson arrivals or Bursts"),
+            "offered_rate": f"{CONSTANT} or Poisson arrivals",
+            "highest_acceptable_rate": f"{CONSTANT} or Poisson arrivals, without Bursts,"}
 
 
 @pytest.mark.usefixtures("local_tokenizer")
-@pytest.mark.parametrize("workloads, patterns", [
-    (workloads, patterns)
-    for workloads in (["interference"], ["combinations"], ["mixed"], ["stress"], ["combinations", "interference"])
-    for size in range(5) for patterns in itertools.combinations(PATTERNS, size)
-    if patterns or workloads == ["interference"]  # Giraffe requires a pattern for the other workloads.
-], ids=lambda names: "+".join(names) or "none")
-def test_following_the_arrival_advice_produces_the_measure(monkeypatch, workloads, patterns):
-    """In every Load test selection, a missing arrival measure names a window that has it or the settings that give it."""
-    chosen = {"workloads": {name: {"enabled": name in workloads} for name in WORKLOADS},
-              "patterns": {name: {"enabled": name in patterns} for name in PATTERNS} | {"rates": [5]}}
-    chosen["workloads"]["combinations"]["selected"] = ["short_short"]
-    chosen["workloads"]["mixed"]["selected"] = ["short_short", "medium_short"]
-    chosen["workloads"]["stress"].update(cases=["long_short"], min_output_percent=1)
-    chosen["patterns"]["concurrent"]["levels"] = [2]
-    chosen["patterns"]["bursts"].update(size=2, first_seconds=0, gap_seconds=.5)
-
-    def measures(settings):
-        """Each window's arrival measures; those the Load test owns are read only in its windows."""
-        with monkeypatch.context() as patch:
-            value = _suite(patch, _load_config(settings["patterns"], settings["workloads"], checks=["generation", "load"]), load=True)
-        assert_window_advice(value)
-        return [(window["id"], key, _summary(value, window["id"])["metrics"][key])
-                for window in build_performance(value)["targets"][0]["windows"]
-                for key in (*ARRIVAL_KEYS, *(("offered_rate", "highest_acceptable_rate") if "load" in window["check_ids"] else ()))]
-
-    followed = {}
-    for window, key, row in measures(chosen):
-        if row["value"] is not None or NAMED.fullmatch(row["action"] or ""):
-            continue
-        advice = row["action"] or ""
-        assert (changes := CHANGE.findall(advice)), (window, key, advice)
-        assert len(advice) <= LIMITS["action"]
-        assert not (key in ARRIVAL_KEYS and "bursts" in patterns and "Constant" in advice), "bursts have arrival delays too"
-        if advice not in followed:
-            settings = copy.deepcopy(chosen)
-            for verb, name, path in changes:
-                group, item = SETTINGS[name]
-                assert path in ("", f"{group}.{item}"), advice
-                assert settings[group][item]["enabled"] is (verb.lower() == "disable"), advice
-                settings[group][item]["enabled"] = verb.lower() == "enable"
-            followed[advice] = {key for _, key, row in measures(settings) if row["value"] is not None}
-        assert key in followed[advice], (window, key, advice)
+@pytest.mark.parametrize("workload, patterns, measured", [
+    # What the advice says each measure requires is what the load executor needs to record it.
+    ("combinations", ["constant"], set(REQUIRES)),
+    ("combinations", ["concurrent", "poisson"], set(REQUIRES)),
+    ("combinations", ["constant", "bursts"], {*ARRIVAL_KEYS, "offered_rate"}),
+    ("combinations", ["concurrent", "constant", "bursts"], {*ARRIVAL_KEYS, "offered_rate"}),
+    ("combinations", ["concurrent", "bursts"], set(ARRIVAL_KEYS)),
+    ("combinations", ["concurrent"], set()),
+    ("interference", ["constant", "bursts"], set()),
+], ids=lambda value: value if isinstance(value, str) else "+".join(value) if isinstance(value, list) else "")
+def test_missing_arrival_measure_names_a_window_or_what_it_requires(monkeypatch, workload, patterns, measured):
+    settings = {name: {"enabled": name in patterns} for name in PATTERNS} | {"rates": [5]}
+    settings["concurrent"]["levels"] = [2]
+    settings["bursts"].update(size=2, first_seconds=0, gap_seconds=.5)
+    config = _load_config(settings, {name: {"enabled": name == workload} for name in ("combinations", "interference")},
+                          checks=["generation", "load"])
+    value = _suite(monkeypatch, config, load=True)
+    named = assert_window_advice(value)
+    found = set()
+    for window in build_performance(value)["targets"][0]["windows"]:
+        metrics = _summary(value, window["id"])["metrics"]
+        for key in REQUIRES if "load" in window["check_ids"] else ARRIVAL_KEYS:
+            if metrics[key]["value"] is not None:
+                found.add(key)
+            elif (window["id"], key) not in named:
+                assert key not in measured, (window["id"], key, metrics[key]["action"])
+                assert metrics[key]["action"] == f"Requires {REQUIRES[key]} in a Load test workload other than interference."
+    assert found == measured
 
 
 def test_interference_without_a_comparison_points_to_the_load_results():
