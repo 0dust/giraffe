@@ -1,5 +1,7 @@
 """Concurrent discovery can reach an overload response on a healthy serial route."""
 
+import asyncio
+
 import pytest
 
 from giraffe import runner, states
@@ -38,7 +40,7 @@ def test_concurrent_overload_stays_in_knee_and_keeps_engine_controls(monkeypatch
     ordinary = [r for r in report.requests if r.scenario != "knee"]
     discovery = [r for r in report.requests if r.scenario == "knee"]
     rejected = [r for r in discovery if r.http_status == status]
-    assert rejected and all(r.workload["concurrency"] == 2 for r in rejected)
+    assert rejected and all(r.overlap == r.workload["concurrency"] == 2 for r in rejected)
     assert all(r.check_ids == ["knee"] for r in discovery)
     for name in ("access", "serving", "first_output"):
         result = check(report, name)
@@ -73,3 +75,40 @@ def test_serial_rejections_and_other_concurrent_failures_still_reach_serving(mon
     assert serving.status == ("inconclusive" if status == 429 else "fail")
     if status in {401, None}:
         assert check(report, "access").status == "fail"
+
+
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize(("limit", "reject_at", "level"), [(19, 18, 1), (19, 19, 2), (None, 21, 2)])
+def test_serial_discovery_rejection_reaches_serving(monkeypatch, status, limit, reject_at, level):
+    # Six ordinary requests and two windows of six at level one precede level two.
+    class LimitedClient(FakeClient):
+        _supports_rate_limit_control = True
+        offered = 0
+        closed = []
+        scenarios = []
+
+        async def execute(self, spec, *, _before_send, _wait_to_send, _on_http_status, **kwargs):
+            self.offered += 1
+            reject = self.offered == reject_at
+            if reject and limit is None:
+                # After an overlapping pair, delay admission until the other worker drains.
+                await asyncio.sleep(.1)
+            await _wait_to_send()
+            _before_send()
+            record = await super().execute(spec, **kwargs)
+            if reject:
+                record.status, record.valid, record.http_status = "failed", False, status
+            _on_http_status(record.http_status, None)
+            return record
+
+    monkeypatch.setattr(runner, "LLMClient", LimitedClient)
+    config = configured(checks=["serving", "knee"], samples=5, limits={"min_samples": 5}, max_requests=limit)
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    rejected, = (r for r in report.requests if r.http_status == status)
+    assert rejected.workload["concurrency"] == level and rejected.overlap == 1
+    serving, knee = check(report, "serving"), check(report, "knee")
+    assert knee.status == "inconclusive" and knee.metrics["knee"] is None
+    assert rejected.id in knee.evidence_ids
+    assert knee.metrics["points"][-1]["peak_concurrency"] == (2 if limit is None else 1)
+    assert rejected.id in serving.evidence_ids
+    assert serving.status == report.overall == ("inconclusive" if status == 429 else "fail")

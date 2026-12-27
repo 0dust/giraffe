@@ -605,8 +605,10 @@ stream-gap sanity default. The first-output sanity bound applies only to the
 
 First-output and generation checks use ordinary serial requests. Loaded timing
 belongs to the corresponding load check. Serving excludes sustained recovery traffic.
-HTTP 429 and 503 responses at discovery levels above one stay in Knee discovery
-and make it inconclusive. They do not change the ordinary response checks.
+HTTP 429 and 503 responses make Knee discovery inconclusive. They stay out of
+ordinary response checks only when the client observed another request in flight
+to the same target during the rejected request. A request that ran alone still
+counts toward ordinary checks, even at a higher requested concurrency.
 Rate-limit pauses and the shared error stop for HTTP 503 still apply.
 Other stress traffic exempts timeouts and intentional cancellations, but non-timeout
 HTTP and protocol failures still enter serving checks and `stop_after_errors`. HTTP 429 responses

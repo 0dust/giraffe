@@ -349,9 +349,9 @@ class _Run:
         if _serving_failure(record, scenario) and not readiness and not intentional and not budget_only:
             if record.http_status != 429:
                 self.errors += 1
-            # Concurrent discovery probes for saturation. Keep rejections in
-            # its evidence without charging them to ordinary response checks.
-            if scenario == "knee" and record.http_status in {429, 503} and record.workload.get("concurrency", 1) > 1:
+            # A budget or delayed dispatch can leave this probe running alone
+            # even when other requests in its discovery window overlapped.
+            if scenario == "knee" and record.http_status in {429, 503} and record.overlap > 1:
                 return
             checks = [name for name in ("access", "serving", "first_output") if name in self.config.checks]
             record.check_ids = list(dict.fromkeys([*record.check_ids, *checks]))
