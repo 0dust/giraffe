@@ -44,7 +44,7 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
-                     GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
+                     GatewayAttribution, GatewayEvidence, GatewayPolicy, LoadTestSettings, RequestRecord, RunConfig, RunReport,
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .prefill import saved_settings as _prefill_settings
@@ -1042,8 +1042,8 @@ def _aggregate(name: str, data: list[float]) -> float:
 
 
 def _worsening_interval(name: str, current: list[float], old: list[float], scale: float,
-                        *, assumed: tuple[list[float], list[float]] = ([], [])) -> list[float]:
-    """Bootstrap the measured values. ``assumed`` values stand in for unmeasured requests and stay fixed."""
+                        assumed: tuple[list[float], list[float]]) -> list[float]:
+    """Bootstrap the measured values; the assumed ones are not samples, so they stay fixed."""
     # Fixed seed makes re-rendering/repeating the same comparison reproducible.
     rng = random.Random(0)
     direction = -1 if name in _HIGHER_IS_BETTER else 1
@@ -1057,8 +1057,9 @@ def _worsening_interval(name: str, current: list[float], old: list[float], scale
 
 def _compare_metric(
     name: str, current: list[float], old: list[float], minimum: int, threshold: float,
-    *, rate_threshold: float | None = None,
+    *, rate_threshold: float | None = None, assumed: tuple[list[float], list[float]] = ([], []),
 ) -> dict[str, Any]:
+    """``assumed`` values stand in for unmeasured requests: they count in every result but the sample minimum."""
     result: dict[str, Any] = {
         "metric": name, "current_samples": len(current), "baseline_samples": len(old),
         "status": "inconclusive",
@@ -1067,8 +1068,8 @@ def _compare_metric(
     is_tail = name in _TAIL_TIMING_METRICS
     if is_tail:
         minimum = max(minimum, _P95_MINIMUM_SAMPLES)
-    current_value = _aggregate(name, current) if current else None
-    old_value = _aggregate(name, old) if old else None
+    current_value = _aggregate(name, current + assumed[0]) if current else None
+    old_value = _aggregate(name, old + assumed[1]) if old else None
     result.update(current=current_value, baseline=old_value,
                   aggregation="mean" if is_rate else "p95" if is_tail else "median",
                   change_unit="percentage_points" if is_rate else "percent")
@@ -1090,7 +1091,7 @@ def _compare_metric(
             result["reason"] = "A zero baseline does not support a relative timing comparison."
         return result
     worsening = (current_value - old_value) * direction * scale or 0.0
-    low, high = _worsening_interval(name, current, old, scale)
+    low, high = _worsening_interval(name, current, old, scale, assumed)
     result.update(worsening=worsening, worsening_interval_95=[low, high], threshold=threshold)
     if worsening > 0 and low is not None and low >= threshold:
         result.update(status="fail", reason="Material worsening exceeds observed sample uncertainty.")
@@ -1102,50 +1103,71 @@ def _compare_metric(
 
 
 def _better_beyond_threshold(row: dict[str, Any]) -> bool:
-    """Whether the whole interval is better than the baseline by at least the regression threshold."""
-    interval, threshold = row.get("worsening_interval_95"), row.get("threshold")
-    return bool(interval and threshold is not None and row["worsening"] < 0 and interval[1] <= -threshold)
+    """Whether the whole interval is better than the baseline, by at least the regression threshold."""
+    interval = row.get("worsening_interval_95")
+    return bool(interval and row["worsening"] < 0 and interval[1] < 0 and interval[1] <= -row["threshold"])
 
 
-def _gain_established(row: dict[str, Any], current: tuple, old: tuple, minimum: int) -> bool:
+def _gain_established(metric: str, current: tuple, old: tuple, minimum: int, threshold: float,
+                      rate_threshold: float) -> bool:
     """Whether a better metric is an improvement, not a result of which requests were measured.
 
-    Each run needs ``minimum`` measured requests, and the gain must still clear the threshold when
-    unmeasured requests count against it: the best result in the baseline, the worst in the current run.
-    ``current`` and ``old`` are (all requests, measured requests, measured values)."""
-    if min(len(measured) for _, measured, _ in (current, old)) < minimum:
-        return False
-    metric = row["metric"]
+    Repeats the comparison with every unmeasured request counted against the gain: the best result in the
+    baseline, the worst in the current run. ``current`` and ``old`` come from ``_measured_for``."""
     # A question that neither run measured, such as one without an answer check, favors neither run.
-    known = {record.fixture_id for _, measured, _ in (current, old) for record in measured}
+    known = {record.fixture_id for _, measured, _, _ in (current, old) for record in measured}
     # Finite, so percentiles can interpolate, but beyond any real measurement.
     high = 1.0 if metric.endswith("_rate") else 1e15
     worst, best = (0.0, high) if metric in _HIGHER_IS_BETTER else (high, 0.0)
-    assumed = tuple([value] * (sum(record.fixture_id in known for record in records) - len(measured))
-                    for value, (records, measured, _) in ((worst, current), (best, old)))
-    if not any(assumed):
-        return True
-    scale = 100 if metric.endswith("_rate") else 100 / row["baseline"]
-    interval = _worsening_interval(metric, current[2], old[2], scale, assumed=assumed)
-    return interval[1] <= -row["threshold"]
+    assumed = tuple(
+        [value] * (unrecorded + sum(record.fixture_id in known for record in records) - len(measured))
+        for value, (records, measured, _, unrecorded) in ((worst, current), (best, old)))
+    return _better_beyond_threshold(_compare_metric(
+        metric, current[2], old[2], minimum, threshold, rate_threshold=rate_threshold, assumed=assumed))
+
+
+def _unrecorded_requests(report: RunReport, target: str, check: str, records: list[RequestRecord]) -> int:
+    """Planned requests of this result group that were never sent and so left no record.
+
+    Closed-loop traffic, such as maintained concurrency, has no planned count to miss."""
+    metrics = next((item.metrics for item in report.checks if item.id == check and item.target == target), {})
+    first = records[0].workload if records else {}
+    if check == "sessions":
+        # A conversation stops at its first failed turn.
+        items = (metrics.get("sessions") or {}).get("sessions", [])
+        return sum(item["mode"] == first.get("mode") and len(item["turns"]) <= first["turn_id"] < item["planned_turns"]
+                   for item in items) if "turn_id" in first else 0
+    if check == "multi_user":
+        planned = next((user.get("offer_accounting", {}).get("planned") or 0
+                        for window in (metrics.get("multi_user") or {}).get("windows", [])
+                        if window["id"] == first.get("window_id")
+                        for user in window["users"] if user["user_id"] == first.get("user_id")), 0)
+    elif check == "load" and records and records[0].load_point.get("pattern") != "interference":
+        point = records[0].load_point
+        planned = next((group.get("scheduled") or 0 for item in metrics.get("points", [])
+                        if item["id"] == point["point_id"]
+                        for group in item.get("groups", []) if group["shape"] == point.get("shape")), 0)
+    else:
+        planned = 0
+    return max(0, planned - len(records))
 
 
 def _measured_for(metric: str, records: list[RequestRecord], values: list[float],
-                  timed: dict[str, list[RequestRecord]], *, check: str) -> tuple:
-    """(all requests, measured requests, measured values) behind one metric; see ``_gain_established``."""
+                  timed: dict[str, list[RequestRecord]], *, check: str, unrecorded: int) -> tuple:
+    """(recorded requests, measured requests, measured values, unrecorded requests) behind one metric."""
     if metric == "correctness_rate":
-        return records, [record for record in records if record.score is not None], values
+        return records, [record for record in records if record.score is not None], values, unrecorded
     if metric.endswith("_rate"):
         # An exhausted output budget is a measured invalid response, but is left out of the error rate.
         unmeasured = states.REQUEST_OUTCOME_EXCLUDED - (
             {"budget_exhausted"} if metric == "valid_completion_rate" else set())
         measured = [record for record in records if request_outcome(record) not in unmeasured]
-        return records, measured, _metric_values(measured, check=check)[metric]
+        return records, measured, _metric_values(measured, check=check)[metric], unrecorded
     if metric in _CACHE_SPLIT_METRICS:
         # Requests known to belong to the other cache group are not missing from this one.
         other = {record.id for name in _CACHE_SPLIT_METRICS if name != metric for record in timed[name]}
         records = [record for record in records if record.id not in other]
-    return records, timed[_TAIL_TIMING_METRICS.get(metric, metric)], values
+    return records, timed[_TAIL_TIMING_METRICS.get(metric, metric)], values, unrecorded
 
 
 _LOAD_POINT_FIELDS = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
@@ -1531,21 +1553,28 @@ def _compare_load_tests(
             return "pass"
         return states.LOAD_ACCEPTANCE_NOT_ESTABLISHED
 
-    def failure_established(point):
-        """Whether the level still fails if every request it did not measure had succeeded."""
-        failed = [group for group in point.get("groups", []) if group.get("status") == "fail"]
-        for group in failed:
-            if group.get("reason_code") == "error_rate":
-                bad, allowed = group["outcome_counts"]["errors"], old_criteria.get("max_error_percent", 0)
-            elif group.get("reason_code") == "correctness":
-                bad, allowed = group["scored"] - group["correct"], 100 - old_criteria.get("min_correct_percent", 100)
-            else:
-                return True  # One response over a limit fails the level whatever the others did.
-            # A concurrent level that was cut short has no planned request count.
-            planned = math.inf if point.get("cut_short") and point.get("pattern") == "concurrent" else group["scheduled"]
-            if allowed == 0 or bad * 100 > allowed * planned:
+    def failure_established(point, records):
+        """Whether the load scorer still fails the level when every request it did not measure had succeeded."""
+        from .load_test import score_group
+
+        if point.get("status") != "fail":
+            return True  # Limited by the server, which needs a fully delivered level.
+        load = (baseline.manifest.get("effective_checks") or {}).get("load") or baseline.manifest["config"].get("load_test")
+        try:
+            settings = LoadTestSettings.model_validate(load)
+        except ValidationError:
+            return False
+        for group in point.get("groups", []):
+            if group.get("status") != "fail" or group.get("scheduled") is None:
+                continue
+            # A concurrent level that was cut short has no planned count, so any number could have succeeded.
+            planned = 10**9 if point.get("cut_short") and point.get("pattern") == "concurrent" else group["scheduled"]
+            wrong = group["scored"] - group["correct"]
+            best = {**group, "error_percent": group["outcome_counts"]["errors"] / planned * 100 if planned else None,
+                    "correct_percent": (planned - wrong) / planned * 100 if planned else None}
+            if score_group(settings, point, best, records)["status"] == "fail":
                 return True
-        return not failed
+        return False
 
     def records_for(run, point):
         # Local preparation failures still identify requested work, but were never dispatched.
@@ -1605,8 +1634,6 @@ def _compare_load_tests(
     def server_reason(point):
         return _server_limited_text(point)
 
-    old_criteria = baseline.manifest.get("effective_checks", {}).get("load", {}).get("pass_criteria") or (
-        baseline.manifest.get("config", {}).get("load_test") or {}).get("pass_criteria") or {}
     current_points, old_points = points(current), points(old)
     for cohort in dict.fromkeys([*old_points, *current_points]):
         point, previous = current_points.get(cohort), old_points.get(cohort)
@@ -1657,8 +1684,9 @@ def _compare_load_tests(
             if mix_changed and row["acceptance_change"] in {states.LOAD_ACCEPTANCE_GAINED, states.LOAD_ACCEPTANCE_LOST}:
                 row.update(acceptance_change=states.LOAD_ACCEPTANCE_WORK_CHANGED, status="inconclusive",
                            reason="Request mix shifted by more than 10 percentage points; acceptance change is not attributable.")
-            if (row["acceptance_change"] == states.LOAD_ACCEPTANCE_GAINED and failure_established(previous)
-                    and min(item.get("dispatched") or 0 for item in (point, previous)) >= minimum):
+            if (row["acceptance_change"] == states.LOAD_ACCEPTANCE_GAINED
+                    and min(item.get("dispatched") or 0 for item in (point, previous)) >= minimum
+                    and failure_established(previous, old_work)):
                 row["improved"] = True
         result["points"].append(row)
     counts = Counter(row["acceptance_change"] for row in result["points"])
@@ -3730,9 +3758,13 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                         row["reason"] = " ".join(warning["message"] for warning in warnings)
                     elif row["status"] == "pass" and _better_beyond_threshold(row):
-                        if _gain_established(
-                                row, _measured_for(metric, current_records, values, current_timing, check=check),
-                                _measured_for(metric, old_records, old_metrics[metric], old_timing, check=check), minimum):
+                        current_side, old_side = (
+                            _measured_for(metric, cohort, metrics[metric], timed, check=check,
+                                          unrecorded=_unrecorded_requests(run, name, check, cohort))
+                            for run, cohort, metrics, timed in (
+                                (report, current_records, current_metrics, current_timing),
+                                (baseline, old_records, old_metrics, old_timing)))
+                        if _gain_established(metric, current_side, old_side, minimum, threshold, rate_threshold):
                             row["improved"] = True
                         else:
                             row["reason"] += (" The gain is not established: too few requests were measured, "

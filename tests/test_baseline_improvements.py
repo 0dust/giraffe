@@ -1,14 +1,24 @@
 """An established improvement is visible beside the baseline verdict and never replaces it (issue 174)."""
+import asyncio
 import json
 
+import httpx
 import pytest
 
+from giraffe import runner
 from giraffe.cli import main
+from giraffe.client import LLMClient
+from giraffe.models import CheckResult
+from giraffe.multi_user import execute, result as user_result
 from giraffe.report_export import _noscript
 from giraffe.reporting import compare_baseline, comparison_summary
 from giraffe.run_wire import api_report
+from giraffe.transport import HTTPClientPool
 from tests.test_load_test_baseline import concurrent_report
+from tests.test_multi_user import settings
+from tests.test_multi_user_scenarios import PROFILE
 from tests.test_reporting import make_report
+from tests.test_review26_phase4_accuracy import run_virtual
 from tests.test_terminal_summary import render_summary
 from tests.test_ux_results import run_render_checks
 
@@ -236,6 +246,106 @@ def test_a_few_lost_requests_do_not_hide_a_real_speedup(count, lost, side):
     assert improvement.startswith("Improvement: Full response time · median (")
 
 
+def test_a_zero_threshold_still_needs_a_gain():
+    before = twelve("before", (wrong, 0, 6), (exhaust, 6, 12))
+    current = twelve("current", (exhaust, 0, 6))
+    for report in (before, current):
+        report.manifest["config"]["limits"].update(regression_rate_points=0, regression_percent=0)
+    assert "improvement" not in comparison_summary(compare_baseline(current, before))
+
+
+def test_a_token_rate_gain_is_relative_to_the_assumed_baseline():
+    # Every answer has 10 tokens, so 100, 50 and 44.4 ms are 100, 200 and 225 tokens a second.
+    before, current = run_with([100] * 5 + [50] * 6, "before"), run_with([10_000 / 225] * 11)
+    lose(before.requests[-2:])
+    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
+    row = next(row for row in rows if row["metric"] == "output_tokens_per_second")
+    # 100 to 225 as measured, but 200 to 225 if both lost responses had been fast.
+    assert (row["status"], row["baseline"], round(row["current"])) == ("pass", 100, 225)
+    assert "improved" not in row
+
+
+def scheduled_run(monkeypatch, answers, seconds):
+    """One user sends 12 scheduled questions through one slot; a slow endpoint makes Giraffe drop some."""
+    cfg = settings(levels=[1], scenarios=["arrivals"], duration_seconds=1, profile=PROFILE,
+                   arrivals={"requests_per_second": 12}).model_copy(update={"stream": True, "concurrency": 1})
+    target, reports = cfg.targets[0], []
+
+    async def respond(request):
+        started = asyncio.get_running_loop().time()
+        await asyncio.sleep(seconds)
+        body = {"choices": [{"delta": {"content": answers(round((started - respond.start) * 12))}}]}
+        end = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 64, "completion_tokens": 4}}
+        return httpx.Response(200, text="".join(f"data: {json.dumps(part)}\n\n" for part in (body, end)) + "data: [DONE]\n\n")
+
+    async def run():
+        state = runner._Run(cfg, None, None)
+        respond.start = asyncio.get_running_loop().time()
+        client = LLMClient(target, cfg)
+        client._client = HTTPClientPool(lambda: httpx.AsyncClient(transport=httpx.MockTransport(respond)), 1)
+        try:
+            await execute(state, target, client)
+        finally:
+            await client.__aexit__(None, None, None)
+        check = user_result(state, target)
+        report = make_report()
+        reports.append(report.model_copy(update={
+            "overall": check.status, "requests": state.records, "checks": [check],
+            "manifest": {**report.manifest, "config": cfg.model_dump(mode="json")},
+            "observations": {"targets": {target.name: state.observations[target.name]}}}))
+
+    run_virtual(monkeypatch, run())
+    return reports[0]
+
+
+def test_requests_dropped_before_sending_are_not_an_improvement(monkeypatch):
+    before = scheduled_run(monkeypatch, lambda index: "WRONG" if index % 2 else "K7P4", .01)
+    current = scheduled_run(monkeypatch, lambda index: "K7P4", .1)
+    accounting = [run.checks[0].metrics["multi_user"]["windows"][0]["offer_accounting"] for run in (before, current)]
+    assert [(item["dispatched"], item["dropped_local"]) for item in accounting] == [(12, 0), (6, 6)]
+    outcome = compare_baseline(current, before)
+    row = next(row for row in outcome.baseline["targets"][0]["comparisons"] if row["metric"] == "correctness_rate")
+    assert (row["status"], row["baseline"], row["current"]) == ("pass", .5, 1)
+    assert "improvement" not in comparison_summary(outcome)
+
+
+def test_a_fully_delivered_schedule_can_still_improve(monkeypatch):
+    before = scheduled_run(monkeypatch, lambda index: "WRONG" if index % 2 else "K7P4", .01)
+    current = scheduled_run(monkeypatch, lambda index: "K7P4", .01)
+    assert comparison_summary(compare_baseline(current, before))["improvement"].startswith("Improvement: Correct answers (")
+
+
+@pytest.mark.parametrize("scheduled,improved", [(12, True), (30, False)])
+def test_load_requests_dropped_before_sending_count_against_a_gain(scheduled, improved):
+    before, current = concurrent_report(), concurrent_report()
+    for index, record in enumerate(before.requests):
+        record.score = index % 2 == 0
+    for point in current.checks[0].metrics["points"]:
+        point["groups"][0]["scheduled"] = scheduled
+    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
+    assert {row.get("improved", False) for row in rows if row["metric"] == "correctness_rate"} == {improved}
+
+
+@pytest.mark.parametrize("skipped,improved", [(0, True), (6, False)])
+def test_skipped_conversation_turns_count_against_a_gain(skipped, improved):
+    """A conversation stops at its first failed turn, so its later turns are never sent."""
+    def report(run_id, sent, wrong_answers):
+        run = run_with(around(STEADY, sent), run_id)
+        for record in run.requests:
+            record.check_ids, record.scenario = ["sessions"], "session_fixed_turn2"
+            record.workload, record.request_hash = {"mode": "fixed", "turn_id": 2}, "same-history"
+        wrong(run.requests[:wrong_answers])
+        items = [{"mode": "fixed", "planned_turns": 3, "turns": ["a", "b", "c"] if index < sent else ["a"]}
+                 for index in range(12)]
+        run.checks = [CheckResult(id="sessions", target="local", title="Sessions", status="pass", summary="",
+                                  metrics={"sessions": {"sessions": items}})]
+        return run
+
+    outcome = compare_baseline(report("current", 12 - skipped, 0), report("before", 12, 6))
+    row = next(row for row in outcome.baseline["targets"][0]["comparisons"] if row["metric"] == "correctness_rate")
+    assert (row["status"], row["current"]) == ("pass", 1) and row.get("improved", False) is improved
+
+
 def test_one_lost_request_leaves_the_slowest_responses_unknown():
     current = run_with(around(FAST, 24))
     lose(current.requests[-2:])
@@ -328,9 +438,8 @@ def test_single_request_access_recovery_is_not_an_improvement():
 
 
 def test_newly_accepted_load_names_a_correctness_regression_at_that_level():
-    before, current = concurrent_report(), concurrent_report()
+    before, current = failed_level(slow=1)
     point = before.checks[0].metrics["points"][1]
-    point["status"] = point["groups"][0]["status"] = "fail"
     level = [record for record in current.requests if record.id in set(point["request_ids"])]
     for index, record in enumerate(level):
         record.score = index % 3 != 0
@@ -370,9 +479,8 @@ def test_improvement_stays_named_when_failures_fill_the_key_changes():
 
 @pytest.mark.parametrize("dispatched", [True, False])
 def test_newly_accepted_load_needs_a_measured_baseline(dispatched):
-    before, current = concurrent_report(), concurrent_report()
+    before, current = failed_level(slow=1)
     point = before.checks[0].metrics["points"][1]
-    point["status"] = point["groups"][0]["status"] = "fail"
     if not dispatched:
         lost = set(point["request_ids"])
         before.requests = [record for record in before.requests if record.id not in lost]
@@ -389,26 +497,40 @@ def test_newly_accepted_load_needs_a_measured_baseline(dispatched):
         assert "improvement" not in summary
 
 
-@pytest.mark.parametrize("group,scheduled,dispatched,criteria,improved", [
-    ({"reason_code": "error_rate", "outcome_counts": {"errors": 1}}, 100, 12, {"max_error_percent": 0}, True),
-    ({"reason_code": "error_rate", "outcome_counts": {"errors": 3}}, 100, 12, {"max_error_percent": 5}, False),
-    ({"reason_code": "error_rate", "outcome_counts": {"errors": 9}}, 100, 12, {"max_error_percent": 5}, True),
-    ({"reason_code": "correctness", "scored": 12, "correct": 9}, 100, 12, {"min_correct_percent": 95}, False),
-    ({"reason_code": "correctness", "scored": 12, "correct": 9}, 12, 12, {"min_correct_percent": 95}, True),
-    ({"reason_code": "timing"}, 100, 12, {}, True),
-    ({"reason_code": "timing"}, 12, 4, {}, False),
-], ids=["any-error-fails", "unsent-could-pass", "unsent-cannot-pass", "unscored-could-pass", "all-scored",
-        "one-slow-response-fails", "too-few-sent"])
-def test_newly_accepted_load_counts_unmeasured_requests_as_successes(group, scheduled, dispatched, criteria, improved):
-    before, current = concurrent_report(), concurrent_report()
+def failed_level(*, scheduled=12, dispatched=12, errors=0, wrong=0, unscored=0, slow=0, **criteria):
+    """A baseline whose second level failed, and a current run that passes it."""
+    before, current = concurrent_report(max(12, dispatched)), concurrent_report()
     point = before.checks[0].metrics["points"][1]
     dropped = set(point["request_ids"][dispatched:])
     before.requests = [record for record in before.requests if record.id not in dropped]
     point.update(status="fail", scheduled=scheduled, dispatched=dispatched, not_sent=scheduled - dispatched,
                  request_ids=point["request_ids"][:dispatched])
-    point["groups"][0].update(status="fail", scheduled=scheduled, **group)
+    valid = dispatched - errors
+    point["groups"] = [{"shape": "short_short", "status": "fail", "scheduled": scheduled, "dispatched": dispatched,
+        "outcome_counts": {"errors": errors}, "not_sent": scheduled - dispatched, "local_drops": scheduled - dispatched,
+        "late_arrivals": 0, "not_offered": 0, "cancelled": 0, "valid": valid, "scored": valid - unscored,
+        "correct": valid - unscored - wrong, "unscored": unscored, "missing_timing": [],
+        "timing_violations": [f"slow-{index}" for index in range(slow)], "unattributed_timing_violations": []}]
     for run in (before, current):
         run.manifest["effective_checks"]["load"]["pass_criteria"].update(criteria)
+    return before, current
+
+
+@pytest.mark.parametrize("evidence,improved", [
+    ({"scheduled": 100, "errors": 1}, True),
+    ({"scheduled": 100, "errors": 3, "max_error_percent": 5}, False),
+    ({"scheduled": 100, "errors": 9, "max_error_percent": 5}, True),
+    ({"scheduled": 100, "wrong": 3, "min_correct_percent": 95}, False),
+    ({"wrong": 3, "min_correct_percent": 95}, True),
+    ({"scheduled": 125, "dispatched": 125, "errors": 1, "wrong": 1, "min_correct_percent": 99.2,
+      "max_error_percent": 1}, False),
+    ({"scheduled": 100, "slow": 1}, True),
+    ({"scheduled": 100, "errors": 1, "slow": 5, "max_error_percent": 5}, True),
+    ({"dispatched": 4, "slow": 1}, False),
+], ids=["any-error-fails", "unsent-could-pass", "unsent-cannot-pass", "unscored-could-pass", "all-scored",
+        "exactly-at-the-limit", "one-slow-response-fails", "second-reason-still-fails", "too-few-sent"])
+def test_newly_accepted_load_counts_unmeasured_requests_as_successes(evidence, improved):
+    before, current = failed_level(**evidence)
     result = compare_baseline(current, before)
     row = result.baseline["targets"][0]["load_test"]["points"][1]
     assert row["acceptance_change"] == "gained" and row.get("improved", False) is improved
