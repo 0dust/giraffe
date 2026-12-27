@@ -118,8 +118,8 @@ def test_forced_interrupt_uses_cached_cause_and_attempts_metadata_once(tmp_path,
     assert attempts[0]["stop_kind"] == "user"
 
 
-@pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM])
-async def test_signals_keep_head_stop_event_behavior(monkeypatch, stop_signal):
+@pytest.mark.parametrize("stop_signal,kind", [(signal.SIGINT, "user"), (signal.SIGTERM, "shutdown")])
+async def test_first_signal_names_the_stop_and_second_interrupts(monkeypatch, stop_signal, kind):
     handlers = {}
     loop = asyncio.get_running_loop()
     monkeypatch.setattr(loop, "add_signal_handler", lambda sig, callback: handlers.__setitem__(sig, callback))
@@ -128,11 +128,11 @@ async def test_signals_keep_head_stop_event_behavior(monkeypatch, stop_signal):
     async def run(config, *, progress, stop_event):
         handlers[stop_signal]()
         assert stop_event.is_set()
-        assert not hasattr(stop_event, "stop_kind")
+        assert stop_event.kind == kind
         other = signal.SIGTERM if stop_signal == signal.SIGINT else signal.SIGINT
         with pytest.raises(KeyboardInterrupt):
             handlers[other]()
-        assert not hasattr(stop_event, "stop_kind")
+        assert stop_event.kind == kind
         raise asyncio.CancelledError
 
     monkeypatch.setattr(runner, "run_suite", run)
@@ -192,9 +192,11 @@ def test_interrupt_final_stream_flush_cannot_escape(tmp_path, monkeypatch, capsy
     assert json.loads((tmp_path / ".web.json").read_text())["stop_kind"] == "user"
 
 
-@pytest.mark.parametrize("stop_signal", [signal.SIGINT, signal.SIGTERM])
+@pytest.mark.parametrize("stop_signal,kind,text", [
+    (signal.SIGINT, "user", "cancelled by user"), (signal.SIGTERM, "shutdown", "server shut down")],
+    ids=["2", "15"])
 def test_real_runner_cli_signal_outcome_matches_report_and_journal(
-        tmp_path, monkeypatch, capsys, client, stop_signal):
+        tmp_path, monkeypatch, capsys, client, stop_signal, kind, text):
     from giraffe import reporting
 
     class SignalClient(FakeClient):
@@ -220,7 +222,6 @@ def test_real_runner_cli_signal_outcome_matches_report_and_journal(
     report = json.loads((directory / "report.json").read_text())
     metadata = json.loads((directory / ".web.json").read_text())
     recovered = evidence.recover_evidence(directory, metadata)
-    kind, text = "user", "cancelled by user"
     assert output["stop_kind"] == metadata["stop_kind"] == runner.stop_kind_of(report) == kind
     assert runner.stop_kind_of(recovered) == kind
     assert output["abort_reason"] == metadata["abort_reason"] == report["abort_reason"] == text

@@ -113,16 +113,22 @@ def test_import_stdout_cannot_corrupt_helper_protocol(tmp_path, monkeypatch):
 
 
 def test_measurement_gc_policy_restores_state_and_records_pauses():
+    def scanned(value):
+        # Not the freeze count: on Python 3.12 a plain collection also raises it.
+        return any(item is value for item in gc.get_objects())
+
     thresholds = gc.get_threshold()
-    frozen = gc.get_freeze_count()
+    gc.unfreeze()  # The suite's own freeze (conftest) would make the policy skip its own.
+    heap = []
     with web._measurement_gc() as pauses:
-        assert gc.get_freeze_count() > 0
+        assert not scanned(heap)
         assert gc.get_threshold()[2] > thresholds[2]
         gc.collect(0)
     assert gc.get_threshold() == thresholds
-    assert bool(gc.get_freeze_count()) == bool(frozen)
+    assert scanned(heap)
     assert pauses['gc_pause_count'] >= 1
     assert pauses['gc_pause_total_ms'] >= pauses['gc_pause_max_ms'] >= 0
+    gc.freeze()
 
 
 async def test_run_start_does_not_wait_for_recovery_parse(tmp_path, monkeypatch):

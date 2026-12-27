@@ -23,10 +23,10 @@ MECHANISM_SECTIONS = (("client_cancelled", "client cancelled"), ("output_limits"
                       ("followup", "follow-up"), ("server_stopped", "server stop"))
 
 
-def user_stop_summary(retained: int, planned: int | None) -> str:
+def user_stop_summary(retained: int, planned: int | None, opening: str) -> str:
     if planned is None:
-        return f"Stopped by you after {retained} requests. This duration-based workload has no fixed request count."
-    return f"Stopped by you after {retained} of {max(planned, retained)} planned requests."
+        return f"{opening} after {retained} requests. This duration-based workload has no fixed request count."
+    return f"{opening} after {retained} of {max(planned, retained)} planned requests."
 
 
 def _plain(value: float) -> str:
@@ -688,22 +688,36 @@ def parallel_remedy(engine: str | None, level, lower: str = "") -> str:
             f"to at least {level}{lower or ','} then rerun.")
 
 
-def concurrency_caveat(metrics: dict, stream: bool, engine: str | None = None) -> dict:
+def one_answer_remedy(stream: bool) -> str:
+    """Next step when a single scored answer left nothing to overlap; server settings are not the cause."""
+    return ("Rerun with at least 2 scored answers"
+            + ("." if stream else " and streaming on (stream: true, omit --no-stream)."))
+
+
+def concurrency_caveat(metrics: dict, stream: bool, engine: str | None = None, *, overlap: dict | None = None) -> dict:
     """Requested overlap that never happened: a separate caveat stating only the evidence.
 
     Without the load test's queue-wait evidence, serialisation is a likely cause, not a finding.
+    ``overlap`` is ``reply_overlap``'s result; its text is quoted when overlap could not be measured.
     """
     level = metrics.get("configured_concurrency")
+    if overlap and metrics.get("scored") == 1:
+        return {"label": "Concurrency not tested", "text": overlap["text"],
+                "next_step": one_answer_remedy(stream)}
     if not stream:
         return {"label": "Concurrency not tested",
                 "text": f"Giraffe kept up to {level} requests open at once, but streaming was off, so overlap "
                         "could not be observed; correctness under concurrent load was not tested.",
                 "next_step": STREAMING_OFF_REMEDY}
     remedy = parallel_remedy(engine, level)
+    step = f"If {engine_subject(engine)} runs requests one at a time, {remedy[0].lower()}{remedy[1:]}"
+    if overlap and not overlap["complete"]:
+        return {"label": "Concurrency not tested", "text": overlap["text"],
+                "next_step": f"If a proxy buffers responses, disable that. {step}"}
     return {"label": "Concurrency not tested",
             "text": f"{overlap_evidence(level, metrics.get('evidenced_overlap'))}, so correctness under "
                     "concurrent load was not tested.",
-            "next_step": f"If {engine_subject(engine)} runs requests one at a time, {remedy[0].lower()}{remedy[1:]}"}
+            "next_step": step}
 
 
 def caveat_text(caveat: dict | None) -> str:
