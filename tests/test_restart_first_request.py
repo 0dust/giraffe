@@ -424,14 +424,16 @@ def test_advice_names_the_setting_of_every_request_that_ran_out(monkeypatch):
         assert f"test_options.{extra}.max_output_tokens above 96 " in text and "serving.max_output_tokens" not in text
         assert "test_options.serving.max_output_tokens above 32 " in summary(config, 128, 32)
         assert f"raise test_options.{extra}.max_output_tokens above 96 " in summary(config, 96)
-    # Each saved question with a limit of its own is named by that limit.
+    # A question with a limit of its own is named by that limit, once, though it also runs in its own check.
     first, second = ({"fixture_id": name, "messages": [{"role": "user", "content": name}], "scorer": "contains",
                       "expected": "K7P4", "max_tokens": cap} for name, cap in (("one", 48), ("two", 64)))
     config = configured(checks=["access", "serving", "correctness"], samples=5, restart_first_case="one",
                         request_pack={"version": 1, "cases": [first, second]}, max_output_tokens=128,
                         test_options={"serving": {"max_output_tokens": 32}})
     text = summary(config, 48, 64)
-    assert "raise request_pack.cases.0.max_tokens above 48 and request_pack.cases.1.max_tokens above 64 " in text
+    assert text.count("request_pack.cases.0.max_tokens above 48 ") == 1 and "request_pack.cases.1" not in text.split("; ")[0]
+    assert "; for the other requests, raise request_pack.cases.1.max_tokens above 64 " in text
+    assert "for the other requests" not in summary(config, 48)
 
 
 def test_built_in_limits_are_reported_whenever_the_built_in_request_is_sent():

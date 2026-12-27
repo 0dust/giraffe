@@ -1885,7 +1885,29 @@ def _budget_guidance(config, check_id=None):
             f"or select fewer checks. The plan has {plan['known_total']} known planned requests; adaptive traffic may need more.")
 
 
+def _first_question_guidance(config, first, others, check_id):
+    """Advice when the question chosen for the restart ran out of output; it has its own limit, not a check's."""
+    index, case = next((index, case) for index, case in enumerate(config.request_pack.cases)
+                       if case.fixture_id == first.workload["case_id"])
+    field = "max_output_tokens (--max-output-tokens)" if case.max_tokens is None else f"request_pack.cases.{index}.max_tokens"
+    advice = (f"raise {field} above {first.requested_max_tokens} for your question {case.fixture_id}, the first request after the "
+              "restart, or configure the model to produce the final answer within that limit")
+    # The question's later requests have the same limit, so this covers them too.
+    others = [r for r in others if r.workload.get("case_id") != case.fixture_id]
+    if any(_reasoning_budget(r) or r.score is None and r.score_code in {rc.ANSWER_TRUNCATED, rc.ANSWER_REPEATED_TEXT}
+           for r in others):
+        return f"{advice}; for the other requests, {_output_budget_guidance(config, others, check_id)}"
+    return advice + ", then rerun"
+
+
 def _output_budget_guidance(config, records, check_id):
+    first = next((r for r in records if r.scenario == states.SETUP_PROBE_READINESS
+                  and r.workload.get("request_source") == "request_pack"), None)
+    if first is not None:
+        others = [r for r in records if r is not first]
+        if _reasoning_budget(first):
+            return _first_question_guidance(config, first, others, check_id)
+        return _output_budget_guidance(config, others, check_id)
     unscored = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length" and r.score is None]
     looped = [r for r in unscored if r.score_code == rc.ANSWER_REPEATED_TEXT]
     if looped:
@@ -1893,68 +1915,53 @@ def _output_budget_guidance(config, records, check_id):
             return REPEATED_TEXT_STEP + ", then rerun"
         others = [r for r in records if r.score_code != rc.ANSWER_REPEATED_TEXT]
         return _output_budget_guidance(config, others, check_id) + "; for replies that repeated text, " + REPEATED_TEXT_STEP
-    # A good answer that ended at its cap did not cause this result.
-    capped = [r for r in unscored if _reasoning_budget(r)] or unscored
-    # Requests that share this verdict can take their caps from different settings.
-    settings = {}
-    for record in capped:
-        field, value = _output_cap_setting(config, record, check_id)
-        entry = settings.setdefault(field, {"value": value, "requested": set()})
-        entry["value"] = max(entry["value"], value)
-        entry["requested"].add(record.requested_max_tokens)
-    if not settings:
-        field, value = _output_cap_setting(config, None, check_id)
-        settings[field] = {"value": value, "requested": {value}}
-    raised = {field: entry["value"] for field, entry in settings.items() if max(entry["requested"]) >= entry["value"]}
-    if not raised:
-        caps = ", ".join(map(str, sorted(set().union(*(entry["requested"] for entry in settings.values())))))
-        return (f"the affected fixtures request {caps} tokens below the configured default; increasing {' or '.join(settings)} alone will not "
-                "change those requests. Configure the model to return the final fixture answer without extra reasoning within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
-    advice = [f"{field}{_SUITE_CAP_HINT if field == 'max_output_tokens' else ''} above {value}" for field, value in raised.items()]
-    if len(advice) > 3:
-        advice[3:] = [f"{len(advice) - 3} more such limits"]
-    return (f"raise {' and '.join(advice)} for requests using {'that output cap' if len(advice) == 1 else 'those output caps'}, "
-            "or configure the model to produce the final answer within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
-
-
-_SUITE_CAP_HINT = " (--max-output-tokens, or in the web UI: Launch step > Edit advanced configuration > Advanced editor)"
-
-
-def _output_cap_setting(config, record, check_id):
-    """The setting that owns one request's output cap, and that setting's value; the check's own without a request."""
-    workload = record.workload if record is not None else {}
-    source = workload.get("request_source")
-    if source == "custom_fixtures":
-        return "custom_fixtures request max_tokens", record.requested_max_tokens
-    if source == "request_pack":
-        for index, case in enumerate(config.request_pack.cases):
-            if case.fixture_id == workload.get("case_id") and case.max_tokens is not None:
-                return f"request_pack.cases.{index}.max_tokens", case.max_tokens
-        # Other saved questions take the run's cap, never the override of a check that shares their request.
-        return "max_output_tokens", record.requested_max_tokens
-    if check_id == "sessions":
-        for index, session in enumerate(config.sessions.workloads):
-            if session.max_tokens is not None and workload.get("task_type") == session.name:
-                return f"sessions.workloads.{index}.max_tokens", session.max_tokens
-        return "sessions.max_tokens", config.sessions.max_tokens
-    owner, value = check_id, config.max_output_tokens
+    capped = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length"]
+    owner = check_id
+    value = config.max_output_tokens
     if check_id in {"access", "serving", "first_output"}:
+        # These checks share requests. Name the selected setting that owns the
+        # effective allowance, including access which has no output override.
+        owner = next((name for name in ("serving", "first_output")
+                      if name in config.checks and config.test_options.get(name) is not None
+                      and config.test_options[name].max_output_tokens is not None), check_id)
+        value = config.effective_initial()["max_output_tokens"]
         # They also count requests sent by the checks below, which use that check's own cap.
-        # config already carries this check's cap, so read the sender's cap from its request.
-        sender = next((name for name in ("correctness", "json", "generation")
-                       if record is not None and name in record.check_ids), None)
-        if sender is not None:
-            owner, value = sender, record.requested_max_tokens
-        else:
-            # These checks share requests. Name the selected setting that owns the
-            # effective allowance, including access which has no output override.
-            owner = next((name for name in ("serving", "first_output")
-                          if name in config.checks and config.test_options.get(name) is not None
-                          and config.test_options[name].max_output_tokens is not None), check_id)
-            value = config.effective_initial()["max_output_tokens"]
+        # config already carries this check's cap, so read the sender's cap from its requests.
+        own_checks = ("correctness", "json", "generation")
+        # A good answer that ended at its cap did not cause this result.
+        unanswered = [r for r in capped if _reasoning_budget(r)] or [r for r in capped if r.score is None]
+        own = [r for r in unanswered if r.workload.get("request_source") != "custom_fixtures"]
+        if own and all(r.workload.get("request_source") != "request_pack"
+                       and any(name in r.check_ids for name in own_checks) for r in unanswered):
+            owner = next(name for name in own_checks if any(name in r.check_ids for r in own))
+            value = max(r.requested_max_tokens for r in own if owner in r.check_ids)
     options = config.test_options.get(owner)
-    return (f"test_options.{owner}.max_output_tokens" if options and options.max_output_tokens is not None
-            else "max_output_tokens"), value
+    field = f"test_options.{owner}.max_output_tokens" if options and options.max_output_tokens is not None else "max_output_tokens"
+    if check_id == "sessions":
+        field, value = "sessions.max_tokens", config.sessions.max_tokens
+        for index, workload in enumerate(config.sessions.workloads):
+            if workload.max_tokens is not None and capped and all(
+                    record.workload.get("task_type") == workload.name for record in capped):
+                field, value = f"sessions.workloads.{index}.max_tokens", workload.max_tokens
+                break
+    if capped and all(record.workload.get("request_source") == "request_pack" for record in capped):
+        cases = {case.fixture_id: (index, case) for index, case in enumerate(config.request_pack.cases)}
+        explicit = {cases[record.workload["case_id"]][0] for record in capped
+                    if record.workload.get("case_id") in cases
+                    and cases[record.workload["case_id"]][1].max_tokens is not None}
+        if explicit and len(explicit) == 1:
+            index = explicit.pop()
+            field, value = f"request_pack.cases.{index}.max_tokens", config.request_pack.cases[index].max_tokens
+    elif capped and all(record.workload.get("request_source") == "custom_fixtures" for record in capped):
+        field, value = "custom_fixtures request max_tokens", max(record.requested_max_tokens for record in capped)
+    if capped and all(r.requested_max_tokens < value for r in capped):
+        caps = ", ".join(str(value) for value in sorted({r.requested_max_tokens for r in capped}))
+        return (f"the affected fixtures request {caps} tokens below the configured default; increasing {field} alone will not "
+                "change those requests. Configure the model to return the final fixture answer without extra reasoning within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
+    setting = field + (" (--max-output-tokens, or in the web UI: Launch step > Edit advanced configuration > "
+                       "Advanced editor)" if field == "max_output_tokens" else "")
+    return (f"raise {setting} above {value} for requests using that output cap, "
+            "or configure the model to produce the final answer within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
 
 
 _READ_COUNT_GUIDANCE = ("enable streamed logprobs or cumulative completion token usage alongside streamed content "
