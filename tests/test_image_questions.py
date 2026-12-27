@@ -83,7 +83,7 @@ def custom_file(tmp_path, messages=None, **updates):
 
 
 @contextmanager
-def server(answer="apple", *, reject=False, finish="stop"):
+def server(answer="apple", *, reject=False, finish="stop", model="served"):
     """A loopback chat server that keeps the exact bytes of every request."""
     bodies = []
 
@@ -112,7 +112,7 @@ def server(answer="apple", *, reject=False, finish="stop"):
                     f"model does not support images: {json.dumps(payload['messages'])}")
                 return self.reply(400, json.dumps({"error": {"message": message}}).encode())
             if not payload.get("stream"):
-                return self.reply(200, json.dumps({"choices": [{
+                return self.reply(200, json.dumps({"model": model, "choices": [{
                     "message": {"role": "assistant", "content": answer}, "finish_reason": finish}]}).encode())
             events = [{"choices": [{"delta": {"content": answer}, "finish_reason": None}]},
                       {"choices": [{"delta": {}, "finish_reason": finish}]},
@@ -532,6 +532,27 @@ def test_judges_receive_the_answer_without_the_question_image(tmp_path, question
     assert [path.name for path in output.rglob("*") if path.is_file() and data in path.read_bytes()] == []
     outputs = {record.output for record in load_report(output).requests if record.fixture_id == "pack:fruit"}
     assert outputs == ({judged_answer} if retention == "all" else {""})
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("retention", ["all", "failures", "none"])
+def test_saved_votes_hold_no_image_data_a_judge_returned(tmp_path, retention):
+    # A judge never gets the image, but a server that also answers the questions has seen it.
+    asked = case([user(text("Which fruit?"), image())], scorer="judge", rubric="Names the fruit.")
+    output, path = tmp_path / "run", tmp_path / "giraffe.json"
+    verdict = json.dumps({"reason": f"Wrong for {data_url()} here.", "verdict": False})
+    with server("pear") as (url, _), server(verdict, model=f"judge {DATA}") as (judge_url, judged):
+        path.write_text(json.dumps({
+            "config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}], "checks": ["correctness"],
+            "request_source": "request_pack", "request_pack": {"version": 1, "cases": [asked]}, "retention": retention,
+            "judging": {"judges": [{"name": "judge", "url": judge_url, "model": "judge"}]}}))
+        main(["run", "--config", str(path), "--skip-preflight", "--output", str(output)])
+    assert judged
+    assert_no_image_data(output)
+    votes = [vote for record in load_report(output).requests if record.judgement for vote in record.judgement.votes]
+    assert votes and {(vote.status, vote.verdict, vote.observed_model, vote.reason) for vote in votes} == {
+        ("completed", False, "judge [image data omitted]",
+         None if retention == "none" else "Wrong for data:image/png;base64,[image data omitted] here.")}
 
 
 def test_a_run_reads_and_hashes_its_images_once(monkeypatch):

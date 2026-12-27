@@ -2525,7 +2525,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         # Evaluation is outside every target's lifetime, telemetry task and
         # generator monitor. Inference budgets do not shorten this phase.
         evaluation = asyncio.create_task(judge_records(
-            config, run.records, run.pack_specs, stop_event=run.stop,
+            config, run.records, run.pack_specs, images=run.images, stop_event=run.stop,
             progress=lambda event: run.emit(**event, phase="judging"),
         ))
         async def memory_watch():

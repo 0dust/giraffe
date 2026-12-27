@@ -430,6 +430,7 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   file with only image questions.
 - **AI judges** see the text, the reference answer and the omitted form, not the image.
   Write the reference answer or rubric so that it can be judged without the image.
+  Image data in a judge's own reply is removed before its vote is saved.
 
 ### Tool messages in saved questions
 
