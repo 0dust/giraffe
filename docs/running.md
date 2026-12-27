@@ -374,17 +374,19 @@ trust. Then add the outcome to the saved run's terminal summary. Use
 
 ```sh
 giraffe report runs/before \
-  --task-result local fix-parser pass \
+  --task-result local 'tests/test_patch.py::test_patch[t0]' pass \
   --task-result local update-index timeout \
   --summary-md results/combined.md
 ```
 
 Repeat `--task-result TARGET TASK_ID OUTCOME` once per task and target.
 Use the exact target name from the run (`local` for `giraffe run --url`).
-The CLI cannot accept option-like names such as `-prod` here.
-Choose a public task ID of 1–64 ASCII letters, digits, dots, underscores or
-hyphens, starting with a letter or digit. Keep secrets and test logs out
-of command arguments.
+Use a public task ID of 1–256 printable characters without leading or
+trailing spaces. Quote names that contain spaces or shell characters such
+as brackets. Avoid option-like names such as `-prod` for targets and tasks.
+Parameter values in pytest names can include private data. Use a short
+public label instead if needed. Keep secrets and logs out of command arguments.
+An error naming `--task-result #2` refers to the second occurrence of the flag.
 
 | Outcome | Result shown |
 | --- | --- |
@@ -400,9 +402,10 @@ alone cannot establish that the patch failed.
 
 Giraffe runs no verifier or agent code and reads no task files. It trusts
 you to check the verifier and match its outcome to the right run, target
-and task. These results appear only in this terminal and Markdown summary.
-They leave the endpoint verdict, exit policy, `report.json`, HTML and JUnit
-unchanged. Supply the outcomes again to include them in a later summary.
+and task. The combined Markdown file keeps the results. Giraffe leaves
+`report.json`, the endpoint verdict and the exit policy unchanged. HTML and
+JUnit omit task results. Supply the outcomes again on later invocations,
+including when replacing a combined Markdown file.
 
 ### Response warnings
 

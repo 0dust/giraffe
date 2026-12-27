@@ -25,7 +25,7 @@ from .reporting import request_count_lines
 from .server_errors import server_error_text
 from .summary_model import PerformanceBlock, RunSummary, TaskResult, build_run_summary, detail_lines
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label, task_target_label,
+                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label,
                            Hint, check_status_label, key_result_items, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows,
                            unselected_hint)
@@ -332,9 +332,11 @@ def summary_lines(summary: RunSummary, term: Terminal, *, verbose: bool = False)
     for name in summary.targets:
         blocks += [_checks_block(term, summary, name, verbose=verbose), _load_workloads_block(term, summary, name)]
     if summary.task_results:
-        rows = [(f"{task_target_label(task.target)} · {task.task_id}", task_result_label(task))
+        quote = repr if term.unicode else ascii
+        rows = [(f"{quote(task.target)} · {quote(task.task_id)}", task_result_label(task))
                 for task in summary.task_results]
-        blocks.append(section(term, TASK_RESULTS_TITLE, [*aligned_rows(term, rows), f"  {TASK_RESULTS_NOTE}"]))
+        note = TASK_RESULTS_NOTE + " Use --summary-md PATH to save a combined report."
+        blocks.append(section(term, TASK_RESULTS_TITLE, [*aligned_rows(term, rows), *wrap(note, term.width, "  ")]))
     blocks += [_optional_block(term, summary, name) for name in summary.targets]
     blocks += [_performance_block(term, summary, block, verbose=verbose) for block in summary.performance]
     blocks += [_extra_block(term, summary, extra) for extra in summary.sections]

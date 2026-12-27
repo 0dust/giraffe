@@ -112,8 +112,9 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None, *,
             from .summary_model import target_names
 
             targets = target_names(report)
-            if any(targets.count(task.target) != 1 for task in task_results):
-                raise ValueError("--task-result TARGET must match exactly one target in the report.")
+            for index, task in enumerate(task_results, 1):
+                if targets.count(task.target) != 1:
+                    raise ValueError(f"--task-result #{index} TARGET must match exactly one target in the report.")
 
     def loaded(report: RunReport) -> RunReport:
         check_targets(report)
@@ -905,6 +906,9 @@ def _main(argv: list[str] | None = None) -> int:
             # A run recovered just now gets its page once, like every finished run; a page that is not
             # written (its report.html not safe to replace, say) leaves the run a warning, as after a run.
             recovered_page = not args.html and getattr(report, "_recovered_now", False)
+            if tasks and (args.html or recovered_page or args.junit):
+                _warn("HTML (--html) and JUnit (--junit) omit user-supplied task results. "
+                      "Use --summary-md PATH to save them with endpoint checks.")
             if args.html or recovered_page:
                 result = _write_report_html(
                     directory, max_run_storage=_saved_run_storage_limit(report),

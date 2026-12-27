@@ -472,18 +472,19 @@ def target_names(report: RunReport) -> list[str]:
 def user_task_results(entries: list[list[str]]) -> tuple[TaskResult, ...]:
     """Validate supplied outcomes before opening or recovering a run."""
     results = {}
-    for target, task_id, outcome in entries:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", task_id):
-            raise ValueError("--task-result TASK_ID must start with a letter or digit and contain "
-                             "1–64 ASCII letters, digits, dots, underscores or hyphens.")
+    for index, (target, task_id, outcome) in enumerate(entries, 1):
+        entry = f"--task-result #{index}"
+        if not 1 <= len(task_id) <= 256 or not task_id.isprintable() or task_id != task_id.strip():
+            raise ValueError(f"{entry} TASK_ID must contain 1–256 printable characters "
+                             "without leading or trailing spaces.")
         if (target, task_id) in results:
-            raise ValueError("--task-result requires a unique TASK_ID per target.")
+            raise ValueError(f"{entry} repeats a TASK_ID for the same target.")
         if outcome in (states.CHECK_PASS, states.CHECK_FAIL):
             result = TaskResult(target, task_id, outcome)
         elif outcome in ("error", "timeout"):
             result = TaskResult(target, task_id, states.CHECK_INCONCLUSIVE, outcome)
         else:
-            raise ValueError("--task-result OUTCOME must be pass, fail, error or timeout.")
+            raise ValueError(f"{entry} OUTCOME must be pass, fail, error or timeout.")
         results[target, task_id] = result
     return tuple(results.values())
 

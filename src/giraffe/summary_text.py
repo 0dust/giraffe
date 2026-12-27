@@ -277,12 +277,8 @@ def check_status_label(status: str) -> str:
 
 
 TASK_RESULTS_TITLE = "User-supplied task results"
-TASK_RESULTS_NOTE = "These results do not affect the endpoint verdict."
-
-
-def task_target_label(name: str) -> str:
-    """Keep controls distinct from spaces and from literal escape sequences."""
-    return "".join(char if char.isprintable() and char != "\\" else repr(char)[1:-1] for char in name)
+TASK_RESULTS_NOTE = ("These results do not affect the endpoint verdict or change report.json. "
+                     "Repeat --task-result on later reports.")
 
 
 def task_result_label(result: TaskResult) -> str:

@@ -10,7 +10,7 @@ from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
 from .summary_model import CheckLine, RunSummary, TaskResult, build_run_summary, check_name, detail_lines
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
-                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label, task_target_label,
+                           TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label,
                            check_status_label, load_workload_lines, load_workloads_title, report_files,
                            telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows, unselected_hint)
@@ -92,9 +92,9 @@ def _md(value: object, *, table_cell: bool = False) -> str:
     return text.replace("|", r"\|") if table_cell else text
 
 
-def _md_target(name: str) -> str:
-    """Keep a target name literal even if it contains Markdown links, pipes or backticks."""
-    text = task_target_label(name).replace("|", r"\|")
+def _md_task_name(name: str) -> str:
+    """Keep the terminal's escapes for controls and backslashes inside a literal table cell."""
+    text = repr(name)[1:-1].replace("|", r"\|")
     fence = "`" * (1 + max((len(run) for run in re.findall(r"`+", text)), default=0))
     return f"{fence} {text} {fence}"
 
@@ -208,7 +208,7 @@ def _md_lines(summary: RunSummary) -> list[str]:
             lines.append("")
     if summary.task_results:
         lines.extend([f"### {TASK_RESULTS_TITLE}", "", "| Target | Task | Result |", "| --- | --- | --- |"])
-        lines.extend(f"| {_md_target(task.target)} | `{task.task_id}` | {task_result_label(task)} |"
+        lines.extend(f"| {_md_task_name(task.target)} | {_md_task_name(task.task_id)} | {task_result_label(task)} |"
                      for task in summary.task_results)
         lines.extend(["", TASK_RESULTS_NOTE, ""])
     for target in summary.targets:
