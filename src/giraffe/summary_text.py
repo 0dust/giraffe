@@ -397,6 +397,28 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _knee(data: dict, target: str) -> tuple[str, list[SectionLine]]:
+    tested = "–".join(map(str, dict.fromkeys(data.get("tested_range", [])))) or "none"
+    seconds = data.get("max_duration_seconds")
+    duration = f"{seconds:g} s" if seconds is not None else "not set"
+    lines = [
+        (0, f"Tested concurrency {tested} · Maximum per endpoint {number(data.get('cap'))}"),
+        (0, f"Total time limit {duration} · Total request limit {data.get('max_requests') or 'not set'}"),
+    ]
+    for point in data["points"]:
+        level = point["concurrency"]
+        label = (" · superseded" if point.get("superseded") else " · partial" if not point["complete"]
+                 else " · estimated knee" if level == data.get("knee") else "")
+        rate = point["throughput_rps"]
+        throughput = f"{rate:.4g} req/s" if rate is not None else "throughput unavailable"
+        latency = f"{point['p95_ms']:.4g} ms p95" if point["p95_ms"] is not None else "p95 unavailable"
+        lines.append((0, f"{level} concurrent{label} · {throughput} · {latency} · "
+                         f"{point['completed']}/{point['sent']} valid/sent · {point['errors']} errors · "
+                         f"{number(point['average_concurrency'], 2)}/{number(point['peak_concurrency'])} mean/peak in flight"))
+    lines.append((0, f"Discovery ended · {data['stop_reason']}"))
+    return titled("Knee discovery measurements", target), lines
+
+
 def _prefill_rate(value: float) -> str:
     rendered = f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
     return f"{rendered} tok/s"
@@ -612,4 +634,4 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill, "knee": _knee}

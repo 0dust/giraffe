@@ -1324,9 +1324,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         if (isinstance(knee, dict) and isinstance(knee.get("target"), str)
                                 and all(type(knee.get(key)) is int for key in ("concurrency", "measurements"))):
                             rate = knee.get("throughput_rps")
+                            level = knee.get("throughput_concurrency")
                             cached["progress"]["knee"] = {
                                 "target": knee["target"], "concurrency": knee["concurrency"],
                                 "measurements": knee["measurements"],
+                                "throughput_concurrency": level if type(level) is int else None,
                                 "throughput_rps": rate if type(rate) in (float, int) and math.isfinite(rate) else None,
                             }
                         else:

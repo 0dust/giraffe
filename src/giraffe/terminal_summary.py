@@ -409,8 +409,8 @@ def knee_progress_line(knee: dict) -> str:
     count = knee["measurements"]
     noun = "measurement" if count == 1 else "measurements"
     line = f"{knee['concurrency']} concurrent · {count} {noun}"
-    if knee["throughput_rps"] is not None:
-        line += f" · last {knee['throughput_rps']:.4g} req/s"
+    if knee["throughput_rps"] is not None and knee.get("throughput_concurrency") is not None:
+        line += f" · last {knee['throughput_rps']:.4g} req/s at {knee['throughput_concurrency']} concurrent"
     return line
 
 

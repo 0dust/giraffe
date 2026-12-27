@@ -125,6 +125,31 @@ assert.equal(state.requestPreview,null);
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.realtime(reason="executes the browser form module in a Node subprocess")
+def test_knee_editor_shows_and_clears_shared_limit_errors():
+    from tests.test_ux_catalogue import browser_logic
+
+    browser_logic(r"""
+for(const name of ['concurrency','max_duration_seconds','max_requests']){
+  const id='field-knee_'+name,attrs={};
+  nodes['#'+id]={dataset:{},setAttribute:(k,v)=>attrs[k]=v,removeAttribute:k=>delete attrs[k]};
+  const message=nodes['#'+id+'-error']={};
+  const plan={errors:[{fields:[name],msg:'Invalid limit'}]};
+  state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config,plan};
+  syncInlineErrors();
+  assert.equal(message.hidden,false);
+  assert.equal(message.textContent,'Invalid limit');
+  assert.equal(attrs['aria-invalid'],'true');
+  assert.equal(attrs['aria-describedby'],id+'-error');
+  plan.errors=[];
+  syncInlineErrors();
+  assert.equal(message.hidden,true);
+  assert.equal(attrs['aria-invalid'],undefined);
+  assert.equal(attrs['aria-describedby'],undefined);
+}
+""")
+
+
 def test_setup_presets_render_one_control_per_value_and_keep_real_form_state():
     node = shutil.which("node")
     if not node:
@@ -233,9 +258,12 @@ assert.equal(state.config.max_requests,config.max_requests);
 // remain the authority for serialization, even when the sheet is closed.
 const defaults={{concurrency:128,max_requests:50000,max_duration_seconds:7200}};
 Object.assign(state.bootstrap.config,defaults);Object.assign(state.config,defaults);
+state.bootstrap.browser_default_run_limits=true;
 state.browserLimits=kneeLimits;renderNew();
 const knee=()=>controls.find(input=>input.name==='check'&&input.value==='knee');
 const limits=()=>{{const draft=readForm(true).config;return kneeLimits.map(name=>draft[name]).join(',');}};
+const resetKnee=()=>listeners.click({{target:{{closest:q=>q==='[data-action]'?{{dataset:{{action:'reset-knee'}}}}:null}}}});
+await resetKnee();
 assert.equal(limits(),'128,7200,50000');
 knee().checked=true;captureFormDraft();renderNew();
 assert.equal(limits(),',,');
@@ -253,9 +281,17 @@ assert.match(renderReviewScope(readForm(true)),/Custom maximum: 64 concurrent re
 form.elements.max_duration_seconds.value='3';form.elements.max_duration_unit.value='min';
 updateSharedSettingsSummaries(readForm(true).config);
 assert.equal(form.elements.knee_max_duration_seconds.value,180);
-await listeners.click({{target:{{closest:q=>q==='[data-action]'?{{dataset:{{action:'reset-knee'}}}}:null}}}});
+await resetKnee();
 assert.equal(limits(),',,');
 assert.match(renderReviewScope(readForm(true)),/Default maximum: 64 concurrent requests/);
+assert(renderPlanBounds(readForm(true).config,'review-limits').includes('64 (Knee only)'));
+knee().checked=false;captureFormDraft();renderNew();
+assert.equal(limits(),'128,7200,50000');
+knee().checked=true;captureFormDraft();renderNew();
+assert.equal(limits(),',,');
+setKneeLimit(form,'max_requests','300');
+knee().checked=false;captureFormDraft();renderNew();
+assert.equal(limits(),'128,7200,300');
 // A failed comparison cannot prefill a subsequent fresh New run.
 location.hash='#runs/saved';state.detail={{id:'saved',config}};
 state.baselines=[{{id:'failed-baseline',run_id:'saved',name:'Saved baseline'}}];state.prefillBaseline='';

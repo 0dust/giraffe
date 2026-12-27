@@ -609,7 +609,7 @@ main:has(.new-run-layout.connecting) .setup-lede { font-size: 16px; margin-top: 
 /* Pre-flight sheet: a full-width traffic hero, then "where requests go" beside "what and where". */
 #setup-review > .setup-body { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-areas: "hero" "flight" "scope" "criteria" "options" "guide"; container-type: inline-size; }
 #setup-review .review-main, #setup-review #request-plan { display: contents; }
-.plan-hero { grid-area: hero; display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 48px; align-items: end; padding: 26px 0 24px; border-bottom: 1px solid var(--line); }
+.plan-hero { grid-area: hero; display: grid; grid-template-columns: minmax(min-content, 1fr) auto; column-gap: 48px; align-items: end; padding: 26px 0 24px; border-bottom: 1px solid var(--line); }
 .plan-hero > .review-section-heading, .plan-hero > .plan-ceiling, .plan-hero > :is(.review-load, .notice, .actions, .plan-status, .button) { grid-column: 1 / -1; }
 .plan-hero > .plan-total { grid-column: 1; margin: 0; font-size: 44px; font-weight: 650; letter-spacing: -.035em; line-height: 1.05; }
 .plan-hero > .review-limits { grid-column: 2; grid-row: 2; display: flex; gap: 36px; margin: 0; background: none; border: 0; border-radius: 0; overflow: visible; }

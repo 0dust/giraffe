@@ -1396,7 +1396,7 @@ function renderKneeResults(check) {
   const m=check.metrics;
   if(!Array.isArray(m?.points))return '';
   const estimate=check.status==='pass'?m.knee:null;
-  const points=m.points.filter(p=>finitePerformance(p.concurrency)&&finitePerformance(p.throughput_rps))
+  const points=m.points.filter(p=>!p.superseded&&finitePerformance(p.concurrency)&&finitePerformance(p.throughput_rps))
     .sort((a,b)=>a.concurrency-b.concurrency);
   let chart='';
   if(points.length){
@@ -1406,14 +1406,16 @@ function renderKneeResults(check) {
     const line=points.filter(p=>p.complete).map(p=>xy(p).join(',')).join(' ');
     const markers=points.map(p=>{
       const [x,y]=xy(p),knee=p.concurrency===estimate;
-      return `<circle cx="${x}" cy="${y}" r="${knee?6:3.5}" fill="${p.complete?'var(--accent)':'var(--surface)'}" stroke="var(--accent)"><title>${number(p.concurrency)} concurrent · ${performanceNumber(p.throughput_rps)} req/s${knee?' · estimated knee':p.complete?'':' · partial'}</title></circle>`;
+      const label=knee?`<line x1="${x}" y1="${y}" x2="${x}" y2="${axes.bottom}" stroke="var(--accent)" stroke-dasharray="4 4"/>
+        <text x="${x+10}" y="${y+24}" style="fill:var(--accent)">Knee · ${number(estimate)}</text>`:'';
+      return `${label}<circle cx="${x}" cy="${y}" r="${knee?6:3.5}" fill="${p.complete?'var(--accent)':'var(--surface)'}" stroke="var(--accent)"><title>${number(p.concurrency)} concurrent · ${performanceNumber(p.throughput_rps)} req/s${knee?' · estimated knee':p.complete?'':' · partial'}</title></circle>`;
     }).join('');
     chart=`<svg class="performance-chart" viewBox="0 0 ${axes.width} 292" role="img" aria-label="Throughput by requested concurrency. Values are listed below.">
       ${axes.html}<polyline points="${line}" fill="none" stroke="var(--accent)" stroke-width="2"/>${markers}</svg>`;
   }
   const columns=['Requested','Mean / peak in flight','Valid req/s','Latency p95','Valid / sent','Errors','Time (s)'];
   const rows=m.points.map(p=>{
-    const cells=[number(p.concurrency)+(p.concurrency===estimate?' · Knee':p.complete?'':' · Partial'),
+    const cells=[number(p.concurrency)+(p.superseded?' · Superseded':p.concurrency===estimate?' · Knee':p.complete?'':' · Partial'),
       `${performanceNumber(p.average_concurrency)} / ${number(p.peak_concurrency)}`,performanceNumber(p.throughput_rps),
       ms(p.p95_ms),`${number(p.completed)} / ${number(p.sent)}`,number(p.errors),performanceNumber(p.seconds)];
     return `<tr>${cells.map((value,i)=>`<td data-label="${columns[i]}">${value}</td>`).join('')}</tr>`;

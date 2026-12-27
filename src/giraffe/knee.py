@@ -29,9 +29,9 @@ def requests(config, custom):
     return specs
 
 
-def window_size(config, level, width):
+def window_size(config, level, width, *, repeat=False):
     # Every window contains the same mix, with enough work for repeated refills.
-    minimum = max(config.limits.min_samples, 4 * level)
+    minimum = max(config.limits.min_samples, (20 if repeat else 4) * level)
     count = (minimum + width - 1) // width * width
     # With k equal-time service slots, the last batch wastes (-count % k)
     # slots. Keep count / (count + waste) >= 95% for every possible k.
@@ -82,25 +82,35 @@ def _measurement(run, target, level, count, records):
         return point, "The client did not sustain the requested concurrency."
     if run_quality(run, records, target, ("latency_ms",))["status"] == "client_delayed":
         return point, "Client scheduling delays affected the measurement."
-    rates = [w["throughput_rps"] for w in windows]
-    if max(rates) > 1.1 * min(rates):
-        return point, "Repeated throughput measurements differed by more than 10%."
     return point, ""
 
 
-async def _measure(run, target, client, specs, level, points):
+def _needs_longer_pair(point):
+    """Repeat only when idle slots could explain a short pair's disagreement."""
+    level = point["concurrency"]
+    slow, fast = sorted(point["windows"], key=lambda w: w["throughput_rps"])
+    # At 20 requests per worker one wave is at most 5% of the work.
+    if (slow["sent"] >= 20 * level or slow["average_concurrency"] >= .95 * level
+            or fast["throughput_rps"] <= 1.05 * slow["throughput_rps"]):
+        return False
+    per_slot = [w["throughput_rps"] / w["average_concurrency"] for w in (slow, fast)]
+    return max(per_slot) <= 1.1 * min(per_slot)
+
+
+async def _measure(run, target, client, specs, level, points, *, repeat=False):
     name = target.name
-    count = window_size(run.config, level, len(specs))
+    count = window_size(run.config, level, len(specs), repeat=repeat)
     run.knee_progress[name] = {
         "target": name, "concurrency": level, "measurements": len(points),
         "throughput_rps": points[-1]["throughput_rps"] if points else None,
+        "throughput_concurrency": points[-1]["concurrency"] if points else None,
     }
     offset = len(run.records)
     problem = "No requests were dispatched."
     try:
         for window, order in enumerate(window_orders(specs), start=1):
             batch = [s.model_copy(update={"workload": {
-                **s.workload, "concurrency": level, "window": window,
+                **s.workload, "concurrency": level, "window": window, "repeat": repeat,
             }}) for s in order]
             remaining = run.remaining(name)
             planned = count if remaining is None else min(count, remaining)
@@ -115,11 +125,30 @@ async def _measure(run, target, client, specs, level, points):
         records = [r for r in run.records[offset:] if r.target == name and r.scenario == "knee"]
         if records:
             point, problem = _measurement(run, name, level, count, records)
+            if repeat:
+                points[-1]["superseded"] = True
             points.append(point)
             run.knee_progress[name] = {**run.knee_progress[name], "measurements": len(points),
+                                       "throughput_concurrency": level,
                                        "throughput_rps": point["throughput_rps"]}
             run.emit("knee_measured", name, "knee")
     return problem
+
+
+def _rate_problem(points):
+    current = points[-1]
+    rates = [w["throughput_rps"] for w in current["windows"]]
+    if max(rates) > 1.1 * min(rates):
+        return "Repeated throughput measurements differed by more than 10%."
+    if len(points) > 1 and points[-2].get("superseded"):
+        # Replacing a short pair must not hide a speed change. All four
+        # windows must agree within 10% after allowing for their idle slots.
+        windows = points[-2]["windows"] + current["windows"]
+        fastest = max(w["throughput_rps"] for w in windows)
+        full = min(w["throughput_rps"] * current["concurrency"] / w["average_concurrency"] for w in windows)
+        if fastest > 1.1 * full:
+            return "Throughput changed between measurements beyond what idle slots could explain."
+    return ""
 
 
 async def execute(run, target, client):
@@ -135,8 +164,13 @@ async def execute(run, target, client):
             level = 1
             while run.allowed(name):
                 problem = await _measure(run, target, client, specs, level, points)
+                if not problem and _needs_longer_pair(points[-1]):
+                    if not run.allowed(name):
+                        break
+                    problem = await _measure(run, target, client, specs, level, points, repeat=True)
                 if run.stop_reason(name):
                     break
+                problem = problem or _rate_problem(points)
                 if problem:
                     if run.allowed(name):
                         metrics["stop_reason"] = problem
@@ -175,7 +209,7 @@ def result(run, target):
                    max_duration_seconds=config.max_duration_seconds,
                    tested_range=[min(levels), max(levels)] if levels else [])
     if estimate is not None:
-        point = next(p for p in points if p["concurrency"] == estimate)
+        point = next(p for p in points if p["concurrency"] == estimate and not p.get("superseded"))
         summary = (f"Estimated knee at {estimate} concurrent requests with "
                    f"{point['throughput_rps']:.3g} completions/s and {point['p95_ms']:.3g} ms p95 latency.")
     else:

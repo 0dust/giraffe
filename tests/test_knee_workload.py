@@ -39,9 +39,16 @@ def simulate(monkeypatch, config, *, behavior="plateau", capacity=None):
             if workers:
                 type(self).delay = .125
                 start = clock.monotonic()
+                repeat = spec.workload.get("repeat")
+                if repeat and spec.workload["concurrency"] == 2 and behavior in ("speedup", "slowdown"):
+                    type(self).delay /= 1.5 if behavior == "speedup" else .6
+                if repeat and behavior == "stop":
+                    stop.set()
                 async with workers:
-                    if spec.messages[-1]["content"] == "long":
+                    if repeat and behavior == "noisy" and spec.workload["window"] == 2:
                         await asyncio.sleep(.125)
+                    if spec.messages[-1]["content"] == "long":
+                        await asyncio.sleep(type(self).delay)
                     record = await super().execute(spec, **kwargs)
                 record.elapsed_ms = (clock.monotonic() - start) * 1000
                 return record
@@ -110,6 +117,8 @@ def test_discovers_measured_plateau_and_reports_actual_progress(monkeypatch):
     assert updates[-1]["concurrency"] == levels[-1]
     assert updates[-1]["target"] == TARGET["name"]
     assert updates[-1]["throughput_rps"] == pytest.approx(points[-1]["throughput_rps"])
+    assert any(u["concurrency"] == 2 and u["throughput_concurrency"] == 1 and
+               u["throughput_rps"] == pytest.approx(8) for u in updates)
 
 
 @pytest.mark.parametrize(("capacity", "minimum"), [(3, 5), (5, 5), (5, 40), (5, 100), (7, 5)])
@@ -127,23 +136,56 @@ def test_partial_final_service_batch_does_not_move_the_knee(monkeypatch, capacit
             assert point["p95_ms"] == pytest.approx(125)
 
 
-@pytest.mark.parametrize(("ids", "minimum"), [("ab", 5), ("ba", 5), ("ab", 100), ("ba", 100)])
-def test_mixed_queue_cannot_certify_a_later_knee_by_renaming_fixtures(monkeypatch, ids, minimum):
+def mixed_queue(ids="ab", minimum=5, **options):
     cases = [{"fixture_id": fid, "messages": [{"role": "user", "content": text}], "scorer": "none"}
              for fid, text in zip(ids, ("short", "long"), strict=True)]
-    config = configured(request_source="request_pack", request_pack={"version": 1, "cases": cases},
-                        limits={"min_samples": minimum})
-    report, sent, _, _ = simulate(monkeypatch, config, capacity=2)
+    return configured(request_source="request_pack", request_pack={"version": 1, "cases": cases},
+                      limits={"min_samples": minimum}, **options)
+
+
+@pytest.mark.parametrize(("ids", "minimum"), [("ab", 5), ("ba", 5), ("ab", 100), ("ba", 100)])
+def test_mixed_queue_cannot_certify_a_later_knee_by_renaming_fixtures(monkeypatch, ids, minimum):
+    report, sent, _, _ = simulate(monkeypatch, mixed_queue(ids, minimum), capacity=2)
     result = check(report, "knee")
     orders = [[s.messages[-1]["content"] for s in sent
                if s.workload["concurrency"] == 2 and s.workload["window"] == w] for w in (1, 2)]
     assert orders[0] == orders[1][::-1]
+    assert result.status == "pass" and result.metrics["knee"] == 2
+    pairs = [p for p in result.metrics["points"] if p["concurrency"] == 2]
+    assert len(pairs) == (2 if minimum == 5 else 1)
+    assert pairs[-1]["p95_ms"] == pytest.approx(250)
+    assert f"{pairs[-1]['throughput_rps']:.3g} completions/s" in result.summary
     if minimum == 5:
-        assert result.status == "inconclusive" and result.metrics["knee"] is None
-        assert "differed by more than 10%" in result.metrics["stop_reason"]
-    else:
-        assert result.status == "pass" and result.metrics["knee"] == 2
-        assert result.metrics["points"][1]["p95_ms"] == pytest.approx(250)
+        assert pairs[0]["superseded"] and pairs[0]["sent"] == 16
+        assert pairs[1]["sent"] == 80 and not pairs[1].get("superseded")
+
+
+@pytest.mark.parametrize(("behavior", "limits", "cause"), [
+    ("plateau", {"max_requests": 31}, states.STOP_REQUEST_BUDGET),
+    ("plateau", {"max_duration_seconds": 4.5}, states.STOP_MAX_DURATION),
+    ("stop", {}, states.STOP_CANCELLED_BY_USER),
+    ("noisy", {}, "Repeated throughput measurements differed by more than 10%."),
+])
+def test_remeasurement_cannot_override_a_stop_or_persistent_noise(monkeypatch, behavior, limits, cause):
+    report, sent, _, _ = simulate(monkeypatch, mixed_queue(**limits), capacity=2, behavior=behavior)
+    result = check(report, "knee")
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert result.metrics["stop_reason"] == cause
+    first, short, repeat = result.metrics["points"]
+    assert short["superseded"] and short["concurrency"] == repeat["concurrency"] == 2
+    assert repeat["complete"] == (behavior == "noisy")
+    assert first["sent"] + short["sent"] + repeat["sent"] == len(sent) == len(result.evidence_ids)
+    if "max_requests" in limits:
+        assert len(sent) == 31
+
+
+@pytest.mark.parametrize("behavior", ["speedup", "slowdown"])
+def test_repeat_must_agree_with_the_original_after_allowing_for_idle_slots(monkeypatch, behavior):
+    report, _, _, _ = simulate(monkeypatch, mixed_queue(), capacity=3, behavior=behavior)
+    result = check(report, "knee")
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert_reasons(result, "knee_not_established", sentence="changed between measurements")
+    assert [point["concurrency"] for point in result.metrics["points"]] == [1, 2, 2]
 
 
 def test_symmetric_order_can_repeat_the_same_drain_bias(monkeypatch):

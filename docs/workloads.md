@@ -193,6 +193,17 @@ keep that loss within 5% for equal-duration requests on any fixed number of
 identical workers up to the requested concurrency. Higher levels can therefore
 require more requests.
 
+When the two rates differ by more than 5%, a short window can end with
+too few requests in flight. Giraffe remeasures that level once if the
+slower window averaged below 95% of the requested concurrency and the
+rates per occupied slot agree within 10%. Both new windows cover at least
+20 requests per worker, rounded up to whole workload cycles. Windows already
+that long are never repeated. The same run limits apply throughout.
+The original measurement stays in the results as superseded. Only the
+longer pair contributes to the curve. All four windows must still agree
+within 10% after allowing for idle slots. A failed or interrupted repeat
+leaves the estimate inconclusive.
+
 A candidate must reach 95% of the highest measured throughput, after a gain
 of at least 25% on a measured doubling. Two higher levels must stay in that
 band and the highest must reach at least 1.5 times the candidate concurrency.
@@ -212,7 +223,7 @@ inconclusive if the range is too short, throughput stays flat or keeps scaling,
 or the curve drops by more than 5% or crosses the boundary repeatedly.
 Each window must reach the requested concurrency and average at least 80% of
 it. Failed requests, unreliable timing, incomplete windows or a greater than
-10% difference between repeated rates prevent an estimate. Stop preserves
+10% difference between the final pair of rates prevent an estimate. Stop preserves
 partial measurements. The results and exported `report.json` include
 `metrics.points` in execution order with requested and observed concurrency,
 valid completions per second, p95 latency, error counts and window timings.
@@ -585,8 +596,11 @@ An explicit global or per-check `stream_gap_ms: null` disables the generation
 stream-gap sanity default. The first-output sanity bound applies only to the
 `first_output` check; other checks keep their configured timing limits.
 
-First-output and generation checks use ordinary serial requests; loaded timing
+First-output and generation checks use ordinary serial requests. Loaded timing
 belongs to the corresponding load check. Serving excludes sustained recovery traffic.
+HTTP 429 and 503 responses at discovery levels above one stay in Knee discovery
+and make it inconclusive. They do not change the ordinary response checks.
+Rate-limit pauses and the shared error stop for HTTP 503 still apply.
 Other stress traffic exempts timeouts and intentional cancellations, but non-timeout
 HTTP and protocol failures still enter serving checks and `stop_after_errors`. HTTP 429 responses
 are tracked separately. Giraffe pauses ordinary dispatch to that target for `Retry-After` (one second

@@ -6,7 +6,7 @@ from math import isfinite
 def instability(points, estimate: int, cap: int) -> str:
     """Check a pooled estimate against each complete window curve."""
     for index in (0, 1):
-        windows = {p["concurrency"]: p["windows"][index] for p in points}
+        windows = {p["concurrency"]: p["windows"][index] for p in points if not p.get("superseded")}
         rates = {level: w["throughput_rps"] for level, w in windows.items()}
         if choose(rates, cap)[1] != estimate:
             return "The two measurement windows did not establish the same knee."
@@ -16,7 +16,7 @@ def instability(points, estimate: int, cap: int) -> str:
         threshold = .95 * max(rates.values())
         if any(rates[level] * level / w["average_concurrency"] >= threshold
                for level, w in windows.items() if level < estimate):
-            return "A lower level could reach the plateau without idle time during drain. Try more samples."
+            return "A lower level could reach the plateau without idle time during drain."
     return ""
 
 

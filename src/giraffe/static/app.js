@@ -863,6 +863,7 @@ function syncInlineErrors() {
   for(const error of [...currentSettingErrors(),...currentResourceErrors()])for(const path of error.fields||[error.field||'config']){
     const {name}=state.configView==='json'?{name:'config_editor'}:settingDestination(path);messages.set(name,[...(messages.get(name)||[]),[error.msg,error.note].filter(Boolean).join(' ')]);
   }
+  for(const name of kneeLimits)if(messages.has(name))messages.set('knee_'+name,messages.get(name));
   for(const name of new Set([...(state.inlineErrorFields||[]),...messages.keys()])){
     const input=name==='config_editor'?$('#config-editor'):$(`#field-${name}`),message=$(`#field-${name}-error`);if(!input||!message)continue;
     const text=[...new Set(messages.get(name)||[])].join(' ');message.textContent=text;message.hidden=!text;
@@ -1123,9 +1124,12 @@ function markLimitEdited(name) {
 function applyBrowserLimits(config) {
   for(const name of state.browserLimits||[])config[name]=config.checks.includes('knee')?null:state.bootstrap.config[name];
 }
+function kneeDefaultCap() {
+  return state.bootstrap.checks.find(check=>check.id==='knee').defaults.concurrency;
+}
 function kneeSummary(config) {
   const limit=kneeLimit(config,'concurrency');
-  const cap=limit ?? state.bootstrap.checks.find(check=>check.id==='knee').defaults.concurrency;
+  const cap=limit ?? kneeDefaultCap();
   const targets=config.overlap_models?config.targets.length:1;
   return `${limit==null?'Default':'Custom'} maximum: ${number(cap)} concurrent request${cap===1?'':'s'}${targets>1?` · ${number(Math.max(1,Math.floor(cap/targets)))} per endpoint`:''}`;
 }
@@ -2965,7 +2969,10 @@ async function testConnection() {
   }
 }
 function renderPlanBounds(config,className='workload-bounds') {
-  return `<dl class="${className}"><div><dt>Maximum requests</dt><dd>${config.max_requests==null?'Not set':number(config.max_requests)}</dd></div><div><dt>Maximum duration</dt><dd>${config.checks?.includes('knee')?kneeTimeLimit(config.max_duration_seconds):config.max_duration_seconds==null?'Not set':elapsed(config.max_duration_seconds)}</dd></div><div><dt>Simultaneous limit</dt><dd>${config.concurrency==null?(config.checks?.includes('knee')?`Knee discovery only · ${escape(kneeSummary(config))}`:'Not set'):number(config.concurrency)}</dd></div><div><dt>Maximum memory</dt><dd>${config.max_memory_mb===0?'Off':`${number(config.max_memory_mb)} MiB`}</dd></div></dl>`;
+  const knee=config.checks?.includes('knee');
+  const simultaneous=config.concurrency!=null?number(config.concurrency):!knee?'Not set':
+    className==='review-limits'?`${number(kneeDefaultCap())} (Knee only)`:`Knee discovery only · ${escape(kneeSummary(config))}`;
+  return `<dl class="${className}"><div><dt>Maximum requests</dt><dd>${config.max_requests==null?'Not set':number(config.max_requests)}</dd></div><div><dt>Maximum duration</dt><dd>${knee?kneeTimeLimit(config.max_duration_seconds):config.max_duration_seconds==null?'Not set':elapsed(config.max_duration_seconds)}</dd></div><div><dt>Simultaneous limit</dt><dd>${simultaneous}</dd></div><div><dt>Maximum memory</dt><dd>${config.max_memory_mb===0?'Off':`${number(config.max_memory_mb)} MiB`}</dd></div></dl>`;
 }
 function planTargetCounts(counts) {
   return Object.entries(counts).map(([target,count])=>`${target}: ${number(count)}`).join(' · ');
@@ -3355,7 +3362,9 @@ function newActiveNotice() {
 
 function renderKneeProgress(knee) {
   if(!knee)return '';
-  const throughput=knee.throughput_rps==null?(knee.measurements?'Throughput unavailable':'Awaiting first measurement'):`Last throughput · ${performanceNumber(knee.throughput_rps)} req/s`;
+  const throughput=knee.throughput_rps==null||knee.throughput_concurrency==null?
+    (knee.measurements?'Throughput unavailable':'Awaiting first measurement'):
+    `Last throughput · ${performanceNumber(knee.throughput_rps)} req/s at ${number(knee.throughput_concurrency)} concurrent`;
   return `<p class="live-progress" role="status">Knee discovery · ${escape(knee.target)} · ${counted(knee.measurements,'measurement')} collected · ${number(knee.concurrency)} concurrent · ${throughput}</p>`;
 }
 
@@ -4159,7 +4168,9 @@ document.addEventListener('click',async(event)=>{
   if(action==='reset-profile'){try{assertAppliedConfig();const key=event.target.closest('[data-profile]').dataset.profile;captureFormDraft();state.config[key]=null;configChanged();renderNew('custom');$(`[data-profile="${key}"]`)?.focus();}catch(error){configError(error);}return;}
   if(action==='reset-knee'){
     const form=$('#new-run-form');
-    for(const name of kneeLimits)setKneeLimit(form,name,'');
+    const restore=state.bootstrap.browser_default_run_limits&&!state.config.checks.includes('knee');
+    for(const name of kneeLimits)setKneeLimit(form,name,restore?String(state.bootstrap.config[name]):'');
+    state.browserLimits=state.bootstrap.browser_default_run_limits?kneeLimits:[];
     for(const check of state.bootstrap.checks)refreshInheritedFields(check.id,true);
     configChanged();updateBounds();return;
   }

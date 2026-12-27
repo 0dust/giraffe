@@ -906,7 +906,7 @@ def _bind_existing(report, by_id, window, records, observation, points, put, *, 
     if cohort == "knee":
         discovery = next((check for check in report.checks
                           if check.id == "knee" and check.target == window["target"]), None)
-    measurements = discovery.metrics.get("points", []) if discovery else []
+    measurements = [p for p in discovery.metrics.get("points", []) if not p.get("superseded")] if discovery else []
     estimate = discovery.metrics.get("knee") if discovery and discovery.status == states.CHECK_PASS else None
     put("knee", estimate, "Throughput knee", "requests", "Knee discovery across the tested concurrency range",
         samples=sum(bool(row.get("complete")) for row in measurements), eligible=len(measurements),
