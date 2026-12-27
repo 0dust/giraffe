@@ -90,8 +90,13 @@ def comparison_plan(config: RunConfig, rounds: int) -> dict:
 
 
 async def compare_models(config: RunConfig, rounds: int,
-                         on_round: Callable[[int], None] = lambda number: None) -> dict:
-    """Run the comparison. Cancelling the task ends it with the pairs completed so far."""
+                         on_round: Callable[[int], None] = lambda number: None,
+                         on_server_message: Callable[[str, str], None] = lambda target, message: None) -> dict:
+    """Run the comparison. Cancelling the task ends it with the pairs completed so far.
+
+    ``on_server_message`` gets a target and its server's own words when that target never loaded. The result
+    leaves them out because they can contain private values.
+    """
     cases = comparison_cases(config)
     run = _Run(config, None, None)
     # A placement read would share the server with the measured request that follows it.
@@ -99,21 +104,29 @@ async def compare_models(config: RunConfig, rounds: int,
     first, second = config.targets
     stopped, interrupted = None, False
     with PhaseSampler("traffic") as sampler:
-        attach_memory_sampler(run, sampler)
+        apply_samples = attach_memory_sampler(run, sampler)
         try:
             stopped = starting_gpu_memory_block(await check_starting_gpu_memory(config))
             if stopped is None:
                 async with _client(run, first) as a, _client(run, second) as b:
                     stopped = await _send_watched(run, _send(run, cases, rounds, (a, b), on_round))
-                    # As in giraffe run, passing the memory limit during traffic counts even when the last
-                    # reply arrives before the monitor can interrupt it.
-                    if stopped is None and run.memory_limit_reached:
-                        stopped = f"A limit was passed before the last reply finished: {run.reason}."
+                    # As in giraffe run, passing the time or memory limit during traffic counts even when the last
+                    # reply arrives before the limit can interrupt it, or before the next memory sample.
+                    if stopped is None:
+                        run.stop_reason()
+                        sampler.sample()
+                        apply_samples()
+                        if run.memory_limit_reached or "max_duration_seconds" in run.limits_reached:
+                            stopped = f"A limit was passed before the last reply finished: {run.reason}."
         except asyncio.CancelledError:
             asyncio.current_task().uncancel()
             stopped, interrupted = "Stopped before every round finished.", True
         finally:
             sampler.detach()
+    for target in config.targets:
+        last = _failed_warmup(run.records, target)
+        if last is not None and last.server_message and config.retention != "none":
+            on_server_message(target.name, last.server_message)
     return summarize(config, cases, rounds, run.records, stopped=stopped, interrupted=interrupted)
 
 
@@ -142,9 +155,15 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
     def stop_reason() -> str | None:
         return next(filter(None, (run.stop_reason(target.name) for target in run.config.targets)), None)
 
+    def unsent_reason(target: Target) -> str:
+        if run.remaining(target.name) == 0:
+            return f"it used its share of max_requests ({run.quotas[target.name]} of {run.config.max_requests})"
+        return "the request was not completed"
+
+    output_cap = _check_config(run.config, "correctness").max_output_tokens
     warmup = short_fixtures(run.config)[0].model_copy(update={
         "scenario": WARMUP, "check_ids": ["correctness"], "scorer": "none", "expected": None,
-        "expected_provided": False, "max_tokens": WARMUP_MAX_TOKENS})
+        "expected_provided": False, "max_tokens": min(WARMUP_MAX_TOKENS, output_cap)})
     for number, case in product(range(rounds), range(len(cases))):
         for side in pair_order(number, case):
             target = run.config.targets[side]
@@ -163,7 +182,7 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
                 interrupted = interrupted or record is not None and request_outcome(record) == "cancelled"
                 if record is None or interrupted:
                     return (f"Stopped in round {number + 1} of {rounds}, {'during' if interrupted else 'before'} "
-                            f"a request to {target.name}: {stop_reason() or 'the request was not completed'}.")
+                            f"a request to {target.name}: {stop_reason() or unsent_reason(target)}.")
                 if spec is warmup and not _loaded(record):
                     break
         if case == len(cases) - 1:
@@ -187,9 +206,7 @@ def summarize(config: RunConfig, cases: list[RequestSpec], rounds: int, records:
     sent = {(record.scenario, sides[record.target], record.workload["paired_round"], record.workload["paired_case"]):
             record for record in records}
     reasons = [stopped] if stopped else []
-    reasons += [reason for side, target in zip(SIDES, config.targets, strict=True)
-                if (reason := _never_loaded(config, target, [
-                    record for (scenario, owner, *_), record in sent.items() if scenario == WARMUP and owner == side]))]
+    reasons += [reason for target in config.targets if (reason := _never_loaded(records, target))]
     a, b = config.targets
     one_endpoint = a.model != b.model and _endpoint(a) == _endpoint(b)
     results = [{"case": spec.fixture_id, **_case_result(sent, rounds, index, one_endpoint=one_endpoint)}
@@ -198,6 +215,9 @@ def summarize(config: RunConfig, cases: list[RequestSpec], rounds: int, records:
     if any(case["same_model_pairs"] for case in short):
         reasons.append(f"The server reported the same model for requests naming {a.model!r} and {b.model!r}, so those "
                        "pairs are left out. It may ignore the requested name.")
+    if any(case["warmup_model_differs"] for case in short):
+        reasons.append("The server reported one model for a warm-up and another for the measured request after it, so "
+                       "those pairs are left out. The measured time may include loading the model.")
     if short:
         reasons.append(f"{len(short)} of {len(results)} cases have fewer than {MINIMUM_PAIRS} complete pairs.")
     return {
@@ -232,6 +252,8 @@ def _case_result(sent: dict, rounds: int, case: int, *, one_endpoint: bool) -> d
         elif one_endpoint and records["a"].observed_model and (
                 records["a"].observed_model == records["b"].observed_model):
             pair["left_out"] = "same_model"
+        elif any(_model_changed(sent[WARMUP, side, number, case], records[side]) for side in SIDES):
+            pair["left_out"] = "warmup_model_differs"
         elif pair["a"]["cut"] != pair["b"]["cut"]:
             # A cut reply's time ends at the output limit, so it isn't comparable with a finished one.
             pair["left_out"] = "one_reply_cut"
@@ -248,9 +270,14 @@ def _case_result(sent: dict, rounds: int, case: int, *, one_endpoint: bool) -> d
     return {
         "status": "inconclusive" if len(ratios) < MINIMUM_PAIRS else "measured",
         "complete_pairs": len(ratios), "median_ratio": median(ratios), "wins": wins,
-        "same_model_pairs": left_out["same_model"], "one_reply_cut": left_out["one_reply_cut"], "both_replies_cut": both_cut,
+        "same_model_pairs": left_out["same_model"], "warmup_model_differs": left_out["warmup_model_differs"],
+        "one_reply_cut": left_out["one_reply_cut"], "both_replies_cut": both_cut,
         **{side: _side_result(counted[side], measured[side], outcomes[side]) for side in SIDES}, "pairs": pairs,
     }
+
+
+def _model_changed(warmup: RequestRecord, measured: RequestRecord) -> bool:
+    return bool(warmup.observed_model and measured.observed_model) and warmup.observed_model != measured.observed_model
 
 
 def _side_result(counted: list[RequestRecord], measured: list[RequestRecord], outcomes: Counter) -> dict:
@@ -268,15 +295,24 @@ def _reported_median(records: list[RequestRecord], field: str) -> float | None:
     return median([value for record in records if (value := getattr(record, field)) is not None])
 
 
-def _never_loaded(config: RunConfig, target: Target, warmups: list[RequestRecord]) -> str | None:
+def _warmups(records: list[RequestRecord], target: Target) -> list[RequestRecord]:
+    return [record for record in records if record.scenario == WARMUP and record.target == target.name]
+
+
+def _failed_warmup(records: list[RequestRecord], target: Target) -> RequestRecord | None:
+    """The target's last warm-up when none of them loaded its model."""
+    warmups = _warmups(records, target)
     if not warmups or any(map(_loaded, warmups)) or request_outcome(warmups[-1]) == "cancelled":
         return None
-    last = warmups[-1]
+    return warmups[-1]
+
+
+def _never_loaded(records: list[RequestRecord], target: Target) -> str | None:
+    if (last := _failed_warmup(records, target)) is None:
+        return None
     detail = f"HTTP {last.http_status}" if last.http_status else request_outcome(last)
-    if last.server_message and config.retention != "none":
-        detail += f", {last.server_message!r}"
     reason = (f"{target.name} never answered a warm-up request for {target.model!r} (last: {detail}). "
               "Giraffe names the model in each request and leaves loading it to the server.")
-    if remedy := access_remedy(warmups):
+    if remedy := access_remedy(_warmups(records, target)):
         reason += f" {remedy[0].upper()}{remedy[1:]}, then rerun."
     return reason

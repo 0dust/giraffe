@@ -35,11 +35,14 @@ class Server:
         custom = self.reply(model, case, number)
         if "status" in custom:
             return httpx.Response(custom["status"], json={"error": {"message": "model not found"}})
-        if self.loaded != model:
-            self.loaded, self.loads = model, self.loads + 1
+        served = custom.get("served", model)
+        if self.loaded != served:
+            self.loaded, self.loads = served, self.loads + 1
             await asyncio.sleep(LOAD_SECONDS)
         await asyncio.sleep(custom.get("seconds", self.seconds[model]))
-        reported = custom.get("model", model)
+        # The event loop is busy while the reply arrives, so no timer can run before the reply is read.
+        asyncio.get_running_loop().now += custom.get("busy", 0)
+        reported = custom.get("model", served)
         finish = custom.get("finish", "stop")
         if body.get("stream"):
             delta = {"content": "yes", "reasoning_content": "Thinking."}
@@ -78,6 +81,7 @@ def compare(tmp_path, monkeypatch, capsys):
             patch.setattr(httpx, "AsyncClient", lambda **kw: client(transport=httpx.MockTransport(server), **kw))
             code = main(["compare-models", "--config", str(path), *arguments])
         output = capsys.readouterr()
+        server.stderr = output.err
         return code, json.loads(output.out) if "--json" in arguments else output.out, server
     return run
 
@@ -161,7 +165,7 @@ def test_a_model_the_server_cannot_load_is_named_and_not_measured(compare):
         {"status": 404} if model == "beta" else {}))
     report = result["report"]
     assert code == 2 and report["status"] == "inconclusive"
-    assert "second never answered a warm-up request for 'beta' (last: HTTP 404, 'model not found')" in report["reasons"][0]
+    assert "second never answered a warm-up request for 'beta' (last: HTTP 404)" in report["reasons"][0]
     assert "leaves loading it to the server" in report["reasons"][0]
     assert ("beta", "q1") not in server.sent
     assert report["cases"][0]["b"]["outcomes"] == {"warmup_failed": 6}
@@ -169,10 +173,13 @@ def test_a_model_the_server_cannot_load_is_named_and_not_measured(compare):
     assert report["cases"][0]["median_ratio"] is None
 
 
-def test_retention_none_keeps_the_server_message_out(compare):
-    _, result, _ = compare("--rounds", "6", "--json", config={"retention": "none"},
-                           reply=lambda model, case, number: {"status": 404})
+@pytest.mark.parametrize("retention, shown", [("failures", True), ("none", False)])
+def test_the_server_message_reaches_only_the_terminal(compare, retention, shown):
+    _, result, server = compare("--rounds", "6", "--json", config={"retention": retention},
+                                reply=lambda model, case, number: {"status": 404} if model == "beta" else {})
     assert "HTTP 404" in result["report"]["reasons"][0] and "model not found" not in json.dumps(result)
+    assert ("second: Server said: model not found" in server.stderr) is shown
+    assert "first: Server said" not in server.stderr
 
 
 @pytest.mark.parametrize("url", ["http://localhost:9/v1", "http://localhost:9/v1/", "http://LOCALHOST:9",
@@ -207,6 +214,27 @@ def test_only_pairs_answered_by_one_model_are_left_out(compare, rounds, code):
     assert f"Median ratio 1.5 over {rounds - 3} complete pairs" in output
 
 
+@pytest.mark.parametrize("rounds, code", [(8, 2), (9, 0)])
+def test_pairs_whose_warmup_another_model_answered_are_left_out(compare, rounds, code):
+    # Alpha answers three of beta's warm-ups, so beta loads inside the measured request that follows.
+    exit_code, result, _ = compare("--rounds", str(rounds), "--json", reply=lambda model, case, number: (
+        {"served": "alpha"} if model == "beta" and case is None and number < 3 else {}))
+    case = result["report"]["cases"][0]
+    assert exit_code == code and case["warmup_model_differs"] == 3
+    assert [pair["left_out"] for pair in case["pairs"]] == ["warmup_model_differs"] * 3 + [None] * (rounds - 3)
+    assert case["median_ratio"] == pytest.approx(1.5) and case["b"]["median_ms"] == pytest.approx(300)
+    assert any("may include loading the model" in reason for reason in result["report"]["reasons"]) is bool(code)
+
+
+@pytest.mark.parametrize("config, cap", [
+    ({}, 32), ({"max_output_tokens": 4}, 4),
+    ({"request_source": "builtin", "request_pack": None, "test_options": {"correctness": {"max_output_tokens": 4}}}, 4),
+])
+def test_warmups_stay_within_the_output_limit(compare, config, cap):
+    _, _, server = compare("--rounds", "6", "--json", config=config)
+    assert {body["max_tokens"] for body in server.bodies[::2]} == {cap}
+
+
 def test_an_invalid_target_url_is_a_usage_error(compare):
     code, result, server = compare("--json", config={"targets": [
         {"name": "first", "url": "http://localhost:9/v1", "model": "alpha"},
@@ -226,6 +254,7 @@ def test_a_drifting_server_favors_neither_model(compare):
 
 @pytest.mark.parametrize("config, reason", [
     ({"max_requests": 28}, "maximum request budget reached"),
+    ({"max_requests": 30}, "before a request to second: it used its share of max_requests (15 of 30)."),
     ({"max_duration_seconds": 30}, "maximum run duration reached"),
     ({"stop_after_errors": 2}, "error threshold reached"),
 ])
@@ -250,6 +279,16 @@ def test_a_limit_that_interrupts_the_last_pair_is_inconclusive(compare, last_req
     assert report["reasons"] == ["Stopped in round 7 of 7, during a request to second: maximum run duration reached."]
 
 
+def test_a_last_reply_that_finishes_past_the_time_limit_is_inconclusive(compare):
+    code, result, server = compare("--rounds", "7", "--json", config={"max_duration_seconds": 47.01},
+                                   reply=lambda model, case, number: (
+                                       {"busy": .025} if (model, case, number) == ("beta", "q1", 6) else {}))
+    report = result["report"]
+    assert len(server.sent) == 28 and report["cases"][0]["b"]["outcomes"] == {"ok": 7}
+    assert code == 2 and report["reasons"] == [
+        "A limit was passed before the last reply finished: maximum run duration reached."]
+
+
 def test_an_error_limit_reached_by_the_last_reply_leaves_a_complete_schedule(compare):
     code, result, server = compare("--rounds", "7", "--json", config={"stop_after_errors": 1},
                                    reply=lambda model, case, number: (
@@ -270,7 +309,7 @@ def test_the_starting_gpu_memory_limit_blocks_every_request(compare):
 
 @pytest.mark.parametrize("seconds, outcomes, pairs, reason", [
     (60, {"ok": 6, "cancelled": 1}, 6, "Stopped in round 7 of 7, during a request to second"),
-    # The reply arrives before the monitor's next check, 50 ms apart.
+    # The reply arrives before the next memory sample.
     (.001, {"ok": 7}, 7, "A limit was passed before the last reply finished"),
 ])
 def test_passing_the_memory_limit_during_the_last_request_is_inconclusive(
@@ -283,7 +322,8 @@ def test_passing_the_memory_limit_during_the_last_request_is_inconclusive(
         if (model, case, number) != ("beta", "q1", 6):
             return {}
         rss[0] = 20 * 1024**2
-        samplers[0].sample()
+        if seconds == 60:
+            samplers[0].sample()
         return {"seconds": seconds}
 
     code, result, server = compare("--rounds", "7", "--json", config={"max_memory_mb": 15}, reply=reply)

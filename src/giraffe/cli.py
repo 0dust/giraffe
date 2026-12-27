@@ -675,7 +675,8 @@ def _main(argv: list[str] | None = None) -> int:
                     _print_wrapped(paired_plan_lines(plan))
                 return 0
             result = asyncio.run(compare_models(
-                config, args.rounds, on_round=lambda number: _say(f"Round {number} of {args.rounds} finished.")))
+                config, args.rounds, on_round=lambda number: _say(f"Round {number} of {args.rounds} finished."),
+                on_server_message=_target_server_said))
             exit_code = (states.EXIT_CODE_CANCELLED if result["interrupted"]
                          else 0 if result["status"] == "measured" else states.EXIT_CODES["inconclusive"])
             if json_output:
@@ -1587,6 +1588,10 @@ def _server_said(message: str | None) -> None:
     """The server's own error message under the preflight line: stderr only, never warnings, CI files or --json."""
     if message:
         _console().note([f"Server said: {message}"])
+
+
+def _target_server_said(target: str, message: str) -> None:
+    _console().note([f"{target}: Server said: {message}"])
 
 
 def _say(message: str) -> None:

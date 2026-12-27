@@ -253,13 +253,15 @@ Each round sends every question to both models, one request at a time. The model
 that goes first alternates by round and by question.
 
 An unmeasured warm-up request goes to the same model before every measured
-request, with a different short question and at most 32 output tokens. On a server
-that holds one model at a time, the load happens during the warm-up and stays out
-of the measured time. Each switch then costs a full model load, so the run takes
-longer. Giraffe names the model in each request and leaves loading it to the
-server. If a model never answers a warm-up, the result says so with the server's
-response. A server set to unload a model after every reply, such as Ollama with
-`keep_alive: 0`, isn't supported because the measured request would load it again.
+request, with a different short question and at most 32 output tokens, or your
+output limit if that is lower. On a server that holds one model at a time, the load
+happens during the warm-up and stays out of the measured time. Each switch then
+costs a full model load, so the run takes longer. Giraffe names the model in each
+request and leaves loading it to the server. If a model never answers a warm-up, the
+result says so. The server's own message appears only in the terminal, not in the
+JSON result, and `retention: none` hides it. A server set to unload a model after
+every reply, such as Ollama with `keep_alive: 0`, isn't supported because the
+measured request would load it again.
 
 ### Read the comparison
 
@@ -273,7 +275,9 @@ response. A server set to unload a model after every reply, such as Ollama with
   the output limit is also left out, because its time is to the limit. Pairs with
   both replies cut stay in and are counted separately. When both targets use one
   endpoint, a pair is also left out if both replies report the same model, because
-  the server may have ignored the requested name. In the JSON result, `left_out` on
+  the server may have ignored the requested name. A pair is left out too if a
+  warm-up and the measured request after it report different models, because the
+  measured time may include a model load. In the JSON result, `left_out` on
   each pair gives the reason.
 - **Output tokens**, including reasoning, show whether a model was faster because it
   wrote less. Giraffe asks a streaming server to report them. Set
@@ -296,11 +300,12 @@ model for both targets.
 
 Request options, output and time limits, `max_requests`, `max_duration_seconds`,
 `stop_after_errors`, `max_memory_mb` and each target's `starting_gpu_memory` limit
-apply as in `giraffe run`. Passing `max_memory_mb` during any request makes the
-result inconclusive, even if that request finishes. Warm-ups count toward
-`max_requests`. The command ignores `checks`, `samples`, concurrency settings,
-`overlap_models`, `restart_target`, metrics and judging. It prints the result
-without saving a run folder, and it isn't available in the UI.
+apply as in `giraffe run`. Passing `max_memory_mb` or `max_duration_seconds` during
+any request makes the result inconclusive, even if that request finishes. Warm-ups
+count toward `max_requests`, and each model gets half of it. The command ignores
+`checks`, `samples`, concurrency settings, `overlap_models`, `restart_target`,
+metrics and judging. It prints the result without saving a run folder, and it isn't
+available in the UI.
 
 ## Recheck First answer from a saved report
 

@@ -343,6 +343,8 @@ def paired_model_lines(report: dict) -> list[str]:
             lines.append(f"  Faster: A {wins['a']}, B {wins['b']}" + (f", tied {wins['ties']}" if wins["ties"] else ""))
         if count := case["same_model_pairs"]:
             lines.append(f"  {_count(count, 'pair')} left out: the server reported the same model for both requests.")
+        if count := case["warmup_model_differs"]:
+            lines.append(f"  {_count(count, 'pair')} left out: the server reported another model for the warm-up.")
         if count := case["one_reply_cut"]:
             lines.append(f"  {_count(count, 'pair')} left out: only one reply was cut at the output limit.")
         if count := case["both_replies_cut"]:
