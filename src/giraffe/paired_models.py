@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections import Counter
 from collections.abc import Callable, Coroutine
-from itertools import product
+from itertools import count, product
 
 import httpx
 
@@ -13,7 +13,7 @@ from . import states
 from .answer_workload import answer_specs
 from .check_verdicts import access_remedy
 from .client import LLMClient, completion_url
-from .fixtures import builtin_fixtures, custom_fixtures_used, load_custom_fixtures, short_fixtures
+from .fixtures import builtin_fixtures, custom_fixtures_used, load_custom_fixtures
 from .models import RequestRecord, RequestSpec, RunConfig, Target, _check_config
 from .request_outcome import dispatched_count, request_outcome
 from .request_pack import pack_specs
@@ -26,7 +26,9 @@ DEFAULT_ROUNDS = 8
 MAX_ROUNDS = 100
 # Two equally fast models win every one of 6 pairs 3% of the time (2 x 0.5^6), and of 5 pairs 6%.
 MINIMUM_PAIRS = 6
-WARMUP_MAX_TOKENS = 32
+# A warm-up asks for plain text. These options describe the answer to the measured question, and a server can
+# reject them with other messages.
+WARMUP_OPTIONS = dict.fromkeys(("tools", "tool_choice", "parallel_tool_calls", "response_format"))
 MEASURED, WARMUP = "paired", "paired_warmup"
 RATIO = "B time / A time; above 1, A was faster"
 SIDES = ("a", "b")
@@ -160,18 +162,18 @@ async def _send_watched(run: _Run, schedule: Coroutine[None, None, str | None]) 
         await asyncio.gather(monitor, return_exceptions=True)
 
 
-def _warmup(question: RequestSpec, case: RequestSpec) -> RequestSpec:
-    """A short unscored question sent under the limits of the measured one that follows it.
+def _warmup_specs(cases: list[RequestSpec]) -> list[RequestSpec]:
+    """For each question, an unscored request that differs from it only in its messages and answer format.
 
-    Asking for the same stream events keeps the model names in the two replies comparable.
+    Keeping the question's limits and other options means the server accepts one whenever it accepts the other.
+    The messages match no measured question, so a warm-up can't put one in the server's prompt cache.
     """
-    options = dict(question.options)
-    if "stream_options" in case.options:
-        options["stream_options"] = case.options["stream_options"]
-    return case.model_copy(update={
-        "scenario": WARMUP, "messages": question.messages, "input_chars": question.input_chars, "options": options,
-        "max_tokens": min(WARMUP_MAX_TOKENS, case.max_tokens), "scorer": "none", "expected": None,
-        "expected_provided": False, "rubric": None, "tool_expectation": None, "schema_": None, "must_not_contain": None})
+    measured = [message.get("content") for case in cases for message in case.messages]
+    prompt = next(text for number in count(1) if (text := f"Reply with the number {number}.") not in measured)
+    return [case.model_copy(update={
+        "scenario": WARMUP, "messages": [{"role": "user", "content": prompt}], "input_chars": len(prompt),
+        "options": case.options | WARMUP_OPTIONS, "scorer": "none", "expected": None, "expected_provided": False,
+        "rubric": None, "tool_expectation": None, "schema_": None, "must_not_contain": None}) for case in cases]
 
 
 async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple[LLMClient, LLMClient],
@@ -185,8 +187,7 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
             return f"it used its share of max_requests ({run.quotas[target.name]} of {run.config.max_requests})"
         return "the request was not completed"
 
-    question = short_fixtures(run.config)[0]
-    warmups = [_warmup(question, case) for case in cases]
+    warmups = _warmup_specs(cases)
     for number, case in product(range(rounds), range(len(cases))):
         for side in pair_order(number, case):
             target = run.config.targets[side]
@@ -214,7 +215,7 @@ async def _send(run: _Run, cases: list[RequestSpec], rounds: int, clients: tuple
 
 
 def _loaded(warmup: RequestRecord) -> bool:
-    # A reasoning model may spend the whole warm-up cap thinking, which still loads it.
+    # A reasoning model may spend the whole output limit thinking, which still loads it.
     return request_outcome(warmup) in {"ok", "budget_exhausted"}
 
 
@@ -247,7 +248,7 @@ def summarize(config: RunConfig, cases: list[RequestSpec], rounds: int, records:
         "status": "inconclusive" if reasons else "measured", "reasons": reasons, "interrupted": interrupted,
         **_identity(config), "rounds": rounds, "minimum_pairs": MINIMUM_PAIRS, "ratio": RATIO,
         "requests": {"planned": 4 * len(cases) * rounds, "sent": dispatched_count(records)},
-        "cases": results, "warnings": model_identity_warnings(config, records),
+        "cases": results, "warnings": model_identity_warnings(config, records, every_name=True),
     }
 
 

@@ -3,15 +3,18 @@
 import asyncio
 import json
 import time
+from pathlib import Path
 
 import httpx
 import pytest
 
+import giraffe
 from giraffe import resources
 from giraffe.cli import main
 from tests.virtual_clock import run_virtual
 
 LOAD_SECONDS = 5
+QUESTIONS = Path(giraffe.__file__).parent / "data" / "questions"
 
 
 class Server:
@@ -227,12 +230,12 @@ def test_pairs_whose_warmup_another_model_answered_are_left_out(compare, rounds,
 
 
 @pytest.mark.parametrize("config, cap", [
-    ({}, 32), ({"max_output_tokens": 4}, 4),
+    ({}, 128), ({"max_output_tokens": 4}, 4),
     ({"request_source": "builtin", "request_pack": None, "test_options": {"correctness": {"max_output_tokens": 4}}}, 4),
     ({"request_pack": {"version": 1, "cases": [{"fixture_id": "q1", "messages": [{"role": "user", "content": "Question q1"}],
                                                 "scorer": "exact", "expected": "yes", "max_tokens": 4}]}}, 4),
 ])
-def test_warmups_stay_within_the_output_limit(compare, config, cap):
+def test_warmups_keep_the_output_limit_of_the_question(compare, config, cap):
     _, _, server = compare("--rounds", "6", "--json", config=config)
     assert {body["max_tokens"] for body in server.bodies[::2]} == {cap}
 
@@ -251,6 +254,37 @@ def test_every_model_name_in_a_stream_counts(compare, served, left_out, served_f
     code, result, _ = compare("--rounds", "6", "--json", config={"stream": True}, reply=reply)
     assert code == (2 if left_out else 0)
     assert [pair["left_out"] for pair in result["report"]["cases"][0]["pairs"]] == [left_out] * 6
+    # Which event came last must not decide whether an unexpected model is reported.
+    assert repr(served("beta", None)) in result["report"]["warnings"][-1]
+
+
+def test_warmups_keep_the_options_of_the_question_except_its_answer_format(compare):
+    tool = {"type": "function", "function": {"name": "find", "parameters": {"type": "object", "properties": {}}}}
+    options = {"min_tokens": 0, "seed": 7, "tool_choice": "auto", "parallel_tool_calls": False,
+               "response_format": {"type": "json_object"}}
+    # The run's minimum exceeds the question's limit, so a server would reject a warm-up that kept it.
+    code, _, server = compare("--rounds", "6", "--json", config={
+        "request_options": {"min_tokens": 16, "top_k": 5}, "request_pack": {"version": 1, "cases": [{
+            "fixture_id": "q1", "messages": [{"role": "user", "content": "Question q1"}], "scorer": "exact",
+            "expected": "yes", "max_tokens": 4, "options": options, "tools": [tool]}]}})
+    warmup, measured = server.bodies[:2]
+    assert code == 0 and warmup["min_tokens"] == 0 and warmup["top_k"] == 5
+    answer_format = {"tools", "tool_choice", "parallel_tool_calls", "response_format"}
+    assert answer_format <= measured.keys()
+    assert {**warmup, "messages": None} == {
+        key: None if key == "messages" else value for key, value in measured.items() if key not in answer_format}
+
+
+def test_warmups_never_send_a_measured_question(compare):
+    # A server's prompt cache would otherwise hold the question before its first measured request.
+    _, _, server = compare("--rounds", "6", "--json")
+    default = server.bodies[0]["messages"][0]["content"]
+    pack = json.loads((QUESTIONS / "short.json").read_text(encoding="utf-8"))
+    pack["cases"].append({"fixture_id": "same", "messages": [{"role": "user", "content": default}], "scorer": "none"})
+    code, _, server = compare("--rounds", "6", "--json", config={"request_pack": pack})
+    measured = {case["messages"][0]["content"] for case in pack["cases"]}
+    assert code == 0 and {body["messages"][0]["content"] for body in server.bodies[1::2]} == measured
+    assert not measured & {body["messages"][0]["content"] for body in server.bodies[::2]}
 
 
 def test_warmups_wait_as_long_as_the_question_they_precede(compare, tmp_path):

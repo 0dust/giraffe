@@ -255,11 +255,14 @@ def _reasoning_budget(record) -> bool:
     return reasoning_budget(record)
 
 
-def model_identity_warnings(config: RunConfig, records: list[RequestRecord]) -> list[str]:
+def model_identity_warnings(config: RunConfig, records: list[RequestRecord], *, every_name: bool = False) -> list[str]:
+    """Warn about reported models that weren't requested. ``every_name`` includes names that a later stream event
+    replaced, which saved records don't keep."""
     warnings = []
     for target in config.targets:
-        observed = sorted({r.observed_model for r in records
-                           if r.target == target.name and r.observed_model and r.observed_model != target.model})
+        observed = sorted({name for r in records if r.target == target.name
+                           for name in (r._observed_models if every_name else {r.observed_model})
+                           if name and name != target.model})
         if observed:
             warnings.append(f"Target {target.name} requested model {target.model!r}, but responses reported "
                             + ", ".join(repr(name[:256]) for name in observed[:8])

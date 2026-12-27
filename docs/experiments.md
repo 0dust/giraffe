@@ -253,16 +253,17 @@ Each round sends every question to both models, one request at a time. The model
 that goes first alternates by round and by question.
 
 An unmeasured warm-up request goes to the same model before every measured
-request, with a different short question and at most 32 output tokens. It keeps the
-time limit of the question it precedes, and its output limit if that is lower. On a
-server that holds one model at a time, the load happens during the warm-up and stays
-out of the measured time, so the time limit must also cover a model load. Each switch
-costs a full load, so the run takes longer. Giraffe names the model in each request
-and leaves loading it to the server. If a model never answers a warm-up, the result
-says so. The server's own message appears only in the terminal, not in the
-JSON result, and `retention: none` hides it. A server set to unload a model after
-every reply, such as Ollama with `keep_alive: 0`, isn't supported because the
-measured request would load it again.
+request. It asks for a one-word answer that isn't one of the measured questions,
+and keeps the time limit, output limit and options of the question it precedes,
+except tools and `response_format`. On a server that holds one model at a time,
+the load happens during the warm-up and stays out of the measured time, so the
+time limit must also cover a model load. Each switch costs a full load, so the run
+takes longer. Giraffe names the model in each request and leaves loading it to the
+server. If a model never answers a warm-up, the result says so. The server's own
+message appears only in the terminal, not in the JSON result, and
+`retention: none` hides it. A server set to unload a model after every reply, such
+as Ollama with `keep_alive: 0`, isn't supported because the measured request would
+load it again.
 
 ### Read the comparison
 
