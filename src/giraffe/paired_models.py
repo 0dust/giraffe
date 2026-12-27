@@ -8,13 +8,14 @@ from collections.abc import Callable, Coroutine
 from itertools import count, product
 
 import httpx
+from pydantic import field_validator
 
 from . import states
 from .answer_workload import answer_specs
 from .check_verdicts import access_remedy
 from .client import LLMClient, completion_url
 from .fixtures import builtin_fixtures, custom_fixtures_used, load_custom_fixtures
-from .models import RequestRecord, RequestSpec, RunConfig, Target, _check_config
+from .models import CheckOptions, RequestRecord, RequestSpec, RunConfig, Target, _check_config
 from .request_outcome import dispatched_count, request_outcome
 from .request_pack import pack_specs
 from .resources import PhaseSampler
@@ -35,7 +36,19 @@ SIDES = ("a", "b")
 
 
 class ComparisonConfig(RunConfig):
-    """A run configuration whose judge-scored questions stay unscored, so it needs no judge."""
+    """A run configuration checked only for what a comparison uses.
+
+    Judge-scored questions stay unscored, so it needs no judge. Requests go one at a time for the chosen rounds, so
+    the Answer correctness ``samples`` and ``concurrency`` can't conflict with the run limit or a request pack.
+    """
+
+    @field_validator("test_options")
+    @classmethod
+    def drop_ignored_overrides(cls, test_options: dict[str, CheckOptions]) -> dict[str, CheckOptions]:
+        if options := test_options.get("correctness"):
+            used = options.model_dump(exclude_unset=True, exclude={"samples", "concurrency"})
+            return test_options | {"correctness": CheckOptions.model_validate(used)}
+        return test_options
 
     def validate_active_judges(self) -> None:
         pass
@@ -116,7 +129,6 @@ async def compare_models(config: RunConfig, rounds: int,
                     # As in giraffe run, passing the time or memory limit during traffic counts even when the last
                     # reply arrives before the limit can interrupt it, or before the next memory sample.
                     if stopped is None:
-                        run.stop_reason()
                         sampler.sample()
                         apply_samples()
                         if passed := _limits_passed(run):
@@ -134,8 +146,13 @@ async def compare_models(config: RunConfig, rounds: int,
 
 
 def _limits_passed(run: _Run) -> list[str]:
-    """The time and memory limits passed. ``run.reason`` keeps only the first cause, which may be another one."""
-    passed = [states.STOP_MAX_DURATION] if "max_duration_seconds" in run.limits_reached else []
+    """The time and memory limits passed. ``run.reason`` keeps only the first cause, which may be another one.
+
+    Time counts up to the last reply, not the clock now, which includes writing progress to the terminal.
+    """
+    limit = run.config.max_duration_seconds
+    late = limit is not None and run.records[-1].completed_ms >= limit * 1000
+    passed = [states.STOP_MAX_DURATION] if late else []
     if run.memory_limit_reached:
         memory = run.memory_limit_reason.params
         passed.append(f"memory limit reached: RAM grew by {memory['growth_mib']:,} MiB, "

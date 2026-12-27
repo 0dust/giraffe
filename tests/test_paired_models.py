@@ -9,7 +9,7 @@ import httpx
 import pytest
 
 import giraffe
-from giraffe import resources
+from giraffe import cli, resources
 from giraffe.cli import main
 from tests.virtual_clock import run_virtual
 
@@ -359,6 +359,46 @@ def test_a_last_reply_that_finishes_past_the_time_limit_is_inconclusive(compare)
     assert len(server.sent) == 28 and report["cases"][0]["b"]["outcomes"] == {"ok": 7}
     assert code == 2 and report["reasons"] == [
         "A limit was passed before the last reply finished: maximum run duration reached."]
+
+
+@pytest.mark.parametrize("memory_mib, reasons", [(0, []), (20, [
+    "A limit was passed before the last reply finished: memory limit reached: RAM grew by 20 MiB, over the 15 MiB limit."])])
+def test_writing_progress_past_the_time_limit_does_not_change_the_result(compare, monkeypatch, memory_mib, reasons):
+    # The last reply finishes at 47 seconds, and the terminal then takes 25 ms to accept the progress line.
+    say, rss = cli._say, [0]
+    monkeypatch.setattr(resources, "current_rss_bytes", lambda: rss[0])
+    monkeypatch.setattr(resources.PhaseSampler, "_poll", lambda self: None)
+
+    def slow(message):
+        if message == "Round 7 of 7 finished.":
+            asyncio.get_running_loop().now += .025
+            rss[0] = memory_mib * 1024**2
+        say(message)
+
+    monkeypatch.setattr(cli, "_say", slow)
+    code, result, server = compare("--rounds", "7", "--json", config={"max_duration_seconds": 47.01, "max_memory_mb": 15})
+    assert "Round 7 of 7 finished." in server.stderr and len(server.sent) == 28
+    assert result["report"]["reasons"] == reasons and code == (2 if reasons else 0)
+
+
+@pytest.mark.parametrize("source", ["builtin", "request_pack"])
+@pytest.mark.parametrize("field, value", [("concurrency", 2), ("samples", 3)])
+def test_ignored_answer_correctness_settings_do_not_block_the_comparison(compare, source, field, value):
+    config = {"concurrency": 1, "test_options": {"correctness": {field: value}}, "request_source": source}
+    if source == "builtin":
+        config["request_pack"] = None
+    code, output, _ = compare("--preview", "--json", config=config)
+    plain = compare("--preview", "--json", config={key: config[key] for key in config if key != "test_options"})[1]
+    assert code == 0 and output["request_plan"] == plain["request_plan"]
+
+
+@pytest.mark.parametrize("options, message", [
+    ({"concurrency": 0}, "greater than or equal to 1"),
+    # The comparison uses output limits, and a request pack would not apply this one.
+    ({"max_output_tokens": 9}, "does not support request-setting overrides: test_options.correctness.max_output_tokens")])
+def test_invalid_or_unsupported_answer_correctness_settings_are_still_rejected(compare, options, message):
+    code, result, server = compare("--preview", "--json", config={"test_options": {"correctness": options}})
+    assert code == 4 and message in json.dumps(result) and not server.sent
 
 
 def test_an_error_limit_reached_by_the_last_reply_leaves_a_complete_schedule(compare):
