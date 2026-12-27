@@ -598,8 +598,9 @@ change the prompt or the reply, so it counts as a different request.
 
 | Result | Meaning |
 |---|---|
-| Identical | Every reply in both runs has the same tokens. |
-| First difference at token N | The first N − 1 tokens match. N counts from 1. When one reply is the start of the other, N is the first extra token. |
+| Identical | Every reply in both runs has the same token IDs. |
+| Same token bytes | The tokens spell the same bytes one by one, but Giraffe found no IDs to prove that they are the same tokens. |
+| First difference at token N | The first N − 1 tokens match. N counts from 1. When one reply is the start of the other, N is the first extra token. Without IDs it reads "First different bytes at token N". |
 | Different · position not saved | The tokens differ, but a run did not keep them. |
 | Same tokens, different ending | The tokens match, but the finish reasons do not. |
 | Unknown | The evidence cannot settle it. The reason follows, and names the run it applies to. |
@@ -611,11 +612,11 @@ result, but as "position not saved".
 
 Matching text is not proof of matching tokens, because different tokens can spell
 the same text. Without token IDs or exact token bytes covering the whole reply,
-the result is unknown. When a server returns only token bytes, tokens match when
-their bytes match. Different tokens can have the same bytes, so ask for token IDs
-where the server offers them. When it returns IDs in a list of their own, that list
-has to fit the rest of the token data, or the result is unknown. IDs from only one
-run cannot be compared with bytes from the other.
+the result is unknown. When a server returns only token bytes, Giraffe compares
+those. Different tokens can have the same bytes, so the result then says that it
+rests on bytes and never says "Identical". Ask for token IDs where the server offers
+them. Every list of IDs in a reply has to fit the rest of the token data, or the
+result is unknown. IDs from only one run cannot be compared with bytes from the other.
 
 The number of tokens listed has to equal the server's own token count, because one
 missing token makes every later position wrong. The one exception is the final stop

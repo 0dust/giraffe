@@ -5,8 +5,8 @@ When a result is definite:
 1. Every reply in both runs is a plain answer with complete evidence. A reply with separate reasoning or a tool call
    is unknown, because servers do not show which tokens they leave out around those. The list has to be as long as
    the server's own token count, and it has to be the whole answer:
-   - IDs may come with the log probabilities or in a list of their own. A list of its own has to give every listed
-     token one ID, and IDs given twice have to agree.
+   - IDs may come with the log probabilities or in lists of their own. Each such list has to give every listed
+     token one ID, and all IDs given for a token have to agree.
    - Tokens with bytes, with or without IDs: the listed text equals the answer. Only spaces around it and one
      last token, which may be the stop token, can be extra. One counted token may be missing from the list when
      the text matches exactly and the request sets no stop option. Then only the model's own stop token can have
@@ -21,7 +21,9 @@ When a result is definite:
    be the stop token when the answer is complete without it or the request sets a stop option. Then the reply has
    two readings: with that token and without it. The runs are different only when no reading of one matches a
    reading of the other.
-4. The runs are identical only when their listed tokens, text, token counts and finish reasons all match.
+4. The runs are identical only when their listed tokens, text, token counts and finish reasons all match, and the
+   tokens have IDs. Different tokens can have the same bytes, so without IDs the result is "same bytes", and a
+   position is the first token whose bytes differ.
    When only the finish reasons differ, the result is "same tokens, different ending".
 
 Everything else is unknown.
@@ -31,7 +33,6 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 import hashlib
-from itertools import repeat
 import json
 import re
 from typing import Any
@@ -40,13 +41,13 @@ from . import states
 from .conditions import condition_for
 from .models import AnswerTokens, RequestRecord, RequestSpec, tokens_sha256
 
-IDENTICAL, DIFFERENT, UNKNOWN = "identical", "different", "unknown"
+IDENTICAL, SAME_BYTES, DIFFERENT, UNKNOWN = "identical", "same_bytes", "different", "unknown"
 SIDES = ("baseline", "current")
 # These checks ask the same prompts in every run. Load and multi-user tests vary what runs together.
 CHECKS = frozenset({"correctness", "json", "context"})
 # Options that only ask the server to report more leave the generated tokens unchanged.
 _EVIDENCE_OPTIONS = frozenset({"logprobs", "top_logprobs", "stream_options", "return_token_ids",
-                               "return_tokens_as_token_ids", "return_output_ids_in_sglext"})
+                               "return_tokens_as_token_ids", "return_output_ids_in_sglext", "return_meta_info"})
 # Numbers that no prompt can show. The browser sends a saved 0.0 as 0 when it runs a configuration again.
 _SAMPLING_NUMBERS = frozenset({"temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"})
 _REPLACEMENT_CHARACTER = "\ufffd".encode()
@@ -79,6 +80,10 @@ REASONS: dict[str, tuple[str, str | None]] = {
     "text_differs": ("The reported tokens match but the reply text differs", None),
     "token_counts_differ": ("The reported tokens match but the server's token counts differ", None),
 }
+COMPARED_BY_BYTES = (
+    "Giraffe found no token IDs in some replies and compared the bytes of their tokens. Different tokens can have the "
+    "same bytes. To get token IDs, set request_options.return_token_ids to true on vLLM, or "
+    "request_options.return_output_ids_in_sglext to true on SGLang.")
 SEQUENCE_NOT_SAVED = "sequence_not_saved"
 FINISH_REASON_DIFFERS = "finish_reason_differs"
 
@@ -88,24 +93,31 @@ def compares_tokens(request: RequestSpec | RequestRecord) -> bool:
             and not CHECKS.isdisjoint(request.check_ids))
 
 
-def separate_ids(data: dict[str, Any]) -> list[Any] | None:
-    """The token IDs that one response event gives outside its log probabilities, or None when it gives none."""
+def separate_ids(data: dict[str, Any]) -> dict[str, list[Any]]:
+    """The token IDs that one response event gives outside its log probabilities, by the field that holds them.
+
+    Servers can add fields that are not read here. Then the tokens are compared by their bytes, and the result says so.
+    """
     choices, extension = data.get("choices"), data.get("sglext")
     choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
-    # vLLM, then SGLang. SGLang's extension holds one list for each choice, and a request asks for one choice.
-    groups = [choice.get("token_ids"), choice.get("response_token_ids")]
+    found = {name: choice.get(name) for name in ("token_ids", "response_token_ids")}  # vLLM, then SGLang.
     if isinstance(extension, dict):
-        output_ids = extension.get("output_ids")
-        groups += output_ids if isinstance(output_ids, list) else [output_ids]
-    found = [group if isinstance(group, list) else [group] for group in groups if group is not None]
-    return [token_id for group in found for token_id in group] if found else None
+        # One list for each choice, and a request asks for one choice.
+        lists = extension.get("output_ids")
+        found["sglext"] = lists[0] if isinstance(lists, list) and len(lists) == 1 else lists
+    if isinstance(meta := choice.get("meta_info"), dict):
+        # SGLang's (log probability, token ID, text) for each token.
+        triples = meta.get("output_token_logprobs")
+        found["meta_info"] = ([triple[1] if isinstance(triple, list) and len(triple) == 3 else triple for triple in triples]
+                              if isinstance(triples, list) else triples)
+    return {name: ids if isinstance(ids, list) else [ids] for name, ids in found.items() if ids is not None}
 
 
-def _entry(value: Any, separate_id: Any = None) -> tuple[int | None, bytes | None]:
+def _entry(value: Any, *separate: Any) -> tuple[int | None, bytes | None]:
     if not isinstance(value, dict):
         return None, None
     # llama.cpp and mlx-lm call it "id". Other servers call it "token_id".
-    ids = [item for item in (value.get("id"), value.get("token_id"), separate_id) if item is not None]
+    ids = [item for item in (value.get("id"), value.get("token_id"), *separate) if item is not None]
     # vLLM's return_tokens_as_token_ids writes the ID in place of the token's text.
     if isinstance(token := value.get("token"), str) and (named := re.fullmatch("token_id:([0-9]{1,19})", token)):
         ids.append(int(named[1]))
@@ -126,11 +138,11 @@ def _spells(pieces: list[bytes], answer: bytes) -> bool:
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],
-                  *, returned_ids: list[Any] | None = None, unread_content: bool = False, usage_consistent: bool = True,
+                  *, returned_ids: dict[str, list[Any]] | None = None, unread_content: bool = False, usage_consistent: bool = True,
                   earlier_reasoning_tokens: int | None = None) -> AnswerTokens:
     """Keep what the server reported about this reply's tokens, or why that cannot be compared.
 
-    ``returned_ids`` are the IDs that the server gave outside the log probabilities, in ``reported``.
+    ``reported`` is the log probability list, and ``returned_ids`` are the IDs given outside it, by field.
     The record holds the final usage event only. ``usage_consistent`` says whether earlier events agree with it,
     and ``earlier_reasoning_tokens`` is a count that the final event may leave out. ``unread_content`` says the
     reply also held content that the record does not keep.
@@ -153,8 +165,9 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         return unusable("request_failed")
     if record.reasoning or record.reasoning_tokens or earlier_reasoning_tokens or record.tool_calls:
         return unusable("reasoning_or_tool_call")
-    if not reported and returned_ids:
-        reported = [{} for _ in returned_ids]
+    separate = list((returned_ids or {}).values())
+    if not reported:
+        reported = [{} for _ in max(separate, key=len, default=[])]
     if not reported:
         return unusable("logprobs_not_returned" if payload.get("logprobs") is True else "logprobs_not_requested")
     if record.completion_tokens is None:
@@ -162,9 +175,9 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     if unread_content or not usage_consistent or record.finish_reason not in {"stop", "length"}:
         return unusable("token_data_incomplete")
 
-    if returned_ids is not None and len(returned_ids) != len(reported):
+    if any(len(ids) != len(reported) for ids in separate):
         return unusable("token_data_incomplete")
-    entries = [_entry(*pair) for pair in zip(reported, repeat(None) if returned_ids is None else returned_ids)]
+    entries = [_entry(*parts) for parts in zip(reported, *separate)]
     pieces = [raw for _, raw in entries]
     # An ID or bytes given for only some tokens would hide a difference if it were ignored.
     has_id, has_bytes = ({entry[part] is not None for entry in entries} for part in (0, 1))
@@ -218,7 +231,8 @@ def _first_difference(old: list[str], new: list[str]) -> int:
 
 def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
     def result(status: str, reason: str | None = None, sides: Iterable[str] = (), position: int | None = None):
-        return {"status": status, "reason": reason, "sides": list(sides), "first_difference": position}
+        return {"status": status, "reason": reason, "sides": list(sides), "first_difference": position,
+                "compared_by": None if status == UNKNOWN else "bytes" if by_bytes else "ids"}
 
     for reason in REASONS:
         if sides := [side for side in SIDES if any(reply.answer_tokens.reason == reason for reply in replies[side])]:
@@ -233,6 +247,7 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
         return result(UNKNOWN, "replies_vary", sides)
     # The replies in a run agree on all of that, so any one of them stands for the run.
     old, new = (replies[side][0] for side in SIDES)
+    by_bytes = old.answer_tokens.identity == "bytes"
     if old.answer_tokens.sha256 != new.answer_tokens.sha256:
         readings = ({reply.answer_tokens.sha256, reply.answer_tokens.sha256_without_stop} for reply in (old, new))
         if set.intersection(*readings):
@@ -248,7 +263,7 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
         return result(UNKNOWN, "token_counts_differ")
     if old.finish_reason != new.finish_reason:
         return result(DIFFERENT, FINISH_REASON_DIFFERS)
-    return result(IDENTICAL)
+    return result(SAME_BYTES if by_bytes else IDENTICAL)
 
 
 def _scope(record: RequestRecord) -> str:
@@ -283,7 +298,7 @@ def compare_tokens(current: list[RequestRecord], baseline: list[RequestRecord]) 
                      **{side: {"request_id": replies[side][0].id, "replies": len(replies[side]),
                                "length": replies[side][0].answer_tokens.count,
                                "finish_reason": replies[side][0].finish_reason} for side in SIDES}})
-    order = (DIFFERENT, UNKNOWN, IDENTICAL)
+    order = (DIFFERENT, UNKNOWN, SAME_BYTES, IDENTICAL)
     rows.sort(key=lambda row: (order.index(row["status"]), row["prompt"], row["scenario"], row["scope"]))
     counts = {status: sum(row["status"] == status for row in rows) for status in order}
     return {"status": next((status for status in order if counts[status]), UNKNOWN), "counts": counts, "rows": rows,
@@ -303,10 +318,13 @@ def _result_text(row: dict[str, Any]) -> str:
     lengths = f"{old['length']:,} → {_count(new['length'], 'token')}" if None not in (old["length"], new["length"]) else ""
     if row["status"] == IDENTICAL:
         return f"Identical · {_count(new['length'], 'token')}"
+    if row["status"] == SAME_BYTES:
+        return f"Same token bytes · {_count(new['length'], 'token')}"
     if row["reason"] == FINISH_REASON_DIFFERS:
-        return f"Same tokens, different ending · {old['finish_reason'] or 'unknown'} → {new['finish_reason'] or 'unknown'}"
+        return f"Same {'token bytes' if row['compared_by'] == 'bytes' else 'tokens'}, different ending · {old['finish_reason'] or 'unknown'} → {new['finish_reason'] or 'unknown'}"
     if row["status"] == DIFFERENT:
-        position = (f"First difference at token {row['first_difference']:,}" if row["first_difference"] is not None
+        first = "First different bytes" if row["compared_by"] == "bytes" else "First difference"
+        position = (f"{first} at token {row['first_difference']:,}" if row["first_difference"] is not None
                     else "Different · position not saved")
         return f"{position} · {lengths}"
     reason = REASONS[row["reason"]][0]
@@ -321,6 +339,8 @@ def describe_token_comparison(comparison: dict[str, Any]) -> dict[str, Any]:
         sides = [side for side in SIDES if side in unsaved]
         notes.append(f"The first different token is unavailable because {_runs(sides)} did not keep every reply. "
                      f"Rerun {'them' if len(sides) == 2 else 'it'} keeping response text for all requests (--retention all).")
+    if any(row["compared_by"] == "bytes" for row in rows):
+        notes.append(COMPARED_BY_BYTES)
     if any(row["status"] == DIFFERENT and 1 in (row[side]["replies"] for side in SIDES) for row in rows):
         notes.append("Some prompts that differ were sent once in a run, so normal variation between replies was not measured. "
                      "Requests sent at the same time can change tokens even at temperature 0.")
@@ -334,7 +354,9 @@ def describe_token_comparison(comparison: dict[str, Any]) -> dict[str, Any]:
         notes.append(f"Token data was not recorded in {_runs(sides)}. Rerun {'them' if len(sides) == 2 else 'it'} "
                      "with this Giraffe version.")
     return {**comparison, "title": "Token comparison at temperature 0",
-            "headline": f"{counts[DIFFERENT]:,} different, {counts[UNKNOWN]:,} unknown, {counts[IDENTICAL]:,} identical"
+            "headline": f"{counts[DIFFERENT]:,} different, {counts[UNKNOWN]:,} unknown, "
+                        + (f"{counts[SAME_BYTES]:,} with the same bytes, " if counts[SAME_BYTES] else "")
+                        + f"{counts[IDENTICAL]:,} identical"
                         if rows else "No prompts could be compared",
             "rows": [{**row, "result": _result_text(row),
                       "replies": f"{row['baseline']['replies']:,} → {row['current']['replies']:,}"}

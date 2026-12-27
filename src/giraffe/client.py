@@ -1066,7 +1066,7 @@ class LLMClient:
         conversation = spec.workload.get("selection") == "conversation"
         logprob_collector = LogprobCollector(spec.workload["top_logprobs"], self.logprob_budget) if spec.workload.get("logprobs") and stream else None
         reported_tokens: list[Any] | None = [] if compares_tokens(spec) else None
-        returned_ids: list[Any] | None = None
+        returned_ids: dict[str, list[Any]] = {}
         unread_content = False
         assistant_content_present = False
         assistant_extras: dict[str, list[str]] = {}
@@ -1216,7 +1216,7 @@ class LLMClient:
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
-            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content, returned_ids
+            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1311,9 +1311,9 @@ class LLMClient:
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):
                 raise _ProtocolError(rc.INVALID_CHOICES, "response is missing completion choices")
-            if reported_tokens is not None and (event_ids := separate_ids(data)) is not None:
-                returned_ids = [] if returned_ids is None else returned_ids
-                returned_ids.extend(event_ids)
+            if reported_tokens is not None:
+                for field, event_ids in separate_ids(data).items():
+                    returned_ids.setdefault(field, []).extend(event_ids)
             if not choices:
                 return
             if len(choices) != 1 or not isinstance(choices[0], dict):
