@@ -334,24 +334,30 @@ def test_an_internal_error_does_not_save_the_image(tmp_path, monkeypatch, failin
     assert answers == (["apple data:image/png;base64,[image data omitted]"] if failing == "scoring" else [])
 
 
-def count_searches(monkeypatch):
-    """The images read from start to end, which is what makes a lookup slow."""
-    searches = []
+def count_searched(monkeypatch):
+    """How many characters of the image data each search reads, which is what makes a lookup slow."""
+    searched = []
 
-    class CountedImage(str):
-        def __contains__(self, text):
-            searches.append(text)
-            return super().__contains__(text)
+    class CountedData(str):
+        def find(self, text, start=0):
+            at = super().find(text, start)
+            searched.append((at if at >= 0 else len(self)) - start)
+            return at
 
     prepare = ImageData.__init__
-    monkeypatch.setattr(ImageData, "__init__", lambda self, images: prepare(self, [CountedImage(i) for i in images]))
-    return searches
+
+    def prepare_counted(self, images):
+        prepare(self, images)
+        self._data = CountedData(self._data)
+
+    monkeypatch.setattr(ImageData, "__init__", prepare_counted)
+    return searched
 
 
 @pytest.mark.realtime(reason="sends real loopback requests")
 def test_ordinary_responses_are_cleaned_without_reading_the_images(tmp_path, monkeypatch):
     # Cleaning runs beside timed requests. Records also hold ids and hashes, which look like base64.
-    searches, cleaned = count_searches(monkeypatch), []
+    searched, cleaned = count_searched(monkeypatch), []
     remove = request_engine.remove_quoted_images
     monkeypatch.setattr(request_engine, "remove_quoted_images", lambda record, images: (
         cleaned.append(record), remove(record, images)))
@@ -361,7 +367,7 @@ def test_ordinary_responses_are_cleaned_without_reading_the_images(tmp_path, mon
         main(["run", "--config", write_config(tmp_path, url, "pack", messages), "--output", str(tmp_path / "run")])
     assert any(record.request_hash and len(record.id) == 32 for record in cleaned)
     # The bitmap may be wrong about a rare hash. Without it, every hash of every record is searched in every image.
-    assert len(searches) < len(cleaned) * len(images)
+    assert sum(searched) < len(cleaned) * sum(len(data_url(data)) for data in images)
 
 
 @pytest.mark.parametrize("source,slow", [("pack", "image_data"), ("fixtures", "image_data"),
@@ -388,23 +394,42 @@ def test_preparing_questions_is_not_part_of_the_measured_run(tmp_path, monkeypat
 
 
 def test_a_lookup_reads_the_images_only_for_likely_matches(monkeypatch):
-    searches = count_searches(monkeypatch)
+    searched = count_searched(monkeypatch)
     images = image_data([user(*(image(data_url(hashlib.sha512(bytes([seed])).digest() * 40)) for seed in range(100)))])
     paths = "\n".join(f"/usr/local/share/applications/fruit/catalogue{n}/{hashlib.sha256(bytes([n])).hexdigest()}"
                       for n in range(150))
     assert without_quoted_images(paths, images) == paths
-    assert len(searches) < 0.1 * 300 * 100  # 300 texts, 100 images
+    size = len(images._data)
+    assert sum(searched) < 0.1 * 300 * size  # 300 texts
+    without_quoted_images(base64.b64encode(hashlib.sha512(bytes([99])).digest()).decode(), images)
+    assert max(searched) > 0.9 * size  # A quote from the last image is counted.
+
+
+@pytest.mark.parametrize("width", [20, 64, 76])
+def test_a_wrapped_quote_is_found_in_one_pass_over_the_images(monkeypatch, width):
+    # Cleaning blocks other requests. A search from the start for each line would take seconds with many images.
+    searched = count_searched(monkeypatch)
+    pick = random.Random(367)
+    images = [b"\x89PNG\r\n\x1a\n" + pick.randbytes(15_000) for _ in range(30)]
+    known = image_data([user(*(image(data_url(data)) for data in images))])
+    data = base64.b64encode(images[20]).decode()
+    lines = [data[at:at + width] for at in range(0, len(data), width)]
+    cleaned = without_quoted_images("Got " + "\n".join(lines), known)
+    assert cleaned.split("\n")[:-1] == ["Got [image data omitted]"] + ["[image data omitted]"] * (len(lines) - 2)
+    assert sum(searched) < 3 * len(known._data)
 
 
 def test_every_part_of_an_image_is_found():
     data = base64.b64encode(hashlib.sha512(b"fruit").digest() * 3).decode()
     images = image_data([user(image("data:image/png;base64," + data), image())])
     for length in range(1, 41):
-        assert all(images.parts_in(data[at:at + length]) == [(0, length)] for at in range(len(data) - length + 1)), length
-    assert images.parts_in("a" * 20) == images.parts_in("fruit") == images.parts_in("xy" * 300) == []
+        parts = [data[at:at + length] for at in range(len(data) - length + 1)]
+        assert all(part in images for part in parts), length
+        assert length < 20 or all(images.quotes_in(part) == [(0, length)] for part in parts), length
+    assert images.quotes_in("a" * 20) == images.quotes_in("fruit") == images.quotes_in("xy" * 300) == []
 
 
-def test_exactly_the_characters_of_20_character_quotes_are_found():
+def test_no_20_characters_of_an_image_are_left_and_nothing_else_is_removed():
     pick = random.Random(367)
     for alphabet in ("AB", "ABCD", "abcdefghijklmnopqrstuvwxyz") * 100:
         def letters(low, high):
@@ -416,9 +441,28 @@ def test_exactly_the_characters_of_20_character_quotes_are_found():
             source = pick.choice(sent)
             start = pick.randrange(len(source))
             answer += source[start:start + pick.randint(5, 80)] + letters(0, 30)
-        quoted = {at + offset for at in range(len(answer) - 19) for offset in range(20)
-                  if any(answer[at:at + 20] in data for data in sent)}
-        assert {at for start, end in ImageData(sent).parts_in(answer) for at in range(start, end)} == quoted
+        quotes = [at for at in range(len(answer) - 19) if any(answer[at:at + 20] in data for data in sent)]
+        removed = {at for start, end in ImageData(sent).quotes_in(answer) for at in range(start, end)}
+        assert all(removed & set(range(at, at + 20)) for at in quotes)
+        assert removed <= {at + offset for at in quotes for offset in range(20)}
+
+
+def test_a_quoted_line_is_removed_whole_when_its_characters_repeat():
+    # The first place that holds the start of the line does not hold the rest of it.
+    line = "white/" * 6 + "black/edge/of/a/chart"
+    images = ImageData(["white/" * 30 + "+" * 9 + line + "+" * 9])
+    assert images.quotes_in(line) == [(0, len(line))]
+
+
+def test_padding_counts_as_image_data():
+    pixel = b"P6\n1 1\n255\n\xff\0\0"  # A complete image of 20 characters, one of them padding.
+    assert len(base64.b64encode(pixel)) == 20 and base64.b64encode(pixel).endswith(b"=")
+    images = image_data([user(image(data_url(pixel)), image(data_url(IMAGE + b"Z" * 40 + b"last pixels..")))])
+    assert without_quoted_images(f"see {base64.b64encode(pixel).decode()} end", images) == "see [image data omitted] end"
+    lines = base64.encodebytes(IMAGE + b"Z" * 40 + b"last pixels..").decode().split()
+    lines[-1] = "".join(lines)[-20:]
+    assert lines[-1].endswith("=")
+    assert without_quoted_images("\n".join(lines), images) == "\n".join(["[image data omitted]"] * len(lines))
 
 
 @pytest.mark.parametrize("quoted,left", [

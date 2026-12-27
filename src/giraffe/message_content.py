@@ -23,9 +23,10 @@ IMAGE_DATA_OMITTED = "[image data omitted]"
 _ESCAPED_PLUS = re.compile(r"(?:\\{1,8}u00|%)2[bB]")
 _ESCAPED_SLASH = re.compile(r"\\{1,8}/|(?:\\{1,8}u00|%)2[fF]")
 _BASE64 = rf"(?:[A-Za-z0-9+/]|{_ESCAPED_PLUS.pattern}|{_ESCAPED_SLASH.pattern})"
-# Text to look up in the image data: anything after a data URL prefix, or 20 characters, which cannot match by chance.
+_QUOTE_CHARS = 20  # Too many to match by chance. "=" at the end of the data counts.
+# Text to look up in the image data: anything after a data URL prefix, or enough characters for a quote.
 # Any other escape, such as a line break, is matched whole so that its letters are not read as image data.
-_QUOTED_DATA = re.compile(rf"(?P<data>(?:(?<=;base64,){_BASE64}+|{_BASE64}{{20,}})={{0,2}})"
+_QUOTED_DATA = re.compile(rf"(?P<data>(?:(?P<url>(?<=;base64,){_BASE64}+)|{_BASE64}{{{_QUOTE_CHARS - 2},}})={{0,2}})"
                           r"|\\{1,8}(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[a-z])|%[0-9a-fA-F]{2}")
 
 
@@ -129,59 +130,70 @@ class ImageData:
     most as much memory as the images."""
 
     def __init__(self, images: list[str]):
-        self._images = images
-        pieces = sum(len(image) // 8 for image in images)
+        self._data = "\n".join(images)  # No text that is looked up holds a line break.
+        self._next = 0  # Where the last quote ended. The rest of an image often follows, such as its next line.
+        pieces = len(self._data) // 8
         self._mask = (1 << (32 * pieces).bit_length()) - 1  # 32 to 64 bits for each piece, of which 4 are set.
         self._bitmap = bytearray((self._mask >> 3) + 1)
-        for image in images:
-            for start in range(0, len(image) - 7, 8):
-                for bit in self._bits(image[start:start + 8]):
-                    self._bitmap[bit >> 3] |= 1 << (bit & 7)
+        for start in range(0, len(self._data) - 7, 8):
+            for bit in self._bits(self._data[start:start + 8]):
+                self._bitmap[bit >> 3] |= 1 << (bit & 7)
 
     def __bool__(self) -> bool:
-        return bool(self._images)
+        return bool(self._data)
+
+    def __contains__(self, text: str) -> bool:
+        return self._find(text) >= 0
 
     def _bits(self, piece: str) -> tuple[int, int, int, int]:
         value = hash(piece)
         return value & self._mask, value >> 12 & self._mask, value >> 24 & self._mask, value >> 36 & self._mask
 
-    def parts_in(self, text: str) -> list[tuple[int, int]]:
-        """Where 20 or more characters in a row come from an image. Shorter text must match whole."""
-        if len(text) < 20:
-            return [(0, len(text))] if any(text in image for image in self._images) else []
-        bitmap, mask = self._bitmap, self._mask
-        found: dict[str, list[tuple[str, int]]] = {}  # A repetitive answer asks for the same characters again and again.
+    def _find(self, text: str) -> int:
+        at = self._data.find(text, self._next)
+        return at if at >= 0 else self._data.find(text)
 
-        def find(part: str, images: Iterable[str]) -> list[tuple[str, int]]:
-            if part not in found:
-                found[part] = [(image, at) for image in images if (at := image.find(part)) >= 0]
-            return found[part]
-
-        parts: list[tuple[int, int]] = []
-        end = 0
+    def quotes_in(self, text: str) -> list[tuple[int, int]]:
+        """The parts of the text to remove, so that no 20 characters in a row from an image are left."""
+        bitmap, mask, data = self._bitmap, self._mask, self._data
+        quotes: list[tuple[int, int]] = []
+        ruled_out = set()  # A repetitive answer asks for the same characters again and again.
+        end = following = 0
         # Any 20 characters of an image hold one of its pieces whole, at most 7 characters from their start.
-        for start in range(len(text) - 12):
-            if start < end - 19:
-                continue
-            piece = text[start:start + 8]
+        while following <= len(text) - 13:
+            piece_start, following = following, following + 1
+            piece = text[piece_start:piece_start + 8]
             bit = hash(piece) & mask  # The first of its bits is enough to rule out most text.
             if not (bitmap[bit >> 3] >> (bit & 7) & 1 and all(bitmap[bit >> 3] >> (bit & 7) & 1 for bit in self._bits(piece))):
                 continue
-            images = [image for image, _ in find(text[start:start + 13], self._images)]
-            for first in range(max(0, start - 7), min(start, len(text) - 20) + 1):
-                if images and first + 20 > end and (places := find(text[first:first + 20], images)):
-                    begin = parts.pop()[0] if parts and first <= end else first
-                    end = first + max(_shared_length(text, first, image, at) for image, at in places)
-                    parts.append((begin, end))
-        return parts
+            around = text[max(end, piece_start - 7):piece_start + _QUOTE_CHARS]
+            if around in ruled_out or text[piece_start:piece_start + 13] not in self:
+                ruled_out.add(around)
+                continue
+            for start in range(min(piece_start, len(text) - _QUOTE_CHARS), max(end, piece_start - 7) - 1, -1):
+                if (at := self._find(text[start:start + _QUOTE_CHARS])) >= 0:
+                    size = _shared_length(text, start, data, at)
+                    while start > end and at and text[start - 1] == data[at - 1]:
+                        start, at, size = start - 1, at - 1, size + 1
+                    # The same characters can be in several places. Prefer one that holds all the text that is left.
+                    if size < len(text) - end and (whole := self._find(text[end:])) >= 0:
+                        start, at, size = end, whole, len(text) - end
+                    self._next = at + size
+                    begin = quotes.pop()[0] if quotes and start == end else start
+                    end = following = start + size
+                    quotes.append((begin, end))
+                    break
+            else:
+                ruled_out.add(around)
+        return quotes
 
 
-def _shared_length(text: str, start: int, image: str, at: int) -> int:
+def _shared_length(text: str, start: int, data: str, at: int) -> int:
     """How many characters are the same in both from these positions on."""
-    size, step, limit = 0, 32, min(len(text) - start, len(image) - at)
+    size, step, limit = 0, 32, min(len(text) - start, len(data) - at)
     while size < limit:
         step = min(step, limit - size)
-        if text[start + size:start + size + step] == image[at + size:at + size + step]:
+        if text[start + size:start + size + step] == data[at + size:at + size + step]:
             size, step = size + step, step * 2
         else:
             limit, step = size + step - 1, max(1, step // 2)
@@ -212,15 +224,15 @@ def without_quoted_images(value: Any, images: ImageData | None) -> Any:
     def replace(match: re.Match[str]) -> str:
         if match["data"] is None:
             return match[0]
-        quoted = match[0].rstrip("=")
-        characters = re.findall(_BASE64, quoted) if "\\" in quoted or "%" in quoted else quoted
-        data = _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", quoted))
+        characters = re.findall(f"{_BASE64}|=", match[0]) if "\\" in match[0] or "%" in match[0] else match[0]
+        data = _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", match[0]))
+        if match["url"] and len(data) < _QUOTE_CHARS:
+            return IMAGE_DATA_OMITTED if data in images else match[0]
         kept, end = [], 0
         # Only what comes from the image: an answer can hold another file that starts with the same header.
-        for start, stop in images.parts_in(data):
+        for start, stop in images.quotes_in(data):
             kept += ["".join(characters[end:start]), IMAGE_DATA_OMITTED]
             end = stop
-        rest = "".join(characters[end:])
-        return "".join(kept) + (rest + match[0][len(quoted):] if rest or not kept else "")
+        return "".join([*kept, *characters[end:]])
 
     return _QUOTED_DATA.sub(replace, value)
