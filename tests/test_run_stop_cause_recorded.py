@@ -31,11 +31,11 @@ def test_first_recorded_memory_cause_beats_later_user_stop_text():
 
 
 @pytest.mark.parametrize("kind, expected", [
-    ("user", "user_stop"), ("cancelled", "user_stop"), ("memory", "memory"),
+    ("user", "user_stop"), ("shutdown", "user_stop"), ("cancelled", "user_stop"), ("memory", "memory"),
     ("endpoints_unresponsive", "endpoint_unresponsive"), ("duration", "max_duration"),
     ("request_budget", "request_budget"), ("error_threshold", "error_threshold"), ("rate_limit", None)])
 def test_each_recorded_kind_maps_to_its_code(kind, expected):
-    assert set(states.STOP_KINDS) == {"user", "cancelled", "duration", "request_budget", "error_threshold",
+    assert set(states.STOP_KINDS) == {"user", "shutdown", "cancelled", "duration", "request_budget", "error_threshold",
                                       "rate_limit", "endpoints_unresponsive", "memory"}
     result = run_stop_cause(report(kind, abort_reason=FREE_TEXT))
     assert (result and result[0]) == expected

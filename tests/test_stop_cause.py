@@ -9,7 +9,7 @@ from giraffe import runner
 from tests.test_runner import client as client, config
 
 
-KINDS = ( "user", "cancelled", "duration", "request_budget", "error_threshold",
+KINDS = ( "user", "shutdown", "cancelled", "duration", "request_budget", "error_threshold",
          "endpoints_unresponsive", "memory")
 FREE_TEXT = {"endpoints_unresponsive": "Endpoint service unresponsive",
              "memory": "memory limit reached: RAM grew by 2 MiB"}
@@ -122,6 +122,8 @@ def test_empty_endpoint_health_does_not_latch_unresponsive_stop(current, errors)
 @pytest.mark.parametrize("reason,expected", [
     (None, "check stopped early"),
     ("cancelled by user", "run stopped"),
+    ("server shut down", "run stopped"),
+    ("run cancelled", "run stopped"),
     ("maximum run duration reached", "time limit reached"),
     ("maximum request budget reached", "request budget reached"),
     ("error threshold reached", "check stopped early"),
@@ -337,8 +339,8 @@ def test_stop_field_builders_keep_raw_and_verdict_text_distinct(kind):
 
 @pytest.mark.parametrize("value,expected", [
     ({"stop_cause": {"kind": "user", "text": "cancelled by user", "scope": None, "extra": 1}}, "user"),
-    # #224 will make shutdown a recognized cause; preserve HEAD behavior here.
-    ({"stop_cause": {"kind": "shutdown", "text": "server shut down"}}, None),
+    ({"stop_cause": {"kind": "shutdown", "text": "server shut down"}}, "shutdown"),
+    ({"stop_cause": {"kind": "power_loss", "text": "power lost"}}, None),
     ({"stop_cause": []}, None), ({"stop_cause": "user"}, None),
     ({"stop_cause": {"kind": []}}, None), ({"stop_cause": {"text": "unknown"}}, None),
     ({"observations": []}, None), ([], None),

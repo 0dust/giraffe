@@ -67,7 +67,7 @@ class TimeoutWatch:
     def observe(self, record, elapsed_seconds: float, *, readiness=False, evidence_probe=False):
         reason = record.termination_reason or ""
         if (getattr(record, "http_status", None) == 429
-                or reason in {"user_stop", "run_duration_limit", "memory_limit", "error_threshold",
+                or reason in {"user_stop", "server_shutdown", "run_duration_limit", "memory_limit", "error_threshold",
                               "rate_limit_threshold", "endpoint_unresponsive", "workload_cancelled"}
                 or reason.startswith("intentional_")
                 or readiness or evidence_probe or record.intentional or record.scenario in {

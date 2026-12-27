@@ -37,6 +37,23 @@ def test_task_results_appear_with_endpoint_checks_for_this_render_only(tmp_path,
         assert "User-supplied task results" not in text and "patch" not in text
 
 
+def test_task_failure_keeps_each_load_level_and_endpoint_verdict(tmp_path, capsys, monkeypatch):
+    from tests.test_load_workloads import load_check
+
+    load = load_check(monkeypatch, mixed=False, interference=None, rates=(), levels=(1, 4))
+    saved = report([load], targets=(load.target,), overall=load.status)
+    (tmp_path / "report.json").write_text(saved.model_dump_json())
+    markdown = tmp_path / "combined.md"
+    assert main(["report", str(tmp_path), "--summary-md", str(markdown),
+                 "--task-result", load.target, "test_patch[t0]", "fail"]) == 0
+    terminal = capsys.readouterr().out
+    assert terminal.startswith("PASS  ") and markdown.read_text().startswith("## PASS")
+    for text in (terminal, markdown.read_text()):
+        endpoint, tasks = text.split("User-supplied task results")
+        assert "1 concurrent: Passed" in endpoint and "4 concurrent: Passed" in endpoint
+        assert "test_patch[t0]" in tasks and "Failed" in tasks
+
+
 @pytest.mark.parametrize("export", ["--html", "--junit"])
 def test_endpoint_exports_explain_how_to_save_tasks(tmp_path, capsys, export):
     (tmp_path / "report.json").write_text(report([check("access", "pass")]).model_dump_json())
