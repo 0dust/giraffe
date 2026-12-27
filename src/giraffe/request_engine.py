@@ -904,6 +904,7 @@ async def request(
                     "elapsed_ms", "first_output_ms", "check_ids", "http_status", "retry_after_seconds", "sent",
                     "request_timeout_seconds", "termination_reason", "termination_limit_seconds",
                     "started_at", "dispatch_ms", "completed_ms", "timing_start_ms",
+                    "tool_call_reply",
                     *({"request_body_sent_ms"} if record.request_body_sent_ms is not None else ()),
                     "timing_schema", "first_token_ms", "first_reasoning_ms", "last_output_ms",
                     "stream", "stream_end_ms", "answer_reads", "answer_chunks", "answer_chars",

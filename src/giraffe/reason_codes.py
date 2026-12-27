@@ -23,6 +23,7 @@ REQUEST_FAILED = "request_failed"
 TRANSPORT_TIMEOUT = "transport_timeout"
 CONTEXT_LENGTH_REJECTED = "context_length_rejected"
 HTTP_ERROR_STATUS = "http_error_status"
+SERVER_REJECTED = "server_rejected"
 IDENTITY_UNAVAILABLE = "identity_unavailable"
 IDENTITY_CHANGED = "identity_changed"
 # Codes for the other assignment sites.
@@ -65,6 +66,7 @@ REQUEST_ERROR_CODES: frozenset[str] = frozenset(
         TRANSPORT_TIMEOUT,
         CONTEXT_LENGTH_REJECTED,
         HTTP_ERROR_STATUS,
+        SERVER_REJECTED,
         IDENTITY_UNAVAILABLE,
         IDENTITY_CHANGED,
         REQUEST_DEADLINE,

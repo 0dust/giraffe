@@ -1860,6 +1860,16 @@ def _output_budget_guidance(config, records, check_id):
                       if name in config.checks and config.test_options.get(name) is not None
                       and config.test_options[name].max_output_tokens is not None), check_id)
         value = config.effective_initial()["max_output_tokens"]
+        # They also count requests sent by the checks below, which use that check's own cap.
+        # config already carries this check's cap, so read the sender's cap from its requests.
+        own_checks = ("correctness", "json", "generation")
+        # A good answer that ended at its cap did not cause this result.
+        unanswered = [r for r in capped if _reasoning_budget(r)] or [r for r in capped if r.score is None]
+        own = [r for r in unanswered if r.workload.get("request_source") != "custom_fixtures"]
+        if own and all(r.workload.get("request_source") != "request_pack"
+                       and any(name in r.check_ids for name in own_checks) for r in unanswered):
+            owner = next(name for name in own_checks if any(name in r.check_ids for r in own))
+            value = max(r.requested_max_tokens for r in own if owner in r.check_ids)
     options = config.test_options.get(owner)
     field = f"test_options.{owner}.max_output_tokens" if options and options.max_output_tokens is not None else "max_output_tokens"
     if check_id == "sessions":
@@ -1883,7 +1893,8 @@ def _output_budget_guidance(config, records, check_id):
         caps = ", ".join(str(value) for value in sorted({r.requested_max_tokens for r in capped}))
         return (f"the affected fixtures request {caps} tokens below the configured default; increasing {field} alone will not "
                 "change those requests. Configure the model to return the final fixture answer without extra reasoning within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
-    setting = field + (" (or --max-output-tokens)" if field == "max_output_tokens" else "")
+    setting = field + (" (--max-output-tokens, or in the web UI: Launch step > Edit advanced configuration > "
+                       "Advanced editor)" if field == "max_output_tokens" else "")
     return (f"raise {setting} above {value} for requests using that output cap, "
             "or configure the model to produce the final answer within its requested cap (for example reasoning_effort or chat_template_kwargs in YAML request_options), then rerun")
 
@@ -1988,10 +1999,13 @@ def _verdict_summary(check, config, records, budget, engine=None):
                 break
         if metrics.get("stop_enforcement", {}).get("status") == "fail":
             details.append("stop output contained text at or after the configured [END] stop string")
-        if not details:
-            failed = next((r for r in records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS), None)
-            if failed:
-                details.append(f"{failed.fixture_id}: {failed.error or ('HTTP ' + str(failed.http_status) if failed.http_status else 'invalid or unfinished response')}")
+        errors = [r for r in records if request_outcome(r) in states.REQUEST_OUTCOME_ERRORS]
+        # A server rejection is shown even beside other observations, and before other errors.
+        failed = next((r for r in errors if r.error_code == rc.SERVER_REJECTED), None)
+        if failed is None and not details:
+            failed = next(iter(errors), None)
+        if failed:
+            details.append(f"{failed.fixture_id}: {failed.error or ('HTTP ' + str(failed.http_status) if failed.http_status else 'invalid or unfinished response')}")
         if details:
             observed = " Observed: " + "; ".join(details[:4]) + "."
             if check.detail is not None:  # Short verdict: evidence goes to the detail layer, one fact per line.
@@ -2093,6 +2107,11 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = f"set {option} to your service's acceptance target and rerun"
     elif reason == "scoring_disabled":
         remedy = "configure an answer scorer or must_not_contain for each unscored request-pack case, then complete both passes; performance measurements remain available without answer scoring"
+    elif metrics.get("request_pack") and check.status == "inconclusive" and (
+            unscored := [r for r in records if request_outcome(r) == "ok" and r.score is None]) and all(
+            r.tool_call_reply for r in unscored):
+        remedy = ("add an answer check to each question the model answered with a tool call, or change the question so "
+                  "that it answers in text; Must not contain alone cannot check a tool call")
     elif metrics.get("request_pack") and check.status == "inconclusive" and (
             not metrics["request_pack"]["coverage_complete"] or not metrics["request_pack"]["all_cases_scored"]):
         remedy = ("finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; "
@@ -2229,7 +2248,7 @@ async def _stop_judging(evaluation, run):
         evaluation.add_done_callback(lambda task: None if task.cancelled() else task.exception())
     judged = {spec.fixture_id for spec in run.pack_specs if spec.scorer == "judge"}
     records = [record for record in run.records if record.fixture_id in judged
-               and not record.forbidden_matches and request_outcome(record) == "ok"]
+               and not record.forbidden_matches and not record.tool_call_reply and request_outcome(record) == "ok"]
     votes = [vote for record in records if record.judgement for vote in record.judgement.votes]
     stop_reason = states.JUDGING_STOP_CANCELLED
     states.check_judging_stop_reason(stop_reason)

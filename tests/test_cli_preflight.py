@@ -473,8 +473,7 @@ def test_advisory_preflight_proceeds_and_keeps_warnings(status, output_format, t
             raise TimeoutError("private deadline")
         if status == "protocol":
             raise httpx.RemoteProtocolError("private protocol", request=request)
-        return httpx.Response(status, json={"choices": [{"message": {"reasoning": "private thinking"},
-                                                        "finish_reason": "length"}]})
+        return httpx.Response(status, json={"choices": [{"message": {"content": ""}, "finish_reason": "length"}]})
 
     requests, _ = endpoint(monkeypatch, respond)
     path = tmp_path / "config.json"
@@ -491,7 +490,7 @@ def test_advisory_preflight_proceeds_and_keeps_warnings(status, output_format, t
     assert main(["run", "--config", str(path), "--output", str(directory),
                  "--output-format", output_format]) == 1
     captured = capsys.readouterr()
-    for secret in ["private timeout", "private deadline", "private protocol", "private thinking"]:
+    for secret in ["private timeout", "private deadline", "private protocol"]:
         assert secret not in captured.err + captured.out
     for target in ["local", "other"]:
         assert f"Warning: preflight for {target}: " in captured.err
@@ -502,6 +501,29 @@ def test_advisory_preflight_proceeds_and_keeps_warnings(status, output_format, t
         warnings = json.loads(captured.out)["warnings"]
         assert sum(warning.startswith("preflight for ") for warning in warnings) == 2
         assert all(warning.endswith("; continuing.") for warning in warnings if warning.startswith("preflight for "))
+
+
+@pytest.mark.realtime(reason="cli.main runs the connection test on its own event loop with a 15 s timeout guard")
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_reasoning_through_preflight_prints_no_warning(output_format, tmp_path, monkeypatch, capsys):
+    from giraffe.models import RunReport
+    from tests.test_connection import endpoint
+
+    requests, _ = endpoint(monkeypatch, lambda request: httpx.Response(200, json={"choices": [
+        {"message": {"reasoning": "private thinking"}, "finish_reason": "length"}]}))
+
+    async def run(config, **kwargs):
+        return RunReport(run_id="reasoning", started_at="now", finished_at="now", overall="pass",
+                         manifest={"config": config.model_dump(mode="json")})
+
+    monkeypatch.setattr("giraffe.cli._run", run)
+    assert main(["run", "--url", "http://server", "--model", "tiny", "--output", str(tmp_path / "run"),
+                 "--output-format", output_format]) == 0
+    captured = capsys.readouterr()
+    assert [request.method for request in requests] == ["POST"]
+    assert "preflight" not in captured.err and "private thinking" not in captured.err + captured.out
+    if output_format == "json":
+        assert json.loads(captured.out)["warnings"] == []
 
 
 def test_ui_listener_reuses_address_before_binding(monkeypatch, tmp_path, capsys):
