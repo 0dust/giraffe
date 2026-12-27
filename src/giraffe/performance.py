@@ -1239,8 +1239,9 @@ def _measured_in(windows, cohorts, default, selected, values):
     """Find another window the Measurement menu offers that has a value for a measure.
 
     ``values(window)`` returns that window's own metrics, so advice cannot disagree with what the user then opens.
-    They are derived only when a missing measure asks, once per window. A full window covers all its stages, so
-    stages are searched only for measures that are not pooled across them. Advice quotes the menu label, so a window
+    They are derived only when a missing measure asks, once per window. Several checks can record one measure, such as
+    an arrival rate, so windows of the check it is named after come first but others count too. A full window covers
+    all its stages, so only this workload's stages are searched, for measures that are not pooled. Advice quotes the menu label, so a window
     whose label is shared with another one, or too long to quote, is never returned.
     """
     labels = Counter(w["selection_label"] for w in windows)
@@ -1253,10 +1254,8 @@ def _measured_in(windows, cohorts, default, selected, values):
     found = {}
 
     def measured_in(key, check, kind):
-        for item in candidates:
-            if item["kind"] != kind or (kind == "stage" and item["cohort_id"] != own):
-                continue
-            if check is not None and check not in item["check_ids"]:
+        for item in sorted(candidates, key=lambda w: check is not None and check not in w["check_ids"]):
+            if item["kind"] == "stage" and (kind != "stage" or item["cohort_id"] != own):
                 continue
             if item["id"] not in found:
                 found[item["id"]] = values(item)

@@ -263,7 +263,8 @@ def applicability(rule, f):
         check = rule.owner_check
         name = CHECK_NAMES[check]
         if not f.ran(check):
-            return Explanation("check_not_selected", f"{name} was not selected, and this measure comes from it.", f"Add it: {f.add_check(check)}.")
+            return Explanation("check_not_selected", f"{name} was not selected, and this window's workload does not record this measure.",
+                               f"Add it: {f.add_check(check)}.", elsewhere="full")
         if not f.owns(check):
             return Explanation("not_applicable", f"This window measures {f.window.get('workload_label', 'another workload')}, which is not part of {name}, so this measure does not apply.",
                                f"Open the {name} results.", elsewhere="full")
@@ -508,11 +509,12 @@ LATENCY_ACTION = "Set Maximum completion time per response (ms) (load_test.pass_
 
 
 def no_arrivals(key, reason):
-    """States what the measure requires. Whether other settings then validate, send requests or pass is not known here."""
+    """States what Load test needs for the measure; other checks may record it too, and then their window is named.
+    Whether other settings then validate, send requests or pass is not known here."""
     steady = "Constant arrivals (load_test.patterns.constant.enabled) or Poisson arrivals"
-    needs = {"offered_rate": steady, "highest_acceptable_rate": steady + ", without Bursts,"}.get(
+    needs = {"offered_rate": steady, "highest_acceptable_rate": steady + " without Bursts,"}.get(
         key, "Constant arrivals (load_test.patterns.constant.enabled), Poisson arrivals or Bursts")
-    return Explanation("not_applicable", reason, f"Requires {needs} in a Load test workload other than interference.", elsewhere="full")
+    return Explanation("not_applicable", reason, f"Load test records this only with {needs} and never for interference.", elsewhere="full")
 
 
 def goodput(key, row, f):
@@ -554,7 +556,7 @@ def load_owned(key, row, f):
     if key == "sampled_concurrency":
         if f.arrival_pattern and "concurrent" not in f.patterns:
             return Explanation("not_applicable", "This Load test window schedules arrivals rather than holding sampled concurrency levels.",
-                               "Enable Maintain concurrent requests (load_test.patterns.concurrent.enabled) to test held concurrency.")
+                               "Enable Maintain concurrent requests (load_test.patterns.concurrent.enabled) to test held concurrency.", elsewhere="full")
         return Explanation("data_missing", "No intended-concurrency transitions were recorded for this Load test window.",
                            "Rerun with the current Giraffe to record the concurrency schedule.")
     if key == "workload_occupancy":
@@ -595,14 +597,14 @@ def arrival(key, row, f):
     if f.held_concurrency:
         return no_arrivals(key, FIXED_CONCURRENCY)
     if f.scheduled:
-        return Explanation("data_missing", "Arrival timestamps were not recorded for these requests.", "Rerun with a current Giraffe version to record scheduled arrival and dispatch timing.")
+        return Explanation("data_missing", "Arrival timestamps were not recorded for these requests.", "Rerun with a current Giraffe version to record scheduled arrival and dispatch timing.", elsewhere="full")
     if f.load_window and f.arrival_pattern:
         return Explanation("data_missing", "This Load test window enabled scheduled arrivals but recorded no scheduled arrival timestamps.",
                            "Rerun with the current Giraffe and check the recorded arrival schedule.")
     if f.ran("load"):
         return no_arrivals(key, "This window has no scheduled arrival time, so arrival-relative delays do not exist.")
     return Explanation("not_applicable", "Requests were sent serially or at a held concurrency, with no scheduled arrival time, so arrival-relative delays do not exist.",
-                       f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}.")
+                       f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}.", elsewhere="full")
 
 def cache(key, row, f):
     field_name = "usage.prompt_tokens_details.cached_tokens"

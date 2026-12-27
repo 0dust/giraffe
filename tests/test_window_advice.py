@@ -105,14 +105,17 @@ def test_shared_line_carries_the_advice_most_of_its_rows_have():
     assert actions.count(shared["action"]) > len(actions) / 2 and None in actions
 
 
-def test_selected_check_is_named_only_when_one_of_its_windows_has_the_value():
-    # The JSON window scores its replies too, but Answer correctness is another check.
+def test_window_of_the_check_a_measure_is_named_after_comes_first():
     json_reply = record("json", start=2000, end=2500, check_ids=["json"], scenario="json_c1", score=True)
     checks = ["generation", "json", "correctness"]
     found = rows(run(generation(start=0, end=1000), json_reply, checks=checks), "full:generation")
     assert found["structured_correctness"]["action"] == (
         'Choose "JSON correctness · full run (0.00–0.50 s, 1 requests)" in the Measurement menu.')
-    assert found["correctness"]["action"] == "Open the Answer correctness results."
+    # The JSON window scores its replies too, so it answers when no Answer correctness window does.
+    assert found["correctness"]["action"] == found["structured_correctness"]["action"]
+    answers = record("answers", start=4000, end=4500, check_ids=["correctness"], scenario="correctness_c1", score=True)
+    found = rows(run(generation(start=0, end=1000), json_reply, answers, checks=checks), "full:generation")
+    assert found["correctness"]["action"].startswith('Choose "Answer correctness')
     unscored = run(generation(start=0, end=1000), json_reply.model_copy(update={"score": None}), checks=checks)
     assert rows(unscored, "full:generation")["structured_correctness"]["action"] == "Open the JSON correctness results."
 
@@ -177,7 +180,7 @@ def test_exported_report_embeds_every_window_its_advice_names(monkeypatch):
 CONSTANT = "Constant arrivals (load_test.patterns.constant.enabled)"
 REQUIRES = {**dict.fromkeys(ARRIVAL_KEYS, f"{CONSTANT}, Poisson arrivals or Bursts"),
             "offered_rate": f"{CONSTANT} or Poisson arrivals",
-            "highest_acceptable_rate": f"{CONSTANT} or Poisson arrivals, without Bursts,"}
+            "highest_acceptable_rate": f"{CONSTANT} or Poisson arrivals without Bursts,"}
 
 
 @pytest.mark.usefixtures("local_tokenizer")
@@ -207,8 +210,34 @@ def test_missing_arrival_measure_names_a_window_or_what_it_requires(monkeypatch,
                 found.add(key)
             elif (window["id"], key) not in named:
                 assert key not in measured, (window["id"], key, metrics[key]["action"])
-                assert metrics[key]["action"] == f"Requires {REQUIRES[key]} in a Load test workload other than interference."
+                assert metrics[key]["action"] == f"Load test records this only with {REQUIRES[key]} and never for interference."
     assert found == measured
+
+
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("checks, recorder, keys", [
+    (["generation", "load", "multi_user"], "multi_user", {*ARRIVAL_KEYS, "offered_rate"}),
+    (["generation", "multi_user"], "multi_user", {*ARRIVAL_KEYS, "offered_rate", "drops", "correctness"}),
+    (["generation", "sessions"], "sessions", {"client_wait", "correctness"}),
+    (["generation", "sessions", "multi_user"], "multi_user", {*ARRIVAL_KEYS[1:], "offered_rate", "drops"}),
+], ids=["load and users", "users", "conversations", "conversations and users"])
+def test_measure_that_another_check_recorded_names_its_window(monkeypatch, checks, recorder, keys):
+    from tests.test_multi_user_scenarios import PROFILE
+
+    users = {"levels": [2], "scenarios": ["arrivals"], "profile": PROFILE, "duration_seconds": .1, "think_time_seconds": {"values": [.01]}}
+    config = _load_config({"concurrent": {"enabled": True, "levels": [1]}, "constant": {"enabled": False}},
+                          checks=checks, concurrency=8, **({"multi_user": users} if "multi_user" in checks else {}))
+    value = _suite(monkeypatch, config, load="load" in checks)
+    named = assert_window_advice(value)
+    owners = {window["id"]: window["check_ids"] for window in build_performance(value)["targets"][0]["windows"]}
+    for window, own in owners.items():
+        if own in (["generation"], ["load"]):
+            assert {key for key in keys if own == ["generation"] or key != "correctness"
+                    if recorder in owners.get(named.get((window, key)), ())} == keys, (window, named)
+        elif own == ["sessions"] and recorder == "multi_user":
+            assert all((window, key) in named for key in keys), (window, named)
+        # Only Load test judges a rate acceptable, and this one held a fixed concurrency.
+        assert (window, "highest_acceptable_rate") not in named
 
 
 def test_interference_without_a_comparison_points_to_the_load_results():

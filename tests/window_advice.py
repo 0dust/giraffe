@@ -1,7 +1,7 @@
 """The rule every report must keep: advice names a Measurement window only when opening it answers the question."""
 import re
 
-from giraffe.availability import LIMITS, RULES
+from giraffe.availability import LIMITS, window_action
 from giraffe.performance import build_performance
 
 NAMED = re.compile(r'Choose "(.+)" in the Measurement menu\.')
@@ -28,7 +28,12 @@ def assert_window_advice(value):
         default = build_performance(value, target=name)["targets"][0]
         opened = {window["id"]: build_performance(value, target=name, window=window["id"])["targets"][0]
                   for window in default["windows"]}
+        labels = [shown(window["selection_label"]) for window in default["windows"]]
+        prepared = {cohort["id"] for cohort in default["cohorts"] if cohort["preparation"]}
         for wid, target in opened.items():
+            others = [window["id"] for window in menu(target, wid) if window["kind"] == "full"
+                      and window["cohort_id"] not in prepared and labels.count(shown(window["selection_label"])) == 1
+                      and len(window_action(window["selection_label"])) <= LIMITS["action"]]
             summary = target["summaries"][wid]
             availability = summary["availability"] or {}
             rows = [(key, row) for group in ("metrics", "distributions") for key, row in summary[group].items()]
@@ -42,15 +47,18 @@ def assert_window_advice(value):
                 assert match or not UNNAMED.search(action), (wid, key, action)
                 if key is not None:
                     assert bool(match) is bool(row.get("action_window")), (wid, key, row)
+                    if not match and row["cause"] in {"not_applicable", "check_not_selected"}:
+                        has = [other for other in others
+                               if opened[other]["summaries"][other]["metrics"].get(key, {}).get("value") is not None]
+                        assert not has, (wid, key, action, "the report has this value in", has)
                 if not match or key is None:
                     continue  # The shared line only stands for rows with the same action, checked here themselves.
                 assert len(action) <= LIMITS["action"], action
                 found = [window for window in menu(target, wid) if shown(window["selection_label"]) == shown(match[1])]
                 assert [window["id"] for window in found] == [row["action_window"]], (wid, key, action, "not one menu entry")
-                window, rule = found[0], RULES.get(key)
+                window = found[0]
                 other = opened[window["id"]]["summaries"][window["id"]]["metrics"][key]
                 assert other["value"] is not None, (wid, key, action, "has no value there")
-                assert not rule or rule.owner_check in {None, *window["check_ids"]}, (wid, key, action)
                 named[wid, key] = window["id"]
             if NAMED.fullmatch(availability.get("action") or ""):
                 assert any(row["action"] == availability["action"] for _, row in rows[:-1]), (wid, availability)
