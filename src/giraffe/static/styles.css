@@ -183,7 +183,7 @@ td small { display: block; color: var(--text-3); margin-top: 2px; font-size: 12p
   .prefill-results td:nth-child(-n+2) { font-weight: 600; }
   .prefill-results td:nth-child(2), .prefill-results td:last-child { grid-column: 1 / -1; }
   .prefill-results td:nth-child(n+3)::before { display: block; font-size: 12px; color: var(--text-2); }
-  .prefill-results td:nth-child(3)::before { content: 'Median prefill tok/s' / ''; }
+  .prefill-results td:nth-child(3)::before { content: 'Prefill tok/s' / ''; }
   .prefill-results td:nth-child(4)::before { content: 'Samples' / ''; }
   .prefill-results td:nth-child(5)::before { content: 'Input tokens (engine)' / ''; }
   .prefill-results td:nth-child(6)::before { content: 'New / cached tokens' / ''; }

@@ -489,7 +489,8 @@ giraffe run --config examples/local.yaml --baseline "Before upgrade"
 ```
 
 `compare` reads the two saved reports and prints each run's acceptance verdict,
-the comparison verdict, and its reason. It sends no model requests and leaves
+the comparison verdict, its reason, and an [established improvement](#established-improvements)
+if there is one. It sends no model requests and leaves
 both reports untouched. Use `--output-format json` for the evidence summary.
 Its exit code is 0 for a passing comparison, 1 for a regression, 2 for an
 inconclusive comparison and 4 for invalid input.
@@ -523,6 +524,54 @@ Timing and output-rate regressions use `limits.regression_percent`; error,
 correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
+
+#### Established improvements
+
+A measurement is marked **Improvement detected** when its whole 95% interval is better
+than the baseline by at least the regression threshold. This is the regression rule in
+the other direction, so fewer than `limits.min_samples` responses, noisy results and
+measurements with warnings never qualify.
+
+These measurements can qualify: correct answers, valid responses, request errors,
+response time, first output, longest pause, output rate and generation pace. Three
+results never do:
+
+- **Cached and uncached groups.** Each run chooses its own cached prompts, so a faster
+  group may only hold different requests.
+- **Newly accepted load levels.** A level can pass because fewer answers were scored or
+  more requests were sent. It keeps its **Newly accepted** label.
+- **Load sent on a schedule** (constant, Poisson or burst arrivals). Giraffe compares
+  only whether each level is accepted, not its response times or correct answers. At a
+  maintained concurrency, those measurements are compared and can qualify.
+
+A gain must also not depend on which requests were measured, because two runs may
+measure different ones. Giraffe repeats the comparison on the work both runs set out to
+do. Each run needs at least `limits.min_samples` measured requests there, and the gain
+must still qualify when every request that timed out, went unscored or was never sent
+counts against it: as the best result in the baseline and the worst in the current run.
+A threshold of zero still needs a gain.
+
+Work that both runs set out to do includes every request scheduled for a user in the
+multi-user check, and every turn of a conversation that both runs started, whatever
+stopped them. Traffic that repeats until its time is up, such as maintained concurrency,
+has no planned number, and a slower server reaches less of it. There Giraffe compares
+only as many requests, in sending order, as both runs sent. Work that neither run
+reached and questions that neither run measured are left out, except scheduled requests,
+which always count.
+
+A few lost requests rarely hide a real gain in a median, but can hide one in a p95. The
+result is saved with the comparison, so comparisons saved by earlier versions show no
+improvement. Compare the runs again to check them.
+
+The summary names one improvement, choosing correct answers first, then response
+time, then first output, and says whether other measurements also improved. If
+correct answers, valid responses or request errors got worse in the same traffic,
+and that change is a regression or inconclusive, the summary names it next to the improvement.
+
+An improvement never changes the comparison verdict or exit code. It compares the
+responses in these two runs, does not show that the gain will repeat, and does not
+pick a better configuration. Request throughput is not compared because it has no
+per-response samples to estimate variation from.
 
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing

@@ -56,7 +56,7 @@ def test_saved_prefill_source_withholds_only_the_affected_rate(monkeypatch, tmp_
     run_render_checks(r"""
 const savedCheck = %s, html = renderCheck(savedCheck, report([savedCheck]));
 assert.match(html, /<td>1,024 tokens<\/td><td>Unique prompt<\/td><td>Unavailable/);
-assert.match(html, /<td>2,048 tokens<\/td><td>Cold<\/td><td>20,000 tok\/s/);
+assert.match(html, /<td>2,048 tokens<\/td><td>Cold<\/td><td>20,000 tok\/s median/);
 assert.ok(html.includes(%s));
 assert.ok(!html.includes('12,345 tok/s'));
 """ % (json.dumps(display), json.dumps(reason)))

@@ -771,6 +771,9 @@ The Prompt processing speed check records the state in
 supporting reuse counts. The condition's `excluded` counts explain gaps in
 measured rates.
 
+On vLLM, `metrics.prefill.lengths[].server_wide.state` uses the same two values
+for the server-wide rate, and `server_wide.reason` explains why it is unavailable.
+
 | Value | Meaning |
 | --- | --- |
 | `no_engine_timing` | The request lacks request-linked engine timing. |

@@ -300,7 +300,7 @@ export function comparisonTable(rows) {
     if(row.aggregation==='observed')label=row.status==='fail'?'Observed failure':warnings.length?'Unverified':'Observed';
     else if(commonWindow)label=row.status==='fail'?'Observed decrease':warnings.length?'Warning':'Observed';
     else if(row.descriptive)label='Observed';
-    else label=row.status==='fail'?'Regression detected':warnings.length?'Warning':'No material regression';
+    else label=row.status==='fail'?'Regression detected':warnings.length?'Warning':row.improved?'Improvement detected':'No material regression';
     return `<article class="comparison-measurement"${row.evidenceId?` id="${escape(row.evidenceId)}" tabindex="-1"`:''} data-metric="${escape(row.metric)}"><div class="comparison-measurement-heading"><h4>${escape(comparisonMetricLabel(row))}</h4><small>${aggregation} · ${escape(label)}</small></div><dl class="comparison-value-grid"><div><dt>Baseline</dt><dd>${comparisonValue(row,row.baseline)}</dd><small>n=${number(row.baseline_samples)}${row.cache_unknown_samples?.baseline?` · ${number(row.cache_unknown_samples.baseline)} unknown cache`:''}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.baseline_outcomes):''}</div><div><dt>Current</dt><dd>${comparisonValue(row,row.current)}</dd><small>n=${number(row.current_samples)}${row.cache_unknown_samples?.current?` · ${number(row.cache_unknown_samples.current)} unknown cache`:''}</small>${row.metric==='policy_acceptance'?comparisonPolicyOutcomes(row.current_outcomes):''}</div><div><dt>Change</dt><dd>${comparisonChange(row)}</dd></div></dl>${showReason?`<p class="hint">${escape(row.reason)}</p>`:''}${commonWindow&&row.method?`<p class="hint">${escape(row.method)}</p>`:''}${warnings.length?`<div class="comparison-brief-warning">${shortWarnings.map(w=>`<p>${escape(w)}</p>`).join('')}<details class="comparison-support"><summary>Why this warning?</summary><ul>${warnings.map(w=>`<li>${escape(w)}</li>`).join('')}</ul></details></div>`:''}${row.worsening_interval_95?`<details class="comparison-statistics"><summary>Statistical details</summary><p>95% interval for worsening: ${row.worsening_interval_95.map(v=>number(v,1)).join(' to ')} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Threshold: ${number(row.threshold,1)} ${row.change_unit==='percentage_points'?'percentage points':'%'}. Warnings still apply.</p></details>`:''}</article>`;
   }).join('')}</div>`;
 }
@@ -760,6 +760,13 @@ export function renderPrefillResults(p){
   if(p.notice)return `<div class="metric-table prefill-results"><p class="hint">${escape(p.notice)}</p></div>`;
   if(!Array.isArray(p.lengths)||!p.lengths.length)return '';
   const tokens=value=>`${number(value)} tokens`;
+  const serverWide=entry=>{
+    const row=entry?.server_wide,length=entry?.requested_input_tokens;
+    if(!row)return [];
+    const measured=row.state==='measured'&&Number.isFinite(row.tokens_per_second);
+    const help=measured?`Pooled over ${number(row.requests)} unique prompts: ${number(row.computed_tokens)} new tokens in ${number(row.prefill_seconds,2)} s of vLLM prefill time. Unfinished requests from other traffic can slow it. It is not a sample and is never compared.`:row.reason||'No usable vLLM metrics.';
+    return [`<tr><td>${tokens(length)}</td><td>Server-wide</td><td>${measured?`${prefillRate(row.tokens_per_second)} pooled`:'Unavailable'}${infoHelp(`prefill-${length}-server-wide`,`Server-wide · ${tokens(length)}`,help)}</td><td>—</td><td>—</td><td>${measured?`${number(row.computed_tokens)} / —`:'—'}</td><td>—</td><td>vLLM metrics · server-wide</td></tr>`];
+  };
   const rows=p.lengths.flatMap(entry=>['cold','cache_hit'].map(condition=>{
     const length=entry?.requested_input_tokens;
     const row=entry?.conditions?.[condition]||{};
@@ -775,9 +782,9 @@ export function renderPrefillResults(p){
     const rate=prefillRate(row.median_tokens_per_second);
     const repeat=condition==='cache_hit'?`Engine rate on the repeat: ${rate} for ${number(row.processed_tokens_median)} new tokens in ${number(row.prompt_ms_median,1)} ms.`:'';
     const engine=[prefillSources[row.source]||'Engine',row.engine_version].filter(Boolean).join(' ');
-    return `<tr>${cells}<td>${condition==='cold'?rate:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${escape(engine)} timings · per request</td></tr>`;
-  }));
-  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Median prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
+    return `<tr>${cells}<td>${condition==='cold'?`${rate} median`:'—'}${infoHelp(key,heading,[repeat,notes].filter(Boolean).join(' '))}</td><td>${samples}</td><td>${number(row.input_tokens_median)}</td><td>${number(row.processed_tokens_median)} / ${number(row.cached_tokens_median)}</td><td>${first}</td><td>${escape(engine)} timings · per request</td></tr>`;
+  }).concat(serverWide(entry)));
+  return `<div class="metric-table prefill-results"><h3>Prompt processing by length</h3><p class="hint">Median rates require request-attributed engine timing. Server-wide metrics may include other traffic. Latest-request readings need a verified request match.</p><table><thead><tr><th>Length</th><th>Prompt scenario</th><th>Prefill tok/s</th><th>Samples</th><th>Input tokens (engine)</th><th>New / cached tokens</th><th>Time to first answer</th><th>Source</th></tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
 }
 export function comparisonLoadLabel(point) {
   const shape=point.shape||point.workload,shortDuringLong=point.interference_mode==='short_during_long';
@@ -1500,6 +1507,7 @@ function renderBaselineSummary(report,absolute) {
     <h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${status==='inconclusive'?'':infoHelp('comparison-summary-reason','Baseline comparison',reason)}</h2>
     ${status==='inconclusive'?`<p class="comparison-summary-reason">${escape(reason)}</p>`:''}
     <div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance||baseline?.acceptance?.current||absolute))}</strong></p><p>Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong></p></div>
+    ${summary?.improvement?`<p class="comparison-summary-reason">${escape(summary.improvement)} ${infoHelp('comparison-summary-improvement','Improvement','Named when the whole 95% interval is better by at least the regression threshold. It compares the responses in these two runs, does not show that the gain will repeat, and does not change the comparison verdict.')}</p>`:''}
     <div class="comparison-summary-reference">Reference: <strong>${escape(name)}</strong>${run} · ${timestamp?`<time datetime="${escape(when)}">${escape(timestamp)}</time>`:'Date not recorded'} ${infoHelp('comparison-summary-reference','Reference run','Saving a reference does not approve its acceptance result.')}</div>
     ${changes}<div class="comparison-summary-actions">${fallback||link('comparison','Open full comparison')}</div></section>`;
 }
