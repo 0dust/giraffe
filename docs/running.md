@@ -604,10 +604,18 @@ change the prompt or the reply, so it counts as a different request.
 | Same tokens, different ending | The tokens match, but the finish reasons do not. |
 | Unknown | The evidence cannot settle it. The reason follows, and names the run it applies to. |
 
+A run that uses `--baseline` compares the tokens before it applies `--retention`. It
+can therefore show the position even when it does not save its own list, as long as
+the baseline kept its list. Comparing the same two runs again later gives the same
+result, but as "position not saved".
+
 Matching text is not proof of matching tokens, because different tokens can spell
 the same text. Without token IDs or exact token bytes covering the whole reply,
 the result is unknown. When a server returns only token bytes, tokens match when
-their bytes match.
+their bytes match. Different tokens can have the same bytes, so ask for token IDs
+where the server offers them. When it returns IDs in a list of their own, that list
+has to fit the rest of the token data, or the result is unknown. IDs from only one
+run cannot be compared with bytes from the other.
 
 The number of tokens listed has to equal the server's own token count, because one
 missing token makes every later position wrong. The one exception is the final stop
@@ -644,13 +652,16 @@ runs of the same build first to see how much the results vary on their own. When
 replies to one prompt differ within a run, that prompt is unknown.
 
 Servers that stream token data (`logprobs`), such as vLLM, SGLang and Ollama, need
-no extra options for plain-text requests. Set these `request_options` for others:
+no extra options for plain-text requests. Set these `request_options` in other
+cases:
 
 | Server or request | Options |
 |---|---|
 | llama.cpp | `logprobs: true`, `top_logprobs: 1` |
 | mlx-lm | `logprobs: true`, with `stream: false` in the run configuration |
 | Structured output, or `stream: false` | `logprobs: true` |
+| Token IDs from vLLM | `return_token_ids: true` |
+| Token IDs from SGLang | `return_output_ids_in_sglext: true` |
 
 ## Previous wrong answers
 

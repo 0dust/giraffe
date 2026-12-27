@@ -37,7 +37,7 @@ from .caps import (
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
-from giraffe.token_comparison import answer_tokens, compares_tokens
+from giraffe.token_comparison import answer_tokens, compares_tokens, separate_ids
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
@@ -1066,6 +1066,7 @@ class LLMClient:
         conversation = spec.workload.get("selection") == "conversation"
         logprob_collector = LogprobCollector(spec.workload["top_logprobs"], self.logprob_budget) if spec.workload.get("logprobs") and stream else None
         reported_tokens: list[Any] | None = [] if compares_tokens(spec) else None
+        returned_ids: list[Any] | None = None
         unread_content = False
         assistant_content_present = False
         assistant_extras: dict[str, list[str]] = {}
@@ -1215,7 +1216,7 @@ class LLMClient:
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
-            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content
+            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content, returned_ids
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1310,6 +1311,9 @@ class LLMClient:
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):
                 raise _ProtocolError(rc.INVALID_CHOICES, "response is missing completion choices")
+            if reported_tokens is not None and (event_ids := separate_ids(data)) is not None:
+                returned_ids = [] if returned_ids is None else returned_ids
+                returned_ids.extend(event_ids)
             if not choices:
                 return
             if len(choices) != 1 or not isinstance(choices[0], dict):
@@ -1949,8 +1953,8 @@ class LLMClient:
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
             if reported_tokens is not None:
                 record.answer_tokens = answer_tokens(
-                    record, payload, reported_tokens, unread_content=unread_content, usage_consistent=usage_consistent,
-                    earlier_reasoning_tokens=previous_reasoning)
+                    record, payload, reported_tokens, returned_ids=returned_ids, unread_content=unread_content,
+                    usage_consistent=usage_consistent, earlier_reasoning_tokens=previous_reasoning)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")

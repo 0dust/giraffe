@@ -15,7 +15,7 @@ from giraffe.report_html import WRITTEN, write_report_html
 from giraffe.reporting import _has_response, _retained, _without_response, compare_baseline, write_report
 from giraffe.run_wire import api_report
 from giraffe.runner import run_suite
-from giraffe.token_comparison import REASONS, _compare, answer_tokens, compare_tokens, describe_token_comparison
+from giraffe.token_comparison import REASONS, _compare, answer_tokens, compare_tokens, describe_token_comparison, separate_ids
 from tests.fake_endpoint import _Scenario
 from tests.sim_endpoint import SimEndpoint
 from tests.test_report_export import page_payload
@@ -35,14 +35,15 @@ def entries(*pieces, ids=None):
     return rows
 
 
-def reply(name, *pieces, reported=None, payload=PAYLOAD, text=None, workload=None, unread_content=False, **changes):
+def reply(name, *pieces, reported=None, payload=PAYLOAD, text=None, workload=None, unread_content=False,
+          returned_ids=None, **changes):
     reported = entries(*pieces) if reported is None else reported
     record = RequestRecord(**{
         "id": name, "target": "local", "fixture_id": "pack:story", "scenario": "pack_control",
         "check_ids": ["correctness"], "started_at": "now", "status": "completed", "valid": True, "sent": True,
         "finish_reason": "stop", "completion_tokens": len(reported), "output": "".join(pieces) if text is None else text,
         "workload": {"case_id": "story", **(workload or {})}, **changes})
-    record.answer_tokens = answer_tokens(record, payload, reported, unread_content=unread_content)
+    record.answer_tokens = answer_tokens(record, payload, reported, returned_ids=returned_ids, unread_content=unread_content)
     return record
 
 
@@ -536,6 +537,52 @@ def test_conflicting_ids_and_partial_bytes_are_unknown():
         assert reply("x", *STORY, reported=reported).answer_tokens.reason == "token_identity_missing"
 
 
+@pytest.mark.parametrize("returned_ids,ids,reason", [
+    ([1, 2, 3, 4], None, None), ([1, 2, 3, 4], (1, 2, 3, 4), None),
+    ([1, 2, 9, 4], (1, 2, 3, 4), "token_identity_missing"),
+    ([1, 2, None, 4], None, "token_identity_missing"), ([1, 2, "3", 4], None, "token_identity_missing"),
+    ([1, 2, True, 4], None, "token_identity_missing"), ([1, 2, -3, 4], None, "token_identity_missing"),
+    ([], None, "token_data_incomplete"), ([1, 2, 3], None, "token_data_incomplete"),
+    ([1, 2, 3, 4, 5], None, "token_data_incomplete"),
+])
+def test_separately_returned_ids_have_to_match_the_token_data(returned_ids, ids, reason):
+    evidence = reply("x", *STORY, reported=entries(*STORY, ids=ids), returned_ids=returned_ids).answer_tokens
+    assert evidence.reason == reason
+    if reason is None:
+        assert evidence == reply("x", *STORY, reported=entries(*STORY, ids=(1, 2, 3, 4))).answer_tokens
+
+
+def test_separately_returned_ids_without_token_data_need_the_whole_count():
+    def ids_only(*ids, **changes):
+        return reply("x", reported=[], returned_ids=list(ids), text="Once upon", **{"completion_tokens": 3, **changes})
+
+    row = compare([ids_only(1, 2, 3)], [ids_only(1, 9, 3)])
+    assert (row["status"], row["first_difference"]) == ("different", 2)
+    assert ids_only(1, 2).answer_tokens.reason == "token_data_incomplete"
+    assert ids_only(completion_tokens=0).answer_tokens.reason == "logprobs_not_returned"
+
+
+def test_ids_written_in_place_of_the_token_text_decide_over_equal_bytes():
+    # vLLM with return_tokens_as_token_ids still sends the bytes of the text.
+    before, after = (reply("x", *STORY, reported=[{**entry, "token": f"token_id:{value}"} for entry, value in
+                                                  zip(entries(*STORY), (1, 2, last, 4))]) for last in (3, 9))
+    row = compare([before], [after])
+    assert (row["status"], row["first_difference"]) == ("different", 3)
+
+
+@pytest.mark.parametrize("event,expected", [
+    ({"choices": [{"token_ids": [1, 2]}]}, [1, 2]), ({"choices": [{"token_ids": []}]}, []),
+    ({"choices": [{"response_token_ids": [1, 2]}]}, [1, 2]),
+    ({"choices": [], "sglext": {"output_ids": [[1, 2]]}}, [1, 2]),
+    # Anything else is kept, so that the token check can refuse it.
+    ({"choices": [{"token_ids": "1 2"}]}, ["1 2"]), ({"choices": [], "sglext": {"output_ids": 7}}, [7]),
+    ({"choices": [{"token_ids": None}], "sglext": {"output_ids": None}}, None), ({"choices": [{}], "sglext": "x"}, None),
+    ({"choices": [None]}, None), ({}, None),
+])
+def test_where_servers_return_separate_ids(event, expected):
+    assert separate_ids(event) == expected
+
+
 @pytest.mark.parametrize("changes,complete", [
     ({"pieces": STORY}, True),
     ({"pieces": STORY, "finish_reason": "length"}, True),
@@ -619,7 +666,8 @@ def test_different_prompts_or_settings_are_not_compared(changes):
 
 def test_asking_for_different_evidence_still_matches_the_prompt():
     other = {key: value for key, value in PAYLOAD.items() if key != "logprobs"} | {
-        "model": "renamed", "stream_options": {"include_usage": True}}
+        "model": "renamed", "stream_options": {"include_usage": True}, "return_token_ids": True,
+        "return_tokens_as_token_ids": True, "return_output_ids_in_sglext": True}
     row = compare([reply("before", *STORY)], [reply("after", *STORY, payload=other, reported=[])])
     assert (row["reason"], row["sides"]) == ("logprobs_not_requested", ["current"])
 
@@ -686,10 +734,12 @@ def test_tokens_never_change_the_verdict(after):
 
 
 def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all", prompt="Tell a story",
-                 deltas=None, finish="stop", count=None, reasoning_tokens=0, **options):
+                 deltas=None, ids=None, finish="stop", count=None, reasoning_tokens=0, keep=False,
+                 **options):
     """One saved question asked through the real client, stream parser and runner.
 
-    ``deltas`` replaces the reply with (delta, listed tokens, optional usage) events. ``count`` is the server's own token count.
+    ``deltas`` replaces the reply with (delta, listed tokens, optional usage) events. ``ids`` adds token IDs next to the
+    token data of each event, as vLLM does. ``count`` is the server's own token count. ``keep`` skips retention.
     """
     healthy = _Scenario._logprobs
 
@@ -702,9 +752,10 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
         else:
             events = [("head", 200, [("Content-Type", "text/event-stream"), ("Connection", "close")])]
             events += [data({"choices": [{"index": 0, "delta": delta, "finish_reason": None,
-                                          "logprobs": {"content": entries(*tokens)} if tokens else None}],
+                                          "logprobs": {"content": entries(*tokens)} if tokens else None,
+                                          **({} if returned is None else {"token_ids": returned})}],
                              **({"usage": usage[0]} if usage else {})})
-                       for delta, tokens, *usage in deltas]
+                       for (delta, tokens, *usage), returned in zip(deltas, ids or itertools.repeat(None))]
             events += [data({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}), ("data", b"data: [DONE]\n\n")]
         total = len(output.split()) + 1 if count is None else count
         if total and mode != "logprob_rejected":
@@ -722,7 +773,13 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
             request_options={"temperature": 0, **options}, request_pack={"version": 1, "cases": [{
                 "fixture_id": "story", "messages": [{"role": "user", "content": prompt}],
                 "scorer": "exact", "expected": answer}]})))
-    return _retained(report)
+    return report if keep else _retained(report)
+
+
+def story_with_ids(monkeypatch, *ids, **changes):
+    """The same text and token bytes every time, with token IDs next to them."""
+    return measured_run(monkeypatch, "".join(STORY), deltas=[({"content": piece}, [piece]) for piece in STORY],
+                        ids=ids, count=len(STORY), **changes)
 
 
 def saved(report, folder):
@@ -792,6 +849,20 @@ def test_damaged_token_evidence_is_a_clear_error(tmp_path, capsys, damaged):
     after = saved(token_report("after", *STORY), tmp_path / "after")
     raw = json.loads(path.read_text())
     raw["requests"][0]["answer_tokens"] = damaged
+    path.write_text(json.dumps(raw))
+    assert main(["compare", after, "--baseline", str(path)]) not in (0, 1, 2)
+    assert "answer_tokens" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("change", [
+    {"sequence": [piece.encode().hex() for piece in (*STORY[:3], " times")]}, {"sha256": "0" * 64},
+    {"sha256_without_stop": "0" * 64},
+])
+def test_a_saved_token_list_that_does_not_match_its_digest_is_a_clear_error(tmp_path, capsys, change):
+    path = write_report(token_report("before", *STORY), tmp_path / "before")
+    after = saved(token_report("after", *STORY), tmp_path / "after")
+    raw = json.loads(path.read_text())
+    raw["requests"][0]["answer_tokens"].update(change)
     path.write_text(json.dumps(raw))
     assert main(["compare", after, "--baseline", str(path)]) not in (0, 1, 2)
     assert "answer_tokens" in capsys.readouterr().err
@@ -875,6 +946,27 @@ def test_a_saved_configuration_that_runs_again_asks_the_same_requests(monkeypatc
     comparison = compare_cli(capsys, before, after)[2]["token_comparison"]["local"]
     assert {row["status"] for row in comparison["rows"]} == {"identical"}
     assert comparison["unmatched"] == {"baseline": 0, "current": 0}
+
+
+def test_ids_returned_next_to_the_token_data_decide_over_equal_bytes(monkeypatch, tmp_path, capsys, local_tokenizer):
+    before = saved(story_with_ids(monkeypatch, [10], [11], [12], [13]), tmp_path / "before")
+    after = saved(story_with_ids(monkeypatch, [10], [11], [99], [13]), tmp_path / "after")
+    assert "First difference at token 3 · 4 → 4 tokens" in compare_cli(capsys, before, after)[1]
+    # An event without its IDs leaves the list incomplete.
+    partial = saved(story_with_ids(monkeypatch, [10], None, [12], [13]), tmp_path / "partial")
+    rows = compare_cli(capsys, before, partial)[2]["token_comparison"]["local"]["rows"]
+    assert {(row["status"], row["reason"], *row["sides"]) for row in rows} == {("unknown", "token_data_incomplete", "current")}
+
+
+def test_only_a_live_comparison_can_use_tokens_that_are_not_saved(monkeypatch, tmp_path, capsys, local_tokenizer):
+    before = story_with_ids(monkeypatch, [10], [11], [12], [13])
+    live = story_with_ids(monkeypatch, [10], [11], [99], [13], retention="none", keep=True)
+    rows = compare_baseline(live, before).baseline["targets"][0]["token_comparison"]["rows"]
+    assert {(row["status"], row["first_difference"]) for row in rows} == {("different", 3)}
+    # The saved runs give the same verdict. Only the position is gone.
+    paths = saved(before, tmp_path / "before"), saved(live, tmp_path / "after")
+    rows = compare_cli(capsys, *paths)[2]["token_comparison"]["local"]["rows"]
+    assert {(row["status"], row["reason"], *row["sides"]) for row in rows} == {("different", "sequence_not_saved", "current")}
 
 
 def test_run_with_baseline_prints_the_comparison(monkeypatch, local_tokenizer):

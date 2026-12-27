@@ -749,6 +749,10 @@ class LogprobEvidence(PersistedModel):
     tokens: list[LogprobToken] = Field(default_factory=list)
 
 
+def tokens_sha256(sequence: list[str]) -> str:
+    return hashlib.sha256("\n".join(sequence).encode()).hexdigest()
+
+
 class AnswerTokens(PersistedModel):
     """Which tokens the server reported for one reply; token_comparison.py defines the values."""
     request_sha256: str = Field(description="Digest of the messages and the options that can change the reply.")
@@ -771,6 +775,9 @@ class AnswerTokens(PersistedModel):
             raise ValueError("answer_tokens needs either the complete token evidence or the reason it is missing")
         if self.sequence is not None and len(self.sequence) != self.count:
             raise ValueError("answer_tokens count does not match its token sequence")
+        if self.sequence is not None and (self.sha256 != tokens_sha256(self.sequence) or self.sha256_without_stop not in {
+                self.sha256, tokens_sha256(self.sequence[:-1])}):
+            raise ValueError("answer_tokens digests do not match its token sequence")
         return self
 
 

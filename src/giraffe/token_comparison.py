@@ -5,6 +5,8 @@ When a result is definite:
 1. Every reply in both runs is a plain answer with complete evidence. A reply with separate reasoning or a tool call
    is unknown, because servers do not show which tokens they leave out around those. The list has to be as long as
    the server's own token count, and it has to be the whole answer:
+   - IDs may come with the log probabilities or in a list of their own. A list of its own has to give every listed
+     token one ID, and IDs given twice have to agree.
    - Tokens with bytes, with or without IDs: the listed text equals the answer. Only spaces around it and one
      last token, which may be the stop token, can be extra. One counted token may be missing from the list when
      the text matches exactly and the request sets no stop option. Then only the model's own stop token can have
@@ -29,19 +31,22 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterable
 import hashlib
+from itertools import repeat
 import json
+import re
 from typing import Any
 
 from . import states
 from .conditions import condition_for
-from .models import AnswerTokens, RequestRecord, RequestSpec
+from .models import AnswerTokens, RequestRecord, RequestSpec, tokens_sha256
 
 IDENTICAL, DIFFERENT, UNKNOWN = "identical", "different", "unknown"
 SIDES = ("baseline", "current")
 # These checks ask the same prompts in every run. Load and multi-user tests vary what runs together.
 CHECKS = frozenset({"correctness", "json", "context"})
 # Options that only ask the server to report more leave the generated tokens unchanged.
-_EVIDENCE_OPTIONS = frozenset({"logprobs", "top_logprobs", "stream_options"})
+_EVIDENCE_OPTIONS = frozenset({"logprobs", "top_logprobs", "stream_options", "return_token_ids",
+                               "return_tokens_as_token_ids", "return_output_ids_in_sglext"})
 # Numbers that no prompt can show. The browser sends a saved 0.0 as 0 when it runs a configuration again.
 _SAMPLING_NUMBERS = frozenset({"temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"})
 _REPLACEMENT_CHARACTER = "\ufffd".encode()
@@ -83,11 +88,27 @@ def compares_tokens(request: RequestSpec | RequestRecord) -> bool:
             and not CHECKS.isdisjoint(request.check_ids))
 
 
-def _entry(value: Any) -> tuple[int | None, bytes | None]:
+def separate_ids(data: dict[str, Any]) -> list[Any] | None:
+    """The token IDs that one response event gives outside its log probabilities, or None when it gives none."""
+    choices, extension = data.get("choices"), data.get("sglext")
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    # vLLM, then SGLang. SGLang's extension holds one list for each choice, and a request asks for one choice.
+    groups = [choice.get("token_ids"), choice.get("response_token_ids")]
+    if isinstance(extension, dict):
+        output_ids = extension.get("output_ids")
+        groups += output_ids if isinstance(output_ids, list) else [output_ids]
+    found = [group if isinstance(group, list) else [group] for group in groups if group is not None]
+    return [token_id for group in found for token_id in group] if found else None
+
+
+def _entry(value: Any, separate_id: Any = None) -> tuple[int | None, bytes | None]:
     if not isinstance(value, dict):
         return None, None
     # llama.cpp and mlx-lm call it "id". Other servers call it "token_id".
-    ids = [value[key] for key in ("id", "token_id") if value.get(key) is not None]
+    ids = [item for item in (value.get("id"), value.get("token_id"), separate_id) if item is not None]
+    # vLLM's return_tokens_as_token_ids writes the ID in place of the token's text.
+    if isinstance(token := value.get("token"), str) and (named := re.fullmatch("token_id:([0-9]{1,19})", token)):
+        ids.append(int(named[1]))
     if any(type(item) is not int or item < 0 or item != ids[0] for item in ids):
         return None, None
     raw = value.get("bytes")
@@ -105,10 +126,11 @@ def _spells(pieces: list[bytes], answer: bytes) -> bool:
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],
-                  *, unread_content: bool = False, usage_consistent: bool = True,
+                  *, returned_ids: list[Any] | None = None, unread_content: bool = False, usage_consistent: bool = True,
                   earlier_reasoning_tokens: int | None = None) -> AnswerTokens:
     """Keep what the server reported about this reply's tokens, or why that cannot be compared.
 
+    ``returned_ids`` are the IDs that the server gave outside the log probabilities, in ``reported``.
     The record holds the final usage event only. ``usage_consistent`` says whether earlier events agree with it,
     and ``earlier_reasoning_tokens`` is a count that the final event may leave out. ``unread_content`` says the
     reply also held content that the record does not keep.
@@ -131,6 +153,8 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         return unusable("request_failed")
     if record.reasoning or record.reasoning_tokens or earlier_reasoning_tokens or record.tool_calls:
         return unusable("reasoning_or_tool_call")
+    if not reported and returned_ids:
+        reported = [{} for _ in returned_ids]
     if not reported:
         return unusable("logprobs_not_returned" if payload.get("logprobs") is True else "logprobs_not_requested")
     if record.completion_tokens is None:
@@ -138,7 +162,9 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     if unread_content or not usage_consistent or record.finish_reason not in {"stop", "length"}:
         return unusable("token_data_incomplete")
 
-    entries = [_entry(value) for value in reported]
+    if returned_ids is not None and len(returned_ids) != len(reported):
+        return unusable("token_data_incomplete")
+    entries = [_entry(*pair) for pair in zip(reported, repeat(None) if returned_ids is None else returned_ids)]
     pieces = [raw for _, raw in entries]
     # An ID or bytes given for only some tokens would hide a difference if it were ignored.
     has_id, has_bytes = ({entry[part] is not None for entry in entries} for part in (0, 1))
@@ -177,14 +203,11 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
     if not complete:
         return unusable("token_data_incomplete")
 
-    def digest(tokens: list[str]) -> str:
-        return hashlib.sha256("\n".join(tokens).encode()).hexdigest()
-
     sequence = [f"{token_id}:{raw.hex()}" if identity == "id+bytes" else str(token_id) if identity == "id" else raw.hex()
                 for token_id, raw in entries]
     return AnswerTokens(request_sha256=request_sha256, identity=identity, count=len(sequence), sequence=sequence,
-                        sha256=digest(sequence),
-                        sha256_without_stop=digest(sequence[:-1] if may_end_with_stop else sequence),
+                        sha256=tokens_sha256(sequence),
+                        sha256_without_stop=tokens_sha256(sequence[:-1] if may_end_with_stop else sequence),
                         text_sha256=hashlib.sha256(record.output.encode()).hexdigest())
 
 
