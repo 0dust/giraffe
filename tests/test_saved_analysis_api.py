@@ -388,7 +388,8 @@ def test_matched_work_does_not_verify_speculation(tmp_path, capsys, drafts):
     assert pair["deltas"] == control["deltas"]
     warning, = [line for line in pair["warnings"] if "Matching workloads" in line]
     assert "speculation ran" in warning and "missing or zero" in warning.lower()
-    assert ("unavailable for A and B" in warning) == (drafts is None)
+    unavailable = "A and B" if drafts is None else "A"
+    assert f"Speculation counter and gauge values are unavailable for {unavailable}." in warning
     assert main(["experiment", "--target", "local", "--point", "point",
                  "--pair", "AB", str(path_a), str(path_b)]) == 0
     assert warning in " ".join(capsys.readouterr().out.split())

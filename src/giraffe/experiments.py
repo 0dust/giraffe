@@ -126,7 +126,7 @@ def _speculation_warning(a, b):
     note = ("Matching workloads cannot establish that speculation ran or caused a difference. "
             "Missing or zero counters do not prove it was off.")
     if missing:
-        note += f" Speculation measurements are unavailable for {' and '.join(missing)}."
+        note += f" Speculation counter and gauge values are unavailable for {' and '.join(missing)}."
     return note
 
 
