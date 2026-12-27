@@ -278,7 +278,8 @@ ISSUE_ORDER = (states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIV
 STOPPED_REASON_CODES = frozenset({"unfinished", "cancelled", "run_stopped", "budget_limited", "time_limited"})
 NOT_FINISHED = "not finished"
 # Why the run stopped, in a few words for "Not finished (…)" (``stopLabels`` in run-view.mjs).
-STOP_LABELS = {states.STOP_KIND_USER: "stopped by you", states.STOP_KIND_CANCELLED: "run cancelled",
+STOP_LABELS = {states.STOP_KIND_USER: "stopped by you", states.STOP_KIND_SHUTDOWN: "shut down",
+               states.STOP_KIND_CANCELLED: "run cancelled",
                states.STOP_KIND_DURATION: "time limit reached", states.STOP_KIND_REQUEST_BUDGET: "request limit reached",
                states.STOP_KIND_ERROR_THRESHOLD: "error limit reached", states.STOP_KIND_RATE_LIMIT: "rate limit reached",
                states.STOP_KIND_ENDPOINTS_UNRESPONSIVE: "endpoint stopped responding",

@@ -141,6 +141,7 @@ from .stats import cannot_meet_correctness as _cannot_meet_correctness  # noqa: 
 from .stats import percentile as percentile
 from .stats import request_stats as _stats
 from .stop_cause import StopCause as StopCause
+from .stop_cause import StopSignal
 from .stop_cause import cause_of as cause_of
 from .stop_cause import finished_fields as finished_fields
 from .stop_cause import latch_cause as latch_cause
@@ -306,9 +307,9 @@ def builtin_fixtures(config):
             for key, specs in fixtures.items()}
 
 
-def latch_report_cancellation(report, *, replace_soft: bool = True) -> StopCause:
+def latch_report_cancellation(report, kind: str = states.STOP_KIND_CANCELLED, *, replace_soft: bool = True) -> StopCause:
     """Apply the cancellation fallback through the same first-wins table."""
-    cause = latch_cause(cause_of(report), states.STOP_KIND_CANCELLED, replace_soft=replace_soft)
+    cause = latch_cause(cause_of(report), kind, replace_soft=replace_soft)
     report.observations["stop_cause"] = asdict(cause)
     report.abort_reason = cause.text
     return cause
@@ -353,7 +354,7 @@ class _Run:
         self.response_batches = {batch.scenario: batch for batch in response_batches(config)}
         self.pack_specs = pack_specs(config)
         self.progress = progress
-        self.stop = stop_event or asyncio.Event()
+        self.stop = stop_event or StopSignal()
         self.start = clock.monotonic()
         self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         self.load_custom_specs: list[RequestSpec] = []
@@ -479,7 +480,7 @@ class _Run:
 
     @property
     def user_stop_scope(self) -> str | None:
-        return self.stop_cause.scope if self.stop_cause is not None and self.stop_cause.kind == states.STOP_KIND_USER else None
+        return self.stop_cause.scope if self.reason in states.STOP_REQUEST_REASONS else None
 
     def _latch_stop(self, kind: str, text: str | None = None, *, scope: str | None = None,
                     replace_soft: bool = True) -> bool:
@@ -489,6 +490,12 @@ class _Run:
         self.stop_cause = cause
         self.stop_cause_sink(asdict(cause))
         return True
+
+    def _latch_requested_stop(self) -> bool:
+        """Latch the stop somebody asked for; only our own signal says who, so a caller's event means the user."""
+        kind = self.stop.kind if isinstance(self.stop, StopSignal) else None
+        return self.stop.is_set() and self._latch_stop(kind or states.STOP_KIND_USER,
+                                                       replace_soft=not self.inference_finished)
 
     def externally_cut_host_requests(self) -> dict[str, int]:
         if self.stop_cause is not None and self.stop_cause.kind == states.STOP_KIND_CANCELLED:
@@ -586,10 +593,14 @@ class _Run:
                      if k not in {"target", "completed", "sent", "load_workload_summary"}})
 
     def condition_reason(self, target, fallback=states.CONDITION_STOP_EARLY):
-        stop_kind = states.STOP_REASON_KIND.get(getattr(self, "reason", None))
-        if self.stop.is_set() or stop_kind == states.STOP_KIND_USER:
+        reason = getattr(self, "reason", None)
+        stop_kind = states.STOP_REASON_KIND.get(reason)
+        # The event and the clock speak only until a hard cause is latched.
+        undecided = reason is None or stop_kind in states.STOP_SOFT_KINDS
+        if (stop_kind in {states.STOP_KIND_USER, states.STOP_KIND_SHUTDOWN, states.STOP_KIND_CANCELLED}
+                or undecided and self.stop.is_set()):
             return states.CONDITION_STOP_RUN
-        if clock.monotonic() >= self.deadline or stop_kind == states.STOP_KIND_DURATION:
+        if stop_kind == states.STOP_KIND_DURATION or undecided and clock.monotonic() >= self.deadline:
             return states.CONDITION_STOP_TIME_LIMIT
         if self.remaining(target) == 0 or stop_kind == states.STOP_KIND_REQUEST_BUDGET:
             return states.CONDITION_STOP_REQUEST_BUDGET
@@ -780,7 +791,7 @@ class _Run:
             return rc.reason("budget_limited")
         if kind == states.STOP_KIND_ERROR_THRESHOLD:
             return rc.reason("error_threshold_reached", max_errors=self.config.stop_after_errors)
-        if kind in {states.STOP_KIND_CANCELLED, states.STOP_KIND_RATE_LIMIT}:
+        if kind in {states.STOP_KIND_SHUTDOWN, states.STOP_KIND_CANCELLED, states.STOP_KIND_RATE_LIMIT}:
             return rc.reason("run_stopped", stop_kind=kind)
         return None
 
@@ -1741,20 +1752,25 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
                                                                "budget_limited", "time_limited"})
         stopped_short_of_samples = (check.id in run.unfinished[target.name] and check.status == "inconclusive"
                                     and check.metrics.get("reason_code") == "insufficient_timing_samples")
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_USER:
+        if (interrupted or stopped_short_of_samples) and stop_kind in {states.STOP_KIND_USER, states.STOP_KIND_SHUTDOWN}:
             from .planning import count_plan
             plan = count_plan(run.config)
             planned = plan["planned_total"]
             if planned is None:
                 planned = run.config.max_requests
-            check.summary = user_stop_summary(len(run.records), planned)
+            check.summary = user_stop_summary(
+                len(run.records), planned,
+                "Stopped by you" if stop_kind == states.STOP_KIND_USER else "Stopped by a shutdown")
             if check.id in {"first_output", "correctness"}:
                 check.finding_summary = check.summary
-            # The sentence counts retained records; the reason counts charged sends, the plan's unit.
-            sent = run.sent_total(charged=True)
-            check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))
-                                    if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
-                                    check.reasons)
+            if stop_kind == states.STOP_KIND_USER:
+                # The sentence counts retained records; the reason counts charged sends, the plan's unit.
+                sent = run.sent_total(charged=True)
+                check.reasons = rc.lead(rc.reason("run_stopped_by_user", sent=sent, planned=max(planned, sent))
+                                        if planned is not None else rc.reason("run_stopped_by_user", sent=sent),
+                                        check.reasons)
+            else:
+                check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
             continue
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
             check.finding_summary = "Request budget reached before this check finished."
@@ -2323,8 +2339,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             outer_cancellation = exc
             # Internally setting the event for cleanup must not attribute a
             # timeout or forced task cancellation to an explicit user stop.
-            run._latch_stop(states.STOP_KIND_USER if run.stop.is_set() else states.STOP_KIND_CANCELLED,
-                            replace_soft=not run.inference_finished)
+            if run.stop.is_set():
+                run._latch_requested_stop()
+            else:
+                run._latch_stop(states.STOP_KIND_CANCELLED, replace_soft=not run.inference_finished)
             run.stop.set()
 
     public_config = config.model_copy(deep=True)
@@ -2520,8 +2538,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
             stopped.cancel()
             memory_monitor.cancel()
             await asyncio.gather(stopped, memory_monitor, return_exceptions=True)
-        if run.stop.is_set():
-            run._latch_stop(states.STOP_KIND_USER, replace_soft=not run.inference_finished)
+        run._latch_requested_stop()
         failures = Counter((record.target, record.condition_id) for record in run.records if _request_failed(record))
         for key, row in run.conditions.items():
             if row["failed"] != failures[key]:
