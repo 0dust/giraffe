@@ -16,9 +16,11 @@ From the repository root, use the [off config](../examples/experiments-speculati
 the [on config](../examples/experiments-speculation-on.yaml), and the
 [scored support pack](experiments/support-pack.json). The three
 fixtures check exact answers or a JSON object. Giraffe scores the answers at
-the selected load. This small pack exercises the workflow and measures only
-these repeated requests. Use representative questions and response lengths to
-answer a question about your own traffic.
+the selected load. The pack asks for multiword answers so a streaming server
+can expose generation pace. If you have older runs with the number-only
+return answer, collect fresh runs for both arms with the same pack revision.
+These results cover only the repeated requests in the pack. Choose representative
+questions and response lengths for your own traffic.
 
 Use a vLLM server you manage with streaming usage enabled for benchmark
 responses. The example uses `Qwen/Qwen2.5-1.5B-Instruct` on port 8000. Edit
@@ -175,6 +177,11 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
 
 ### Read the evidence
 
+- `matched` means the recorded workloads can be compared. Neither the
+  launch declaration nor a workload match verifies that speculation ran.
+  Missing or zero counters cannot tell you it was off. If the evidence
+  cannot establish the off/on contrast, report the endpoint differences
+  and leave the effect of speculation unresolved.
 - Start with each arm's acceptance outcome and the pair's qualification. In
   each pair, use `a.observation.counts` and `b.observation.counts` to reconcile
   the 60 scheduled requests with dispatches, sends, transport completions,
@@ -218,8 +225,10 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
   Differences in lengths, completions and drain can explain the arithmetic.
   Their underlying cause can remain unknown even in A/A controls.
 - Read first-answer and completion timing, generation pace, throughput,
-  errors and correctness with their sample counts and point scope. Short
-  answers can arrive in a single chunk. Giraffe withholds the pace delta
+  errors and correctness with their sample counts and point scope. Even
+  long answers can arrive in a single read or lack token counts at the
+  first and last answer reads. Giraffe withholds the
+  [generation pace](workloads.md#streaming-generation-pace) delta
   unless both arms have qualified pace for every valid response. Report
   correct, timely answers/s only with a configured timing limit and measured
   scoring, timing and observation time. If either arm has partial scoring,
@@ -242,16 +251,17 @@ giraffe compare runs/speculation/ba1-b --baseline runs/speculation/ba1-a
   Exit code 0 from `experiment` means analysis finished. Read each pair's
   reasons, warnings and individual run results before drawing conclusions.
 - Compare each arm's `serving_telemetry` in the export with **Server observations**
-  in its HTML report. vLLM counters cover valid scrape intervals that can extend
-  beyond the Load window and include other clients. Isolating the server
-  reduces interference but cannot link counters to individual requests.
+  in its HTML report. A vLLM telemetry interval spans two adjacent scrapes.
+  Valid intervals can extend beyond the Load window and include other clients.
+  Isolating the server reduces interference but cannot link counters to
+  individual requests.
   SGLang's latest scheduler gauges can describe an earlier interval, even
   after a fresh scrape. Keep series separate and never treat a gauge as a
   run-wide acceptance rate. See
   [speculative-decoding telemetry and coverage](workloads.md#serving-statistics).
 
 **Inconclusive example.** In a simulated matched pair, only one of two vLLM
-scrape intervals was usable. The server accepted 27 of 30 proposed draft
+telemetry intervals was usable. The server accepted 27 of 30 proposed draft
 tokens (90%) in that interval, but none of B's valid answers had scores. Both
 `deltas.correct_fraction` and `deltas.correct_work_per_second` are `null`.
 The acceptance ratio establishes neither a speedup nor preserved correctness.

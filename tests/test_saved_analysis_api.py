@@ -364,6 +364,50 @@ def test_saved_run_detail_omits_invalid_correct_count_from_failed_headline(tmp_p
     assert response.json()["report"]["finding"]["headline"].endswith("failed")
 
 
+@pytest.mark.parametrize("drafts", [None, 0, 5])
+def test_matched_work_does_not_verify_speculation(tmp_path, capsys, drafts):
+    from tests.test_spec_decode_telemetry import body, snapshot
+
+    a, path_a = _saved_load(tmp_path, "a", 0)
+    b, path_b = _saved_load(tmp_path, "b", 1)
+    browser = _browser(tmp_path)
+    control, = _experiment(browser, _pair("a", "b")).json()["pairs"]
+    assert not any("speculation" in warning for warning in control["warnings"])
+
+    a.observations["targets"] = {"local": {"deployment": {
+        "intended_change": ["extension.requested_speculative_config", "serving.launch_arguments"],
+    }}}
+    path_a.write_text(a.model_dump_json())
+    if drafts is not None:
+        b.observations["targets"] = {"local": {"serving_telemetry": {"snapshots": [
+            snapshot(body(0, 0, 0), 0), snapshot(body(drafts, 3 * drafts, drafts), 1),
+        ]}}}
+        path_b.write_text(b.model_dump_json())
+    pair, = _experiment(browser, _pair("a", "b")).json()["pairs"]
+    assert pair["status"] == control["status"] == "matched"
+    assert pair["deltas"] == control["deltas"]
+    warning, = [line for line in pair["warnings"] if "Matching workloads" in line]
+    assert "speculation ran" in warning and "missing or zero" in warning.lower()
+    assert ("unavailable for A and B" in warning) == (drafts is None)
+    assert main(["experiment", "--target", "local", "--point", "point",
+                 "--pair", "AB", str(path_a), str(path_b)]) == 0
+    assert warning in " ".join(capsys.readouterr().out.split())
+
+
+def test_one_token_reply_withholds_pace_delta_for_matched_pair(tmp_path):
+    paced = {"stream": True, "answer_reads": 2, "last_output_ms": 10,
+             "first_read_output_tokens": 1, "last_read_output_tokens": 10}
+    short = dict(paced, answer_reads=1, completion_tokens=1, output_tokens=1,
+                 last_output_ms=2, last_read_output_tokens=1)
+    for minute, name in enumerate("ab"):
+        _saved_load(tmp_path, name, minute, work=[paced, short])
+    pair, = _experiment(_browser(tmp_path), _pair("a", "b")).json()["pairs"]
+    assert pair["status"] == "matched"
+    assert pair["b"]["observation"]["generation"]["count"] == 1
+    assert pair["deltas"]["generation_p50_tokens_per_second"] is None
+    assert pair["deltas"]["completion_p50_ms"] == 0
+
+
 def test_partial_speculation_coverage_cannot_replace_missing_scores(tmp_path, capsys):
     from tests.test_spec_decode_telemetry import body, snapshot
 
@@ -384,7 +428,7 @@ def test_partial_speculation_coverage_cannot_replace_missing_scores(tmp_path, ca
     telemetry = pair["b"]["serving_telemetry"]
     assert telemetry["metrics"]["spec_decode_acceptance_ratio"]["value"] == pytest.approx(27 / 30)
     note = telemetry["attribution"]
-    assert "1/2 scrape intervals" in note and "partial coverage" in note
+    assert "1/2 telemetry intervals" in note and "partial coverage" in note
     assert "other traffic" in note and "neither request attribution nor speedup" in note
 
     args = ["experiment", "--target", "local", "--point", "point", "--pair", "AB", str(a), str(b)]

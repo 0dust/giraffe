@@ -16,6 +16,7 @@ from .analysis_wire import validate_experiment_side
 from .cli_parser import load_report
 from .deployment import deployment_diff, sanitize
 from .evidence import _has_non_finite
+from .launch_settings import LAUNCH_FIELD, SETTING_FIELDS
 from .load_observations import WINDOW_TOLERANCE_MS, observe_load
 from .models import SHAPES, RunReport, load_shape_label
 from .performance import SPEC_DECODE_ROWS
@@ -85,7 +86,7 @@ def _speculation_attribution(metrics):
         if len(coverage) == 1 and None not in coverage:
             observed, total = coverage.pop()
             partial = " (partial coverage)" if observed < total else ""
-            notes.append(f"vLLM counters cover {observed}/{total} scrape intervals{partial}.")
+            notes.append(f"vLLM counters cover {observed}/{total} telemetry intervals{partial}.")
         else:
             notes.append("vLLM counter coverage is unknown.")
     if gauges:
@@ -107,6 +108,26 @@ def _speculation(target_observations):
         "attribution": _speculation_attribution(metrics),
         "metrics": metrics,
     }, bounded=False)
+
+
+def _declares_speculation(deployment):
+    intended = _mapping(deployment).get("intended_change")
+    fields = intended if isinstance(intended, list) else [intended]
+    return (f"{LAUNCH_FIELD}.--speculative-config" in fields
+            or SETTING_FIELDS["--speculative-config"] in fields)
+
+
+def _speculation_warning(a, b):
+    missing = []
+    for label, side in (("A", a), ("B", b)):
+        metrics = _mapping(side["serving_telemetry"]).get("metrics", {})
+        if not any(_mapping(row).get("value") is not None for row in metrics.values()):
+            missing.append(label)
+    note = ("Matching workloads cannot establish that speculation ran or caused a difference. "
+            "Missing or zero counters do not prove it was off.")
+    if missing:
+        note += f" Speculation measurements are unavailable for {' and '.join(missing)}."
+    return note
 
 
 def _read_report(path: str) -> tuple[RunReport | None, str | None]:
@@ -458,6 +479,9 @@ def _compare_pair(order, a, b, target, point_id):
         warnings.append("Saved deployment evidence is invalid.")
         differences = deployment_diff(None, None)
     pair["deployment_differences"] = sanitize(differences, bounded=False)
+    if (_declares_speculation(deployment_a) or _declares_speculation(deployment_b)
+            or any(row["flag"] == "--speculative-config" for row in differences["launch_comparison"]["settings"])):
+        warnings.append(_speculation_warning(a_side, b_side))
     if differences["launch_comparison"]["status"] == "unverified":
         warnings.append("The declared launch setting change could not be verified.")
     if differences["confounded"]:
