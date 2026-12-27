@@ -942,9 +942,9 @@ comparison reports matched cold-rate differences.
 | `prefill` | Unique opening lines and an exact repeat at each configured length | New and reused token counts, server prefill time and the resulting rate when supported. vLLM supplies one server-wide rate per length. |
 | `sessions` | Fixed-history or live-response conversations, sequential turns and bounded concurrent sessions | Live history appends the completed final answer after stripping inline reasoning; fixed history uses the seeded session name at every turn. Sessions refill as each conversation finishes. Per-turn metrics, IDs, history/request hashes, requested delay and actual dispatch are saved. Failed/cancelled/truncated turns stop the session. Required history is never cropped. Conservative character admission can stop before the server context limit; actual tokens remain separate. |
 | `consistency` | Identical independent requests, sequentially then at selected load levels | SHA-256 answer hashes and modal agreement fraction are computed before retention removes bodies. Equality is byte-for-byte by default; whitespace normalization is explicit. Correctness, errors and repeatability stay separate. Variation is inconclusive unless `strict: true` makes it fail; full agreement can pass. Temperature/seed support is requested, not universally verified. |
-| `tool_calling` / `checks: [tools]` | Automatic tool selection using the built-in Delhi weather request or configured `tool_checks.fixtures` | Separate response protocol, tool-call and optional assistant-text outcomes. Calls must match the expected count, names, argument schemas and any exact argument values; call order is not enforced. No tool is executed. |
+| `tool_calling` / `checks: [tools]` | Automatic tool selection using the built-in Delhi weather request or configured `tool_checks.fixtures` | Separate response protocol, tool-call and optional assistant-text outcomes. Calls must match the expected count, names, argument schemas and any exact argument values; call order is not enforced. Each case is sent `samples` times and every attempt must pass. No tool is executed. |
 | `tool_checks` | Custom tool fixtures and complete/stream response modes | Every declared expectation must pass. Empty fixtures preserve the built-in weather check; omitted modes inherit the run streaming setting. See the mixed text/tool example below. |
-| `forced_tool_diagnostic` | Optional forced-selection probe when tool calling is selected | Diagnostic results appear separately. Forced success cannot establish automatic selection; forced failures do not independently fail automatic capability. |
+| `forced_tool_diagnostic` | Optional forced-selection probe when tool calling is selected | Runs once, after all other tool requests. Diagnostic results appear separately. Forced success cannot establish automatic selection; forced failures do not independently fail automatic capability. |
 
 Conversation fixtures, modes, generation options, schedules and seeds contribute
 to the workload fixture hash in the manifest, together with explicit versions in
@@ -1166,8 +1166,8 @@ on the wire.
 `modes: [complete]`, `[stream]` or `[complete, stream]` selects the request modes.
 Omitting modes runs both when global `stream: true`, and complete responses when
 `stream: false`. Any explicit streaming mode requires global streaming to be
-turned on. Every fixture/mode combination has its own sample coverage. The review
-screen includes these combinations in its request budget.
+turned on. The review screen includes every fixture/mode combination in its
+request budget.
 
 Request evidence shows separate **Response protocol**, **Assistant text** and
 **Tool calls** outcomes, the declared expectations, and retained actual calls.
@@ -1181,6 +1181,28 @@ Complete and streaming requests are independent generations. Different outputs d
 not by themselves prove that a runtime dropped text. Replayed identical outputs
 can establish reconstruction correctness; live runs establish only whether the
 observed responses met the declared acceptance requirements.
+
+### Repeated attempts
+
+Each fixture and conversation is sent `samples` times in each response mode, so a
+tool call that fails only sometimes can be caught. The global `samples` default is
+6 and multiplies tool requests; `test_options.tools.samples` (**Attempts per case**
+in the catalogue) changes it for this check only. Requests are serial and run in
+rounds: every case once, then every case again. The forced diagnostic runs once at
+the end. One wrong or failed attempt fails the check. An unverified or unfinished
+attempt prevents a pass. Results list the attempts passed for each case.
+
+A case whose first attempt ends in a request error (an HTTP error, a timeout or a
+malformed response), or cannot be prepared locally, is not repeated. A server that cannot handle a tool request
+therefore uses no more of `stop_after_errors` and `unresponsive_after_failures` than a
+single attempt, and the other checks and targets still run. Once a case has been
+answered, later errors are treated as intermittent and its attempts continue.
+
+Single-response requests use temperature 0 unless you set one, so repeats mostly
+expose variation in serving. Set `temperature` in `request_options` or in a
+fixture's `options` to test your production sampling. If `max_requests` or
+`max_duration_seconds` is too low for all attempts, the check is inconclusive and
+names the limit to raise.
 
 ### Tool-choice contract checks
 
@@ -1222,7 +1244,7 @@ this response honored the mode; it is not a guarantee about other prompts or mod
 Protocol/completeness, choice compliance, argument schemas, task expectations and
 assistant text have separate outcomes in JSON, HTML and request details. Giraffe
 assembles streamed fragments before evaluation. Timeouts, truncation and early EOF
-cannot pass `none`. Every configured fixture/transport pair needs coverage; budget
+cannot pass `none`. Every configured fixture/transport pair needs all its attempts; budget
 exhaustion cannot turn an incomplete matrix into a pass. Existing request, token,
 duration, concurrency and retention limits apply. Stored response bodies follow
 retention; configured expectations, sent tool options and verdicts remain available.
@@ -1844,8 +1866,10 @@ call IDs. Unplanned calls fail without being supplied results.
 Request and duration limits, cancellation, error-stop limits, response-size and
 output limits still apply. Histories also use the configured context ceiling,
 with a serialized UTF-8 byte admission bound for history and tool definitions.
-This is a heuristic because tokenization is endpoint-specific. A timeout, truncated answer, or exhausted budget leaves a
-conversation inconclusive; it never promotes a successful first call to a passed
+This is a heuristic because tokenization is endpoint-specific. Each conversation
+runs `samples` times per response mode, and every session must pass. A timeout, truncated
+answer, or exhausted budget leaves a conversation inconclusive, so a timed-out
+attempt counts as not verified rather than failed; it never promotes a successful first call to a passed
 conversation. A verified repeat remains a failure even if the response later
 truncates. Protocol/API errors, unexpected calls, and final-answer mismatches have
 separate reasons. A pass establishes the configured bounded conversation, not
@@ -1918,8 +1942,53 @@ successful inference request also leave placement unavailable with a short reaso
 placement is not shown.
 A baseline comparison shows both runs' placement and, for observed and memory-only
 readings, memory differences only for values with the same source, measure and
-device; readings that repeat a measure and device have no worker identity and are not compared. Placement never changes a check status, verdict, comparability or outcome;
-issue #13 tracks asserting an expected placement.
+device; readings that repeat a measure and device have no worker identity and are not compared. Without a declared expectation, placement never changes a check status,
+verdict, comparability or outcome.
+
+#### Expected placement
+
+`deployment.expected_placement` adds one required **Expected placement** result
+(check ID `placement`) to that target. It sends no request, and setting it does not change
+baseline comparability. [How to set it](running.md#check-where-the-model-was-loaded).
+
+| Expected | Passes when the runtime reports | Fails on |
+| --- | --- | --- |
+| `gpu` | The entire model on GPU | A CPU/GPU split, CPU |
+| `partial` | Any amount on GPU, including full GPU | CPU |
+| `cpu` | CPU only | A CPU/GPU split, full GPU |
+
+The result is inconclusive, never a CPU verdict, when:
+
+- Placement was not observed: any unavailable or memory-only reading described above.
+- The reading cannot be tied to the server that answered: a gateway route, a target that another
+  target names as `parent`, or a response in the run whose `X-Backend-Id` and `X-Replica-Id`
+  headers differ from the reading's. Both sides must carry exactly the same ones, or none; an
+  error response without them is ignored. Responses whose bodies name different `backend_id`
+  values are not tied either. The connection check before the run is not compared.
+  Test each server as its own target.
+- A response, or any part of a stream, names a model that is neither the requested one nor the
+  one whose placement was read. A model name a server does not send is not a mismatch.
+- The placement reading came from an HTTP cache (an `Age` header other than zero).
+- The loaded model's digest differs from a declared `deployment.model.digest`, or from any
+  digest Ollama lists as loaded for that model at the end of the run. It can list two after a
+  tag is pulled again. Case and a `sha256:` prefix are ignored, and 12 or more declared hex
+  characters match as a prefix. A missing digest is not a mismatch. The end-of-run digest and
+  the version shown count only from an uncached response with the same server headers as the
+  placement reading, and never from a collector.
+- llama.cpp reports a split and `gpu` is expected. It keeps some weights in host memory even
+  with every layer on the GPU, so use `partial`.
+- llama.cpp keeps every weight in host memory but allocated GPU memory for context or compute
+  buffers, and `cpu` is expected.
+
+A failure establishes a mismatch with the expectation, not its cause: drivers, libraries,
+free memory and server settings can all change placement.
+
+Limits: placement is read once, after the first successful request, so a later reload of the
+same model is not seen. Ollama's own figures are trusted, and its size can fall back to the
+model file size. With `cpu`, any GPU allocation Ollama reports counts as a mismatch. For
+llama.cpp, placement describes the weights: `gpu` can pass with the context cache in host
+memory. A load balancer that sends no backend header cannot be detected; other replicas stay
+unverified.
 
 
 ## Persistent multi-user work

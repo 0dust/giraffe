@@ -330,6 +330,25 @@ assert.equal(document.querySelector('.starting-gpu-memory'),null);
 
 
 @pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_expected_placement_result_shows_its_facts_without_request_metrics():
+    run_render_checks(r'''
+const placement=check('placement','fail',{title:'Expected placement',
+  summary:'Expected full GPU placement; the runtime reported CPU. This shows a mismatch, not its cause.',
+  detail:'Expected: full GPU placement\\nObserved: CPU\\nRuntime: ollama, version 0.12.5',
+  metrics:{expected:'gpu',observed:'cpu',gpu_share:0}});
+const saved=report([placement],{overall:'fail'});
+detail(saved);
+const card=document.querySelector('[data-finding="local:placement"]');
+assert(card.textContent.includes('Expected placement'));
+assert(card.textContent.includes('Expected full GPU placement; the runtime reported CPU. This shows a mismatch, not its cause.'));
+for(const line of ['Expected: full GPU placement','Observed: CPU','Runtime: ollama, version 0.12.5'])assert(card.textContent.includes(line));
+const html=renderCheck(placement,saved);
+assert.doesNotMatch(html,/0 \/ 0|Requests completed|More measurements|No request evidence|gpu_share|metrics-grid/);
+assert.match(renderCheck(check('serving','pass'),saved),/Requests completed/);
+''', dom=True)
+
+
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
 def test_results_and_performance_tabs_have_unique_host_memory_and_placement_help_ids():
     """F10 (PR 312): both report tabs render the comparison; each popover ID must resolve to its own tab."""
     import json

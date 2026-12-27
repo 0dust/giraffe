@@ -46,7 +46,7 @@ if _required_modules_available():
     from giraffe.stop_cause import StopSignal, cause_of, finished_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
-    from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
+    from giraffe.models import ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.message_content import without_pack_images
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
@@ -1455,15 +1455,16 @@ def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory
     all state ``message``; the preflight guard adds its ``target``, the open-file guard its ``errors``.
     ``server_message`` (the preflight server's own words) goes to stderr alone, under the line.
     """
-    from giraffe.models import CheckResult
+    from giraffe.models import CheckResult, planned_results
     reason = rc.reason("blocked_before_start", blocker=blocker)
     now = datetime.now(timezone.utc).isoformat()
     report = RunReport(run_id=directory.name, started_at=now, finished_at=now, overall="blocked",
                        abort_reason=message, manifest={
                            "config": config.model_dump(mode="json"), "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
-                       checks=[CheckResult(id=check, target=item.name, title=CHECK_NAMES[check],
+                       checks=[CheckResult(id=check, target=item.name, title=title,
                                            status="blocked", summary=message, reasons=[reason])
-                               for item in config.targets for check in config.checks])
+                               for item in config.targets for check, title in planned_results(
+                                   config.checks, item.deployment.expected_placement).items()])
     for check in report.checks:
         rc.check_reasons(check, labelled=True)
     _say(f"giraffe: preflight failed for {target}: {message}" if blocker == "preflight_failed"

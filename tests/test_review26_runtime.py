@@ -43,7 +43,7 @@ async def test_access_timeout_applies_to_initial_only_and_manifest_matches(monke
 
 async def test_tools_never_silently_disappear_when_suite_output_cap_matches_context(monkeypatch):
     monkeypatch.setattr(runner, "LLMClient", FakeClient)
-    report = await runner.run_suite(config(checks=["tools"], max_output_tokens=4096, context_limit=4096))
+    report = await runner.run_suite(config(checks=["tools"], samples=1, max_output_tokens=4096, context_limit=4096))
     assert len(report.requests) == 2
     assert {record.requested_max_tokens for record in report.requests} == {4096}
     assert all(record.scenario.startswith("tools_") for record in report.requests)
@@ -54,7 +54,8 @@ def test_recovery_allowance_records_request_limit_before_total_exhaustion(monkey
 
     async def scenario():
         monkeypatch.setattr(runner, "LLMClient", FakeClient)
-        configured = config(checks=["recovery", "tools"], max_requests=40, sustained_seconds=.05)
+        configured = config(checks=["recovery", "tools"], max_requests=40, sustained_seconds=.05,
+                            test_options={"tools": {"samples": 1}})
         report = await runner.run_suite(configured)
         assert len(report.requests) < 40
         assert report.observations["targets"]["one"]["sustained_batches"] > 0

@@ -6,9 +6,9 @@ import uuid
 
 import pytest
 
-from giraffe.models import RequestRecord, RunConfig, ToolConversationFixture
+from giraffe.models import RequestRecord, RunConfig
 from giraffe.runner import _Run
-from giraffe.tool_conversations import run_conversation
+from giraffe.workloads import tools
 from tests.test_tool_conversations import fixture
 
 
@@ -28,22 +28,21 @@ class ConversationClient:
             assistant_message={"role": "assistant", "content": output, "tool_calls": calls})
 
 
-def setup_conversation(**updates):
+def setup_conversation(value, mode="complete", **updates):
     events = []
     config = RunConfig.model_validate({"targets": [{"name": "local", "url": "http://localhost/v1", "model": "fake"}],
-        "checks": ["tools"], "max_requests": 10, "max_duration_seconds": 10,
+        "checks": ["tools"], "samples": 1, "tool_checks": {"conversations": [value], "modes": [mode]}, "max_requests": 10, "max_duration_seconds": 10,
         "context_limit": 8192, "max_output_tokens": 128, **updates})
     return _Run(config, events.append, None), config.targets[0], events
 
 
 @pytest.mark.parametrize("mode", ["complete", "stream"])
 async def test_conversation_plans_one_condition_and_keeps_turns_as_request_details(mode):
-    run, target, events = setup_conversation()
     value = fixture()
     value["steps"].append(copy.deepcopy(value["steps"][0]))
     value["steps"][1]["user_message"] = "Check again for this new question."
-    conversation = ToolConversationFixture.model_validate(value)
-    await run_conversation(run, target, ConversationClient(), conversation, mode)
+    run, target, events = setup_conversation(value, mode)
+    await tools(run, target, ConversationClient())
     assert len(run.records) == 3
     assert len(run.observations[target.name]["conditions"]) == 1
     row = run.observations[target.name]["conditions"][0]
@@ -58,12 +57,11 @@ async def test_conversation_plans_one_condition_and_keeps_turns_as_request_detai
 
 @pytest.mark.parametrize("cause", ["history", "budget", "failure"])
 async def test_conversation_shortfall_explains_dependent_turns_skipped(cause):
-    run, target, events = setup_conversation(max_requests=1) if cause == "budget" else setup_conversation()
     value = fixture()
     if cause == "history":
         value["steps"][0]["expected_calls"][0]["result"]["padding"] = "x" * 8192
-    await run_conversation(run, target, ConversationClient(fail_first=cause == "failure"),
-                           ToolConversationFixture.model_validate(value), "complete")
+    run, target, events = setup_conversation(value, **({"max_requests": 1} if cause == "budget" else {}))
+    await tools(run, target, ConversationClient(fail_first=cause == "failure"))
     row = run.observations[target.name]["conditions"][0]
     assert len(run.records) == row["sent"] == row["completed"] == 1
     assert row["planned"] == 2 and row["not_sent"] == 1

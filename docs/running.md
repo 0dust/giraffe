@@ -178,6 +178,40 @@ stale sample, or ambiguous device blocks the whole run before any inference.
 The saved report records each device's source, sample time, measured MiB,
 limit and outcome under `observations.targets.<name>.starting_gpu_memory`.
 
+### Check where the model was loaded
+
+A server can keep answering after an update while running the model on CPU. Declare where
+you expect the model, and the run fails if the server reports something else.
+
+```sh
+giraffe run --url http://localhost:11434/v1 --model llama3.2 \
+  --runtime-discovery ollama --expected-placement gpu
+```
+
+`gpu` needs the entire model on GPU, `partial` needs any amount on GPU (full GPU also
+passes) and `cpu` needs CPU only. Leave it unset to disable the check (the default).
+Only Ollama (`ollama`) and llama.cpp's router started with `--models-memory-margin`
+(`llamacpp`) report placement. llama.cpp normally keeps some weights in host memory, so use
+`partial` there. With another server the result is inconclusive.
+
+In the local UI, expand **Expected model placement** under the connection settings. The UI
+fields and CLI flags edit the first target. Configure other targets in YAML or JSON.
+
+```yaml
+config_version: 2
+targets:
+  - name: local
+    url: http://localhost:11434/v1
+    model: llama3.2
+    deployment:
+      discovery: ollama
+      expected_placement: gpu
+```
+
+A mismatch exits 1. A placement that cannot be verified is inconclusive and exits 2 with
+the default `--fail-on`. A mismatch does not establish its cause. See
+[expected placement](workloads.md#expected-placement) for the rules and limits.
+
 ### Reasoning models
 
 YAML `request_options` are defaults for ordinary requests: a fixture or request-pack
@@ -195,9 +229,23 @@ request_options:
 Models and servers differ: GPT-OSS takes `low`, `medium` or `high`; on Ollama,
 `none` falls back to `low` and still reasons. For models with on/off thinking, such
 as Qwen3, Ollama's `none` turns reasoning off. Ollama ignores `chat_template_kwargs`.
-A server may ignore a field it does not support, so check the reasoning output in
-the request evidence. When a server rejects a field, the preflight warning can point
-to `request_options` and the serving check reports the HTTP error. See
+A server may ignore a field it does not support. When a request sends
+`reasoning_effort: none` or `chat_template_kwargs: {enable_thinking: false}`, its
+request evidence shows that setting beside what the reply contained. It flags a
+mismatch if the reply still has reasoning, in a separate field or in inline reasoning
+tags. This does not change the answer score. The result is **Unverified** for
+`reasoning_effort: "off"`, `think: false`, `enable_thinking: false`,
+`thinking: {type: disabled}`, `chat_template_kwargs` with `thinking: false` or
+`reasoning_effort: none`, and `reasoning` with `effort: none`,
+`reasoning_effort: none`, `enabled: false` or `enable: false`. It is also
+**Unverified** when the request has any other reasoning or thinking setting, such as a
+token budget, `include_reasoning` or an empty `reasoning: {}`, and for replies that did
+not complete with an answer or only report reasoning tokens.
+Requests without one of these settings show no result. `report.json` keeps it in
+`requests[].reasoning_off` with every retention setting.
+
+When a server rejects a field, the preflight warning can point to `request_options`
+and the serving check reports the HTTP error. See
 [`examples/reasoning.yaml`](https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml).
 
 The optional context check verifies recall at 80% of the full declared window.
@@ -399,7 +447,7 @@ one the UI's **Run again** uses. The targets (endpoint, model and key) come from
 run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
 `--checks` replaces the checks:
 
-`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
+`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--expected-placement`, `--runtime-discovery`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
 
 ```sh
 giraffe run --from runs/before
