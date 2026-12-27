@@ -276,6 +276,36 @@ def test_token_timing_and_reasoning_that_another_check_recorded_name_its_window(
     assert rows(run(unverified), "full:tools")["itl"]["action"].startswith("Run a plain-text Generation check: ")
 
 
+@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("text", [None, "Let me check."])
+def test_tool_only_replies_name_the_window_with_answer_timing(monkeypatch, text, saved):
+    from giraffe.reporting import _without_response
+    from tests.test_client import run_virtual, setup_client, spec, tool_call, tool_event
+
+    async def scenario():
+        chunks = [tool_event({"content": text})] if text else []
+        client, _, _ = setup_client(monkeypatch, [
+            *chunks, tool_event({"tool_calls": [tool_call(arguments='{"city":')]}),
+            tool_event({"tool_calls": [{"index": 0, "function": {"arguments": '"Delhi"}'}}]}), tool_event({}, "tool_calls"),
+            b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":12,"total_tokens":17}}\n\n', b"data: [DONE]\n\n"])
+        async with client:
+            return await client.execute(spec(scorer="tool"))
+    reply = run_virtual(monkeypatch, scenario())
+    assert reply.valid and reply.tool_calls and reply.answer_reads == bool(text)
+    if saved:  # The default retention removes the calls of passing replies.
+        reply = _without_response(reply)
+        assert not reply.tool_calls
+    tools = reply.model_copy(update={"id": "tool", "target": "t", "check_ids": ["tools"], "scenario": "tools"})
+    answer = record("answer", **{**PACE_BASE, "start": 2000, "end": 3000, "check_ids": ["correctness"], "scenario": "correctness_c1"})
+    value = run(tools, answer)
+    named, found = assert_window_advice(value), rows(value, "full:tools")
+    for key in ("tpot", "generation_pace", *(() if text else ("answer_streaming", "completion_tail"))):
+        assert named["full:tools", key] == "full:correctness_c1", key
+        assert "Tool-call replies (1/1)" in found[key]["reason"], key
+    # Alone, the window still never blames the endpoint or a proxy for buffering.
+    assert not any("buffer" in f"{row.get('reason')} {row.get('action')}" for row in rows(run(tools), "full:tools").values())
+
+
 @pytest.mark.parametrize("updates", [
     {"status": "failed", "valid": False, "http_status": 429},
     {"status": "cancelled", "valid": False, "intentional": True, "error_code": "intentional_cancellation"}])

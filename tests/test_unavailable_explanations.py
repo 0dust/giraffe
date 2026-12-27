@@ -210,6 +210,13 @@ def _old_pace(r):
     ({"first_read_output_tokens": None}, "final_only_usage"), ({"last_read_output_tokens": None}, "final_only_usage"),
     ({"last_read_output_tokens": 11}, "final_only_usage"),
     ({"tool_calls": [{"function": {"name": "test"}}]}, "tool_call"),
+    *[({"tool_calls": [{"function": {"name": "test"}}], **updates}, "tool_call") for updates in (
+        {"answer_reads": 0}, {"answer_reads": 1}, {"output_tokens": 1}, {"output_tokens": None}, {"last_output_ms": None})],
+    # Saving removes the calls and keeps their finish reason and argument events; a value stays as it was.
+    ({"finish_reason": "tool_calls", "answer_reads": 0}, "tool_call"), ({"finish_reason": "tool_calls"}, None),
+    ({"output_events": [{"kind": "tool_arguments"}], "answer_reads": 0}, "tool_call"),
+    ({"tool_calls": [{"function": {"name": "test"}}], "valid": False}, "not_complete"),
+    ({"tool_calls": [{"function": {"name": "test"}}], "stream": False}, "not_streamed"),
     ({"reasoning": "private thought"}, "reasoning_unseparated"),
 ])
 def test_generation_pace_reason_matches_value(updates, code):

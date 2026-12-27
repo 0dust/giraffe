@@ -3074,14 +3074,26 @@ class RequestRecord(PersistedModel):
         return self.stream and self.answer_reads >= 2 and self.max_stream_gap_ms is not None
 
     @property
+    def returned_tool_calls(self) -> bool:
+        """Whether the reply called a tool. Saving can remove the calls, but not the finish reason or argument events."""
+        return (self.tool_call_reply or bool(self.tool_calls) or self.finish_reason in {"tool_calls", "function_call"}
+                or any(event["kind"] == "tool_arguments" for event in self.output_events))
+
+    @property
     def generation_pace_reason(self) -> tuple[str, str] | None:
         """Why answer-read boundary counts cannot establish generation pace."""
         if not self.valid or self.status != "completed":
             return "not_complete", "A valid completed reply is required."
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
-        if self.tool_call_reply:
+        reason = self._answer_pace_reason
+        # A tool call explains missing answer reads or counts better than the endpoint does.
+        if self.tool_call_reply or self.tool_calls or (reason and self.returned_tool_calls):
             return "tool_call", "Tool-call replies have no answer-token stream to time."
+        return reason
+
+    @property
+    def _answer_pace_reason(self) -> tuple[str, str] | None:
         if self.output_tokens is None:
             if self.completion_tokens is None:
                 return "no_usage", "Reply carried no token counts."
@@ -3093,8 +3105,6 @@ class RequestRecord(PersistedModel):
         if (self.first_output_ms is None or self.last_output_ms is None
                 or self.last_output_ms <= self.first_output_ms):
             return "no_timing", "First/last answer times were not recorded."
-        if self.tool_calls:
-            return "tool_call", "Tool-call replies have no answer-token stream to time."
         first, last = self.first_read_output_tokens, self.last_read_output_tokens
         if first is None or last is None or not 0 < first < last <= self.output_tokens:
             return "final_only_usage", "Token counts at the first and last answer reads were not recorded."

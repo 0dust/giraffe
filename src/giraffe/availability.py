@@ -620,8 +620,19 @@ def cache(key, row, f):
 def read_gap(key, row, f):
     if not f.streamed:
         return nonstreamed(f)
+    code, count = f.dominant(f.pace_reasons)
+    if code == "tool_call":
+        return pace_reason(key, f, code, count)
     return Explanation("too_few_samples", "Answers did not arrive in at least two separate network reads, so there is no first-to-last interval.",
                        "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
+
+
+def completion_tail(key, row, f):
+    code, count = f.dominant(f.pace_reasons)
+    if code == "tool_call":
+        return pace_reason(key, f, code, count)
+    return Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.",
+                       "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text.")
 
 
 def baseline(key, row, f):
@@ -680,7 +691,7 @@ RULES = {
     "first_reasoning": reasoning, "reasoning_tokens": reasoning, "reasoning_length": reasoning, "reasoning_read_gap": reasoning,
     "tpot": pace, "tpot_estimate": pace, "tpot_direct": token_timing, "generation_pace": pace,
     "answer_read_gap": read_gap, "longest_stream_pause": read_gap, "answer_streaming": read_gap,
-    "completion_tail": lambda k, r, f: Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.", "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text."),
+    "completion_tail": completion_tail,
     "client_preparation": lambda k, r, f: Explanation(
         "data_missing", f"Preparation time was not recorded for {sum(x.client_preparation_ms is None for x in f.population)}/{f.n} requests in this window.",
         "Open the request results (see Outcomes) for the requests without it."),
