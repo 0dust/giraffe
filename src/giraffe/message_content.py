@@ -77,6 +77,11 @@ def content_text(content: Any) -> str:
     return content or ""
 
 
+def text_chars(content: Any) -> int:
+    """The characters of text in a message, without the line breaks that content_text adds between parts."""
+    return sum(len(part["text"]) for part in content if part["type"] == "text") if isinstance(content, list) else len(content or "")
+
+
 def image_count(content: Any) -> int:
     return sum(part["type"] == "image_url" for part in content) if isinstance(content, list) else 0
 
@@ -126,7 +131,7 @@ class ImageData:
     def __init__(self, images: list[str]):
         self._images = images
         pieces = sum(len(image) // 8 for image in images)
-        self._mask = (1 << (32 * pieces).bit_length()) - 1  # 32 to 64 bits for each piece, of which 3 are set.
+        self._mask = (1 << (32 * pieces).bit_length()) - 1  # 32 to 64 bits for each piece, of which 4 are set.
         self._bitmap = bytearray((self._mask >> 3) + 1)
         for image in images:
             for start in range(0, len(image) - 7, 8):
@@ -136,18 +141,26 @@ class ImageData:
     def __bool__(self) -> bool:
         return bool(self._images)
 
-    def _bits(self, piece: str) -> tuple[int, int, int]:
+    def _bits(self, piece: str) -> tuple[int, int, int, int]:
         value = hash(piece)
-        return value & self._mask, value >> 20 & self._mask, value >> 40 & self._mask
+        return value & self._mask, value >> 12 & self._mask, value >> 24 & self._mask, value >> 36 & self._mask
 
-    def _may_contain(self, piece: str) -> bool:
-        return all(self._bitmap[bit >> 3] >> (bit & 7) & 1 for bit in self._bits(piece))
-
-    def contains(self, text: str) -> bool:
-        # Any 15 characters of an image hold one of its pieces whole, at one of 8 positions.
-        if len(text) >= 15 and not any(self._may_contain(text[start:start + 8]) for start in range(8)):
-            return False
-        return any(text in image for image in self._images)
+    def has_part_in(self, text: str) -> bool:
+        """Whether any 20 characters of the text come from an image. Shorter text must match whole."""
+        if len(text) < 20:
+            return any(text in image for image in self._images)
+        bitmap, mask = self._bitmap, self._mask
+        ruled_out = set()  # A repetitive answer asks for the same characters again and again.
+        # Any 20 characters of an image hold one of its pieces whole, with at least 5 characters after it.
+        for start in range(len(text) - 12):
+            piece = text[start:start + 8]
+            bit = hash(piece) & mask  # The first of its bits is enough to rule out most text.
+            if bitmap[bit >> 3] >> (bit & 7) & 1 and all(bitmap[bit >> 3] >> (bit & 7) & 1 for bit in self._bits(piece)):
+                part = text[start:start + 13]
+                if part not in ruled_out and any(part in image for image in self._images):
+                    return True
+                ruled_out.add(part)
+        return False
 
 
 def image_data(messages: Iterable[dict[str, Any]]) -> ImageData:
@@ -175,8 +188,6 @@ def without_quoted_images(value: Any, images: ImageData | None) -> Any:
         if match["data"] is None:
             return match[0]
         data = _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", match[0])).rstrip("=")
-        # The middle identifies the image even if the quote is cut or touches other text.
-        middle = data[max(0, len(data) // 2 - 10):len(data) // 2 + 10]
-        return IMAGE_DATA_OMITTED if images.contains(middle) else match[0]
+        return IMAGE_DATA_OMITTED if images.has_part_in(data) else match[0]
 
     return _QUOTED_DATA.sub(replace, value)

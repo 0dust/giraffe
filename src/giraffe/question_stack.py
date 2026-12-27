@@ -13,7 +13,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
-from .message_content import content_text, image_count, images_label
+from .message_content import content_text, image_count, images_label, text_chars
 from .models import RequestPackCase, RequestPackMessage
 
 OPENING_CHARS = 60
@@ -69,13 +69,11 @@ def message_chars(message: RequestPackMessage | dict[str, Any]) -> int:
     """Text characters sent for one message, including its tool-call JSON. Images have no known size."""
     value = _message(message)
     calls = value.get("tool_calls")
-    return len(content_text(value.get("content"))) + (len(_compact(calls)) if calls else 0)
+    return text_chars(value.get("content")) + (len(_compact(calls)) if calls else 0)
 
 
-def images_workload(messages: list[RequestPackMessage] | list[dict[str, Any]]) -> dict[str, int]:
-    """The request's image count, recorded only when it has images."""
-    count = sum(image_count(_message(message).get("content")) for message in messages)
-    return {"images": count} if count else {}
+def question_images(messages: list[RequestPackMessage] | list[dict[str, Any]]) -> int:
+    return sum(image_count(_message(message).get("content")) for message in messages)
 
 
 def tools_chars(tools: list[dict[str, Any]] | None) -> int:

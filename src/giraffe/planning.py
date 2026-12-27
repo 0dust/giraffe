@@ -26,7 +26,6 @@ from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
-from giraffe.message_content import image_count
 from giraffe.request_pack import active_pack, pack_summary, pack_settings
 from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, prefix_admitted, prefix_history_input_chars, prefix_trial_input_chars
@@ -1816,12 +1815,13 @@ def count_plan(config: RunConfig | ConfigDraft, *,
 def image_warnings(config: RunConfig | ConfigDraft) -> list[str]:
     """Say how many saved questions send images, and what their unknown size means for the plan."""
     from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
+    from giraffe.question_stack import question_images
 
     if active_pack(config):
-        count = sum(any(image_count(message.content) for message in case.messages) for case in config.request_pack.cases)
+        count = sum(question_images(case.messages) > 0 for case in config.request_pack.cases)
     elif custom_fixtures_used(config):
         try:
-            count = sum("images" in spec.workload for spec in load_custom_fixtures(config.custom_fixtures))
+            count = sum(question_images(spec.messages) > 0 for spec in load_custom_fixtures(config.custom_fixtures))
         except (OSError, ValueError):
             return []  # The run reports a missing or invalid file itself.
     else:

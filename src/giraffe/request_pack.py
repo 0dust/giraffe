@@ -14,7 +14,7 @@ from .models import (JUDGE_PROMPT_VERSION, JUDGE_VOTING_RULE,
 from .pack_results import CACHE_NOTE
 from .message_content import content_text, without_images
 from .question_data import parse_request_pack, read_question_bytes
-from .question_stack import images_workload, message_chars, tools_chars
+from .question_stack import message_chars, question_images, tools_chars
 
 CASE_SELECTOR_VERSION = "largest-remainder-v1"
 CONTROL_POLICY = "one-serial-request-per-case-v1"
@@ -121,7 +121,7 @@ def pack_specs(config: RunConfig) -> list[RequestSpec]:
             deadline_source="load" if consumer == "load" else "check" if timeout_check else "run",
             timeout_check=timeout_check,
             input_chars=sum(map(message_chars, case.messages)) + tools_chars(case.tools),
-            workload={"case_id": case.fixture_id, "request_source": "request_pack", **images_workload(messages)},
+            workload={"case_id": case.fixture_id, "request_source": "request_pack"},
             must_not_contain=case.must_not_contain,
         ))
     return specs
@@ -268,7 +268,7 @@ def pack_preview(config: RunConfig) -> dict[str, Any]:
             "cases": [{"fixture_id": spec.workload["case_id"], "scorer": spec.scorer,
                        "weight": cases[spec.workload["case_id"]].weight,
                        "input_chars": spec.input_chars,
-                       **({"images": spec.workload["images"]} if "images" in spec.workload else {}),
+                       **({"images": images} if (images := question_images(spec.messages)) else {}),
                        "requested": {"max_tokens": cases[spec.workload["case_id"]].max_tokens,
                                      "options": cases[spec.workload["case_id"]].options},
                        "effective": _effective(spec),

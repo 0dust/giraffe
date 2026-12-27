@@ -507,7 +507,9 @@ export function imageCount(message) {
 }
 export const imagesLabel = count => `${count} ${count === 1 ? 'image' : 'images'}`;
 export function messageChars(message) {
-  return codePoints(contentText(message)) + (message?.tool_calls?.length ? codePoints(JSON.stringify(message.tool_calls)) : 0);
+  // Text parts are counted one by one: contentText adds line breaks that are not sent.
+  const parts = Array.isArray(message?.content) ? message.content.filter(part => part.type === 'text').map(part => part.text) : [contentText(message)];
+  return parts.reduce((total, text) => total + codePoints(text), 0) + (message?.tool_calls?.length ? codePoints(JSON.stringify(message.tool_calls)) : 0);
 }
 export function toolsChars(tools) {
   return tools?.length ? codePoints(JSON.stringify(tools)) : 0;

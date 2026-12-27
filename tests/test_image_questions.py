@@ -167,10 +167,9 @@ def test_packs_and_fixtures_keep_image_messages_as_given(tmp_path):
     assert pack_specs(pack_config())[0].messages == MESSAGES
     spec, = load_custom_fixtures(custom_file(tmp_path))
     assert spec.messages == MESSAGES
-    # Two sources of the same question report the same size: its text, and how many images it has.
+    # Two sources of the same question report the same size: the characters of its text parts.
     for value in (spec, pack_specs(pack_config())[0]):
-        assert value.workload["images"] == 3
-        assert value.input_chars == len("Answer in one word.Which fruit?\nName é only.Pear")
+        assert value.input_chars == len("Answer in one word." "Which fruit?" "Name é only." "Pear")
 
 
 REFUSED = {
@@ -234,7 +233,7 @@ def test_run_sends_the_exact_bytes_scores_the_reply_and_saves_no_image(tmp_path,
     assert scored and all(record.score is True and record.output == "apple" for record in scored)
     for record in scored:
         assert record.evaluation.messages == without_images(MESSAGES)
-        assert record.workload["images"] == 3 and record.requested_input_tokens is None
+        assert record.requested_input_tokens is None
 
 
 @pytest.mark.realtime(reason="sends real loopback requests")
@@ -273,7 +272,7 @@ def test_an_answer_that_quotes_the_image_is_saved_without_it(tmp_path, stream):
 
 @pytest.mark.realtime(reason="sends real loopback requests")
 @pytest.mark.parametrize("retention", ["all", "none"])
-@pytest.mark.parametrize("fault", ["batch error", "swapped answer"])
+@pytest.mark.parametrize("fault", ["batch error", "swapped answer", "repeated answer"])
 def test_an_image_returned_to_another_question_is_removed(tmp_path, fault, retention):
     # transformers' load_image raises "Got {image}"; a server that batches can return that to the whole batch.
     questions = [case(fixture_id="first", messages=[user(text("Which fruit?"), image())]),
@@ -282,7 +281,7 @@ def test_an_image_returned_to_another_question_is_removed(tmp_path, fault, reten
     questions = [{**question, "scorer": "judge", "rubric": "Names the fruit."} for question in questions]
     output, path = tmp_path / "run", tmp_path / "giraffe.json"
     faulty = server(reject=f"Incorrect image source. Got {DATA}. Failed with") if fault == "batch error" else (
-        server(f"apple {data_url()}"))
+        server(f"apple {data_url() + DATA * (fault == 'repeated answer')}"))
     with faulty as (url, _), server('{"reason":"Same fruit.","verdict":true}') as (judge_url, judged):
         path.write_text(json.dumps({
             "config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}], "checks": ["correctness"],
@@ -290,10 +289,10 @@ def test_an_image_returned_to_another_question_is_removed(tmp_path, fault, reten
             "judging": {"judges": [{"name": "judge", "url": judge_url, "model": "judge"}]}}))
         main(["run", "--config", str(path), "--skip-preflight", "--output", str(output)])
     assert_no_image_data(output)
-    assert bool(judged) == (fault == "swapped answer") and not any(CANARY.encode() in body for body in judged)
+    assert bool(judged) == (fault != "batch error") and not any(CANARY.encode() in body for body in judged)
     records = {record.fixture_id: record for record in load_report(output).requests if record.fixture_id.startswith("pack:")}
     assert set(records) == {"pack:first", "pack:second", "pack:text"}
-    if fault == "swapped answer":
+    if fault != "batch error":
         assert {record.judgement.status for record in records.values()} == {"pass"}
     elif retention == "all":
         assert {record.server_message for record in records.values()} == {
@@ -400,8 +399,32 @@ def test_every_part_of_an_image_is_found():
     data = base64.b64encode(hashlib.sha512(b"fruit").digest() * 3).decode()
     images = image_data([user(image("data:image/png;base64," + data), image())])
     for length in range(1, 41):
-        assert all(images.contains(data[at:at + length]) for at in range(len(data) - length + 1)), length
-    assert not images.contains("a" * 20) and not images.contains("fruit")
+        assert all(images.has_part_in(data[at:at + length]) for at in range(len(data) - length + 1)), length
+    # Other text can touch the data, on either side and in any amount.
+    for before, after in ((0, 1), (1, 0), (7, 90), (90, 7), (300, 300)):
+        assert all(images.has_part_in("x" * before + data[at:at + 20] + "y" * after) for at in range(len(data) - 19))
+    assert not images.has_part_in("a" * 20) and not images.has_part_in("fruit") and not images.has_part_in("xy" * 300)
+
+
+@pytest.mark.parametrize("quoted", [DATA * 2, DATA * 4, DATA[:100] + DATA[200:300], DATA + "x" * 1000, "x" * 1000 + DATA,
+                                    base64.b64encode(b"another image" * 9).decode() + DATA],
+                         ids=["twice", "four times", "two parts", "text after", "text before", "two images"])
+def test_image_data_is_removed_whatever_it_touches(quoted):
+    images = image_data([user(image(), image(data_url(b"another image" * 9)))])
+    for prefix in ("", "data:image/png;base64,"):
+        assert without_quoted_images(f"see {prefix}{quoted} end", images) == f"see {prefix}[image data omitted] end"
+
+
+def test_a_run_reads_and_hashes_its_images_once(monkeypatch):
+    from giraffe import message_content, runner
+    from tests.test_judging import record
+
+    run = runner._Run(pack_config(), None, None)
+    monkeypatch.setattr(message_content, "_image_file", lambda url: pytest.fail("read an image during the run"))
+    for _ in range(2):
+        scored = score_response(runner._spec(run.pack_specs[0], "pack_control"), record(output="apple"))
+        assert scored.score is True and scored.evaluation.messages == without_images(scored.evaluation.messages)
+        assert OMITTED in json.dumps(scored.evaluation.messages)
 
 
 def test_no_field_of_a_record_keeps_the_image():
@@ -747,6 +770,25 @@ def test_pack_preview_counts_images_beside_the_text_size():
     assert "images" not in plain
 
 
+@pytest.mark.parametrize("shape", ["short_short", "long_long"])
+def test_a_fixture_label_named_images_does_not_make_it_an_image_question(tmp_path, shape):
+    from giraffe.load_test import _shape_sources
+    from giraffe.planning import image_warnings
+
+    def chosen(**updates):
+        path = custom_file(tmp_path, [{"role": "user", "content": "Which fruit?"}], **updates)
+        config = RunConfig(targets=[{"name": "local", "url": "http://local", "model": "test"}], checks=["load"],
+                           custom_fixtures=path)
+        plain = json.loads(Path(path).read_text())[0] | {"fixture_id": "plain", "workload": {}}
+        Path(path).write_text(json.dumps([*json.loads(Path(path).read_text()), plain]))
+        specs = load_custom_fixtures(path)
+        assert specs[0].workload == {**updates.get("workload", {}), "request_source": "custom_fixtures"}
+        assert image_warnings(config) == []
+        return [spec.fixture_id for spec in _shape_sources(config.load_test, shape.split("_")[0], specs)]
+
+    assert chosen(workload={"images": 2}) == chosen() == ["fruit", "plain"]
+
+
 def test_load_never_guesses_the_size_of_an_image_question():
     from giraffe.load_test import _shape_sources, saved_shape_warnings
     from giraffe.planning import request_plan
@@ -849,7 +891,7 @@ def test_results_show_the_image_was_sent_without_estimating_its_tokens():
     messages = json.dumps(without_images([user(text("Which fruit?"), image())]))
     browser_logic(r"""
 nodes['#request-dialog']={showModal(){this.shown=true;}};
-const record={id:'request-one',target:'local',fixture_id:'pack:fruit',scenario:'pack_control',check_ids:['correctness'],status:'completed',valid:true,score:true,elapsed_ms:30,output:'apple',output_chars:5,input_chars:12,tool_calls:[],workload:{images:1},evaluation:{scorer:'exact',expected:'apple',expected_provided:true,messages:MESSAGES}};
+const record={id:'request-one',target:'local',fixture_id:'pack:fruit',scenario:'pack_control',check_ids:['correctness'],status:'completed',valid:true,score:true,elapsed_ms:30,output:'apple',output_chars:5,input_chars:12,tool_calls:[],workload:{images:7},evaluation:{scorer:'exact',expected:'apple',expected_provided:true,messages:MESSAGES}};
 state.detail={report:{manifest:{config:{retention:'all'}},requests:[record]}};
 openRequest('request-one');
 const markup=nodes['#request-dialog'].innerHTML;

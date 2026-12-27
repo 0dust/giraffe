@@ -27,8 +27,7 @@ from referencing.exceptions import Unresolvable
 from giraffe import reason_codes as rc
 from giraffe import states
 from giraffe.cancellation_recipe import any_server_probes
-from giraffe.message_content import (ImageData, accepted_content, image_count, images_omitted, without_images,
-                                      without_quoted_images)
+from giraffe.message_content import (ImageData, accepted_content, image_count, images_omitted, without_quoted_images)
 from giraffe.models import (CHECK_NAMES, AnswerDiff, AnswerDiffSide, ChoiceDiagnostic, EvaluationEvidence,
                            RecallDiagnostic, RequestPackCase, RequestRecord, RequestSpec, ResponseWarning, RunConfig,
                            ToolCheckOutcome, ToolEvaluation, ToolExpectation,
@@ -1298,7 +1297,7 @@ def score_response(spec: RequestSpec, record: RequestRecord) -> RequestRecord:
         "recall_diagnostic": None,
         "forbidden_matches": None,
         "evaluation": EvaluationEvidence(
-            messages=without_images(spec.messages), scorer=spec.scorer, expected=spec.expected,
+            messages=spec.messages_without_images, scorer=spec.scorer, expected=spec.expected,
             expected_provided=spec.expected_provided or spec.expected is not None,
             rubric=spec.rubric, schema=spec.schema_, tool_expectation=expectation,
             must_not_contain=spec.must_not_contain,
@@ -1484,7 +1483,7 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
     cannot override target, messages, streaming, token budgets or response count.
     Explicit request token budgets and timeouts are independent of suite defaults.
     """
-    from giraffe.question_stack import images_workload, message_chars
+    from giraffe.question_stack import message_chars
 
     try:
         raw = Path(path).read_bytes()
@@ -1538,8 +1537,7 @@ def custom_fixture_snapshot(path: str) -> tuple[list[RequestSpec], str]:
             if spec.schema_ is not None:
                 validated_json_schema(spec.schema_)
             spec.input_chars = sum(map(message_chars, spec.messages))
-            spec.workload = {**spec.workload, "request_source": "custom_fixtures",
-                             **images_workload(spec.messages)}
+            spec.workload = {**spec.workload, "request_source": "custom_fixtures"}
             ids.add(spec.fixture_id)
             fixtures.append(spec)
         except (ValueError, TypeError, SchemaError, ModelValidationError) as error:

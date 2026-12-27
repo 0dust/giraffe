@@ -121,6 +121,7 @@ from .pack_results import (
 from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
+from .question_stack import question_images
 from .request_pack import pack_identity, pack_preview, pack_specs
 from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
@@ -358,7 +359,10 @@ class _Run:
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
-        self.images = image_data(message for spec in (*self.pack_specs, *self.load_custom_specs) for message in spec.messages)
+        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs) if question_images(spec.messages)]
+        self.images = image_data(message for spec in questions for message in spec.messages)
+        for spec in questions:
+            spec.prepare_images()
         self.progress = progress
         self.stop = stop_event or StopSignal()
         # After the questions are prepared: large images can take seconds, which no timing or limit may include.

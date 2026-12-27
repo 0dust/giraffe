@@ -158,13 +158,15 @@ def input_qualification(settings, size, records, *, floors=None):
 
 
 def _source_tokens(source, records=()):
+    from giraffe.question_stack import question_images
+
     # Source sizing preserves saved-question selection; it does not count outcomes.
     measured = [r.input_tokens for r in records
                 if r.fixture_id == source.fixture_id and r.valid and r.input_tokens is not None]
     if measured:
         return median(measured)
     # Used only to choose unchanged saved questions, never to qualify results.
-    if source.workload.get("images"):
+    if question_images(source.messages):
         return None  # Only the server knows how many tokens an image takes.
     chars = source.input_chars or sum(len(str(m.get("content") or "")) for m in source.messages)
     return chars / 4
@@ -204,14 +206,14 @@ def stress_budget_reason(settings, budget):
 
 def saved_shape_warnings(config):
     from giraffe.fixtures import load_custom_fixtures
-    from giraffe.question_stack import images_workload, message_chars, tools_chars
+    from giraffe.question_stack import message_chars, question_images, tools_chars
 
     if "load" not in config.checks:
         return []
     estimates = []
     budgets = []
     if config.request_source == "request_pack" and config.request_pack is not None:
-        estimates = [None if images_workload(case.messages) else
+        estimates = [None if question_images(case.messages) else
                      (sum(map(message_chars, case.messages)) + tools_chars(case.tools)) / 4
                      for case in config.request_pack.cases]
         cap = config.effective_check("load").get("max_output_tokens", config.max_output_tokens)

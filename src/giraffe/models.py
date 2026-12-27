@@ -21,7 +21,7 @@ from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationErr
 
 
 from . import __version__, states
-from .message_content import accepted_content, image_count, images_omitted
+from .message_content import accepted_content, image_count, images_omitted, without_images
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -2553,6 +2553,7 @@ class RequestSpec(Model):
     timeout_check: str | None = Field(default=None, exclude=True)
     timeout_setting: str | None = Field(default=None, exclude=True)
     _fixture_request_timeout_seconds: float | None = PrivateAttr(default=None)
+    _messages_without_images: list[dict[str, Any]] | None = PrivateAttr(default=None)
     load_point: dict[str, Any] | None = None
     requested_input_tokens: int | None = None
     requested_output_tokens: int | None = None
@@ -2562,6 +2563,14 @@ class RequestSpec(Model):
     @property
     def answer_checked(self) -> bool:
         return self.scorer != "none" or self.must_not_contain is not None
+
+    def prepare_images(self) -> None:
+        """Read and hash the images once. Copies of this request, one for each time it is sent, share the result."""
+        self._messages_without_images = without_images(self.messages)
+
+    @property
+    def messages_without_images(self) -> list[dict[str, Any]]:
+        return self._messages_without_images or without_images(self.messages)
 
     @model_serializer(mode="wrap")
     def serialize_optional_identity(self, handler):
