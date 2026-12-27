@@ -356,8 +356,9 @@ async def test_shutdown_that_cancels_the_journal_close_is_a_shutdown(tmp_path, c
 
 # --- 4. Every check family tells the same story ---
 
-SUMMARIZED = ("serving", "first_output", "generation", "context", "correctness", "json", "recovery", "prefill", "load")
-OTHERS = ("access", "cancellation", "sessions", "tools", "consistency", "multi_user", "prefix")
+SUMMARIZED = ("serving", "first_output", "generation", "context", "correctness", "json", "recovery", "prefill", "load",
+              "tools")
+OTHERS = ("access", "cancellation", "sessions", "consistency", "multi_user", "prefix")
 
 
 def stop_during(monkeypatch, check, event_type):
@@ -370,7 +371,7 @@ def stop_during(monkeypatch, check, event_type):
 
         async def execute(self, spec, **kwargs):
             type(self).sent += check in spec.check_ids
-            if type(self).sent == (1 if check in OTHERS else 2):
+            if type(self).sent == (1 if check in {*OTHERS, "tools"} else 2):
                 event.set()
             return await super().execute(spec, **kwargs)
 
