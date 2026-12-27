@@ -132,6 +132,20 @@ def test_single_read_explains_the_missing_interval_without_diagnosing_buffering(
         assert row["action"] == "Raise the output length. Check for buffering only if long answers still arrive all at once."
         if key in window["distributions"]:
             assert window["distributions"][key]["reason"] == row["reason"]
+    for key in ("answer_read_gap", "longest_stream_pause"):
+        assert window["metrics"][key]["action"] == window["metrics"]["generation_pace"]["action"]
+
+
+def test_missing_read_timing_does_not_imply_old_software_or_buffering():
+    missing = record(**{**PACE_BASE, "answer_reads": 0, "last_output_ms": None, "finish_reason": "tool_calls"})
+    rows = summary(report([missing]))["metrics"]
+    assert rows["generation_pace"]["cause"] == "data_missing"
+    assert "version" not in rows["generation_pace"]["action"]
+    single = record("single", **{**PACE_BASE, "answer_reads": 1})
+    for records in ([missing], [missing, single], [single, missing]):
+        gap = summary(report(records))["metrics"]["answer_read_gap"]
+        assert gap["cause"] != "not_applicable"
+        assert "buffer" not in gap["action"]
 
 
 def test_saved_single_read_diagnosis_is_recomputed_from_request_evidence():
@@ -501,16 +515,19 @@ def test_mixed_pace_reasons_always_keep_dominant_counts(dominant):
     assert '3/4' in row['reason']
 
 
-@pytest.mark.parametrize('reasoning_text,tool_reply', [('', False), ('private thought', False), ('', True)])
+@pytest.mark.parametrize('reasoning_text,tool_reply', [('', None), ('private thought', None), ('', 'retained'), ('', 'redacted')])
 def test_streamed_export_preserves_availability_when_dropping_text_in_memory(tmp_path, reasoning_text, tool_reply):
     import json
     from giraffe.cli import load_report
     from giraffe.report_stream import expanded_report_chunks
     values = {**PACE_BASE, 'output': 'answer', 'reasoning': reasoning_text}
-    if tool_reply:
+    if tool_reply == 'redacted':
+        values.update(output='', answer_reads=0, response_events=[{'kind': 'tool_call'}], last_output_ms=None)
+    elif tool_reply == 'retained':
         values.update(tool_calls=[{'function': {'name': 'test'}}], first_read_output_tokens=None, last_read_output_tokens=None)
     value = report([record(**values)],
-                   config={'targets': [{'name': 't'}], 'checks': ['generation'], 'retention': 'all'})
+                   config={'targets': [{'name': 't'}], 'checks': ['generation'],
+                           'retention': 'none' if tool_reply == 'redacted' else 'all'})
     raw = value.model_dump(mode='json')
     raw.pop('performance')
     raw.pop('conditions')

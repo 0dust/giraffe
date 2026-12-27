@@ -392,9 +392,10 @@ def pace_reason(key, f, code, count):
     if code == "truncated":
         return Explanation("data_missing", f"Receipt-event evidence was truncated on {count}/{m} valid replies.", "Collect a shorter response.")
     if code == "no_timing":
-        return Explanation("data_missing", f"First/last answer times do not establish an interval on {count}/{m} replies.", "Rerun with a current Giraffe version.")
+        return Explanation("data_missing", f"First/last answer times do not establish an interval on {count}/{m} replies.",
+                           "Check the recorded answer-read counts and timestamps.")
     if code == "tool_call":
-        return Explanation("not_applicable", f"Tool-call replies ({count}/{m}) have no answer-token stream to time.")
+        return Explanation("not_applicable", f"Tool-call replies ({count}/{m}) do not establish answer-token pace.")
     if code == "final_only_usage":
         return Explanation("endpoint_unsupported", f"The endpoint reported only a final token total on {count}/{m} replies; {name} needs token counts at the first and last streamed read.",
             "Use streamed logprobs or set request_options.stream_options.continuous_usage_stats: true on a compatible server.",
@@ -605,8 +606,15 @@ def cache(key, row, f):
 def read_gap(key, row, f):
     if not f.streamed:
         return nonstreamed(f)
-    return Explanation("too_few_samples", "Answers did not arrive in at least two separate network reads, so there is no first-to-last interval.",
-                       "Check the recorded answer-read counts; compare the endpoint directly if you suspect buffering.")
+    replies = f.good if key == "answer_streaming" else f.population
+    if all(r.stream and not r.read_timestamps_truncated for r in replies):
+        if all(r.answer_reads == 0 and r.has_tool_call_output for r in replies):
+            return Explanation("not_applicable", "Tool calls arrived without visible answer text, so there is no answer interval to time.")
+        if all(r.answer_reads == 1 and not r.has_tool_call_output for r in replies):
+            return Explanation("too_few_samples", "Each reply had just one network read with visible answer text, leaving no first-to-last interval.",
+                               SINGLE_READ_ACTION)
+    return Explanation("too_few_samples", "The recorded answer reads do not establish an interval.",
+                       "Check the recorded answer-read counts and timestamps.")
 
 
 def baseline(key, row, f):

@@ -128,6 +128,28 @@ async def test_missing_single_or_unproven_tokens_do_not_produce_direct_timing(mo
     assert record.tpot_estimate_ms is None
 
 
+@pytest.mark.parametrize("text", ["", "Checking"])
+def test_tool_output_does_not_call_for_a_timing_upgrade(monkeypatch, text):
+    from giraffe.reporting import _without_response
+    from tests.test_performance import report, summary
+
+    record = streamed(monkeypatch, [
+        (.1, sse({"content": text, "tool_calls": [{"index": 0, "id": "call", "type": "function",
+            "function": {"name": "test", "arguments": "{}"}}]})),
+        (.5, sse(finish="tool_calls", usage={"completion_tokens": 4})),
+        (.6, b"data: [DONE]\n\n")], scorer="tool")
+    assert record.valid and not record.tool_call_reply and record.answer_reads == int(bool(text))
+    for reply in (record, _without_response(record)):
+        assert reply.generation_pace_reason[0] == "tool_call"
+        rows = summary(report([reply], config={"targets": [{"name": "fake"}]}))["metrics"]
+        for key in ("tpot", "tpot_estimate", "generation_pace"):
+            assert rows[key]["cause"] == "not_applicable"
+            assert "Tool-call replies" in rows[key]["reason"] and rows[key]["action"] is None
+        if not text:
+            for key in ("answer_streaming", "answer_read_gap", "longest_stream_pause"):
+                assert rows[key]["cause"] == "not_applicable" and rows[key]["action"] is None
+
+
 async def test_tool_name_is_not_first_token_but_tool_arguments_are(monkeypatch):
     record, _ = await execute(monkeypatch, [
         (.1, sse({"tool_calls": [{"index": 0, "id": "call", "type": "function",

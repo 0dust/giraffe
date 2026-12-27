@@ -217,7 +217,8 @@ def expanded_report_chunks(path: Path):
                             "reasoning": "present" if record.reasoning.strip() else "",
                             "evaluation": None, "tool_calls": [{}] if record.tool_calls else [], "assistant_message": None,
                             "tool_conversation": None, "logprob_evidence": None,
-                            "response_events": [], "judgement": None}))
+                            "response_events": [{"kind": "tool_call"}] if record.has_tool_call_output else [],
+                            "judgement": None}))
             else:
                 metadata[key] = reader.value()
         if reader.peek() or not has_requests:
