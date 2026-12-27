@@ -1019,6 +1019,7 @@ def test_missing_usage_does_not_hide_a_changed_output_cap_behind_a_missed_deadli
     assert row["status"] == "inconclusive"
     assert [detail["code"] for detail in target["reason_details"] if detail["text"] == row["reason"]] == [
         "user_delivery_differs" if known else "user_delivery_incomplete"]
+    assert target["comparability"] == ("not_comparable" if known else "unknown")
 
 
 def test_incomplete_drained_work_does_not_confirm_a_changed_mix():

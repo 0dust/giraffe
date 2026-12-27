@@ -1211,8 +1211,9 @@ def _work_samples_changed(lengths, threshold):
             or (_WORK_DIFFERS if _length_mix_differs(lengths, threshold) else None))
 
 
-def _measured_token_work_changed(current, old, threshold, measure):
-    return _work_samples_changed([[measure(record) for record in cohort] for cohort in (current, old)], threshold)
+def _measured_token_work_changed(current, old, threshold, measure, *, left_out=(0, 0)):
+    return _work_samples_changed([[measure(record) for record in cohort] + [None]*count
+                                  for cohort, count in zip((current, old), left_out)], threshold)
 
 
 def _uncached_input_work_changed(current, old, threshold):
@@ -1749,12 +1750,15 @@ def _compare_interference_work(current, old, user_id, current_records, old_recor
         return [], text
 
     retained_ids, reasons, retained = [], [], []
+    unresolved = [evidence.get("unresolved_probe_heavy_request_ids", {}) for evidence in (current, old)]
     for role in ("control", "probe", "heavy"):
         field = f"{role}_request_ids"
-        cohorts = []
+        cohorts, left_out = [], []
         complete_sides = []
-        for evidence, records in ((current, current_records), (old, old_records)):
+        for evidence, records, overlaps in ((current, current_records, unresolved[0]), (old, old_records, unresolved[1])):
             ids = evidence.get(field, [])
+            left_out.append(len({rid for heavy in overlaps.values() for rid in heavy}.difference(ids) if role == "heavy"
+                                else overlaps.keys() - set(evidence.get("probe_request_ids", []))))
             cohort = [records[rid] for rid in ids if rid in records]
             complete = bool(ids) and len(cohort) == len(ids) == len(set(ids)) and all(
                 request_outcome(record) == "ok" for record in cohort)
@@ -1767,7 +1771,7 @@ def _compare_interference_work(current, old, user_id, current_records, old_recor
         if not retained[-1]:
             _comparison_reason(reasons, details, f"Matched {role} request evidence is incomplete.",
                                "user_delivery_incomplete", side=_missing_side(*complete_sides))
-        elif difference := _interference_role_work_changed(*cohorts, tolerance):
+        elif difference := _interference_role_work_changed(*cohorts, tolerance, left_out):
             code, side = _user_delivery_code(difference)
             _comparison_reason(reasons, details, f"Matched {role} work differs or lacks observed token evidence.",
                                code, side=side)
@@ -1781,7 +1785,9 @@ def _compare_interference_work(current, old, user_id, current_records, old_recor
         else:
             exposure = [[[records[rid] for rid in group] for group in groups]
                         for groups, records in zip(links, (current_records, old_records))]
-            difference = _heavy_work_per_probe_changed(exposure, tolerance)
+            difference = _heavy_work_per_probe_changed(
+                [zip(evidence["probe_request_ids"], groups) for evidence, groups in zip((current, old), exposure)],
+                tolerance, unresolved)
             if difference:
                 code, side = _user_delivery_code(difference)
                 _comparison_reason(exposure_reasons, details, "Matched heavy exposure per matched probe differs between runs.",
@@ -1793,8 +1799,12 @@ def _compare_interference_work(current, old, user_id, current_records, old_recor
     return list(dict.fromkeys(retained_ids)), " ".join(reasons) or None
 
 
-def _interference_role_work_changed(current, old, tolerance):
-    return _combine_work(_load_work_difference(current, old), _user_token_work_changed(current, old, tolerance))
+def _interference_role_work_changed(current, old, tolerance, left_out):
+    difference = _combine_work(_load_work_difference(current, old), _user_token_work_changed(current, old, tolerance))
+    if difference == _WORK_DIFFERS and any(left_out):
+        # Requests left out for missing evidence could explain a changed mix. Only token counts can rule that out.
+        return _user_token_work_changed(current, old, tolerance, left_out=left_out)
+    return difference
 
 
 def _interference_groups(evidence, records, exposure):
@@ -1815,26 +1825,41 @@ def _compare_interference_groups(current, old, tolerance, *, details=None):
                                   "user_delivery_incomplete", side=_missing_side(latest is not None, previous is not None))
     current_count = sum(len(pairs) for pairs in latest.values())
     old_count = sum(len(pairs) for pairs in previous.values())
+    unresolved = [evidence.get("unresolved_probe_heavy_request_ids", {}) for evidence, *_ in (current, old)]
+    reason = None
     if latest.keys() != previous.keys() or any(
             abs(Fraction(len(pairs), current_count) - Fraction(len(previous[identity]), old_count)) > tolerance / 100
             for identity, pairs in latest.items()):
-        return _comparison_reason([], details, "Matched logical short work or its proportions differ between runs.", "user_delivery_differs")
-    if len(latest) == 1:
+        text = "Matched logical short work or its proportions differ between runs."
+        complete = [not overlaps.keys() - set(evidence["probe_request_ids"])
+                    for (evidence, *_), overlaps in zip((current, old), unresolved)]
+        if all(complete):
+            return _comparison_reason([], details, text, "user_delivery_differs")
+        # Pairs left out for missing evidence could restore the same proportions.
+        reason = _comparison_reason([], details, text, "user_delivery_incomplete", side=_missing_side(*complete))
+    elif len(latest) == 1:
         return None  # The aggregate checks covered the only logical work group.
 
-    reason = None
-    for identity, pairs in latest.items():
-        current_controls, current_probes, current_heavy = zip(*pairs)
+    for identity in (identity for identity in latest if identity in previous):
+        current_controls, current_probes, current_heavy = zip(*latest[identity])
         old_controls, old_probes, old_heavy = zip(*previous[identity])
+        overlaps = [{rid: ids for rid, ids in run.items()
+                     if rid not in records or records[rid].workload.get("matched_work_sha256") in {identity, None}}
+                    for run, (_, records, _) in zip(unresolved, (current, old))]
+        left_out = [len(run.keys() - {probe.id for probe in probes})
+                    for run, probes in zip(overlaps, (current_probes, old_probes))]
         for role, cohorts in (("control", (current_controls, old_controls)), ("probe", (current_probes, old_probes))):
-            if difference := _interference_role_work_changed(*cohorts, tolerance):
+            if difference := _interference_role_work_changed(*cohorts, tolerance, left_out):
                 code, side = _user_delivery_code(difference)
                 text = _comparison_reason([], details, f"Matched {role} work differs for the same logical short work.",
                                           code, side=side)
                 reason = reason or text
         heavy_cohorts = [[record for group in run for record in group] for run in (current_heavy, old_heavy)]
-        if difference := _combine_work(_interference_role_work_changed(*heavy_cohorts, tolerance),
-                                       _heavy_work_per_probe_changed((current_heavy, old_heavy), tolerance)):
+        exposure = [[(probe.id, group) for probe, group in zip(probes, groups)]
+                    for probes, groups in ((current_probes, current_heavy), (old_probes, old_heavy))]
+        if difference := _combine_work(
+                _interference_role_work_changed(*heavy_cohorts, tolerance, [sum(map(len, run.values())) for run in overlaps]),
+                _heavy_work_per_probe_changed(exposure, tolerance, overlaps)):
             code, side = _user_delivery_code(difference)
             text = _comparison_reason([], details, "Matched heavy exposure per matched probe differs for the same logical short work.",
                                       code, side=side)
@@ -1864,15 +1889,24 @@ def _interference_exposure(evidence):
     return [links[probe] for probe in probes]
 
 
-def _heavy_work_per_probe_changed(exposure, tolerance):
-    def total(counts):
+def _heavy_work_per_probe_changed(exposure, tolerance, unresolved):
+    """Compare each probe's heavy requests, given as (probe ID, records) pairs for both runs."""
+    exposure = [dict(run) for run in exposure]
+    measures = (lambda _: 1, *_token_work_measures(record for run in exposure for group in run.values() for record in group))
+
+    def total(group, measure):
+        counts = [None] if group is None else [measure(record) for record in group]
         return None if None in counts else sum(counts)
 
-    measures = _token_work_measures(record for run in exposure for group in run for record in group)
-    return _combine_work(
-        _work_samples_changed([[len(group) for group in run] for run in exposure], tolerance),
-        *(_work_samples_changed([[total([measure(record) for record in group]) for group in run] for run in exposure], tolerance)
-          for measure in measures))
+    def changed(runs):
+        return _combine_work(*(_work_samples_changed([[total(group, measure) for group in run.values()] for run in runs],
+                                                     tolerance) for measure in measures))
+
+    difference = changed(exposure)
+    if difference == _WORK_DIFFERS and any(unresolved):
+        # Missing evidence can hide any number of overlaps for these probes.
+        return changed([run | dict.fromkeys(overlaps) for run, overlaps in zip(exposure, unresolved)])
+    return difference
 
 
 def _heavy_interference_peers(evidence, request_ids):
@@ -1881,9 +1915,13 @@ def _heavy_interference_peers(evidence, request_ids):
     request_ids = set(request_ids)
     for short in evidence.get("users", []):
         heavy = request_ids.intersection(short.get("heavy_request_ids", []))
-        if not heavy:
-            continue
+        unresolved = {pid: ids for pid, competitors in short.get("unresolved_probe_heavy_request_ids", {}).items()
+                      if (ids := [rid for rid in competitors if rid in request_ids])}
         peer_id = short.get("user_id")
+        if not heavy:
+            if unresolved:
+                peers[peer_id] = None  # Missing evidence leaves open whether this peer was exposed.
+            continue
         peers[peer_id] = {}
         if not peer_id or not short.get("qualified") or short.get("status") == "inconclusive":
             continue
@@ -1897,18 +1935,25 @@ def _heavy_interference_peers(evidence, request_ids):
         peers[peer_id] = {"user_id": peer_id, "matched_samples": len(matched),
                           "control_request_ids": [cid for cid, pid in zip(control, probe) if pid in matched],
                           "probe_request_ids": list(matched), "heavy_request_ids": sorted(heavy),
-                          "probe_heavy_request_ids": matched}
+                          "probe_heavy_request_ids": matched, "unresolved_probe_heavy_request_ids": unresolved}
     return peers
 
 
 def _compare_heavy_interference_work(current, old, current_records, old_records, tolerance, *, details=None):
-    if not current or current.keys() != old.keys():
-        return (), _comparison_reason([], details, "Matched short-peer exposure for this heavy user is missing or differs between runs.",
-                                      "user_delivery_differs" if current and old else "user_delivery_incomplete",
-                                      side=_missing_side(bool(current), bool(old)))
-    linked, first_reason = [Counter(), Counter()], None
-    for peer_id, latest in current.items():
-        previous = old[peer_id]
+    unmatched = [current.keys() - old.keys(), old.keys() - current.keys()]
+    first_reason = None
+    if not current or any(unmatched):
+        difference = _work_unrecorded(bool(current), bool(old)) or (
+            _WORK_DIFFERS if any(peers[peer] is not None for peers, extra in zip((current, old), unmatched) for peer in extra)
+            else _work_unrecorded(*[not extra for extra in unmatched]))
+        code, side = _user_delivery_code(difference)
+        first_reason = _comparison_reason([], details, "Matched short-peer exposure for this heavy user is missing or differs between runs.",
+                                          code, side=side)
+        if code == "user_delivery_differs":
+            return (), first_reason
+    linked = [Counter(), Counter()]
+    for peer_id in (peer_id for peer_id in current if peer_id in old):
+        latest, previous = current[peer_id], old[peer_id]
         if not latest or not previous:
             reason = _comparison_reason([], details, "Matched short-peer exposure for this heavy user is incomplete.",
                                         "user_delivery_incomplete", side=_missing_side(bool(latest), bool(previous)))
@@ -1923,8 +1968,12 @@ def _compare_heavy_interference_work(current, old, current_records, old_records,
     if first_reason:
         return (), first_reason
     if _work_samples_changed([list(counts.values()) for counts in linked], tolerance):
+        unresolved = [{rid: None for peer in peers.values() for ids in peer["unresolved_probe_heavy_request_ids"].values()
+                       for rid in ids} for peers in (current, old)]
+        code, side = _user_delivery_code(_work_samples_changed(
+            [list((counts | overlaps).values()) for counts, overlaps in zip(linked, unresolved)], tolerance))
         return (), _comparison_reason([], details, "Matched short-probe exposure per heavy request differs between runs.",
-                                      "user_delivery_differs")
+                                      code, side=side)
     return tuple({"probe_request_ids": counts.keys()} for counts in linked), None
 
 
@@ -1990,10 +2039,11 @@ def _token_work_measures(records, *, compare_visible=True):
     return measures
 
 
-def _user_token_work_changed(current, previous, tolerance, *, compare_visible=True):
+def _user_token_work_changed(current, previous, tolerance, *, compare_visible=True, left_out=(0, 0)):
     measures = _token_work_measures((record for cohort in (current, previous) for record in cohort),
                                    compare_visible=compare_visible)
-    return _combine_work(*(_measured_token_work_changed(current, previous, tolerance, measure) for measure in measures))
+    return _combine_work(*(_measured_token_work_changed(current, previous, tolerance, measure, left_out=left_out)
+                           for measure in measures))
 
 
 def _recovery_timing_work_changed(current, previous, threshold, *, first_answer):
