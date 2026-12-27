@@ -89,7 +89,7 @@ from .fixtures import (
 from .fixtures import builtin_fixtures as _builtin_fixtures
 from .identities import gateway_identities_only
 from .local_tokenizer import TokenizerUnavailable
-from .message_content import image_data
+from .message_content import image_data, without_quoted_images
 from .models import CHECK_NAMES as PUBLIC_CHECK_NAMES
 from .models import (
     CORE_CHECKS,
@@ -2735,9 +2735,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     report = RunReport(run_id=run_id, suite_version=__version__,
                      started_at=started_at, finished_at=_now(),
                      overall=overall_status(checks, verdict_reason or next(iter(target_abort_reasons.values()), None),
-                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest, checks=checks,
-                     requests=run.records, warnings=warnings, observations=observations,
-                     abort_reason=verdict_reason, limits_reached=sorted(run.limits_reached))
+                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest,
+                     requests=run.records, limits_reached=sorted(run.limits_reached),
+                     # Results can quote server text that is in no request, such as a runtime version or a model name
+                     # kept for comparison. Requests are already clean, and the manifest holds only the configuration.
+                     **without_quoted_images({"checks": checks, "warnings": warnings, "observations": observations,
+                                              "abort_reason": verdict_reason}, run.images))
     if outer_cancellation is not None:
         # Callers can send the partial report through the existing writer even
         # when asyncio.timeout converts this cancellation into TimeoutError.

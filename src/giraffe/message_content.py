@@ -204,7 +204,7 @@ def without_quoted_images(value: Any, images: ImageData | None) -> Any:
         return value
     if isinstance(value, dict):
         return {key: without_quoted_images(item, images) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [without_quoted_images(item, images) for item in value]
     if isinstance(value, BaseModel):
         return value.model_copy(update={name: without_quoted_images(getattr(value, name), images)

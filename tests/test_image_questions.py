@@ -83,8 +83,8 @@ def custom_file(tmp_path, messages=None, **updates):
 
 
 @contextmanager
-def server(answer="apple", *, reject=False, finish="stop", model="served"):
-    """A loopback chat server that keeps the exact bytes of every request."""
+def server(answer="apple", *, reject=False, finish="stop", model="served", facts=None):
+    """A loopback chat server that keeps the exact bytes of every request. ``facts``: its other JSON routes."""
     bodies = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -99,12 +99,12 @@ def server(answer="apple", *, reject=False, finish="stop", model="served"):
             self.wfile.write(body)
 
         def do_GET(self):
-            self.reply(404, b"{}")
+            self.reply(200 if self.path in (facts or {}) else 404, json.dumps((facts or {}).get(self.path, {})).encode())
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers["Content-Length"]))
             if not self.path.endswith("/chat/completions"):
-                return self.reply(404, b"{}")
+                return self.do_GET()
             bodies.append(raw)
             payload = json.loads(raw)
             if reject:
@@ -114,7 +114,7 @@ def server(answer="apple", *, reject=False, finish="stop", model="served"):
             if not payload.get("stream"):
                 return self.reply(200, json.dumps({"model": model, "choices": [{
                     "message": {"role": "assistant", "content": answer}, "finish_reason": finish}]}).encode())
-            events = [{"choices": [{"delta": {"content": answer}, "finish_reason": None}]},
+            events = [{"model": model, "choices": [{"delta": {"content": answer}, "finish_reason": None}]},
                       {"choices": [{"delta": {}, "finish_reason": finish}]},
                       {"choices": [], "usage": {"prompt_tokens": 900, "completion_tokens": 1, "total_tokens": 901}}]
             self.reply(200, b"".join(b"data: " + json.dumps(event).encode() + b"\n\n" for event in events)
@@ -536,11 +536,12 @@ def test_judges_receive_the_answer_without_the_question_image(tmp_path, question
 
 @pytest.mark.realtime(reason="sends real loopback requests")
 @pytest.mark.parametrize("retention", ["all", "failures", "none"])
-def test_saved_votes_hold_no_image_data_a_judge_returned(tmp_path, retention):
+@pytest.mark.parametrize("answers", [True, False], ids=["verdict", "no verdict"])
+def test_saved_votes_hold_no_image_data_a_judge_returned(tmp_path, retention, answers):
     # A judge never gets the image, but a server that also answers the questions has seen it.
     asked = case([user(text("Which fruit?"), image())], scorer="judge", rubric="Names the fruit.")
     output, path = tmp_path / "run", tmp_path / "giraffe.json"
-    verdict = json.dumps({"reason": f"Wrong for {data_url()} here.", "verdict": False})
+    verdict = json.dumps({"reason": f"Wrong for {data_url()} here.", "verdict": False}) if answers else data_url()
     with server("pear") as (url, _), server(verdict, model=f"judge {DATA}") as (judge_url, judged):
         path.write_text(json.dumps({
             "config_version": 2, "targets": [{"name": "local", "url": url, "model": "test"}], "checks": ["correctness"],
@@ -551,8 +552,35 @@ def test_saved_votes_hold_no_image_data_a_judge_returned(tmp_path, retention):
     assert_no_image_data(output)
     votes = [vote for record in load_report(output).requests if record.judgement for vote in record.judgement.votes]
     assert votes and {(vote.status, vote.verdict, vote.observed_model, vote.reason) for vote in votes} == {
-        ("completed", False, "judge [image data omitted]",
-         None if retention == "none" else "Wrong for data:image/png;base64,[image data omitted] here.")}
+        ("completed" if answers else "error", False if answers else None, "judge [image data omitted]",
+         "Wrong for data:image/png;base64,[image data omitted] here." if answers and retention != "none" else None)}
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("stream", [True, False], ids=["stream", "whole"])
+@pytest.mark.parametrize("retention", ["all", "failures", "none"])
+def test_saved_results_hold_no_image_data_a_server_reports_about_itself(tmp_path, retention, stream):
+    # This text is in no request: the model names kept to verify the placement, and what the runtime says it runs.
+    loaded = {"name": "test", "model": "test", "digest": f"sha256:{CANARY}", "size": 100, "size_vram": 100}
+    facts = {"/api/ps": {"models": [loaded]}, "/api/tags": {"models": [loaded]}, "/api/version": {"version": data_url()},
+             "/api/show": {"details": {"quantization_level": data_url()}}}
+    output, path = tmp_path / "run", tmp_path / "giraffe.json"
+    with server(model=data_url(), facts=facts) as (url, _):
+        path.write_text(json.dumps({
+            "config_version": 2, "checks": ["correctness"], "stream": stream, "retention": retention,
+            "targets": [{"name": "local", "url": url, "model": "test",
+                         "deployment": {"discovery": "ollama", "expected_placement": "gpu"}}],
+            "request_source": "request_pack", "request_pack": {"version": 1, "cases": [case()]}}))
+        main(["run", "--config", str(path), "--skip-preflight", "--output", str(output)])
+    assert_no_image_data(output)
+    report = load_report(output)
+    placement = next(check for check in report.checks if check.id == "placement")
+    # The names are compared as received.
+    assert [reason.params["cause"] for reason in placement.reasons] == ["identity_mismatch"]
+    assert "Model named in responses: 'data:image/png;base64,[image data omitted]'" in placement.detail
+    assert placement.metrics["runtime_version"] == "data:image/png;base64,[image data omitted]"
+    fields = report.observations["targets"]["local"]["deployment"]["fields"]
+    assert fields["model.quantization"]["reported"]["value"] == "data:image/png;base64,[image data omitted]"
 
 
 def test_a_run_reads_and_hashes_its_images_once(monkeypatch):
