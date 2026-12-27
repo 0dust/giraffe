@@ -29,11 +29,16 @@ def summary(monkeypatch, *, causes, pattern="constant", budget=3, targets=1, rea
     points = []
     for index, cause in enumerate(causes):
         point = deepcopy(template)
+        sent = budget // targets if index == 0 else 0
         point.update(id=f"condition-{index}", status="inconclusive", reason_code=cause,
                      reason=f"Full condition reason {index}. More detail stays here.",
                      window_reason='maximum run duration reached' if cause == 'time_limited' else None,
-                     dispatched=budget // targets if index == 0 else 0,
-                     groups=[{"valid": budget // targets if index == 0 else 0}])
+                     dispatched=sent, valid=sent, cut_short=cause == "time_limited",
+                     groups=[{"shape": template["shape"], "status": "inconclusive", "reason": f"Full condition reason {index}.",
+                              "dispatched": sent, "completed": sent, "valid": sent,
+                              "first_answer_p95_ms": 60 if sent else None, "completion_p95_ms": 85 if sent else None,
+                              "completed_requests_per_second": 1.5 if sent else None,
+                              "aggregate_output_tokens_per_second": 4.5 if sent else None}])
         points.append(point)
     run.observations[config.targets[0].name]["load_test"] = {"points": points}
     # Result aggregation must preserve the executor's complete condition records.
