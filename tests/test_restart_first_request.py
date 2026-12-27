@@ -5,6 +5,7 @@ import json
 
 import httpx
 import pytest
+from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from giraffe import runner, states
@@ -16,8 +17,10 @@ from giraffe.invocation import cli_invocation
 from giraffe.models import ConfigDraft, RequestRecord, RunConfig
 from giraffe.planning import request_plan
 from giraffe.reporting import compare_baseline
+from giraffe.request_outcome import request_outcome
 from giraffe.request_pack import pack_preview, pack_specs, restart_first_spec
 from giraffe.run_wire import api_report
+from giraffe.web import create_app
 from tests.test_gateway_attribution_review import restart_hook
 from tests.test_server_error_message import mock_http
 from tests.test_ui_question_navigation import navigation_browser
@@ -400,6 +403,37 @@ def test_advice_ignores_good_answers_that_ended_at_their_own_cap(monkeypatch):
     assert "raise test_options.serving.max_output_tokens above 32" in summary(answer, answer, exhausted, *[complete] * 4)
 
 
+def test_advice_names_the_setting_of_every_request_that_ran_out(monkeypatch):
+    def summary(config, *exhausted):
+        def reply(body):
+            if body["max_tokens"] in exhausted:
+                return stream({"reasoning_content": "Hmm"}, finish="length")
+            return answer(body, "K7P4")
+        with monkeypatch.context() as patch:
+            Server(patch, *[reply] * 40)
+            report, _, _ = run(patch, config)
+        assert {record.requested_max_tokens for record in report.requests
+                if request_outcome(record) == "budget_exhausted"} == set(exhausted)
+        return next(check for check in report.checks if check.id == "serving").summary
+
+    for extra in ("json", "generation"):
+        config = configured(checks=["access", "serving", extra], samples=5, restart_first_case="other", max_output_tokens=128,
+                            test_options={"serving": {"max_output_tokens": 32}, extra: {"max_output_tokens": 96}})
+        text = summary(config, 128, 96)
+        assert "raise max_output_tokens (" in text and "above 128" in text
+        assert f"test_options.{extra}.max_output_tokens above 96 " in text and "serving.max_output_tokens" not in text
+        assert "test_options.serving.max_output_tokens above 32 " in summary(config, 128, 32)
+        assert f"raise test_options.{extra}.max_output_tokens above 96 " in summary(config, 96)
+    # Each saved question with a limit of its own is named by that limit.
+    first, second = ({"fixture_id": name, "messages": [{"role": "user", "content": name}], "scorer": "contains",
+                      "expected": "K7P4", "max_tokens": cap} for name, cap in (("one", 48), ("two", 64)))
+    config = configured(checks=["access", "serving", "correctness"], samples=5, restart_first_case="one",
+                        request_pack={"version": 1, "cases": [first, second]}, max_output_tokens=128,
+                        test_options={"serving": {"max_output_tokens": 32}})
+    text = summary(config, 48, 64)
+    assert "raise request_pack.cases.0.max_tokens above 48 and request_pack.cases.1.max_tokens above 64 " in text
+
+
 def test_built_in_limits_are_reported_whenever_the_built_in_request_is_sent():
     for config in (configured(restart_first_case=None),
                    configured(targets=[TARGET, TARGET | {"name": "second", "restart_command": None}])):
@@ -412,6 +446,18 @@ def test_a_choice_that_waits_for_a_restart_does_not_block_overlapping_targets():
     assert configured(restart_target=None, **several).restart_first_case == "capital"
     with pytest.raises(ValidationError, match="one after another"):
         configured(**several)
+
+
+@pytest.mark.parametrize("path", ["/api/runs", "/api/config/cli", "/api/config/preview"])
+def test_the_web_api_checks_the_configuration_with_its_restart_applied(tmp_path, path):
+    config = configured(targets=[TARGET, TARGET | {"name": "second"}], overlap_models=True, restart_target=None)
+    client = TestClient(create_app(tmp_path, allow_restart_command=True), base_url="http://localhost")
+    body = {"config": config.model_dump(mode="json"), "mode": "cold-start", "restart_target": "local"}
+    if path.endswith("preview"):
+        body = body["config"] | {"restart_target": "local"}
+    response = client.post(path, json=body)
+    assert response.status_code == 422 and "one after another" in response.text
+    assert not list(tmp_path.glob("*/.web.json"))
 
 
 def test_settings_that_cannot_work_are_refused():

@@ -589,8 +589,7 @@ def test_request_pack_caps_keep_their_own_remedy():
                             request_pack={"version": 1, "cases": cases})
     records = [capped_record("request_pack", cap, case_id=f"case-{cap}") for cap in (32, 64)]
     guidance = runner._output_budget_guidance(settings, records, "serving")
-    assert guidance.startswith("the affected fixtures request 32, 64 tokens below the configured default; "
-                               "increasing max_output_tokens alone will not change those requests.")
+    assert guidance.startswith("raise request_pack.cases.0.max_tokens above 32 and request_pack.cases.1.max_tokens above 64 ")
 
 
 def test_missing_cap_usage_remedy_does_not_raise_output_budget(client, monkeypatch):
