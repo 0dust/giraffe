@@ -552,6 +552,12 @@ def test_separately_returned_ids_have_to_match_the_token_data(returned_ids, ids,
         assert evidence == reply("x", *STORY, reported=entries(*STORY, ids=(1, 2, 3, 4))).answer_tokens
 
 
+@pytest.mark.parametrize("count", [1, 2])
+def test_an_id_missing_only_for_the_listed_stop_token_is_unknown(count):
+    evidence = ends("x", "<eos>", completion_tokens=count, returned_ids=[1]).answer_tokens
+    assert evidence.reason == "token_data_incomplete"
+
+
 def test_separately_returned_ids_without_token_data_need_the_whole_count():
     def ids_only(*ids, **changes):
         return reply("x", reported=[], returned_ids=list(ids), text="Once upon", **{"completion_tokens": 3, **changes})

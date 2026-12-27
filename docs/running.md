@@ -626,8 +626,8 @@ unknown when a server lists a character made of several tokens, such as some emo
 as one entry. Ollama does this too.
 
 The listed text also has to equal the answer. Only spaces around it and a final
-stop token can be extra. mlx-lm sends token IDs without text, so there only the
-token count is checked.
+stop token can be extra. When a server sends token IDs without text, as mlx-lm does,
+only the token count is checked.
 
 Giraffe trusts the server's count. It cannot notice a token that the server neither
 shows, counts nor lists. A server that counts too few tokens and also leaves as many
