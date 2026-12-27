@@ -58,6 +58,7 @@ CHECK_DETAILS = {
         "Sends fresh prompts at each configured token length, then repeats the last prompt once, one request at a time. "
         "Reports median tokens/s from the server's processed-token count and prefill time when counts agree. "
         "A fresh prompt qualifies with at most 10% reuse. An exact repeat qualifies with at least 50% reuse. "
+        "On vLLM, reports a separate server-wide rate per length from its metrics, never as a sample or comparison. "
         "Missing or conflicting evidence leaves the rate unavailable. Baseline reports show descriptive cold-rate "
         "changes for comparable samples. Prompt processing rates do not affect acceptance."
     ),
