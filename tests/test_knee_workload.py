@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import random
 from collections import Counter
 from math import ceil
 
@@ -22,8 +23,9 @@ def configured(**options):
     return RunConfig(**({"targets": [TARGET], "checks": ["knee"], "limits": {"min_samples": 4}} | options))
 
 
-def simulate(monkeypatch, config, *, behavior="plateau", capacity=None):
+def simulate(monkeypatch, config, *, behavior="plateau", capacity=None, seed=None, repeat_speed=None):
     stop = asyncio.Event()
+    rng = random.Random(seed) if seed is not None else None
     workers = asyncio.Semaphore(capacity) if capacity else None
     sent, updates = [], []
 
@@ -47,6 +49,13 @@ def simulate(monkeypatch, config, *, behavior="plateau", capacity=None):
                 async with workers:
                     if repeat and behavior == "noisy" and spec.workload["window"] == 2:
                         await asyncio.sleep(.125)
+                    if repeat_speed is not None:
+                        # A noisy pilot with different order rates, then a
+                        # persistent shift in both orders of the same mix.
+                        speed = repeat_speed if repeat else (1.06 if spec.workload["window"] == 1 else .94)
+                        type(self).delay *= (.8, 1., 1.2)[(len(sent) - 1) // 2 % 3] / speed
+                    if rng:
+                        await asyncio.sleep(rng.uniform(.01, .15))
                     if spec.messages[-1]["content"] == "long":
                         await asyncio.sleep(type(self).delay)
                     record = await super().execute(spec, **kwargs)
@@ -164,13 +173,13 @@ def test_mixed_queue_cannot_certify_a_later_knee_by_renaming_fixtures(monkeypatc
     ("plateau", {"max_requests": 31}, states.STOP_REQUEST_BUDGET),
     ("plateau", {"max_duration_seconds": 4.5}, states.STOP_MAX_DURATION),
     ("stop", {}, states.STOP_CANCELLED_BY_USER),
-    ("noisy", {}, "Repeated throughput measurements differed by more than 10%."),
+    ("noisy", {}, "Throughput changed between measurements"),
 ])
 def test_remeasurement_cannot_override_a_stop_or_persistent_noise(monkeypatch, behavior, limits, cause):
     report, sent, _, _ = simulate(monkeypatch, mixed_queue(**limits), capacity=2, behavior=behavior)
     result = check(report, "knee")
     assert result.status == "inconclusive" and result.metrics["knee"] is None
-    assert result.metrics["stop_reason"] == cause
+    assert result.metrics["stop_reason"].startswith(cause)
     first, short, repeat = result.metrics["points"]
     assert short["superseded"] and short["concurrency"] == repeat["concurrency"] == 2
     assert repeat["complete"] == (behavior == "noisy")
@@ -188,14 +197,37 @@ def test_repeat_must_agree_with_the_original_after_allowing_for_idle_slots(monke
     assert [point["concurrency"] for point in result.metrics["points"]] == [1, 2, 2]
 
 
-def test_symmetric_order_can_repeat_the_same_drain_bias(monkeypatch):
-    cases = [{"fixture_id": str(i), "messages": [{"role": "user", "content": text}], "scorer": "none"}
-             for i, text in enumerate(("long", "short", "long"))]
-    config = configured(request_source="request_pack", request_pack={"version": 1, "cases": cases})
-    report, _, _, _ = simulate(monkeypatch, config, capacity=2)
+@pytest.mark.parametrize("speed", [.8, .85, 1.15, 1.2])
+def test_noisy_mixed_pilot_cannot_hide_a_persistent_speed_change(monkeypatch, speed):
+    report, _, _, _ = simulate(monkeypatch, mixed_queue(), capacity=2, repeat_speed=speed)
     result = check(report, "knee")
     assert result.status == "inconclusive" and result.metrics["knee"] is None
-    assert_reasons(result, "knee_not_established", sentence="drain")
+    assert_reasons(result, "knee_not_established", sentence="changed between measurements")
+    first, second = result.metrics["points"]
+    assert first["superseded"] and first["concurrency"] == second["concurrency"] == 1
+    assert all(w["relative_error"] > .025 for w in first["windows"])
+
+
+@pytest.mark.parametrize("budget", [None, 279])
+def test_symmetric_drain_bias_revisits_the_lower_level(monkeypatch, budget):
+    cases = [{"fixture_id": str(i), "messages": [{"role": "user", "content": text}], "scorer": "none"}
+             for i, text in enumerate(("long", "short", "long"))]
+    config = configured(request_source="request_pack", request_pack={"version": 1, "cases": cases},
+                        max_requests=budget)
+    report, _, _, _ = simulate(monkeypatch, config, capacity=2)
+    result = check(report, "knee")
+    points = result.metrics["points"]
+    short, longer = [p for p in points if p["concurrency"] == 2]
+    assert short["superseded"] and not longer.get("superseded")
+    assert any(p["concurrency"] == 4 and not p.get("superseded") for p in points)
+    if budget:
+        assert len(report.requests) == sum(p["sent"] for p in points) == budget
+        assert longer is points[-1] and not longer["complete"]
+        assert result.status == "inconclusive" and result.metrics["knee"] is None
+        assert result.metrics["stop_reason"] == states.STOP_REQUEST_BUDGET
+        return
+    assert result.status == "pass" and result.metrics["knee"] == 2
+    assert longer["sent"] > short["sent"]
     for point in result.metrics["points"]:
         first, second = point["windows"]
         assert point["complete"]
@@ -207,6 +239,34 @@ def test_each_window_must_support_the_pooled_boundary_even_within_noise_toleranc
     result = check(report, "knee")
     assert result.status == "inconclusive" and result.metrics["knee"] is None
     assert_reasons(result, "knee_not_established", sentence="windows did not establish the same knee")
+    assert "Still variable" in result.metrics["stop_reason"]
+    attempts = [p for p in result.metrics["points"] if p["concurrency"] == 4]
+    sizes = [p["windows"][0]["sent"] for p in attempts]
+    assert len(sizes) >= 3 and sizes == sorted(set(sizes)) and sizes[-1] == 512
+    assert all(p.get("superseded") for p in attempts[:-1]) and not attempts[-1].get("superseded")
+
+
+@pytest.mark.parametrize("capacity", [2, 4, 8, 12])
+def test_stable_queues_with_variable_request_times(monkeypatch, capacity):
+    report, _, _, peak = simulate(monkeypatch, mixed_queue(), capacity=capacity, seed=12345)
+    result = check(report, "knee")
+    assert result.status == "pass" and result.metrics["knee"] == capacity, result.summary
+    points = result.metrics["points"]
+    assert any(p.get("superseded") for p in points)
+    assert len(report.requests) == sum(p["sent"] for p in points)
+    assert peak <= result.metrics["cap"]
+    for point in points:
+        if not point.get("superseded"):
+            rates = [w["throughput_rps"] for w in point["windows"]]
+            assert max(rates) <= 1.1 * min(rates)
+
+
+def test_large_user_minimum_or_fixture_cycle_cannot_repeat_at_the_same_size():
+    config = configured(limits={"min_samples": 1000})
+    for width in (2, 1200):
+        count = window_size(config, 2, width)
+        assert count >= 1000 and count % width == 0
+        assert window_size(config, 2, width, previous=count) is None
 
 
 @pytest.mark.parametrize(("level", "width"), [(4, 2), (8, 3), (16, 37), (64, 7), (512, 1)])
@@ -227,7 +287,9 @@ def test_unreliable_second_measurement_cannot_support_a_knee(monkeypatch, behavi
     result = check(report, "knee")
     assert result.status == "inconclusive" and result.metrics["knee"] is None
     assert result.metrics["stop_reason"] and peak == 2
-    first, last = result.metrics["points"]
+    first, *replaced, last = result.metrics["points"]
+    assert all(p["superseded"] for p in replaced)
+    assert bool(replaced) == (behavior == "noisy")
     assert first["complete"] and first["errors"] == 0
     assert (last["errors"] > 0) == (behavior != "noisy")
     assert_reasons(result, "knee_not_established", sentence="No knee established.")

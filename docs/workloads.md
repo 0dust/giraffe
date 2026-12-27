@@ -193,16 +193,19 @@ keep that loss within 5% for equal-duration requests on any fixed number of
 identical workers up to the requested concurrency. Higher levels can therefore
 require more requests.
 
-When the two rates differ by more than 5%, a short window can end with
-too few requests in flight. Giraffe remeasures that level once if the
-slower window averaged below 95% of the requested concurrency and the
-rates per occupied slot agree within 10%. Both new windows cover at least
-20 requests per worker, rounded up to whole workload cycles. Windows already
-that long are never repeated. The same run limits apply throughout.
-The original measurement stays in the results as superseded. Only the
-longer pair contributes to the curve. All four windows must still agree
-within 10% after allowing for idle slots. A failed or interrupted repeat
-leaves the estimate inconclusive.
+If the two windows disagree, drain leaves too many slots idle or the
+curve gives conflicting answers, Giraffe can revisit a level with longer
+windows. Each window grows to four times its previous size or 20 requests
+per worker, whichever is larger. Growth stops at the larger of 512 requests
+and 60 requests per worker, rounded up to whole workload cycles. An initial
+window already that large does not grow. A run can still require thousands
+of requests. The same request and time limits apply throughout.
+
+Earlier attempts stay visible as superseded. Giraffe uses the latest pair
+for each level and checks it against every earlier attempt at that level.
+For noisy samples it compares the combined rates of the two pairs. For
+precise samples it compares all four window rates. A difference over 10%
+after allowing for idle slots prevents an estimate.
 
 A candidate must reach 95% of the highest measured throughput, after a gain
 of at least 25% on a measured doubling. Two higher levels must stay in that
@@ -211,12 +214,20 @@ Giraffe probes gaps near the boundary until it has measured the first qualifying
 integer and its lower neighbour. Every new point can move the boundary.
 
 Both window orders must independently support the same estimate as the
-combined curve. When requests take different amounts of time, even both
-orders can leave slots idle during drain. Giraffe checks whether a lower
-level could reach the 95% band if all slots stayed busy at the observed
-mean request duration. If so, it reports an inconclusive result and keeps
-the measured rates. Increasing `limits.min_samples` can reduce the influence
-of the last few requests.
+combined curve. Giraffe checks whether filling idle slots at the observed
+mean request duration could move a lower level into the band or raise the
+peak enough to exclude the candidate. Only measured rates support an
+estimate. If the boundary remains sensitive to drain or variation at the
+growth limit, discovery is inconclusive.
+
+To decide where to collect more evidence, Giraffe estimates variation in
+client request duration separately for each fixture within each window.
+When multiple levels are within 10% of peak, their relative standard
+errors must be at most 2.5%, half the plateau band. A single observation
+per fixture cannot establish that precision. This sampling rule cannot
+guarantee accuracy under correlated delays or changing service speeds.
+Client and network overhead can shift the measured knee away from a
+server's worker count.
 
 A pass means the measurements support that estimate. Discovery stays
 inconclusive if the range is too short, throughput stays flat or keeps scaling,

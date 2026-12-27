@@ -1,6 +1,6 @@
 import pytest
 
-from giraffe.knee_search import choose
+from giraffe.knee_search import choose, next_measurement
 
 
 def discover(throughput, cap=64):
@@ -65,3 +65,28 @@ def test_flat_weak_unstable_or_invalid_evidence_is_inconclusive(rates, cause):
     level, knee, reason = choose(rates, 64)
     assert level is knee is None
     assert cause in reason
+
+
+def test_recheck_peak_when_both_orders_share_the_same_drain_bias():
+    # A 32-slot queue with one-second service completes 912 requests in
+    # 29 waves. That peak incorrectly puts 30 inside the 95% band.
+    rates = {1: 1, 2: 2, 29: 28, 30: 30, 32: 400 / 13, 48: 656 / 21, 64: 912 / 29}
+    assert choose(rates, 64)[1] == 30
+    latest = {}
+    for level, rate in rates.items():
+        window = {"throughput_rps": rate, "average_concurrency": level if level != 64 else 61.8,
+                  "relative_error": 0, "sent": 912}
+        latest[level] = {"concurrency": level, "throughput_rps": rate, "windows": [window, window]}
+    level, estimate, reason = next_measurement(latest, list(latest.values()), 64)
+    assert level == 64 and estimate is None and "drain" in reason
+
+
+def test_gradual_drift_cannot_hide_behind_adjacent_agreement():
+    def point(rate):
+        window = {"throughput_rps": rate, "average_concurrency": 1, "relative_error": .04, "sent": 20}
+        return {"concurrency": 1, "windows": [window, window], **window}
+
+    points = [point(100), point(109), point(118)]
+    assert next_measurement({1: points[-1]}, points[1:], 64)[0] == 2
+    level, estimate, reason = next_measurement({1: points[-1]}, points, 64)
+    assert level is estimate is None and "changed" in reason

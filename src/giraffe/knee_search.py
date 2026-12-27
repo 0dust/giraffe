@@ -1,23 +1,121 @@
-"""Choose an untested concurrency or conclude from qualified point rates."""
+"""Choose a new concurrency, lengthen a measurement or conclude the search."""
 
 from math import isfinite
 
 
-def instability(points, estimate: int, cap: int) -> str:
-    """Check a pooled estimate against each complete window curve."""
+# A window near the boundary should resolve half the 5% plateau band.
+_MAX_ERROR = .025
+
+
+def _error(window):
+    # One observation of a fixture cannot distinguish noise from a shift.
+    return window["relative_error"] if window["relative_error"] is not None else 1.0
+
+
+def _full(window, level):
+    # At the observed mean lifetime, filling idle slots scales throughput by
+    # requested / mean concurrency. Use only to challenge a measured result.
+    return window["throughput_rps"] * level / window["average_concurrency"]
+
+
+def _changed(points):
+    """Compare against every previous pair at this level, including superseded ones."""
+    current = points[-1]
+    level = current["concurrency"]
+    for prior in points[:-1]:
+        if prior["concurrency"] != level:
+            continue
+        # Compare whole pairs for noisy pilots. Variation within each
+        # fixture and order cannot be inflated by a shift between attempts.
+        windows = prior["windows"] + current["windows"]
+        observations = [prior, current] if max(map(_error, windows)) > _MAX_ERROR else windows
+        if max(w["throughput_rps"] for w in observations) > 1.1 * min(_full(w, level) for w in observations):
+            return True
+    return False
+
+
+def _reversal(rates):
+    """Identify the pair responsible for a drop or a second crossing."""
+    top = max(rates, key=rates.get)
+    high = min(rates)
+    for c in sorted(rates):
+        if rates[c] < .95 * rates[high]:
+            return [c, high], "Throughput fell by more than 5% as concurrency increased."
+        if rates[c] < .95 * rates[top] <= rates[high]:
+            return [c, top], "Throughput crossed the plateau boundary more than once."
+        if rates[c] > rates[high]:
+            high = c
+    return [], ""
+
+
+def window_limit(level):
+    """Growth ceiling before rounding up to complete fixture cycles."""
+    return max(512, 60 * level)
+
+
+def _revisit(latest, levels, cause):
+    # Spend the next measurement where idle slots and variation have the
+    # most influence. The caller enforces strictly increasing window sizes.
+    def uncertainty(c):
+        return max(1 - w["average_concurrency"] / c + _error(w) for w in latest[c]["windows"])
+
+    available = [c for c in levels if latest[c]["windows"][0]["sent"] < window_limit(c)]
+    return max(available or levels, key=uncertainty), None, cause
+
+
+def next_measurement(latest, points, cap):
+    """A previously tested level requests a larger pair, never a same-size retry."""
+    current = points[-1]
+    level = current["concurrency"]
+    windows = current["windows"]
+    slow, fast = sorted(windows, key=lambda w: w["throughput_rps"])
+    if _changed(points):
+        return None, None, "Throughput changed between measurements beyond what idle slots and variation could explain."
+    if any(w["average_concurrency"] < .8 * level for w in windows):
+        return level, None, "The client did not sustain the requested concurrency."
+    if fast["throughput_rps"] > 1.1 * slow["throughput_rps"]:
+        return level, None, "Repeated throughput measurements differed by more than 10%."
+    if (slow["sent"] < 20 * level and slow["average_concurrency"] < .95 * level
+            and fast["throughput_rps"] > 1.05 * slow["throughput_rps"]):
+        return level, None, "Window rates were sensitive to drain."
+
+    rates = {c: p["throughput_rps"] for c, p in latest.items()}
+    proposed, estimate, reason = choose(rates, cap)
+    peak = max(rates.values())
+    near = [c for c in rates if rates[c] >= .9 * peak]
+    if len(near) > 1:
+        for c in near:
+            if any(_error(w) > _MAX_ERROR for w in latest[c]["windows"]):
+                return c, None, "Too much request variation near the plateau."
+
+    if estimate is None and proposed is None:
+        affected, cause = _reversal(rates)
+        if affected:
+            return _revisit(latest, affected, cause)
+        return None, None, reason
+
+    candidate = min(c for c in rates if rates[c] >= .95 * peak)
+    # A noisy low sample can push the entire search to higher concurrency.
+    # Challenge it before expanding the range or accepting a later boundary.
+    for c in rates:
+        if c < candidate and any(_full(w, c) * (1 + 2 * _error(w)) >= .95 * peak
+                                 for w in latest[c]["windows"]):
+            return c, None, "A lower level could reach the plateau without idle time or with less variation."
+    if estimate is None:
+        return proposed, None, reason
+
     for index in (0, 1):
-        windows = {p["concurrency"]: p["windows"][index] for p in points if not p.get("superseded")}
-        rates = {level: w["throughput_rps"] for level, w in windows.items()}
-        if choose(rates, cap)[1] != estimate:
-            return "The two measurement windows did not establish the same knee."
-        # Even opposite orders can leave the same slots idle during drain.
-        # At the observed mean request lifetime, filling those slots scales
-        # throughput by requested / mean concurrency. Only use this to veto.
-        threshold = .95 * max(rates.values())
-        if any(rates[level] * level / w["average_concurrency"] >= threshold
-               for level, w in windows.items() if level < estimate):
-            return "A lower level could reach the plateau without idle time during drain."
-    return ""
+        order = {c: p["windows"][index] for c, p in latest.items()}
+        curve = {c: w["throughput_rps"] for c, w in order.items()}
+        top = max(curve, key=curve.get)
+        if choose(curve, cap)[1] != estimate:
+            return _revisit(latest, near, "The two measurement windows did not establish the same knee.")
+        if curve[estimate] < .95 * _full(order[top], top):
+            return _revisit(latest, [estimate, top], "The peak was sensitive to drain.")
+        for c, w in order.items():
+            if c < estimate and _full(w, c) >= .95 * curve[top]:
+                return _revisit(latest, [c, top], "A lower level could reach the plateau without idle time during drain.")
+    return None, estimate, reason
 
 
 def choose(rates: dict[int, float], cap: int) -> tuple[int | None, int | None, str]:
@@ -31,20 +129,16 @@ def choose(rates: dict[int, float], cap: int) -> tuple[int | None, int | None, s
         return 1, None, ""
     levels = sorted(rates)
     high = levels[-1]
-    peak = 0.0
-    for level in levels:
-        rate = rates[level]
-        if not isfinite(rate) or rate <= 0:
-            return None, None, "Insufficient usable throughput measurements."
-        if rate < 0.95 * peak:
-            return None, None, "Throughput fell by more than 5% as concurrency increased."
-        peak = max(peak, rate)
+    if any(not isfinite(rate) or rate <= 0 for rate in rates.values()):
+        return None, None, "Insufficient usable throughput measurements."
+    _, problem = _reversal(rates)
+    if problem:
+        return None, None, problem
 
+    peak = max(rates.values())
     index = next(i for i, level in enumerate(levels) if rates[level] >= 0.95 * peak)
     candidate = levels[index]
     higher = levels[index + 1:]
-    if any(rates[level] < 0.95 * peak for level in higher):
-        return None, None, "Throughput crossed the plateau boundary more than once."
     if len(higher) < 2 or 2 * high < 3 * candidate:
         if high < cap:
             return min(2 * high, cap), None, ""
