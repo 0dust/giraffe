@@ -32,13 +32,15 @@ PAIR = {"source": "litellm.openai_headers", "scope": "non_streaming_response",
 
 
 @pytest.mark.realtime(reason="checks header correlation and retention over loopback HTTP")
-async def test_only_headers_on_the_same_completion_are_paired(monkeypatch, tmp_path):
+@pytest.mark.parametrize("settings", [{}, {"stream": False}], ids=["default-stream", "non-streaming"])
+async def test_only_headers_on_the_same_completion_are_paired(monkeypatch, tmp_path, settings):
     original = _Scenario._completion
-    responses = iter([[(GATEWAY, "2.5"), (PROVIDER, "9"), (TOTAL, "14"), ("X-Private", "private-value")],
-                      [(GATEWAY, "4")], [(PROVIDER, "8")]])
+    both = [(GATEWAY, "2.5"), (PROVIDER, "9"), (TOTAL, "14"), ("X-Private", "private-value")]
+    # The proxy total includes transport and cannot replace the missing provider measurement.
+    responses = iter([both, [(GATEWAY, "4"), (TOTAL, "14")], [(PROVIDER, "8")]])
 
     def completion(self, payload):
-        headers = next(responses)
+        headers = both if payload["stream"] else next(responses)
         for event in original(self, payload):
             if event[0] == "head":
                 event[2].extend(headers)
@@ -47,15 +49,17 @@ async def test_only_headers_on_the_same_completion_are_paired(monkeypatch, tmp_p
     monkeypatch.setattr(_Scenario, "_completion", completion)
     progress = []
     with FakeEndpoint(response_delay=lambda payload: .02) as endpoint:
-        report = await run_suite(config(endpoint, stream=False, retention="none"), progress=progress.append)
-        assert len(endpoint.requests) == 3
+        report = await run_suite(config(endpoint, retention="none", **settings), progress=progress.append)
+        streaming = settings.get("stream", True)
+        assert len(endpoint.requests) >= 3 and all(r["stream"] is streaming for r in endpoint.requests)
+        expected = [None] * len(endpoint.requests) if streaming else [PAIR, None, None]
 
     assert report.overall == "pass"
     path = write_report(report, tmp_path)
     saved = load_report(path)
     live = [event["request"] for event in progress if event["event"] == "request_completed"]
     for rows in (live, api_report(saved)["requests"], [public_request_record(r) for r in saved.requests]):
-        assert [row.get("service_timing") for row in rows] == [PAIR, None, None]
+        assert [row.get("service_timing") for row in rows] == expected
     assert "private-value" not in path.read_text() + json.dumps(live)
 
 
@@ -69,6 +73,11 @@ async def test_only_headers_on_the_same_completion_are_paired(monkeypatch, tmp_p
 ])
 def test_ambiguous_response_does_not_supply_a_pair(extra):
     headers = httpx.Headers([(GATEWAY, "2.5"), (PROVIDER, "9"), *extra])
+    assert service_timing(headers, 20) is None
+
+
+def test_unprefixed_time_does_not_identify_the_upstream_provider():
+    headers = httpx.Headers({GATEWAY: "2.5", TOTAL: "14", "openai-processing-ms": "9"})
     assert service_timing(headers, 20) is None
 
 
