@@ -1088,6 +1088,40 @@ def _compare_metric(
     return result
 
 
+def _clearly_better(row: dict[str, Any]) -> bool:
+    """Whether the whole interval is better than the baseline by at least the regression threshold."""
+    interval, threshold = row.get("worsening_interval_95") or [], row.get("threshold")
+    return (len(interval) == 2 and interval[1] is not None and threshold is not None
+            and interval[1] <= -threshold and row.get("worsening", 0) < 0)
+
+
+def _gain_needs_unmeasured_requests(
+    metric: str, current: list[RequestRecord], old: list[RequestRecord], *, check: str,
+    threshold: float, rate_threshold: float,
+) -> bool:
+    """Whether a better rate stops being clearly better once unmeasured requests count against it.
+
+    A rate can rise only because different requests were scored, sent or finished. Assume the best
+    for each unmeasured baseline request and the worst for each unmeasured current one."""
+    # A question that neither run scored, such as one without an answer check, favors neither run.
+    scorable = {record.fixture_id for record in current + old if record.score is not None}
+    # An exhausted output budget is a measured invalid response, but is left out of the error rate.
+    unmeasured = states.REQUEST_OUTCOME_EXCLUDED - (
+        {"budget_exhausted"} if metric == "valid_completion_rate" else set())
+
+    def values(records, assumed):
+        if metric == "correctness_rate":
+            records = [record for record in records if record.fixture_id in scorable]
+            measured = [record for record in records if record.score is not None]
+        else:
+            measured = [record for record in records if request_outcome(record) not in unmeasured]
+        return _metric_values(measured, check=check)[metric] + [assumed] * (len(records) - len(measured))
+
+    best, worst = (0.0, 1.0) if metric == "error_rate" else (1.0, 0.0)
+    return not _clearly_better(_compare_metric(metric, values(current, worst), values(old, best), 1,
+                                               threshold, rate_threshold=rate_threshold))
+
+
 _LOAD_POINT_FIELDS = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
 
 
@@ -3481,6 +3515,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                     row = _compare_metric(metric, values, old_metrics[metric],
                                           1 if check == "access" and metric in {"valid_completion_rate", "error_rate"} else minimum,
                                           threshold, rate_threshold=rate_threshold)
+                    if metric.endswith("_rate") and _clearly_better(row) and _gain_needs_unmeasured_requests(
+                            metric, *record_cohorts, check=check, threshold=threshold, rate_threshold=rate_threshold):
+                        row["gain_unproven"] = True
+                        row["reason"] += " The gain is not established because it depends on requests that were not measured."
                     current_samples, old_samples = record_cohorts
                     current_output, old_output = current_work, old_work
                     metric_work_reason, metric_mix_changed = None, mix_changed
@@ -4289,10 +4327,7 @@ def _baseline_verdict(row: dict[str, Any], min_samples: int) -> tuple[str, str]:
     # Access can fail on one request, but one request cannot establish an improvement.
     if min(row.get(side) or 0 for side in ("current_samples", "baseline_samples")) < min_samples:
         return "No material change", "muted"
-    interval = row.get("worsening_interval_95") or []
-    threshold = row.get("threshold")
-    if (len(interval) == 2 and interval[1] is not None and threshold is not None
-            and interval[1] <= -threshold and row.get("worsening", 0) < 0):
+    if _clearly_better(row) and not row.get("gain_unproven"):
         return "Better", "pass"
     return "No material change", "muted"
 

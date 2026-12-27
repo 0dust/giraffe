@@ -533,6 +533,13 @@ regression rule in the other direction, so fewer than `limits.min_samples` respo
 results and measurements with warnings never qualify. A load level also qualifies when it
 failed in the baseline after sending requests and is now accepted.
 
+A better rate must also survive the requests it did not measure: answers that were
+not scored, and requests that were never sent, were cancelled or, for the error rate,
+used up their output limit. Giraffe assumes the best for those in the baseline and the
+worst for those in the current run. If the gain no longer qualifies, it is not marked,
+because it could come from which requests were measured. Questions that neither run
+scored are left out.
+
 The summary names one improvement, choosing correct answers first, then response
 time, then first output, and says whether other measurements also improved. If
 correct answers, valid responses or request errors got worse in the same traffic,

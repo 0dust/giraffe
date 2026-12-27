@@ -149,6 +149,71 @@ def test_request_error_regression_is_named_when_valid_responses_are_inconclusive
             "Completed valid responses: 81.2% → 68.8% (Inconclusive).") in summary["improvement"]
 
 
+def unsent(records):
+    for record in records:
+        record.status, record.valid, record.score, record.http_status = "failed", False, None, None
+        record.not_dispatched = True
+
+
+def cancel(records):
+    for record in records:
+        record.status, record.valid, record.score = "cancelled", False, None
+
+
+def wrong(records):
+    for record in records:
+        record.score = False
+
+
+def twelve(run_id, *changes):
+    """Twelve different questions with steady timing; each change applies to a slice of them."""
+    report = run_with(around(STEADY, 12), run_id)
+    for index, record in enumerate(report.requests):
+        record.fixture_id = f"question-{index}"
+    for change, start, stop in changes:
+        change(report.requests[start:stop])
+    return report
+
+
+@pytest.mark.parametrize("metric,before,after", [
+    ("correctness_rate", [(wrong, 0, 6), (exhaust, 6, 12)], [(exhaust, 0, 6)]),
+    ("correctness_rate", [(wrong, 0, 6)], [(exhaust, 0, 6)]),
+    ("valid_completion_rate", [(unsent, 0, 12)], []),
+    ("valid_completion_rate", [(unsent, 0, 6)], []),
+    ("valid_completion_rate", [(cancel, 4, 12)], []),
+    ("error_rate", [(lose, 0, 6)], [(unsent, 0, 6)]),
+], ids=["different-answers-scored", "wrong-answers-now-unscored", "baseline-never-sent", "baseline-half-sent",
+        "baseline-cancelled", "failing-requests-now-unsent"])
+def test_a_rate_that_rose_through_unmeasured_requests_is_not_an_improvement(metric, before, after):
+    result = compare_baseline(twelve("current", *after), twelve("before", *before))
+    row = next(row for row in result.baseline["targets"][0]["comparisons"] if row["metric"] == metric)
+    assert row["status"] == "pass" and row["worsening_interval_95"][1] <= -row["threshold"]
+    assert row["reason"].endswith("it depends on requests that were not measured.")
+    assert "improvement" not in comparison_summary(result)
+    assert not any("improved" in row for row in api_report(result)["baseline"]["targets"][0]["comparisons"])
+
+
+@pytest.mark.parametrize("label,before,after", [
+    ("Correct answers", [(wrong, 0, 12)], [(lose, 0, 1)]),
+    ("Correct answers", [(wrong, 0, 9), (exhaust, 9, 10)], []),
+    ("Completed valid responses", [(lose, 0, 12)], [(cancel, 0, 1)]),
+    ("Completed valid responses", [(exhaust, 0, 12)], []),
+], ids=["one-current-timeout", "one-baseline-unscored", "one-current-cancelled", "exhausted-budgets-recovered"])
+def test_a_gain_larger_than_its_unmeasured_requests_is_still_named(label, before, after):
+    improvement = comparison_summary(compare_baseline(twelve("current", *after), twelve("before", *before)))["improvement"]
+    assert improvement.startswith(f"Improvement: {label} (")
+
+
+def test_questions_without_an_answer_check_do_not_hide_a_correctness_gain():
+    def unchecked(records):
+        for record in records:
+            record.score = None
+
+    improvement = comparison_summary(compare_baseline(
+        twelve("current", (unchecked, 6, 12)), twelve("before", (wrong, 0, 6), (unchecked, 6, 12))))["improvement"]
+    assert improvement.startswith("Improvement: Correct answers (")
+
+
 def test_only_the_measurements_that_got_worse_on_another_target_are_named():
     def two_targets(latency, run_id, failures):
         report = run_with(around(latency, 32), run_id)
