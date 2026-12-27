@@ -26,6 +26,7 @@ from giraffe.request_measurements import (
 from giraffe.request_outcome import request_outcome
 from giraffe.response_evaluation import context_rejection
 from giraffe.stats import median
+from giraffe.telemetry import read_vllm_prefill, vllm_prefill_interval
 
 COLD, CACHE_HIT = "cold", "cache_hit"
 PLANNED_CACHE = {COLD: "unique", CACHE_HIT: "repeat"}
@@ -33,6 +34,7 @@ CONDITION_LABELS = {COLD: "Cold", CACHE_HIT: "Cache hit"}
 PLANNED_LABELS = {COLD: "Unique prompt", CACHE_HIT: "Exact repeat"}
 DEFINITION_ID = "prefill-v4"
 PREFILL_SCOPE = "per_request"
+SERVER_WIDE_SOURCE, SERVER_WIDE_SCOPE = "vllm.metrics", "server_wide"
 THRESHOLDS = {"cold_max_cached_fraction": .10, "cache_hit_min_cached_fraction": .50}
 INPUT_TOKEN_TOLERANCE = .1
 # Ollama keeps about half its context window when it shortens a prompt; complete prompts stay near the prepared count.
@@ -145,6 +147,16 @@ def _context_window(config, target, observation):
     return context_window(target, observation)
 
 
+def _reports_vllm(run, target):
+    from giraffe.check_verdicts import target_engines
+
+    if engines := target_engines(run, target):
+        return "vllm" in engines
+    # A later failed scrape forgets the detected profile, so look at every snapshot.
+    return any(str(snapshot.get("profile")).startswith("vllm")
+               for snapshot in run.observations[target.name]["serving_telemetry"]["snapshots"])
+
+
 async def execute(run, target, client):
     from giraffe.local_tokenizer import prepare_messages
 
@@ -152,6 +164,8 @@ async def execute(run, target, client):
     settings = config.prefill
     observation = run.observations[target.name]
     entries = observation["prefill"] = {}
+    server_wide = observation.setdefault("prefill_server_wide", {}) if _reports_vllm(run, target) else None
+    failed_read = None
     window, window_source = _context_window(run.config, target, observation)
     for length in settings.input_tokens:
         run.plan_condition(target.name, scenario(COLD, length), planned=settings.cold_repeats)
@@ -188,8 +202,17 @@ async def execute(run, target, client):
             unique_messages = chain(
                 [preparation["messages"]], (builder(preparation["filler_chars"]) for builder in builders[1:]),
             )
+            # One failed read ends them all, so a slow metrics endpoint cannot use up the time for requests.
+            answered = set()
+            before = failed_read or (await read_vllm_prefill(run, target) if server_wide is not None else None)
             for request in length_requests(config, length, unique_messages, counts, tokenizer=entry["tokenizer"],
                                            token_count_scope=entry["token_count_scope"]):
+                if before is not None and request.workload["planned_cache"] == PLANNED_CACHE[CACHE_HIT]:
+                    after = before if "reason" in before else await read_vllm_prefill(run, target)
+                    # Saved reports turn keys into strings; use them here too so both read alike.
+                    server_wide[str(length)] = vllm_prefill_interval(before, after, answered)
+                    if "reason" in after and failed_read is None:
+                        failed_read = {"reason": f"Giraffe stopped reading vLLM's metrics after a failed read. {after['reason']}"}
                 record = await run.request(target, client, request)
                 if record is None:
                     run.unfinished[target.name].add("prefill")
@@ -198,6 +221,7 @@ async def execute(run, target, client):
                 if context_rejection(record):
                     entry.update(exclusion="context_rejected", reason="The server rejected this prompt for context length.")
                     return
+                answered.add(record.observed_model)
     finally:
         for length in settings.input_tokens:
             for condition in PLANNED_CACHE:
@@ -340,6 +364,57 @@ def _condition(rows, condition, planned, entry):
     }
 
 
+def _server_wide_exclusion(reading, records, planned):
+    if reason := reading.get("reason"):
+        return reason
+    requests, computed, seconds = (reading.get(key) for key in ("requests", "computed_tokens", "prefill_seconds"))
+    unusable = "vLLM recorded no usable prefill work for this length."
+    if (type(requests) is not int or type(computed) is not int or type(seconds) is not float
+            or not math.isfinite(seconds) or computed <= 0 or seconds <= 0):
+        return unusable
+    if len(records) != planned or any(
+            record.sent is not True or record.status != states.REQUEST_COMPLETED or record.http_status != 200
+            or not record.input_tokens for record in records):
+        return "Not every unique prompt completed with token usage."
+    if requests != planned:
+        return (f"vLLM recorded {requests:,} finished requests while Giraffe sent {planned:,}. "
+                + ("Other requests finished on this server." if requests > planned else
+                   "The metrics endpoint does not cover every request."))
+    model = reading.get("model")
+    if not model or any(record.observed_model != model for record in records):
+        return "Not every response names the model in vLLM's metrics."
+    prompt_tokens = sum(record.input_tokens for record in records)
+    if computed > prompt_tokens or not cache_matches(PLANNED_CACHE[COLD], computed, prompt_tokens - computed):
+        return f"vLLM computed {computed:,} of the {prompt_tokens:,} prompt tokens, so these prompts were not cold."
+    # vLLM fills reported cached counts from the value behind its histogram. A response that omits its count
+    # can account for any part of its own prompt.
+    cached = prompt_tokens - computed
+    bounds = [(0, record.input_tokens) if record.cached_prompt_tokens is None else (record.cached_prompt_tokens,) * 2
+              for record in records]
+    if (any(consistent_prompt_counts(record) is None for record in records)
+            or not sum(low for low, _ in bounds) <= cached <= sum(high for _, high in bounds)):
+        return f"vLLM's metrics count {cached:,} cached prompt tokens, which does not match the cached counts in its responses."
+    # Each prefill ends at the first token, so it cannot outlast the client's earliest mark.
+    longest = sum(min(mark for mark in (record.first_token_ms, record.first_reasoning_ms, record.first_output_ms,
+                                        record.elapsed_ms) if mark is not None) + WINDOW_TOLERANCE_MS for record in records)
+    if not seconds * 1000 <= longest:
+        return "vLLM's prefill time exceeds the time Giraffe measured for these requests."
+    if not math.isfinite(computed / seconds):
+        return unusable
+    return None
+
+
+def server_wide_row(reading, records, planned):
+    """vLLM's pooled rate over one length's unique prompts. Never a sample, and never compared."""
+    reason = _server_wide_exclusion(reading, records, planned)
+    row = {"state": states.PREFILL_UNAVAILABLE if reason else states.PREFILL_MEASURED,
+           "source": SERVER_WIDE_SOURCE, "scope": SERVER_WIDE_SCOPE, "reason": reason}
+    if reason is None:
+        row.update({key: reading[key] for key in ("requests", "computed_tokens", "prefill_seconds")},
+                   tokens_per_second=reading["computed_tokens"] / reading["prefill_seconds"])
+    return row
+
+
 @dataclass(frozen=True)
 class ValidatedCondition:
     expected: dict
@@ -410,6 +485,7 @@ def summary_text(lengths):
 def result(run, target):
     settings = _check_config(run.config, "prefill").prefill
     entries = run.observations[target.name].get("prefill", {})
+    server_wide = run.observations[target.name].get("prefill_server_wide")
     records = [record for record in run.records if record.target == target.name and "prefill" in record.check_ids]
     lengths = []
     context_rejected_at = next((length for length, entry in entries.items()
@@ -425,6 +501,11 @@ def result(run, target):
             **{key: entry.get(key) for key in ("local_input_tokens", "tokenizer", "token_count_scope", "window", "window_source")},
             "conditions": {COLD: _condition(rows, COLD, settings.cold_repeats, entry),
                            CACHE_HIT: _condition(rows, CACHE_HIT, 1, entry)},
+            **({} if server_wide is None else {"server_wide": server_wide_row(
+                server_wide.get(str(length)) or {"reason": entry.get("reason") or "The run stopped before this length finished."},
+                [record for record in rows if record.workload.get("planned_cache") == PLANNED_CACHE[COLD]],
+                settings.cold_repeats,
+            )}),
         })
     metrics = {"prefill": {"definition": {"id": DEFINITION_ID, "thresholds": dict(THRESHOLDS)}, "lengths": lengths}}
     summary = summary_text(lengths)
