@@ -12,6 +12,7 @@ from giraffe.deployment import fixture_hash
 from giraffe.fixtures import builtin_fixtures
 from giraffe.models import SHAPES, LoadTestSettings, MultiUser, RunConfig, ScaleDownConfig
 from giraffe.scale_down import resolve_fixtures
+from giraffe.tool_checks import tool_schedule
 from giraffe.workload_versions import WORKLOAD_VERSIONS
 
 
@@ -20,7 +21,7 @@ PINNED = {
     "prefix": (1, "721d473c4755c1ffd6c23b4fd4606805923e034c79b5452f6108b1a6072d025a"),
     "prefill": (2, "f9f81bce5bd72a2ce2bf1a49e69f2a5b8aa3e42408250efa8db3285142fc9a69"),
     "consistency": (1, "e370b46d376d786cb54035d025c6400a8c701f66431d352ba5f1602c98e0856f"),
-    "tools": (1, "a6cea9e42a2277e0ed896442835f247ffe991b0c0e73cf5c2bdc59cf0ff7001d"),
+    "tools": (2, "664138afe9a5083559153d094b80dc06cb1ca97f803009d5cb000aa7dc7d62ba"),
     "fixed_sessions": (1, "84e2056aa1e6fb8068c2848480478dfdc4e39f41e1e66512d2d37a4a02815b1d"),
     "session_plan": (1, "9d8e586754a51e7257d31ebe033b5f90f505b00719a127e249f587f74bc56c68"),
     "multi_user": (1, "6346d9c3563f03fa6e5b985eda335be879b1793a2c23f9a21489a800237209bc"),
@@ -30,7 +31,7 @@ PINNED = {
 }
 # No pure request builder exists for these workloads: their RequestSpecs are
 # constructed inside asynchronous execution, with run/response/credential state.
-VERSION_ONLY = {"cancellation": 1, "gateway_access": 1, "gateway_policy": 1, "tool_conversations": 1}
+VERSION_ONLY = {"cancellation": 1, "gateway_access": 1, "gateway_policy": 1, "tool_conversations": 2}
 
 
 def _config(**settings):
@@ -75,12 +76,7 @@ def _consistency():
 
 def _tools():
     config = runner._check_config(_config(checks=["tools"], forced_tool_diagnostic=True), "tools")
-    return _requests([
-        workloads.tool_request(config, fixture, mode, forced=forced)
-        for forced in (False, True)
-        for fixture in workloads.resolved_tool_fixtures(config)
-        for mode in workloads.resolved_tool_modes(config)
-    ])
+    return _requests(workloads.tool_request(config, case) for case in tool_schedule(config))
 
 
 def _fixed_sessions():
@@ -527,11 +523,8 @@ async def test_tool_builder_matches_sent_requests():
     run = CaptureRun(config)
     await workloads.tools(run, config.targets[0], None)
     effective = runner._check_config(config, "tools")
-    expected = [workloads.tool_request(effective, fixture, mode, forced=forced)
-                for forced in (False, True)
-                for fixture in workloads.resolved_tool_fixtures(effective)
-                for mode in workloads.resolved_tool_modes(effective)]
-    assert len(run.requests) == 4
+    expected = [workloads.tool_request(effective, case) for case in tool_schedule(effective)]
+    assert len(run.requests) == 14
     assert _requests(run.requests) == _requests(expected)
     assert run.planned == run.finished
 

@@ -114,6 +114,8 @@ CHECK_STATUSES: Final = (CHECK_PASS, CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_SKIPP
 PROBLEM_STATUSES: Final = frozenset({CHECK_FAIL, CHECK_INCONCLUSIVE, CHECK_BLOCKED})
 # Report check id of the baseline comparison verdict, and request scenarios the CLI names specially.
 CHECK_ID_BASELINE: Final = "baseline"
+# Report check id of the expected placement verdict, present only for targets that declare one.
+CHECK_ID_PLACEMENT: Final = "placement"
 SCENARIO_INITIAL: Final = "initial"
 SCENARIO_WARM: Final = "warm"
 PREPARATION_RUNTIME_METRICS_DISCOVERY: Final = "runtime_metrics_discovery"

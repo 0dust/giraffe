@@ -650,6 +650,8 @@ const fieldDescriptions={
   request_timeout_seconds:{help:'How long a single request may take before Giraffe times it out. This covers waiting for the answer and receiving it. A shorter test-specific or remaining run deadline can stop it sooner.'},
   max_output_tokens:{help:'The most tokens Giraffe asks the model to generate for one request. A token is a small piece of text. The model can stop before reaching this number; the cap does not guarantee a long answer. Reasoning models may need a larger cap; to limit reasoning, set reasoning_effort or chat_template_kwargs in YAML request_options and open the UI with --config.'},
   host_metrics_url:{hint:'Optional server host exporter address.',help:'An existing node_exporter Prometheus-text URL measures server-wide CPU and host RAM alongside the workload. Giraffe does not install an exporter. Inference and runtime metrics credentials are not forwarded to this URL.'},
+  expected_placement:{help:'Checks where the server loaded the model after the first successful request. Full GPU: the entire model must be on GPU. Partial GPU: any amount on GPU, and full GPU also passes. CPU only: nothing on GPU. Verifiable only with Ollama and with llama.cpp’s router started with --models-memory-margin. llama.cpp normally keeps some weights on the host, so use Partial GPU there. A mismatch does not establish its cause.'},
+  runtime_discovery:{help:'The model server Giraffe asks for read-only version, model and placement information. An expected placement can be verified only with Ollama or llama.cpp; other servers leave it inconclusive.'},
   metrics_url:{hint:'Optional server metrics address.',help:'Use an existing Prometheus metrics URL, such as http://localhost:9400/metrics. Giraffe reads measurements from it; it does not install an exporter. Missing metrics remain unknown.'},
   mode:{help:'Use running server tests the server as it is. Restart one server first runs its configured restart command before testing. Choose this only when you intend to restart that server.'},
   restart_target:{help:'Only this endpoint’s configured restart command runs. Other endpoints keep running. A restart command must already be configured for the selected endpoint.'},
@@ -729,6 +731,9 @@ function settingDestination(path) {
   if(parts.length===1&&sections[root]||root==='test_options'&&parts.length===2)return {section:true,check:sections[root]||parts[1],step,label:root==='test_options'?`${human(parts[1]).toLowerCase()} settings`:`${human(sections[root]).toLowerCase()} settings`};
   if(root==='targets'&&parts[1]==='0'&&parts[2]==='starting_gpu_memory'){
     return {step:1,name:parts[3]==='devices'?'gpu_devices':'max_starting_gpu_memory_mib',label:'Starting GPU memory'};
+  }
+  if(root==='targets'&&parts[1]==='0'&&parts[2]==='deployment'&&[undefined,'expected_placement','discovery'].includes(parts[3])){
+    return {step:1,name:parts[3]==='discovery'?'runtime_discovery':'expected_placement',label:'Expected model placement'};
   }
   if(root==='stream'){step=1;}
   else if(root==='retention'){step=3;}
@@ -1127,6 +1132,7 @@ function effectiveCheckSummary(check,config) {
     if(conversations?.length)parts.push(typeof conversations==='string'?'Invalid conversation draft':`${conversations.length} tool-result conversations`);
     if(Array.isArray(fixtures)){const choices=[...new Set(fixtures.map(f=>f.choice?.mode).filter(Boolean))];if(choices.length)parts.push(`Choice: ${choices.join(', ')}`);}
     parts.push((config.tool_checks?.modes || (config.stream?['complete','stream']:['complete'])).map(mode=>mode==='stream'?'Streaming':'Complete').join(' + '));
+    const attempts=optionValue(config,check,'samples');parts.push(`${attempts} ${Number(attempts)===1?'attempt':'attempts'} per case`);
     if(Array.isArray(fixtures)&&fixtures.some(item=>item.expected_content))parts.push('Assistant text and calls checked');
     if((!fixtures?.length&&!conversations?.length)||(Array.isArray(fixtures)&&fixtures.some(item=>!item.choice)))parts.push(config.forced_tool_diagnostic?'Includes forced tool diagnostic':'Normal tool choice');
   }
@@ -1236,6 +1242,7 @@ function checkFieldHelp(check,name,kind='option') {
     request_timeout_seconds:'Time allowed for each repeated request.',
     max_error_rate:'Percentage of failed, timed-out or invalid responses allowed. 0 allows none. Intentional cancellations are excluded.',
   }[name];
+  if(check.id==='tools'&&name==='samples')return 'Send every tool fixture and conversation this many times in each response mode. One wrong attempt fails the check. A case whose first attempt ends in a request error is not repeated, and the forced diagnostic runs once. Leave blank to use the run setting.';
   const descriptions={
     samples:({generation:'Repeat the generated long-answer request.',context:'Minimum requests across the generated context cases. Calibration and retries can add requests.',correctness:'Minimum generated questions; every built-in case is covered.',json:'Minimum generated JSON questions; every built-in case is covered.',cancellation:'Requests for normal controls and again for follow-up health checks.',recovery:'Short health requests after the load period.'})[check.id] || 'Requests used by this check.',
     context_limit:'Declared server context length, used to size generated questions. This does not change the server.',
@@ -1263,8 +1270,9 @@ function checkFieldHint(check,config,name,kind='option',showValue=false) {
   if(check.id==='correctness')return `${overridden?'Custom':`Using ${name==='concurrency'&&config.default_concurrency!=null?'run default':origin}`}: ${checkSettingValue(name,value)}`;
   const optionalTarget=kind==='limit'&&state.bootstrap.limits_schema.properties[name]?.anyOf?.some(item=>item.type==='null');
   if(value==null&&optionalTarget)return overridden&&defaultValue!=null?`Measure only · ${origin}: ${checkSettingValue(name,defaultValue)}`:'Measure only';
-  if(overridden)return `Custom · ${origin}: ${checkSettingValue(name,defaultValue)}`;
-  return `${human(origin)}${showValue?`: ${checkSettingValue(name,value)}`:''}`;
+  const shown=value=>check.id==='tools'&&name==='samples'?`${value} per case`:checkSettingValue(name,value);
+  if(overridden)return `Custom · ${origin}: ${shown(defaultValue)}`;
+  return `${human(origin)}${showValue?`: ${shown(value)}`:''}`;
 }
 function runLimitHint(name,config) {
   const explanation='An accepted value is not demonstrated delivery capacity.';
@@ -1339,7 +1347,7 @@ function renderTestCard(check,config) {
   const advancedOptions=new Set(['server_log','trace_file','cancel_after_chunks','cleanup_seconds','trace_wait_seconds']);
   const runOptions=new Set();
   const correctnessLabels={samples:'Minimum requests',concurrency:'Maximum requests in progress',request_timeout_seconds:'Timeout per request (seconds)',max_output_tokens:'Output token limit'};
-  const option=name=>{let markup=schemaField(`test_${check.id}_${name}`,optionValue(config,check,name),state.bootstrap.option_schema.properties[name],{label:check.id==='correctness'?correctnessLabels[name]:optionLabels[name] || human(name),helpKey:`test_${name}`,help:checkFieldHelp(check,name),hint:checkFieldHint(check,config,name),placeholder:'Use default',includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name)});if(check.id==='first_output'&&config.checks.includes('serving')&&config.test_options?.serving?.[name]!=null)markup=markup.replace('autocomplete="off"','autocomplete="off" readonly');return markCheckHint(markup,check,name,'option');};
+  const option=name=>{let markup=schemaField(`test_${check.id}_${name}`,optionValue(config,check,name),state.bootstrap.option_schema.properties[name],{label:check.id==='correctness'?correctnessLabels[name]:check.id==='tools'&&name==='samples'?'Attempts per case':optionLabels[name] || human(name),helpKey:`test_${name}`,help:checkFieldHelp(check,name),hint:checkFieldHint(check,config,name),placeholder:'Use default',includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name)});if(check.id==='first_output'&&config.checks.includes('serving')&&config.test_options?.serving?.[name]!=null)markup=markup.replace('autocomplete="off"','autocomplete="off" readonly');return markCheckHint(markup,check,name,'option');};
   const limitLabels={first_output_ms:'First answer (ms)',latency_ms:'Completion limit (ms)',stream_gap_ms:'Stream pause (ms)',min_output_tokens_per_second:'Minimum rate (tok/s)',max_error_rate:'Errors allowed (%)',min_correctness:'Correct answers (%)',min_samples:'Minimum usable answers'};
   const primaryLimits=new Set(['first_output_ms','latency_ms','min_correctness','max_error_rate','min_samples']);
   const limit=name=>markCheckHint(['min_correctness','max_error_rate'].includes(name)?field(`test_${check.id}_limit_${name}`,check.id==='correctness'?'Required correct answers (%)':limitLabels[name],limitValue(config,check,name)*100,{type:'number',step:'any',required:true,helpKey:`limit_${name}`,help:checkFieldHelp(check,name,'limit'),hint:checkFieldHint(check,config,name,'limit'),includeLimitHelp:!['serving','correctness'].includes(check.id),hintAction:checkSettingReset(check,config,name,'limit')}):schemaField(`test_${check.id}_limit_${name}`,limitValue(config,check,name),state.bootstrap.limits_schema.properties[name],{label:limitLabels[name] || human(name),helpKey:`limit_${name}`,help:checkFieldHelp(check,name,'limit'),placeholder:'Measure only',hint:checkFieldHint(check,config,name,'limit')}),check,name,'limit');
@@ -2688,7 +2696,7 @@ function renderReviewScope(payload) {
   if(usesPack&&!cases.length)problems.push({msg:'Add a question or choose built-in examples.',fields:['request_pack']});
   if(usesPack&&cases.some(item=>item.scorer==='judge')&&!judgesReady(config))problems.push({msg:'Configure the AI evaluator for questions that need it.',fields:['judging']});
   const restart=payload.mode==='cold-start'?targets.find(target=>target.name===payload.restart_target):null;
-  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div>${target.starting_gpu_memory?`<div><dt>GPU limit</dt><dd>${escape(target.starting_gpu_memory.max_mib)} MiB per device before testing · ${escape(target.starting_gpu_memory.devices.join(', '))}</dd></div>`:''}</dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.${config.restart_first_case?` The first request is your question ${config.restart_first_case}.`:''}`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
+  return `<section class="review-section" id="review-endpoints"><div class="review-section-heading"><h3>${targets.length===1?'Endpoint':'Endpoints'}</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="1">Edit connection</button></div><ul class="review-targets">${targets.map(target=>`<li>${targets.length>1?`<strong>${escape(target.name)}</strong>`:''}<dl class="review-identity"><div><dt>Model</dt><dd>${escape(target.model || 'Model needed')}</dd></div><div><dt>URL</dt><dd class="review-endpoint-url">${escape(target.url || 'Endpoint URL needed')}</dd></div>${target.starting_gpu_memory?`<div><dt>GPU limit</dt><dd>${escape(target.starting_gpu_memory.max_mib)} MiB per device before testing · ${escape(target.starting_gpu_memory.devices.join(', '))}</dd></div>`:''}${target.deployment?.expected_placement?`<div><dt>Placement</dt><dd>${escape(expectedPlacements[target.deployment.expected_placement])} expected · ${escape(modelServers[target.deployment.discovery]||target.deployment.discovery)}</dd></div>`:''}</dl></li>`).join('')}</ul></section><section class="review-section" id="review-checks"><div class="review-section-heading"><h3>Checks</h3><button type="button" class="text-button" data-review-edit="true" data-setup-step="2">Edit checks</button></div><ul class="review-check-names">${config.checks.length?config.checks.map(id=>`<li>${escape(catalogTitle(id))}</li>`).join(''):'<li>No checks selected</li>'}</ul>${source?`<p class="hint review-question-source">${escape(source)}</p>`:''}</section><section class="review-section review-compare" id="review-compare"><div class="review-section-heading"><h3>Compare with</h3>${state.baselines?.length?`<button type="button" class="text-button" data-action="choose-baseline">${payload.baseline_id?'Change':'Choose baseline'}</button>`:''}</div>${comparison?`<p class="hint review-baseline">${escape(comparison)}</p><p class="hint">Results will show what changed since that run.</p>`:state.baselines?.length?`<p class="hint">Not compared. Choose a saved baseline to see what changed since that run.</p>`:'<p class="hint">No baselines yet. After a run, open its results and press <strong>Save as reference baseline</strong>. You can then compare later runs against it here.</p>'}</section>${renderSettingIssues(problems,'warning')}${payload.mode==='cold-start'?notice(restart?.restart_command?.length?`Restart ${restart.name} before testing. This runs its configured restart command.${config.restart_first_case?` The first request is your question ${config.restart_first_case}.`:''}`:'Restart selected, but no restart command is configured for that endpoint. Use the running server or configure a restart command.','warning'):''}`;
 }
 function browseCheckIntent(category) {
   if(!checkGroups.some(group=>group.id===category))return;
@@ -2819,6 +2827,12 @@ async function resolveTokenizerSelection(key,sequence,route) {
     state.tokenizerSelection={key,route,status:'error',message:controller.signal.aborted?'Tokenizer check timed out. Edit the Token ID or pick Automatic.':error.message};renderTokenizerSelection();
   }finally{clearTimeout(timeout);}
 }
+const expectedPlacements={gpu:'Full GPU',partial:'Partial GPU',cpu:'CPU only'};
+const modelServers={none:'Not set',ollama:'Ollama',llamacpp:'llama.cpp',vllm:'vLLM',sglang:'SGLang','tensorrt-llm':'TensorRT-LLM',lmdeploy:'LMDeploy',tgi:'TGI'};
+function choiceOptions(choices,selected) {
+  // A saved value this page does not know stays selected instead of being replaced.
+  return Object.entries(selected in choices?choices:{...choices,[selected]:selected}).map(([value,label])=>`<option value="${escape(value)}" ${value===selected?'selected':''}>${escape(label)}</option>`).join('');
+}
 function startingGpuMemory(form) {
   const raw=form?.elements.max_starting_gpu_memory_mib?.value.trim() || '';
   const devices=form?.elements.gpu_devices?.value.trim() || '';
@@ -2834,7 +2848,7 @@ function modelDiscoveryKey() {
   const form=$('#new-run-form');if(!form)return null;
   return JSON.stringify({url:form.elements.url.value.trim(),model:form.elements.model.value.trim() || null,
     api_key_env:form.elements.api_key_env?.value.trim() || null,headers_env:state.config?.targets?.[0]?.headers_env || {},
-    deployment:{discovery:state.config?.targets?.[0]?.deployment?.discovery || 'none'},
+    deployment:{discovery:form.elements.runtime_discovery?.value || state.config?.targets?.[0]?.deployment?.discovery || 'none'},
     ca_bundle:state.config?.ca_bundle || null,proxy:state.config?.proxy || null,request_options:state.config?.request_options || {}});
 }
 function currentDiscovery(){
@@ -3089,6 +3103,11 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   ${field('max_starting_gpu_memory_mib','Maximum per GPU (MiB)',target.starting_gpu_memory?.max_mib,{placeholder:'1024',hint:'Includes loaded models. Set zero to require 0 MiB in use.'})}
   ${field('gpu_devices','Serving GPUs',target.starting_gpu_memory?.devices.join(', '),{placeholder:'0, 1',hint:'Enter indices or GPU UUIDs, separated by commas.'})}
   </div><p class="hint">Use timestamped DCGM memory readings from the server metrics URL on the same host, or its default /metrics. A missing, stale or over-limit reading blocks the entire run. Connect only lists models while this limit is set. Clear both fields to turn it off.</p></div></details>
+  <details class="setup-disclosure" ${target.deployment?.expected_placement?'open':''}><summary>Expected model placement (optional)</summary>
+  <div class="details-content"><div class="fields">
+  ${selectField('expected_placement','Expected placement',choiceOptions({'':'Not checked',...expectedPlacements},target.deployment?.expected_placement || ''))}
+  ${selectField('runtime_discovery','Model server',choiceOptions(modelServers,target.deployment?.discovery || 'none'))}
+  </div></div></details>
   </div></div></div>
   ${(c.targets || []).length>1?`<div class="notice multi-target-notice"><strong>${c.targets.length} endpoints configured.</strong> This connection test checks the first endpoint. The run checks all configured endpoints.</div>`:''}
   </div></section></div>
@@ -3128,6 +3147,12 @@ function readForm(allowEmpty=false,{gatewayAccessDraft=null,metricsProfile=null}
     const limit=startingGpuMemory(form);
     if(limit)first.starting_gpu_memory=limit;
     else delete first.starting_gpu_memory;
+  }
+  if(form.elements.expected_placement){
+    const expected=form.elements.expected_placement.value,discovery=form.elements.runtime_discovery.value;
+    if(expected||discovery!==(first.deployment?.discovery || 'none'))first.deployment={...first.deployment,discovery};
+    if(expected)first.deployment.expected_placement=expected;
+    else delete first.deployment?.expected_placement;
   }
   if(form.elements.metrics_url)first.metrics_url=form.elements.metrics_url.value.trim() || null;
   retargetMetricsProfile(previous,first,metricsProfile);
@@ -4261,7 +4286,7 @@ document.addEventListener('input',event=>{if(handleSavedAnalysisEdit(event))retu
   if(['url','api_key_env','api_key'].includes(event.target.name))updateAPIKeySummary();
   if(['url','api_key_env','api_key'].includes(event.target.name)&&state.autoModel&&$('#new-run-form').elements.model.value===state.autoModel){$('#new-run-form').elements.model.value='';state.autoModel=null;}
   if(event.target.name==='model')state.autoModel=null;
-  if(['url','model','api_key_env','api_key','max_starting_gpu_memory_mib','gpu_devices'].includes(event.target.name))invalidateModelDiscovery();
+  if(['url','model','api_key_env','api_key','max_starting_gpu_memory_mib','gpu_devices','runtime_discovery'].includes(event.target.name))invalidateModelDiscovery();
   if(event.target.name==='tokenizer_custom')scheduleTokenizerSelection();
   if(['max_requests','max_duration_seconds','concurrency','max_memory_mb'].includes(event.target.name)){state.limitValues ||= {};state.limitValues[event.target.name]=event.target.value;}
   if(event.target.id==='config-editor')state.jsonDraft=event.target.value;

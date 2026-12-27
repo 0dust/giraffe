@@ -57,6 +57,15 @@ CHECK_NAMES = {
     "tools": "Tool-call correctness",
 }
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
+PLACEMENT_TITLE = "Expected placement"
+
+
+def planned_results(checks, expected_placement) -> dict[str, str]:
+    """ID and title of every result a target owes: its checks, then the placement it declares."""
+    names = {check: CHECK_NAMES.get(check, check) for check in checks}
+    return names | {states.CHECK_ID_PLACEMENT: PLACEMENT_TITLE} if expected_placement else names
+
+
 # These checks compare their own declared workload and evidence.
 SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attribution", "gateway_policy"})
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
@@ -132,11 +141,30 @@ class Deployment(Model):
     metadata_file: str | None = None
     launch_command: str | list[str] | None = None
     discovery: Literal["none", "ollama", "vllm", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi"] = "none"
+    expected_placement: Literal["gpu", "partial", "cpu"] | None = Field(default=None, description=(
+        "Where the runtime must report the tested model: gpu needs the entire model on GPU; partial needs any amount "
+        "on GPU, and full GPU also passes; cpu needs CPU only. Verifiable only with Ollama and with llama.cpp's "
+        "router started with --models-memory-margin. llama.cpp normally keeps some weights on the host, so use "
+        "partial there."))
     collector_url: str | None = None
     intended_change: str | Annotated[
         list[Annotated[str, Field(min_length=1, max_length=MAX_SANITIZE_STRING_CHARS)]],
         Field(min_length=1, max_length=MAX_SANITIZE_ITEMS),
     ] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_settings(self, handler):
+        result = handler(self)
+        if self.expected_placement is None:
+            result.pop("expected_placement", None)
+        return result
+
+    @model_validator(mode="after")
+    def placement_needs_a_source(self) -> Deployment:
+        if self.expected_placement is not None and self.discovery == "none":
+            raise ValueError("Expected model placement needs a model server that reports it: choose Ollama or llama.cpp "
+                             "(deployment.discovery, --runtime-discovery ollama or llamacpp).")
+        return self
 
 
 class Prefix(Model):
@@ -1106,7 +1134,7 @@ CHECK_OPTION_FIELDS = {
     "prefill": {"request_timeout_seconds"},
     "sessions": {"context_limit", "request_timeout_seconds"},
     "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
-    "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
+    "tools": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "gpu": {"metrics_max_age_seconds"},
 }
 _TRAFFIC_LIMITS = {"first_output_ms", "latency_ms", "stream_gap_ms",
@@ -2675,6 +2703,7 @@ class GatewayResponseEvidence(PersistedModel):
 
 ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
 ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
+ReasoningOffResult = Literal["mismatch", "not_observed", "unverified_setting", "unverified_reply", "unverified_usage"]
 RecallDiagnostic = Literal["different_casing", "extra_text", "wrong_value", "wrong_answer"]
 
 
@@ -2754,6 +2783,15 @@ class PrefillBuildEvidence(Model):
         return hashlib.sha256(binding.encode("ascii")).hexdigest()
 
 
+class ReasoningOff(PersistedModel):
+    """What a request for no reasoning asked for and what the reply showed."""
+
+    setting: str
+    result: ReasoningOffResult
+    # Where the reply carried reasoning text. It outlives the text, which retention may clear.
+    evidence: list[Literal["field", "inline"]]
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -2817,7 +2855,7 @@ class RequestRecord(PersistedModel):
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message"):
+                     "error_code", "exception_class", "server_message", "reasoning_off"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2830,6 +2868,9 @@ class RequestRecord(PersistedModel):
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
+    # In-memory only, unredacted, and only with a declared placement: the reply's server ID headers, and every
+    # model name it carried under "model" (``observed_model`` keeps the last).
+    _named: dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _prefill_build_invalid: bool = PrivateAttr(default=False)
     _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
@@ -2918,6 +2959,8 @@ class RequestRecord(PersistedModel):
     output: str = ""
     reasoning: str = ""
     reasoning_stripped: bool = False
+    # Present only when the request asked for no reasoning. Never affects the score or validity.
+    reasoning_off: ReasoningOff | None = None
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None

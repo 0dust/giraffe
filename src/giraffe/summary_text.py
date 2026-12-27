@@ -483,6 +483,18 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
 
 
+def _tool_attempts(rows: list[dict], target: str) -> tuple[str, list[SectionLine]]:
+    lines = []
+    for row in rows:
+        parts = [f"{row['passed']} of {row['planned']} passed", f"{row['wrong']} wrong" if row["wrong"] else "",
+                 f"{row['errored']} request error{'' if row['errored'] == 1 else 's'}" if row["errored"] else "",
+                 f"{row['unverified']} not verified" if row["unverified"] else "",
+                 f"{row['unfinished']} not finished" if row["unfinished"] else "",
+                 "not repeated after a request error" if row["not_repeated"] else ""]
+        lines.append((0, f"{row['name']}: {titled(*parts)}"))
+    return titled("Tool-call attempts", target), lines
+
+
 def _rate(value: float) -> str:
     """Two decimals, or three significant digits where those would show a measured rate as zero."""
     return f"{value:.3g}" if 0 < abs(value) < .01 or abs(value) >= 1e20 else number(value, 2)
@@ -523,7 +535,12 @@ def _prefill(data: dict, target: str) -> tuple[str, list[SectionLine]]:
             if first and row["first_output_text"]:
                 lines.append((1, row["first_output_text"]))
             lines.extend((1, note) for note in row["notes"])
-    lines.append((0, "Rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
+        if row := entry.get("server_wide"):
+            scope = f"Server-wide · {length:,} tokens"
+            lines.append((0, f"{scope}: Unavailable · {row['reason']}" if row["state"] == states.PREFILL_UNAVAILABLE else
+                          f"{scope}: {_prefill_rate(row['tokens_per_second'])} pooled · {number(row['computed_tokens'])} new tokens in "
+                          f"{number(row['prefill_seconds'], 2)} s over {number(row['requests'])} unique prompts · vLLM metrics"))
+    lines.append((0, "Median rates require request-attributed engine timing. Server-wide metrics may include other traffic. "
                      "Latest-request readings need a verified request match."))
     return title, lines
 
@@ -661,6 +678,8 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
                                    f"· reference acceptance: {reference_verdict}")]
     if comparison["comparison_status"] == "inconclusive":
         lines.append((0, comparison["reason"]))
+    if improvement := comparison.get("improvement"):
+        lines.append((0, improvement))
     for row in comparison["rows"]:
         lines.append((0, f"{row['label']} ({comparison_scope(row)}): {row['baseline']} -> {row['current']} "
                          f"({row['change']}); {row['verdict']}"
@@ -706,4 +725,5 @@ def _first_request(lines: list[str], target: str) -> tuple[str, list[SectionLine
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "first_request": _first_request, "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill,
+    "tool_attempts": _tool_attempts}

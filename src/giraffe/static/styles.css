@@ -183,7 +183,7 @@ td small { display: block; color: var(--text-3); margin-top: 2px; font-size: 12p
   .prefill-results td:nth-child(-n+2) { font-weight: 600; }
   .prefill-results td:nth-child(2), .prefill-results td:last-child { grid-column: 1 / -1; }
   .prefill-results td:nth-child(n+3)::before { display: block; font-size: 12px; color: var(--text-2); }
-  .prefill-results td:nth-child(3)::before { content: 'Median prefill tok/s' / ''; }
+  .prefill-results td:nth-child(3)::before { content: 'Prefill tok/s' / ''; }
   .prefill-results td:nth-child(4)::before { content: 'Samples' / ''; }
   .prefill-results td:nth-child(5)::before { content: 'Input tokens (engine)' / ''; }
   .prefill-results td:nth-child(6)::before { content: 'New / cached tokens' / ''; }
@@ -766,6 +766,8 @@ dialog::backdrop { background: rgba(5,5,6,.6); backdrop-filter: blur(6px); -webk
 .judge-vote { padding: 12px 14px; border-radius: var(--r); background: var(--surface-2); border: 1px solid var(--line); display: grid; gap: 6px; }
 .judge-reason { font-size: 13px; color: var(--text); }
 #request-dialog .metrics-grid { border: 1px solid var(--line); border-radius: var(--r); }
+#request-dialog .request-reasoning-off dd { font: 500 14px var(--mono); }
+#request-dialog .request-reasoning-off .notice { margin-bottom: 10px; }
 
 /* Command palette */
 #command-dialog { width: min(620px, calc(100% - 32px)); margin-top: 12vh; border-radius: var(--r-xl); background: color-mix(in oklab, var(--surface) 94%, transparent); backdrop-filter: blur(20px) saturate(150%); }
