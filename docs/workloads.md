@@ -313,6 +313,13 @@ p95 is effectively the maximum. JSON stores request `load_point` metadata and th
 Load test check's `metrics.points`, with per-shape result groups. Highest accepted
 concurrency/rate means the highest passing setting tested, not an absolute capacity limit.
 
+The terminal and CI summaries list every tested level with its verdict, p95 first answer
+and completion, completed requests and output tokens per second, and valid responses.
+Mixed traffic shows these figures for each input and output size. Response times start at
+the planned arrival for arrival-rate levels and at dispatch for concurrency levels.
+Interference levels show no single response time or throughput, because their responses
+come from two different windows.
+
 The former `concurrency`, `capacity`, `arrivals`, `fairness`, `buckets`, `mixed` and
 `token_stress` check ids and the `concurrent_load`, `concurrent_workloads`, `buckets`,
 `traffic` and `arrivals` blocks are no longer accepted; validation names the
@@ -612,8 +619,14 @@ Without a comparable score, the cause remains unknown. A passing cancellation ve
 requires confirmed server stop.
 
 Built-in correctness and JSON with effective check concurrency above one require
-observed overlap of at least two scored requests; otherwise they are inconclusive
-("not exercised concurrently"). Effective concurrency one measures serial behavior.
+at least one scored reply observed overlapping any other reply from the same target;
+otherwise they are inconclusive ("not shown to run concurrently"). Effective
+concurrency one measures serial behavior.
+Answer correctness also reports the request limit and how many scored answers were
+seen overlapping at once for 1 ms or more, or that recorded timing cannot tell. Reaching the limit is
+not required to pass. When the "Concurrency not tested" caveat appears, it gives this
+information instead. A request pack counts only its second pass, and shows no line when
+Load test is selected.
 Request-pack correctness first sends one request at a time, then scores the same
 cases using the configured Load test traffic. Without Load test the second pass
 sends concurrent requests (one at a time again if concurrency is one), covering all cases and sending at
@@ -1335,6 +1348,20 @@ observations stay unavailable; older values are not carried forward. Exporter
 values can describe an earlier scheduler interval even when a scrape succeeds.
 Zero or absent gauges do not prove speculation is disabled, and a positive gauge
 does not establish activity during this run, request attribution or speedup.
+
+**Speculative decoding, requested and observed** compares the speculative config
+recorded for the launch with these metrics. It can report that drafts were active,
+that vLLM's average proposal length differs from the request, that no drafts were
+proposed while tokens were generated, or that the server reported no speculative
+activity. For SGLang it can only report activity, because a zero gauge does not show
+whether speculation is off. The comparison cannot run without a readable request or
+usable metrics. If the config holds a model path or `prompt_lookup` settings, Giraffe
+redacts it. Record the method and token count instead, for example
+`targets[].deployment.extension.requested_speculative_config: {"method": "eagle3", "num_speculative_tokens": 3}`.
+Older vLLM versions that export `vllm:gpu_cache_usage_perc` are detected as
+`vllm-legacy`, which has no speculative counters in Giraffe. Set
+`metrics_profile: vllm-v1` for those servers. The result also appears in the terminal
+and CI summaries when a request is recorded. It never changes a verdict or exit code.
 
 To block inference traffic until every selected GPU has a fresh memory reading
 within a configured limit, see [Limit GPU memory before starting](running.md#limit-gpu-memory-before-starting).

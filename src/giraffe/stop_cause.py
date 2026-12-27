@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 
 from . import states
@@ -12,6 +13,16 @@ class StopCause:
     kind: str
     text: str
     scope: str | None = None
+
+
+class StopSignal(asyncio.Event):
+    """A stop event that remembers who asked first; a plain event or no kind means the user."""
+
+    kind: str | None = None
+
+    def request(self, kind: str | None) -> None:
+        self.kind = self.kind or kind
+        self.set()
 
 
 def latch_cause(current: StopCause | None, kind: str, text: str | None = None,
