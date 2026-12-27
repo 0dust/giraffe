@@ -77,7 +77,8 @@ def test_a_reply_without_reasoning_text_shows_none_observed(monkeypatch, content
 
 @pytest.mark.parametrize("options", [
     {}, {"reasoning_effort": "low"}, {"reasoning_effort": "minimal"}, {"include_reasoning": False},
-    {"chat_template_kwargs": {"enable_thinking": True}}, {"chat_template_kwargs": "enable_thinking"}])
+    {"chat_template_kwargs": {"enable_thinking": True}}, {"chat_template_kwargs": "enable_thinking"},
+    {"chat_template_kwargs.enable_thinking": False}, {"reasoning.effort": "none"}])  # Not the nested settings.
 def test_a_request_without_an_off_setting_reports_nothing(monkeypatch, options):
     record, _ = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), options)
     assert record.reasoning_off is None and "reasoning_off" not in record.model_dump()
@@ -111,6 +112,8 @@ def test_an_unverified_setting_is_never_a_mismatch(monkeypatch, options, setting
     {"thinking_token_budget": 1024},  # vLLM
     {"reasoning_budget_tokens": 1024}, {"thinking_budget_tokens": 1024},  # llama.cpp
     {"chat_template_kwargs": {"reasoning_effort": "high"}}, {"chat_template_kwargs": {"thinking_budget": 1024}},
+    # Ollama lets any reasoning object replace reasoning_effort; OpenRouter reads {} as include_reasoning.
+    {"reasoning": {}}, {"reasoning": {"effort": None}}, {"thinking": {}}, {"chat_template_kwargs": {"enable_thinking": None}},
     {"a_future_thinking_setting": True}])
 def test_another_reasoning_setting_makes_a_recognized_one_unverified(monkeypatch, question, stream):
     record, payload = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), EFFORT_NONE,
@@ -120,7 +123,7 @@ def test_another_reasoning_setting_makes_a_recognized_one_unverified(monkeypatch
 
 
 @pytest.mark.parametrize("others", [
-    THINKING_FALSE, {"think": False}, {"reasoning": {"effort": "none", "max_tokens": None}}, {"reasoning": {}},
+    THINKING_FALSE, {"think": False}, {"reasoning": {"effort": "none"}}, {"chat_template_kwargs": {}},
     {"temperature": 0, "chat_template_kwargs": {"tone": "brief"}},
     {"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {
         "type": "object", "properties": {"reasoning": {"type": "string"}}}}}}])
@@ -129,17 +132,20 @@ def test_settings_that_do_not_ask_for_reasoning_keep_the_mismatch(monkeypatch, o
     assert found(record) == ('reasoning_effort: "none"', "mismatch", ["field"])
 
 
-def test_a_tool_conversation_reply_that_is_rejected_still_shows_its_reasoning(monkeypatch):
+@pytest.mark.parametrize("message,evidence", [
+    ({"content": None, "reasoning_details": [{"type": "reasoning.text", "text": "Need weather."}]}, ["field"]),
+    ({"content": "<think>Need weather.</think>Checking.", "function_call": None}, ["inline"]),
+])
+def test_a_tool_conversation_reply_that_is_rejected_still_shows_its_reasoning(monkeypatch, message, evidence):
     send = httpx.AsyncHTTPTransport.handle_async_request
 
     async def handle(transport, request):
         payload = json.loads(request.content or "{}")
         if not payload.get("tools"):
             return await send(transport, request)
-        return reply({"role": "assistant", "content": None, "tool_calls": [{
+        return reply({"role": "assistant", **message, "tool_calls": [{
             "index": 0, "id": "call-1", "type": "function",
-            "function": {"name": "get_weather", "arguments": '{"city": "Warsaw"}'}}],
-            "reasoning_details": [{"type": "reasoning.text", "text": "Need weather."}]}, finish="tool_calls")(payload)
+            "function": {"name": "get_weather", "arguments": '{"city": "Warsaw"}'}}]}, finish="tool_calls")(payload)
 
     monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
     with SimEndpoint() as endpoint:
@@ -148,7 +154,22 @@ def test_a_tool_conversation_reply_that_is_rejected_still_shows_its_reasoning(mo
     assert {record.stream for record in records} == {False, True}
     for record in records:
         assert (record.status, record.error_code) == ("failed", rc.INVALID_ASSISTANT_MESSAGE)
-        assert found(record) == ('reasoning_effort: "none"', "mismatch", ["field"])
+        assert found(record) == ('reasoning_effort: "none"', "mismatch", evidence)
+
+
+@pytest.mark.parametrize("message,evidence", [
+    ({"reasoning_content": "Two and two.", "content": "4"}, ["field"]),
+    ({"content": "<think>Two and two.</think>4"}, ["inline"]),
+    ({"reasoning_content": "Two and two.", "content": "<think>Two and two.</think>4"}, ["field", "inline"]),
+])
+@pytest.mark.parametrize("choices", [
+    lambda choice: [{**choice, "index": 1}], lambda choice: [{"message": {"content": "4"}}, choice],
+])
+def test_a_reply_rejected_before_its_message_is_read_still_shows_its_reasoning(monkeypatch, choices, message, evidence):
+    body = {"choices": choices({"message": message, "finish_reason": "stop"})}
+    record, _ = ask(monkeypatch, lambda _: httpx.Response(200, json=body), EFFORT_NONE)
+    assert (record.status, record.error_code, record.output) == ("failed", rc.INVALID_CHOICES, "")
+    assert found(record)[1:] == ("mismatch", evidence)
 
 
 @pytest.mark.parametrize("stream", [False, True])

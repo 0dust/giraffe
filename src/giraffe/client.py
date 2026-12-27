@@ -11,6 +11,7 @@ import html
 import io
 import json
 import hashlib
+from collections import defaultdict
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass
 from http.cookiejar import CookieJar
@@ -562,83 +563,117 @@ def _mask_reasoning_tags(text: str) -> str:
     return _REASONING_TAG.sub(lambda tag: " " * len(tag[0]), text)
 
 
-# Request settings that ask for no reasoning: name, value, and whether the setting is recognized.
+# Request settings that ask for no reasoning: path, value, and whether the setting is recognized.
 # OpenAI, vLLM, SGLang, Ollama and llama.cpp document the first for chat completions; vLLM, SGLang
 # and llama.cpp document the second. The others depend on the server or chat template.
-_REASONING_OFF_SETTINGS: tuple[tuple[str, str | bool, bool], ...] = (
-    ("reasoning_effort", "none", True),
-    ("chat_template_kwargs.enable_thinking", False, True),
-    ("chat_template_kwargs.thinking", False, False),
-    ("chat_template_kwargs.reasoning_effort", "none", False),
-    ("reasoning_effort", "off", False),
-    ("enable_thinking", False, False),
-    ("think", False, False),
-    ("thinking.type", "disabled", False),
-    ("reasoning.effort", "none", False),
-    ("reasoning.reasoning_effort", "none", False),
-    ("reasoning.enabled", False, False),
-    ("reasoning.enable", False, False),
+_REASONING_OFF_SETTINGS: tuple[tuple[tuple[str, ...], str | bool, bool], ...] = (
+    (("reasoning_effort",), "none", True),
+    (("chat_template_kwargs", "enable_thinking"), False, True),
+    (("chat_template_kwargs", "thinking"), False, False),
+    (("chat_template_kwargs", "reasoning_effort"), "none", False),
+    (("reasoning_effort",), "off", False),
+    (("enable_thinking",), False, False),
+    (("think",), False, False),
+    (("thinking", "type"), "disabled", False),
+    (("reasoning", "effort"), "none", False),
+    (("reasoning", "reasoning_effort"), "none", False),
+    (("reasoning", "enabled"), False, False),
+    (("reasoning", "enable"), False, False),
 )
 
 
-def _reasoning_settings(options: dict[str, Any]) -> dict[str, Any]:
-    """Every request setting whose name mentions reasoning or thinking, by dotted name."""
+def _reasoning_settings(options: dict[str, Any]) -> dict[tuple[str, ...], Any]:
+    """Every setting sent whose name mentions reasoning or thinking, by its path in the request."""
     template = options.get("chat_template_kwargs")
-    named = options | {f"chat_template_kwargs.{key}": value for key, value in
-                       (template.items() if isinstance(template, dict) else ())}
-    settings: dict[str, Any] = {}
-    for name, value in named.items():
-        if "reason" in name or "think" in name:
-            settings |= {f"{name}.{key}": part for key, part in value.items()} if isinstance(value, dict) else {name: value}
-    return {name: value for name, value in settings.items() if value is not None}
+    sent = {(name,): value for name, value in options.items()}
+    if isinstance(template, dict):
+        sent |= {("chat_template_kwargs", str(name)): value for name, value in template.items()}
+    settings: dict[tuple[str, ...], Any] = {}
+    for path, value in sent.items():
+        if "reason" in path[-1] or "think" in path[-1]:
+            # Empty objects and null members count: Ollama lets any reasoning object replace reasoning_effort.
+            settings |= {(*path, name): part for name, part in value.items()} if value and isinstance(value, dict) else {path: value}
+    return settings
 
 
 def _reasoning_off_setting(options: dict[str, Any]) -> tuple[str, bool] | None:
     """The setting that asks for no reasoning and whether it is recognized, or None without one."""
     settings = _reasoning_settings(options)
-    off = [(name, value, recognized) for name, value, recognized in _REASONING_OFF_SETTINGS
-           if type(settings.get(name)) is type(value) and settings[name] == value]
+    off = [(path, value, recognized) for path, value, recognized in _REASONING_OFF_SETTINGS
+           if type(settings.get(path)) is type(value) and settings[path] == value]
     if not off:
         return None
-    name, value, recognized = off[0]
+    path, value, recognized = off[0]
     # Any other reasoning setting may ask for reasoning, and servers disagree on which one wins.
     # A list of those settings would miss some and turn them into false mismatches.
-    return f"{name}: {json.dumps(value)}", recognized and len(off) == len(settings)
+    return f"{'.'.join(path)}: {json.dumps(value)}", recognized and len(off) == len(settings)
 
 
-def _reasoning_texts(value: Any) -> list[str]:
-    """The readable text in a reasoning field: a string, or OpenRouter's list of typed details."""
+def _readable_texts(value: Any) -> list[str]:
+    """The text in a reply field: a string, or a list of typed parts such as OpenRouter's reasoning_details."""
     if isinstance(value, str):
         return [value]
-    items = value if isinstance(value, list) else []
-    return [text for item in items if isinstance(item, dict)
-            for text in (item.get("text"), item.get("summary")) if isinstance(text, str)]
+    parts = value if isinstance(value, list) else []
+    return [text for part in parts if isinstance(part, dict)
+            for text in (part.get("text"), part.get("summary")) if isinstance(text, str)]
 
 
-def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, fields: list[str],
-                   tokens_reported: bool) -> ReasoningOff:
-    """Compare a request for no reasoning with the reasoning the reply shows."""
-    text, recognized = setting
-    # Text before an unclosed tag is not reasoning, although it is not a final answer either.
-    spans, _ = _answer_spans(record.output, stream_stack=[])
-    output = _mask_reasoning_tags(record.output)
-    evidence: list[Literal["field", "inline"]] = []
-    if any(_mask_reasoning_tags(text).strip() for text in fields):
-        evidence.append("field")
-    if any(output[a:b].strip() for a, b in _reasoning_spans(spans, len(output))):
-        evidence.append("inline")
-    result: ReasoningOffResult
-    if not recognized:
-        result = "unverified_setting"
-    elif evidence:
-        result = "mismatch"
-    elif tokens_reported:
-        result = "unverified_usage"
-    elif not record.valid:
-        result = "unverified_reply"
-    else:
-        result = "not_observed"
-    return ReasoningOff(setting=text, result=result, evidence=evidence)
+class _ReasoningOffCheck:
+    """Compare a request for no reasoning with the reasoning the raw reply shows.
+
+    It reads each reply event before validation, so a rejected reply keeps its evidence.
+    """
+
+    _REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
+    _ANSWER_FIELDS = ("content", "refusal")
+
+    def __init__(self, setting: str, recognized: bool):
+        self.setting, self.recognized = setting, recognized
+        # Whole texts by choice and field: a tag can span events, and one field can be blank
+        # while another has text.
+        self.texts: defaultdict[tuple[int, str], list[str]] = defaultdict(list)
+        self.tokens_reported = False
+
+    def observe(self, data: dict[str, Any], *, streaming: bool) -> None:
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            # SGLang reports the count directly under usage. Any count in any event is a report.
+            for counts in (usage, usage.get("completion_tokens_details")):
+                if isinstance(counts, dict) and _token_count(counts.get("reasoning_tokens")):
+                    self.tokens_reported = True
+        choices = data.get("choices")
+        for position, choice in enumerate(choices if isinstance(choices, list) else []):
+            message = choice.get("delta" if streaming else "message") if isinstance(choice, dict) else None
+            if isinstance(message, dict):
+                for field in (*self._REASONING_FIELDS, *self._ANSWER_FIELDS):
+                    self.texts[position, field].extend(_readable_texts(message.get(field)))
+
+    def result(self, *, valid: bool) -> ReasoningOff:
+        found: set[str] = set()
+        for (_, field), parts in self.texts.items():
+            text = "".join(parts)
+            readable = _mask_reasoning_tags(text)
+            if field in self._REASONING_FIELDS:
+                if readable.strip():
+                    found.add("field")
+                continue
+            # Text before an unclosed tag is not reasoning, although it is not a final answer either.
+            spans, _ = _answer_spans(text, stream_stack=[])
+            if any(readable[a:b].strip() for a, b in _reasoning_spans(spans, len(text))):
+                found.add("inline")
+        evidence: list[Literal["field", "inline"]] = [place for place in ("field", "inline") if place in found]
+        result: ReasoningOffResult
+        if not self.recognized:
+            result = "unverified_setting"
+        elif evidence:
+            result = "mismatch"
+        elif self.tokens_reported:
+            result = "unverified_usage"
+        elif not valid:
+            result = "unverified_reply"
+        else:
+            result = "not_observed"
+        return ReasoningOff(setting=self.setting, result=result, evidence=evidence)
 
 
 class _StreamGeneration:
@@ -1111,7 +1146,8 @@ class LLMClient:
         record.request_hash = hashlib.sha256(json.dumps({
             "messages": spec.messages, "options": request_options,
         }, sort_keys=True).encode()).hexdigest()
-        reasoning_off_setting = _reasoning_off_setting(request_options)
+        off_setting = _reasoning_off_setting(request_options)
+        reasoning_off = _ReasoningOffCheck(*off_setting) if off_setting else None
         if spec.check_ids == ["prefill"]:
             from .prefill import shape_messages
 
@@ -1132,11 +1168,6 @@ class LLMClient:
         prefill_candidate = None
         observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
-        # Each field's whole text, for the reasoning-off comparison only: a tag can span events,
-        # and one field can be blank while the other has text.
-        reasoning_fields: dict[str, list[str]] = {"reasoning_content": [], "reasoning": [], "reasoning_details": []}
-        # Any count proves a report, even one the token accounting below rejects or a later event omits.
-        reasoning_tokens_reported = False
         reads_truncated = False
         read_id = 0
         finish_read_id = None
@@ -1298,7 +1329,8 @@ class LLMClient:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
-            nonlocal reasoning_tokens_reported
+            if reasoning_off is not None:
+                reasoning_off.observe(data, streaming=streaming)
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1368,9 +1400,6 @@ class LLMClient:
                     if cached_tokens is not None:
                         record.cache_source = "usage.prompt_tokens_details.cached_tokens"
                 record.reasoning_tokens = reasoning_tokens
-                # SGLang reports the count directly under usage.
-                reasoning_tokens_reported = reasoning_tokens_reported or bool(
-                    reasoning_tokens or _token_count(usage.get("reasoning_tokens")))
                 if record.output_tokens is not None and reasoning_tokens is not None:
                     record.output_tokens = max(0, record.output_tokens - reasoning_tokens)
                 if completion_tokens is None:
@@ -1407,10 +1436,6 @@ class LLMClient:
             content = choice.get("delta" if streaming else "message")
             if not isinstance(content, dict):
                 raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "response is missing assistant content")
-            if reasoning_off_setting is not None:
-                # Before the checks below, which can reject a reply that shows reasoning.
-                for field, parts in reasoning_fields.items():
-                    parts.extend(_reasoning_texts(content.get(field)))
             if conversation:
                 if content.get("role", "assistant") != "assistant":
                     raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "conversation response must have assistant role")
@@ -1935,11 +1960,8 @@ class LLMClient:
             record.reasoning_stripped = record.reasoning_stripped or stripped
             reasoning_spans = _reasoning_spans(spans, len(record.output))
             reasoning_output = _mask_reasoning_tags(record.output) if stripped else ""
-            if reasoning_off_setting is not None:
-                record.reasoning_off = _reasoning_off(
-                    reasoning_off_setting, record,
-                    fields=["".join(parts) for parts in reasoning_fields.values()],
-                    tokens_reported=reasoning_tokens_reported)
+            if reasoning_off is not None:
+                record.reasoning_off = reasoning_off.result(valid=record.valid)
             # Inline reasoning is known only once all fragments/tags have been
             # parsed. Reclassify bounded metadata without retaining extra text.
             answer_events = 0
