@@ -196,7 +196,7 @@ def _md_lines(summary: RunSummary) -> list[str]:
                                   *_md_detail(check.detail), "</details>", ""])
         if target in summary.load_workloads:
             lines.extend([f"### {_md(load_workloads_title(summary, target))}", ""])
-            lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text in load_workload_lines(summary.load_workloads[target]))
+            lines.extend(f"{'  ' * depth}- {_md(text)}" for depth, text, _ in load_workload_lines(summary.load_workloads[target]))
             lines.append("")
     for target in summary.targets:
         found = [item for item in summary.optional if item.target == target]

@@ -25,7 +25,7 @@ from .reporting import request_count_lines
 from .server_errors import server_error_text
 from .summary_model import PerformanceBlock, RunSummary, build_run_summary, detail_lines
 from .summary_text import (OPTIONAL_NOTE, checks_title, extra_section, identity, optional_title, performance_title,
-                           Hint, check_status_label, key_result_items, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
+                           Hint, check_status_label, load_workload_lines, load_workloads_title, progress_stage_title, report_files, telemetry_sentences, telemetry_title,
                            placement_memory, placement_text, placement_title, unavailable_rows,
                            unselected_hint)
 
@@ -295,13 +295,11 @@ def _depth_lines(term: Terminal, title: str, lines) -> list[str]:
 def _load_workloads_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
     if target not in summary.load_workloads:
         return []
-    workloads = summary.load_workloads[target]
-    # A key result wraps between its parts, never inside one, so a value stays with its unit and its name.
-    parts = iter([key_result_items(line) for workload in workloads for line in workload["key_results"]])
     body = []
-    for depth, text in load_workload_lines(workloads):
+    # A line wraps between its units, never inside one, so a value stays with its unit and its name.
+    for depth, text, units in load_workload_lines(summary.load_workloads[target]):
         indent = _depth_indent(depth)
-        body.extend(wrap(text, term.width, indent, indent + "  ", keep=next(parts) if depth else ()))
+        body.extend(wrap(text, term.width, indent, indent + "  ", keep=units))
     return section(term, load_workloads_title(summary, target), body)
 
 
