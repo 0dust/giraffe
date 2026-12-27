@@ -11,6 +11,7 @@ from giraffe.cli import main, parser
 from giraffe.models import CHECK_NAMES, DEFAULT_CHECKS, RunConfig
 from giraffe.planning import request_plan
 from giraffe.open_files import open_file_guard
+from tests.fake_endpoint import FakeEndpoint
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -74,6 +75,32 @@ def test_readme_quickstart_uses_shared_defaults_and_model_discovery():
     assert 'auto-detected when only one is served' in block
     assert '--model MODEL_ID' in block
     assert '10,000 ms' in block and '--first-output-ms' in block
+
+
+@pytest.mark.realtime(reason='Runs the README command against a loopback server that answers one request at a time')
+@pytest.mark.parametrize(('product', 'exit_code', 'correct'), [('36', 0, 4), ('It is 36', 1, 2)], ids=['right', 'wrong'])
+def test_readme_request_pack_example_scores_answers(product, exit_code, correct, tmp_path, monkeypatch):
+    section = README.split('### 3. Test your own prompts\n', 1)[1].split('\n### ', 1)[0]
+    assert '(#3-test-your-own-prompts)' in README
+    pack = re.search(r'```json\n(.*?)```', section, re.DOTALL).group(1)
+    # One line: Windows users paste this into PowerShell, which has no backslash continuation.
+    command, = re.search(r'```sh\n(.*?)```', section, re.DOTALL).group(1).splitlines()
+    args = shlex.split(command)[1:]
+    url, path = args.index('--url') + 1, args[args.index('--request-pack') + 1]
+    assert f'Save this example as `{path}`' in section
+    monkeypatch.chdir(tmp_path)
+    Path(path).write_text(pack)
+    # Fixed replies, so a wrong scorer or expected answer in the README fails here.
+    replies = {'What is 3 times 12?': product, 'Where is the Eiffel Tower?': 'The Eiffel Tower is in Paris.'}
+    monkeypatch.setattr(FakeEndpoint, '_answer', staticmethod(
+        lambda prompt: next((reply for start, reply in replies.items() if prompt.startswith(start)), 'OK')))
+    # One slot: the command must reach a verdict without overlapping responses.
+    with FakeEndpoint(service_slots=1) as endpoint:
+        args[url] = endpoint.url
+        assert main([*args, '--output', 'run']) == exit_code
+    report = json.loads(Path('run', 'report.json').read_text())
+    scores = [request['score'] for request in report['requests'] if request['fixture_id'].startswith('pack:')]
+    assert (len(scores), scores.count(True)) == (4, correct)
 
 
 def test_docs_use_current_flags_and_describe_output_controls():
