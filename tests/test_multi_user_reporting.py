@@ -1722,6 +1722,56 @@ def test_exposure_difference_needs_work_with_complete_evidence(work, heavy_count
         assert target["comparability"] == expected
 
 
+@pytest.mark.parametrize("changed_run", ["current", "baseline"])
+@pytest.mark.parametrize("missing,expected", [((1,), "not_comparable"), ((1, 3), "unknown")])
+def test_work_exposed_in_only_one_run_is_a_difference_despite_other_gaps(missing, expected, changed_run):
+    def unexposed(requests):
+        for sequence in missing:
+            _without("control", sequence, {"input_tokens": None})(requests)
+        heavy, = [item for item in requests if item.workload.get("trigger_ms")
+                  and item.workload["matched_work_sequence"] == 3]
+        heavy.workload["trigger_ms"] += 300  # After the short request has finished.
+        for name in ("dispatch_ms", "timing_start_ms", "request_body_sent_ms", "completed_ms"):
+            setattr(heavy, name, getattr(heavy, name) + 300)
+
+    runs = [interference_report("ABC", (1, 1, 1), prepare=unexposed), interference_report("ABC", (1, 1, 1))]
+    if changed_run == "baseline":
+        runs.reverse()
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == expected
+    # Without the list of gaps, any work could be missing from the baseline.
+    del runs[1].checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"][0]["unresolved_probe_request_ids"]
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+
+
+@pytest.mark.parametrize("damaged_run", ["current", "baseline"])
+@pytest.mark.parametrize("damage", [
+    lambda evidence: evidence.pop("control_request_ids"),
+    lambda evidence: evidence.pop("probe_request_ids"),
+    lambda evidence: evidence.pop("heavy_request_ids"),
+    lambda evidence: evidence["control_request_ids"].pop(),
+    lambda evidence: evidence.update(probe_heavy_request_ids=[None]),
+    lambda evidence: evidence.update(probe_heavy_request_ids=dict.fromkeys(evidence["probe_request_ids"])),
+    lambda evidence: evidence.update(probe_heavy_request_ids=dict.fromkeys(evidence["probe_request_ids"], [{}])),
+    lambda evidence: evidence.update(unresolved_probe_request_ids=7),
+    lambda evidence: evidence.update(unresolved_probe_request_ids=[[]]),
+])
+def test_incomplete_saved_interference_evidence_leaves_changed_exposure_unknown(damage, damaged_run):
+    from giraffe.reporting import _unestablished_interference_work
+
+    runs = [interference_report("AB", (1, 1)), interference_report("AB", (1, 2))]
+    damaged = runs[damaged_run == "baseline"]
+    evidence, = damaged.checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"]
+    records = {item.id: item for item in damaged.requests}
+    assert _unestablished_interference_work(evidence, records, False) == set()
+    damage(evidence)
+    assert _unestablished_interference_work(evidence, records, False) == {None}
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+    assert damaged_run in {detail.get("side") for detail in target["reason_details"]}
+
+
 @pytest.mark.parametrize("missing_run", ["current", "baseline"])
 @pytest.mark.parametrize("role,fields", [
     ("heavy", {"cached_prompt_tokens": None}),
@@ -1793,7 +1843,9 @@ def test_missing_evidence_leaves_open_whether_a_heavy_user_was_exposed():
 
     current, records = peers(_without("control", 1, {"output_tokens": None}))
     baseline, old_records = peers()
-    assert current == {"user-01": None}
+    not_exposed = {"heavy_request_ids": [], "unresolved_probe_request_ids": [
+        item.id for item in records.values() if item.workload["role"] == "probe" and item.workload["matched_work_sha256"] == "A"]}
+    assert current == {"user-01": not_exposed}
     for runs, side in (((current, baseline), "current"), ((baseline, current), "baseline")):
         details = []
         _compare_heavy_interference_work(*runs, records, old_records, 10, details=details)
@@ -1801,7 +1853,7 @@ def test_missing_evidence_leaves_open_whether_a_heavy_user_was_exposed():
     peer = baseline["user-01"]
     uncached = {rid: item.model_copy(update={"cached_prompt_tokens": 0}) for rid, item in old_records.items()}
     for other, cached, expected in (
-            (None, False, []),
+            (not_exposed, False, []),
             ({}, False, [("user_delivery_incomplete", "current")]),
             ({**peer, "unresolved_probe_request_ids": peer["probe_request_ids"]}, False, [("user_delivery_incomplete", "current")]),
             (peer, True, [("user_delivery_incomplete", "current")]),  # Kept without the cache usage that the baseline has.
@@ -1811,13 +1863,23 @@ def test_missing_evidence_leaves_open_whether_a_heavy_user_was_exposed():
                                          cache_reported=cached, details=details)
         assert [(detail["code"], detail.get("side")) for detail in details] == expected
     details = []
-    _compare_heavy_interference_work({**baseline, "other": None}, {**baseline, "other": {}}, old_records, old_records, 10,
+    _compare_heavy_interference_work({**baseline, "other": not_exposed}, {**baseline, "other": {}}, old_records, old_records, 10,
                                      details=details)
     assert [(detail["code"], detail.get("side")) for detail in details] == [("user_delivery_incomplete", None)]
+    for work, expected in (("A", ("user_delivery_incomplete", "current")), ("B", ("user_delivery_differs", None))):
+        for item in old_records.values():
+            item.workload["matched_work_sha256"] = work
+        details = []
+        _compare_heavy_interference_work({**baseline, "other": not_exposed}, {**baseline, "other": peer}, records, old_records, 10,
+                                         details=details)
+        assert (details[0]["code"], details[0].get("side")) == expected
 
 
 @pytest.mark.parametrize("unresolved,expected", [
-    (False, ("user_delivery_differs", None)), (True, ("user_delivery_incomplete", "current"))])
+    (None, ("user_delivery_differs", None)),
+    ("user-03", ("user_delivery_incomplete", "current")),
+    ("user-04", ("user_delivery_incomplete", "current")),  # A peer with no recorded exposure.
+])
 def test_unresolved_overlap_can_explain_fewer_heavy_requests(unresolved, expected):
     from giraffe.reporting import _compare_heavy_interference_work
 
@@ -1834,7 +1896,8 @@ def test_unresolved_overlap_can_explain_fewer_heavy_requests(unresolved, expecte
 
     current, baseline = peers(first, first), peers(first, second)
     if unresolved:
-        current["user-03"]["unresolved_probe_request_ids"] = short["probe_request_ids"][1:]
+        peer = current.setdefault(unresolved, {"heavy_request_ids": []})
+        peer["unresolved_probe_request_ids"] = short["probe_request_ids"][1:]
     details, records = [], {item.id: item for item in report.requests}
     _compare_heavy_interference_work(current, baseline, records, records, 10, details=details)
     assert [(detail["code"], detail.get("side")) for detail in details] == [expected]

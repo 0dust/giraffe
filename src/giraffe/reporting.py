@@ -1748,16 +1748,23 @@ def _reports_cache_reuse(*runs):
 
 def _unestablished_interference_work(evidence, records, cache_reported):
     """Logical short work whose matched pairs or overlaps lack evidence. None stands for any work."""
-    probes = evidence.get("unresolved_probe_request_ids")
-    if probes is None:
-        return {None}
-    links = evidence.get("probe_heavy_request_ids") or {}
-    probes = [*probes, *(probe for control, probe in zip(evidence["control_request_ids"], evidence["probe_request_ids"])
-                         if any((record := records.get(rid)) is None or None in (record.input_tokens, record.output_tokens)
-                                # A pair kept without cache usage might have been left out with it.
-                                or cache_reported and record.cached_prompt_tokens is None
-                                for rid in (control, probe, *links.get(probe, []))))]
-    return {records[rid].workload.get("matched_work_sha256") if rid in records else None for rid in probes}
+    unresolved = evidence.get("unresolved_probe_request_ids")
+    controls, probes = (evidence.get(f"{role}_request_ids", []) for role in ("control", "probe"))
+    exposure = _interference_exposure(evidence) if probes else []
+    if (not isinstance(unresolved, list) or any(not isinstance(rid, str) for rid in unresolved)
+            or exposure is None or len(controls) != len(probes)):
+        return {None}  # Incomplete saved evidence cannot say which work it covers.
+    unresolved = [*unresolved, *(probe for control, probe, heavy in zip(controls, probes, exposure)
+                                 if any((record := records.get(rid)) is None
+                                        or None in (record.input_tokens, record.output_tokens)
+                                        # A pair kept without cache usage might have been left out with it.
+                                        or cache_reported and record.cached_prompt_tokens is None
+                                        for rid in (control, probe, *heavy)))]
+    return {records[rid].workload.get("matched_work_sha256") if rid in records else None for rid in unresolved}
+
+
+def _established_in_both(work, unestablished):
+    return all(run.isdisjoint({work, None}) for run in unestablished)
 
 
 def _compare_interference_work(current, old, user_id, current_records, old_records, tolerance, *,
@@ -1845,7 +1852,8 @@ def _compare_interference_groups(current, old, tolerance, unestablished, *, deta
             abs(Fraction(len(pairs), current_count) - Fraction(len(previous[identity]), old_count)) > tolerance / 100
             for identity, pairs in latest.items()):
         text = "Matched logical short work or its proportions differ between runs."
-        if not unrecorded:
+        # Work seen in only one run is a difference on its own. The other work can still change its share.
+        if not unrecorded or any(_established_in_both(identity, unestablished) for identity in latest.keys() ^ previous.keys()):
             return _comparison_reason([], details, text, "user_delivery_differs")
         reason = _comparison_reason([], details, text, "user_delivery_incomplete", side=unrecorded[1])
     elif len(latest) == 1 and not unrecorded:
@@ -1912,8 +1920,8 @@ def _heavy_interference_peers(evidence, request_ids):
         heavy = request_ids.intersection(short.get("heavy_request_ids", []))
         unresolved, peer_id = short.get("unresolved_probe_request_ids"), short.get("user_id")
         if not heavy:
-            if unresolved is None or unresolved:
-                peers[peer_id] = None  # Missing evidence leaves open whether this peer was exposed.
+            if unresolved is None or unresolved:  # Missing evidence leaves open whether this peer was exposed.
+                peers[peer_id] = {"heavy_request_ids": [], "unresolved_probe_request_ids": unresolved}
             continue
         peers[peer_id] = {}
         if not peer_id or not short.get("qualified") or short.get("status") == "inconclusive":
@@ -1935,14 +1943,19 @@ def _heavy_interference_peers(evidence, request_ids):
 def _compare_heavy_interference_work(current, old, current_records, old_records, tolerance, *,
                                      cache_reported=False, details=None):
     runs = (current, current_records), (old, old_records)
-    exposed = [{peer_id for peer_id, peer in peers.items() if peer is not None} for peers, _ in runs]
+    exposed = [{peer_id for peer_id, peer in peers.items() if peer.get("heavy_request_ids") != []} for peers, _ in runs]
     first_reason = None
     if not exposed[0] or exposed[0] != exposed[1]:
-        # Exposure to a peer in only one run is a difference when both runs have complete evidence about that peer.
-        difference = _work_unrecorded(*exposed) or _combine_work(*(_work_unrecorded(*[
-            peer_id not in peers or bool(peer := peers[peer_id])
-            and not _unestablished_interference_work(peer, records, cache_reported) for peers, records in runs])
-            or _WORK_DIFFERS for peer_id in exposed[0] ^ exposed[1]))
+        # Exposure to a peer in only one run is a difference when both runs have complete evidence about some of that work.
+        differences = []
+        for peer_id in exposed[0] ^ exposed[1]:
+            unestablished = [_unestablished_interference_work(peers[peer_id], records, cache_reported)
+                             if peer_id in peers else set() for peers, records in runs]
+            work = {records[rid].workload.get("matched_work_sha256") for peers, records in runs
+                    for rid in peers.get(peer_id, {}).get("probe_request_ids", []) if rid in records}
+            differences.append(_WORK_DIFFERS if any(_established_in_both(identity, unestablished) for identity in work)
+                               else _work_unrecorded(*[not run for run in unestablished]))
+        difference = _work_unrecorded(*exposed) or _combine_work(*differences)
         code, side = _user_delivery_code(difference)
         first_reason = _comparison_reason([], details, "Matched short-peer exposure for this heavy user is missing or differs between runs.",
                                           code, side=side)

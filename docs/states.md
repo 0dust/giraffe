@@ -151,8 +151,10 @@ evidence"); the code tells them apart.
 Noisy-neighbor exposure is compared per logical short request (the same prompt and
 settings). If any repeat of that work lacks evidence in either run, a changed exposure
 there is `user_delivery_incomplete`. Work with complete evidence in both runs can still
-confirm a difference. A baseline saved before runs recorded these gaps
-(`unresolved_probe_request_ids`) cannot confirm one.
+confirm a difference, for example when it was exposed in only one of them. Changed
+proportions between requests stay incomplete while any request lacks evidence. A baseline
+saved before runs recorded these gaps (`unresolved_probe_request_ids`) cannot confirm a
+difference.
 The report uses the worst target verdict:
 `not_comparable` > `unknown` > `comparable` (empty targets are `comparable`).
 In gateway-access-only comparisons, `reasons` and `comparability` cover only
