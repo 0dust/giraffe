@@ -10,6 +10,7 @@ import base64
 import binascii
 import hashlib
 import re
+from array import array
 from collections.abc import Iterable
 from typing import Any
 
@@ -19,14 +20,16 @@ _IMAGE_SHAPE = '{"type": "image_url", "image_url": {"url": "data:image/<type>;ba
 _DATA_URL = re.compile(r"data:(image/[A-Za-z0-9.+-]+);base64,")
 _OMITTED = re.compile(r"omitted:image/[A-Za-z0-9.+-]+;bytes=\d+;sha256=[0-9a-f]{64}")
 IMAGE_DATA_OMITTED = "[image data omitted]"
-# "+" and "/" as JSON or a URL may escape them.
+# "+", "/" and "=" as JSON or a URL may escape them.
 _ESCAPED_PLUS = re.compile(r"(?:\\{1,8}u00|%)2[bB]")
 _ESCAPED_SLASH = re.compile(r"\\{1,8}/|(?:\\{1,8}u00|%)2[fF]")
+_ESCAPED_PADDING = re.compile(r"(?:\\{1,8}u00|%)3[dD]")
 _BASE64 = rf"(?:[A-Za-z0-9+/]|{_ESCAPED_PLUS.pattern}|{_ESCAPED_SLASH.pattern})"
-_QUOTE_CHARS = 20  # Too many to match by chance. "=" at the end of the data counts.
+_PADDING = rf"(?:=|{_ESCAPED_PADDING.pattern})"
+_QUOTE_CHARS = 20  # Too many to match by chance. Padding counts.
 # Text to look up in the image data: anything after a data URL prefix, or enough characters for a quote.
 # Any other escape, such as a line break, is matched whole so that its letters are not read as image data.
-_QUOTED_DATA = re.compile(rf"(?P<data>(?:(?P<url>(?<=;base64,){_BASE64}+)|{_BASE64}{{{_QUOTE_CHARS - 2},}})={{0,2}})"
+_QUOTED_DATA = re.compile(rf"(?P<data>(?:(?P<url>(?<=;base64,){_BASE64}+)|{_BASE64}{{{_QUOTE_CHARS - 2},}}){_PADDING}{{0,2}})"
                           r"|\\{1,8}(?:u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|[a-z])|%[0-9a-fA-F]{2}")
 
 
@@ -125,66 +128,54 @@ def images_omitted(content: Any) -> bool:
 class ImageData:
     """The base64 data of the images a run sends, prepared for looking up text in it.
 
-    Every response is searched while other requests are being timed, so a lookup must not read all images.
-    A bitmap of their 8-character pieces rules out nearly all other text, such as hashes and paths. It takes at
-    most as much memory as the images."""
+    Every response is looked up while other requests are being timed, so the time may depend only on the length of
+    the response. An index holds the position of every 20 characters that start at a multiple of 4, as base64 is
+    written in groups of 4. Any 23 characters of an image contain such a part. The index takes about twice the
+    memory of the images."""
 
     def __init__(self, images: list[str]):
-        self._data = "\n".join(images)  # No text that is looked up holds a line break.
-        self._next = 0  # Where the last quote ended. The rest of an image often follows, such as its next line.
-        pieces = len(self._data) // 8
-        self._mask = (1 << (32 * pieces).bit_length()) - 1  # 32 to 64 bits for each piece, of which 4 are set.
-        self._bitmap = bytearray((self._mask >> 3) + 1)
-        for start in range(0, len(self._data) - 7, 8):
-            for bit in self._bits(self._data[start:start + 8]):
-                self._bitmap[bit >> 3] |= 1 << (bit & 7)
+        self._data = "\n".join(images)
+        self._beginnings = {image[:size] for image in images for size in range(1, _QUOTE_CHARS)}
+        # A hash table with open addressing: one more than each position, or 0 in a free place.
+        self._index = array("I", bytes(4 * (len(self._data) // 2 + 1)))
+        begin = 0
+        for image in images:
+            for at in range(begin, begin + len(image) - _QUOTE_CHARS + 1, 4):
+                place, known = self._look_up(self._data[at:at + _QUOTE_CHARS])
+                if known < 0:
+                    self._index[place] = at + 1
+            begin += len(image) + 1
 
     def __bool__(self) -> bool:
         return bool(self._data)
 
-    def __contains__(self, text: str) -> bool:
-        return self._find(text) >= 0
+    def _look_up(self, part: str) -> tuple[int, int]:
+        """The place of these 20 characters in the index, and their first position in the data or -1."""
+        index, data = self._index, self._data
+        place = hash(part) % len(index)
+        while entry := index[place]:
+            if data.startswith(part, entry - 1):
+                return place, entry - 1
+            place = (place + 1) % len(index)
+        return place, -1
 
-    def _bits(self, piece: str) -> tuple[int, int, int, int]:
-        value = hash(piece)
-        return value & self._mask, value >> 12 & self._mask, value >> 24 & self._mask, value >> 36 & self._mask
-
-    def _find(self, text: str) -> int:
-        at = self._data.find(text, self._next)
-        return at if at >= 0 else self._data.find(text)
-
-    def quotes_in(self, text: str) -> list[tuple[int, int]]:
-        """The parts of the text to remove, so that no 20 characters in a row from an image are left."""
-        bitmap, mask, data = self._bitmap, self._mask, self._data
+    def quotes_in(self, text: str, *, after_url: bool = False) -> list[tuple[int, int]]:
+        """The parts of the text that come from an image. Shorter ones count only as the beginning of a data URL."""
+        if len(text) < _QUOTE_CHARS:
+            return [(0, len(text))] if after_url and text in self._beginnings else []
         quotes: list[tuple[int, int]] = []
-        ruled_out = set()  # A repetitive answer asks for the same characters again and again.
-        end = following = 0
-        # Any 20 characters of an image hold one of its pieces whole, at most 7 characters from their start.
-        while following <= len(text) - 13:
-            piece_start, following = following, following + 1
-            piece = text[piece_start:piece_start + 8]
-            bit = hash(piece) & mask  # The first of its bits is enough to rule out most text.
-            if not (bitmap[bit >> 3] >> (bit & 7) & 1 and all(bitmap[bit >> 3] >> (bit & 7) & 1 for bit in self._bits(piece))):
+        start = end = 0
+        while start <= len(text) - _QUOTE_CHARS:
+            at = self._look_up(text[start:start + _QUOTE_CHARS])[1]
+            if at < 0:
+                start += 1
                 continue
-            around = text[max(end, piece_start - 7):piece_start + _QUOTE_CHARS]
-            if around in ruled_out or text[piece_start:piece_start + 13] not in self:
-                ruled_out.add(around)
-                continue
-            for start in range(min(piece_start, len(text) - _QUOTE_CHARS), max(end, piece_start - 7) - 1, -1):
-                if (at := self._find(text[start:start + _QUOTE_CHARS])) >= 0:
-                    size = _shared_length(text, start, data, at)
-                    while start > end and at and text[start - 1] == data[at - 1]:
-                        start, at, size = start - 1, at - 1, size + 1
-                    # The same characters can be in several places. Prefer one that holds all the text that is left.
-                    if size < len(text) - end and (whole := self._find(text[end:])) >= 0:
-                        start, at, size = end, whole, len(text) - end
-                    self._next = at + size
-                    begin = quotes.pop()[0] if quotes and start == end else start
-                    end = following = start + size
-                    quotes.append((begin, end))
-                    break
-            else:
-                ruled_out.add(around)
+            stop = start + _shared_length(text, start, self._data, at)
+            while start > end and at and text[start - 1] == self._data[at - 1]:
+                start, at = start - 1, at - 1
+            quotes.append((quotes.pop()[0] if quotes and start <= end else start, stop))
+            # The same characters can be in several places, and another one may hold more of the text.
+            start, end = max(start + 1, stop - _QUOTE_CHARS + 1), stop
         return quotes
 
 
@@ -224,13 +215,11 @@ def without_quoted_images(value: Any, images: ImageData | None) -> Any:
     def replace(match: re.Match[str]) -> str:
         if match["data"] is None:
             return match[0]
-        characters = re.findall(f"{_BASE64}|=", match[0]) if "\\" in match[0] or "%" in match[0] else match[0]
-        data = _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", match[0]))
-        if match["url"] and len(data) < _QUOTE_CHARS:
-            return IMAGE_DATA_OMITTED if data in images else match[0]
+        characters = re.findall(f"{_BASE64}|{_PADDING}", match[0]) if "\\" in match[0] or "%" in match[0] else match[0]
+        data = _ESCAPED_PADDING.sub("=", _ESCAPED_PLUS.sub("+", _ESCAPED_SLASH.sub("/", match[0])))
         kept, end = [], 0
         # Only what comes from the image: an answer can hold another file that starts with the same header.
-        for start, stop in images.quotes_in(data):
+        for start, stop in images.quotes_in(data, after_url=match["url"] is not None):
             kept += ["".join(characters[end:start]), IMAGE_DATA_OMITTED]
             end = stop
         return "".join([*kept, *characters[end:]])

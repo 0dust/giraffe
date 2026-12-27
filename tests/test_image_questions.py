@@ -12,6 +12,7 @@ import threading
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 from pydantic import ValidationError
@@ -334,40 +335,63 @@ def test_an_internal_error_does_not_save_the_image(tmp_path, monkeypatch, failin
     assert answers == (["apple data:image/png;base64,[image data omitted]"] if failing == "scoring" else [])
 
 
-def count_searched(monkeypatch):
-    """How many characters of the image data each search reads, which is what makes a lookup slow."""
-    searched = []
+def count_comparisons(monkeypatch):
+    """The text compared with each position of the image data. A search through the data fails the test."""
+    compared = []
 
-    class CountedData(str):
-        def find(self, text, start=0):
-            at = super().find(text, start)
-            searched.append((at if at >= 0 else len(self)) - start)
-            return at
+    class IndexedData(str):
+        def startswith(self, part, at):
+            compared.append(part)
+            return super().startswith(part, at)
+
+        def search(self, *_):
+            raise AssertionError("searched all image data")
+
+        __contains__ = find = index = rfind = count = search
 
     prepare = ImageData.__init__
 
     def prepare_counted(self, images):
         prepare(self, images)
-        self._data = CountedData(self._data)
+        self._data = IndexedData(self._data)
+        compared.clear()
 
     monkeypatch.setattr(ImageData, "__init__", prepare_counted)
-    return searched
+    return compared
 
 
-@pytest.mark.realtime(reason="sends real loopback requests")
-def test_ordinary_responses_are_cleaned_without_reading_the_images(tmp_path, monkeypatch):
-    # Cleaning runs beside timed requests. Records also hold ids and hashes, which look like base64.
-    searched, cleaned = count_searched(monkeypatch), []
-    remove = request_engine.remove_quoted_images
-    monkeypatch.setattr(request_engine, "remove_quoted_images", lambda record, images: (
-        cleaned.append(record), remove(record, images)))
-    images = [bytes([seed]) + hashlib.sha512(bytes([seed])).digest() * 40 for seed in range(20)]
-    messages = [user(text("Which fruit?"), *(image(data_url(data)) for data in images))]
-    with server("apple") as (url, _):
-        main(["run", "--config", write_config(tmp_path, url, "pack", messages), "--output", str(tmp_path / "run")])
-    assert any(record.request_hash and len(record.id) == 32 for record in cleaned)
-    # The bitmap may be wrong about a rare hash. Without it, every hash of every record is searched in every image.
-    assert sum(searched) < len(cleaned) * sum(len(data_url(data)) for data in images)
+PICK = random.Random(367)
+PHOTOS = [b"\x89PNG\r\n\x1a\n" + PICK.randbytes(15_000) for _ in range(30)]
+PHOTO_DATA = [base64.b64encode(photo).decode() for photo in PHOTOS]
+# Cleaning blocks other requests, so its work may depend on the length of the answer only.
+QUOTING = {
+    "wrapped at 76": "\n".join(PHOTO_DATA[20][at:at + 76] for at in range(0, len(PHOTO_DATA[20]) - 76, 76)),
+    "wrapped at 64": "\n".join(PHOTO_DATA[20][at:at + 64] for at in range(0, len(PHOTO_DATA[20]) - 64, 64)),
+    "one part again and again": "\n".join([PHOTO_DATA[20][9000:9024]] * 80),
+    "one part without spaces": PHOTO_DATA[20][9000:9024] * 80,
+    "parts of images in any order": "\n".join(data[at:at + 60] for data in reversed(PHOTO_DATA) for at in (9001, 402, 5003)),
+    "data URLs that were cut": "\n".join(["data:image/png;base64,iVBORw0KGgo"] * 80),
+}
+
+
+@pytest.mark.parametrize("answer", QUOTING.values(), ids=QUOTING)
+def test_the_work_to_clean_an_answer_depends_only_on_its_length(monkeypatch, answer):
+    compared = count_comparisons(monkeypatch)
+    images = image_data([user(*(image(data_url(photo)) for photo in PHOTOS))])
+    cleaned = without_quoted_images(answer, images)
+    assert set(cleaned.replace("data:image/png;base64,", "").split("\n")) == {"[image data omitted]"}
+    assert len(compared) < 3 * len(answer)
+    assert without_quoted_images(answer, images) == cleaned  # An earlier answer has no influence.
+
+
+def test_other_text_is_almost_never_compared_with_the_images(monkeypatch):
+    # Records hold ids, hashes and paths, which look like base64.
+    compared = count_comparisons(monkeypatch)
+    images = image_data([user(*(image(data_url(photo)) for photo in PHOTOS))])
+    paths = "\n".join(f"/usr/local/share/applications/fruit/catalogue{n}/{hashlib.sha256(bytes([n])).hexdigest()}"
+                      for n in range(150))
+    assert without_quoted_images(paths, images) == paths
+    assert len(compared) < 2 * len(paths)
 
 
 @pytest.mark.parametrize("source,slow", [("pack", "image_data"), ("fixtures", "image_data"),
@@ -393,43 +417,21 @@ def test_preparing_questions_is_not_part_of_the_measured_run(tmp_path, monkeypat
     assert run.timing_health.samples == 1 and run.timing_health.delayed_samples == 0
 
 
-def test_a_lookup_reads_the_images_only_for_likely_matches(monkeypatch):
-    searched = count_searched(monkeypatch)
-    images = image_data([user(*(image(data_url(hashlib.sha512(bytes([seed])).digest() * 40)) for seed in range(100)))])
-    paths = "\n".join(f"/usr/local/share/applications/fruit/catalogue{n}/{hashlib.sha256(bytes([n])).hexdigest()}"
-                      for n in range(150))
-    assert without_quoted_images(paths, images) == paths
-    size = len(images._data)
-    assert sum(searched) < 0.1 * 300 * size  # 300 texts
-    without_quoted_images(base64.b64encode(hashlib.sha512(bytes([99])).digest()).decode(), images)
-    assert max(searched) > 0.9 * size  # A quote from the last image is counted.
-
-
-@pytest.mark.parametrize("width", [20, 64, 76])
-def test_a_wrapped_quote_is_found_in_one_pass_over_the_images(monkeypatch, width):
-    # Cleaning blocks other requests. A search from the start for each line would take seconds with many images.
-    searched = count_searched(monkeypatch)
-    pick = random.Random(367)
-    images = [b"\x89PNG\r\n\x1a\n" + pick.randbytes(15_000) for _ in range(30)]
-    known = image_data([user(*(image(data_url(data)) for data in images))])
-    data = base64.b64encode(images[20]).decode()
-    lines = [data[at:at + width] for at in range(0, len(data), width)]
-    cleaned = without_quoted_images("Got " + "\n".join(lines), known)
-    assert cleaned.split("\n")[:-1] == ["Got [image data omitted]"] + ["[image data omitted]"] * (len(lines) - 2)
-    assert sum(searched) < 3 * len(known._data)
-
-
 def test_every_part_of_an_image_is_found():
     data = base64.b64encode(hashlib.sha512(b"fruit").digest() * 3).decode()
     images = image_data([user(image("data:image/png;base64," + data), image())])
-    for length in range(1, 41):
-        parts = [data[at:at + length] for at in range(len(data) - length + 1)]
-        assert all(part in images for part in parts), length
-        assert length < 20 or all(images.quotes_in(part) == [(0, length)] for part in parts), length
+    for length in range(20, 41):
+        # Base64 is written in groups of 4. A part that starts inside a group needs up to 3 characters more.
+        for at in range(0, len(data) - length + 1, 1 if length >= 23 else 4):
+            assert images.quotes_in(data[at:at + length]) == [(0, length)], (at, length)
+    for length in range(1, 20):
+        assert without_quoted_images(f"see data:image/png;base64,{data[:length]} end", images) == (
+            "see data:image/png;base64,[image data omitted] end")
+        assert without_quoted_images(f"see {data[:length]} end", images) == f"see {data[:length]} end"
     assert images.quotes_in("a" * 20) == images.quotes_in("fruit") == images.quotes_in("xy" * 300) == []
 
 
-def test_no_20_characters_of_an_image_are_left_and_nothing_else_is_removed():
+def test_no_23_characters_of_an_image_are_left_and_nothing_else_is_removed():
     pick = random.Random(367)
     for alphabet in ("AB", "ABCD", "abcdefghijklmnopqrstuvwxyz") * 100:
         def letters(low, high):
@@ -441,10 +443,14 @@ def test_no_20_characters_of_an_image_are_left_and_nothing_else_is_removed():
             source = pick.choice(sent)
             start = pick.randrange(len(source))
             answer += source[start:start + pick.randint(5, 80)] + letters(0, 30)
-        quotes = [at for at in range(len(answer) - 19) if any(answer[at:at + 20] in data for data in sent)]
+        def quoted(size):
+            return {at + offset for at in range(len(answer) - size + 1)  # noqa: B023
+                    if any(answer[at:at + size] in data for data in sent) for offset in range(size)}  # noqa: B023
+
         removed = {at for start, end in ImageData(sent).quotes_in(answer) for at in range(start, end)}
-        assert all(removed & set(range(at, at + 20)) for at in quotes)
-        assert removed <= {at + offset for at in quotes for offset in range(20)}
+        assert removed <= quoted(20)
+        left = "".join(" " if at in removed else character for at, character in enumerate(answer))
+        assert not any(part[at:at + 23] in data for part in left.split() for at in range(len(part) - 22) for data in sent)
 
 
 def test_a_quoted_line_is_removed_whole_when_its_characters_repeat():
@@ -454,11 +460,18 @@ def test_a_quoted_line_is_removed_whole_when_its_characters_repeat():
     assert images.quotes_in(line) == [(0, len(line))]
 
 
+PIXEL = b"P6\n1 1\n255\n\xff\0\0"  # A complete image of 20 characters, one of them padding.
+
+
 def test_padding_counts_as_image_data():
-    pixel = b"P6\n1 1\n255\n\xff\0\0"  # A complete image of 20 characters, one of them padding.
-    assert len(base64.b64encode(pixel)) == 20 and base64.b64encode(pixel).endswith(b"=")
-    images = image_data([user(image(data_url(pixel)), image(data_url(IMAGE + b"Z" * 40 + b"last pixels..")))])
-    assert without_quoted_images(f"see {base64.b64encode(pixel).decode()} end", images) == "see [image data omitted] end"
+    assert len(base64.b64encode(PIXEL)) == 20 and base64.b64encode(PIXEL).endswith(b"=")
+    images = image_data([user(image(data_url(PIXEL)), image(data_url(IMAGE + b"Z" * 40 + b"last pixels..")))])
+    for padding in ("=", "%3D", "%3d", "\\u003d", "\\\\u003D"):
+        for prefix in ("", "data:image/png;base64,", "data%3Aimage%2Fpng%3Bbase64%2C"):
+            quoted = base64.b64encode(PIXEL).decode().replace("=", padding)
+            assert without_quoted_images(f"see {prefix}{quoted} end", images) == f"see {prefix}[image data omitted] end"
+        other = f"see {'fruit' * 4}{padding}{padding} end"
+        assert without_quoted_images(other, images) == other
     lines = base64.encodebytes(IMAGE + b"Z" * 40 + b"last pixels..").decode().split()
     lines[-1] = "".join(lines)[-20:]
     assert lines[-1].endswith("=")
@@ -499,9 +512,13 @@ def test_another_image_that_starts_with_the_same_header_is_kept():
 
 @pytest.mark.realtime(reason="sends real loopback requests")
 @pytest.mark.parametrize("retention", ["all", "none"])
-def test_judges_receive_another_image_the_model_made(tmp_path, retention):
-    question, answer = svg('rect fill="red"'), svg('circle r="4" fill="blue"', '<svg width="80')
-    asked = case([user(text("Draw a blue circle instead."), image("data:image/svg+xml;base64," + question))],
+@pytest.mark.parametrize("question,answer,judged_answer", [
+    ("data:image/svg+xml;base64," + svg('rect fill="red"'), svg('circle r="4" fill="blue"', '<svg width="80'), None),
+    (data_url(PIXEL), quote(data_url(PIXEL), safe=""), "data%3Aimage%2Fpng%3Bbase64%2C[image data omitted]"),
+], ids=["another image", "small image, URL-encoded"])
+def test_judges_receive_the_answer_without_the_question_image(tmp_path, question, answer, judged_answer, retention):
+    judged_answer = judged_answer or answer
+    asked = case([user(text("Draw a blue circle instead."), image(question))],
                  scorer="judge", rubric="A blue circle.", expected="a circle")
     output, path = tmp_path / "run", tmp_path / "giraffe.json"
     with server(answer) as (url, _), server('{"reason":"Blue circle.","verdict":true}') as (judge_url, judged):
@@ -510,9 +527,11 @@ def test_judges_receive_another_image_the_model_made(tmp_path, retention):
             "request_source": "request_pack", "request_pack": {"version": 1, "cases": [asked]}, "retention": retention,
             "judging": {"judges": [{"name": "judge", "url": judge_url, "model": "judge"}]}}))
         main(["run", "--config", str(path), "--skip-preflight", "--output", str(output)])
-    assert judged and all(answer.encode() in body and question.encode() not in body for body in judged)
+    data = question.partition(",")[2].rstrip("=").encode()
+    assert judged and all(judged_answer.encode() in body and data not in body for body in judged)
+    assert [path.name for path in output.rglob("*") if path.is_file() and data in path.read_bytes()] == []
     outputs = {record.output for record in load_report(output).requests if record.fixture_id == "pack:fruit"}
-    assert outputs == ({answer} if retention == "all" else {""})
+    assert outputs == ({judged_answer} if retention == "all" else {""})
 
 
 def test_a_run_reads_and_hashes_its_images_once(monkeypatch):

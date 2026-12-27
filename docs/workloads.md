@@ -415,8 +415,8 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   judge. Answers are scored as received. Each response is checked against every image of
   the run, and only the matching characters are replaced. If the answer is another image,
   a header of 20 or more characters that both share is replaced too, so a judge sees the
-  rest of that answer without it. Fragments shorter than 20 characters that do not follow a data URL prefix are
-  not recognized. Files and commands you ask for that must run again keep the images:
+  rest of that answer without it. Fragments shorter than 23 characters that do not follow
+  a data URL prefix may not be recognized. Files and commands you ask for that must run again keep the images:
   `--save-config`, imported datasets, and in the UI the configuration export and
   **Copy CLI** before a run.
 - **Run again:** `giraffe run --from RUN_DIR` needs the original questions. For a request
