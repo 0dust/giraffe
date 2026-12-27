@@ -162,6 +162,10 @@ def test_partial_unknown_upper_bound_and_failed_counts_are_honest_in_dialog():
  assert.equal($('.condition-shortfall',$('#test-dialog')).textContent,'2 not sent');
  assert.match($('#test-dialog').textContent,/request budget reached/);
  assert.match($('#test-dialog').innerHTML,/<dt>Not started<\/dt><dd>1<\/dd>/);
+ aggregate={...aggregate,aggregate_status:'failed',status:'failed',planned:2,not_sent:1,not_started:0,reasons:[]};
+ draw();await refreshConditionDialog({force:true});
+ assert.equal($('.condition-shortfall',$('#test-dialog')).textContent,'1 not sent');
+ assert.doesNotMatch($('#test-dialog').textContent,/request budget reached|check stopped early/);
  aggregate={...aggregate,planned:null,planned_kind:'unknown',not_started:null,not_sent:null};draw();await refreshConditionDialog({force:true});assert.match($('#test-dialog').innerHTML,/<dt>Planned<\/dt><dd>—<\/dd>/);assert.match($('#test-dialog').innerHTML,/<dt>Not started<\/dt><dd>—<\/dd>/);
 })()
 """, dom=True)

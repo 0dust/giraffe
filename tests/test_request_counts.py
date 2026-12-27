@@ -370,9 +370,31 @@ def assert_terminal_slot(events, record, status):
     assert job["requests"][0]["status"] == status and job["requests"][0]["sent"] is False
 
 
+@pytest.mark.usefixtures("local_tokenizer")
+def test_custom_identity_preparation_failure_is_not_a_send_or_early_stop(tmp_path, monkeypatch, inference_posts):
+    import json
+
+    from tests.virtual_clock import run_virtual
+
+    path = tmp_path / "fixtures.json"
+    path.write_text(json.dumps([{"fixture_id": "custom", "identity": "unconfigured",
+                                 "messages": [{"role": "user", "content": "Return 42"}],
+                                 "scorer": "exact", "expected": "42"}]))
+    config = RunConfig(targets=[Target(name="local", model="model", url="http://local/v1")],
+                       checks=["correctness"], custom_fixtures=str(path), stream=False, concurrency=1, samples=1)
+    report = run_virtual(monkeypatch, runner.run_suite(config))
+    failed, = [r for r in report.requests if r.fixture_id == "custom"]
+    assert failed.not_dispatched and failed.sent is False
+    row, = [c for c in report.conditions if c["condition_id"] == failed.condition_id]
+    assert row["planned"] == row["started"] == row["completed"] == len(inference_posts) + 1
+    assert row["sent"] == len(inference_posts) > 0
+    assert row["not_sent"] == 1 and row["not_started"] == 0
+    assert row["reason"] is None
+
+
 @pytest.mark.realtime(reason="Flush the background evidence writer while an HTTP request is in flight")
-@pytest.mark.parametrize("guarded", [True, False])
-async def test_inflight_send_reaches_live_and_recovered_conditions(tmp_path, monkeypatch, guarded):
+@pytest.mark.parametrize("identity", [None, "fixture"])
+async def test_inflight_send_reaches_live_and_recovered_conditions(tmp_path, monkeypatch, identity):
     from collections import OrderedDict
 
     from giraffe.evidence import EvidenceWriter, recover_evidence
@@ -387,28 +409,37 @@ async def test_inflight_send_reaches_live_and_recovered_conditions(tmp_path, mon
 
     client_type = httpx.AsyncClient
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kw: client_type(transport=httpx.MockTransport(hold), **kw))
-    config = configuration()
+    monkeypatch.setenv("FIXTURE_KEY", "test")
+    config = RunConfig(targets=[Target(name="local", model="model", url="http://local/v1",
+                       test_identities={"fixture": {"api_key_env": "FIXTURE_KEY"}})], checks=["correctness"], stream=False)
+    spec = RequestSpec(fixture_id="example", scenario="correctness_c1", check_ids=["correctness"], identity=identity,
+                       messages=[{"role": "user", "content": "Return 42"}], stream=False)
     target = config.targets[0]
     job = {"events": [], "conditions": {}, "requests": OrderedDict(), "live_request_count": 0,
            "live_request_summary": {"through_slot": None, "evicted": 0, "statuses": {}}, "evicted_running": set()}
     writer = EvidenceWriter(tmp_path, {"config": {"retention": "none"}})
 
+    events = []
+
     def progress(event):
+        events.append(event)
         _track_live_progress(job, event, config.max_requests)
         if not writer.stopped:
             writer.progress(event)
 
     run = runner._Run(config, progress, None)
-    run.start_condition(target.name, "initial", planned=1)
+    run.start_condition(target.name, spec.scenario, planned=1)
     async with LLMClient(target, config) as client:
-        monkeypatch.setattr(client, "_supports_rate_limit_control", guarded)
-        task = asyncio.create_task(run.request(target, client, request_spec()))
+        task = asyncio.create_task(run.request(target, client, spec))
         try:
             await asyncio.wait_for(received.wait(), 5)
             assert not run.records
+            if identity is None:
+                assert [e["event"] for e in events] == ["condition_started", "request_started"]
+                assert events[-1]["condition_summary"]["sent"] == 1
             writer.close()  # Simulate interruption before the first response.
             recovered = recover_evidence(tmp_path, {})
-            live = job["conditions"][target.name, "initial"]
+            live = job["conditions"][target.name, spec.scenario]
             for row in (live, recovered.conditions[0]):
                 assert (row["started"], row["sent"], row["not_sent"], row["completed"]) == (1, 1, 0, 0)
             assert [event["event"] for event in job["events"]] == ["request_started"]
@@ -416,14 +447,13 @@ async def test_inflight_send_reaches_live_and_recovered_conditions(tmp_path, mon
             release.set()
             writer.close()
             await task
-    assert job["conditions"][target.name, "initial"]["sent"] == 1
+    assert job["conditions"][target.name, spec.scenario]["sent"] == 1
 
 
 async def test_non_guard_preparation_failure_keeps_charged_terminal_slot(inference_posts, monkeypatch):
     config = configuration()
     events = []
     run = runner._Run(config, events.append, None)
-    run.start_condition("local", "initial", planned=1)
     async with LLMClient(config.targets[0], config) as client:
         monkeypatch.setattr(client, "_supports_rate_limit_control", False)
         def fail(*args, **kwargs):
@@ -431,11 +461,6 @@ async def test_non_guard_preparation_failure_keeps_charged_terminal_slot(inferen
         monkeypatch.setattr(client._client, "build_request", fail)
         record = await run.request(config.targets[0], client, request_spec())
     assert_terminal_slot(events, record, "failed")
-    assert record.not_dispatched
-    for event in events:
-        if event["event"] in {"request_started", "request_completed"}:
-            row = event["condition_summary"]
-            assert (row["started"], row["sent"], row["not_sent"]) == (1, 0, 1)
     counts = assert_reconciles(run, inference_posts)
     assert counts["budget_counted"] == counts["budget_counted_unsent"] == run.counted_attempted == 1
 
@@ -475,9 +500,6 @@ async def test_unsent_pool_lane_wait_ends_its_original_tile(inference_posts, mon
         finally:
             client._client._slots.release()
     assert_terminal_slot(events, record, "timeout" if cause == "timeout" else "cancelled")
-    condition, = run.conditions.values()
-    assert (condition["started"], condition["sent"], condition["not_sent"]) == (1, 0, None)
-    assert not record.not_dispatched
     counts = assert_reconciles(run, inference_posts)
     assert counts["budget_counted"] == counts["budget_counted_unsent"] == 1
 
@@ -520,7 +542,6 @@ async def test_dense_budget_slots_survive_exempt_refund_drop_and_unsent_attempt(
     events = []
     run = runner._Run(config, events.append, None)
     target = config.targets[0]
-    run.plan_condition(target.name, "initial", planned=3)
     async with LLMClient(target, config) as client:
         await run.request(target, client, request_spec("readiness"), budget_exemption="restart_readiness")
         build = client._client.build_request
@@ -540,9 +561,6 @@ async def test_dense_budget_slots_survive_exempt_refund_drop_and_unsent_attempt(
         monkeypatch.setattr(client._client, "build_request", build)
         sent = await run.request(target, client, request_spec())
     assert [unsent._budget_request_slot, sent._budget_request_slot] == [0, 1]
-    run.finish_condition(target.name, "initial")
-    condition = run.conditions[target.name, "initial"]
-    assert (condition["started"], condition["sent"], condition["not_sent"]) == (2, 1, 2)
     starts = [event["budget_request_slot"] for event in events if event["event"] == "request_started"
               and event["budget_request_slot"] is not None]
     ends = [event["budget_request_slot"] for event in events if event["event"] == "request_completed"

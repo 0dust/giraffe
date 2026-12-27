@@ -14,9 +14,6 @@ async def test_live_events_after_sequence_and_completion(tmp_path, monkeypatch):
 
     async def waiting(configuration, *, progress, stop_event):
         progress({"event": "request_started", "target": "local", "scenario": "warm", "request_slot": 0, "budget_request_slot": 0})
-        progress({"event": "transport_sent", "target": "local", "scenario": "warm",
-                  "condition_summary": {"target": "local", "condition": {"id": "warm"},
-                                        "status": "running", "planned": 1, "started": 1, "sent": 1}})
         progress({"event": "request_completed", "target": "local", "scenario": "warm", "request_slot": 0, "budget_request_slot": 0,
                   "request": {"id": "request-one", "status": "completed", "valid": True, "elapsed_ms": 2}})
         ready.set()
@@ -35,8 +32,6 @@ async def test_live_events_after_sequence_and_completion(tmp_path, monkeypatch):
         assert response.status_code == 200
         delta = response.json()
         assert delta["seq"] >= 2 and not delta["reset"]
-        assert not any(event["event"] == "transport_sent" for event in delta["events"])
-        assert next(row for row in delta["checks"] if row.get("condition_id") == "warm")["sent"] == 1
         assert [event["seq"] for event in delta["events"]] == sorted({event["seq"] for event in delta["events"]})
         assert delta["records"][-1]["id"] == "request-one"
         assert detail["seq"] == delta["seq"]

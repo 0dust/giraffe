@@ -442,6 +442,10 @@ async def request(
     guard_admission = admission_deadline is not None and (budget_reserved or prepared_admission)
     guard_transport = ((rate_limit_control and observes_headers) or
                        (guard_admission and getattr(client, "_supports_dispatch_guard", False) is True))
+    sent_observer = getattr(client, "_supports_sent_observer", False) is True
+    # Guarded attempts start at hand-off. An unguarded identity request
+    # can own a slot before the client has prepared the HTTP request.
+    defer_condition_send = sent_observer and not guard_transport
     defer_attempt = admission_deadline is not None or guard_transport
     cooldown_target = target.name if rate_limit_control and not budget_reserved else None
     async with run.slot(slot_reserved, slot_deadline, cooldown_target, gateway_probe=gateway_probe) as admitted, _request_identity(run):
@@ -541,7 +545,7 @@ async def request(
                 progress_error = exc
 
         def emit_send():
-            run.emit("transport_sent", target.name, spec.scenario,
+            run.emit("condition_sent", target.name, spec.scenario,
                      condition_id=condition_id, condition_summary=dict(condition))
 
         def request_budget():
@@ -556,6 +560,11 @@ async def request(
             global_deadline = remaining <= min(request_timeout, timeout_override or request_timeout)
             timeout = max(.001, min(request_timeout, timeout_override or request_timeout, remaining))
             return timeout
+
+        def note_condition_sent():
+            condition["sent"] += 1
+            if condition["planned"] is not None:
+                condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
 
         def begin_attempt():
             nonlocal started, started_at, request_slot, budget_request_slot, token, pending_start
@@ -588,6 +597,8 @@ async def request(
                 run.counted_attempted += 1
                 _request_budget_slot.set((run, budget_request_slot))
             if condition is not None:
+                if not defer_condition_send:
+                    note_condition_sent()
                 condition["started"] += 1
                 condition["running"] += 1
             run.counts[target.name] += 1
@@ -611,18 +622,14 @@ async def request(
             run.note_sent(target.name, budget_exemption)
             sent = True
             if not already_sent:
-                # An attempt can start before preparation or a connection wait.
-                if condition is not None:
-                    condition["sent"] += 1
-                    if condition["planned"] is not None:
-                        condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
+                if condition is not None and defer_condition_send:
+                    note_condition_sent()
                     # A deferred start already carries the send. Otherwise refresh
                     # live and journal counts without blocking transport on progress.
                     if run.progress and pending_start is None:
                         pending_send = task.get_loop().call_soon(emit_scheduled_progress, emit_send)
                 host_memory.note_activity(run.host_tracker, target.name, started=True)
 
-        sent_observer = getattr(client, "_supports_sent_observer", False) is True
         if sent_observer and client.on_sent is not _observe_transport_sent:
             client.on_sent = _observe_transport_sent
         sent_observer_token = _transport_sent_callback.set(note_transport_sent)
