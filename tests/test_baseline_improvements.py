@@ -417,33 +417,18 @@ def test_a_faster_server_that_reaches_more_repeated_requests_is_an_improvement(m
     assert gains(compare_baseline(current, before))[1] >= {"latency_ms", "latency_p95_ms", "first_output_ms"}
 
 
-def as_arrivals(report):
-    """The same load records sent on a schedule instead of at a maintained concurrency."""
-    for point in report.checks[0].metrics["points"]:
-        point.update(pattern="constant")
-    for record in report.requests:
-        record.load_point = {**record.load_point, "pattern": "constant"}
-    return report
-
-
 def traffic_run(traffic, run_id, latencies):
     """One result group of 32 requests, sent in order."""
-    if traffic in {"concurrency", "schedule"}:
+    if traffic == "concurrency":
         report = concurrent_report(32)
         report.run_id = run_id
-        if traffic == "schedule":
-            as_arrivals(report)
         report.requests = report.requests[-32:]
         report.checks[0].metrics["points"] = report.checks[0].metrics["points"][1:]
-        if traffic == "schedule":
-            report.checks[0].metrics["points"][0]["groups"][0]["scheduled"] = 32
     else:
         report = run_with(latencies, run_id)
     for index, (record, latency) in enumerate(zip(report.requests, latencies, strict=True)):
         record.dispatch_ms, record.elapsed_ms, record.last_output_ms = index * 1000, latency, latency
         record.first_output_ms, record.max_stream_gap_ms = latency / 2, latency / 10
-        if traffic == "schedule":
-            record.arrival_elapsed_ms, record.arrival_first_output_ms = latency, latency / 2
         if traffic == "sustained":
             record.check_ids, record.scenario = ["recovery"], "sustained"
         if traffic == "conversations":
@@ -467,9 +452,9 @@ def drop(report, records):
 
 
 @pytest.mark.parametrize("traffic,reason", [
-    *((traffic, reason) for traffic in ("fixed", "sustained", "concurrency", "schedule", "conversations")
+    *((traffic, reason) for traffic in ("fixed", "sustained", "concurrency", "conversations")
       for reason in ("cut", "timeout", "cancelled", "unsent", "exhausted")),
-    ("schedule", "dropped"), ("conversations", "dropped"),  # Only these can lose requests from the middle.
+    ("conversations", "dropped"),  # Only these can lose requests from the middle.
 ])
 def test_no_improvement_is_named_when_every_shared_request_is_worse_or_equal(traffic, reason):
     better = 0
@@ -500,7 +485,7 @@ def test_no_improvement_is_named_when_every_shared_request_is_worse_or_equal(tra
     assert better  # The measured survivors did look faster.
 
 
-@pytest.mark.parametrize("traffic", ["fixed", "sustained", "concurrency", "schedule", "conversations"])
+@pytest.mark.parametrize("traffic", ["fixed", "sustained", "concurrency", "conversations"])
 def test_a_speedup_of_every_request_is_named_in_every_traffic(traffic):
     before, current = (traffic_run(traffic, run_id, around(latency, 32))
                        for run_id, latency in (("before", STEADY), ("current", FAST)))
@@ -527,17 +512,6 @@ def test_a_fully_delivered_schedule_can_still_improve(monkeypatch):
     before = scheduled_run(monkeypatch, lambda index: "WRONG" if index % 2 else "K7P4", .01)
     current = scheduled_run(monkeypatch, lambda index: "K7P4", .01)
     assert comparison_summary(compare_baseline(current, before))["improvement"].startswith("Improvement: Correct answers (")
-
-
-@pytest.mark.parametrize("scheduled,improved", [(12, True), (30, False)])
-def test_load_requests_dropped_before_sending_count_against_a_gain(scheduled, improved):
-    before, current = as_arrivals(concurrent_report()), as_arrivals(concurrent_report())
-    for index, record in enumerate(before.requests):
-        record.score = index % 2 == 0
-    for point in current.checks[0].metrics["points"]:
-        point["groups"][0]["scheduled"] = scheduled
-    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
-    assert {row.get("improved", False) for row in rows if row["metric"] == "correctness_rate"} == {improved}
 
 
 @pytest.mark.parametrize("skipped,improved", [(0, True), (6, False)])
@@ -572,9 +546,11 @@ def test_a_faster_cache_group_is_not_an_improvement():
     assert "improved" not in row and "improvement" not in comparison_summary(outcome)
 
 
-def load_run(monkeypatch, outcome, *, seconds=.01, concurrent=False, min_correct_percent=100):
+def load_run(monkeypatch, outcome, *, seconds=.01, pattern="constant", min_correct_percent=100):
     """Run the real load check for a second; ``outcome`` maps a request number to an endpoint mode or "exhausted"."""
     original, sent = _Scenario._completion, []
+    patterns = {"concurrent": {"levels": [1]}, "constant": {}, "poisson": {"seed": 1},
+                "bursts": {"size": 6, "first_seconds": 0, "gap_seconds": .5}}
 
     def completion(scenario, payload):
         prompt = payload["messages"][-1]["content"]
@@ -602,8 +578,8 @@ def load_run(monkeypatch, outcome, *, seconds=.01, concurrent=False, min_correct
             return await run_suite(short_windows(configuration(
                 targets=[{"name": "local", "url": endpoint.url, "model": "fake-model"}], checks=["load"], concurrency=8,
                 max_requests=200, max_duration_seconds=20, stop_after_errors=100, load={
-                    "patterns": {"concurrent": {"enabled": concurrent, "levels": [1]},
-                                 "constant": {"enabled": not concurrent}, "rates": [12]},
+                    "patterns": {**{name: {"enabled": name == pattern, **values} for name, values in patterns.items()},
+                                 "rates": [12]},
                     "pass_criteria": {"min_valid_responses": 5, "min_correct_percent": min_correct_percent}}), 1))
 
     with monkeypatch.context() as patch:
@@ -614,7 +590,7 @@ def load_run(monkeypatch, outcome, *, seconds=.01, concurrent=False, min_correct
 @pytest.mark.parametrize("before,current,settings", [
     (("wrong", .01), ("exhausted", .01), {}),  # Five answers were never scored.
     (("http_error", .01), ("exhausted", .01), {}),
-    (("wrong", .12), ("wrong", .1), {"concurrent": True, "min_correct_percent": 90}),  # 8 of 9, then 9 of 10.
+    (("wrong", .12), ("wrong", .1), {"pattern": "concurrent", "min_correct_percent": 90}),  # 8 of 9, then 9 of 10.
 ], ids=["exhausted-after-wrong", "exhausted-after-errors", "one-more-request"])
 def test_a_newly_accepted_load_level_is_not_an_improvement(monkeypatch, local_tokenizer, before, current, settings):
     failing = {3} if settings else set(range(8, 13))
@@ -630,11 +606,23 @@ def test_a_newly_accepted_load_level_is_not_an_improvement(monkeypatch, local_to
 
 @pytest.mark.parametrize("before_ms,current_ms", [(20, 41), (41, 20)], ids=["slower", "faster"])
 def test_a_load_level_names_only_a_real_speedup(monkeypatch, local_tokenizer, before_ms, current_ms):
-    before, current = (load_run(monkeypatch, lambda _: "healthy", seconds=ms / 1000, concurrent=True)
+    before, current = (load_run(monkeypatch, lambda _: "healthy", seconds=ms / 1000, pattern="concurrent")
                        for ms in (before_ms, current_ms))
     assert len(before.requests) != len(current.requests)
     named = gains(compare_baseline(current, before))[1]
     assert named >= {"latency_ms", "latency_p95_ms", "first_output_ms"} if current_ms < before_ms else not named
+
+
+@pytest.mark.parametrize("pattern", ["constant", "poisson", "bursts"])
+def test_load_sent_on_a_schedule_is_compared_only_by_acceptance(monkeypatch, local_tokenizer, pattern):
+    """Faster and more correct answers are not measured against the baseline there, so none is named."""
+    before = load_run(monkeypatch, lambda request: "wrong" if request % 2 else "healthy", seconds=.06, pattern=pattern,
+                      min_correct_percent=10)
+    current = load_run(monkeypatch, lambda _: "healthy", seconds=.02, pattern=pattern, min_correct_percent=10)
+    outcome = compare_baseline(current, before)
+    target = outcome.baseline["targets"][0]
+    assert [point["acceptance_change"] for point in target["load_test"]["points"]] == ["unchanged_accepted"]
+    assert not target["comparisons"] and "improvement" not in comparison_summary(outcome)
 
 
 def test_a_comparison_saved_without_the_decision_claims_no_improvement():

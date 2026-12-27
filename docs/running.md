@@ -533,12 +533,16 @@ the other direction, so fewer than `limits.min_samples` responses, noisy results
 measurements with warnings never qualify.
 
 These measurements can qualify: correct answers, valid responses, request errors,
-response time, first output, longest pause, output rate and generation pace. Two results
-never do. Each run chooses its own cached prompts, so a faster cached or uncached group
-may only hold different requests. A load level that is newly accepted can pass because
-fewer answers were scored or more requests were sent. Both keep their values and their
-usual label, such as **Newly accepted**, and the measurements of all requests at that
-level can still qualify.
+response time, first output, longest pause, output rate and generation pace. Three
+results never do:
+
+- **Cached and uncached groups.** Each run chooses its own cached prompts, so a faster
+  group may only hold different requests.
+- **Newly accepted load levels.** A level can pass because fewer answers were scored or
+  more requests were sent. It keeps its **Newly accepted** label.
+- **Load sent on a schedule** (constant, Poisson or burst arrivals). Giraffe compares
+  only whether each level is accepted, not its response times or correct answers. At a
+  maintained concurrency, those measurements are compared and can qualify.
 
 A gain must also not depend on which requests were measured, because two runs may
 measure different ones. Giraffe repeats the comparison on the work both runs set out to
@@ -547,12 +551,13 @@ must still qualify when every request that timed out, went unscored or was never
 counts against it: as the best result in the baseline and the worst in the current run.
 A threshold of zero still needs a gain.
 
-Work that both runs set out to do includes every scheduled request and every turn of a
-conversation that both runs started, whatever stopped them. Traffic that repeats until
-its time is up, such as maintained concurrency, has no planned number, and a slower
-server reaches less of it. There Giraffe compares only as many requests, in sending
-order, as both runs sent. Work that neither run reached and questions that neither run
-measured are left out, except scheduled requests, which always count.
+Work that both runs set out to do includes every request scheduled for a user in the
+multi-user check, and every turn of a conversation that both runs started, whatever
+stopped them. Traffic that repeats until its time is up, such as maintained concurrency,
+has no planned number, and a slower server reaches less of it. There Giraffe compares
+only as many requests, in sending order, as both runs sent. Work that neither run
+reached and questions that neither run measured are left out, except scheduled requests,
+which always count.
 
 A few lost requests rarely hide a real gain in a median, but can hide one in a p95. The
 result is saved with the comparison, so comparisons saved by earlier versions show no

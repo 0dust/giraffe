@@ -1159,16 +1159,10 @@ def _shared_work(runs: tuple[RunReport, RunReport], target: str, check: str,
                     for records in sent]
         planned = [(user.get("offer_accounting") or {}).get("planned") or 0 for user in users]
         repeats = not any(planned)
-    elif check == "load":
-        repeats = first.load_point.get("pattern") in {"concurrent", "interference"}
-        if not repeats:
-            planned = [next((group.get("scheduled") or 0 for item in values.get("points", [])
-                             if item["id"] == cohort[0].load_point["point_id"] for group in item.get("groups", [])
-                             if group["shape"] == cohort[0].load_point.get("shape")), 0)
-                       for values, cohort in zip(metrics, cohorts)]
     else:
-        # Every other check sends a fixed list in order, so a request is missing if only the other run sent it.
-        repeats = first.scenario == "sustained"
+        # Load requests sent on a schedule are not compared here, so the rest repeat. Every other check sends a
+        # fixed list in order, so a request is missing if only the other run sent it.
+        repeats = check == "load" or first.scenario == "sustained"
     sizes = [len(cohort) for cohort in cohorts]
     count = min(sizes) if repeats else max(*planned, *sizes)
     return [(sorted(cohort, key=lambda record: (record.dispatch_ms is None, record.dispatch_ms or 0))[:count],
