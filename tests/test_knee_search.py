@@ -89,7 +89,7 @@ def test_gradual_drift_cannot_hide_behind_adjacent_agreement():
     points = [point(100), point(109), point(118)]
     assert next_measurement({1: points[-1]}, points[1:], 64)[0] == 2
     level, estimate, reason = next_measurement({1: points[-1]}, points, 64)
-    assert level is estimate is None and "changed" in reason
+    assert level is estimate is None and "differ by over 10%" in reason
 
 
 @pytest.mark.parametrize("delta", [-1e-12, 0, 1e-12])
@@ -121,4 +121,4 @@ def test_one_noisy_window_cannot_dilute_precise_evidence_across_attempts(reverse
     if reverse:
         points.reverse()
     level, estimate, reason = next_measurement({1: points[-1]}, points, 64)
-    assert level is estimate is None and "changed" in reason
+    assert level is estimate is None and "differ by over 10%" in reason

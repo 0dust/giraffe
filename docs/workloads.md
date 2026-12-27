@@ -211,7 +211,12 @@ A candidate must reach 95% of the highest measured throughput, after a gain
 of at least 25% on a measured doubling. Two higher levels must stay in that
 band and the highest must reach at least 1.5 times the candidate concurrency.
 Giraffe probes gaps near the boundary until it has measured the first qualifying
-integer and its lower neighbour. Every new point can move the boundary.
+integer and its lower neighbour. These two levels must be the final two
+measurements, in either order. Otherwise a speed change during the search
+can look like a gain from adding concurrency. Giraffe rechecks the missing
+level and recomputes the whole curve. At the window size limit, each level
+can have one more pair of the same size solely for this confirmation.
+A change between consecutive measurements can still affect the result.
 
 Both window orders must independently support the same estimate as the
 combined curve. At every measured level Giraffe checks whether filling idle
@@ -228,6 +233,14 @@ per fixture cannot establish that precision. This sampling rule cannot
 guarantee accuracy under correlated delays or changing service speeds.
 Client and network overhead can shift the measured knee away from a
 server's worker count.
+
+At higher concurrency, adjacent levels can be hard to distinguish. For
+example, with 16 identical service slots, 15 busy slots would reach 93.75%
+of capacity, only 1.25 percentage points below the threshold. A gradual
+batching curve can also leave several nearby levels close to 95%. Discovery
+can spend thousands of requests and still give no estimate. A rate
+disagreement alone cannot distinguish sampling noise from a change in
+service speed.
 
 A pass means the measurements support that estimate. Discovery stays
 inconclusive if the range is too short, throughput stays flat or keeps scaling,

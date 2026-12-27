@@ -6,7 +6,7 @@ from statistics import variance
 
 from . import reason_codes as rc, states
 from .fixtures import short_fixtures
-from .knee_search import next_measurement, window_limit
+from .knee_search import confirmation_level, next_measurement, window_limit
 from .models import CHECK_NAMES, CheckResult, RequestSpec
 from .performance import concurrency_series
 from .request_outcome import count_outcomes, request_outcome
@@ -158,12 +158,18 @@ async def execute(run, target, client):
     # queue their single-worker runs to respect the aggregate default.
     async with run.knee_slots:
         try:
-            level, reason = 1, ""
+            level, estimate, reason = 1, None, ""
+            confirmed_at_limit = set()
             while run.allowed(name):
                 previous = latest[level]["windows"][0]["sent"] if level in latest else 0
                 count = window_size(config, level, len(specs), previous=previous)
+                if count is None and estimate is not None and level not in confirmed_at_limit:
+                    # A bounded confirmation can refresh an old point at the
+                    # size ceiling. Never repeat a failed qualification this way.
+                    confirmed_at_limit.add(level)
+                    count = previous
                 if count is None:
-                    metrics["stop_reason"] = f"Still variable at the measurement bound for concurrency {level}. {reason}"
+                    metrics["stop_reason"] = f"Reached the window size limit at concurrency {level}. {reason}"
                     break
                 problem = await _measure(run, target, client, specs, level, points, count)
                 if run.stop_reason(name):
@@ -174,6 +180,10 @@ async def execute(run, target, client):
                     break
                 latest[level] = points[-1]
                 level, estimate, reason = next_measurement(latest, points, config.knee_cap)
+                if estimate is not None:
+                    level = confirmation_level(points, estimate)
+                    if level is not None:
+                        reason = "Could not confirm the knee and its lower neighbour in consecutive measurements."
                 if level is None:
                     metrics.update(knee=estimate, stop_reason=reason)
                     break

@@ -58,6 +58,13 @@ def _revisit(latest, levels, cause):
     return max(available or levels, key=uncertainty), None, cause
 
 
+def confirmation_level(points, estimate):
+    """A change in service speed between levels can look like scaling."""
+    if {p["concurrency"] for p in points[-2:]} == {estimate - 1, estimate}:
+        return None
+    return estimate - 1 if points[-1]["concurrency"] == estimate else estimate
+
+
 def next_measurement(latest, points, cap):
     """A previously tested level requests a larger pair, never a same-size retry."""
     current = points[-1]
@@ -65,7 +72,7 @@ def next_measurement(latest, points, cap):
     windows = current["windows"]
     slow, fast = sorted(windows, key=lambda w: w["throughput_rps"])
     if _changed(points):
-        return None, None, "Throughput changed between measurements beyond what idle slots and variation could explain."
+        return None, None, f"Throughput measurements at concurrency {level} differ by over 10% after allowing for idle slots."
     if any(w["average_concurrency"] < .8 * level for w in windows):
         return level, None, "The client did not sustain the requested concurrency."
     if fast["throughput_rps"] > 1.1 * slow["throughput_rps"]:

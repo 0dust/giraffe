@@ -17,7 +17,7 @@ from giraffe.workload_versions import WORKLOAD_VERSIONS
 
 NONCE = "0" * 32
 PINNED = {
-    "knee": (6, "a16a2c4b8265fde0f3adcf69b720bc2caef689df6f816aa184f408949b7d100a"),
+    "knee": (7, "72ab4832169b652eda5a14c3faa93fefb94f4412e6ca36efbd09ad5a9243e52e"),
     "prefix": (1, "721d473c4755c1ffd6c23b4fd4606805923e034c79b5452f6108b1a6072d025a"),
     "prefill": (2, "f9f81bce5bd72a2ce2bf1a49e69f2a5b8aa3e42408250efa8db3285142fc9a69"),
     "consistency": (1, "e370b46d376d786cb54035d025c6400a8c701f66431d352ba5f1602c98e0856f"),
@@ -205,7 +205,7 @@ def _logprob():
 
 def _knee():
     from giraffe.knee import requests, window_orders, window_size
-    from giraffe.knee_search import choose
+    from giraffe.knee_search import choose, confirmation_level
 
     config = _config(checks=["knee"])
     specs = requests(config, [])
@@ -219,6 +219,13 @@ def _knee():
             previous = count
         plan.append((level, sizes))
         rates[level] = min(level, 5)
+    # Include the confirmation traffic after the initial crossing.
+    estimate = choose(rates, config.knee_cap)[1]
+    points = [{"concurrency": level} for level in rates]
+    sizes_by_level = dict(plan)
+    while (level := confirmation_level(points, estimate)) is not None:
+        points.append({"concurrency": level})
+        plan.append((level, sizes_by_level[level][1]))
     return [_requests(order) for order in window_orders(specs)], plan
 
 
