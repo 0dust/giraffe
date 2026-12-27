@@ -203,9 +203,18 @@ def without_quoted_images(value: Any, images: ImageData | None) -> Any:
     if not images or value is None or isinstance(value, (int, float)):
         return value
     if isinstance(value, dict):
-        return {key: without_quoted_images(item, images) for key, item in value.items()}
+        cleaned = {}
+        for key, item in value.items():
+            name = new = without_quoted_images(key, images) if isinstance(key, str) else key
+            number = 1
+            while new in cleaned:  # Two keys can differ only in their image data. Keep both entries.
+                number += 1
+                new = f"{name} ({number})"
+            cleaned[new] = without_quoted_images(item, images)
+        return cleaned
     if isinstance(value, (list, tuple)):
-        return [without_quoted_images(item, images) for item in value]
+        items = [without_quoted_images(item, images) for item in value]
+        return tuple(items) if isinstance(value, tuple) else items
     if isinstance(value, BaseModel):
         return value.model_copy(update={name: without_quoted_images(getattr(value, name), images)
                                         for name in type(value).model_fields})

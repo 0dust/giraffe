@@ -20,12 +20,16 @@ from pydantic import ValidationError
 from giraffe import request_engine
 from giraffe.cli import main
 from giraffe.client import server_error_message
+from giraffe.evidence import recover_evidence
 from giraffe.fixtures import load_custom_fixtures, remove_quoted_images, score_response
 from giraffe.message_content import ImageData, image_data, without_images, without_quoted_images
 from giraffe.models import ConfigDraft, RequestPackCase, RequestRecord, RunConfig, SavedConfig
 from giraffe.cli_parser import load_report
 from giraffe.request_pack import pack_identity, pack_preview, pack_specs
 from tests.test_report_export import page_payload
+
+# Cleaning must keep the type of every value, or saving a record warns.
+pytestmark = pytest.mark.filterwarnings("error:Pydantic serializer warnings")
 
 STATIC = Path(__file__).parents[1] / "src/giraffe/static"
 IMAGE = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
@@ -581,6 +585,47 @@ def test_saved_results_hold_no_image_data_a_server_reports_about_itself(tmp_path
     assert placement.metrics["runtime_version"] == "data:image/png;base64,[image data omitted]"
     fields = report.observations["targets"]["local"]["deployment"]["fields"]
     assert fields["model.quantization"]["reported"]["value"] == "data:image/png;base64,[image data omitted]"
+
+
+@pytest.mark.realtime(reason="sends real loopback requests")
+@pytest.mark.parametrize("retention", ["all", "failures", "none"])
+def test_a_collector_puts_no_image_data_in_progress_the_journal_or_a_recovered_report(tmp_path, capsys, retention):
+    # A collector repeats what the server uses as a request ID or, as a key, as a model name.
+    stamp = {"time_ms": 1, "replica_id": "b", "request_id": f"id {DATA[:200]}", "attempt_id": "1"}
+    facts = {"/collect": {
+        "extension": {"by_model": {data_url(): {"requests": 1}, data_url(b"second"): {"requests": 2}}},
+        "scale_down_lifecycle": {
+            "schema_version": 1, "target": "local", "source": "router", "clock_id": "1", "through_sequence": 1,
+            "events": [{**stamp, "event_id": "e1", "sequence": 1, "kind": "request_admitted"}]}}}
+    output, path = tmp_path / "run", tmp_path / "giraffe.json"
+    with server("pear", facts=facts) as (url, _):
+        path.write_text(json.dumps({
+            "config_version": 2, "checks": ["correctness", "scale_down"], "retention": retention,
+            "targets": [{"name": "local", "url": url, "model": "test", "deployment": {"collector_url": url + "/collect"}}],
+            "scale_down": {"target": "local"}, "request_timeout_seconds": 5,
+            "request_source": "request_pack", "request_pack": {"version": 1, "cases": [case()]}}))
+        main(["run", "--config", str(path), "--skip-preflight", "--output", str(output), "--json"])
+    progress = capsys.readouterr().err
+    assert "id [image data omitted]" in progress and CANARY not in progress
+    assert_no_image_data(output)
+    fields = load_report(output).observations["targets"]["local"]["deployment"]["fields"]
+    omitted = "data:image/png;base64,[image data omitted]"
+    assert fields["extension.by_model"]["reported"]["value"] == {omitted: {"requests": 1}, omitted + " (2)": {"requests": 2}}
+
+    (output / "report.json").unlink()
+    recovered = recover_evidence(output, {})
+    snapshots = recovered.observations["targets"]["local"]["scale_down"]["snapshots"]
+    assert {event["request_id"] for snapshot in snapshots for event in snapshot["export"]["events"]} == {
+        "id [image data omitted]"}
+    assert CANARY not in recovered.model_dump_json()
+
+
+def test_cleaning_keeps_types_and_every_entry():
+    images = image_data([user(image())])
+    value = {CANARY: 1, 2: (CANARY, 3), "[image data omitted]": [None], "a": {CANARY[:30]: "x", CANARY[4:]: "y"}}
+    assert without_quoted_images(value, images) == {
+        "[image data omitted]": 1, 2: ("[image data omitted]", 3), "[image data omitted] (2)": [None],
+        "a": {"[image data omitted]": "x", "[image data omitted] (2)": "y"}}
 
 
 def test_a_run_reads_and_hashes_its_images_once(monkeypatch):

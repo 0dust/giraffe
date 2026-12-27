@@ -410,9 +410,9 @@ text `detail` beside `url`. It scores the text reply as for any other question.
 - **What is saved:** the type, size and SHA-256 of each image, as
   `omitted:image/png;bytes=1234;sha256=...`. The image data is not written to reports,
   the run journal or logs, and is not shown in results or by `giraffe validate` and
-  `giraffe preview`. If the server quotes the image data in an error or an answer,
-  Giraffe replaces it with `[image data omitted]` before saving it or sending it to a
-  judge. Answers are scored as received. Each response is checked against every image of
+  `giraffe preview`. If the server quotes the image data in an error or an answer, or a
+  server or collector reports it as a name or an ID, Giraffe replaces it with
+  `[image data omitted]` before saving it or sending it to a judge. Answers are scored as received. Each response is checked against every image of
   the run, and only the matching characters are replaced. If the answer is another image,
   a header of 20 or more characters that both share is replaced too, so a judge sees the
   rest of that answer without it. Fragments shorter than 23 characters that do not follow

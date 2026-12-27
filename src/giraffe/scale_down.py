@@ -15,6 +15,7 @@ from .models import (
     CheckResult, Limits, RequestRecord, ScaleDownConfig, ScaleDownEvidence,
     ScaleDownInventory, ScaleDownLifecycleFact, ScaleDownSnapshot, ScaleDownSubresult,
 )
+from .message_content import without_quoted_images
 from .request_outcome import preparation_failure_reason, request_outcome
 from .timing import configured_metrics, qualify, qualified_violations, threshold
 from .traffic import _timing
@@ -616,7 +617,9 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         }
         run.emit("scale_down_updated", target.name, "scale_down",
                  scale_down=evidence.model_dump(mode="json", exclude={"snapshots"}),
-                 scale_down_snapshots=[snapshot.model_dump(mode="json") for snapshot in new_snapshots],
+                 # The live view and the journal get the collector's text before the report is assembled and cleaned.
+                 scale_down_snapshots=without_quoted_images(
+                     [snapshot.model_dump(mode="json") for snapshot in new_snapshots], run.images),
                  scale_down_control=status)
         published_snapshots = len(evidence.snapshots)
 
