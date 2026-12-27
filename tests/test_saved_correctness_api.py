@@ -73,6 +73,8 @@ async def test_web_created_run_supports_both_rechecks(tmp_path, client, capsys):
     async with browser(tmp_path) as http:
         identifier = await start(http, values)
         assert (await finished(http, identifier))["state"] == "completed"
+    # report.html is written after the run finishes. Stopping the server settles the folder.
+    async with browser(tmp_path) as http:
         folder = tmp_path / identifier
         before = _snapshot(folder)
         path = folder / "report.json"
