@@ -1,7 +1,7 @@
 """Per-user delivery over explicit common windows, separate from generation pace."""
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from itertools import combinations
 from operator import itemgetter
@@ -650,28 +650,20 @@ def _interference(observation, window, control, user_records, criteria, health, 
         probes = user_records.get((window["id"], uid), [])
         candidates = heavy_by_peer.get(uid, [])
         pairs, exposed, probe_heavy_ids, excluded = [], {}, {}, set()
-        # Heavy requests that probes may have overlapped, where missing evidence leaves that open.
-        unresolved = {}
-
-        def leave_open(probe):
-            start, end = probe.dispatch_ms, probe.completed_ms
-            lo = len(candidates) if start is None else bisect_left(candidates, start, key=trigger_time)
-            hi = len(candidates) if end is None else bisect_right(candidates, end, key=trigger_time)
-            unresolved[probe.id] = [competitor.id for _, competitor in candidates[lo:hi]]
-
+        unresolved = []  # Probes whose pair or overlap cannot be established from the evidence.
         for probe in probes:
             baseline = controls.get(probe.workload.get("matched_work_sequence"))
             if not baseline:
                 continue
             if any(not _valid(r) or r.completed_ms is None for r in (baseline, probe)):
-                leave_open(probe)
+                unresolved.append(probe.id)
                 continue
             if (not probe.workload.get("matched_work_sha256")
                     or baseline.workload.get("matched_work_sha256") != probe.workload["matched_work_sha256"]
                     or baseline.workload.get("think_time_seconds") != probe.workload.get("think_time_seconds")):
                 notes.append("Matched logical work or pause plan differs.")
                 if not all(r.workload.get("matched_work_sha256") for r in (baseline, probe)):
-                    leave_open(probe)
+                    unresolved.append(probe.id)
                 continue
             if any(phase.get("end_ms") is None or r.completed_ms > phase["end_ms"]
                    for r, phase in ((baseline, control), (probe, window))):
@@ -681,18 +673,18 @@ def _interference(observation, window, control, user_records, criteria, health, 
                         (baseline.output_tokens, probe.output_tokens))):
                 excluded.add("Actual matched short-user token lengths are missing or not comparable.")
                 if any(None in (r.input_tokens, r.output_tokens) for r in (baseline, probe)):
-                    leave_open(probe)
+                    unresolved.append(probe.id)
                 continue
             a, b = baseline.completion_tokens, probe.completion_tokens
             if (a is not None or b is not None) and not _comparable_tokens(a, b, tolerance):
                 excluded.add("Actual matched short-user completion tokens are missing or not comparable.")
                 if a is None or b is None:
-                    leave_open(probe)
+                    unresolved.append(probe.id)
                 continue
             if not _comparable_uncached_input(baseline, probe, tolerance):
                 excluded.add("Actual matched short-user uncached input is not comparable.")
                 if any(_uncached_input_tokens(r) is None for r in (baseline, probe)):
-                    leave_open(probe)
+                    unresolved.append(probe.id)
                 continue
             if not _has_streamed_answer(probe):
                 continue
@@ -713,21 +705,21 @@ def _interference(observation, window, control, user_records, criteria, health, 
                     second_answer = reads[1]
                 if span is None or second_answer is None:
                     excluded.add("Second short-user answer event receipt is unavailable.")
-                    leave_open(probe)
+                    unresolved.append(probe.id)
                     continue
                 second_answer += probe.timing_start_ms
                 trigger_span = short_span = (max(span[0], second_answer), span[1])
             if trigger_span is None or short_span is None:
-                leave_open(probe)
+                unresolved.append(probe.id)
                 continue
             lo = bisect_left(candidates, trigger_span[0], key=trigger_time)
             hi = bisect_left(candidates, trigger_span[1], lo, key=trigger_time)
-            matched_heavy, possible_heavy = [], []
+            matched_heavy, open_overlap = [], False
             for _, competitor in candidates[lo:hi]:
                 # Runner admission can precede a connection wait or upload.
                 sent = competitor.request_body_sent_ms
                 if sent is None or not _valid(competitor):
-                    possible_heavy.append(competitor.id)
+                    open_overlap = True
                     continue
                 if not short_span[0] <= sent < short_span[1]:
                     continue
@@ -740,7 +732,7 @@ def _interference(observation, window, control, user_records, criteria, health, 
                     heavy_span = answer_window(competitor)
                 overlap_span = span if heavy_output == "long" else short_span
                 if overlap_span is None or heavy_span is None:
-                    possible_heavy.append(competitor.id)
+                    open_overlap = True
                     continue
                 if not _overlap(overlap_span, heavy_span, delays):
                     continue
@@ -748,8 +740,7 @@ def _interference(observation, window, control, user_records, criteria, health, 
                     total, cached = competitor.input_tokens, competitor.cached_prompt_tokens
                     if total is None or not 0 <= cached <= total or total - cached < min_uncached:
                         excluded.add("Reported cache usage does not establish long uncached competitor input.")
-                        if _uncached_input_tokens(competitor) is None:
-                            possible_heavy.append(competitor.id)
+                        open_overlap |= _uncached_input_tokens(competitor) is None
                         continue
                     if cached > total / 2:
                         excluded.add("More than half the long competitor input was cached.")
@@ -759,8 +750,8 @@ def _interference(observation, window, control, user_records, criteria, health, 
             if matched_heavy:
                 pairs.append((baseline, probe))
                 probe_heavy_ids[probe.id] = matched_heavy
-            if possible_heavy:
-                unresolved[probe.id] = possible_heavy
+            if open_overlap:
+                unresolved.append(probe.id)
         before, after = [pair[0] for pair in pairs], [pair[1] for pair in pairs]
         competitors = list(exposed.values())
         if len(pairs) < criteria.min_samples:
@@ -813,9 +804,7 @@ def _interference(observation, window, control, user_records, criteria, health, 
         measured.append({"user_id": uid, "status": status, "qualified": qualified, "reasons": list(dict.fromkeys(notes)),
             "matched_samples": len(pairs), "control_request_ids": [r.id for r in before],
             "probe_request_ids": [r.id for r in after], "heavy_request_ids": sorted(exposed),
-            "probe_heavy_request_ids": probe_heavy_ids,
-            "unresolved_probe_heavy_request_ids": unresolved,
-            "slowdown": slowdown, "first_answer_change_ms": difference(
+            "probe_heavy_request_ids": probe_heavy_ids, "unresolved_probe_request_ids": unresolved, "slowdown": slowdown, "first_answer_change_ms": difference(
                 median([user_latency(r, True) for r in before]), median([user_latency(r, True) for r in after])),
             "completion_change_ms": difference(control_completion, probe_completion),
             "stream_gap_change_ms": difference(median([r.max_stream_gap_ms for r in before]), median([r.max_stream_gap_ms for r in after])),

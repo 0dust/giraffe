@@ -148,6 +148,11 @@ evidence give the `_unknown` or `_incomplete` code.
 Missing per-request evidence, such as a request hash, stream flags or token counts,
 never counts as changed work. Some `reasons` text covers both cases ("differs or lacks
 evidence"); the code tells them apart.
+Noisy-neighbor exposure is compared per logical short request (the same prompt and
+settings). If any repeat of that work lacks evidence in either run, a changed exposure
+there is `user_delivery_incomplete`. Work with complete evidence in both runs can still
+confirm a difference. A baseline saved before runs recorded these gaps
+(`unresolved_probe_request_ids`) cannot confirm one.
 The report uses the worst target verdict:
 `not_comparable` > `unknown` > `comparable` (empty targets are `comparable`).
 In gateway-access-only comparisons, `reasons` and `comparability` cover only
