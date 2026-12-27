@@ -2799,6 +2799,8 @@ class RequestRecord(PersistedModel):
             result.pop("response_warnings", None)
         if not self.tool_call_reply:
             result.pop("tool_call_reply", None)
+        if not self.tool_calls_stripped:
+            result.pop("tool_calls_stripped", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
                      "identity", "gateway_evidence",
                      "retry_after_seconds", "sent",
@@ -2911,6 +2913,8 @@ class RequestRecord(PersistedModel):
     # A saved question answered with complete tool calls, with or without text beside them.
     # The client decides this once. It stays when response bodies are not kept.
     tool_call_reply: bool = False
+    # The reply called a tool, and ``tool_calls`` no longer holds the calls because response bodies are not kept.
+    tool_calls_stripped: bool = False
     response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
@@ -3075,9 +3079,7 @@ class RequestRecord(PersistedModel):
 
     @property
     def returned_tool_calls(self) -> bool:
-        """Whether the reply called a tool. Saving can remove the calls, but not the finish reason or argument events."""
-        return (self.tool_call_reply or bool(self.tool_calls) or self.finish_reason in {"tool_calls", "function_call"}
-                or any(event["kind"] == "tool_arguments" for event in self.output_events))
+        return self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
 
     @property
     def generation_pace_reason(self) -> tuple[str, str] | None:
@@ -3086,14 +3088,8 @@ class RequestRecord(PersistedModel):
             return "not_complete", "A valid completed reply is required."
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
-        reason = self._answer_pace_reason
-        # A tool call explains missing answer reads or counts better than the endpoint does.
-        if self.tool_call_reply or self.tool_calls or (reason and self.returned_tool_calls):
+        if self.returned_tool_calls:
             return "tool_call", "Tool-call replies have no answer-token stream to time."
-        return reason
-
-    @property
-    def _answer_pace_reason(self) -> tuple[str, str] | None:
         if self.output_tokens is None:
             if self.completion_tokens is None:
                 return "no_usage", "Reply carried no token counts."

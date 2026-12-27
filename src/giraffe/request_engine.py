@@ -912,6 +912,8 @@ async def request(
                     # without retaining any response or reasoning content.
                     request_snapshot.update(reasoning_stripped=True, error=record.error,
                                             error_code=record.error_code)
+                if record.tool_calls:
+                    request_snapshot["tool_calls_stripped"] = True
                 run.emit("request_completed", target.name, spec.scenario, status=record.status,
                           request_budget_exempt=budget_exempt, budget_request_slot=record._budget_request_slot,
                           condition_id=condition_id, condition_summary=dict(condition) if condition else None,

@@ -1,5 +1,6 @@
 """Advice for a missing measure never sends the user to a window that cannot show it (#259)."""
 import json
+from itertools import product
 
 import pytest
 
@@ -276,34 +277,71 @@ def test_token_timing_and_reasoning_that_another_check_recorded_name_its_window(
     assert rows(run(unverified), "full:tools")["itl"]["action"].startswith("Run a plain-text Generation check: ")
 
 
-@pytest.mark.parametrize("saved", [False, True])
-@pytest.mark.parametrize("text", [None, "Let me check."])
-def test_tool_only_replies_name_the_window_with_answer_timing(monkeypatch, text, saved):
-    from giraffe.reporting import _without_response
+ENDINGS = ("tool_calls", "stop", "length", None)  # None: the stream breaks off, so the reply fails.
+
+
+def tool_replies(stream):
+    """What the client records for a tool call: with or without text and arguments, by request kind and by ending."""
     from tests.test_client import run_virtual, setup_client, spec, tool_call, tool_event
 
-    async def scenario():
-        chunks = [tool_event({"content": text})] if text else []
-        client, _, _ = setup_client(monkeypatch, [
-            *chunks, tool_event({"tool_calls": [tool_call(arguments='{"city":')]}),
-            tool_event({"tool_calls": [{"index": 0, "function": {"arguments": '"Delhi"}'}}]}), tool_event({}, "tool_calls"),
-            b'data: {"choices":[],"usage":{"prompt_tokens":5,"completion_tokens":12,"total_tokens":17}}\n\n', b"data: [DONE]\n\n"])
-        async with client:
-            return await client.execute(spec(scorer="tool"))
-    reply = run_virtual(monkeypatch, scenario())
-    assert reply.valid and reply.tool_calls and reply.answer_reads == bool(text)
-    if saved:  # The default retention removes the calls of passing replies.
-        reply = _without_response(reply)
-        assert not reply.tool_calls
-    tools = reply.model_copy(update={"id": "tool", "target": "t", "check_ids": ["tools"], "scenario": "tools"})
+    kinds = {"tool": {"scorer": "tool"},
+             "question": {"scorer": "contains", "expected": "x", "workload": {"request_source": "request_pack"}},
+             "other": {"scorer": "contains", "expected": "x"}}
+    usage = {"prompt_tokens": 5, "completion_tokens": 12, "total_tokens": 17}
+    for kind, text, arguments, ending in product(kinds, ("", "Let me check."), ("", '{"city":"Delhi"}'), ENDINGS):
+        call = tool_call(arguments=arguments)
+        if stream:
+            answer = {"chunks": [*([tool_event({"content": text})] if text else []), tool_event({"tool_calls": [call]}),
+                                 *([tool_event({}, ending), f"data: {json.dumps({'choices': [], 'usage': usage})}\n\n".encode(),
+                                    b"data: [DONE]\n\n"] if ending else [])]}
+        else:
+            message = {"content": text, "tool_calls": [{key: call[key] for key in ("id", "type", "function")}]}
+            answer = {"body": {"choices": [{"index": 0, "message": message, "finish_reason": ending}], "usage": usage}}
+        with pytest.MonkeyPatch.context() as patch:
+            async def scenario():
+                client, _, _ = setup_client(patch, **answer, stream=stream)
+                async with client:
+                    return await client.execute(spec(**kinds[kind]))
+            reply = run_virtual(patch, scenario())
+        name = "-".join((kind, text and "text", arguments and "arguments", ending or "cut"))
+        assert reply.valid is bool(ending and (kind == "tool" or text or kind == "question" and ending != "length")), name
+        yield reply.model_copy(update={"id": name, "target": "t", "check_ids": ["tools"], "scenario": name})
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_tool_call_replies_keep_their_advice_however_they_end_and_are_saved(tmp_path, stream):
+    from giraffe.cli_parser import load_report
+    from giraffe.report_stream import expanded_report_chunks
+    from giraffe.reporting import write_report
+
     answer = record("answer", **{**PACE_BASE, "start": 2000, "end": 3000, "check_ids": ["correctness"], "scenario": "correctness_c1"})
-    value = run(tools, answer)
-    named, found = assert_window_advice(value), rows(value, "full:tools")
-    for key in ("tpot", "generation_pace", *(() if text else ("answer_streaming", "completion_tail"))):
-        assert named["full:tools", key] == "full:correctness_c1", key
-        assert "Tool-call replies (1/1)" in found[key]["reason"], key
-    # Alone, the window still never blames the endpoint or a proxy for buffering.
-    assert not any("buffer" in f"{row.get('reason')} {row.get('action')}" for row in rows(run(tools), "full:tools").values())
+    replies = list(tool_replies(stream))
+    live = run(*replies, answer)
+    advice = {reply.id: {key: (row["value"], row["reason"], row["action"]) for key, row in rows(live, f"full:{reply.id}").items()}
+              for reply in replies}
+    named = assert_window_advice(live)
+    for reply in replies:
+        window = f"full:{reply.id}"
+        if not reply.valid:  # A reply that failed keeps the failure as its reason.
+            assert "Tool-call replies" not in str(advice[reply.id]), reply.id
+            continue
+        keys = [*(("tpot", "generation_pace") if stream else ()), *(() if reply.output else ("completion_tail",)),
+                *(("answer_streaming",) if stream and not reply.output else ())]
+        for key in keys:
+            assert named[window, key] == "full:correctness_c1", (window, key)
+        assert "buffer" not in str(advice[reply.id]), reply.id
+    for retention in ("all", "failures", "none"):
+        live.manifest["config"]["retention"] = retention
+        write_report(live, tmp_path / retention)
+        path = tmp_path / retention / "report.json"
+        saved = load_report(path)
+        assert retention == "all" or not any(reply.tool_calls for reply in saved.requests if reply.valid)
+        for reply in replies:
+            found = {key: (row["value"], row["reason"], row["action"]) for key, row in rows(saved, f"full:{reply.id}").items()}
+            # Without the text, a saved report cannot tell whether the model emitted reasoning, and says so.
+            assert {key: (value, found[key]) for key, value in advice[reply.id].items()
+                    if found[key] != value and "reasoning" not in key} == {}, (retention, reply.id)
+        assert json.loads("".join(expanded_report_chunks(path)))["performance"] == saved.performance
 
 
 @pytest.mark.parametrize("updates", [

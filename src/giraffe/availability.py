@@ -628,9 +628,8 @@ def read_gap(key, row, f):
 
 
 def completion_tail(key, row, f):
-    code, count = f.dominant(f.pace_reasons)
-    if code == "tool_call":
-        return pace_reason(key, f, code, count)
+    if all(r.returned_tool_calls for r in f.good):
+        return pace_reason(key, f, "tool_call", f.n_good)
     return Explanation("data_missing", "No matching last-answer and completion timestamps were recorded.",
                        "Rerun with a current Giraffe version; fix request errors if replies stopped before answer text.")
 
