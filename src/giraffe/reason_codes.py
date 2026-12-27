@@ -368,6 +368,12 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "gpu_coverage_unverified": ReasonSpec(frozenset({INCONCLUSIVE})),
     "gpu_observation_window_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
         "end_scrape_fresh": "bool", "window_seconds": "float"}),
+    # placement: deployment.expected_placement against the runtime's report.
+    "placement_mismatch": ReasonSpec(frozenset({FAIL}), required={"expected": "str", "observed": "str"}, values={
+        "expected": frozenset({"gpu", "partial", "cpu"}), "observed": frozenset({"gpu", "mixed", "cpu"})}),
+    "placement_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), required={"expected": "str", "cause": "str"}, values={
+        "expected": frozenset({"gpu", "partial", "cpu"}),
+        "cause": frozenset({"not_observed", "replicas_unresolved", "identity_mismatch", "split_not_conclusive"})}),
     # Prefix is observational. CheckResult.observation_defaults records failed
     # evaluations as inconclusive.
     "cache_reporting_not_discriminative": ReasonSpec(frozenset({INCONCLUSIVE}),
@@ -613,7 +619,7 @@ LABELLED_CHECKS: frozenset[str] = frozenset({"baseline", "access", "serving", "f
                                              "correctness", "json", "cancellation", "recovery", "gpu", "prefix",
                                              "sessions", "consistency", "tools", "multi_user", "load",
                                              "gateway_access", "gateway_policy",
-                                             "gateway_attribution"})
+                                             "gateway_attribution", "placement"})
 
 _logger = logging.getLogger(__name__)
 

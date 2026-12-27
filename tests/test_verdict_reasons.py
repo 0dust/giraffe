@@ -239,6 +239,7 @@ VERDICT_FUNCTIONS = [
     ("check_finalization.py", "apply_preparation_blockers", None, "reasons"),
     ("check_finalization.py", "apply_client_errors", None, "reasons"),
     ("check_finalization.py", "apply_interruptions", None, "reasons"),
+    ("placement_check.py", "evaluate_placement", None, "reasons"),
     ("evidence.py", "_recovered_report", None, "recovered"),
     ("reporting.py", "compare_baseline", None, "baseline_reasons"),
     ("cli.py", "_blocked_before_start", None, "reason"),
@@ -292,6 +293,7 @@ NON_LITERAL_STATUSES = {
     ("load_test.py:result", "status"): "the aggregate, passed to CheckResult with reasons",
     ("_evaluate_consistency", "probability_status"): "the logprob comparison returns this verdict with its reason",
     ("_workload_limits", "verdict"): "the workload's verdict and reason are unpacked together",
+    ("evaluate_placement", "status"): "the ladder's local, passed to CheckResult with reasons",
     ("evaluate_workload", "prefix"): "the prefix verdict and reason are unpacked together",
     ("gateway_policy.py:result", "summary['status']"):
         "summarize's verdict; summarize fills why beside each outcome sentence (policy label gate)",
@@ -1287,6 +1289,7 @@ def test_verdict_reasons_are_a_closed_snapshot():
         "gpu_telemetry_malformed", "gpu_no_successful_scrape", "gpu_clock_rows_only", "gpu_measurements_absent",
         "gpu_coverage_short",
         "gpu_samples_stale", "gpu_coverage_unverified", "gpu_observation_window_incomplete",
+        "placement_mismatch", "placement_unverified",
         # Bounded workloads.
         "cache_reporting_not_discriminative", "cache_evidence_missing", "prefix_below_cache_block",
         "prefix_reuse_not_observed", "insufficient_cache_reuse", "context_length_rejected", "workload_limits_violated",
@@ -1434,7 +1437,13 @@ def test_verdict_reasons_are_a_closed_snapshot():
     assert rc.LABELLED_CHECKS == frozenset({"baseline", "access", "serving", "first_output", "generation", "context",
                                             "correctness", "json", "cancellation", "recovery", "gpu",
                                             "prefix", "sessions", "consistency", "tools", "multi_user", "load",
-                                            "gateway_access", "gateway_policy", "gateway_attribution"})
+                                            "gateway_access", "gateway_policy", "gateway_attribution",
+                                            "placement"})
+    assert snapshot["placement_mismatch"] == [["fail"], {"expected": "str", "observed": "str"}, {}, {
+        "expected": ["cpu", "gpu", "partial"], "observed": ["cpu", "gpu", "mixed"]}]
+    assert snapshot["placement_unverified"] == [["inconclusive"], {"expected": "str", "cause": "str"}, {}, {
+        "expected": ["cpu", "gpu", "partial"],
+        "cause": ["identity_mismatch", "not_observed", "replicas_unresolved", "split_not_conclusive"]}]
     assert snapshot["context_exceeded"] == [["blocked"], {"context": "int"}, {}, {}]
     assert snapshot["calibration_failed"] == [["fail"], {}, {}, {}]
     assert snapshot["interference_slowdown_exceeded"][0] == ["fail"]

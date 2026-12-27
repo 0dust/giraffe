@@ -160,7 +160,73 @@ assert.equal(readForm(true).config.targets[0].starting_gpu_memory.max_mib,'');
 form.elements.gpu_devices.value='';
 assert.equal(readForm().config.targets[0].starting_gpu_memory,undefined);
 assert.equal(JSON.stringify(readForm().config.targets[1]),JSON.stringify(other));
+// Expected model placement: absent by default, both settings round trip, and other targets keep their own.
+assert.equal(form.elements.expected_placement.value,'');assert.equal(form.elements.runtime_discovery.value,'none');
+assert(!('expected_placement' in (readForm().config.targets[0].deployment||{})));
+assert.doesNotMatch(renderReviewScope({config:readForm().config}),/Placement/);
+const second={...other,deployment:{discovery:'llamacpp',expected_placement:'partial'}};
+state.config.targets[1]=second;
+form.elements.expected_placement.value='gpu';form.elements.runtime_discovery.value='ollama';
+const placed=readForm().config;
+assert.equal(placed.targets[0].deployment.expected_placement,'gpu');assert.equal(placed.targets[0].deployment.discovery,'ollama');
+assert.equal(JSON.stringify(placed.targets[1]),JSON.stringify(second));
+assert.match(renderReviewScope({config:placed}),/<dt>Placement<\/dt><dd>Full GPU expected · Ollama<\/dd>/);
+assert.match(renderReviewScope({config:placed}),/<dt>Placement<\/dt><dd>Partial GPU expected · llama\.cpp<\/dd>/);
+await importConfig({text:async()=>JSON.stringify(placed)});
+assert.equal(form.elements.expected_placement.value,'gpu');assert.equal(form.elements.runtime_discovery.value,'ollama');
+assert.equal(JSON.parse(modelDiscoveryKey()).deployment.discovery,'ollama');
+form.elements.expected_placement.value='';
+assert(!('expected_placement' in readForm().config.targets[0].deployment));
+assert.equal(readForm().config.targets[0].deployment.discovery,'ollama');
+// Every known server is offered, and a saved value the page does not know is not lost.
+const servers=bootstrapDiscovery=>{state.config.targets[0].deployment={discovery:bootstrapDiscovery};state.jsonDraft=state.jsonBase='synced';renderNew();return readForm().config.targets[0].deployment.discovery;};
+for(const server of ['none','ollama','vllm','sglang','llamacpp','tensorrt-llm','lmdeploy','tgi','future-server'])assert.equal(servers(server),server);
+assert.equal(settingDestination('targets.0.deployment').name,'expected_placement');
+assert.equal(settingDestination('targets.0.deployment.expected_placement').name,'expected_placement');
+assert.equal(settingDestination('targets.0.deployment.discovery').name,'runtime_discovery');
+assert.equal(settingDestination('targets.1.deployment').name,'config_editor');
 ''')
+
+
+@pytest.mark.realtime(reason="renders the setup form in a Node subprocess")
+def test_expected_placement_explains_its_limits_only_in_the_info_button():
+    tree = Markup(rendered_form())
+    for name, label, expected in [
+        ('expected_placement', 'Expected placement', 'use Partial GPU there. A mismatch does not establish its cause.'),
+        ('runtime_discovery', 'Model server', 'can be verified only with Ollama or llama.cpp'),
+    ]:
+        control, = tree.named(name)
+        assert control['tag'] == 'select'
+        field_label, = [node for node in tree.nodes if node['tag'] == 'label' and node.get('for') == control['id']]
+        assert field_label['text'] == label
+        help_node, = [node for node in tree.nodes if node.get('id') == f'field-{name}-help']
+        assert help_node['popover'] == 'auto' and expected in help_node['text']
+        disclosure = next(parent for parent in reversed(control['parents']) if parent['tag'] == 'details')
+        assert 'open' not in disclosure
+        assert not any('hint' in node.get('class', '').split() and node['text'].strip() and disclosure in node['parents']
+                       for node in tree.nodes)
+
+
+@pytest.mark.realtime(reason="exercises the connection test via the browser setup module in Node")
+def test_connect_sends_the_model_server_chosen_in_the_form():
+    from tests.test_ux_setup import run_browser_logic
+
+    run_browser_logic(r"""
+const form={elements:{
+  url:element({value:'http://first/v1',checkValidity(){return true;},setCustomValidity(){}}),
+  model:element({value:'found',setCustomValidity(){}}),runtime_discovery:element({value:'ollama'})
+}};
+nodes['#new-run-form']=form;
+state.config={targets:[{deployment:{discovery:'vllm'}}]};
+state.jsonDraft=state.jsonBase='synced';
+syncSetupStep=updateBounds=()=>{};
+const sent=[];
+api=async(path,options)=>{sent.push(JSON.parse(options.body).deployment);return {model:'found',latency_ms:1};};
+await testConnection();
+delete form.elements.runtime_discovery;
+await testConnection();
+assert.equal(JSON.stringify(sent),JSON.stringify([{discovery:'ollama'},{discovery:'vllm'}]));
+""")
 
 
 def test_api_key_help_is_once_per_field_without_visible_hints():

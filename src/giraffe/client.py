@@ -29,7 +29,7 @@ from pydantic import ValidationError
 
 from giraffe import clock, outbound
 from . import reason_codes as rc, states
-from .deployment import REDACTED, sanitize
+from .deployment import REDACTED, SERVER_ID_HEADERS, sanitize
 from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
@@ -1085,6 +1085,10 @@ class LLMClient:
                     stream_terminated=record.stream_terminated if terminal else None,
                     termination_reason=record.termination_reason if terminal else None))
 
+        def note_name(source, name):
+            if self.target.deployment.expected_placement:
+                record._named.setdefault(source, set()).add(name)
+
         def observe_attribution():
             nonlocal lifecycle_attribution
             current = (record.backend_id, record.server_request_id)
@@ -1225,6 +1229,7 @@ class LLMClient:
             model = data.get("model")
             if isinstance(model, str) and model:
                 record.observed_model = model
+                note_name("model", model)
             fingerprint = data.get("system_fingerprint")
             if isinstance(fingerprint, str) and fingerprint:
                 if len(fingerprint) > MAX_SERVER_ID_CHARS:
@@ -1567,6 +1572,9 @@ class LLMClient:
                     record.backend_id = response.headers.get("x-backend-id") or response.headers.get(
                         "x-replica-id",
                     )
+                    for header in SERVER_ID_HEADERS:
+                        if response.headers.get(header):
+                            note_name(header, response.headers[header])
                     observe_attribution()
                     if not 200 <= response.status_code < 300:
                         error_body = await _limited_body(response, on_body=body_received)
