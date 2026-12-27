@@ -276,26 +276,27 @@ def test_comparison_rules_per_metric():
     assert capacity["metrics"]["ram"]["note"].startswith("Different hosts or capacity")
 
 
-def test_swap_growth_on_the_same_host_is_not_a_capacity_change():
+def test_swap_capacity_change_is_reported_separately_from_host_and_ram_capacity():
     # macOS adds swap files on demand, so one Mac can report 3 GiB of swap in one run and 4 GiB in the next.
     grown = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, swap_total=4 * GIB),
                                              _record(18 * GIB, 2 * GIB, swap_total=3 * GIB))
+    assert grown["metrics"]["swap"]["note"] == "Reported swap capacity changed."
     assert grown["metrics"]["swap"]["difference_bytes"] == GIB
-    assert grown["metrics"]["swap"]["note"] is None
     assert grown["metrics"]["ram"]["note"] is None
-    # A change in total RAM or a different host still gets the note on both rows.
-    resized = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, total=32 * GIB, swap_total=4 * GIB),
+    steady = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, swap_total=3 * GIB),
+                                              _record(18 * GIB, 2 * GIB, swap_total=3 * GIB))
+    assert steady["metrics"]["swap"]["note"] is None
+    # A change in total RAM keeps the capacity note on the RAM row only.
+    resized = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, total=32 * GIB, swap_total=3 * GIB),
                                                _record(18 * GIB, 2 * GIB, swap_total=3 * GIB))
-    other = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, label="Other machine", swap_total=4 * GIB),
+    assert resized["metrics"]["ram"]["note"].startswith("Different hosts or capacity")
+    assert resized["metrics"]["swap"]["note"] is None
+    # A different host keeps the capacity note on both rows.
+    other = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, label="Other machine", swap_total=3 * GIB),
                                              _record(18 * GIB, 2 * GIB, swap_total=3 * GIB))
-    for comparison in (resized, other):
-        for metric in ("ram", "swap"):
-            assert comparison["metrics"][metric]["note"].startswith("Different hosts or capacity")
-        assert comparison["metrics"]["swap"]["difference_bytes"] == GIB
-    # Without total RAM in both runs, a swap capacity change still gets the note.
-    unknown = resources.host_memory_comparison(_record(None, 3 * GIB, swap_total=4 * GIB),
-                                               _record(None, 2 * GIB, swap_total=3 * GIB))
-    assert unknown["metrics"]["swap"]["note"].startswith("Different hosts or capacity")
+    for metric in ("ram", "swap"):
+        assert other["metrics"][metric]["note"].startswith("Different hosts or capacity")
+    assert other["metrics"]["swap"]["difference_bytes"] == GIB
 
 
 @pytest.mark.realtime(reason="the RAM sampler thread credits host readings in real time")

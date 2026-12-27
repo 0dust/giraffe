@@ -487,6 +487,7 @@ HOST_MEMORY_INTERPRETATION = ("Host-wide memory includes every process on that h
 SAVED_BEFORE_HOST_MEMORY = "{} run was saved before host memory was recorded; rerun it."
 HOST_MEMORY_OVERLAP_NOTE = "Host-wide peaks include other targets that ran at the same time."
 HOST_MEMORY_CAPACITY_NOTE = "Different hosts or capacity: compare the totals before reading the difference."
+HOST_SWAP_CAPACITY_NOTE = "Reported swap capacity changed."
 
 
 def _public_fields(record, *, text=(), integers=(), seconds=(), flags=()):
@@ -627,20 +628,6 @@ def _workload_reason(baseline, current):
     return None
 
 
-def _capacity_changed(metric, old, new, baseline, current):
-    """Whether total capacity changed between runs, for the capacity note.
-
-    Swap capacity is not a fixed property of the host: macOS adds and removes swap
-    files on demand, so the same Mac can report a larger swap total in the next run.
-    The swap row therefore judges capacity by total RAM when both runs measured it.
-    """
-    if metric == "swap":
-        old_ram, new_ram = (_measured((record or {}).get("ram")) for record in (baseline, current))
-        if old_ram and new_ram:
-            old, new = old_ram, new_ram
-    return old.get("peak_total_bytes") != new.get("peak_total_bytes")
-
-
 def host_memory_comparison(current, baseline, *, current_target=True, baseline_target=True) -> dict:
     """Baseline and current host RAM and swap, compared independently. A peak difference needs the
     same source, definition, unit, window and interval, no request cut by a stop on either side, the
@@ -680,8 +667,11 @@ def host_memory_comparison(current, baseline, *, current_target=True, baseline_t
             hosts = [(record["host"].get("label") if isinstance(record.get("host"), dict) else None)
                      for record in (baseline, current)]
             notes = [HOST_MEMORY_OVERLAP_NOTE] if _overlapped(current) else []
-            if hosts[0] != hosts[1] or _capacity_changed(metric, old, new, baseline, current):
+            capacity_changed = old.get("peak_total_bytes") != new.get("peak_total_bytes")
+            if hosts[0] != hosts[1] or (capacity_changed and metric != "swap"):
                 notes.append(HOST_MEMORY_CAPACITY_NOTE)
+            if capacity_changed and metric == "swap":
+                notes.append(HOST_SWAP_CAPACITY_NOTE)
             row["note"] = " ".join(notes) or None
         metrics[metric] = row
     return public_host_memory_comparison({"baseline": baseline, "current": current, "metrics": metrics})
