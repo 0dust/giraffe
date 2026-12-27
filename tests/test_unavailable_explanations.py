@@ -148,9 +148,10 @@ def test_missing_read_timing_does_not_imply_old_software_or_buffering():
         assert "buffer" not in gap["action"]
 
 
-def test_saved_single_read_diagnosis_is_recomputed_from_request_evidence():
+@pytest.mark.parametrize("schema", [8, 9])
+def test_saved_single_read_diagnosis_is_recomputed_from_request_evidence(schema):
     raw = issue_report(**{**PACE_BASE, "answer_reads": 1}).model_dump(mode="json")
-    raw["performance"]["performance_schema"] = 8
+    raw["performance"]["performance_schema"] = schema
     target = raw["performance"]["targets"][0]
     target["summaries"][target["default_window"]]["metrics"]["tpot"]["reason"] = "Old proxy diagnosis"
     row = summary(RunReport.model_validate(raw))["metrics"]["tpot"]
