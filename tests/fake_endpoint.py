@@ -13,6 +13,7 @@ scenario in memory on the event loop's (virtual) clock.
 from __future__ import annotations
 
 import json
+import math
 import re
 import uuid
 import threading
@@ -90,7 +91,7 @@ class _Scenario:
             yield from self._json(200, doc)
             return
         if path in {"/version", "/api/version"}:
-            yield from self._json(200, {"version": "0.30.0"})
+            yield from self._json(200, {"version": (endpoint.timings or {}).get("version", "0.30.0")})
             return
         if path in {"/api/tags", "/api/ps"}:
             yield from self._json(200, {"models": [{"model": "fake-model", "digest": "model-digest",
@@ -312,7 +313,8 @@ class _Scenario:
         prompt = "\n".join(message.get("content") or "" for message in payload["messages"])
         applies = endpoint.fault_contains is None or endpoint.fault_contains in prompt
         mode = endpoint.mode if applies else "healthy"
-        if (endpoint.timings is not None and (window := endpoint.timings.get("context"))
+        ollama = endpoint.timings is not None and endpoint.timings.get("engine") == "ollama"
+        if (endpoint.timings is not None and not ollama and (window := endpoint.timings.get("context"))
                 and len(endpoint._prompt_tokens(prompt)) > window):
             yield from self._json(400, {"error": {"code": 400, "type": "exceed_context_size_error",
                                                   "message": "the request exceeds the available context size, try increasing it"}})
@@ -382,6 +384,10 @@ class _Scenario:
             # Pace synthetic timing without waiting for implausible test data.
             if type(duration) in (int, float) and 0 < duration <= 1000:
                 yield ("wait", duration / 1000)
+            if ollama:
+                timing = {"system_fingerprint": "fp_ollama"}
+                if payload.get("stream"):
+                    timing["timings"] = {"prompt_n": usage["prompt_tokens"], "prompt_ms": int(duration)}
         yield ("wait", endpoint.first_token_delay)
         if not payload.get("stream"):
             yield from self._json(200, {
@@ -440,6 +446,8 @@ class FakeEndpoint:
         # llama.cpp-style response timings: {"preamble": template tokens shared by every
         # prompt, "ms_per_token": prompt cost, optional "build", "rate_skew", "metrics", "chars_per_token",
         # "context" (tokens; longer prompts get llama-server's context-size 400)}.
+        # "engine": "ollama" reports Ollama's fields instead, adds "overhead_ms" to each prompt,
+        # serves "version", and shortens prompts that reach "context" to about half of it.
         self.timings = timings
         self._previous_tokens: list[str] = []
         self.prompt_tokens_total = 0
@@ -496,6 +504,8 @@ class FakeEndpoint:
         longest common token prefix with the previous prompt, as one llama.cpp slot."""
         settings = self.timings
         tokens = self._prompt_tokens(prompt)
+        if settings.get("engine") == "ollama" and len(tokens) >= (window := settings.get("context", math.inf)):
+            tokens = tokens[:4] + tokens[-(window // 2 - 2):]
         with self._lock:
             reused = 0
             for left, right in zip(tokens, self._previous_tokens):
@@ -505,7 +515,7 @@ class FakeEndpoint:
             self._previous_tokens = tokens
             cached = min(reused, len(tokens) - 1)
             processed = len(tokens) - cached
-            milliseconds = processed * settings.get("ms_per_token", .05)
+            milliseconds = processed * settings.get("ms_per_token", .05) + settings.get("overhead_ms", 0)
             self.prompt_tokens_total += processed
             self.prompt_seconds_total += milliseconds / 1000
         rate = processed / (milliseconds / 1000) * settings.get("rate_skew", 1)

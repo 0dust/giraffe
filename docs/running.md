@@ -70,9 +70,12 @@ An unavailable performance value states why and what to change.
 
 Standard built-in answer fixtures, including `short.copy`, use `max_output_tokens` as their
 output allowance. For a reasoning model that exhausts its budget before answering,
-raise it with `--max-output-tokens 2048` or YAML `max_output_tokens: 2048`.
+raise it with `--max-output-tokens 2048` or YAML `max_output_tokens: 2048`. In the web UI,
+set `max_output_tokens` under **Launch** > **Edit advanced configuration** > **Advanced editor**.
 Unmatched exact-answer text cut at the token cap remains unscored because the final
-answer may be unfinished, including when reasoning has no tags. A completed mismatch
+answer may be unfinished, including when reasoning has no tags. The exception is a
+reply that [repeats text until the cap](#response-warnings) without giving the
+expected answer: it counts as wrong, since a larger cap only extends the loop. A completed mismatch
 still fails; a complete matching exact answer can still be scored at the cap.
 Supported `test_options.<check>.max_output_tokens` values override that default;
 `access` has no separate output setting and shares the initial request's resolved
@@ -283,7 +286,8 @@ automatically. Otherwise, choose or enter a model. With a starting GPU memory
 limit, **Connect** lists models and defers inference until the run. Without a
 limit, an explicitly entered model skips discovery. The connection test can
 then send one short completion with a 32-token cap and a 15-second total timeout
-to check for a usable response. **Connect** creates no run report. Editing the
+to check for a usable response. A model that is still reasoning when it reaches
+the cap counts as connected. **Connect** creates no run report. Editing the
 endpoint, model or authentication clears the result. A manually specified model
 can be used without a successful connection test.
 
@@ -378,8 +382,13 @@ and answer checking off.
   CRLF counts as one break. Giraffe also counts standalone CR and LF, vertical
   tab, form feed, next line (NEL), line separator and paragraph separator.
 
-These patterns can be intentional. The warnings leave scores, request status
-and stop reasons unchanged. Throughput still uses reported token counts,
+These patterns can be intentional. The warnings leave request status and stop
+reasons unchanged. `excessive_whitespace` never affects scores. `repeated_tail`
+affects them only when the reply also reached the output cap (`finish_reason: length`):
+an `exact` or `contains` answer then counts as wrong if it neither includes the
+expected text nor is the start of it. Other scorers follow their usual rules.
+For replies that repeat text until the cap, check the chat template, stop
+sequences and sampling settings rather than raising the cap. Throughput still uses reported token counts,
 including tokens spent on repeated text or blank lines.
 
 ## Run a saved run again
@@ -494,7 +503,10 @@ use `giraffe baseline save runs/before baselines/local.json`.
 Saving is explicit. Later runs do not replace the baseline; replacement requires
 `baseline save ... --replace`. A baseline may contain failures. Absolute checks
 evaluate the current run while comparison reports changes against the reference.
-Incompatible workloads leave metric comparison inconclusive. See
+If an older Giraffe version left [repeated-text replies](#response-warnings)
+unscored that the current version counts as wrong, the affected correctness
+comparison is inconclusive and names the run to rerun. Timing still compares, except
+for multi-user tests. Incompatible workloads leave metric comparison inconclusive. See
 [deployment and comparison evidence](workloads.md#deployment-metadata).
 
 For runs containing only access, serving, correctness, JSON, first-output and

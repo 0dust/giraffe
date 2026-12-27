@@ -33,7 +33,7 @@ from .caps import (MAX_FAILURE_SUMMARY_TITLE_CHARS,
                    MAX_FAILURE_SUMMARY_CHARS, MAX_SANITIZE_STRING_CHARS)
 from .deployment import REDACTED, deployment_diff, placement_comparison, safe_config, sanitize
 from .display_format import number as _format_number
-from .fixtures import custom_fixture_checks_active
+from .fixtures import _MIN_REPEATED_CHARS, _response_warnings, custom_fixture_checks_active, final_answer
 from .load_observations import WINDOW_TOLERANCE_MS, arrival_clocks_consistent
 from .resources import host_memory_comparison, public_host_memory_comparison
 from .report_inputs import input_ref as _input_ref
@@ -2790,7 +2790,8 @@ PREFILL_RATE_EXCLUSION_LABELS = {
     "prefill_evidence_unavailable": "Prefill evidence unavailable",
     "prefill_evidence_invalid": "Saved prefill evidence is inconsistent",
     "prefill_definition_differs": "Prefill measurement version differs or is unavailable",
-    "prefill_build_differs": "llama.cpp builds differ",
+    "prefill_engine_version_unavailable": "Ollama version not reported or changed during the run",
+    "prefill_build_differs": "Engine builds differ",
     "request_work_differs": "Prompt work or request settings differ",
     "endpoint_traffic_unavailable": "Endpoint traffic evidence unavailable",
     "endpoint_traffic_differs": "Endpoint traffic or routing differs",
@@ -2961,6 +2962,32 @@ def _prefill_saved_positions(run, target, settings):
     return positions, None
 
 
+def ollama_version(run, target) -> str | None:
+    """Return the one version Ollama itself reported, if discovery read it at both the start and end of the run."""
+    try:
+        observation = run.observations["targets"][target]
+        history = observation["deployment_history"]
+        reported = [snapshot["fields"].get("runtime.version", {}).get("reported")
+                    for snapshot in (observation["deployment"], *history)]
+        # A read during the run can time out under load. Without the last one, a version change could go unseen.
+        if not history or reported[0] is None or reported[-1] is None:
+            return None
+        # A configured collector can replace the version Ollama reported with a stale one.
+        (provenance, version), = {(fact["provenance"], fact["value"]) for fact in reported if fact is not None}
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return None
+    return version if provenance == "runtime-reported" and isinstance(version, str) and version else None
+
+
+def _prefill_engine_build(run, target, record):
+    """Identify the source and build behind a rate, or None when the Ollama version is not established."""
+    source = record.prefill.source
+    if source == "llamacpp.timings":
+        return source, record.prefill_build_sha256
+    version = ollama_version(run, target)
+    return None if version is None else (source, version)
+
+
 def _compare_prefill_rates(report, baseline, target, config, old_config, traffic, *, settings_differ):
     """Describe cold rates only when each planned position has comparable saved evidence."""
     from .prefill import COLD, DEFINITION_ID, condition_summary_matches, prefill_rate
@@ -2982,7 +3009,10 @@ def _compare_prefill_rates(report, baseline, target, config, old_config, traffic
         rate, old_rate = prefill_rate(record), prefill_rate(previous)
         if rate is None or old_rate is None:
             return "prefill_evidence_unavailable", None
-        if record.prefill_build_sha256 != previous.prefill_build_sha256:
+        build, old_build = _prefill_engine_build(report, target, record), _prefill_engine_build(baseline, target, previous)
+        if build is None or old_build is None:
+            return "prefill_engine_version_unavailable", None
+        if build != old_build:
             return "prefill_build_differs", None
         if (_prefill_traffic_key(record) != _prefill_traffic_key(previous)
                 or record.requested_max_tokens != latest.max_tokens
@@ -3024,7 +3054,7 @@ def _compare_prefill_rates(report, baseline, target, config, old_config, traffic
                     matched.append(rates)
             if len(matched) == planned:
                 after, before = (median(side) for side in zip(*matched))
-                one_build = len({record.prefill_build_sha256 for record in current_positions.values()}) == 1
+                one_build = len({_prefill_engine_build(report, target, record) for record in current_positions.values()}) == 1
                 summaries_agree = all(
                     summary.get("state") == states.PREFILL_MEASURED and summary.get("n") == planned
                     and condition_summary_matches(summary, positions.values(), condition=COLD, length=length, planned=planned)
@@ -3083,6 +3113,25 @@ def _cancellation_grading(check: CheckResult | None) -> int | None:
     return None
 
 
+def _unscored_by_older_rules(run: RunReport) -> dict[str, RequestRecord]:
+    """Answers, by request id, that an older scoring version left unscored and the current rules may count as wrong."""
+    if run.manifest.get("answer_scoring_version", 1) == states.ANSWER_SCORING_VERSION:
+        return {}
+
+    # Configurations gained this key after replies gained the warning, so with it a missing warning means no loop.
+    warned = "prefill" in run.manifest.get("config", {})
+
+    def may_repeat(record: RequestRecord) -> bool:
+        if warned or "repeated_tail" in record.response_warnings:
+            return "repeated_tail" in record.response_warnings
+        if not record.output:
+            return record.output_chars >= _MIN_REPEATED_CHARS
+        return "repeated_tail" in _response_warnings(final_answer(record.output)[0])
+
+    return {r.id: r for r in run.requests if r.valid and r.finish_reason == "length" and r.score is None
+            and r.evaluation and r.evaluation.scorer in {"exact", "contains"} and may_repeat(r)}
+
+
 def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
     """Return a new report with explicit baseline evidence; never mutate or promote a baseline."""
     from .gateway_policy import VERSION as POLICY_VERSION
@@ -3106,6 +3155,9 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         isinstance(checks := cfg.get("checks"), list) and "cancellation" in checks
         for cfg in (config, old_config)
     )
+    older_unscored = {}
+    if report.manifest.get("answer_scoring_version", 1) != baseline.manifest.get("answer_scoring_version", 1):
+        older_unscored = {"current": _unscored_by_older_rules(report), "baseline": _unscored_by_older_rules(baseline)}
     old_targets = {t["name"]: t for t in old_config.get("targets", [])}
     targets = config.get("targets", [])
     comparison: dict[str, Any] = {
@@ -3293,7 +3345,10 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 "evidence_ids": [request_id for user in current_users for request_id in user["request_ids"]]})
         slot_changes = _scheduled_user_slot_changes(report, baseline, name)
         user_details = []
-        user_rows, user_reasons = _compare_user_delivery(
+        older_scoring_sides = {check: side for side, records in older_unscored.items()
+                               for record in records.values() if record.target == name for check in record.check_ids}
+        # A wrong multi-user answer is also a request error, so its delivery rows depend on scoring too.
+        user_rows, user_reasons = ([], []) if "multi_user" in older_scoring_sides else _compare_user_delivery(
             report, baseline, name, target_reasons, threshold, slot_changes, details=user_details)
         rows.extend(user_rows)
         qualified_user_probes = {row["scenario"] for row in user_rows if row.get("timing_exposure_qualified")}
@@ -3343,7 +3398,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             for check, scenario in sorted(group_keys):
                 if check == "gateway_policy":
                     continue
-                if check in non_verdict_checks or (check == "cancellation" and cancellation_reason):
+                if (check in non_verdict_checks or (check == "cancellation" and cancellation_reason)
+                        or (check == "multi_user" and check in older_scoring_sides)):
                     continue
                 current_records = current_groups.get((check, scenario), [])
                 old_records = old_groups.get((check, scenario), [])
@@ -3580,6 +3636,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                                 warn("missing_timing", "Per-response timing evidence is incomplete; missing clocks remain unknown.")
                         if report.manifest.get("timing_measurement_version", 1) != baseline.manifest.get("timing_measurement_version", 1):
                             warn("timing_version", "Client timing measurement boundaries differ; rerun the baseline.")
+                    if metric == "correctness_rate" and check in older_scoring_sides and any(
+                            record.id in older_unscored[side]
+                            for side, cohort in (("current", current_records), ("baseline", old_records))
+                            for record in cohort):
+                        warn("answer_scoring_version",
+                             f"Answer scoring rules differ; rerun the {older_scoring_sides[check]} run.")
                     if split:
                         row["cache_unknown_samples"] = {"current": current_split.unknown, "baseline": old_split.unknown}
                         current_ambiguous, old_ambiguous = (cohort.ambiguous_ids[metric]
@@ -3650,6 +3712,15 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
             **{check: {"correctness_rate"} for check in
                ("correctness", "json", "context", "tools", "consistency")},
         }
+        # Load is judged by its acceptance points, not by its correctness row.
+        scoring_checks = sorted(check for check in older_scoring_sides
+                                if check != "load" and check not in non_verdict_checks
+                                and "correctness_rate" in verdict_metrics.get(check, {"correctness_rate"}))
+        if scoring_checks:
+            side = older_scoring_sides[scoring_checks[0]]
+            _comparison_reason(target_reasons, target_details,
+                               f"Answer scoring rules differ for {', '.join(scoring_checks)}; rerun the {side} run.",
+                               "answer_scoring_differs", side=side)
         request_paths = ((set(CHECK_NAMES) - non_request_checks)
                          | {check for check, _ in group_keys})
         selected_checks = {check.id for check in report.checks

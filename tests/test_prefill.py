@@ -10,9 +10,9 @@ from giraffe.cli import load_report, main
 from giraffe.conditions import condition_for
 from giraffe.deployment import now, probe_context_windows
 from giraffe.evidence import EvidenceWriter
-from giraffe.models import PrefillBuildEvidence, RequestRecord, RunConfig
+from giraffe.models import PrefillBuildEvidence, RequestRecord, RunConfig, RunReport
 from giraffe.planning import request_plan
-from giraffe.prefill import DEFINITION_ID, prefill_rate
+from giraffe.prefill import DEFINITION_ID, prefill_rate, validated_condition_summary
 from giraffe.reporting import write_report
 from giraffe.runner import record_sink, run_suite
 from giraffe.summary_model import build_run_summary
@@ -24,6 +24,7 @@ from tests.virtual_clock import run_virtual
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 LLAMACPP = {"preamble": 30, "metrics": True}
+OLLAMA = {"engine": "ollama", "preamble": 30, "overhead_ms": 4.3}
 TIMING_FIELDS = {"source", "scope", "duration_ms", "processed_tokens", "cached_tokens"}
 
 
@@ -288,6 +289,93 @@ def test_partial_cache_counts_preserve_only_coherent_first_answers(monkeypatch, 
     for record in report.requests:
         if record.scenario == "prefill_cold_1024":
             assert record.first_output_ms == pytest.approx(50.5)
+
+
+def test_ollama_rates_exclude_cached_tokens_and_disclose_rounding(monkeypatch):
+    report, llamacpp = runs(monkeypatch, plan(timings=OLLAMA, stream=True), plan(timings={**LLAMACPP, "overhead_ms": 4.3}))
+    assert check(report, "prefill").status == "pass"
+    for length, entry in lengths(report).items():
+        cold, hit = entry["conditions"]["cold"], entry["conditions"]["cache_hit"]
+        assert (cold["n"], hit["n"], cold["source"], hit["source"]) == (3, 1, "ollama.timings", "ollama.timings")
+        assert cold["input_tokens_median"] == hit["input_tokens_median"] == length + 30
+        assert 0 < cold["cached_tokens_median"] < length * .1
+        assert (hit["processed_tokens_median"], hit["prompt_ms_median"]) == (1, 4)
+        assert cold["median_tokens_per_second"] == pytest.approx(
+            cold["processed_tokens_median"] * 1000 / cold["prompt_ms_median"], rel=.01)
+        assert hit["median_tokens_per_second"] == 250
+        assert hit["notes"] == ["Ollama reports whole milliseconds, so this rate may be overstated by up to about 25%."]
+        assert bool(cold["notes"]) is (cold["prompt_ms_median"] < 100)
+    assert {bool(entry["conditions"]["cold"]["notes"]) for entry in lengths(report).values()} == {True, False}
+    assert all(not row["notes"] for entry in lengths(llamacpp).values() for row in entry["conditions"].values())
+
+
+def test_ollama_zero_millisecond_repeat_keeps_the_cold_rate_and_first_answers(monkeypatch):
+    report, = runs(monkeypatch, plan(timings={**OLLAMA, "overhead_ms": 0}, settings={"input_tokens": [1024]}, stream=True))
+    cold, hit = (lengths(report)[1024]["conditions"][condition] for condition in ("cold", "cache_hit"))
+    assert (cold["n"], cold["first_output_n"], check(report, "prefill").status) == (3, 3, "pass")
+    assert (hit["n"], hit["excluded"], hit["first_output_n"]) == (0, {"no_engine_timing": 1}, 1)
+
+
+def ollama_replay(monkeypatch, *, timings=None, usage_total=None, cached=None, stream=True):
+    """Answer two unique prompts and one exact repeat of 1,024 prepared tokens with fixed Ollama fields."""
+    usage = {"completion_tokens": 1}
+    if usage_total is not None:
+        usage["prompt_tokens"] = usage_total
+    if cached is not None:
+        usage["prompt_tokens_details"] = {"cached_tokens": cached}
+    metadata = {"system_fingerprint": "fp_ollama", "usage": usage, **({"timings": timings} if timings else {})}
+
+    async def replay():
+        with SimEndpoint(first_token_delay=.05, completion_metadata=metadata) as endpoint:
+            return await run_suite(config(endpoint, checks=["prefill"], stream=stream,
+                                          prefill={"input_tokens": [1024], "cold_repeats": 2}))
+
+    return run_virtual(monkeypatch, replay())
+
+
+@pytest.mark.parametrize(("total", "usage_total", "cached", "excluded", "answers", "verified"), [
+    (1000, 1000, 100, {}, 2, 2),
+    (922, 922, 0, {}, 2, 2),  # 90% of the prepared 1,024 tokens is a counting difference, not a shortened prompt.
+    (1000, 1000, None, {"inconsistent_timing": 2}, 2, 0),
+    (512, None, 0, {"inconsistent_timing": 2}, 2, 0),
+    (1100, 1000, 0, {"inconsistent_timing": 2}, 0, 0),
+    (1000, 1000, 1100, {"inconsistent_timing": 2}, 0, 0),
+])
+def test_ollama_counts_must_agree_with_usage(monkeypatch, total, usage_total, cached, excluded, answers, verified):
+    report = ollama_replay(monkeypatch, timings={"prompt_n": total, "prompt_ms": 40}, usage_total=usage_total, cached=cached)
+    cold = lengths(report)[1024]["conditions"]["cold"]
+    assert cold["excluded"] == excluded
+    assert cold["median_tokens_per_second"] == (None if excluded else pytest.approx((total - cached) * 25))
+    assert (cold["first_output_n"], cold["first_output_verified_n"]) == (answers, verified)
+
+
+@pytest.mark.parametrize(("condition", "total", "cached", "stream", "reason", "answers"), [
+    ("cache_hit", 512, 511, True, "context_truncated", 0),
+    ("cache_hit", 1024, 1023, True, "no_engine_timing", 1),
+    ("cold", 512, 0, False, "context_truncated", 0),
+    ("cold", 512, None, False, "context_truncated", 0),
+    ("cold", 1024, 0, False, "no_engine_timing", 2),
+])
+def test_ollama_shortening_is_found_without_a_prompt_duration(monkeypatch, condition, total, cached, stream, reason, answers):
+    report = ollama_replay(monkeypatch, timings={"prompt_n": total, "prompt_ms": 0} if stream else None,
+                           usage_total=total, cached=cached, stream=stream)
+    row = lengths(report)[1024]["conditions"][condition]
+    planned = 2 if condition == "cold" else 1
+    assert (row["n"], row["excluded"], row["first_output_n"]) == (0, {reason: planned}, answers)
+    restored = RunReport.model_validate_json(report.model_dump_json())
+    validated = validated_condition_summary(row, restored.requests, condition=condition, length=1024, planned=planned)
+    assert validated.rate_matches and validated.first_output_matches
+
+
+def test_ollama_rounding_note_bounds_the_median_of_the_sample_rates(monkeypatch):
+    report = ollama_replay(monkeypatch, timings={"prompt_n": 1000, "prompt_ms": 40}, usage_total=1000, cached=0)
+    first, second = (record for record in report.requests if record.scenario == "prefill_cold_1024")
+    first.prefill = first.prefill.model_copy(update={"duration_ms": 4.0})
+    cold = validated_condition_summary({"request_ids": [first.id, second.id]}, [first, second],
+                                       condition="cold", length=1024, planned=2).expected
+    # Rates of 250,000 and 25,000 tok/s could truly be as low as 200,000 and 24,390.
+    assert cold["median_tokens_per_second"] == 137_500
+    assert cold["notes"] == ["Ollama reports whole milliseconds, so this rate may be overstated by up to about 23%."]
 
 
 @pytest.mark.parametrize("build", [

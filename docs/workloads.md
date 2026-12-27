@@ -15,11 +15,13 @@ Semantic scoring uses the final answer after stripping closed inline `think`,
 `thinking`, or `reasoning` blocks anywhere in the output (case-insensitive), including outputs that start
 inside reasoning opened by the chat template and end at a closing tag. Request evidence records
 `reasoning_stripped`; raw outputs follow retention settings. Reasoning without a
-final answer is unscored. With `finish_reason: length`, exact output is unscored only if it is a strict
-normalized prefix of the expected answer; already-wrong answers fail. Incomplete
-JSON is unscored, but a complete wrong value or schema violation fails. All
-`contains` outputs with `finish_reason: length` are unscored, even when the expected
-text is present. AI judges skip all truncated and reasoning-only outputs.
+final answer is unscored. With `finish_reason: length`, an exact answer that matches
+still passes. Other `exact` outputs and all `contains` outputs are unscored, even when the
+expected text is present, because the final answer may be unfinished. The exception is
+an `exact` or `contains` output that ends in [repeated text](running.md#response-warnings):
+it fails when it neither includes the expected text nor is the start of it.
+Incomplete JSON is unscored, but a complete wrong value or schema violation fails.
+AI judges skip all truncated and reasoning-only outputs.
 These missing scores leave coverage inconclusive rather than count as wrong answers.
 
 Contains scoring normalizes whitespace and requires alphanumeric boundaries at
@@ -370,6 +372,86 @@ several answers. The report keeps the expected letter with the question
 and shows the detected letter when response retention permits it. The
 summary may still show that letter if storage limits remove the response body.
 
+### Tool messages in saved questions
+
+A saved question can hold the tools offered to the model (case `tools`), assistant
+messages that made tool calls (their `content` may be absent, `null` or empty) and
+`tool` messages carrying each call's result. They are stored and sent exactly like
+an OpenAI chat request; Giraffe does not run tools. `tool_choice` and
+`parallel_tool_calls` stay ordinary case `options`; `tools` is accepted only as the
+case field.
+
+```json
+{
+  "fixture_id": "refund",
+  "scorer": "contains",
+  "expected": "refunded",
+  "tools": [{"type": "function", "function": {"name": "get_order",
+             "parameters": {"type": "object", "properties": {"order_id": {"type": "string"}}}}}],
+  "messages": [
+    {"role": "user", "content": "Where is my refund for order A1?"},
+    {"role": "assistant", "content": null, "tool_calls": [{"id": "call_1", "type": "function",
+      "function": {"name": "get_order", "arguments": "{\"order_id\": \"A1\"}"}}]},
+    {"role": "tool", "tool_call_id": "call_1", "content": "{\"status\": \"refunded\"}"},
+    {"role": "user", "content": "Summarise it for me."}
+  ]
+}
+```
+
+Invalid stacks are refused before any request is sent, naming the message index:
+a tool result must answer a call from the assistant message directly before it
+(only tool results in between), every call needs exactly one result, call IDs are
+unique within an assistant message (a later turn may reuse an answered ID), and
+arguments must be JSON text or empty. One message can hold up to 128 calls.
+
+Messages captured from an API load with these changes:
+
+- Fields without meaning are dropped: `refusal`, `audio`, `function_call`, `annotations`,
+  `reasoning` and `reasoning_content` when null or `[]`, a null `name`, an empty `tool_calls`, the `index` of
+  a tool call, and a null `description`, `strict` or `parameters` of an offered tool.
+- Anything that can change the prompt is kept and sent: a message `name`, the
+  `developer` role, and empty tool-call `arguments`.
+- Content written as one text part (`[{"type": "text", "text": "..."}]`) becomes that
+  text. Several parts are refused, because servers join them differently. Combine them
+  into one text. Images and other parts are refused.
+
+Tool-check fixtures accept only plain system, user and assistant text. The credential check covers request
+settings and headers only, not tool definitions, tool-call arguments or messages.
+
+Scoring applies to the final answer. A reply that makes tool calls, with or without
+text beside them, shows "Answered with a tool call" with the calls. An answer check
+counts it as not correct, and it is never sent to AI judges. Forbidden text beside the
+calls still fails **Must not contain**. When that is the only check and nothing is
+found, the reply stays unscored, because the calls' arguments were not checked.
+
+First answer is the first text or tool-call output, so first-answer limits apply to
+these replies too. Three limits remain:
+
+- A pace or pause limit cannot be judged on a reply that only makes tool calls. The
+  result stays inconclusive.
+- Overlap is measured from the first output to the end of the response, as for text. A
+  reply that arrives whole in one network read, its end included, has no time span to
+  compare. It cannot show that responses overlapped, so results at concurrency 2 or more
+  stay inconclusive.
+- Non-streamed replies have no such time span either.
+
+When the server answers with an HTTP error, the request shows "Server rejected the
+request" and the status. What the server said is shown apart, as "Server message" (for
+example llama.cpp without `--jinja`: `tools param requires --jinja flag`). It can repeat
+your prompt, so it stays out of check summaries, JUnit and CI output. A rejection counts
+as an error, not a wrong answer, and is left out of the pass rate; the error count is
+shown with the results. Authentication, rate-limit and unavailable
+responses (401, 403, 408, 429, 502, 503, 504) keep their usual labels.
+
+Show a question's stack (index, role, size in characters including tool-call JSON,
+opening words, which call a tool result answers, and the offered tools' size):
+
+```sh
+giraffe questions show --config giraffe.yaml --request-pack questions.json --case refund
+```
+
+Add `--output-format json` for the same details as JSON.
+
 ### Replay saved prompts against vLLM
 
 Edit the endpoint and model in `examples/vllm.yaml` first, then save your prompts
@@ -613,6 +695,8 @@ Giraffe uses the first source available for a response and records it as
    automatically. Each entry is one generated token, so the count at a read is
    the number of answer logprob entries received up to it. Setting `logprobs`
    explicitly in `request_options` disables the automatic request.
+   If the endpoint refuses the first probe with HTTP 400 or 422, Giraffe
+   probes again with fewer options to find which ones it accepts.
 
 Some servers, including Ollama, count the end-of-sequence token in
 `completion_tokens` without streaming it. When a response finished with `stop`
@@ -680,13 +764,25 @@ diagnostics do not change run acceptance or baseline verdicts.
 ## Prompt processing speed
 
 Select `prefill` to measure the median prompt processing rate at each prompt
-length. Giraffe evaluates the build fingerprint, timing and counts reported by
-each response. The `system_fingerprint` must consistently report a llama.cpp
+length on llama.cpp and Ollama. Giraffe evaluates the fingerprint, timing and
+counts reported by each response.
+
+For llama.cpp, the `system_fingerprint` must consistently report a
 build in the form `b<build>-<revision>`, with a positive decimal build number
 and a lowercase hexadecimal Git revision. Compatible future builds can supply
 rates without a Giraffe update. The fingerprint is self-reported.
 See the [llama.cpp response format](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-task.cpp)
 and [timing fields](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/server-common.cpp).
+
+For Ollama, the `system_fingerprint` is `fp_ollama`. Rates need Ollama 0.35.0 or
+later and streamed responses with usage, because Ollama sends `timings` only there. Its
+`timings.prompt_n` counts the whole prompt, so Giraffe subtracts
+`usage.prompt_tokens_details.cached_tokens`. Ollama reports whole milliseconds,
+so a condition notes when its rate could be overstated by more than 1%.
+Ollama can silently shorten a prompt that does not fit its context window. When
+usage counts under 75% of the prepared tokens, Giraffe reports the input as
+shortened and withholds the rate and first-answer sample, even without timings.
+A response without token usage gives no rate, and shortening is not detected.
 
 Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
 adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
@@ -716,11 +812,15 @@ also exclude the first-answer sample from the affected Prefill condition.
 The report shows the eligible sample count and median rate for each length
 and condition. Requests with missing, invalid or inconsistent rate evidence
 are excluded. A condition's rate is unavailable if no samples qualify or
-otherwise eligible samples report different builds.
+otherwise eligible samples come from different engines or builds.
 
 A baseline comparison shows descriptive differences for cold rates at matching
 workload positions on the same reported build with comparable token counts,
-request settings, routing and traffic. Compare saved runs with
+request settings, routing and traffic. Ollama responses carry no version, so
+both runs need `deployment: {discovery: ollama}` and Ollama itself must report the
+same, unchanged version. A configured or collector-supplied version does not
+qualify. Discovery must read the version at both the start and end of the run,
+and measured Ollama rows then show it. Compare saved runs with
 `giraffe compare runs/after --baseline runs/before` to see the rates, matched
 sample counts, and reasons for unavailable comparisons. Rerun older Prefill
 baselines with the v4 measurement definition before comparing rates.

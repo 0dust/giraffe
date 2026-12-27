@@ -4,8 +4,9 @@ import pytest
 
 from giraffe import reporting
 from giraffe.reporting import compare_baseline, comparison_target_for_display
-from tests.fake_endpoint import FakeEndpoint
-from tests.test_prefill import LLAMACPP, check, lengths, plan, runs
+from tests.fake_endpoint import FakeEndpoint, _Scenario
+from tests.sim_endpoint import HOST, PORTS
+from tests.test_prefill import LLAMACPP, OLLAMA, check, lengths, plan, runs
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -257,6 +258,93 @@ def test_valid_measurements_from_distinct_builds_cannot_be_compared(monkeypatch)
     for row in rates(compare_baseline(saved(current), saved(old))).values():
         assert row["tokens_per_second"] is None
         assert row["exclusions"] == {"prefill_build_differs": 3}
+
+
+def ollama_plan(version="0.40.17", target=None):
+    return plan(timings={**OLLAMA, "version": version}, settings={"input_tokens": [1024]}, stream=True,
+                target={"deployment": {"discovery": "ollama"}} if target is None else target)
+
+
+CONFIGURED_ONLY = {"deployment": {"runtime": {"engine": "ollama", "version": "0.40.17"}}}
+COLLECTOR_ONLY = {"deployment": {"collector_url": f"http://{HOST}:{PORTS[0]}/configuration"}}
+STALE_COLLECTOR = {"deployment": {"discovery": "ollama", **COLLECTOR_ONLY["deployment"]}}
+
+
+@pytest.mark.parametrize(("before", "after", "reason"), [
+    (ollama_plan(), ollama_plan(), None),
+    (ollama_plan(), ollama_plan("0.40.26"), "prefill_build_differs"),
+    (ollama_plan(target={}), ollama_plan(target={}), "prefill_engine_version_unavailable"),
+    (ollama_plan(target=CONFIGURED_ONLY), ollama_plan(target=CONFIGURED_ONLY), "prefill_engine_version_unavailable"),
+    (ollama_plan(""), ollama_plan(""), "prefill_engine_version_unavailable"),
+    (ollama_plan(target=COLLECTOR_ONLY), ollama_plan(target=COLLECTOR_ONLY), "prefill_engine_version_unavailable"),
+    (ollama_plan(target=STALE_COLLECTOR), ollama_plan("0.40.26", target=STALE_COLLECTOR), "prefill_engine_version_unavailable"),
+    (plan(settings={"input_tokens": [1024]}, stream=True), ollama_plan(target={}), "prefill_engine_version_unavailable"),
+    (plan(settings={"input_tokens": [1024]}, stream=True), ollama_plan(), "prefill_build_differs"),
+], ids=["same", "different", "unreported", "configured", "empty", "collector-only", "stale-collector",
+        "llamacpp-unreported", "llamacpp-reported"])
+def test_ollama_rates_compare_only_on_one_reported_version(monkeypatch, before, after, reason):
+    original = _Scenario.get
+
+    def with_collector(self, path):
+        if path == "/configuration":
+            yield from self._json(200, {"runtime": {"version": "0.40.17"}})
+        else:
+            yield from original(self, path)
+
+    monkeypatch.setattr(_Scenario, "get", with_collector)
+    set_prefill_nonces(monkeypatch, 6)
+    old, current = runs(monkeypatch, before, after)
+    assert all(lengths(report)[1024]["conditions"]["cold"]["n"] == 3 for report in (old, current))
+    row = rates(compare_baseline(saved(current), saved(old)))[1024]
+    assert row["exclusions"] == ({reason: 3} if reason else {})
+    assert (row["tokens_per_second"] is None) is (reason is not None)
+
+
+def fail_show_after_traffic(monkeypatch):
+    """Fail the end-of-run /api/show, which discovery needs before it keeps the version."""
+    original = _Scenario.post_other
+
+    def post_other(self, path):
+        if path == "/api/show" and self.endpoint.requests:
+            yield from self._json(503, {"error": "unavailable"})
+        else:
+            yield from original(self, path)
+
+    monkeypatch.setattr(_Scenario, "post_other", post_other)
+
+
+@pytest.mark.parametrize("final_version", ["0.40.17", "0.40.26"])
+@pytest.mark.parametrize("show_fails", [False, True])
+def test_ollama_version_must_be_read_unchanged_at_the_end_of_the_run(monkeypatch, final_version, show_fails):
+    original = _Scenario.get
+
+    def upgraded_after_traffic(self, path):
+        if path == "/api/version" and self.endpoint.requests:
+            yield from self._json(200, {"version": final_version})
+        else:
+            yield from original(self, path)
+
+    set_prefill_nonces(monkeypatch, 6)
+    old, = runs(monkeypatch, ollama_plan())
+    monkeypatch.setattr(_Scenario, "get", upgraded_after_traffic)
+    if show_fails:
+        fail_show_after_traffic(monkeypatch)
+    current, = runs(monkeypatch, ollama_plan())
+    row = rates(compare_baseline(saved(current), saved(old)))[1024]
+    withheld = show_fails or final_version != "0.40.17"
+    assert row["exclusions"] == ({"prefill_engine_version_unavailable": 3} if withheld else {})
+    assert (row["tokens_per_second"] is None) is withheld
+
+
+@pytest.mark.parametrize(("middle", "matched"), [
+    ({}, 3), ({"runtime.version": {"reported": {"value": "0.40.26", "provenance": "runtime-reported"}}}, 0),
+], ids=["failed", "different"])
+def test_ollama_version_read_during_the_run_may_fail_but_not_differ(monkeypatch, middle, matched):
+    set_prefill_nonces(monkeypatch, 6)
+    old, current = runs(monkeypatch, ollama_plan(), ollama_plan())
+    observation, = current.observations["targets"].values()
+    observation["deployment_history"].insert(0, {"fields": middle})
+    assert rates(compare_baseline(saved(current), saved(old)))[1024]["matched"] == matched
 
 
 def test_identical_per_position_builds_do_not_make_a_mixed_build_cohort_comparable(monkeypatch):

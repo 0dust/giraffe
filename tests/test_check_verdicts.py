@@ -4,7 +4,7 @@ from itertools import permutations, product
 import pytest
 
 from giraffe import fixtures
-from giraffe.check_verdicts import (answer_attribution, answer_remedy, answer_verdict, cancellation_pass,
+from giraffe.check_verdicts import (answer_attribution, answer_remedy, answer_verdict, cancellation_pass, capped_sentence,
                                     concurrency_caveat, mechanism_remedy, mechanism_sentence, miss_kind, misses, misses_text,
                                     load_pass, recovery_pass, serving_pass, timing_pass, delivery_phrase, engine_subject,
                                     overlap_evidence, parallel_remedy, remedy_engine, server_engine)
@@ -34,12 +34,12 @@ def test_miss_kinds_name_refusal_early_stop_cap_and_wrong_answer():
     assert miss_kind(record("e", "f", LIST + "blue red")) == "kept going past the expected answer"
 
 
-def scored_context_recall(output, expected="CC17C4"):
+def scored_context_recall(output, expected="CC17C4", **fields):
     spec = RequestSpec(fixture_id="context.long.beginning.v2", scenario="context", check_ids=["context"],
                        messages=[{"role": "user", "content": f"The box label is {expected}. Reply with the box label only."}],
                        scorer="exact", expected=expected)
     return score_response(spec, record("a", spec.fixture_id, output, scenario=spec.scenario,
-                                       check_ids=spec.check_ids, expected=spec.expected))
+                                       check_ids=spec.check_ids, expected=spec.expected, **fields))
 
 
 @pytest.mark.parametrize(("output", "kind"), [
@@ -85,6 +85,15 @@ def test_context_recall_miss_kind(output, kind):
     miss = scored_context_recall(output)
     assert miss.score is False
     assert miss_kind(miss) == kind
+
+
+def test_looping_recall_reply_is_repeated_text_not_a_wrong_value():
+    loop = "The box label is 874B6E. " * 20
+    capped = scored_context_recall(loop, finish_reason="length")
+    assert (capped.score, capped.score_code, capped.recall_diagnostic) == (False, "repeated_text", None)
+    assert miss_kind(capped) == "repeated text until the output cap"
+    # The same text that finished normally keeps its recall diagnosis.
+    assert scored_context_recall(loop).recall_diagnostic == "wrong_value"
 
 
 def test_context_recall_accepts_plain_exact_label():
@@ -272,6 +281,33 @@ def test_unscored_answers_are_named_so_counts_add_up():
     spent = record("s", "x", "", score=None, finish_reason="length")
     text = misses_text(misses([record("a", "x", "Mip"), record("b", "x", LIST.strip(), score=True), spent]))
     assert text == "x wrong in 1 of 2 (1 more not scored)"
+
+
+def test_repeated_text_is_named_from_its_code_and_gets_its_own_step():
+    looped = record("a", "x", "", finish_reason="length", score_code="repeated_text")
+    assert miss_kind(looped) == "repeated text until the output cap"
+    rows = misses([looped, record("b", "x", "Mip")])
+    assert misses_text(rows) == "x wrong in 2 of 2 (repeated text until the output cap ×1, wrong answer ×1)"
+    step = answer_remedy("recovery", "model", misses([looped]), [row("x", 1, 1, 1, 1)])
+    assert step.startswith("check the chat template, stop sequences and sampling settings") and "output cap" not in step
+
+
+def test_count_sentence_avoids_every_word_that_picks_a_remedy():
+    import inspect
+    import re
+
+    from giraffe import runner
+
+    groups = re.findall(r"any\(word in text for word in \(([^)]*)\)", inspect.getsource(runner._verdict_summary))
+    words = {word for group in groups for word in re.findall(r'"([^"]+)"', group)} | {"score", "sample", "scheduling delay"}
+    assert {"overlap", "stream", "run budget"} <= words
+    cut, looped = (record(code, "x", "", score=None, finish_reason="length", score_code=code)
+                   for code in ("truncated", "repeated_text"))
+    for records in ([cut], [looped], [cut, looped], [cut, cut, looped]):
+        text = capped_sentence(records).lower()
+        assert text and not [word for word in words if word in text]
+    assert capped_sentence([cut]) == " 1 of 1 reply was cut off at the output cap, so it counts as neither right nor wrong."
+    assert capped_sentence([record("w", "x", "Mip")]) == ""
 
 
 def row(fixture, control_failed, control_scored, condition_failed, condition_scored):
