@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from datetime import datetime
 
 from . import reason_codes as rc, states
 from .deployment import SERVER_ID_HEADERS, _same_ollama_model, sanitize, unknown_placement
@@ -22,13 +21,6 @@ def _normalized(digest) -> str:
 
 def _same_digest(declared: str, loaded: str) -> bool:
     return declared == loaded or (re.fullmatch(r"[0-9a-f]{12,}", declared) is not None and loaded.startswith(declared))
-
-
-def _collected_after(fact: dict, record: dict) -> bool:
-    try:
-        return datetime.fromisoformat(fact["collected_at"]) > datetime.fromisoformat(record["collected_at"])
-    except (KeyError, TypeError, ValueError):
-        return False
 
 
 def _server_ids(named: dict) -> set:
@@ -63,8 +55,8 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
     """The verdict on ``deployment.expected_placement``, from the target's one placement reading.
 
     ``read`` holds the model and server names behind that reading, as ``RequestRecord._named`` does for a reply.
-    ``runtime_facts`` are the versions and loaded digests the runtime reported, oldest first; see
-    ``deployment.snapshot``.
+    ``runtime_facts`` are the versions and loaded digests the runtime reported at the "start" and "end" of the run;
+    see ``deployment.snapshot``.
     """
     expected = target.deployment.expected_placement
     deployment = observation.get("deployment") or {}
@@ -74,12 +66,13 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
     declared = _normalized(deployment.get("fields", {}).get("model.digest", {}).get("configured", {}).get("value"))
     # Another server's version or digest says nothing about this one. The last value counts: the server can restart
     # or replace the model during the run, and a run out of time never takes the end reading.
-    own = [fact for fact in runtime_facts if _server_ids(fact["named"]) == _server_ids(read)]
-    version = next((fact["value"] for fact in reversed(own) if fact["path"] == "runtime.version"), None)
-    later = next((fact["value"] for fact in reversed(own)
-                  if fact["path"] == "model.digest" and _collected_after(fact, record)), [])
-    # Any other digest means the tag moved: Ollama can keep the replaced model loaded beside the new one.
-    replaced = sorted({_normalized(digest) for digest in later} - {loaded, ""}) if loaded else []
+    start, end = ([fact for fact in runtime_facts[when] if _server_ids(fact["named"]) == _server_ids(read)]
+                  for when in ("start", "end"))
+    version = next((fact["value"] for fact in reversed(start + end) if fact["path"] == "runtime.version"), None)
+    # Any other digest at the end means the tag moved: Ollama can keep the replaced model loaded beside the new one.
+    # The placement reading runs beside the requests, so its answer can arrive after the end one.
+    replaced = sorted({_normalized(digest) for fact in end if fact["path"] == "model.digest"
+                       for digest in fact["value"]} - {loaded, ""}) if loaded else []
 
     replies = [r for r in records if r.target == target.name]
     others = _other_models(target, record.get("runtime"), replies, read)
@@ -94,7 +87,7 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
     elif loaded and declared and not _same_digest(declared, loaded):
         cause, why = "identity_mismatch", "the loaded model's digest differs from the declared one."
     elif replaced:
-        cause, why = "identity_mismatch", "the model was replaced after placement was read."
+        cause, why = "identity_mismatch", "the runtime listed another digest for this model at the end of the run."
     elif record.get("share_basis") == "weights" and expected == "gpu" and observed == "mixed":
         cause, why = "split_not_conclusive", ("llama.cpp keeps some weights in host memory even with every layer on "
                                               "the GPU. Use partial for this runtime.")
@@ -123,7 +116,7 @@ def evaluate_placement(config, target, observation: dict, records, read: dict, r
         f"Model: {name}, " + (f"digest {record['digest']}" if loaded else "digest not reported"),
         *([f"Model named in responses: {', '.join(repr(sanitize(other)[:256]) for other in others[:8])}"] if others else []),
         *([f"Declared digest: {declared}"] if declared else []),
-        *([f"Digest after the reading: {', '.join(replaced)}"] if replaced else []),
+        *([f"Digest at the end of the run: {', '.join(replaced)}"] if replaced else []),
         f"Runtime: {record.get('runtime')}, " + (f"version {version}" if version else "version not reported"),
         *([f"Source: {titled(record['source'], _placement_time(record.get('collected_at')))}"]
           if record.get("source") else []),

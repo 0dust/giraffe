@@ -429,8 +429,8 @@ class _Run:
         self.preparation_residency = {}
         self.placement_tasks: dict[str, asyncio.Task | None] = {}
         self.placement_named: dict[str, dict[str, set[str]]] = {}
-        self.runtime_facts: dict[str, list[dict]] = {t.name: [] for t in config.targets
-                                                     if t.deployment.expected_placement}
+        self.runtime_facts: dict[str, dict[str, list]] = {t.name: {"start": [], "end": []} for t in config.targets
+                                                          if t.deployment.expected_placement}
         self.unfinished = defaultdict(set)
         self.session_stop_codes: dict[str, str] = {}
         self.observations = {t.name: {
@@ -1124,7 +1124,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             return
         run.observations[target.name]["deployment"] = await deployment.snapshot(target, config, run.deadline, run.stop,
                     **({"run_start": run.start} if "scale_down" in config.checks else {}),
-                    **({"runtime_facts": run.runtime_facts[target.name]} if target.name in run.runtime_facts else {}))
+                    **({"runtime_facts": run.runtime_facts[target.name]["start"]} if target.name in run.runtime_facts else {}))
         run.observations[target.name]["deployment"]["model_residency"] = {
             states.RESIDENCY_BEFORE_PREPARATION: run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
             states.RESIDENCY_AFTER_PREPARATION: deployment.unknown_residency(target, "Preparation did not reach the second observation."),
@@ -1343,7 +1343,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             if current and (target.deployment.discovery != "none" or target.deployment.collector_url):
                 end = await deployment.snapshot(target, config, run.deadline, run.stop,
                     **({"run_start": run.start} if "scale_down" in config.checks else {}),
-                    **({"runtime_facts": run.runtime_facts[target.name]} if target.name in run.runtime_facts else {}))
+                    **({"runtime_facts": run.runtime_facts[target.name]["end"]} if target.name in run.runtime_facts else {}))
                 run.observations[target.name]["deployment_history"].append(end)
                 observations = [current, *run.observations[target.name]["deployment_history"]]
                 initial_signature = deployment.observed_signature(current)

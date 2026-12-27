@@ -909,8 +909,7 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, runtime_fa
 
     def note_fact(path, value, headers):
         if runtime_facts is not None and value is not None and not _from_cache(headers):
-            runtime_facts.append({"path": path, "value": sanitize(value), "collected_at": now(),
-                                  "named": _server_names(headers)})
+            runtime_facts.append({"path": path, "value": sanitize(value), "named": _server_names(headers)})
 
     deployment = target.deployment
     lifecycle_enabled = scale_down_enabled(target, config)

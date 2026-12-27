@@ -1086,7 +1086,8 @@ class LLMClient:
                     termination_reason=record.termination_reason if terminal else None))
 
         def note_name(source, name):
-            record._named.setdefault(source, set()).add(name)
+            if self.target.deployment.expected_placement:
+                record._named.setdefault(source, set()).add(name)
 
         def observe_attribution():
             nonlocal lifecycle_attribution

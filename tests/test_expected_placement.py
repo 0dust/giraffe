@@ -29,7 +29,7 @@ WANTED = {"gpu": "Expected full GPU placement", "partial": "Expected at least pa
           "cpu": "Expected CPU-only placement"}
 SAID = {"gpu": "full GPU", "mixed": "a CPU/GPU split", "cpu": "CPU"}
 DIGEST = "ab" * 32
-READ_AT, BEFORE, AFTER = (f"2026-12-26T10:0{minute}:00+00:00" for minute in (5, 1, 9))
+READ_AT = "2026-12-26T10:05:00+00:00"
 REPLICAS = "the placement reading cannot be tied to the server that answered. Test each server as its own target."
 MISMATCH = "This shows a mismatch, not its cause."
 RUN = pytest.mark.usefixtures("local_tokenizer")
@@ -51,20 +51,22 @@ def reading(placement="gpu", *, digest=None, basis="total_allocation", **changes
             **({"digest": digest} if digest else {}), **changes}
 
 
-def digest_fact(*loaded, at=AFTER, named=None):
-    return {"path": "model.digest", "value": list(loaded), "collected_at": at, "named": named or {}}
+def digest_fact(*loaded, named=None):
+    return {"path": "model.digest", "value": list(loaded), "named": named or {}}
 
 
 def version_fact(value, named=None):
-    return {"path": "runtime.version", "value": value, "collected_at": AFTER, "named": named or {}}
+    return {"path": "runtime.version", "value": value, "named": named or {}}
 
 
-def evaluate(record, cfg=None, *, declared=None, facts=(), records=(), read=None):
+def evaluate(record, cfg=None, *, declared=None, start=(), facts=(), records=(), read=None):
+    """``start`` and ``facts`` are what the runtime reported at the start and at the end of the run."""
     cfg = cfg or config()
     fields = {} if declared is None else {"model.digest": {"configured": {"value": declared}}}
     observation = {"deployment": {"fields": fields, "model_placement": record}}
     return evaluate_placement(cfg, cfg.targets[0], observation, records,
-                              {"model": {record["model"]}} if read is None else read, facts)
+                              {"model": {record["model"]}} if read is None else read,
+                              {"start": list(start), "end": list(facts)})
 
 
 def assert_unverified(check, cause, why, expected="gpu"):
@@ -146,7 +148,7 @@ def test_missing_evidence_is_never_a_placement(reason, expected):
                                          {"deployment": {"fields": {}}}])
 def test_a_target_without_a_placement_record_is_unverified(observation):
     cfg = config()
-    check = evaluate_placement(cfg, cfg.targets[0], observation, [], {}, [])
+    check = evaluate_placement(cfg, cfg.targets[0], observation, [], {}, {"start": [], "end": []})
     assert_unverified(check, "not_observed", "Placement was not read for this target.")
 
 
@@ -233,7 +235,7 @@ def test_only_the_same_servers_version_and_digest_count():
     assert other.status == "pass" and other.metrics["runtime_version"] == "1" and "cd" * 32 not in other.detail
     assert "version not reported" in check(version_fact("2", ids("b"))).detail
     assert_unverified(check(digest_fact("cd" * 32, named=ids("a"))), "identity_mismatch",
-                      "the model was replaced after placement was read.")
+                      "the runtime listed another digest for this model at the end of the run.")
 
 
 @pytest.mark.parametrize(("names", "runtime", "matches"), [
@@ -284,15 +286,13 @@ def test_missing_loaded_digest_is_not_a_mismatch():
     (digest_fact("cd" * 32), True), (digest_fact("sha256:" + DIGEST.upper()), False),
     # A replaced model can stay loaded beside the new one; the order of the two means nothing.
     (digest_fact("cd" * 32, DIGEST), True), (digest_fact(DIGEST, "cd" * 32), True),
-    (digest_fact(DIGEST, DIGEST), False), (digest_fact(), False),
-    (digest_fact("cd" * 32, at=BEFORE), False),
-    # Later as text, earlier as a time.
-    (digest_fact("cd" * 32, at="2026-12-26T11:00:00+05:30"), False), (digest_fact("cd" * 32, at=None), False)])
+    (digest_fact(DIGEST, DIGEST), False), (digest_fact(), False)])
 def test_model_replaced_after_the_reading_makes_it_stale(fact, stale):
-    check = evaluate(reading("gpu", digest=DIGEST), facts=[fact])
+    # What was loaded before the run's first request does not matter.
+    check = evaluate(reading("gpu", digest=DIGEST), start=[digest_fact("ab" * 32)], facts=[fact])
     if stale:
-        assert_unverified(check, "identity_mismatch", "the model was replaced after placement was read.")
-        assert f"Digest after the reading: {'cd' * 32}" in check.detail
+        assert_unverified(check, "identity_mismatch", "the runtime listed another digest for this model at the end of the run.")
+        assert f"Digest at the end of the run: {'cd' * 32}" in check.detail
     else:
         assert check.status == "pass"
 
@@ -415,6 +415,8 @@ def test_run_without_an_expectation_is_unchanged(monkeypatch):
     assert set(after["model_placement"]) - set(before["model_placement"]) == {"digest"}
     assert set(before["fields"]) == set(after["fields"])
     assert "expected_placement" not in json.dumps(plain.model_dump(mode="json"))
+    # Names are kept for the verdict alone.
+    assert not any(record._named for record in plain.requests) and all(record._named for record in checked.requests)
 
 
 @RUN
@@ -454,7 +456,7 @@ def test_untagged_model_replaced_during_the_run_is_stale(monkeypatch):
     server = ollama_server(name="fake-model:latest", digests=(*[DIGEST] * 4, "cd" * 32))
     report, _, _ = run(monkeypatch, server)
     assert server.seen["paths"].count("/api/ps") == 5
-    assert_unverified(row(report), "identity_mismatch", "the model was replaced after placement was read.")
+    assert_unverified(row(report), "identity_mismatch", "the runtime listed another digest for this model at the end of the run.")
     observation = report.observations["targets"]["local"]
     assert "model.digest" not in observation["deployment"]["fields"]
     plain, _, _ = run(monkeypatch, ollama_server(name="fake-model:latest"), expected=None)
@@ -467,8 +469,28 @@ def test_untagged_model_replaced_during_the_run_is_stale(monkeypatch):
 def test_replaced_model_still_loaded_beside_the_new_one_is_stale(monkeypatch, loaded, vram):
     # Ollama does this when a tag is pulled again and used while the old model is still loaded.
     report, _, _ = run(monkeypatch, ollama_server(vram=vram, digests=(*[DIGEST] * 4, loaded)))
-    assert_unverified(row(report), "identity_mismatch", "the model was replaced after placement was read.")
-    assert f"Digest after the reading: {'cd' * 32}" in row(report).detail
+    assert_unverified(row(report), "identity_mismatch", "the runtime listed another digest for this model at the end of the run.")
+    assert f"Digest at the end of the run: {'cd' * 32}" in row(report).detail
+
+
+@RUN
+@pytest.mark.parametrize("vram", [0, 10])
+@pytest.mark.parametrize("last", [DIGEST, "cd" * 32])
+def test_slow_placement_answer_cannot_hide_a_replaced_model(monkeypatch, last, vram):
+    # The placement reading runs beside the requests: here its answer arrives after the end snapshot's.
+    server = ollama_server(vram=vram, digests=(*[DIGEST] * 4, last))
+
+    async def respond(request, endpoint):
+        response = await server(request, endpoint)
+        if request.url.path == "/api/ps" and server.seen["digest"] == 4:
+            await asyncio.sleep(1)
+        return response
+    report, _, _ = run(monkeypatch, respond)
+    if last == DIGEST:
+        assert row(report).status == ("pass" if vram else "fail")
+    else:
+        assert_unverified(row(report), "identity_mismatch",
+                          "the runtime listed another digest for this model at the end of the run.")
 
 
 @RUN
@@ -486,7 +508,7 @@ def test_collector_metadata_never_stands_in_for_the_runtime_identity(monkeypatch
     end = report.observations["targets"]["local"]["deployment_history"][-1]
     assert end["fields"]["model.digest"]["reported"]["provenance"] == "configured-collector"
     if replaced:
-        assert_unverified(row(report), "identity_mismatch", "the model was replaced after placement was read.")
+        assert_unverified(row(report), "identity_mismatch", "the runtime listed another digest for this model at the end of the run.")
     else:
         assert row(report).status == "pass"
     assert "Runtime: ollama, version 0.12.5" in row(report).detail
@@ -584,7 +606,7 @@ def test_end_of_run_facts_count_only_fresh_and_from_the_same_server(monkeypatch,
     report, _, _ = run(monkeypatch, respond)
     assert row(report).metrics["runtime_version"] == ("0.12.6" if used else "0.12.5")
     if used:
-        assert_unverified(row(report), "identity_mismatch", "the model was replaced after placement was read.")
+        assert_unverified(row(report), "identity_mismatch", "the runtime listed another digest for this model at the end of the run.")
     else:
         assert row(report).status == "pass"
 
