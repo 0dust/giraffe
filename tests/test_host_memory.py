@@ -238,17 +238,19 @@ def test_exporter_summary_start_peak_end_over_fresh_scrapes():
 
 
 def _record(ram_peak, swap_peak=None, *, definition="macos-app-wired-compressed", source="giraffe-local-sampler",
-            label="Machine running Giraffe", interval=1.0, total=64 * GIB, samples=9, attempted=9, overlapped=False):
-    def metric(peak, definition):
+            label="Machine running Giraffe", interval=1.0, total=64 * GIB, swap_total=None, samples=9, attempted=9,
+            overlapped=False):
+    def metric(peak, definition, capacity=total):
         return {"definition": definition, "unit": "bytes", "start_used_bytes": peak - GIB, "peak_used_bytes": peak,
-                "peak_total_bytes": total, "end_used_bytes": peak, "samples": samples, "attempted": attempted,
+                "peak_total_bytes": capacity, "end_used_bytes": peak, "samples": samples, "attempted": attempted,
                 "coverage_complete": samples == attempted}
     return {"scope": "host-wide", "source": source, "host": {"label": label, "os": "macOS"},
             "window": {"definition": "this target's requests", "interval_seconds": interval,
                        "requests": 9, "cut_requests": 0, "workload": {"warm": 9},
                        **({"overlapping_targets": True} if overlapped else {})},
             "ram": metric(ram_peak, definition) if ram_peak is not None else {"state": "not_measured", "reason": "x"},
-            "swap": metric(swap_peak, "macos-vm-swapusage") if swap_peak is not None else {"state": "not_measured", "reason": "x"}}
+            "swap": (metric(swap_peak, "macos-vm-swapusage", total if swap_total is None else swap_total)
+                     if swap_peak is not None else {"state": "not_measured", "reason": "x"})}
 
 
 def test_comparison_rules_per_metric():
@@ -272,6 +274,28 @@ def test_comparison_rules_per_metric():
     capacity = resources.host_memory_comparison(_record(18 * GIB, total=32 * GIB), _record(21 * GIB))
     assert capacity["metrics"]["ram"]["difference_bytes"] == -3 * GIB
     assert capacity["metrics"]["ram"]["note"].startswith("Different hosts or capacity")
+
+
+def test_swap_growth_on_the_same_host_is_not_a_capacity_change():
+    # macOS adds swap files on demand, so one Mac can report 3 GiB of swap in one run and 4 GiB in the next.
+    grown = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, swap_total=4 * GIB),
+                                             _record(18 * GIB, 2 * GIB, swap_total=3 * GIB))
+    assert grown["metrics"]["swap"]["difference_bytes"] == GIB
+    assert grown["metrics"]["swap"]["note"] is None
+    assert grown["metrics"]["ram"]["note"] is None
+    # A change in total RAM or a different host still gets the note on both rows.
+    resized = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, total=32 * GIB, swap_total=4 * GIB),
+                                               _record(18 * GIB, 2 * GIB, swap_total=3 * GIB))
+    other = resources.host_memory_comparison(_record(18 * GIB, 3 * GIB, label="Other machine", swap_total=4 * GIB),
+                                             _record(18 * GIB, 2 * GIB, swap_total=3 * GIB))
+    for comparison in (resized, other):
+        for metric in ("ram", "swap"):
+            assert comparison["metrics"][metric]["note"].startswith("Different hosts or capacity")
+        assert comparison["metrics"]["swap"]["difference_bytes"] == GIB
+    # Without total RAM in both runs, a swap capacity change still gets the note.
+    unknown = resources.host_memory_comparison(_record(None, 3 * GIB, swap_total=4 * GIB),
+                                               _record(None, 2 * GIB, swap_total=3 * GIB))
+    assert unknown["metrics"]["swap"]["note"].startswith("Different hosts or capacity")
 
 
 @pytest.mark.realtime(reason="the RAM sampler thread credits host readings in real time")
