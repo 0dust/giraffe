@@ -1,5 +1,6 @@
 """Advice for a missing measure never sends the user to a window that cannot show it (#259)."""
 import json
+import re
 
 import pytest
 
@@ -193,6 +194,33 @@ def test_burst_window_does_not_suggest_enabling_constant_arrivals_twice():
         assert rows(value, value.performance["targets"][0]["default_window"])["offered_rate"]["action"] == action
 
 
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.parametrize("enabled", [["bursts"], ["bursts", "constant"], ["bursts", "concurrent"],
+                                     ["bursts", "concurrent", "constant"]], ids="+".join)
+def test_following_the_advice_for_an_acceptable_rate_produces_one(monkeypatch, enabled):
+    patterns = {"rates": [5], "concurrent": {"enabled": False, "levels": [1]}, "constant": {"enabled": False},
+                "bursts": {"enabled": False, "size": 2, "first_seconds": 0, "gap_seconds": .5}}
+    for name in enabled:
+        patterns[name]["enabled"] = True
+
+    def rates():
+        with monkeypatch.context() as patch:
+            value = _suite(patch, _load_config(patterns), load=True)
+        assert_window_advice(value)
+        return [_summary(value, window["id"])["metrics"]["highest_acceptable_rate"]
+                for window in build_performance(value)["targets"][0]["windows"]]
+
+    before = rates()
+    assert {row["value"] for row in before} == {None}
+    advice, = {row["action"] for row in before}
+    settings = re.findall(r"(enable|disable) [^(]+\(load_test\.patterns\.(\w+)\.enabled\)", advice, re.I)
+    assert settings
+    for verb, name in settings:
+        assert patterns[name]["enabled"] is (verb.lower() == "disable"), advice
+        patterns[name]["enabled"] = verb.lower() == "enable"
+    assert 5 in [row["value"] for row in rates()]
+
+
 def test_interference_without_a_comparison_points_to_the_load_results():
     value = run(load("load", "concurrent", load_point={"point_id": load_point_id(), "pattern": "interference",
                                                        "type": "interference"}))
@@ -259,10 +287,11 @@ def test_search_reads_each_other_workload_once_and_no_stages(monkeypatch):
     assert all(window.startswith("full:") for window in calls)
 
 
-def test_saved_report_with_earlier_advice_is_explained_again():
+@pytest.mark.parametrize("schema", [8, 9])  # Main saved this advice under both.
+def test_saved_report_with_earlier_advice_is_explained_again(schema):
     value = run(gateway())
     raw = value.model_dump(mode="json")
-    raw["performance"]["performance_schema"] = 8
+    raw["performance"]["performance_schema"] = schema
     raw["performance"]["targets"][0]["summaries"]["full:gateway_access"]["metrics"]["tpot"]["action"] = (
         "Choose a streamed workload in the Measurement menu.")
     loaded = RunReport.model_validate(raw)

@@ -180,6 +180,8 @@ class WindowFacts:
         self.bursts_only = bool(self.patterns) and self.patterns <= {"bursts"}
         self.all_bursty = bool(points) and all(point.get("bursts") or point.get("pattern") == "bursts" for point in points)
         self.held_concurrency = self.load_window and not self.arrival_pattern
+        # Bursts are added to every arrival rate, so one such point means no rate was tested without them.
+        self.bursts_enabled = self.bursts_only or self.all_bursty or "bursts" in self.enabled_patterns
         criteria = load.get("pass_criteria", {})
         self.latency_limits = any(criteria.get(key) is not None for key in ("max_first_answer_ms", "max_completion_ms"))
         interference = load.get("workloads", {}).get("interference", {})
@@ -503,7 +505,8 @@ def reasoning(key, row, f):
                        "Use a server reasoning parser that returns reasoning as a separate field." if f.configured_stream else "Enable streaming and a server reasoning parser that returns reasoning as a separate field.")
 
 
-ARRIVAL_ACTION = "Enable Constant arrivals (load_test.patterns.constant.enabled) in Load test settings."
+ENABLE_CONSTANT = "Constant arrivals (load_test.patterns.constant.enabled)"
+ARRIVAL_ACTION = f"Enable {ENABLE_CONSTANT} in Load test settings."
 LATENCY_ACTION = "Set Maximum completion time per response (ms) (load_test.pass_criteria.max_completion_ms)."
 
 
@@ -511,6 +514,13 @@ def no_steady_arrivals(reason, f):
     """Another Load test workload may have used an arrival rate; suggest enabling one only when none is enabled."""
     enabled = f.enabled_patterns & {"constant", "poisson"}
     return Explanation("not_applicable", reason, None if enabled else ARRIVAL_ACTION, elsewhere="full")
+
+
+def rate_with_bursts(f):
+    """An acceptable rate comes only from arrivals without bursts, so enabling an arrival rate is not enough."""
+    steady = "" if f.enabled_patterns & {"constant", "poisson"} else f" and enable {ENABLE_CONSTANT}"
+    return Explanation("not_applicable", "Bursts were enabled, so this Load test tried no steady arrival rate without them.",
+                       f"Disable Bursts (load_test.patterns.bursts.enabled){steady} in Load test settings.")
 
 
 def fixed_concurrency():
@@ -533,7 +543,9 @@ def goodput(key, row, f):
 
 
 def load_owned(key, row, f):
-    if (key == "offered_rate" and f.bursts_only) or (key == "highest_acceptable_rate" and (f.bursts_only or f.all_bursty)):
+    if key == "highest_acceptable_rate" and f.bursts_enabled:
+        return rate_with_bursts(f)
+    if key == "offered_rate" and f.bursts_only:
         return no_steady_arrivals("Bursts do not define a single steady arrival rate for this Load test window.", f)
     if key in {"offered_rate", "drops", "highest_acceptable_rate"} and f.held_concurrency:
         return fixed_concurrency()
