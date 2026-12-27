@@ -55,6 +55,8 @@ def found(record):
     ({"content": "Two and two.</think>4"}, ["inline"]),
     ({"reasoning_content": "\n", "reasoning": "Two and two.", "content": "4"}, ["field"]),
     ({"reasoning_content": "<think></think>", "reasoning": "Two and two.", "content": "4"}, ["field"]),
+    ({"reasoning_details": [{"type": "reasoning.text", "text": "Two and two."}], "content": "4"}, ["field"]),
+    ({"reasoning_details": [{"type": "reasoning.summary", "summary": "Adds."}], "content": "4"}, ["field"]),
 ])
 def test_reasoning_in_a_correct_answer_is_a_mismatch(monkeypatch, message, evidence, stream):
     record, _ = ask(monkeypatch, reply(message), EFFORT_NONE, stream=stream)
@@ -82,7 +84,10 @@ def test_a_request_without_an_off_setting_reports_nothing(monkeypatch, options):
     ({"enable_thinking": False}, "enable_thinking: false"),
     ({"thinking": {"type": "disabled"}}, 'thinking.type: "disabled"'),
     ({"reasoning": {"effort": "none"}}, 'reasoning.effort: "none"'),
+    ({"reasoning": {"reasoning_effort": "none"}}, 'reasoning.reasoning_effort: "none"'),
+    ({"reasoning": {"enabled": False}}, "reasoning.enabled: false"),
     ({"chat_template_kwargs": {"thinking": False}}, "chat_template_kwargs.thinking: false"),
+    ({"chat_template_kwargs": {"reasoning_effort": "none"}}, 'chat_template_kwargs.reasoning_effort: "none"'),
     # Opposite settings: servers differ on which one wins.
     ({**EFFORT_NONE, "chat_template_kwargs": {"enable_thinking": True}}, 'reasoning_effort: "none"'),
     ({**THINKING_FALSE, "reasoning_effort": "high"}, "chat_template_kwargs.enable_thinking: false"),
@@ -92,10 +97,39 @@ def test_an_unverified_setting_is_never_a_mismatch(monkeypatch, options, setting
     assert found(record) == (setting, "unverified_setting", ["field"])
 
 
-def test_reported_tokens_without_text_are_unverified(monkeypatch):
-    usage = {"prompt_tokens": 5, "completion_tokens": 9, "completion_tokens_details": {"reasoning_tokens": 8}}
-    record, _ = ask(monkeypatch, reply({"content": "4"}, usage=usage), EFFORT_NONE)
-    assert found(record)[1:] == ("unverified_usage", [])
+@pytest.mark.parametrize("question", [
+    {"reasoning": {"effort": "high"}}, {"reasoning": {"reasoning_effort": "high"}}, {"reasoning": {"enabled": True}},
+    {"chat_template_kwargs": {"reasoning_effort": "high"}}])
+def test_a_question_that_asks_for_reasoning_another_way_is_unverified(monkeypatch, question):
+    record, payload = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), EFFORT_NONE, question)
+    assert payload.items() >= {**EFFORT_NONE, **question}.items()
+    assert found(record) == ('reasoning_effort: "none"', "unverified_setting", ["field"])
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("reported,result", [
+    ({"completion_tokens_details": {"reasoning_tokens": 8}}, "unverified_usage"),
+    ({"reasoning_tokens": 8}, "unverified_usage"),  # SGLang
+    ({"reasoning_tokens": 0}, "not_observed"),
+])
+def test_reported_tokens_without_text_are_unverified(monkeypatch, reported, result, stream):
+    usage = {"prompt_tokens": 5, "completion_tokens": 9, **reported}
+    record, _ = ask(monkeypatch, reply({"content": "4"}, usage=usage), EFFORT_NONE, stream=stream)
+    assert found(record)[1:] == (result, []) and record.score is True
+
+
+@pytest.mark.parametrize("details", [
+    None, "", [], [None, "text"], [{"type": "reasoning.text", "text": None}],
+    [{"type": "reasoning.encrypted", "data": "c2VjcmV0"}]])
+def test_reasoning_details_without_readable_text_are_not_a_mismatch(monkeypatch, details):
+    record, _ = ask(monkeypatch, reply({"reasoning_details": details, "content": "4"}), EFFORT_NONE)
+    assert found(record)[1:] == ("not_observed", []) and record.score is True
+
+
+def test_reasoning_details_in_their_own_stream_event_are_a_mismatch(monkeypatch):
+    parts = [{"reasoning_details": [{"type": "reasoning.text", "text": text}]} for text in ("Two ", "and two.")]
+    record, _ = ask(monkeypatch, streamed(*parts, {"content": "4"}), EFFORT_NONE, stream=True)
+    assert found(record)[1:] == ("mismatch", ["field"]) and record.score is True
 
 
 @pytest.mark.parametrize("earlier", [
@@ -230,7 +264,7 @@ let dialog=show({setting,result:'mismatch',evidence:['field','inline']});
 assert.deepEqual(cells(dialog),[setting,'Reasoning in a separate field · Reasoning inside the answer text','Mismatch']);
 assert.match(block(dialog).querySelector('.notice.warning').textContent,/asked for no reasoning, but the reply contains reasoning/);
 assert.match(dialog.querySelector('.statline').textContent,/Correct answer/);
-assert.match(dialog.querySelector('.request-reasoning').textContent,/Reasoning text not retained/);
+assert.match(dialog.querySelector('.request-reasoning').textContent,/This report does not contain the reasoning text/);
 assert.doesNotMatch(dialog.textContent,/does not establish whether the model reasoned/);
 dialog=show({setting,result:'not_observed',evidence:[]});
 assert.deepEqual(cells(dialog),[setting,'No reasoning text','No reasoning observed']);

@@ -569,10 +569,13 @@ _REASONING_OFF_SETTINGS: tuple[tuple[tuple[str, ...], str | bool, bool], ...] = 
     (("reasoning_effort",), "none", True),
     (("chat_template_kwargs", "enable_thinking"), False, True),
     (("chat_template_kwargs", "thinking"), False, False),
+    (("chat_template_kwargs", "reasoning_effort"), "none", False),
     (("enable_thinking",), False, False),
     (("think",), False, False),
     (("thinking", "type"), "disabled", False),
     (("reasoning", "effort"), "none", False),
+    (("reasoning", "reasoning_effort"), "none", False),
+    (("reasoning", "enabled"), False, False),
 )
 
 
@@ -591,6 +594,15 @@ def _reasoning_off_setting(options: dict[str, Any]) -> tuple[str, bool] | None:
         elif found is None:
             found = f"{'.'.join(path)}: {json.dumps(off)}", recognized
     return found and (found[0], found[1] and not contradicted)
+
+
+def _reasoning_texts(value: Any) -> list[str]:
+    """The readable text in a reasoning field: a string, or OpenRouter's list of typed details."""
+    if isinstance(value, str):
+        return [value]
+    items = value if isinstance(value, list) else []
+    return [text for item in items if isinstance(item, dict)
+            for text in (item.get("text"), item.get("summary")) if isinstance(text, str)]
 
 
 def _reasoning_off(setting: tuple[str, bool], record: RequestRecord, *, fields: list[str],
@@ -1112,7 +1124,7 @@ class LLMClient:
         previous_completion = previous_reasoning = previous_output = None
         # Each field's whole text, for the reasoning-off comparison only: a tag can span events,
         # and one field can be blank while the other has text.
-        reasoning_fields: dict[str, list[str]] = {"reasoning_content": [], "reasoning": []}
+        reasoning_fields: dict[str, list[str]] = {"reasoning_content": [], "reasoning": [], "reasoning_details": []}
         # Any count proves a report, even one the token accounting below rejects or a later event omits.
         reasoning_tokens_reported = False
         reads_truncated = False
@@ -1346,7 +1358,9 @@ class LLMClient:
                     if cached_tokens is not None:
                         record.cache_source = "usage.prompt_tokens_details.cached_tokens"
                 record.reasoning_tokens = reasoning_tokens
-                reasoning_tokens_reported = reasoning_tokens_reported or bool(reasoning_tokens)
+                # SGLang reports the count directly under usage.
+                reasoning_tokens_reported = reasoning_tokens_reported or bool(
+                    reasoning_tokens or _token_count(usage.get("reasoning_tokens")))
                 if record.output_tokens is not None and reasoning_tokens is not None:
                     record.output_tokens = max(0, record.output_tokens - reasoning_tokens)
                 if completion_tokens is None:
@@ -1432,8 +1446,7 @@ class LLMClient:
                 reasoning = _text(content.get("reasoning_content") or content.get("reasoning"))
                 if reasoning_off_setting is not None:
                     for field, parts in reasoning_fields.items():
-                        if isinstance(content.get(field), str):
-                            parts.append(content[field])
+                        parts.extend(_reasoning_texts(content.get(field)))
             now = observed_at
             if streaming:
                 token_evidence = choice.get("logprobs")

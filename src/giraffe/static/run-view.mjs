@@ -2438,7 +2438,7 @@ function renderReasoningOff(record) {
 function renderReasoningOutput(record,retention) {
   if(record.reasoning)return `<pre>${escape(record.reasoning)}</pre>`;
   const evidence=record.reasoning_off?.evidence || [];
-  const message=evidence.includes('field')?`Reasoning text not retained (retention: ${retention}).`
+  const message=evidence.includes('field')?`This report does not contain the reasoning text (retention: ${retention}).`
     :evidence.includes('inline')?'The reasoning was inside the answer text.'
     :retention==='all'?'No reasoning text was recorded.':'No reasoning body retained. This does not establish whether the model reasoned.';
   return `<p class="body-not-retained">${escape(message)}</p>`;
