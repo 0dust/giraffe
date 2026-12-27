@@ -343,9 +343,10 @@ async def _execute(run, target, client, *, deferred=False):
                 observation.update(reason_code="time_limited",
                                    reason="The run deadline interrupted the gateway spend-log reader preflight.")
                 labels[target.name] = [rc.reason("time_limited")]
-            elif reason == states.STOP_CANCELLED_BY_USER:
-                observation.update(reason="The user stopped the run during the gateway spend-log reader preflight.")
-                labels[target.name] = [rc.reason("run_stopped_by_user")]
+            elif reason in states.STOP_REQUEST_REASONS:
+                who = "The user" if reason == states.STOP_CANCELLED_BY_USER else "A shutdown"
+                observation.update(reason=f"{who} stopped the run during the gateway spend-log reader preflight.")
+                labels[target.name] = _INTERRUPTED
 
         try:
             reader_status = await _reader_preflight(run, target, headers, preflight_bound, verify)
@@ -501,7 +502,7 @@ async def _execute(run, target, client, *, deferred=False):
                     run.stop_reason(target.name)
                     if assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED:
                         assessment.update(reason="Gateway evidence collection was interrupted.")
-                        labels[target.name] = [rc.reason("run_stopped_by_user")]
+                        labels[target.name] = _INTERRUPTED
                 elif (assessment["state"] == states.GATEWAY_ATTRIBUTION_UNVERIFIED
                       and (attempts < len(POLL_FRACTIONS) or deadline < settle_deadline
                            or (clock.monotonic() >= deadline and not assessment.get("collection_complete")))):

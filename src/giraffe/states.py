@@ -467,16 +467,20 @@ RECOVERY_MAX_ATTEMPTS: Final = 5
 
 # Run stop reasons: RunState.reason and report.json abort_reason (fixed text only).
 STOP_CANCELLED_BY_USER: Final = "cancelled by user"
+STOP_SHUTDOWN: Final = "server shut down"
 STOP_RUN_CANCELLED: Final = "run cancelled"
 STOP_MAX_DURATION: Final = "maximum run duration reached"
 STOP_REQUEST_BUDGET: Final = "maximum request budget reached"
 STOP_ERROR_THRESHOLD: Final = "error threshold reached"
 STOP_RATE_LIMIT: Final = "rate limit threshold reached"
-STOP_REASONS: Final = (STOP_CANCELLED_BY_USER, STOP_RUN_CANCELLED, STOP_MAX_DURATION,
+STOP_REASONS: Final = (STOP_CANCELLED_BY_USER, STOP_SHUTDOWN, STOP_RUN_CANCELLED, STOP_MAX_DURATION,
                        STOP_REQUEST_BUDGET, STOP_ERROR_THRESHOLD, STOP_RATE_LIMIT)
+# Stops somebody asked for: no limit was reached, so no limit advice applies.
+STOP_REQUEST_REASONS: Final = frozenset({STOP_CANCELLED_BY_USER, STOP_SHUTDOWN})
 
 # Run stop causes: raw latched state, including free-text reasons.
 STOP_KIND_USER: Final = "user"
+STOP_KIND_SHUTDOWN: Final = "shutdown"
 STOP_KIND_CANCELLED: Final = "cancelled"
 STOP_KIND_DURATION: Final = "duration"
 STOP_KIND_REQUEST_BUDGET: Final = "request_budget"
@@ -484,12 +488,13 @@ STOP_KIND_ERROR_THRESHOLD: Final = "error_threshold"
 STOP_KIND_RATE_LIMIT: Final = "rate_limit"
 STOP_KIND_ENDPOINTS_UNRESPONSIVE: Final = "endpoints_unresponsive"
 STOP_KIND_MEMORY: Final = "memory"
-STOP_KINDS: Final = (STOP_KIND_USER, STOP_KIND_CANCELLED, STOP_KIND_DURATION,
+STOP_KINDS: Final = (STOP_KIND_USER, STOP_KIND_SHUTDOWN, STOP_KIND_CANCELLED, STOP_KIND_DURATION,
                      STOP_KIND_REQUEST_BUDGET, STOP_KIND_ERROR_THRESHOLD,
                      STOP_KIND_RATE_LIMIT, STOP_KIND_ENDPOINTS_UNRESPONSIVE, STOP_KIND_MEMORY)
 STOP_SOFT_KINDS: Final = frozenset({STOP_KIND_REQUEST_BUDGET})
 STOP_REASON_KIND: Final = {
-    STOP_CANCELLED_BY_USER: STOP_KIND_USER, STOP_RUN_CANCELLED: STOP_KIND_CANCELLED,
+    STOP_CANCELLED_BY_USER: STOP_KIND_USER, STOP_SHUTDOWN: STOP_KIND_SHUTDOWN,
+    STOP_RUN_CANCELLED: STOP_KIND_CANCELLED,
     STOP_MAX_DURATION: STOP_KIND_DURATION, STOP_REQUEST_BUDGET: STOP_KIND_REQUEST_BUDGET,
     STOP_ERROR_THRESHOLD: STOP_KIND_ERROR_THRESHOLD, STOP_RATE_LIMIT: STOP_KIND_RATE_LIMIT,
 }
@@ -654,7 +659,8 @@ CONDITION_STOP_REQUEST_BUDGET: Final = "request budget reached"
 CONDITION_STOP_EARLY: Final = "check stopped early"
 CONDITION_STOP_REASONS: Final = (CONDITION_STOP_RUN, CONDITION_STOP_TIME_LIMIT,
                                CONDITION_STOP_REQUEST_BUDGET, CONDITION_STOP_EARLY)
-CONDITION_STOP_REASON_MARKERS: Final = ("run stopped", "time limit", "request budget", "cancelled", "aborted")
+CONDITION_STOP_REASON_MARKERS: Final = ("run stopped", "time limit", "request budget", "cancelled", "shut down",
+                                        "aborted")
 
 
 def _undeclared(message: str) -> None:

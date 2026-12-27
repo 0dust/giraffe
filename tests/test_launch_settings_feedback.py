@@ -385,6 +385,27 @@ async def test_tensor_parallel_alias_in_structured_metadata_and_saved_baselines(
     assert baseline.model_dump_json() == original
 
 
+@pytest.mark.parametrize("as_string", [False, True])
+@pytest.mark.parametrize("count,confounded", [(2, False), (3, True)])
+async def test_speculative_alias_is_the_same_setting_as_its_long_form(tmp_path, as_string, count, confounded):
+    def command(args):
+        return shlex.join(args) if as_string else args
+
+    alias = ["-sc" if arg == "--speculative-config" else arg for arg in arguments(count)]
+    baseline, _ = await report_from_launch_metadata(tmp_path, "baseline", command(arguments(2)))
+    current, launch = await report_from_launch_metadata(tmp_path, "current", command(alias))
+    assert "--speculative-config=" in str(launch["value"])
+    diff = compare_baseline(current, baseline).baseline["targets"][0]["configuration_diff"]
+    row = next(row for row in diff["fields"] if row["field"] == LAUNCH_FIELD)
+    assert row["change"] == ("changed" if confounded else "no_observed_change")
+    assert diff["confounded"] is confounded
+    current.observations["targets"]["local"]["deployment"]["intended_change"] = SPECULATION
+    diff = compare_baseline(current, baseline).baseline["targets"][0]["configuration_diff"]
+    assert diff["launch_comparison"]["status"] == "checked"
+    assert [setting["flag"] for setting in diff["launch_comparison"]["settings"]] == (
+        ["--speculative-config"] if confounded else [])
+
+
 def test_tensor_parallel_alias_is_an_additional_individual_setting_change():
     before = evidence(arguments(2, "--enforce-eager", "-tp", "2"))
     after = evidence(arguments(3, "--enforce-eager", "--tensor-parallel-size=4"))
