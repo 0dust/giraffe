@@ -1306,7 +1306,7 @@ function inlineAnswerRequests(check,report) {
 function responseSavingNote(record,report) {
   const text=record.output||'',calls=record.tool_calls||[],policy=reportConfig(report).retention||'failures';
   // Text without its quoted image data is shorter than the response, but says so itself.
-  if(text&&!text.includes('[image data omitted]')&&record.output_chars>[...text].length)return 'Response truncated';
+  if(text&&!text.includes('[image data omitted ')&&record.output_chars>[...text].length)return 'Response truncated';
   if(text||calls.length)return '';
   if(['failed','timeout','timed_out'].includes(record.status)&&!(record.output_chars>0)){
     if(serverRejected(record))return errorWithServerMessage(record);

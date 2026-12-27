@@ -412,7 +412,9 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   the run journal or logs, and is not shown in results or by `giraffe validate` and
   `giraffe preview`. If the server quotes the image data in an error or an answer, or a
   server or collector reports it as a name or an ID, Giraffe replaces it with
-  `[image data omitted]` before saving it or sending it to a judge. Answers are scored as received. Each response is checked against every image of
+  `[image data omitted 3f2a91c04b7e]` before saving it or sending it to a judge. The code is
+  the start of the SHA-256 of the replaced characters, so different names and IDs stay
+  different. Answers are scored as received. Each response is checked against every image of
   the run, and only the matching characters are replaced. If the answer is another image,
   a header of 20 or more characters that both share is replaced too, so a judge sees the
   rest of that answer without it. Fragments shorter than 23 characters that do not follow

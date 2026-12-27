@@ -19,7 +19,8 @@ from pydantic import BaseModel
 _IMAGE_SHAPE = '{"type": "image_url", "image_url": {"url": "data:image/<type>;base64,<data>"}}'
 _DATA_URL = re.compile(r"data:(image/[A-Za-z0-9.+-]+);base64,")
 _OMITTED = re.compile(r"omitted:image/[A-Za-z0-9.+-]+;bytes=\d+;sha256=[0-9a-f]{64}")
-IMAGE_DATA_OMITTED = "[image data omitted]"
+# In place of quoted data. The start of its SHA-256 keeps different texts different, as names and IDs are compared.
+IMAGE_DATA_OMITTED = re.compile(r"\[image data omitted [0-9a-f]{12}\]")
 # "+", "/" and "=" as JSON or a URL may escape them.
 _ESCAPED_PLUS = re.compile(r"(?:\\{1,8}u00|%)2[bB]")
 _ESCAPED_SLASH = re.compile(r"\\{1,8}/|(?:\\{1,8}u00|%)2[fF]")
@@ -203,15 +204,8 @@ def without_quoted_images(value: Any, images: ImageData | None) -> Any:
     if not images or value is None or isinstance(value, (int, float)):
         return value
     if isinstance(value, dict):
-        cleaned = {}
-        for key, item in value.items():
-            name = new = without_quoted_images(key, images) if isinstance(key, str) else key
-            number = 1
-            while new in cleaned:  # Two keys can differ only in their image data. Keep both entries.
-                number += 1
-                new = f"{name} ({number})"
-            cleaned[new] = without_quoted_images(item, images)
-        return cleaned
+        return {without_quoted_images(key, images) if isinstance(key, str) else key: without_quoted_images(item, images)
+                for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         items = [without_quoted_images(item, images) for item in value]
         return tuple(items) if isinstance(value, tuple) else items
@@ -229,7 +223,8 @@ def without_quoted_images(value: Any, images: ImageData | None) -> Any:
         kept, end = [], 0
         # Only what comes from the image: an answer can hold another file that starts with the same header.
         for start, stop in images.quotes_in(data, after_url=match["url"] is not None):
-            kept += ["".join(characters[end:start]), IMAGE_DATA_OMITTED]
+            digest = hashlib.sha256("".join(characters[start:stop]).encode()).hexdigest()[:12]
+            kept += ["".join(characters[end:start]), f"[image data omitted {digest}]"]
             end = stop
         return "".join([*kept, *characters[end:]])
 

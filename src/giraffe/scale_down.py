@@ -550,7 +550,8 @@ def ingest_deployment(run, target, evidence):
                 limit("Invalid collected lifecycle snapshot.")
                 continue
             if len(evidence.snapshots) < MAX_SCALE_DOWN_SNAPSHOTS:
-                evidence.snapshots.append(snapshot)
+                # Its IDs are compared with those of requests, which are cleaned too, and published during the run.
+                evidence.snapshots.append(without_quoted_images(snapshot, run.images))
                 changed = True
             else:
                 limit("Lifecycle snapshot limit reached.")
@@ -617,9 +618,7 @@ async def execute(run, target, client, fixtures, *, collector_task=None):
         }
         run.emit("scale_down_updated", target.name, "scale_down",
                  scale_down=evidence.model_dump(mode="json", exclude={"snapshots"}),
-                 # The live view and the journal get the collector's text before the report is assembled and cleaned.
-                 scale_down_snapshots=without_quoted_images(
-                     [snapshot.model_dump(mode="json") for snapshot in new_snapshots], run.images),
+                 scale_down_snapshots=[snapshot.model_dump(mode="json") for snapshot in new_snapshots],
                  scale_down_control=status)
         published_snapshots = len(evidence.snapshots)
 

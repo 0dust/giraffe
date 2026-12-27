@@ -299,7 +299,7 @@ def server_error_message(body: bytes, content_type: str | None, *, secrets: Iter
     if len(message) > MAX_SERVER_MESSAGE_CHARS:
         cut = MAX_SERVER_MESSAGE_CHARS - 1
         # Never leave a partial marker that reads like server text.
-        cut = next((match.start() for match in re.finditer(f"{re.escape(REDACTED)}|{re.escape(IMAGE_DATA_OMITTED)}", message)
+        cut = next((match.start() for match in re.finditer(f"{re.escape(REDACTED)}|{IMAGE_DATA_OMITTED.pattern}", message)
                     if match.start() < cut < match.end()), cut)
         message = message[:cut].rstrip() + "…"
     return message or None
