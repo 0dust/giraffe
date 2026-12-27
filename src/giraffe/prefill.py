@@ -204,13 +204,14 @@ async def execute(run, target, client):
                 [preparation["messages"]], (builder(preparation["filler_chars"]) for builder in builders[1:]),
             )
             # One failed read ends them all, so a slow metrics endpoint cannot use up the time for requests.
+            answered = set()
             before = failed_read or (await read_vllm_prefill(run, target) if server_wide is not None else None)
             for request in length_requests(config, length, unique_messages, counts, tokenizer=entry["tokenizer"],
                                            token_count_scope=entry["token_count_scope"]):
                 if before is not None and request.workload["planned_cache"] == PLANNED_CACHE[CACHE_HIT]:
                     after = before if "reason" in before else await read_vllm_prefill(run, target)
                     # Saved reports turn keys into strings; use them here too so both read alike.
-                    server_wide[str(length)] = vllm_prefill_interval(before, after)
+                    server_wide[str(length)] = vllm_prefill_interval(before, after, answered)
                     if "reason" in after and failed_read is None:
                         failed_read = {"reason": f"Giraffe stopped reading vLLM's metrics after a failed read. {after['reason']}"}
                 record = await run.request(target, client, request)
@@ -221,6 +222,7 @@ async def execute(run, target, client):
                 if context_rejection(record):
                     entry.update(exclusion="context_rejected", reason="The server rejected this prompt for context length.")
                     return
+                answered.add(record.observed_model)
     finally:
         for length in settings.input_tokens:
             for condition in PLANNED_CACHE:
@@ -381,8 +383,8 @@ def _server_wide_exclusion(reading, records, planned):
                    "The metrics endpoint does not cover every request."))
     # vLLM labels its metrics with the name its responses use, except for adapters.
     model = reading.get("model")
-    answered = ", ".join(sorted({sanitize(record.observed_model or "") for record in records}))
-    if not model or model != answered:
+    if not model or any(record.observed_model != model for record in records):
+        answered = ", ".join(sorted({sanitize(record.observed_model or "") for record in records}))
         return (f"vLLM's metrics are for model {model or 'unknown'}, but the responses name {answered or 'no model'}. "
                 "An adapter, a gateway alias or another server's metrics can cause this.")
     prompt_tokens = sum(record.input_tokens for record in records)

@@ -144,8 +144,9 @@ ENGINE_METRIC_REFERENCES = {
 VLLM_PREFILL_SERIES = ("vllm:request_prefill_kv_computed_tokens_sum", "vllm:request_prefill_kv_computed_tokens_count",
                        "vllm:request_prefill_time_seconds_sum", "vllm:request_prefill_time_seconds_count",
                        PROMPT_SOURCE_COUNTER)
-# When the serving process created the histogram. Some vLLM setups do not publish it.
-VLLM_PREFILL_CREATED = "vllm:request_prefill_time_seconds_created"
+# When the serving process and its counters started. Some vLLM setups publish only some of these, or none.
+VLLM_START_SERIES = ("process_start_time_seconds", "vllm:request_prefill_kv_computed_tokens_created",
+                     "vllm:request_prefill_time_seconds_created", "vllm:prompt_tokens_by_source_created")
 CLOCK_EVENTS_METRIC = "DCGM_EXP_CLOCK_EVENTS_COUNT"
 GPU = {
     "DCGM_FI_DEV_FB_USED_BYTES": ("memory", "gauge", "bytes"),
@@ -949,22 +950,22 @@ async def read_runtime_metrics(config, target, url, timeout, parse_body):
 
 def _parse_vllm_prefill(body, target, config, *, read_started_ms):
     """vLLM's prefill counters as samples ``_counter_intervals`` can check, or why they are unusable."""
-    samples, created = [], []
+    samples, started = [], []
     for line in body.decode("utf-8").splitlines():
         name = re.match(r"\s*([^\s{]+)", line)
-        if not name or name[1] not in (*VLLM_PREFILL_SERIES, VLLM_PREFILL_CREATED):
+        if not name or name[1] not in VLLM_PREFILL_SERIES + VLLM_START_SERIES:
             continue
         name, match = name[1], LINE.fullmatch(line)
         labels = strict_labels(match[2]) if match else None
         if (labels is None or not 0 <= (value := float(match[3])) < 2**53
-                or name not in ("vllm:request_prefill_time_seconds_sum", VLLM_PREFILL_CREATED) and not value.is_integer()):
+                or name not in ("vllm:request_prefill_time_seconds_sum", *VLLM_START_SERIES) and not value.is_integer()):
             return {"reason": "The metrics endpoint returned invalid vLLM prefill series."}
         # vLLM sends no timestamps. A cached copy's counters can miss these prompts or include earlier ones.
         if match[4] and not read_started_ms <= float(match[4]) <= time.time() * 1000:
             return {"reason": "The metrics endpoint returned vLLM prefill series timestamped outside Giraffe's read, "
                               "so they may not cover these prompts."}
-        if name == VLLM_PREFILL_CREATED:
-            created.append([sorted(labels.items()), value])
+        if name in VLLM_START_SERIES:
+            started.append((name, sorted(labels.items()), value))
             continue
         if name == PROMPT_SOURCE_COUNTER:
             # Without its source, this counter must match the histograms' engine and model labels.
@@ -974,7 +975,7 @@ def _parse_vllm_prefill(body, target, config, *, read_started_ms):
     if not {sample["family"] for sample in samples}.issuperset(VLLM_PREFILL_SERIES):
         return {"reason": "The metrics endpoint lacks vLLM's prefill time histogram, computed-token histogram or count "
                           "of locally computed prompt tokens. They need vLLM 0.16.0 or later with statistics logging on."}
-    return {"status": states.TELEMETRY_AVAILABLE, "samples": samples, "created": sorted(created)}
+    return {"status": states.TELEMETRY_AVAILABLE, "samples": samples, "started": sorted(started)}
 
 
 async def read_vllm_prefill(run, target):
@@ -1299,11 +1300,13 @@ def _counter_intervals(snapshots, families, *, matching=True):
     return intervals, excluded
 
 
-def vllm_prefill_interval(before, after):
-    """What vLLM's prefill counters recorded between two reads, or why they cannot supply a rate."""
+def vllm_prefill_interval(before, after, answered):
+    """What vLLM's prefill counters recorded between two reads, or why they cannot supply a rate.
+
+    ``answered`` holds the model names in the responses, which reports already keep in full."""
     if reason := before.get("reason") or after.get("reason"):
         return {"reason": reason}
-    if before["created"] != after["created"]:
+    if before["started"] != after["started"]:
         return {"reason": "vLLM's metrics came from different server processes, such as after a restart or from "
                           "another replica."}
     intervals, _ = _counter_intervals([before, after], VLLM_PREFILL_SERIES)
@@ -1319,8 +1322,12 @@ def vllm_prefill_interval(before, after):
     if local != computed:
         return {"reason": "vLLM's computed-token histogram and counter disagree. Other traffic or a separate prefill "
                           "worker can cause this."}
-    models = {sanitize(dict(labels).get("model_name", "")) for labels, count in requests.items() if count}
-    return {"model": ", ".join(sorted(models)), "requests": int(sum(requests.values())), "computed_tokens": int(sum(computed.values())),
+    models = {dict(labels).get("model_name", "") for labels, count in requests.items() if count}
+    if len(models) > 1:
+        return {"reason": "vLLM's metrics count requests for several models."}
+    # Two names can redact alike, so keep an exact match and redact only a name the responses did not give.
+    model = "".join(models)
+    return {"model": model if model in answered else sanitize(model), "requests": int(sum(requests.values())), "computed_tokens": int(sum(computed.values())),
             "prefill_seconds": sum(seconds.values())}
 
 

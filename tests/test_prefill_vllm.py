@@ -329,21 +329,25 @@ def test_counters_timestamped_outside_the_read_are_unavailable(monkeypatch, offs
         assert "timestamped outside Giraffe's read" in row["reason"]
 
 
-def created(endpoint, text, when):
-    return text + f'vllm:request_prefill_time_seconds_created{{engine="0",model_name="fake-model"}} {when}\n'
+LABELS = 'engine="0",model_name="fake-model"'
+STARTED = ["process_start_time_seconds", f"vllm:request_prefill_time_seconds_created{{{LABELS}}}",
+           f"vllm:request_prefill_kv_computed_tokens_created{{{LABELS}}}",
+           f'vllm:prompt_tokens_by_source_created{{{LABELS},source="local_compute"}}']
 
 
 def test_one_server_process_keeps_the_rate(monkeypatch):
-    server_wide = rows(run(monkeypatch, render=lambda endpoint, text: created(endpoint, text, 1.798312291860405e+09)))
+    started = "".join(f"{series} 1.798312291860405e+09\n" for series in STARTED)
+    server_wide = rows(run(monkeypatch, render=lambda _, text: text + started))
     assert {row["state"] for row in server_wide.values()} == {"measured"}
 
 
-@pytest.mark.parametrize("replaced", [
-    lambda endpoint, text: created(endpoint, text, 1.7983122919e+09), lambda endpoint, text: text])
-def test_reads_from_different_server_processes_are_unavailable(monkeypatch, replaced):
-    # The other process's counters fit this run, so only its creation time tells them apart.
+@pytest.mark.parametrize("series", STARTED)
+@pytest.mark.parametrize("later", [" 1.7983122919e+09", None])
+def test_reads_from_different_server_processes_are_unavailable(monkeypatch, series, later):
+    # The other process's counters fit this run, so only its start time tells them apart.
     def render(endpoint, text):
-        return created(endpoint, text, 1.7983e+09) if endpoint.totals["tokens"] < 5000 else replaced(endpoint, text)
+        when = " 1.7983e+09" if endpoint.totals["tokens"] < 5000 else later
+        return text + f"{series}{when}\n" if when else text
 
     server_wide = rows(run(monkeypatch, render=render))
     assert server_wide[1024]["state"] == "measured"
@@ -366,6 +370,26 @@ def test_every_response_must_name_the_metrics_model(monkeypatch, names):
     assert server_wide_row(reading, records, 3)["state"] == "measured"
     records = [record.model_copy(update={"observed_model": name}) for record, name in zip(records, names, strict=True)]
     assert "but the responses name" in server_wide_row(reading, records, 3)["reason"]
+
+
+@pytest.mark.parametrize(("metrics", "state"), [("company/sk-7B", "measured"), ("company/sk-72B", "unavailable")])
+def test_model_names_that_redact_alike_stay_distinct(monkeypatch, metrics, state):
+    report = run(monkeypatch, target={"model": "company/sk-7B"},
+                 render=lines(lambda line: line.replace("fake-model", metrics)))
+    restored = RunReport.model_validate_json(report.model_dump_json())
+    assert {row["state"] for row in (rows(report) | shown(restored)).values()} == {state}
+    assert "sk-72B" not in report.model_dump_json()
+
+
+def test_requests_counted_for_several_models_are_unavailable(monkeypatch):
+    # A gateway can publish several models' counters together, and their totals cannot be matched to responses.
+    def render(endpoint, text):
+        done = endpoint.totals["token_count"] // 3
+        return second_engine(endpoint, text, tokens=done * 9, requests=done, seconds=done / 1000).replace(
+            'engine="1",model_name="fake-model"', 'engine="1",model_name="other"')
+
+    for row in rows(run(monkeypatch, render=render)).values():
+        assert row["reason"] == "vLLM's metrics count requests for several models."
 
 
 def test_an_idle_second_model_keeps_the_rate(monkeypatch):

@@ -803,11 +803,11 @@ valid and from the same engines in both reads. Any timestamps on them must fall
 within Giraffe's read, which rules out stamped copies from a caching exporter.
 A decode worker with a separate prefill worker leaves the row unavailable.
 
-The metrics' `model_name` must match the model named in the responses. An adapter
-or a gateway alias answers under another name, so its row stays unavailable.
-Giraffe also withholds the rate when vLLM's histogram creation time changes
-between reads, which shows a restart or another replica. vLLM does not publish
-that time with several API server processes.
+The metrics must count these requests under one `model_name`, and every response
+must name that model. An adapter or a gateway alias answers under another name,
+so its row stays unavailable. Giraffe also withholds the rate when a process
+start time or counter creation time changes between reads, which shows a restart
+or another replica. vLLM publishes neither with several API server processes.
 
 These checks catch most other traffic and replicas, but cannot rule them out.
 Metrics do not name the requests they cover, so another replica of the same model
