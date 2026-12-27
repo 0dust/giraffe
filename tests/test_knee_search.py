@@ -76,7 +76,7 @@ def test_recheck_peak_when_both_orders_share_the_same_drain_bias():
     for level, rate in rates.items():
         window = {"throughput_rps": rate, "average_concurrency": level if level != 64 else 61.8,
                   "relative_error": 0, "sent": 912}
-        latest[level] = {"concurrency": level, "throughput_rps": rate, "windows": [window, window]}
+        latest[level] = {"concurrency": level, "windows": [window, window], **window}
     level, estimate, reason = next_measurement(latest, list(latest.values()), 64)
     assert level == 64 and estimate is None and "drain" in reason
 
@@ -88,5 +88,37 @@ def test_gradual_drift_cannot_hide_behind_adjacent_agreement():
 
     points = [point(100), point(109), point(118)]
     assert next_measurement({1: points[-1]}, points[1:], 64)[0] == 2
+    level, estimate, reason = next_measurement({1: points[-1]}, points, 64)
+    assert level is estimate is None and "changed" in reason
+
+
+@pytest.mark.parametrize("delta", [-1e-12, 0, 1e-12])
+@pytest.mark.parametrize("peaks", [(32, 64), (64, 32)])
+def test_competing_peak_drain_does_not_depend_on_measured_winner(peaks, delta):
+    latest = {}
+    for level in (1, 2, 4, 8, 16, *peaks, 12, 14, 15):
+        slots = min(level, 16)
+        rate = slots / (.8 + .02 * slots) + (delta if level == 64 else 0)
+        if level == 16:
+            rate = 174 / (10 * 1.12 + 1.08)
+        occupancy = {16: rate * 1.12, 32: 32 - 16 / 120, 64: 64 - 96 / 240}
+        window = {"throughput_rps": rate, "average_concurrency": occupancy.get(level, level),
+                  "relative_error": .001, "sent": {16: 174, 32: 1920, 64: 3840, 15: 900}.get(level, 512)}
+        latest[level] = {"concurrency": level, "windows": [window, window], **window}
+    level, estimate, reason = next_measurement(latest, list(latest.values()), 64)
+    assert level == 64 and estimate is None and "drain" in reason
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_one_noisy_window_cannot_dilute_precise_evidence_across_attempts(reverse):
+    def point(rate, other, error):
+        window = {"average_concurrency": 1, "relative_error": .01, "sent": 12}
+        windows = [dict(window, throughput_rps=rate), dict(window, throughput_rps=other, relative_error=error)]
+        return {"concurrency": 1, "windows": windows, "average_concurrency": 1,
+                "throughput_rps": 2 / (1 / rate + 1 / other)}
+
+    points = [point(100, 100, .01), point(112, 104, .04)]
+    if reverse:
+        points.reverse()
     level, estimate, reason = next_measurement({1: points[-1]}, points, 64)
     assert level is estimate is None and "changed" in reason

@@ -287,9 +287,9 @@ def test_unreliable_second_measurement_cannot_support_a_knee(monkeypatch, behavi
     result = check(report, "knee")
     assert result.status == "inconclusive" and result.metrics["knee"] is None
     assert result.metrics["stop_reason"] and peak == 2
-    first, *replaced, last = result.metrics["points"]
-    assert all(p["superseded"] for p in replaced)
-    assert bool(replaced) == (behavior == "noisy")
+    first, last = result.metrics["points"]
+    if behavior == "noisy":
+        assert "changed between measurements" in result.metrics["stop_reason"]
     assert first["complete"] and first["errors"] == 0
     assert (last["errors"] > 0) == (behavior != "noisy")
     assert_reasons(result, "knee_not_established", sentence="No knee established.")
@@ -422,3 +422,26 @@ def test_excluding_knee_preserves_other_baseline_regressions(monkeypatch):
     assert compared.status == "fail" and compared.metrics["regressions"] > 0
     assert_reasons(compared, "baseline_regression", uncompared_reason_codes=["knee_unsupported"],
                    sentence="Knee discovery is excluded")
+
+
+@pytest.mark.parametrize("transition", [54, 55, 56])
+def test_serial_speed_change_cannot_masquerade_as_scaling(monkeypatch, transition):
+    worker = asyncio.Semaphore(1)
+
+    class ChangingClient(FakeClient):
+        delay = 0
+        closed = []
+        scenarios = []
+
+        async def execute(self, spec, **kwargs):
+            async with worker:
+                n = len(self.scenarios) + 1
+                await asyncio.sleep(.160 if n <= 6 else .144 if n <= transition else .100)
+                return await super().execute(spec, **kwargs)
+
+    monkeypatch.setattr(runner, "LLMClient", ChangingClient)
+    config = configured(limits={"min_samples": 5})
+    result = check(run_virtual(monkeypatch, runner.run_suite(config)), "knee")
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert_reasons(result, "knee_not_established", sentence="changed between measurements")
+    assert len(result.evidence_ids) == 12 and result.metrics["tested_range"] == [1, 1]

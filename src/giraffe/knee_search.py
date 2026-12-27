@@ -19,19 +19,14 @@ def _full(window, level):
 
 
 def _changed(points):
-    """Compare against every previous pair at this level, including superseded ones."""
-    current = points[-1]
-    level = current["concurrency"]
-    for prior in points[:-1]:
-        if prior["concurrency"] != level:
-            continue
-        # Compare whole pairs for noisy pilots. Variation within each
-        # fixture and order cannot be inflated by a shift between attempts.
-        windows = prior["windows"] + current["windows"]
-        observations = [prior, current] if max(map(_error, windows)) > _MAX_ERROR else windows
-        if max(w["throughput_rps"] for w in observations) > 1.1 * min(_full(w, level) for w in observations):
-            return True
-    return False
+    """Keep each precise window as evidence even if another order is noisy."""
+    level = points[-1]["concurrency"]
+    observations = []
+    for point in points:
+        if point["concurrency"] == level:
+            observations.append(point)
+            observations.extend(w for w in point["windows"] if _error(w) <= _MAX_ERROR)
+    return max(w["throughput_rps"] for w in observations) > 1.1 * min(_full(w, level) for w in observations)
 
 
 def _reversal(rates):
@@ -110,8 +105,11 @@ def next_measurement(latest, points, cap):
         top = max(curve, key=curve.get)
         if choose(curve, cap)[1] != estimate:
             return _revisit(latest, near, "The two measurement windows did not establish the same knee.")
-        if curve[estimate] < .95 * _full(order[top], top):
-            return _revisit(latest, [estimate, top], "The peak was sensitive to drain.")
+        # A slightly slower measured level can have more idle slots than
+        # the observed peak. Challenge the candidate against both.
+        adjusted_top = max(order, key=lambda c: _full(order[c], c))
+        if curve[estimate] < .95 * _full(order[adjusted_top], adjusted_top):
+            return _revisit(latest, [estimate, adjusted_top], "The peak was sensitive to drain.")
         for c, w in order.items():
             if c < estimate and _full(w, c) >= .95 * curve[top]:
                 return _revisit(latest, [c, top], "A lower level could reach the plateau without idle time during drain.")

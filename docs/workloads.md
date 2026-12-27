@@ -202,10 +202,10 @@ window already that large does not grow. A run can still require thousands
 of requests. The same request and time limits apply throughout.
 
 Earlier attempts stay visible as superseded. Giraffe uses the latest pair
-for each level and checks it against every earlier attempt at that level.
-For noisy samples it compares the combined rates of the two pairs. For
-precise samples it compares all four window rates. A difference over 10%
-after allowing for idle slots prevents an estimate.
+for each level. It compares the combined rates of all attempts at that
+level and retains each individual window with a relative standard error
+of at most 2.5% in the same comparison. A difference over 10% after
+allowing for idle slots prevents an estimate, even on the first pair.
 
 A candidate must reach 95% of the highest measured throughput, after a gain
 of at least 25% on a measured doubling. Two higher levels must stay in that
@@ -214,11 +214,11 @@ Giraffe probes gaps near the boundary until it has measured the first qualifying
 integer and its lower neighbour. Every new point can move the boundary.
 
 Both window orders must independently support the same estimate as the
-combined curve. Giraffe checks whether filling idle slots at the observed
-mean request duration could move a lower level into the band or raise the
-peak enough to exclude the candidate. Only measured rates support an
-estimate. If the boundary remains sensitive to drain or variation at the
-growth limit, discovery is inconclusive.
+combined curve. At every measured level Giraffe checks whether filling idle
+slots at the observed mean request duration could move a lower level into
+the band or raise the peak enough to exclude the candidate. Only measured
+rates support an estimate. If the boundary remains sensitive to drain or
+variation at the growth limit, discovery is inconclusive.
 
 To decide where to collect more evidence, Giraffe estimates variation in
 client request duration separately for each fixture within each window.
