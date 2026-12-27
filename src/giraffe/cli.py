@@ -977,6 +977,8 @@ def _main(argv: list[str] | None = None) -> int:
                 for sentence in summary.get("load_levels", []):
                     print(sentence)
                 print(f"Comparison: {status}. {summary['reason']}")
+                if improvement := summary.get("improvement"):
+                    print(improvement)
                 for name, rates in prefill_rates.items():
                     for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
                         print(f"{'  ' * indent}{line}")
