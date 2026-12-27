@@ -1116,77 +1116,91 @@ def _gain_established(metric: str, current: tuple, old: tuple, minimum: int, thr
                       rate_threshold: float) -> bool:
     """Whether a better metric is an improvement, not a result of which requests were measured.
 
-    Repeats the comparison with every unmeasured request counted against the gain: the best result in the
-    baseline, the worst in the current run. ``current`` and ``old`` come from ``_measured_for``."""
+    Repeats the comparison on the work both runs set out to do, with every unmeasured request counted against
+    the gain: the best result in the baseline, the worst in the current run. A run whose requests were all
+    slower or equal can then never show a better timing. ``current`` and ``old`` come from ``_measured_for``."""
     # A question that neither run measured, such as one without an answer check, favors neither run.
     known = {record.fixture_id for _, measured, _, _ in (current, old) for record in measured}
     # Finite, so percentiles can interpolate, but beyond any real measurement.
     high = 1.0 if metric.endswith("_rate") else 1e15
     worst, best = (0.0, high) if metric in _HIGHER_IS_BETTER else (high, 0.0)
     assumed = tuple(
-        [value] * (unrecorded + sum(record.fixture_id in known for record in records) - len(measured))
-        for value, (records, measured, _, unrecorded) in ((worst, current), (best, old)))
+        [value] * (missing + sum(record.fixture_id in known for record in records) - len(measured))
+        for value, (records, measured, _, missing) in ((worst, current), (best, old)))
     return _better_beyond_threshold(_compare_metric(
         metric, current[2], old[2], minimum, threshold, rate_threshold=rate_threshold, assumed=assumed))
 
 
-def _conversation_turns(records: list[RequestRecord]) -> set[tuple]:
-    return {(record.workload.get("mode"), record.workload.get("turn_id")) for record in records}
+def _in_sending_order(records: list[RequestRecord]) -> list[RequestRecord]:
+    return sorted(records, key=lambda record: (record.dispatch_ms is None, record.dispatch_ms or 0))
 
 
-def _unrecorded_requests(report: RunReport, target: str, check: str, records: list[RequestRecord],
-                         sent_turns: set[tuple]) -> int:
-    """Planned requests of this result group that were never sent and so left no record.
+def _shared_work(runs: tuple[RunReport, RunReport], target: str, check: str,
+                 cohorts: tuple[list[RequestRecord], list[RequestRecord]]) -> list[tuple[list[RequestRecord], int]]:
+    """Each run's requests within the work both runs set out to do, and how many of those it never sent.
 
-    ``sent_turns`` are the conversation turns that either run sent. Traffic that repeats until its time
-    is up, such as maintained concurrency, has no planned count to miss."""
-    first = records[0]
-    metrics = next((item.metrics for item in report.checks if item.id == check and item.target == target), {})
-    conversations = []
-    planned, recorded = 0, len(records)
-    if check == "sessions":
-        conversations = (metrics.get("sessions") or {}).get("sessions", [])
-    elif check == "multi_user":
-        user = next((user for window in (metrics.get("multi_user") or {}).get("windows", [])
-                     if window["id"] == first.workload.get("window_id")
-                     for user in window["users"] if user["user_id"] == first.workload.get("user_id")), {})
-        planned = user.get("offer_accounting", {}).get("planned") or 0
-        # The end of the window cuts a conversation without a failure, like any other repeated traffic.
-        conversations = [item for item in user.get("conversations", []) if item.get("stopped_before_cutoff")]
+    A planned request counts whatever stopped it. Traffic that repeats until its time is up has no plan, and
+    a slower server reaches less of it, so only as many requests as both runs sent are compared."""
+    first = cohorts[0][0]
+    metrics = [next((item.metrics for item in run.checks if item.id == check and item.target == target), {})
+               for run in runs]
+    planned, repeats = [0, 0], False
+    if check in {"sessions", "multi_user"}:
+        users = [next((user for window in (values.get("multi_user") or {}).get("windows", [])
+                       if window["id"] == cohort[0].workload.get("window_id")
+                       for user in window["users"] if user["user_id"] == cohort[0].workload.get("user_id")), {})
+                 for values, cohort in zip(metrics, cohorts)]
+        if check == "sessions" or first.workload.get("session_id"):
+            conversations = [user.get("conversations") or (values.get("sessions") or {}).get("sessions", [])
+                             for user, values in zip(users, metrics)]
+            # Starting a conversation plans all of its turns.
+            started = [{(item["id"], turn) for item in items for turn in range(item["planned_turns"])}
+                       for items in conversations]
+            sent = [{(record.workload.get("session_id"), record.workload.get("turn_id")): record for record in cohort}
+                    for cohort in cohorts]
+            turns = started[0] & started[1] & (sent[0].keys() | sent[1].keys())
+            return [([records[turn] for turn in records if turn in turns], len(turns - records.keys()))
+                    for records in sent]
+        planned = [(user.get("offer_accounting") or {}).get("planned") or 0 for user in users]
+        repeats = not any(planned)
     elif check == "load":
-        point = first.load_point
-        if point.get("pattern") != "interference":
-            planned = next((group.get("scheduled") or 0 for item in metrics.get("points", [])
-                            if item["id"] == point["point_id"]
-                            for group in item.get("groups", []) if group["shape"] == point.get("shape")), 0)
+        repeats = first.load_point.get("pattern") in {"concurrent", "interference"}
+        if not repeats:
+            planned = [next((group.get("scheduled") or 0 for item in values.get("points", [])
+                             if item["id"] == cohort[0].load_point["point_id"] for group in item.get("groups", [])
+                             if group["shape"] == cohort[0].load_point.get("shape")), 0)
+                       for values, cohort in zip(metrics, cohorts)]
     else:
-        conditions = report.observations.get("targets", {}).get(target, {}).get("conditions", [])
-        planned = next((row.get("planned") or 0 for row in conditions if row.get("planned_kind") == "exact"
-                        and row["condition"]["id"] == first.condition_id), 0)
-        recorded = sum(record.target == target and record.condition_id == first.condition_id
-                       for record in report.requests)
-    # A conversation stops at its first failed turn, so its later turns are never sent.
-    skipped = sum((item["mode"], turn) in sent_turns for item in conversations
-                  for turn in range(len(item["turns"]), item["planned_turns"]))
-    return max(0, planned - recorded) + skipped
+        # Every other check sends a fixed list in order, so a request is missing if only the other run sent it.
+        repeats = first.scenario == "sustained"
+    sizes = [len(cohort) for cohort in cohorts]
+    count = min(sizes) if repeats else max(*planned, *sizes)
+    return [(_in_sending_order(cohort)[:count], max(0, count - len(cohort))) for cohort in cohorts]
 
 
-def _measured_for(metric: str, records: list[RequestRecord], values: list[float],
-                  timed: dict[str, list[RequestRecord]], *, check: str, unrecorded: int) -> tuple:
-    """(recorded requests, measured requests, measured values, unrecorded requests) behind one metric."""
+def _measured_for(metric: str, work: tuple[list[RequestRecord], int], values: list[float],
+                  timed: dict[str, list[RequestRecord]], *, check: str) -> tuple:
+    """(requests, measured requests, measured values, requests never sent) behind one metric.
+
+    ``work`` comes from ``_shared_work``; ``values`` and ``timed`` cover the whole result group."""
+    records, missing = work
     if metric == "correctness_rate":
-        return records, [record for record in records if record.score is not None], values, unrecorded
+        measured = [record for record in records if record.score is not None]
+        return records, measured, [float(record.score) for record in measured], missing
     if metric.endswith("_rate"):
         # An exhausted output budget is a measured invalid response, but is left out of the error rate.
         unmeasured = states.REQUEST_OUTCOME_EXCLUDED - (
             {"budget_exhausted"} if metric == "valid_completion_rate" else set())
         measured = [record for record in records if request_outcome(record) not in unmeasured]
-        return records, measured, _metric_values(measured, check=check)[metric], unrecorded
+        return records, measured, _metric_values(measured, check=check)[metric], missing
     if metric in _CACHE_SPLIT_METRICS:
         # Requests known to belong to the other cache group are not missing from this one.
         other = {record.id for name in _CACHE_SPLIT_METRICS if name != metric for record in timed[name]}
         records = [record for record in records if record.id not in other]
-    return records, timed[_TAIL_TIMING_METRICS.get(metric, metric)], values, unrecorded
+    shared = {id(record) for record in records}
+    measured = [(record, value) for record, value in zip(timed[_TAIL_TIMING_METRICS.get(metric, metric)], values)
+                if id(record) in shared]
+    return records, [record for record, _ in measured], [value for _, value in measured], missing
 
 
 _LOAD_POINT_FIELDS = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
@@ -1572,7 +1586,7 @@ def _compare_load_tests(
             return "pass"
         return states.LOAD_ACCEPTANCE_NOT_ESTABLISHED
 
-    def failure_established(point, records):
+    def failure_established(point, records, current_records):
         """Whether the load scorer still fails the level when every request it did not measure had succeeded."""
         from .load_test import score_group
 
@@ -1586,12 +1600,23 @@ def _compare_load_tests(
         for group in point.get("groups", []):
             if group.get("status") != "fail" or group.get("scheduled") is None:
                 continue
-            # A concurrent level that was cut short has no planned count, so any number could have succeeded.
-            planned = 10**9 if point.get("cut_short") and point.get("pattern") == "concurrent" else group["scheduled"]
-            wrong = group["scored"] - group["correct"]
-            best = {**group, "error_percent": group["outcome_counts"]["errors"] / planned * 100 if planned else None,
-                    "correct_percent": (planned - wrong) / planned * 100 if planned else None}
-            if score_group(settings, point, best, records)["status"] == "fail":
+            planned, late = group["scheduled"], []
+            if point.get("pattern") == "concurrent":
+                # A slower server reaches fewer requests, so failures only the baseline reached do not count.
+                cohorts = [[record for record in cohort if (record.load_point or {}).get("shape") == group["shape"]]
+                           for cohort in (records, current_records)]
+                planned = min(map(len, cohorts))
+                late = _in_sending_order(cohorts[0])[planned:]
+            ignored = {record.id for record in late}
+            errors = group["outcome_counts"]["errors"] - sum(
+                request_outcome(record) in states.REQUEST_OUTCOME_ERRORS for record in late)
+            wrong = group["scored"] - group["correct"] - sum(
+                record.score is False and request_outcome(record) == "ok" for record in late)
+            best = {**group, "error_percent": errors / planned * 100 if planned else None,
+                    "correct_percent": (planned - wrong) / planned * 100 if planned else None,
+                    **{name: [item for item in group[name] if item not in ignored]
+                       for name in ("timing_violations", "unattributed_timing_violations")}}
+            if score_group(settings, point, best, [record for record in records if record.id not in ignored])["status"] == "fail":
                 return True
         return False
 
@@ -1705,7 +1730,7 @@ def _compare_load_tests(
                            reason="Request mix shifted by more than 10 percentage points; acceptance change is not attributable.")
             if row["acceptance_change"] == states.LOAD_ACCEPTANCE_GAINED:
                 if (min(item.get("dispatched") or 0 for item in (point, previous)) >= minimum
-                        and failure_established(previous, old_work)):
+                        and failure_established(previous, old_work, current_work)):
                     row["improved"] = True
                 else:
                     row["reason"] += _GAIN_NOT_ESTABLISHED
@@ -3779,13 +3804,11 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                             warnings.insert(0, {"code": "sample_uncertainty", "message": initial_uncertainty})
                         row["reason"] = " ".join(warning["message"] for warning in warnings)
                     elif row["status"] == "pass" and _better_beyond_threshold(row):
-                        sent_turns = _conversation_turns([*current_records, *old_records])
                         current_side, old_side = (
-                            _measured_for(metric, cohort, metrics[metric], timed, check=check,
-                                          unrecorded=_unrecorded_requests(run, name, check, cohort, sent_turns))
-                            for run, cohort, metrics, timed in (
-                                (report, current_records, current_metrics, current_timing),
-                                (baseline, old_records, old_metrics, old_timing)))
+                            _measured_for(metric, work, metrics[metric], timed, check=check)
+                            for work, metrics, timed in zip(
+                                _shared_work((report, baseline), name, check, record_cohorts),
+                                (current_metrics, old_metrics), (current_timing, old_timing)))
                         if _gain_established(metric, current_side, old_side, minimum, threshold, rate_threshold):
                             row["improved"] = True
                         else:

@@ -1,6 +1,7 @@
 """An established improvement is visible beside the baseline verdict and never replaces it (issue 174)."""
 import asyncio
 import json
+import random
 
 import httpx
 import pytest
@@ -266,12 +267,14 @@ def test_a_token_rate_gain_is_relative_to_the_assumed_baseline():
 
 
 def user_run(monkeypatch, cfg, answer):
-    """Run the multi-user check on a simulated clock; ``answer`` returns (seconds, text) for a request."""
+    """Run the multi-user check on a simulated clock; ``answer`` returns (seconds, text or None to fail)."""
     target, reports = cfg.targets[0], []
 
     async def respond(request):
         seconds, text = answer(json.loads(request.content)["messages"], asyncio.get_running_loop().time())
         await asyncio.sleep(seconds)
+        if text is None:
+            return httpx.Response(500, json={"error": {"message": "overloaded"}})
         body = {"choices": [{"delta": {"content": text}}]}
         end = {"choices": [{"delta": {}, "finish_reason": "stop"}], "usage": {"prompt_tokens": 64, "completion_tokens": 4}}
         return httpx.Response(200, text="".join(f"data: {json.dumps(part)}\n\n" for part in (body, end)) + "data: [DONE]\n\n")
@@ -308,12 +311,13 @@ def scheduled_run(monkeypatch, answers, seconds):
     return user_run(monkeypatch, cfg, answer)
 
 
-def conversation_run(monkeypatch, milliseconds, *, wrong=lambda *_: False, turns=8, last="Repeat.", duration=3):
-    """One user repeats fixed conversations; both functions take a conversation and turn number."""
-    prompts = [f"Turn {turn}. Repeat the name." for turn in range(turns - 1)] + [last]
+def conversation_run(monkeypatch, milliseconds, *, wrong=lambda *_: False, failed=lambda *_: False, last="Repeat.",
+                     duration=3, max_requests=None):
+    """One user repeats fixed 8-turn conversations; each function takes a conversation and turn number."""
+    prompts = [f"Turn {turn}. Repeat the name." for turn in range(7)] + [last]
     cfg = settings(levels=[1], duration_seconds=duration, think_time_seconds={"values": [0]},
                    conversations={"modes": ["fixed"], "turns": prompts}).model_copy(
-        update={"stream": True, "concurrency": 1, "context_limit": 4096})
+        update={"stream": True, "concurrency": 1, "context_limit": 4096, "max_requests": max_requests})
     conversations = []
 
     def answer(messages, _):
@@ -322,7 +326,8 @@ def conversation_run(monkeypatch, milliseconds, *, wrong=lambda *_: False, turns
             conversations.append(messages)
         position = len(conversations), turn
         name = messages[0]["content"].split("session: ")[1].split(".")[0]
-        return milliseconds(*position) / 1000, "WRONG" if wrong(*position) else name
+        text = None if failed(*position) else "WRONG" if wrong(*position) else name
+        return milliseconds(*position) / 1000, text
 
     return user_run(monkeypatch, cfg, answer)
 
@@ -354,17 +359,148 @@ def test_conversations_cut_short_in_both_runs_can_still_improve(monkeypatch, las
     assert {row["metric"] for row in rows if row.get("improved")} >= {"latency_ms", "latency_p95_ms"}
 
 
-@pytest.mark.parametrize("planned,kind,improved", [(12, "exact", True), (30, "exact", False), (30, "upper_bound", True)])
-def test_requests_cut_by_a_request_limit_count_against_a_gain(planned, kind, improved):
-    """A target can use up its share of max_requests without ending the run."""
-    before, current = twelve("before", (wrong, 0, 6)), twelve("current")
-    for record in current.requests:
-        record.condition_id = record.scenario
-    current.observations = {"targets": {"local": {"conditions": [
-        {"condition": {"id": current.requests[0].scenario}, "planned": planned, "planned_kind": kind}]}}}
-    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
-    row = next(row for row in rows if row["metric"] == "correctness_rate")
-    assert row["status"] == "pass" and row.get("improved", False) is improved
+def repeated_run(monkeypatch, milliseconds, *, failed=lambda _: False, max_requests=None):
+    """One user repeats separate questions for a second; each function takes a request number."""
+    cfg = settings(levels=[1], duration_seconds=1, profile=PROFILE, think_time_seconds={"values": [0]}).model_copy(
+        update={"stream": True, "concurrency": 1, "max_requests": max_requests})
+    sent = []
+
+    def answer(messages, _):
+        sent.append(messages)
+        return milliseconds(len(sent)) / 1000, None if failed(len(sent)) else "K7P4"
+
+    return user_run(monkeypatch, cfg, answer)
+
+
+def gains(outcome):
+    """The timing rows that are better as measured, and those of them named as improvements."""
+    rows = [row for row in outcome.baseline["targets"][0]["comparisons"] if not row["metric"].endswith("_rate")]
+    return ({row["metric"] for row in rows if "The gain is not established" in row["reason"] or row.get("improved")},
+            {row["metric"] for row in rows if row.get("improved")})
+
+
+@pytest.mark.parametrize("current_ms,cut", [
+    (41, {}),
+    (41, {"wrong": lambda *position: position == (4, 0)}),  # Answers after the window has closed.
+    (30, {"max_requests": 25}),
+    (13, {"wrong": lambda *position: position == (4, 0)}),
+    (13, {"failed": lambda *position: position == (4, 0)}),
+], ids=["window", "wrong-at-the-end", "request-limit", "wrong", "error"])
+def test_a_conversation_cut_for_any_reason_is_not_a_speedup(monkeypatch, current_ms, cut):
+    """Both runs start the last conversation, but only the baseline reaches its slow turns."""
+    def slow_end(conversation, turn):
+        return 100 if conversation == 4 and turn else 13
+
+    before = conversation_run(monkeypatch, slow_end, duration=1)
+    current = conversation_run(monkeypatch, lambda *position: max(current_ms, slow_end(*position)), duration=1, **cut)
+    assert len(before.requests) == 32 and len(user_conversations(current)) >= 4
+    measured, named = gains(compare_baseline(current, before))
+    assert "latency_p95_ms" in measured and not named
+
+
+@pytest.mark.parametrize("cut", [{}, {"max_requests": 20}, {"failed": lambda request: request > 15}],
+                         ids=["window", "request-limit", "error"])
+def test_a_slower_server_that_reaches_fewer_repeated_requests_is_not_faster(monkeypatch, cut):
+    before = repeated_run(monkeypatch, lambda request: 100 if 25 < request < 33 else 13)
+    current = repeated_run(monkeypatch, lambda _: 41, **cut)
+    assert len(before.requests) >= 32 > len(current.requests) >= 20
+    assert not gains(compare_baseline(current, before))[1]
+
+
+def test_a_faster_server_that_reaches_more_repeated_requests_is_an_improvement(monkeypatch):
+    before, current = repeated_run(monkeypatch, lambda _: 25), repeated_run(monkeypatch, lambda _: 13)
+    assert len(current.requests) > len(before.requests) + 20
+    assert gains(compare_baseline(current, before))[1] >= {"latency_ms", "latency_p95_ms", "first_output_ms"}
+
+
+def as_arrivals(report):
+    """The same load records sent on a schedule instead of at a maintained concurrency."""
+    for point in report.checks[0].metrics["points"]:
+        point.update(pattern="constant")
+    for record in report.requests:
+        record.load_point = {**record.load_point, "pattern": "constant"}
+    return report
+
+
+def traffic_run(traffic, run_id, latencies):
+    """One result group of 32 requests, sent in order."""
+    if traffic in {"concurrency", "schedule"}:
+        report = concurrent_report(32)
+        report.run_id = run_id
+        if traffic == "schedule":
+            as_arrivals(report)
+        report.requests = report.requests[-32:]
+        report.checks[0].metrics["points"] = report.checks[0].metrics["points"][1:]
+        if traffic == "schedule":
+            report.checks[0].metrics["points"][0]["groups"][0]["scheduled"] = 32
+    else:
+        report = run_with(latencies, run_id)
+    for index, (record, latency) in enumerate(zip(report.requests, latencies, strict=True)):
+        record.dispatch_ms, record.elapsed_ms, record.last_output_ms = index * 1000, latency, latency
+        record.first_output_ms, record.max_stream_gap_ms = latency / 2, latency / 10
+        if traffic == "schedule":
+            record.arrival_elapsed_ms, record.arrival_first_output_ms = latency, latency / 2
+        if traffic == "sustained":
+            record.check_ids, record.scenario = ["recovery"], "sustained"
+        if traffic == "conversations":
+            record.check_ids, record.scenario = ["sessions"], "session_fixed_turn1"
+            record.workload = {"mode": "fixed", "session_id": f"session-{index}", "turn_id": 1}
+            record.request_hash = "same-history"
+    if traffic == "conversations":
+        items = [{"id": f"session-{index}", "mode": "fixed", "planned_turns": 2, "turns": ["first", "second"]}
+                 for index in range(32)]
+        report.checks = [CheckResult(id="sessions", target="local", title="Sessions", status="pass", summary="",
+                                     metrics={"sessions": {"sessions": items}})]
+    return report
+
+
+def drop(report, records):
+    dropped = {record.id for record in records}
+    report.requests = [record for record in report.requests if record.id not in dropped]
+    for item in (report.checks[0].metrics.get("sessions") or {}).get("sessions", []):
+        if item["id"] in {record.workload["session_id"] for record in records}:
+            item["turns"] = ["first"]
+
+
+@pytest.mark.parametrize("traffic,reason", [
+    *((traffic, reason) for traffic in ("fixed", "sustained", "concurrency", "schedule", "conversations")
+      for reason in ("cut", "timeout", "cancelled", "unsent", "exhausted")),
+    ("schedule", "dropped"), ("conversations", "dropped"),  # Only these can lose requests from the middle.
+])
+def test_no_speedup_is_named_when_every_shared_request_is_slower_or_equal(traffic, reason):
+    better = 0
+    for seed in range(10):
+        rng = random.Random(f"{traffic}:{reason}:{seed}")
+        baseline = [rng.uniform(10, 12) for _ in range(32)]
+        lost = sorted(rng.sample(range(32), rng.randint(3, 10)))
+        if reason == "cut":
+            lost = list(range(32 - len(lost), 32))
+        for index in lost:
+            baseline[index] = 100
+        slower = rng.choice([1, 1.1, 3])
+        before, current = traffic_run(traffic, "before", baseline), traffic_run(
+            traffic, "current", [latency * rng.uniform(1, slower) for latency in baseline])
+        records = [current.requests[index] for index in lost]
+        if reason in {"cut", "dropped"}:
+            drop(current, records)
+        else:
+            {"timeout": lose, "cancelled": cancel, "unsent": unsent, "exhausted": exhaust}[reason](records)
+        measured, named = gains(compare_baseline(current, before))
+        better += bool(measured)
+        assert not named, seed
+    assert better  # The measured survivors did look faster.
+
+
+@pytest.mark.parametrize("traffic", ["fixed", "sustained", "concurrency", "schedule", "conversations"])
+def test_a_speedup_of_every_request_is_named_in_every_traffic(traffic):
+    before, current = (traffic_run(traffic, run_id, around(latency, 32))
+                       for run_id, latency in (("before", STEADY), ("current", FAST)))
+    if traffic in {"sustained", "concurrency"}:
+        drop(before, before.requests[24:])  # The slower baseline reached less.
+        if traffic == "concurrency":
+            point = before.checks[0].metrics["points"][0]
+            point.update(request_ids=[record.id for record in before.requests], dispatched=24)
+    assert gains(compare_baseline(current, before))[1] >= {"latency_ms", "latency_p95_ms", "first_output_ms"}
 
 
 def test_requests_dropped_before_sending_are_not_an_improvement(monkeypatch):
@@ -386,7 +522,7 @@ def test_a_fully_delivered_schedule_can_still_improve(monkeypatch):
 
 @pytest.mark.parametrize("scheduled,improved", [(12, True), (30, False)])
 def test_load_requests_dropped_before_sending_count_against_a_gain(scheduled, improved):
-    before, current = concurrent_report(), concurrent_report()
+    before, current = as_arrivals(concurrent_report()), as_arrivals(concurrent_report())
     for index, record in enumerate(before.requests):
         record.score = index % 2 == 0
     for point in current.checks[0].metrics["points"]:
@@ -398,20 +534,11 @@ def test_load_requests_dropped_before_sending_count_against_a_gain(scheduled, im
 @pytest.mark.parametrize("skipped,improved", [(0, True), (6, False)])
 def test_skipped_conversation_turns_count_against_a_gain(skipped, improved):
     """A conversation stops at its first failed turn, so its later turns are never sent."""
-    def report(run_id, sent, wrong_answers):
-        run = run_with(around(STEADY, sent), run_id)
-        for record in run.requests:
-            record.check_ids, record.scenario = ["sessions"], "session_fixed_turn2"
-            record.workload, record.request_hash = {"mode": "fixed", "turn_id": 2}, "same-history"
-        wrong(run.requests[:wrong_answers])
-        items = [{"mode": "fixed", "planned_turns": 3, "turns": ["a", "b", "c"] if index < sent else ["a"]}
-                 for index in range(12)]
-        run.checks = [CheckResult(id="sessions", target="local", title="Sessions", status="pass", summary="",
-                                  metrics={"sessions": {"sessions": items}})]
-        return run
-
-    outcome = compare_baseline(report("current", 12 - skipped, 0), report("before", 12, 6))
-    row = next(row for row in outcome.baseline["targets"][0]["comparisons"] if row["metric"] == "correctness_rate")
+    before, current = (traffic_run("conversations", run_id, around(STEADY, 32)) for run_id in ("before", "current"))
+    wrong(before.requests[:8])
+    drop(current, current.requests[:skipped])
+    rows = compare_baseline(current, before).baseline["targets"][0]["comparisons"]
+    row = next(row for row in rows if row["metric"] == "correctness_rate")
     assert (row["status"], row["current"]) == ("pass", 1) and row.get("improved", False) is improved
 
 
@@ -515,8 +642,8 @@ def test_newly_accepted_load_names_a_correctness_regression_at_that_level():
     summary = comparison_summary(compare_baseline(current, before))
     assert summary["comparison_status"] == "fail"
     gain, drop = summary["improvement"].split(" In ")
-    assert gain.startswith("Improvement: Load acceptance: ") and "concurrency 4" in gain
-    assert drop == ("Load test · Short input → Short output · maintained concurrency 4, "
+    assert gain.startswith("Improvement: Load acceptance: ") and "· constant ·" in gain
+    assert drop == ("Load test · Short input → Short output · constant arrivals, "
                     "Correct answers: 100.0% → 66.7% (Regression detected).")
 
 
@@ -568,7 +695,7 @@ def test_newly_accepted_load_needs_a_measured_baseline(dispatched):
 
 def failed_level(*, scheduled=12, dispatched=12, errors=0, wrong=0, unscored=0, slow=0, **criteria):
     """A baseline whose second level failed, and a current run that passes it."""
-    before, current = concurrent_report(max(12, dispatched)), concurrent_report()
+    before, current = as_arrivals(concurrent_report(max(12, dispatched))), as_arrivals(concurrent_report())
     point = before.checks[0].metrics["points"][1]
     dropped = set(point["request_ids"][dispatched:])
     before.requests = [record for record in before.requests if record.id not in dropped]
@@ -605,6 +732,23 @@ def test_newly_accepted_load_counts_unmeasured_requests_as_successes(evidence, i
     assert row["acceptance_change"] == "gained" and row.get("improved", False) is improved
     assert ("The gain is not established" in row["reason"]) is not improved
     assert ("Load acceptance" in comparison_summary(result).get("improvement", "")) is improved
+
+
+@pytest.mark.parametrize("slow,improved", [(5, True), (20, False)])
+def test_a_level_accepted_by_reaching_fewer_requests_is_not_an_improvement(slow, improved):
+    """At a maintained concurrency, a slower server may never reach the request that failed the baseline."""
+    before, current = concurrent_report(24), concurrent_report(12)
+    for run in (before, current):
+        for index, record in enumerate(run.requests):
+            record.dispatch_ms = index
+    point = before.checks[0].metrics["points"][1]
+    point["status"] = "fail"
+    point["groups"] = [{"shape": "short_short", "status": "fail", "scheduled": 24, "outcome_counts": {"errors": 0},
+                        "scored": 24, "correct": 24, "timing_violations": [point["request_ids"][slow]],
+                        "unattributed_timing_violations": [], "not_sent": 0, "cancelled": 0, "valid": 24,
+                        "unscored": 0, "missing_timing": []}]
+    row = compare_baseline(current, before).baseline["targets"][0]["load_test"]["points"][1]
+    assert row["acceptance_change"] == "gained" and row.get("improved", False) is improved
 
 
 def test_every_surface_prints_the_same_sentence_and_exit_code_is_unchanged(monkeypatch, capsys, tmp_path):
