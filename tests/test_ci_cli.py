@@ -353,7 +353,8 @@ def test_signal_stop_preserves_partial_evidence_and_cancellation_exit(
     interrupted = stop_mode != 'request_limit'
     expected = 130 if interrupted else 2 if policy == 'inconclusive' else 0
     assert code == json.loads(captured.out)['exit_code'] == expected
-    assert (saved['abort_reason'] == 'cancelled by user') == interrupted
+    assert saved['abort_reason'] == {'SIGINT': 'cancelled by user', 'SIGTERM': 'server shut down',
+                                     'request_limit': 'maximum request budget reached'}[stop_mode]
     assert cleanup_calls == ([] if interrupted else [True])
     assert ('verdict accepted' in captured.err) == (expected == 0)
 
