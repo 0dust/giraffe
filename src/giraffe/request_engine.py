@@ -39,6 +39,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("giraffe.runner")
 _RATE_LIMIT_FALLBACK_SECONDS = 1.0
+# Latched stop causes that decide a cut request, as (termination reason, error code). Other causes keep the
+# request's own reason: a forced cancellation is not the user's, and endpoint aborts belong to one target.
+_REQUEST_STOPS = {
+    states.STOP_KIND_USER: ("user_stop", rc.USER_STOP),
+    states.STOP_KIND_SHUTDOWN: ("server_shutdown", rc.SERVER_SHUTDOWN),
+    states.STOP_KIND_DURATION: ("run_duration_limit", rc.RUN_DURATION_LIMIT),
+    states.STOP_KIND_MEMORY: ("memory_limit", rc.MEMORY_LIMIT),
+    states.STOP_KIND_ERROR_THRESHOLD: ("error_threshold", rc.ERROR_THRESHOLD),
+    states.STOP_KIND_RATE_LIMIT: ("rate_limit_threshold", rc.RATE_LIMIT_THRESHOLD),
+}
 _LLAMACPP_BUILD = re.compile(r"b[0-9]+-[0-9a-f]+")
 _transport_sent_callback = ContextVar("giraffe_transport_sent_callback", default=None)
 _request_budget_slot = ContextVar("giraffe_request_budget_slot", default=None)
@@ -737,10 +747,6 @@ async def request(
         failure = failure or start_progress_error
         if isinstance(failure, asyncio.CancelledError):
             failure.giraffe_record = record
-        # A transport may catch cancellation to preserve partial streamed output.
-        if clock.monotonic() >= run.deadline and record.status == "cancelled":
-            record.error, record.error_code, record.exception_class = (
-                states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT, None)
         record.completed_at = completed_before_progress[0] if completed_before_progress else run._now()
         record.identity = spec.identity
         record.request_timeout_seconds = spec.request_timeout_seconds or run.config.request_timeout_seconds
@@ -760,38 +766,27 @@ async def request(
         # These transport statuses establish the stop cause before outcome derivation.
         if record.status in {"timeout", "cancelled"}:
             try:
-                reason = run.stop_reason(target.name)
+                run.stop_reason(target.name)
             except Exception:
                 if not isinstance(failure, asyncio.CancelledError):
                     raise
                 # stop_reason updates state before emitting run_stopping.
                 # Finish the terminal record even if that callback fails.
                 logger.exception("Progress callback failed during request cancellation")
-                reason = run.endpoint_health[target.name]["abort_reason"] or run.reason
-            if run.stop.is_set() or reason == states.STOP_CANCELLED_BY_USER:
-                record.termination_reason, record.termination_limit_seconds = "user_stop", None
+            kind = run.stop_cause.kind if run.stop_cause is not None else None
+            aborted = run.endpoint_health[target.name]["abort_reason"]
+            # This target's own abort explains its cut requests better than a failure count shared by all targets.
+            if kind in _REQUEST_STOPS and not (
+                    aborted and kind in {states.STOP_KIND_ERROR_THRESHOLD, states.STOP_KIND_RATE_LIMIT}):
+                record.termination_reason, latched_code = _REQUEST_STOPS[kind]
+                record.termination_limit_seconds = (
+                    run.config.max_duration_seconds if kind == states.STOP_KIND_DURATION else None)
                 record.error, record.error_code, record.exception_class = (
-                    states.STOP_CANCELLED_BY_USER, rc.USER_STOP, None)
-            elif clock.monotonic() >= run.deadline:
-                record.termination_reason = "run_duration_limit"
-                record.termination_limit_seconds = run.config.max_duration_seconds
-                record.error, record.error_code, record.exception_class = (
-                    states.STOP_MAX_DURATION, rc.RUN_DURATION_LIMIT, None)
-            elif run.memory_limit_reached:
-                record.termination_reason, record.termination_limit_seconds = "memory_limit", None
-                record.error, record.error_code, record.exception_class = run.reason, rc.MEMORY_LIMIT, None
-            elif reason == states.STOP_ERROR_THRESHOLD:
-                record.termination_reason, record.termination_limit_seconds = "error_threshold", None
-                record.error, record.error_code, record.exception_class = (
-                    f"stopped after {run.config.stop_after_errors} request errors", rc.ERROR_THRESHOLD, None)
-            elif reason == states.STOP_RATE_LIMIT:
-                record.termination_reason, record.termination_limit_seconds = "rate_limit_threshold", None
-                record.error, record.error_code, record.exception_class = (
-                    states.STOP_RATE_LIMIT, rc.RATE_LIMIT_THRESHOLD, None)
-            elif run.endpoint_health[target.name]["abort_reason"]:
+                    f"stopped after {run.config.stop_after_errors} request errors"
+                    if kind == states.STOP_KIND_ERROR_THRESHOLD else run.reason, latched_code, None)
+            elif aborted:
                 record.termination_reason, record.termination_limit_seconds = "endpoint_unresponsive", run.config.unresponsive_for_seconds
-                record.error, record.error_code, record.exception_class = (
-                    run.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
+                record.error, record.error_code, record.exception_class = aborted, rc.ENDPOINT_UNRESPONSIVE, None
             elif intentional_deadline_expired():
                 record.termination_reason = "intentional_deadline"
                 record.termination_limit_seconds = timeout
@@ -831,7 +826,8 @@ async def request(
         record.intentional = intentional
         if (sent and not intentional and record.status == states.REQUEST_CANCELLED
                 and (transport_interrupted or record.error_code == rc.EXTERNAL_CANCELLATION)
-                and run.suite_cancel_requested is not None and run.suite_cancel_requested()
+                and (run.suite_cancel_requested is not None and run.suite_cancel_requested()
+                     or run.stop_cause is not None and run.stop_cause.kind == states.STOP_KIND_CANCELLED)
                 and not cancelled_by_stop(record)):
             # A child can finish cancellation before the suite can latch its
             # stop cause. Remember which sent requests that cancellation cut.
@@ -873,9 +869,6 @@ async def request(
                 reason = run.stop_reason(target.name)
                 # Stress phases can cancel their own requests while the run continues.
                 if reason or not run._stress(spec.scenario):
-                    if run.endpoint_health[target.name]["abort_reason"]:
-                        record.error, record.error_code, record.exception_class = (
-                            run.endpoint_health[target.name]["abort_reason"], rc.ENDPOINT_UNRESPONSIVE, None)
                     run.mark_unfinished(target.name, run._scenario_checks(spec))
             budget_only = (bool(set(spec.check_ids) & {"prefix", "prefill", "sessions", "tools"})
                            and run._reasoning_budget(record))
@@ -1043,28 +1036,28 @@ def memory_sample(run: _Run, rss, unfinished=None):
 
 def stop_reason(run: _Run, target: str | None = None) -> str | None:
     # A full offer budget must not hide a real stop during the drain.
-    user_latched = run.stop.is_set() and run._latch_stop(
-        states.STOP_KIND_USER, replace_soft=not run.inference_finished)
-    if clock.monotonic() >= run.deadline:
-        run.limits_reached.add("max_duration_seconds")
-        if run.duration_limit_scope is None:
-            run.duration_limit_scope = "gateway" if run._gateway_only_phase else "shared"
-        run._latch_stop(states.STOP_KIND_DURATION)
-    if run.config.unresponsive_after_failures:
-        for name in run.endpoint_health:
-            run._check_endpoint_watchdog(name)
-    if run.endpoint_health and all(health["abort_reason"] for health in run.endpoint_health.values()):
-        run._latch_stop(states.STOP_KIND_ENDPOINTS_UNRESPONSIVE,
-            "; ".join(health["abort_reason"] for health in run.endpoint_health.values()))
-    if run.errors >= run.config.stop_after_errors:
-        run._latch_stop(states.STOP_KIND_ERROR_THRESHOLD)
-    if run.rate_limit_threshold_reached:
-        run._latch_stop(states.STOP_KIND_RATE_LIMIT)
-    if (user_latched and run._gateway_only_phase
+    requested = run._latch_requested_stop()
+    if not run.inference_finished:  # Inference limits cannot stop judging or scoring.
+        if clock.monotonic() >= run.deadline:
+            run.limits_reached.add("max_duration_seconds")
+            if run.duration_limit_scope is None:
+                run.duration_limit_scope = "gateway" if run._gateway_only_phase else "shared"
+            run._latch_stop(states.STOP_KIND_DURATION)
+        if run.config.unresponsive_after_failures:
+            for name in run.endpoint_health:
+                run._check_endpoint_watchdog(name)
+        if run.endpoint_health and all(health["abort_reason"] for health in run.endpoint_health.values()):
+            run._latch_stop(states.STOP_KIND_ENDPOINTS_UNRESPONSIVE,
+                "; ".join(health["abort_reason"] for health in run.endpoint_health.values()))
+        if run.errors >= run.config.stop_after_errors:
+            run._latch_stop(states.STOP_KIND_ERROR_THRESHOLD)
+        if run.rate_limit_threshold_reached:
+            run._latch_stop(states.STOP_KIND_RATE_LIMIT)
+    if (requested and run.reason in states.STOP_REQUEST_REASONS and run._gateway_only_phase
             and all(check in SHARED_BASELINE_EXCLUDED_WORKLOADS for _, check in run.pending_checks)
             and all(checks <= SHARED_BASELINE_EXCLUDED_WORKLOADS for checks in run.unfinished.values())
             and not any(health["abort_reason"] for health in run.endpoint_health.values())):
-        # A user stop also skips judging, which the inference deadline allows.
+        # A requested stop also skips judging, which the inference deadline allows.
         run.stop_cause = replace(run.stop_cause, scope="gateway")
         run.stop_cause_sink(asdict(run.stop_cause))
     if run.stop_cause is not None and run.stop_cause.kind not in states.STOP_SOFT_KINDS and not run.stop_notified:
