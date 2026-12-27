@@ -603,11 +603,12 @@ async def test_rate_limit_guarded_preparation_failure_and_cooldown_refusal_do_no
 
 
 @pytest.mark.usefixtures("local_tokenizer")
-async def test_arrival_stop_observer_preserves_partial_accounting_without_flat_counters(inference_posts, monkeypatch):
+def test_arrival_stop_observer_preserves_partial_accounting_without_flat_counters(inference_posts, monkeypatch):
     from types import SimpleNamespace
 
     from giraffe.models import TrafficConfig
     from tests.test_arrival_end_to_end import capacity, traffic_config, traffic_records
+    from tests.virtual_clock import run_virtual
 
     stop = asyncio.Event()
     started = 0
@@ -631,7 +632,9 @@ async def test_arrival_stop_observer_preserves_partial_accounting_without_flat_c
     config = traffic_config(SimpleNamespace(url="http://local/v1"), traffic=TrafficConfig(
         rates=[20], duration_seconds=2, max_in_flight=32,
         mix={"short": 1, "long_input": 0, "long_output": 0}))
-    report = await asyncio.wait_for(runner.run_suite(config, progress=progress, stop_event=stop), 3)
+    # Virtual time: a slow machine must not turn a paced response into a missed latency limit.
+    report = run_virtual(monkeypatch, asyncio.wait_for(
+        runner.run_suite(config, progress=progress, stop_event=stop), 3))
     point = capacity(report).metrics["points"][0]
     assert report.abort_reason == "cancelled by user"
     assert point["scheduled"] == point["dispatched"] + point["not_sent"]
