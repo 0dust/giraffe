@@ -397,6 +397,8 @@ class _Run:
         self.dispatch_stopped = asyncio.Event()
         self.limits_reached = set()
         self.request_limit_scopes: set[str] = set()
+        # Targets denied a request because their share of the budget was used up, before any other stop.
+        self.budget_refused_targets: set[str] = set()
         self.concurrency_limit_scopes: set[str] = set()
         self.duration_limit_scope: str | None = None
         self._gateway_only_phase = False
@@ -1779,7 +1781,8 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             else:
                 check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
+        if (interrupted or stopped_short_of_samples) and check.id not in {"load", "recovery"} and (
+                stop_kind == states.STOP_KIND_REQUEST_BUDGET or target.name in run.budget_refused_targets):
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
             check.summary = check.finding_summary + " " + budget

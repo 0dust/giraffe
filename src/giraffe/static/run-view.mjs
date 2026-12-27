@@ -1439,6 +1439,9 @@ function renderCheck(check,report) {
     if(check.id==='first_output'){metrics.push(metric('Warmed first output · p95',ms(m.first_output_p95_ms),timingLimit('first_output_ms','No acceptance limit set')));metrics.push(metric('Initial first output',ms(m.initial?.first_output_p50_ms),'Recorded separately from warmed samples'));}
     else {metrics.push(metric('Response time · p95',ms(m.p95_ms),timingLimit('latency_ms','No response-time limit set')));metrics.push(metric('Longest stream pause',ms(m.max_stream_gap_ms),timingLimit('stream_gap_ms','No stream-pause limit set')));}
   }
+  if(check.id==='tools')for(const row of m.attempts || [])metrics.push(metric(row.name,`${row.passed} of ${row.planned} passed`,
+    [row.wrong&&`${row.wrong} wrong`,row.errored&&`${row.errored} request error${row.errored===1?'':'s'}`,row.unverified&&`${row.unverified} not verified`,
+      row.unfinished&&`${row.unfinished} not finished`,row.not_repeated&&'not repeated after a request error'].filter(Boolean).join(' · ')));
   if(check.id==='cancellation' && m.backend_cancellation?.attempted>0 && m.backend_cancellation.verified!=null){
     const backend=m.backend_cancellation;
     metrics.push(metric(backend.verification_scope==='capacity_release'?'Capacity release evidence':'Backend evidence',human(backend.status),`${backend.runtime || 'Unknown runtime'} · ${backend.verified} / ${backend.attempted} probes verified`));
@@ -1733,6 +1736,7 @@ function conditionResults(report) {
     for(const row of metrics.logprobs?.conditions || [])result(check.target,`consistency_c${row.level}_${row.shape}`,row.status);
     for(const [name,item] of Object.entries(metrics.cases || {}))for(const [level,row] of Object.entries(item.levels || {}))result(check.target,`stress_${name}_c${level}`,row.status);
     for(const row of metrics.conversations || [])result(check.target,`tools_${row.fixture_id}_${row.mode}`,row.status);
+    for(const row of metrics.attempts || [])if(row.kind==='conversation')result(check.target,row.condition_id,row.status);
     for(const item of Object.values(metrics.scenarios || {}))component({...item,target:check.target});
   };
   for(const check of report?.checks || [])component(check);

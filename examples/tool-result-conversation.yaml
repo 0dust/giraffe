@@ -8,6 +8,7 @@ stream: true
 request_timeout_seconds: 45
 max_output_tokens: 256
 context_limit: 8192
+samples: 3
 retention: failures
 tool_checks:
   modes: [complete, stream]

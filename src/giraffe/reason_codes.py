@@ -418,7 +418,7 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
                 "conversation_reasons": TOOL_CONVERSATION_REASONS}),
     "tool_evaluation_unverified": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"conversation_reasons": "list[str]"},
                                              values={"conversation_reasons": TOOL_CONVERSATION_REASONS}),
-    # count: the missing fixture/mode cases (the list stays in metrics["missing_cases"]).
+    # count: the fixture/mode cases with fewer observations than planned attempts (the list stays in metrics["missing_cases"]).
     "tool_coverage_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), required={"count": "int"}),
     # Multi-user reasons follow the established criteria in summary order.
     "user_criteria_failed": ReasonSpec(frozenset({FAIL}), required={
