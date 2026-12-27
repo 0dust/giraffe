@@ -228,6 +228,8 @@ def _checks_block(term: Terminal, summary: RunSummary, target: str, *, verbose: 
             lines.append(f"  {glyph} {term.check_name(pad(check.name, name_width))}   " + body[0][column:])
             lines.extend(body[1:])
         indent = "    " if column > term.width // 2 else " " * column
+        if check.overlap:
+            lines.extend(wrap(check.overlap, term.width, indent))
         if check.detail and verbose:
             for item, text in detail_lines(check.detail):  # one fact per line; list items hang under their lead
                 lines.extend(wrap(text, term.width, indent + "  • ", hanging=indent + "    ") if item
@@ -266,8 +268,10 @@ def _performance_block(term: Terminal, summary: RunSummary, block: PerformanceBl
 def _telemetry_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:
     if target not in summary.telemetry:
         return []
-    return section(term, telemetry_title(summary, target),
-                   wrap(" ".join(telemetry_sentences(summary.telemetry[target])), term.width, "  "))
+    lines = wrap(" ".join(telemetry_sentences(summary.telemetry[target])), term.width, "  ")
+    if text := summary.speculation.get(target):
+        lines += wrap(text, term.width, "  ")
+    return section(term, telemetry_title(summary, target), lines)
 
 
 def _placement_block(term: Terminal, summary: RunSummary, target: str) -> list[str]:

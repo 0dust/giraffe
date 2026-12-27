@@ -75,7 +75,7 @@ def write_junit(report: RunReport, path: Path) -> None:
                 ET.SubElement(case, "skipped").text = _text(row.finding)
             # The XSD allows one system-out per testcase: the title first, then any baseline verdict.
             ET.SubElement(case, "system-out").text = "\n".join(
-                _text(text) for text in ("Title: " + row.name, row.detail, row.baseline_note, row.caveat) if text)
+                _text(text) for text in ("Title: " + row.name, row.overlap, row.detail, row.baseline_note, row.caveat) if text)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     ET.indent(root)
@@ -186,6 +186,7 @@ def _md_lines(summary: RunSummary) -> list[str]:
             lines.extend([f"### {_md(checks_title(summary, target))}", "", "| Check | Result | Finding |", "| --- | --- | --- |"])
             lines.extend(f"| {_md(check.name, table_cell=True)} | {_md(check_status_label(check.status), table_cell=True)} | "
                          f"{_md(check.finding, table_cell=True)}"
+                         f"{' ' + _md(check.overlap, table_cell=True) if check.overlap else ''}"
                          f"{' ' + _md(check.caveat, table_cell=True) if check.caveat else ''} |" for check in selected)
             lines.append("")
             # The evidence behind a short finding, collapsed as in the HTML report's Details.
@@ -224,6 +225,8 @@ def _md_lines(summary: RunSummary) -> list[str]:
         if target in summary.telemetry:
             lines.extend([f"### {_md(telemetry_title(summary, target))}", ""])
             lines.extend(f"- {_md(sentence)}" for sentence in telemetry_sentences(summary.telemetry[target]))
+            if text := summary.speculation.get(target):
+                lines.append(f"- {_md(text)}")
             lines.append("")
     for target in summary.targets:
         if target in summary.placement:

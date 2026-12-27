@@ -821,6 +821,9 @@ def parse(body, target, config, *, host=False):
                     "value": sample_value,
                     **({"invalid_value": True} if name in GPU and not _dcgm_value(sample_value) else {}),
                     "labels": safe_labels,
+                    # Dropped, shortened or redacted labels cannot show that two counters belong to the same engine.
+                    **({"inexact_labels": True} if (name in SPEC_DECODE or family == "generated_tokens")
+                       and strict_labels(raw_labels) != safe_labels else {}),
                     "sample_timestamp_ms": timestamp,
                     "age_seconds": age,
                     "stale": stale,
@@ -1294,12 +1297,15 @@ def _derive_prompt_sources(snapshots):
     return metrics, raw
 
 
+def _whole_counters(snapshots, families):
+    return all(float(sample["value"]).is_integer() for snap in snapshots for sample in snap.get("samples", [])
+               if sample.get("family") in families)
+
+
 def _spec_positions(left, right, totals):
     family = "spec_decode_accepted_tokens_per_pos"
     intervals, _ = _counter_intervals([left, right], [family])
-    if not intervals or any(not float(sample["value"]).is_integer()
-                            for snap in (left, right) for sample in snap.get("samples", [])
-                            if sample.get("family") == family):
+    if not intervals or not _whole_counters([left, right], [family]):
         return None
     deltas = intervals[0][1][family]
     scopes = defaultdict(dict)
@@ -1358,14 +1364,10 @@ def _derive_spec_decode(snapshots):
     eligible = max(0, len(snapshots) - 1)
     totals = dict.fromkeys(families, 0.0)
     raw, positions = defaultdict(float), defaultdict(lambda: [0.0, 0.0])
-    windows, position_windows = [], []
+    windows, position_windows, generated_windows, generated = [], [], [], 0.0
     for left, right in zip(snapshots, snapshots[1:]):
         intervals, _ = _counter_intervals([left, right], families)
-        if not intervals:
-            continue
-        if any(not float(sample["value"]).is_integer()
-               for snap in (left, right) for sample in snap.get("samples", [])
-               if sample.get("family") in families):
+        if not intervals or not _whole_counters([left, right], families):
             continue
         _, deltas = intervals[0]
         if any(deltas[families[2]][labels] > proposed
@@ -1376,6 +1378,11 @@ def _derive_spec_decode(snapshots):
                for family, counters in deltas.items()):
             continue
         windows.append((left["elapsed_seconds"], right["elapsed_seconds"]))
+        # Zero drafts mean something only if the same engines generated, so one unproven interval voids the total.
+        tokens, _ = _counter_intervals([left, right], [families[0], "generated_tokens"])
+        if tokens and _whole_counters([left, right], ["generated_tokens"]):
+            generated_windows.append(windows[-1])
+            generated += sum(tokens[0][1]["generated_tokens"].values())
         for family, counters in deltas.items():
             for labels, value in counters.items():
                 totals[family] += value
@@ -1402,6 +1409,7 @@ def _derive_spec_decode(snapshots):
     activity = "observed" if drafts else "not_observed" if windows else "unknown"
     details = coverage(windows) | {
         "activity": activity,
+        "generated_tokens": generated if windows and generated_windows == windows and math.isfinite(generated) else None,
         "attribution": "Server-wide counters may include unrelated shared traffic; not request-linked or evidence of speedup.",
         "activity_scope": "Activity describes valid observed intervals only; zero or missing counters do not establish disabled speculative decoding.",
     }
@@ -1423,6 +1431,7 @@ def _derive_spec_decode(snapshots):
             cause="data_missing" if not windows else "too_few_samples" if value is None else None,
             action=None if value is not None else "Run more requests so speculative-decoding counters change between scrapes.",
             **details)
+    metrics["spec_decode_drafts"]["details"]["generation_coverage"] = coverage(generated_windows)
     metrics["spec_decode_accepted_tokens"]["details"].update(
         accepted_tokens_by_position=[{"position": position, "accepted_tokens": count, "drafts": denominator,
                                      "acceptance_ratio": count / denominator if denominator else None}

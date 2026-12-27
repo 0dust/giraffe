@@ -14,7 +14,7 @@ from .first_answer import (FIRST_ANSWER_TIMINGS, REASSESSMENT_KEY, TIMING_MEASUR
                            reassessment_health, unique_evidence_ids, validate_user_stop)
 from .fixtures import without_answer_excerpts
 from .models import CURRENT_SCHEMA, Limits, Reason, RequestRecord, RunReport
-from .overlap import NEEDS_STREAM, max_evidenced_overlap
+from .overlap import MIN_OVERLAP_MS, NEEDS_STREAM, max_evidenced_overlap, output_timing_complete, peak_evidenced_concurrency
 from .pack_results import CACHE_NOTE, describe_pack_passes, observed_pack_traffic, pack_error_sentence, pack_overlap_missing, pack_verdict_text
 from .request_outcome import preparation_failure_reason, request_outcome
 from .response_evaluation import ordinary_check_records, ordinary_response_records
@@ -98,8 +98,8 @@ def evaluate_answer_counts(counts: dict, limits: Limits, *, concurrency: int, st
                          " (client overlap alone does not show server concurrency).")
         why = [rc.reason("missing_concurrent_answers", stream=stream, configured_concurrency=concurrency,
                          evidenced_overlap=evidenced_overlap)]
-        return "inconclusive", ("Known-answer checks were not exercised concurrently: no scored answer's streamed response "
-                                "overlapped another outside recorded client scheduling delays" + qualification
+        return "inconclusive", ("Known-answer checks were not shown to run concurrently: recorded timing did not show a scored "
+                                "answer's streamed response overlapping another outside client scheduling delays" + qualification
                                 + " Server concurrency is unverified."), metrics, why
     if scoring_disabled:
         metrics["reason_code"] = "scoring_disabled"
@@ -229,6 +229,34 @@ def answer_overlap(records: list[RequestRecord], target_records: list[RequestRec
     if health["overflow_window"]:
         delays = [*delays, health["overflow_window"]]
     return max_evidenced_overlap((r for r in records if r.score is not None), target_records, delays)
+
+
+def reply_overlap(records: list[RequestRecord], limit: int, delays) -> dict | None:
+    """Peak simultaneous scored answers against the request limit; an observation that never changes a verdict."""
+    scored = [r for r in records if r.score is not None]
+    if not scored:
+        return None
+    peak = max(1, peak_evidenced_concurrency(scored, delays))
+    complete, reached = output_timing_complete(scored, delays), peak >= limit
+    if limit == 1:
+        text = "Requests were sent one at a time (limit 1)."
+    else:
+        measured = f"overlapped for {MIN_OVERLAP_MS} ms or more"  # shorter overlaps are not counted, so do not deny them
+        few = f"Only {len(scored)} were scored, so {limit} together could not be observed." if len(scored) < limit else None
+        if len(scored) == 1:
+            seen = "Only 1 answer was scored, so overlap could not be observed."
+        elif not any(r.stream for r in scored):
+            seen = "Streaming was off, so whether answers overlapped is unknown."
+        elif reached:
+            seen = f"{peak} scored answers overlapped at once, reaching the limit."
+        elif peak == 1:
+            seen = f"No scored answers {measured}." if complete else "Whether any scored answers overlapped is unknown."
+        elif complete:
+            seen = f"At most {peak} scored answers {measured}. {few or f'{limit} together were not observed.'}"
+        else:
+            seen = f"At least {peak} scored answers overlapped. {few or f'Whether {limit} overlapped is unknown.'}"
+        text = f"Up to {limit} requests were allowed. {seen}"
+    return {"limit": limit, "peak": peak, "complete": complete, "reached": reached, "text": text}
 
 
 def builtin_evidence(records: list[RequestRecord]) -> bool:
@@ -445,7 +473,8 @@ def recheck_correctness(report: RunReport, *, target: str | None, min_correctnes
     old_status, old_reason, old_metrics = _assess(records, limits, execution, facts)
     verified = {*_COUNT_KEYS, "accuracy", "evidenced_overlap", "low_confidence", "reason_code",
                 "concurrency_evidence", "configured_concurrency", "evidenced_overlap_capped_at"}
-    if (old_status != check.status or old_reason != saved["reason"]
+    # The verdict must reproduce, not its wording; the saved wording is covered by the inputs hash above.
+    if (old_status != check.status
             or any(type(old_metrics.get(key)) is not type(check.metrics.get(key))
                    or old_metrics.get(key) != check.metrics.get(key) for key in verified)):
         raise ValueError("Saved evidence does not reproduce the original Answer correctness result.")

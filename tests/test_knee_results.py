@@ -4,7 +4,8 @@ import pytest
 
 from giraffe.ci_output import write_summary_md
 from giraffe.live_progress import LiveProgress
-from giraffe.models import CheckResult
+from giraffe.models import CheckResult, RunReport
+from giraffe.performance import PERFORMANCE_SCHEMA
 from tests.summary_fixtures import render_summary
 from tests.test_live_progress import Stream, config, rendered
 from tests.test_performance import record, report, summary
@@ -31,6 +32,24 @@ def test_performance_only_shows_a_knee_for_its_own_measurement():
     check.metrics.update(knee=None, stop_reason="No plateau within the tested range.")
     row = summary(report([request], checks=[check]))["metrics"]["knee"]
     assert row["value"] is None and row["reason"] == check.metrics["stop_reason"]
+
+
+@pytest.mark.parametrize("schema", [9, 10])
+def test_stale_performance_rebuilds_discovery_and_server_diagnostics(schema):
+    request = record().model_copy(update={"scenario": "knee", "check_ids": ["knee"]})
+    check = CheckResult(id="knee", title="Knee discovery", target="t", status="pass",
+                        summary="Estimated knee at 4.", evidence_ids=["a"],
+                        metrics={"knee": 4, "cap": 64, "points": [{"complete": True}]})
+    saved = report([request], checks=[check]).model_dump(mode="json")
+    saved["performance"]["performance_schema"] = schema
+    target = saved["performance"]["targets"][0]
+    metrics = target["summaries"][target["default_window"]]["metrics"]
+    metrics["knee"]["value"] = None
+    del metrics["spec_decode_request"]
+    loaded = RunReport.model_validate(saved)
+    assert loaded.performance["performance_schema"] == PERFORMANCE_SCHEMA
+    assert summary(loaded)["metrics"]["knee"]["value"] == 4
+    assert "spec_decode_request" in summary(loaded)["metrics"]
 
 
 @pytest.mark.realtime(reason="Executes the browser run view in a Node subprocess.")
