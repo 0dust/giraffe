@@ -434,7 +434,7 @@ axis and does not change the outcome.
 | --- | --- | --- | --- |
 | 1 | `not_dispatched` | Preparation failed before the request could be sent; explicitly marked `not_dispatched: true`. Missing dispatch timing alone does not establish this. | Excluded |
 | 2 | `intentional_stop` | `intentional` is true: a designed client cancel, deadline, chunk limit, or timeout override stopped the request. | Excluded |
-| 3 | `cancelled` | Status is `cancelled` without an intentional stop; `termination_reason` describes the run, user, memory, or external stop. | Excluded |
+| 3 | `cancelled` | Status is `cancelled` without an intentional stop; `termination_reason` describes the run, user (`user_stop`), shutdown (`server_shutdown`), memory, or external stop. | Excluded |
 | 4 | `timeout` | Status is `timeout` without an intentional stop. | Error |
 | 5 | `budget_exhausted` | The reasoning-budget predicate identifies exhaustion without a useful answer, including matching `failed` records. | Excluded |
 | 6 | `failed` | Status is `failed` and no earlier outcome matched, including connection errors. | Error |
@@ -573,6 +573,7 @@ Retry attempts belong to the run, not to a journal version: appending to or repl
 | Value | Meaning | Terminal? |
 | --- | --- | --- |
 | `cancelled by user` | Explicit user stop. | Yes |
+| `server shut down` | The local server shut down, or the CLI received SIGTERM, before the run finished. | Yes |
 | `run cancelled` | Stopped by a timeout or forced task cancellation rather than an explicit user stop. | Yes |
 | `maximum run duration reached` | Run duration limit reached. | Yes |
 | `maximum request budget reached` | Request budget reached. | Yes |
@@ -590,6 +591,7 @@ Compare the fixed strings exactly; treat any other non-empty value as a stop.
 | Kind | Fixed text or free text | Soft? |
 | --- | --- | --- |
 | `user` | `cancelled by user` | No |
+| `shutdown` | `server shut down` | No |
 | `cancelled` | `run cancelled` | No |
 | `duration` | `maximum run duration reached` | No |
 | `request_budget` | `maximum request budget reached` | Yes |
@@ -599,13 +601,13 @@ Compare the fixed strings exactly; treat any other non-empty value as a stop.
 | `memory` | free text | No |
 
 The first non-soft cause wins; a request budget is soft and can be replaced by a non-soft cause, while a soft cause never replaces an existing cause.
-Polling checks user stop, duration, all endpoints unresponsive, error threshold, then rate limit threshold in that order; memory sampling resolves those pending stops before latching memory, and outer cancellation latches user stop if requested or cancellation otherwise.
+Polling checks a requested stop (user or shutdown, whichever came first), duration, all endpoints unresponsive, error threshold, then rate limit threshold in that order; memory sampling resolves those pending stops before latching memory, and outer cancellation latches the requested stop if there is one or cancellation otherwise.
 
-After inference finishes, a user stop latches only when no cause exists: it never replaces a request budget. User-stop polling, forced cancellation, and the judging stop path follow the same phase rule. The duration checks continue to use the inference deadline during judging.
+After inference finishes, a user stop or a shutdown latches only when no cause exists: it never replaces a request budget. Requested-stop polling, forced cancellation, and the judging stop path follow the same phase rule. The duration, unresponsive-endpoint, error-threshold and rate-limit checks apply only until inference finishes, so a memory stop during judging latches `memory` even after the inference deadline.
 For example, with `max_requests=1`, cancelling during judging leaves `observations.stop_cause.kind` as `request_budget` and sets `observations.judging.stop_reason` to `cancelled`. With no earlier cause, a judging-only user stop latches `user`.
 See [Judging stop and vote error reasons](#judging-stop-and-vote-error-reasons) for the separate judging outcome.
 
-`report.json` `observations.stop_cause` is the raw latched cause as `{"kind", "text", "scope"}`, or null when no cause was latched. It records the cause across inference and judging. A user cause can have `scope: "gateway"`; other causes have null scope.
+`report.json` `observations.stop_cause` is the raw latched cause as `{"kind", "text", "scope"}`, or null when no cause was latched. It records the cause across inference and judging. A user or shutdown cause can have `scope: "gateway"`; other causes have null scope.
 `abort_reason` is the verdict-relevant stop text: it may be null for a budget-only or optional memory stop. On `run_stopping`, it is raw cause text; on `run_finished`, it is verdict text. A recovered report's `abort_reason` is free text describing the interruption and recorded request count, not a fixed stop reason; read its `observations.stop_cause.kind` for the cause.
 
 Every `run_stopping` and `run_finished` event includes both `abort_reason` and `stop_kind`, including explicit nulls. A web cancel acknowledgment carries the already-announced cause or null; it does not predict what the worker will latch. During inference, the runner's own `run_stopping` follows. The last `run_finished.stop_kind` is authoritative. If cancellation arrives during evidence-journal close, the runner has already emitted its final event; the later web terminal event carries the phase-correct latched cause and updated `abort_reason`, superseding that earlier event.
@@ -825,14 +827,14 @@ An explicit verdict takes precedence over stop-reason classification.
 
 | Value | Meaning |
 | --- | --- |
-| `run stopped` | The run stop signal or explicit cancellation ended the condition. |
+| `run stopped` | A user stop, a shutdown or a cancellation ended the condition. |
 | `time limit reached` | The run deadline ended the condition. |
 | `request budget reached` | No request budget remained. |
 | `check stopped early` | Another stop cause, including memory limits or an unresponsive endpoint, ended the condition. |
 
 Where you see it: condition rows and condition API/event `reason`.
 
-Aggregation compares these fixed values exactly. For reason text emitted by source-hashed workloads, it also retains the case-insensitive markers `run stopped`, `time limit`, `request budget`, `cancelled`, and `aborted`. A stopped condition aggregates to `stopped` if any request started, or `skipped` otherwise, unless an explicit verdict or request failure takes precedence.
+Aggregation compares these fixed values exactly. For reason text emitted by source-hashed workloads, it also retains the case-insensitive markers `run stopped`, `time limit`, `request budget`, `cancelled`, `shut down`, and `aborted`. A stopped condition aggregates to `stopped` if any request started, or `skipped` otherwise, unless an explicit verdict or request failure takes precedence.
 
 ## Tokenizer source and calibration
 
@@ -947,7 +949,7 @@ POST `/api/runs/{id}/cancel` includes `result`:
 | --- | --- |
 | `stopping` | This call requested a stop. |
 | `already_stopping` | The active run was already stopping. |
-| `already_finished` | The run is terminal. |
+| `already_finished` | The outcome is already decided. With `terminal: false`, the report is still being saved and the cancel changed nothing: wait for `terminal: true`. |
 | `not_owned` | The run is in progress but this server does not own it. |
 
 ## Server admission

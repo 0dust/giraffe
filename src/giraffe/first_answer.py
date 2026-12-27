@@ -130,11 +130,17 @@ def first_answer_assessment_reason(status: str, summary: str, reason_code: str |
     return summary
 
 
-def validate_user_stop(check: CheckResult, facts: FirstAnswerRunFacts) -> None:
+# The leading verdict reason, as (code, stop_kind), that explains each stop somebody asked for.
+_REQUESTED_STOP_REASONS = {states.STOP_CANCELLED_BY_USER: ("run_stopped_by_user", None),
+                           states.STOP_SHUTDOWN: ("run_stopped", states.STOP_KIND_SHUTDOWN)}
+
+
+def validate_requested_stop(check: CheckResult, facts: FirstAnswerRunFacts) -> None:
+    lead = (check.reasons[0].code, check.reasons[0].params.get("stop_kind")) if check.reasons else None
     if (check.status == "inconclusive" and facts["unfinished"]
-            and facts["unfinished_cause"] == states.STOP_CANCELLED_BY_USER
+            and facts["unfinished_cause"] in states.STOP_REQUEST_REASONS
             and check.metrics.get("reason_code") in ("unfinished", "insufficient_timing_samples", "cancelled")
-            and (not check.reasons or check.reasons[0].code != "run_stopped_by_user"
+            and (lead != _REQUESTED_STOP_REASONS[facts["unfinished_cause"]]
                  or check.finding_summary != check.summary)):
         raise ValueError("Missing or inconsistent stop explanation. Rerun the check.")
 
@@ -276,7 +282,7 @@ def recheck_first_answer(report: RunReport, *, target: str | None,
             or any(not _same_metric(old_metrics.get(key), check.metrics.get(key)) for key in
                    ("first_output_p95_ms", "completed", "reason_code", "violations", "unattributed_timing_violations"))):
         raise _unavailable("saved evidence does not reproduce the original First answer result")
-    validate_user_stop(check, facts)
+    validate_requested_stop(check, facts)
     revised, _, _ = evaluate(float(first_output_ms), precise_reason=first_output_ms != old["limit_ms"])
     if (revised["status"], revised["reason"]) == (old["status"], old["reason"]) and (
             revised["limit_ms"] == old["limit_ms"] or revised["status"] in {"inconclusive", "blocked"}):

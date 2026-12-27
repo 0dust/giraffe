@@ -1,6 +1,7 @@
 """Shared tokenizer fixture, watchdog and test lifecycle isolation guards."""
 import asyncio
 import faulthandler
+import gc
 from importlib.machinery import PathFinder
 from importlib.util import module_from_spec
 import json
@@ -35,6 +36,17 @@ states.STRICT_TRANSITIONS = True
 _scripts_spec = PathFinder.find_spec("scripts", [str(Path(__file__).resolve().parents[1])])
 if _scripts_spec is not None:
     sys.modules["scripts"] = module_from_spec(_scripts_spec)
+
+
+@pytest.fixture(scope="module", autouse=True)
+def quiet_heap():
+    """Keep the collected tests and earlier leftovers out of later garbage collections.
+
+    A full collection walks every object the suite holds. That froze CI for up to 0.9 s,
+    inside whichever test it landed on.
+    """
+    gc.collect()
+    gc.freeze()
 
 
 @pytest.fixture(autouse=True)
