@@ -17,7 +17,7 @@ from giraffe.workload_versions import WORKLOAD_VERSIONS
 
 NONCE = "0" * 32
 PINNED = {
-    "knee": (7, "72ab4832169b652eda5a14c3faa93fefb94f4412e6ca36efbd09ad5a9243e52e"),
+    "knee": (8, "72ab4832169b652eda5a14c3faa93fefb94f4412e6ca36efbd09ad5a9243e52e"),
     "prefix": (1, "721d473c4755c1ffd6c23b4fd4606805923e034c79b5452f6108b1a6072d025a"),
     "prefill": (2, "f9f81bce5bd72a2ce2bf1a49e69f2a5b8aa3e42408250efa8db3285142fc9a69"),
     "consistency": (1, "e370b46d376d786cb54035d025c6400a8c701f66431d352ba5f1602c98e0856f"),

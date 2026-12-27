@@ -159,6 +159,7 @@ async def execute(run, target, client):
     async with run.knee_slots:
         try:
             level, estimate, reason = 1, None, ""
+            provisional = None
             confirmed_at_limit = set()
             while run.allowed(name):
                 previous = latest[level]["windows"][0]["sent"] if level in latest else 0
@@ -181,6 +182,14 @@ async def execute(run, target, client):
                 latest[level] = points[-1]
                 level, estimate, reason = next_measurement(latest, points, config.knee_cap)
                 if estimate is not None:
+                    # A refreshed rate against an older peak can move the
+                    # crossing even if neither steady state supports the move.
+                    if provisional is not None and estimate != provisional:
+                        metrics["stop_reason"] = (
+                            f"The estimated knee changed from {provisional} to {estimate} during confirmation."
+                        )
+                        break
+                    provisional = estimate
                     level = confirmation_level(points, estimate)
                     if level is not None:
                         reason = "Could not confirm the knee and its lower neighbour in consecutive measurements."

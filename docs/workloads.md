@@ -216,7 +216,9 @@ measurements, in either order. Otherwise a speed change during the search
 can look like a gain from adding concurrency. Giraffe rechecks the missing
 level and recomputes the whole curve. At the window size limit, each level
 can have one more pair of the same size solely for this confirmation.
-A change between consecutive measurements can still affect the result.
+If the curve supports a different knee during confirmation, discovery
+stops as inconclusive. A temporary peak can still affect the first estimate
+and a change between consecutive measurements can still affect the result.
 
 Both window orders must independently support the same estimate as the
 combined curve. At every measured level Giraffe checks whether filling idle

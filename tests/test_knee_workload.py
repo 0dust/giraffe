@@ -164,7 +164,7 @@ def mixed_queue(ids="ab", minimum=5, **options):
                       limits={"min_samples": minimum}, **options)
 
 
-@pytest.mark.parametrize(("ids", "minimum"), [("ab", 5), ("ba", 5), ("ab", 100), ("ba", 100)])
+@pytest.mark.parametrize(("ids", "minimum"), [("ab", 5), ("ba", 5), ("ab", 100), ("ba", 100), ("ab", 512)])
 def test_mixed_queue_cannot_certify_a_later_knee_by_renaming_fixtures(monkeypatch, ids, minimum):
     report, sent, _, _ = simulate(monkeypatch, mixed_queue(ids, minimum), capacity=2)
     result = check(report, "knee")
@@ -180,6 +180,8 @@ def test_mixed_queue_cannot_certify_a_later_knee_by_renaming_fixtures(monkeypatc
     if minimum == 5:
         assert pairs[0]["superseded"] and pairs[0]["sent"] == 16
         assert pairs[1]["sent"] == 80
+    if minimum == 512:
+        assert pairs[0]["sent"] == pairs[1]["sent"] == 2 * minimum
 
 
 @pytest.mark.parametrize(("behavior", "limits", "cause"), [
@@ -461,17 +463,8 @@ def test_serial_speed_change_cannot_masquerade_as_scaling(monkeypatch, transitio
     assert len(result.evidence_ids) == 12 and result.metrics["tested_range"] == [1, 1]
 
 
-@pytest.mark.parametrize(("capacity", "factor", "seed", "jitter", "shift"), [
-    (2, 1, 15, .05, 46),
-    (2, .9, 15, .05, 46),
-    (4, .8, 27, .05, 13.015),
-    (8, .7, 19, .05, 18.534),
-    (2, .8, 4, .1, 75),
-])
-def test_recheck_adjacent_levels_after_service_speeds_up(monkeypatch, capacity, factor, seed, jitter, shift):
+def run_queue(monkeypatch, capacity, service_time, *, client_delay=0):
     workers = asyncio.Semaphore(capacity)
-    rng = random.Random(seed)
-    variance = math.log1p(jitter ** 2)
     start = None
 
     class Queue(FakeClient):
@@ -484,13 +477,32 @@ def test_recheck_adjacent_levels_after_service_speeds_up(monkeypatch, capacity, 
             if start is None:
                 start = clock.monotonic()
             async with workers:
-                scale = factor if clock.monotonic() - start > shift else 1
-                await asyncio.sleep(.4 * scale * rng.lognormvariate(-variance / 2, math.sqrt(variance)))
-                return await super().execute(spec, **kwargs)
+                await asyncio.sleep(service_time(clock.monotonic() - start))
+            if client_delay:
+                await asyncio.sleep(client_delay)
+            return await super().execute(spec, **kwargs)
 
     monkeypatch.setattr(runner, "LLMClient", Queue)
     config = configured(limits={"min_samples": 5})
-    result = check(run_virtual(monkeypatch, runner.run_suite(config)), "knee")
+    return check(run_virtual(monkeypatch, runner.run_suite(config)), "knee")
+
+
+@pytest.mark.parametrize(("capacity", "factor", "seed", "jitter", "shift"), [
+    (2, 1, 15, .05, 46),
+    (2, .9, 15, .05, 46),
+    (4, .8, 27, .05, 13.015),
+    (8, .7, 19, .05, 18.534),
+    (2, .8, 4, .1, 75),
+])
+def test_recheck_adjacent_levels_after_service_speeds_up(monkeypatch, capacity, factor, seed, jitter, shift):
+    rng = random.Random(seed)
+    variance = math.log1p(jitter ** 2)
+
+    def service_time(elapsed):
+        scale = factor if elapsed > shift else 1
+        return .4 * scale * rng.lognormvariate(-variance / 2, math.sqrt(variance))
+
+    result = run_queue(monkeypatch, capacity, service_time)
     if factor == 1:
         assert result.status == "pass" and result.metrics["knee"] == capacity
         assert {p["concurrency"] for p in result.metrics["points"][-2:]} == {capacity - 1, capacity}
@@ -516,19 +528,31 @@ def test_interrupted_boundary_confirmation_keeps_partial_evidence(monkeypatch, b
 
 
 @pytest.mark.parametrize("minimum", [4, 512])
-def test_confirming_a_stale_candidate_can_move_the_boundary(monkeypatch, minimum):
+def test_confirmation_cannot_replace_a_previously_supported_boundary(monkeypatch, minimum):
     # The initial rate at eight is 8.72, close enough to the later peak
     # of nine to look like a plateau. Rechecking seven alone would miss it.
     config = configured(concurrency=24, limits={"min_samples": minimum})
     report, _, _, _ = simulate(monkeypatch, config, behavior="slower_after_ramp")
     result = check(report, "knee")
     points = result.metrics["points"]
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    assert_reasons(result, "knee_not_established", sentence="changed from 8 to 9")
     if minimum == 512:
         # Eight already used its one same-size confirmation alongside seven.
         first, last = [p for p in points if p["concurrency"] == 8]
         assert first["superseded"] and first["sent"] == last["sent"] == 2 * minimum
+
+
+@pytest.mark.parametrize("shift", [0, 15, None])
+def test_refreshed_boundary_cannot_shift_against_an_earlier_peak(monkeypatch, shift):
+    # With 3 ms of client latency, two slots deliver ~97% of peak at
+    # either speed, but only 94.4% if we mix the two service speeds.
+    def service_time(elapsed):
+        return .103 if shift is not None and elapsed >= shift else .100
+
+    result = run_queue(monkeypatch, 2, service_time, client_delay=.003)
+    if shift == 15:
         assert result.status == "inconclusive" and result.metrics["knee"] is None
-        assert_reasons(result, "knee_not_established", sentence="window size limit at concurrency 8")
+        assert_reasons(result, "knee_not_established", sentence="changed from 2 to 3")
     else:
-        assert result.status == "pass" and result.metrics["knee"] == 9
-        assert [p["concurrency"] for p in points[-2:]] == [9, 8]
+        assert result.status == "pass" and result.metrics["knee"] == 2
