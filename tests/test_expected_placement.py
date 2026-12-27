@@ -477,15 +477,24 @@ def test_replaced_model_still_loaded_beside_the_new_one_is_stale(monkeypatch, lo
 @pytest.mark.parametrize("vram", [0, 10])
 @pytest.mark.parametrize("last", [DIGEST, "cd" * 32])
 def test_slow_placement_answer_cannot_hide_a_replaced_model(monkeypatch, last, vram):
-    # The placement reading runs beside the requests: here its answer arrives after the end snapshot's.
-    server = ollama_server(vram=vram, digests=(*[DIGEST] * 4, last))
+    # The placement reading runs beside the requests: here its answer arrives after the whole end snapshot.
+    from giraffe import deployment
+    server, snapshot, ended = ollama_server(vram=vram, digests=(*[DIGEST] * 4, last)), deployment.snapshot, asyncio.Event()
+
+    async def observed_snapshot(*args, **kwargs):
+        result = await snapshot(*args, **kwargs)
+        if server.seen["digest"] == 5:
+            ended.set()
+        return result
+    monkeypatch.setattr(deployment, "snapshot", observed_snapshot)
 
     async def respond(request, endpoint):
         response = await server(request, endpoint)
         if request.url.path == "/api/ps" and server.seen["digest"] == 4:
-            await asyncio.sleep(1)
+            await ended.wait()
         return response
     report, _, _ = run(monkeypatch, respond)
+    assert ended.is_set()
     if last == DIGEST:
         assert row(report).status == ("pass" if vram else "fail")
     else:
