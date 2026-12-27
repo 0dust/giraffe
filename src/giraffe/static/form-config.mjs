@@ -328,15 +328,12 @@ export function multiUserSettings(config, defaults) {
   return result;
 }
 
-function readConversationTurns(values, prefix, fallback, {stripLeadingNewline=false}={}) {
+function readConversationTurns(values, prefix, fallback) {
   const saved=JSON.parse(values.get(prefix+'original_turns') || 'null') ?? fallback;
   return Array.from({length:Number(values.get(prefix+'turn_count'))},(_,index)=>{
     const text=String(values.get(prefix+'turn_'+index) ?? '').replace(/\r\n?/g,'\n');
     const original=saved?.[index];
-    const normalized=typeof original==='string'?original.replace(/\r\n?/g,'\n'):undefined;
-    // Legacy task controls omit a leading newline during HTML parsing.
-    const displayed=stripLeadingNewline?normalized?.replace(/^\n/,''):normalized;
-    return text===displayed?original:text;
+    return typeof original==='string'&&text===original.replace(/\r\n?/g,'\n')?original:text;
   });
 }
 
@@ -414,7 +411,7 @@ export function configureMultiUser(source, values, defaults, {allowInvalid=false
           conversation.workloads.push({name,
             weight:number(`conversation_task_${i}_weight`,'Task weight'),
             max_tokens:number(`conversation_task_${i}_cap`,'Task output cap'),
-            turns:readConversationTurns(values,taskPrefix,savedTasks.get(name)?.turns,{stripLeadingNewline:true})});
+            turns:readConversationTurns(values,taskPrefix,savedTasks.get(name)?.turns)});
         }
         if(!conversation.workloads.length&&!allowInvalid)throw new Error('Select at least one conversation task.');
       }
@@ -488,22 +485,204 @@ export function configureSessions(source, values, defaults, {allowInvalid=false}
   return config;
 }
 
+// Saved-question messages: types, sizes and stack details. The size formula matches
+// giraffe.question_stack (Python): code points of content plus compact JSON of tool calls.
+export const MESSAGE_TYPE_LABELS = {system:'System', developer:'Developer', user:'User', assistant:'Assistant', assistant_tool_call:'Assistant tool call', tool:'Tool result'};
+export const EDITOR_ORIGIN = Symbol('editor origin');
+// Identity of a tool call while its question is open: a call's own, or that of the call a result answers.
+export const EDITOR_CALL = Symbol('editor call');
+// Schema text of an offered tool as typed, so rebuilding the form never loses or rewrites it.
+export const EDITOR_SCHEMA = Symbol('editor schema');
+const STACK_OPENING = 60;
+const codePoints = value => Array.from(value).length;
+export function messageType(message) {
+  return message?.role === 'assistant' && Array.isArray(message.tool_calls) && message.tool_calls.length ? 'assistant_tool_call' : message?.role;
+}
+export function messageChars(message) {
+  const content = typeof message?.content === 'string' ? codePoints(message.content) : 0;
+  return content + (message?.tool_calls?.length ? codePoints(JSON.stringify(message.tool_calls)) : 0);
+}
+export function toolsChars(tools) {
+  return tools?.length ? codePoints(JSON.stringify(tools)) : 0;
+}
+export function questionChars(item) {
+  return (item?.messages || []).reduce((total, message) => total + messageChars(message), 0) + toolsChars(item?.tools);
+}
+export function usesTools(item) {
+  return Boolean(item?.tools?.length) || (item?.messages || []).some(message => message?.role === 'tool' || message?.tool_calls?.length);
+}
+export function stackDetails(item) {
+  const calls = new Map();
+  const messages = (item?.messages || []).map((message, index) => {
+    const toolCalls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+    for (const call of toolCalls) if (call?.id != null) calls.set(call.id, call?.function?.name ?? null);
+    const answers = message?.role === 'tool' ? (message.tool_call_id ?? null) : null;
+    return {
+      index, role: message?.role, label: MESSAGE_TYPE_LABELS[messageType(message)] || String(message?.role ?? ''),
+      chars: messageChars(message),
+      opening: typeof message?.content === 'string' ? Array.from(message.content).slice(0, STACK_OPENING).join('') : '',
+      tool_names: toolCalls.map(call => call?.function?.name ?? ''),
+      answers_call: answers, answers_tool: answers == null ? null : calls.get(answers) ?? null,
+    };
+  });
+  const tools = Array.isArray(item?.tools) ? item.tools : [];
+  return {
+    fixture_id: item?.fixture_id ?? null, messages,
+    tools: {count: tools.length, chars: toolsChars(tools), names: tools.map(tool => tool?.function?.name ?? '')},
+    uses_tools: usesTools(item),
+  };
+}
+const quoted = (text, chars) => {
+  const shown = text.replace(/\s*[\r\n]+\s*/g, ' ');
+  return text ? `"${shown}${chars > codePoints(text) ? '…' : ''}"` : '';
+};
+// One stack row as text, e.g. `[3] Tool result · 412 chars · answers call_1 (get_order) · "{…"`.
+export function stackRowText(row, message) {
+  const contentChars = typeof message?.content === 'string' ? codePoints(message.content) : 0;
+  const parts = [`[${row.index}] ${row.label}`, `${row.chars.toLocaleString('en-US')} chars`];
+  const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+  if (calls.length) parts.push(calls.map(call => `${call?.function?.name || 'unnamed tool'} (${call?.id || 'no call ID'})`).join(', '));
+  if (row.role === 'tool') parts.push(`answers ${row.answers_call || 'no call'}${row.answers_tool ? ` (${row.answers_tool})` : ''}`);
+  const opening = quoted(row.opening, contentChars);
+  if (opening) parts.push(opening);
+  return parts.join(' · ');
+}
+export function stackToolsText(tools) {
+  return `Tools · ${tools.count.toLocaleString('en-US')} ${tools.count === 1 ? 'tool' : 'tools'} · ${tools.chars.toLocaleString('en-US')} chars${tools.names.length ? ' · ' + tools.names.join(', ') : ''}`;
+}
+// One-line excerpt of a saved message for lists: its text, or the tool calls it made.
+export function messageExcerpt(message) {
+  if (typeof message?.content === 'string' && message.content) return message.content;
+  return message?.tool_calls?.length ? message.tool_calls.map(call => call?.function?.name || 'tool call').join(', ') : '';
+}
+
+const fieldValue = (values, name) => { const value = values.get(name); return value == null ? '' : String(value); };
+const originIndex = (values, name) => { const value = values.get(name); return value == null || value === '' ? null : Number(value); };
+const lineFeeds = text => text.replace(/\r\n?/g, '\n');
+// Browsers change every textarea line break to a line feed, and remove line breaks from one-line
+// inputs. Text that differs only that way is unedited, so it keeps its stored string.
+const storedText = (raw, original) => typeof original === 'string' && lineFeeds(raw) === lineFeeds(original) ? original : raw;
+const storedLine = (raw, original) => typeof original === 'string' && raw === original.replace(/[\r\n]/g, '') ? original : raw.trim();
+
+// Link each tool result to the call it answers. A later turn may reuse an answered ID, so the
+// latest earlier call with that ID is the one giraffe.models.validate_stack pairs it with.
+// Runs once, on the messages as loaded.
+export function linkToolResults(messages, newCallKey) {
+  const latest = new Map();
+  for (const message of messages) {
+    for (const call of message.tool_calls || []) {
+      call[EDITOR_CALL] = newCallKey();
+      latest.set(call.id, call[EDITOR_CALL]);
+    }
+    if (message.role === 'tool') message[EDITOR_CALL] = latest.get(message.tool_call_id) ?? null;
+  }
+}
+// A result's "Answers call" value: `call:<identity>` when linked, else `id:<the ID it keeps>`.
+export const answersCallValue = (key, id) => key == null ? `id:${id ?? ''}` : `call:${key}`;
+// Call IDs by identity, including calls of a message whose type just changed: a result keeps the ID text of a removed call.
+function editorCallIds(sources, values) {
+  const ids = new Map();
+  for (let index = 0; index < Number(values.get('message_count')); index++) {
+    const origin = sources[originIndex(values, `message_${index}_origin`) ?? -1];
+    for (let call = 0; call < Number(values.get(`message_${index}_call_count`) || 0); call++) {
+      const name = `message_${index}_call_${call}`, source = origin?.tool_calls?.[originIndex(values, `${name}_origin`) ?? -1];
+      if (values.get(`${name}_key`) != null) ids.set(String(values.get(`${name}_key`)), storedLine(fieldValue(values, `${name}_id`), source?.id));
+    }
+  }
+  return ids;
+}
+
+// Rebuild saved messages from the question editor. `previous` is the question as loaded;
+// unedited text keeps its stored string, and fields the form does not show stay while the type is unchanged.
+export function messagesFromValues(previous, values, {strict = true, keepOrigins = false} = {}) {
+  const sources = previous?.messages || [], callIds = editorCallIds(sources, values);
+  return Array.from({length: Number(values.get('message_count'))}, (_, index) => {
+    const key = `message_${index}`, type = values.get(`${key}_role`);
+    const at = originIndex(values, `${key}_origin`), origin = at == null ? undefined : sources[at];
+    const text = storedText(fieldValue(values, `${key}_content`), origin?.content), sameType = messageType(origin) === type;
+    const message = {...structuredClone(sameType ? origin : {}), role: type === 'assistant_tool_call' ? 'assistant' : type};
+    if (type === 'assistant_tool_call') {
+      if (text) message.content = text;
+      else if (!sameType || origin.content) message.content = null;
+      message.tool_calls = Array.from({length: Number(values.get(`${key}_call_count`) || 0)}, (_, call) => {
+        const name = `${key}_call_${call}`, callAt = originIndex(values, `${name}_origin`);
+        const source = callAt == null ? undefined : origin?.tool_calls?.[callAt];
+        const raw = fieldValue(values, `${name}_arguments`);
+        const stored = source?.function?.arguments, args = storedText(raw, stored);
+        if (strict && args !== stored && raw) {
+          try { JSON.parse(raw); }
+          catch { throw new Error(`Message [${index}]: inputs for tool call ${fieldValue(values, `${name}_id`) || call + 1} must be valid JSON. Use {} for no inputs.`); }
+        }
+        const result = {...structuredClone(source || {}), id: storedLine(fieldValue(values, `${name}_id`), source?.id), type: source?.type ?? 'function',
+          function: {...structuredClone(source?.function || {}), name: storedLine(fieldValue(values, `${name}_name`), source?.function?.name), arguments: args}};
+        if (keepOrigins) Object.assign(result, {[EDITOR_ORIGIN]: callAt, [EDITOR_CALL]: values.get(`${name}_key`)});
+        return result;
+      });
+    } else if (type === 'tool') {
+      const [, kind, answers] = /^(call|id):([^]*)$/.exec(fieldValue(values, `${key}_tool_call_id`)) || [];
+      Object.assign(message, {content: text, tool_call_id: (kind === 'call' ? callIds.get(answers) : answers) ?? ''});
+      if (keepOrigins) message[EDITOR_CALL] = kind === 'call' ? answers : null;
+    } else {
+      message.content = text;
+    }
+    if (keepOrigins) message[EDITOR_ORIGIN] = at;
+    return message;
+  });
+}
+
+// The first number in valid JSON text that a browser would change: beyond Number.MAX_SAFE_INTEGER
+// JavaScript keeps only some whole numbers, and only those it writes back digit for digit are safe. Strings are matched first, so their digits are skipped.
+function inexactNumber(text) {
+  for (const [token] of text.matchAll(/"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/g)) {
+    if (token[0] === '"') continue;
+    const value = Number(token), kept = Number.isSafeInteger(value) || String(value) === token;
+    if (/^-?\d+$/.test(token) ? !kept : !Number.isFinite(value)) return token;
+  }
+}
+
+// Rebuild offered tools (OpenAI shape) from the question editor; unchanged schemas keep their stored value.
+export function toolsFromValues(previous, values, {strict = true, keepOrigins = false} = {}) {
+  const sources = previous?.tools || [];
+  return Array.from({length: Number(values.get('offered_tool_count') || 0)}, (_, index) => {
+    const key = `offered_tool_${index}`, at = originIndex(values, `${key}_origin`), source = at == null ? undefined : sources[at];
+    const name = fieldValue(values, `${key}_name`).trim(), description = storedText(fieldValue(values, `${key}_description`), source?.function?.description);
+    const raw = fieldValue(values, `${key}_parameters`), stored = source?.function?.parameters;
+    const fn = {...structuredClone(source?.function || {}), name};
+    if (description === '' && fn.description !== '') delete fn.description;
+    else fn.description = description;
+    if (!raw.trim()) delete fn.parameters;
+    else if (stored === undefined || lineFeeds(raw) !== JSON.stringify(stored, null, 2)) {
+      try { fn.parameters = JSON.parse(raw); }
+      catch {
+        if (strict) throw new Error(`Tool ${name || index + 1}: inputs must be a JSON schema object, such as {"type": "object", "properties": {}}.`);
+      }
+      const inexact = strict ? inexactNumber(raw) : undefined;
+      if (inexact) throw new Error(`Tool ${name || index + 1}: the browser cannot store ${inexact} exactly. Use a number from -${Number.MAX_SAFE_INTEGER} to ${Number.MAX_SAFE_INTEGER}, or run this question from its file with the CLI.`);
+    }
+    const tool = {...structuredClone(source || {}), type: source?.type ?? 'function', function: fn};
+    if (keepOrigins) Object.assign(tool, {[EDITOR_ORIGIN]: at, [EDITOR_SCHEMA]: raw});
+    return tool;
+  });
+}
+
 export function datasetCaseFromValues(previous, values) {
   const item = structuredClone(previous || {});
-  item.fixture_id = String(values.get('example_id') || '').trim();
-  item.messages = Array.from({length:Number(values.get('message_count'))}, (_, index) => ({
-    role: values.get(`message_${index}_role`),
-    content: String(values.get(`message_${index}_content`) || ''),
-  }));
+  item.fixture_id = storedLine(fieldValue(values, 'example_id'), previous?.fixture_id);
+  item.messages = messagesFromValues(previous, values);
+  if (values.get('offered_tool_count') != null) {
+    const tools = toolsFromValues(previous, values);
+    if (tools.length) item.tools = tools; else delete item.tools;
+  }
   item.scorer = values.get('example_scorer');
   const expected = String(values.get('example_expected') || '');
   delete item.expected;delete item.rubric;delete item.schema;
   if (item.scorer === 'json') {
     item.schema = JSON.parse(values.get('example_schema') || '{}');
     if (expected.trim()) item.expected = JSON.parse(expected);
-  } else if (item.scorer !== 'none') item.expected = expected;
-  const rubric = String(values.get('example_rubric') || '').trim();
-  if (item.scorer === 'judge' && rubric) item.rubric = rubric;
+  } else if (item.scorer !== 'none') item.expected = storedText(expected, previous?.expected);
+  else if (previous?.scorer === 'none' && Object.hasOwn(previous, 'expected')) item.expected = previous.expected;
+  const rubric = fieldValue(values, 'example_rubric');
+  if (item.scorer === 'judge' && rubric.trim()) item.rubric = rubric === lineFeeds(previous?.rubric ?? '') ? previous.rubric : rubric.trim();
   // Keep each nonblank line verbatim, even when a different term changes. Match Python's
   // whitespace set here since JavaScript trim() would discard a literal U+FEFF.
   const forbidden = String(values.get('example_must_not_contain') || '').split(/\r\n?|\n/)

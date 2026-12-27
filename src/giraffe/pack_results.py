@@ -46,20 +46,27 @@ def pack_overlap_missing(pack):
     )
 
 
+def pack_error_sentence(pack):
+    """The error count, or nothing. Reports saved before the count was recorded have no key."""
+    errors = pack.get("errors", 0)
+    return f" {errors} {'error' if errors == 1 else 'errors'}, not counted as wrong answers." if errors else ""
+
+
 def pack_verdict_text(pack, outcome):
-    repeat = pack["repeat_label"]
+    """The verdict, with the error count second so that short views show it."""
+    repeat, errors = pack["repeat_label"], pack_error_sentence(pack)
     if outcome == "control_fail":
-        return f"{SERIAL_PASS}: request-pack answers failed. See {repeat.lower()} for the second pass."
+        return f"{SERIAL_PASS}: request-pack answers failed.{errors} See {repeat.lower()} for the second pass."
     if outcome == "control_incomplete":
-        return f"{SERIAL_PASS}: request-pack coverage is incomplete or includes unscored cases."
+        return f"{SERIAL_PASS}: request-pack coverage is incomplete or includes unscored cases.{errors}"
     if outcome == "repeat_fail":
-        return f"{repeat}: answers failed the per-case correctness limit."
+        return f"{repeat}: answers failed the per-case correctness limit.{errors}"
     if outcome == "repeat_incomplete":
         if pack_overlap_missing(pack):
-            return f"{repeat}: some scored cases lack evidence of overlapping responses."
-        return f"{repeat}: some cases lack complete scored evidence."
+            return f"{repeat}: some scored cases lack evidence of overlapping responses.{errors}"
+        return f"{repeat}: some cases lack complete scored evidence.{errors}"
     if outcome == "pass":
-        return f"Every request-pack case passed both checks: {SERIAL_PASS.lower()} and {repeat.lower()}."
+        return f"Every request-pack case passed both checks: {SERIAL_PASS.lower()} and {repeat.lower()}.{errors}"
     raise ValueError(f"Unknown request-pack verdict: {outcome}")
 
 

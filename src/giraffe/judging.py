@@ -14,7 +14,7 @@ from giraffe import clock, states
 from . import question_data
 from .caps import MAX_JUDGE_REASON_CHARS
 from giraffe.client import LLMClient
-from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer
+from giraffe.fixtures import REASONING_WITHOUT_ANSWER, TRUNCATED_ANSWER, final_answer, unscored_code
 from giraffe.models import (
     JUDGE_PROMPT_VERSION, JudgeEndpoint, JudgeVote, RequestJudgement,
     RequestRecord, RequestSpec, RunConfig, Target,
@@ -114,6 +114,8 @@ async def judge_records(
     for record in records:
         if record.fixture_id not in by_id or not record.valid or record.status != "completed":
             continue
+        if record.tool_call_reply:
+            continue  # There is no final answer for a judge to grade.
         if record.forbidden_matches:
             continue  # must_not_contain already failed the answer; a judge cannot change that.
         answer, stripped, _ = final_answer(record.output)
@@ -122,6 +124,7 @@ async def judge_records(
                   TRUNCATED_ANSWER if record.finish_reason == "length" else None)
         if reason:
             record.score, record.score_message = None, reason
+            record.score_code = unscored_code(record, reasoning=stripped and not answer.strip())
             record.judgement = RequestJudgement(status="inconclusive", votes=[])
             skipped += 1
         else:

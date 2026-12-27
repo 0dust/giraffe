@@ -53,8 +53,9 @@ async def test_web_warning_survives_eviction_detail_events_and_restart(tmp_path,
     monkeypatch.setattr("giraffe.web.run_suite", waiting)
     async with browser(tmp_path) as client:
         identifier = await start(client)
-        detail = await detail_when(client, identifier, lambda value: len(value["events"]) == 100)
-        assert not any(event["event"] == "timeout_warning" for event in detail["events"])
+        # 100 events alone can still be the warning and the first 99 progress events.
+        detail = await detail_when(client, identifier, lambda value: len(value["events"]) == 100
+                                   and not any(event["event"] == "timeout_warning" for event in value["events"]))
         assert detail["timeout_warnings"] == [warning()]
         delta = (await client.get(f'/api/runs/{identifier}/events?after=0')).json()
         assert delta["timeout_warnings"] == [warning()]
