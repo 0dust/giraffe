@@ -3732,7 +3732,8 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         # Cached/uncached rows break down an already counted metric: they can fail the
         # target but never add coverage or change the comparable / not-comparable counts.
         primary = [row for row in assessed if row["metric"] not in _CACHE_SPLIT_METRICS]
-        compared_points = {row["load_point"]["point_id"] for row in primary if row.get("load_point")}
+        # Label a level from the rows the verdict uses: primary rows cover it, and any failure can decide it.
+        compared_points = {row["load_point"]["point_id"] for row in (*primary, *failures) if row.get("load_point")}
         for row in (load_tests or {}).get("points", []):
             measured = any(point["id"] in compared_points for side in ("current", "baseline") if (point := row[side]))
             decided = row["status"] in {"pass", "fail"}

@@ -1076,6 +1076,53 @@ def test_level_that_failed_before_sending_is_compared_on_acceptance_only(side, c
     assert 'could not be matched' not in target['summary']
 
 
+def noisy_cached_report(count=24, *, cached_ms=95):
+    """One level whose pooled metrics all vary too much to conclude, so only cached and uncached rows can."""
+    run = concurrent_report(count)
+    drop_level(run, 1)
+    set_acceptance(run, 'inconclusive', 4)
+    for index, record in enumerate(level_records(run, 4)):
+        cached = index % 2 == 0
+        record.stream, record.input_tokens, record.cached_prompt_tokens = True, 100, 90 if cached else 0
+        record.first_output_ms = record.arrival_first_output_ms = (cached_ms if cached else 965) + index % 3
+        record.elapsed_ms = record.arrival_elapsed_ms = 1000 if index % 4 < 2 else 5000
+        record.score = index % 4 != 3
+        if index % 8 > 5:
+            record.status, record.valid, record.score = 'failed', False, None
+    return run
+
+
+@pytest.mark.parametrize('cached_ms,status,comparison', [(173, 'fail', 'compared'), (95, 'inconclusive', 'insufficient')])
+def test_level_that_fails_only_on_cached_first_answers_is_compared(cached_ms, status, comparison):
+    target, sentences, _ = compared_levels(noisy_cached_report(cached_ms=cached_ms), noisy_cached_report())
+    concluded = {row['metric']: row['status'] for row in target['comparisons'] if row['status'] != 'inconclusive'}
+    assert concluded == {'first_output_uncached_ms': 'pass', 'first_output_cached_ms': 'fail' if status == 'fail' else 'pass'}
+    assert target['status'] == status
+    assert [row['comparison'] for row in target['load_test']['points']] == [comparison]
+    assert sentences == (['The tested load level was compared.'] if status == 'fail' else [
+        f'Load levels with too little evidence: {SCOPE}4; see comparison details.'])
+
+
+@pytest.mark.parametrize('matched', [True, False])
+def test_any_metric_that_alone_fails_a_level_marks_it_compared(monkeypatch, matched):
+    from giraffe import reporting
+
+    old, current = noisy_cached_report(32), noisy_cached_report(32)  # Enough completed answers for p95 rows.
+    if not matched:  # The level's saved result differs, but its requests still give metrics.
+        current.checks[0].metrics['points'][0]['groups'] = [{'shape': 'long_short', 'status': 'inconclusive'}]
+    metrics = {row['metric'] for row in compared_levels(current, old)[0]['comparisons']}
+    assert metrics >= {'latency_ms', 'latency_p95_ms', 'error_rate', 'correctness_rate', *reporting._CACHE_SPLIT_METRICS}
+    for metric in metrics:
+        def only_failure(name, *args, **kwargs):
+            return ({'metric': name, 'status': 'fail', 'worsening': 90, 'worsening_interval_95': [80, 99], 'reason': 'Slower.'}
+                    if name == metric else {'metric': name, 'status': 'inconclusive', 'reason': 'Varies.'})
+        monkeypatch.setattr(reporting, '_compare_metric', only_failure)
+        target, _, _ = compared_levels(current, old)
+        assert [row['metric'] for row in target['comparisons'] if row['status'] == 'fail'] == [metric]
+        assert (target['status'], target['load_test']['points'][0]['comparison']) == (
+            'fail', 'compared' if matched else 'partial'), metric
+
+
 @pytest.mark.parametrize('dispatched', [None, 0])
 def test_baseline_dispatch_count_that_its_records_contradict_cannot_pass(dispatched):
     old, current = concurrent_report(), concurrent_report()
