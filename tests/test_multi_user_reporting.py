@@ -690,6 +690,8 @@ def test_fixed_acceptance_only_qualifies_work_behind_the_observed_miss(miss):
                               "request_hash": "other-history"}, None, "inconclusive"),
     ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None,
                               "request_hash": None}, None, "inconclusive"),
+    ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None, "request_hash": "other-history",
+                              "requested_stream_logprobs": None, "requested_stream_usage": None}, None, "inconclusive"),
 ])
 @pytest.mark.parametrize("criterion", ["max_completion_ms", "max_first_answer_ms"])
 def test_mixed_conversation_deadline_compares_the_missed_turn(
@@ -706,6 +708,7 @@ def test_mixed_conversation_deadline_compares_the_missed_turn(
             request.workload["mode"] = mode
             request.fixture_id = f"session_{mode}_turn{request.workload['turn_id']}.v1"
             request.input_tokens, request.output_tokens, request.output_chars = 24, 1, 4
+            request.stream = request.requested_stream_logprobs = request.requested_stream_usage = True
             latest_user = report is current and request.workload["user_id"] == "user-05"
             missed = latest_user and mode == miss_mode and sequence <= 2 and request.workload["turn_id"] == 1
             if latest_user and mode == changed_mode and changed_turn == ("miss" if missed else "fast"):
@@ -1553,6 +1556,7 @@ def test_faster_short_probes_do_not_create_a_heavy_user_delivery_regression():
 @pytest.mark.parametrize("limit", [None, 3])
 @pytest.mark.parametrize("case", ["swapped_exposure", "swapped_short_work", "extra_repetitions", "missing_work"])
 def test_baseline_compares_competitor_exposure_for_the_same_short_work(limit, case):
+    from giraffe.reporting import _compare_heavy_interference_work, _heavy_interference_peers
     from tests.test_multi_user_scenarios import matched_observation
 
     current, baseline = user_report(), user_report()
@@ -1631,6 +1635,22 @@ def test_baseline_compares_competitor_exposure_for_the_same_short_work(limit, ca
         assert comparison["status"] == "inconclusive"
         assert "logical short work" in comparison["reason"]
         assert set(comparison["evidence_ids"]) == {item.id for item in current.requests}
+    if case == "swapped_exposure":
+        # Missing token usage, or another short user without evidence, does not hide the changed exposure.
+        records = [{item.id: item for item in report.requests} for report in (current, baseline)]
+        peers = [{"unmatched": {}, **_heavy_interference_peers(
+            report.checks[0].metrics["multi_user"]["windows"][1]["interference"], run)}
+            for report, run in zip((current, baseline), records)]
+        for item in current.requests:
+            item.output_tokens = None
+        details = []
+        _compare_heavy_interference_work(*peers, *records, 10, details=details)
+        assert {detail["code"] for detail in details} == {"user_delivery_differs", "user_delivery_incomplete"}
+        target, = compare_baseline(current, baseline).baseline["targets"]
+        reasons = {row["reason"] for row in target["comparisons"] if row["metric"] in {metric, delivery["metric"]}
+                   and row.get("user_id") == "user-01" and row.get("role") == "probe"}
+        assert {detail["code"] for detail in target["reason_details"] if detail["text"] in reasons} == {
+            "user_delivery_differs"}
 
 
 def test_intentional_user_cancellation_is_not_an_ordinary_baseline_sample():

@@ -726,8 +726,10 @@ def test_live_history_unpositioned_turns_never_confirm_a_difference():
     ((("current", 0, "drop"), ("current", -1, "halve")), "user_fairness_differs", None),
     ((("current", 0, "halve"), ("current", -1, "drop")), "user_fairness_differs", None),
     ((("baseline", 0, "drop"), ("current", -1, "halve")), "user_fairness_differs", None),
+    ((("current", 0, "drop"), ("current", 0, "tokens")), "user_fairness_differs", None),
 ], ids=["match", "changed_only", "missing_current", "missing_baseline", "missing_first_changed_later",
-        "changed_first_missing_later", "missing_baseline_changed_current"])
+        "changed_first_missing_later", "missing_baseline_changed_current",
+        "missing_and_changed_for_one_user"])
 def test_fairness_confirmed_difference_beats_missing_exposure(changes, code, side):
     from giraffe.multi_user_metrics import summarize
     from tests.test_multi_user_reporting import user_report
@@ -744,8 +746,12 @@ def test_fairness_confirmed_difference_beats_missing_exposure(changes, code, sid
     previous.checks[0].metrics["multi_user"] = summarize(source, previous.requests)
     current = previous.model_copy(deep=True)
     for run, index, change in changes:
-        users = (current if run == "current" else previous).checks[0].metrics["multi_user"]["windows"][0]["fairness"]["users"]
-        sample = users[index]
+        report = current if run == "current" else previous
+        sample = report.checks[0].metrics["multi_user"]["windows"][0]["fairness"]["users"][index]
+        if change == "tokens":
+            _set_requests([record for record in report.requests
+                           if record.workload["user_id"] == sample["user_id"]], {"input_tokens": 400})
+            continue
         sample["active_exposure_ms"] = None if change == "drop" else sample["active_exposure_ms"] / 2
     target = compare_baseline(current, previous).baseline["targets"][0]
     if code is None:
@@ -863,8 +869,16 @@ def _user_requests(report, user="user-05"):
     return [record for record in report.requests if record.workload["user_id"] == user]
 
 
-def _summarized_user_report(criteria, *, prepare=lambda report: None):
+def _resummarize(report):
     from giraffe.multi_user_metrics import summarize
+
+    summary = summarize(report.observations["targets"]["local"]["multi_user"], report.requests)
+    report.checks[0].metrics["multi_user"] = summary
+    report.checks[0].status = report.overall = summary["status"]
+    return report
+
+
+def _summarized_user_report(criteria, *, prepare=lambda report: None):
     from tests.test_multi_user_reporting import user_report
 
     report = user_report()
@@ -873,10 +887,7 @@ def _summarized_user_report(criteria, *, prepare=lambda report: None):
     source = report.observations["targets"]["local"]["multi_user"]
     source["settings"] = settings
     prepare(report)
-    summary = summarize(source, report.requests)
-    report.checks[0].metrics["multi_user"] = summary
-    report.checks[0].status = report.overall = summary["status"]
-    return report
+    return _resummarize(report)
 
 
 def _streamed_user_report(ratio=None):
@@ -991,6 +1002,23 @@ def _scheduled_user_report(*, slow=False, prepare=lambda report: None):
             record.completed_ms = record.dispatch_ms + record.elapsed_ms
         prepare(report)
     return _summarized_user_report({"max_completion_ms": 200}, prepare=scheduled)
+
+
+@pytest.mark.parametrize("cap,known", [(200, True), (100, False)])
+def test_missing_usage_does_not_hide_a_changed_output_cap_behind_a_missed_deadline(cap, known):
+    current, previous = _scheduled_user_report(), _scheduled_user_report()
+    for run in (current, previous):
+        _set_requests(_user_requests(run), {"requested_max_tokens": 100})
+        _user_requests(run)[0].output_tokens = None
+    late = _user_requests(current)[-1]
+    late.elapsed_ms, late.completed_ms = 10100 - late.dispatch_ms, 10100
+    late.requested_max_tokens = cap
+    _resummarize(current)
+    target = compare_baseline(current, previous).baseline["targets"][0]
+    row, = [row for row in target["comparisons"] if row["metric"] == "user_acceptance"]
+    assert row["status"] == "inconclusive"
+    assert [detail["code"] for detail in target["reason_details"] if detail["text"] == row["reason"]] == [
+        "user_delivery_differs" if known else "user_delivery_incomplete"]
 
 
 def test_incomplete_drained_work_does_not_confirm_a_changed_mix():
@@ -1157,6 +1185,20 @@ def test_matched_recovery_difference_outweighs_another_request_without_identity(
     lighter[-1].input_tokens *= 3
     changed = compare_baseline(current, previous).baseline["targets"][0]
     assert ("user_delivery_differs", None) in _codes(changed)
+
+
+@pytest.mark.parametrize("changed,expected", [(0, (False, "current")), (1, (True, None))])
+def test_recovery_request_without_identity_accounts_for_only_one_unmatched_request(changed, expected):
+    from giraffe.reporting import _matched_recovery_work_changed
+
+    report = _recovery_report()
+    ids = _recovery_user(report)["lighter_request_ids"]
+    previous = [record for record in report.requests if record.id in ids]
+    current = [record.model_copy(deep=True) for record in previous]
+    del current[0].workload["matched_work_sha256"]
+    for record in current[1:1 + changed]:
+        record.workload["matched_work_sha256"] = "f" * 64
+    assert _matched_recovery_work_changed(current, previous, 10) == expected
 
 
 def test_recovery_timing_without_a_clock_does_not_confirm_changed_work():
