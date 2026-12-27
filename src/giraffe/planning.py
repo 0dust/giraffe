@@ -26,7 +26,7 @@ from giraffe.logprob_workload import corpus_width, sample_count
 from giraffe.load_test import calibration_keys, load_time_plan, minimum_reservation, test_points, point_shapes, saved_shape_warnings
 from giraffe.models import (CATALOGUE_NAMES, CHECK_NAMES, CHECK_OPTION_FIELDS, CORE_CHECKS, SHARED_BASELINE_EXCLUDED_WORKLOADS, ConfigDraft, RunConfig, load_shape_label, required_concurrency)
 from giraffe.pack_results import SERIAL_PASS, repeat_pass_label
-from giraffe.request_pack import active_pack, pack_summary, pack_settings, restart_first_spec, sends_restart_first_case
+from giraffe.request_pack import active_pack, pack_summary, pack_settings, restart_first_settings, sends_restart_first_case
 from giraffe.response_plan import ResponseBatch, initial_response_batch, response_batches
 from giraffe.workloads import fixed_session_turns, prefix_admitted, prefix_history_input_chars, prefix_trial_input_chars
 from giraffe.tool_checks import resolved_tool_fixtures, resolved_tool_modes
@@ -1268,7 +1268,7 @@ def _count_state(config: RunConfig | ConfigDraft, *,
     if first_case is not None:
         index, case = next((index, case) for index, case in enumerate(config.request_pack.cases)
                            if case.fixture_id == first_case)
-        warn_output_space("First request after restart", restart_first_spec(config).max_tokens, config.context_limit,
+        warn_output_space("First request after restart", restart_first_settings(config)["max_output_tokens"], config.context_limit,
                           "max_output_tokens" if case.max_tokens is None else f"request_pack.cases.{index}.max_tokens")
     if initial_batch:
         add("initial", initial_batch.count,
@@ -1870,6 +1870,7 @@ def request_plan(config: RunConfig | ConfigDraft, *,
     correctness_history = correctness_guidance(config, observations)
     warnings.extend(row["message"] for row in arrival_history if row["status"] == "warning")
     warnings.extend(row["message"] for row in correctness_history if row["status"] == "warning")
+    first_settings = restart_first_settings(config)
     return {**timing, "context_windows": effective_windows, "arrival_history": arrival_history, "correctness_history": correctness_history,
             "count_kind": kind, "planned_per_target": planned,
             **({"request_count_label": request_count_label} if load_plan else {}),
@@ -1880,7 +1881,10 @@ def request_plan(config: RunConfig | ConfigDraft, *,
             "load_test": load_plan,
             "request_settings": {check: (pack_settings(config) if check == "correctness" and pack_selected
                                          else config.effective_check(check)) for check in config.checks},
-            "initial_request_settings": config.effective_initial(),
+            **({"restart_first_request_settings": first_settings} if first_settings else {}),
+            # On a single restarted target the chosen question replaces the built-in request.
+            **({"initial_request_settings": config.effective_initial()}
+               if first_settings is None or len(config.targets) > 1 else {}),
             "baseline_comparison": {"regression_percent": config.limits.regression_percent,
                                     "regression_rate_points": config.limits.regression_rate_points,
                                     "field": "limits.regression_percent",

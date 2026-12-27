@@ -115,6 +115,15 @@ def sends_restart_first_case(config: RunConfig) -> bool:
     return config.restart_target is not None and config.restart_first_case is not None
 
 
+def restart_first_settings(config: RunConfig) -> dict[str, Any] | None:
+    """The chosen question's effective limits for the plan and saved report; None for the built-in request."""
+    if not sends_restart_first_case(config):
+        return None
+    spec = restart_first_spec(config)
+    return {"case_id": config.restart_first_case, "max_output_tokens": spec.max_tokens,
+            "request_timeout_seconds": spec.request_timeout_seconds}
+
+
 def _case_specs(config: RunConfig, cases: list[RequestPackCase]) -> list[RequestSpec]:
     # Settings saved for a check that is not selected do not apply; without either check, the run's defaults do.
     consumer = next((check for check in ("load", "correctness") if check in config.checks), None)

@@ -15,6 +15,7 @@ from giraffe.first_request import first_request_lines
 from giraffe.invocation import cli_invocation
 from giraffe.models import ConfigDraft, RequestRecord, RunConfig
 from giraffe.planning import request_plan
+from giraffe.reporting import compare_baseline
 from giraffe.request_pack import pack_preview, pack_specs, restart_first_spec
 from giraffe.run_wire import api_report
 from tests.test_gateway_attribution_review import restart_hook
@@ -341,6 +342,49 @@ def test_the_first_question_changes_the_traffic_a_baseline_is_matched_on(monkeyp
     assert differences(2) == {None} and None not in differences(1)
 
 
+@pytest.mark.parametrize(("edit", "status"), [
+    ({}, "fail"), ({"messages": [{"role": "user", "content": "Explain 2+2"}]}, "inconclusive"),
+    ({"options": {"temperature": .9}}, "inconclusive")])
+def test_only_the_same_question_and_options_are_compared_with_a_baseline(monkeypatch, edit, status):
+    def measured(changes, *first):
+        case = {"fixture_id": "sum", "messages": [{"role": "user", "content": "Compute 2+2"}], "scorer": "none"}
+        with monkeypatch.context() as patch:
+            Server(patch, *first)
+            return run(patch, configured(checks=["access"], restart_first_case="sum", max_output_tokens=128,
+                                         request_pack={"version": 1, "cases": [case | changes]}))[0]
+    unanswered = measured(edit, lambda body: stream({"reasoning_content": "Hmm"}, finish="length"))
+    compared = compare_baseline(unanswered, measured({})).baseline
+    assert compared["status"] == status
+    different = [row["reason"] for row in compared["targets"][0]["comparisons"] if row["metric"] == "request_shapes"]
+    assert different == ([] if not edit else [
+        "The first request after the restart sent a different question or different options."])
+
+
+@pytest.mark.parametrize("checks", [["access", "serving"], ["access", "serving", "correctness"]])
+def test_the_plan_report_and_advice_name_the_limits_that_were_sent(monkeypatch, checks):
+    config = configured(
+        checks=checks, samples=5, restart_first_case="other", max_output_tokens=128,
+        test_options={"access": {"request_timeout_seconds": 3}, "serving": {"max_output_tokens": 32}})
+    server = Server(monkeypatch, lambda body: stream({"reasoning_content": "Hmm"}, finish="length"))
+    report, _, _ = run(monkeypatch, config)
+    sent = {"case_id": "other", "max_output_tokens": server.wire[0]["max_tokens"],
+            "request_timeout_seconds": report.requests[0].request_timeout_seconds}
+    assert sent == {"case_id": "other", "max_output_tokens": 128, "request_timeout_seconds": 20}
+    plan = request_plan(config)
+    assert plan["restart_first_request_settings"] == report.manifest["effective_restart_first"] == sent
+    # The built-in request is not sent, so its limits are not reported either.
+    assert "initial_request_settings" not in plan and "effective_initial" not in report.manifest
+    serving = next(check for check in report.checks if check.id == "serving")
+    assert "raise max_output_tokens " in serving.summary and "above 128" in serving.summary
+
+
+def test_built_in_limits_are_reported_whenever_the_built_in_request_is_sent():
+    for config in (configured(restart_first_case=None),
+                   configured(targets=[TARGET, TARGET | {"name": "second", "restart_command": None}])):
+        assert request_plan(config)["initial_request_settings"] == config.effective_initial()
+    assert "restart_first_request_settings" not in request_plan(configured(restart_first_case=None))
+
+
 def test_settings_that_cannot_work_are_refused():
     with pytest.raises(ValidationError, match="none has the ID 'missing'"):
         configured(restart_first_case="missing")
@@ -407,12 +451,19 @@ state.config.request_source='builtin';updateBounds();assert.equal(ids(),'');asse
 state.config.request_source='request_pack';updateBounds();change(select(),'beta');
 state.config.request_pack.cases=state.config.request_pack.cases.filter(item=>item.fixture_id!=='beta');updateBounds();
 assert.equal(ids(),',alpha');assert.equal(chosen(),null);
-// An imported setup restores it; Run again starts from the running server.
+// An imported setup restores it; Run again starts from the running server and keeps the choice for a restart.
 const setup={...structuredClone(config),restart_target:'local',restart_first_case:'alpha'};
 state.jsonDraft=state.jsonBase;await applyConfig(JSON.stringify(setup),{importing:true});
 assert.equal(form().elements.mode.value,'cold-start');assert.equal(chosen(),'alpha');
 state.detail={config:setup};await rerun();renderNew();
 assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
+mode('cold-start');assert.equal(chosen(),'alpha');
+// So does opening the UI with a configuration that names one.
+const served=api,startup={...structuredClone(config),restart_first_case:'beta'};
+api=async path=>path==='/api/bootstrap'?{...structuredClone(state.bootstrap),config:startup}:path==='/api/baselines'?{baselines:[]}:served(path);
+state.formMode='normal';state.formFirstCase=null;initReticulate=()=>{};await init();renderNew();
+assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
+mode('cold-start');assert.equal(chosen(),'beta');
 """)
 
 

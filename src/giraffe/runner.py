@@ -121,7 +121,13 @@ from .pack_results import (
 from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
-from .request_pack import pack_identity, pack_preview, pack_specs, restart_first_spec
+from .request_pack import (
+    pack_identity,
+    pack_preview,
+    pack_specs,
+    restart_first_settings,
+    restart_first_spec,
+)
 from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
     evaluate_access,
@@ -1924,6 +1930,9 @@ def _output_budget_guidance(config, records, check_id):
         if explicit and len(explicit) == 1:
             index = explicit.pop()
             field, value = f"request_pack.cases.{index}.max_tokens", config.request_pack.cases[index].max_tokens
+        elif not explicit:
+            # Saved questions take the run's cap, never the override of a check that shares their request.
+            field, value = "max_output_tokens", max(record.requested_max_tokens for record in capped)
     elif capped and all(record.workload.get("request_source") == "custom_fixtures" for record in capped):
         field, value = "custom_fixtures request max_tokens", max(record.requested_max_tokens for record in capped)
     if capped and all(r.requested_max_tokens < value for r in capped):
@@ -2672,6 +2681,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                                    ("requested_input_tokens", None), ("requested_output_tokens", None)):
                 if spec[field] == default:
                     del spec[field]
+    first_settings = restart_first_settings(config)
     manifest = {**_base_manifest(public_config),
                 **({"gateway_access_workload_version": workload_identity["workload_versions"]["gateway_access"]}
                    if "gateway_access" in workload_identity["workload_versions"] else {}),
@@ -2684,7 +2694,10 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                                        for key in PUBLIC_CHECK_NAMES if key not in CORE_CHECKS},
                 "effective_checks": {name: public_config.effective_check(name) for name in public_config.checks},
                 "default_check_limits": {name: public_config.default_limit_fields(name) for name in public_config.checks},
-                "effective_initial": public_config.effective_initial(),
+                **({"effective_restart_first": first_settings} if first_settings else {}),
+                # On a single restarted target the chosen question replaces the built-in request.
+                **({"effective_initial": public_config.effective_initial()}
+                   if first_settings is None or len(config.targets) > 1 else {}),
                 "fixture_pack": {"version": FIXTURE_VERSION, "custom": config.custom_fixtures,
                                  "custom_sha256": run.custom_sha256,
                                  "builtin_sha256": (None if run.pack_specs and set(config.checks) <= {"load", "correctness"}

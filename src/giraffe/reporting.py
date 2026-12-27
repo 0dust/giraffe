@@ -1091,6 +1091,13 @@ def _compare_metric(
 _LOAD_POINT_FIELDS = ("type", "workload", "shape", "pattern", "level", "rate", "bursts")
 
 
+def _restart_questions(records):
+    """What a chosen first request sent; its question ID stays the same when the text or options are edited."""
+    return Counter(record.request_hash for record in records
+                   if record.scenario == states.SETUP_PROBE_READINESS
+                   and record.workload.get("request_source") == "request_pack")
+
+
 def _load_work_comparison(current, old, *, compare_stream_options=True):
     if not current or not old:
         return "Request samples are absent from one run.", False
@@ -3411,13 +3418,17 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
                 work_reason, mix_changed = (_load_work_comparison(current_records, old_records, compare_stream_options=False)
                                             if check in {"load", "multi_user"} else (None, False))
                 if check not in {"load", "multi_user"} and (not current_records or not old_records or shapes(current_records) != shapes(old_records)):
-                    work_reason = "missing or different request shapes or proportions."
+                    work_reason = "Missing or different request shapes or proportions."
+                elif check not in {"load", "multi_user"} and _restart_questions(current_records) != _restart_questions(old_records):
+                    work_reason = "The first request after the restart sent a different question or different options."
                 if work_reason:
                     if check == "load":
                         load_exclusions.append({"scenario": scenario, "load_point": load_point, "reason": work_reason})
                     else:
                         rows.append({"check": check, "scenario": scenario, "metric": "request_shapes",
-                                     "status": "inconclusive", "reason": "Missing or different request shapes or proportions.",
+                                     "status": "inconclusive",
+                                     "reason": ("Missing or different request shapes or proportions."
+                                                if check == "multi_user" else work_reason),
                                      "current_samples": len(current_records), "baseline_samples": len(old_records),
                                      "evidence_ids": [record.id for record in current_records]})
                     # Conversation timing can still match even when attempts differ.

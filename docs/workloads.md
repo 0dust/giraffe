@@ -688,6 +688,8 @@ from restart to ready.
 - A reply that spends its whole output cap on reasoning proves the server is ready. It
   makes Response validity inconclusive, as it would in any run. Endpoint response can
   still pass on the later requests.
+- A baseline compares this request only when the question's messages and options are the
+  same in both runs. After an edit the comparison is inconclusive, even if the ID is kept.
 - The report says whether the model was loaded only when `deployment.discovery: ollama`
   let Giraffe read that just before the first attempt. Otherwise it is reported as
   unknown; a restart or a slow first answer does not establish it.
