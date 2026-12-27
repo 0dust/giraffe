@@ -465,7 +465,7 @@ def _settings_reasons(report: RunReport, baseline: RunReport, *, details: dict[s
         gateway_deadline = (run.abort_reason == states.STOP_MAX_DURATION
                             and "max_duration_seconds" in run.limits_reached
                             and "max_duration_seconds" not in limits)
-        gateway_user_stop = (run.abort_reason == states.STOP_CANCELLED_BY_USER
+        gateway_user_stop = (run.abort_reason in states.STOP_REQUEST_REASONS
                              and run.observations.get("user_stop_scope") == "gateway"
                              and _mixed_gateway_run(run))
         return run.observations.get("target_abort_reasons") or (

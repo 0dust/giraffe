@@ -32,6 +32,7 @@ INTENTIONAL_DEADLINE = "intentional_deadline"
 RUN_DURATION_LIMIT = "run_duration_limit"
 EXTERNAL_CANCELLATION = "external_cancellation"
 USER_STOP = "user_stop"
+SERVER_SHUTDOWN = "server_shutdown"
 MEMORY_LIMIT = "memory_limit"
 ERROR_THRESHOLD = "error_threshold"
 RATE_LIMIT_THRESHOLD = "rate_limit_threshold"
@@ -74,6 +75,7 @@ REQUEST_ERROR_CODES: frozenset[str] = frozenset(
         RUN_DURATION_LIMIT,
         EXTERNAL_CANCELLATION,
         USER_STOP,
+        SERVER_SHUTDOWN,
         MEMORY_LIMIT,
         ERROR_THRESHOLD,
         RATE_LIMIT_THRESHOLD,

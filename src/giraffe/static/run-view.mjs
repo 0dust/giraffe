@@ -613,7 +613,7 @@ export function renderRequestTimings(record,baseline) {
     +metric('Server prefill time',requestMilliseconds(duration),hint(source.join(' · '),match?.prefill_ms));
 }
 export function renderRequestTermination(record) {
-  const labels={request_timeout:'Request timeout reached',user_stop:'Stopped by user',run_duration_limit:'Run traffic duration limit reached',memory_limit:'Memory guardrail reached',error_threshold:'Error threshold reached',rate_limit_threshold:'HTTP 429 rate limit threshold',intentional_deadline:'Intentional deadline probe'};
+  const labels={request_timeout:'Request timeout reached',user_stop:'Stopped by user',server_shutdown:'Stopped by shutdown',run_duration_limit:'Run traffic duration limit reached',memory_limit:'Memory guardrail reached',error_threshold:'Error threshold reached',rate_limit_threshold:'HTTP 429 rate limit threshold',intentional_deadline:'Intentional deadline probe'};
   const reason=record.termination_reason,limit=record.termination_limit_seconds,timeout=record.request_timeout_seconds;
   if(reason==null&&limit==null&&timeout==null)return '';
   return `<section class="request-termination"><h3>Request limits &amp; stop reason</h3><dl class="metrics-grid">${metric('Configured request timeout',timeout==null?'Not recorded':elapsed(timeout))}${reason?metric('Stop reason',labels[reason] || human(reason)):''}${limit!=null?metric('Effective deadline',elapsed(limit),'May be shortened by the remaining run duration or an intentional probe'):''}</dl>${record.error?`<p class="hint">${escape(record.error)}</p>`:''}</section>`;
@@ -1190,8 +1190,8 @@ function renderPackResults(pack) {
 function reportConfig(report){return report?.manifest?.config || source.detail?.config || {};}
 const issueOrder=['fail','blocked','inconclusive'],attentionOrder=[...issueOrder,'not finished'];
 // Why the run stopped, in a few words (stop_label in summary_model.py); the full reason stays in Details.
-const stopLabels={user:'stopped by you',cancelled:'run cancelled',duration:'time limit reached',request_budget:'request limit reached',error_threshold:'error limit reached',rate_limit:'rate limit reached',endpoints_unresponsive:'endpoint stopped responding',memory:'memory limit reached'};
-const stopReasonKinds={'cancelled by user':'user','run cancelled':'cancelled','maximum run duration reached':'duration','maximum request budget reached':'request_budget','error threshold reached':'error_threshold','rate limit threshold reached':'rate_limit'};
+const stopLabels={user:'stopped by you',shutdown:'shut down',cancelled:'run cancelled',duration:'time limit reached',request_budget:'request limit reached',error_threshold:'error limit reached',rate_limit:'rate limit reached',endpoints_unresponsive:'endpoint stopped responding',memory:'memory limit reached'};
+const stopReasonKinds={'cancelled by user':'user','server shut down':'shutdown','run cancelled':'cancelled','maximum run duration reached':'duration','maximum request budget reached':'request_budget','error threshold reached':'error_threshold','rate limit threshold reached':'rate_limit'};
 function stopLabel(report){return stopLabels[report.observations?.stop_cause?.kind||stopReasonKinds[report.abort_reason]]||'run stopped';}
 const stoppedReasonCodes=['unfinished','cancelled','run_stopped','budget_limited','time_limited'];
 // Inconclusive only because the run stopped before it finished (unfinished_by_stop in summary_model.py).
