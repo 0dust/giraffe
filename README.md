@@ -205,6 +205,9 @@ passing setting is a tested result, not a discovered maximum capacity.
 
 Built-in workloads cover different input and output lengths. You can also supply
 your own questions and expected answers to test the work your application needs.
+Saved questions can also hold the tools offered to the model, tool calls and tool
+results, sent as stored (Giraffe does not run tools); `giraffe questions show`
+lists a question's stack.
 See the [Load test guide](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#load-test)
 for traffic patterns, answer checks and configuration examples.
 

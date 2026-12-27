@@ -59,6 +59,8 @@ _MAX_REASONING_TAG_PREFIX = max(map(len, _REASONING_TAG_PREFIXES))
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 REASONING_BUDGET_ERROR = "reasoning exhausted the output budget before an answer"
 NO_ANSWER_ERROR = "response contained no useful answer output"
+# Statuses that keep their own meaning (auth, rate limit, unavailable) rather than a rejection.
+_NOT_REJECTIONS = frozenset({401, 403, 408, 429, 502, 503, 504})
 _SERVER_MESSAGE_SCAN_CHARS = 8192
 _SERVER_MESSAGE_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _NON_TEXT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
@@ -1638,6 +1640,9 @@ class LLMClient:
                                     "context size", "context window", "max_model_len",
                                     "inputs` tokens + `max_new_tokens`", "inputs` must have less than")):
                                 raise _ProtocolError(rc.CONTEXT_LENGTH_REJECTED, f"HTTP {response.status_code}: context length rejection")
+                        if (spec.workload.get("request_source") == "request_pack"
+                                and response.status_code not in _NOT_REJECTIONS):
+                            raise _ProtocolError(rc.SERVER_REJECTED, f"Server rejected the request: HTTP {response.status_code}")
                         raise _ProtocolError(rc.HTTP_ERROR_STATUS, f"HTTP {response.status_code}")
                     if stream:
                         if "application/json" in response.headers.get("content-type", ""):
@@ -1715,12 +1720,24 @@ class LLMClient:
                             message += f" (finish_reason={reason})"
                         raise _ProtocolError(rc.UNUSABLE_FINISH_REASON, message)
                     record.tool_calls = [tool_parts[index] for index in sorted(tool_parts)]
-                    if spec.scorer == "tool" and record.tool_calls:
+                    def check_tool_calls():
                         ids = [call["id"] for call in record.tool_calls]
                         if any(not call["id"] or call["type"] != "function" or not call["function"]["name"] for call in record.tool_calls) or len(set(ids)) != len(ids):
                             raise _ProtocolError(rc.INVALID_TOOL_CALL, "incomplete tool-call ID/type/function structure")
+                    if spec.scorer == "tool" and record.tool_calls:
+                        check_tool_calls()
                     from .fixtures import final_answer
                     final, stripped, _ = final_answer(record.output)
+                    if (spec.scorer != "tool" and record.tool_calls
+                            and record.finish_reason != "length"
+                            and spec.workload.get("request_source") == "request_pack"):
+                        # A saved question answered with a complete tool call, with or without
+                        # text beside it. A call cut off by the output budget follows the
+                        # truncation rules below.
+                        check_tool_calls()
+                        record.tool_call_reply = True
+                        record.status, record.valid = "completed", True
+                        return record
                     if spec.scorer != "tool" and not final.strip():
                         if record._gateway_access_refusal:
                             record.status = "completed"

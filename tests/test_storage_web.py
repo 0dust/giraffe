@@ -13,6 +13,7 @@ from giraffe.models import RunConfig
 from giraffe.reporting import write_report
 from giraffe.web import create_app
 from tests.test_web import config, report
+from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME
 
 
 def saved(root, identifier):
@@ -77,10 +78,26 @@ def test_start_refuses_disk_limits_before_runner(tmp_path, monkeypatch, limit):
     with TestClient(create_app(tmp_path, **limits), base_url="http://127.0.0.1:8787") as client:
         response = client.post("/api/runs", json={"config": config()})
         assert response.status_code == 507
-        assert "1" in response.json()["detail"]
-        assert "cleanup" in response.json()["detail"].lower()
-        assert "disk" in response.json()["detail"].lower()
+        detail = response.json()["detail"]
+        if limit == "total":
+            assert "1" in detail and "cleanup" in detail.lower() and "disk" in detail.lower()
+        else:
+            assert f"in {tmp_path.resolve()}: 1 B free, 2 B required" in detail
+            assert "Clean up in Runs" in detail
         assert client.get("/api/runs").json()["active_run_id"] is None
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+def test_first_run_on_low_disk_explains_how_to_start(tmp_path, monkeypatch):
+    Usage = namedtuple("Usage", "total used free")
+    monkeypatch.setattr("shutil.disk_usage", lambda path: Usage(10000, 9999, 1))
+    monkeypatch.setattr("giraffe.web.run_suite", lambda *a, **kw: pytest.fail("Started despite disk limit"))
+    with TestClient(create_app(tmp_path), base_url="http://127.0.0.1:8787") as client:
+        response = client.post("/api/runs", json={"config": config()})
+    detail = response.json()["detail"]
+    assert response.status_code == 507
+    assert f"in {tmp_path.resolve()}: 1 B free, 1 GiB required" in detail
+    assert "restart giraffe ui with --runs-dir" in detail and "Clean up in Runs" not in detail
 
 
 @pytest.mark.parametrize("summary_fails", [False, True])

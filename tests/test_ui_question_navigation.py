@@ -34,7 +34,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
 const {loadApp}=await import(process.env.GIRAFFE_TEST_APP_VM);
-import {browserDOM} from DOM_PATH;
+import {browserDOM,browserValue} from DOM_PATH;
 const listeners={},windowListeners={},timers=[],requests=[],messages=[],scrolls=[];
 const document=browserDOM(listeners),proto=Object.getPrototypeOf(document.body);
 // Supply native form properties to the repository's dependency-free DOM fixture.
@@ -43,10 +43,12 @@ for(const name of ['name','type'])Object.defineProperty(proto,name,{
 });
 Object.defineProperty(proto,'value',{
  get(){if(this._value!==undefined)return this._value;
-  if(this.tagName==='TEXTAREA')return this.textContent;
+  if(this.tagName==='TEXTAREA')return browserValue(this,this.textContent);
   if(this.tagName==='SELECT')return (this.querySelector('option[selected]')||this.querySelector('option'))?.getAttribute('value')||'';
-  return this.getAttribute('value')??(this.type==='checkbox'?'on':'');},
- set(value){this._value=String(value);}
+  return browserValue(this,this.getAttribute('value')??(this.type==='checkbox'?'on':''));},
+ set(value){this._value=browserValue(this,value);
+  // A select has no value when none of its options match.
+  if(this.tagName==='SELECT'&&!this.querySelectorAll('option').some(option=>option.getAttribute('value')===this._value))this._value='';}
 });
 Object.defineProperty(proto,'checked',{
  get(){return this._checked??this.hasAttribute('checked');},set(value){this._checked=Boolean(value);}
@@ -109,7 +111,9 @@ async function until(condition,message='Navigation did not settle'){
  for(let i=0;i<100;i++){if(condition())return;await Promise.resolve();}
  assert(condition(),message+'; view='+state.setupWorkspace?.view+'; error='+document.querySelector('#dataset-error')?.textContent);
 }
-function change(input,value){assert(input,'Missing input');if(value!==undefined)input.value=value;listeners.change({target:input});}
+function change(input,value){assert(input,'Missing input');if(value!==undefined)input.value=value;
+ // Browsers fire input before change.
+ listeners.input({target:input});return listeners.change({target:input});}
 
 (async()=>{`+BODY+`})()`);
 """

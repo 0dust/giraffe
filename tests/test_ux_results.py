@@ -1315,6 +1315,7 @@ api=async (path,options)=>{
 chooseReportTab('performance');
 const show=document.querySelector('[data-action="show-response-warnings"]');
 assert.match(show.closest('section').textContent,/2 requests with response warnings/);
+assert.match(show.closest('section').textContent,/repeated text until the output cap can count as a wrong answer/);
 runViewState.mosaicPage=2;
 await listeners.click({target:show,preventDefault(){}});
 assert.equal(runViewState.reportView.tab,'results');assert.equal(runViewState.mosaicPage,0);
