@@ -306,7 +306,7 @@ apply as in `giraffe run`. Passing `max_memory_mb` or `max_duration_seconds` dur
 any request makes the result inconclusive, even if that request finishes. Warm-ups
 count toward `max_requests`, and each model gets half of it. The command ignores
 `checks`, `samples`, concurrency settings, `overlap_models`, `restart_target`,
-metrics and judging. It prints the result without saving a run folder, and it isn't
+`expected_placement`, metrics and judging. It prints the result without saving a run folder, and it isn't
 available in the UI.
 
 ## Recheck First answer from a saved report
