@@ -43,7 +43,7 @@ class VLLMEndpoint(SimEndpoint):
 
     @property
     def metrics_text(self):
-        labels = 'engine="0",model_name="m"'
+        labels = 'engine="0",model_name="fake-model"'
         text = (f'vllm:num_requests_running{{{labels}}} 0\n'
                 f'vllm:request_prefill_kv_computed_tokens_sum{{{labels}}} {self.totals["tokens"]}\n'
                 f'vllm:request_prefill_kv_computed_tokens_count{{{labels}}} {self.totals["token_count"]}\n'
@@ -212,7 +212,7 @@ def cached_row(monkeypatch, inputs, reported, cached):
     record = next(r for r in run(monkeypatch).requests if r.scenario == "prefill_cold_1024")
     records = [record.model_copy(update={"input_tokens": tokens, "cached_prompt_tokens": count})
                for tokens, count in zip(inputs, reported, strict=True)]
-    reading = {"requests": len(records), "computed_tokens": sum(inputs) - cached, "prefill_seconds": .01}
+    reading = {"model": record.observed_model, "requests": len(records), "computed_tokens": sum(inputs) - cached, "prefill_seconds": .01}
     return server_wide_row(reading, records, len(records))
 
 
@@ -261,8 +261,6 @@ def without_source_counter(_, text):
     # Another engine's tokens cannot be divided by this one's time.
     (lines(lambda line: line.replace('engine="0"', 'engine="1"') if "prefill_time" in line else line), DIFFERENT_ENGINES),
     (lines(lambda line: line.replace('engine="0"', 'engine="1"') if "local_compute" in line else line), DIFFERENT_ENGINES),
-    (lines(lambda line: line.replace("\n", " 1609459200000\n")),
-     "The metrics endpoint returned stale vLLM prefill series."),
 ])
 def test_unusable_series_are_unavailable(monkeypatch, render, reason):
     for row in rows(run(monkeypatch, render=render)).values():
@@ -282,9 +280,9 @@ def only_declared(endpoint, text):
 def test_without_a_local_token_count_a_decode_worker_cannot_show_a_rate(monkeypatch, render):
     original, reads = telemetry._parse_vllm_prefill, []
 
-    def parse(*args):
+    def parse(*args, **kwargs):
         reads.append(None)
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(telemetry, "_parse_vllm_prefill", parse)
     for row in rows(run(monkeypatch, add=decode_worker, render=render)).values():
@@ -303,7 +301,7 @@ def test_a_local_token_count_that_disappears_is_unavailable(monkeypatch):
 
 
 def second_engine(endpoint, text, tokens=0, requests=0, seconds=0):
-    labels = 'engine="1",model_name="m"'
+    labels = 'engine="1",model_name="fake-model"'
     return text + "".join(
         f"vllm:request_prefill_{name}{{{labels}}} {amount}\n" for name, amount in (
             ("kv_computed_tokens_sum", tokens), ("kv_computed_tokens_count", requests),
@@ -317,6 +315,64 @@ def test_fresh_timestamps_and_an_idle_second_engine_keep_the_rate(monkeypatch):
         return "".join(f"{line} {now}\n" for line in second_engine(endpoint, text).splitlines())
 
     assert {row["state"] for row in rows(run(monkeypatch, render=fresh)).values()} == {"measured"}
+
+
+@pytest.mark.parametrize("offset", [-20, -1, 1, 20])
+def test_counters_timestamped_outside_the_read_are_unavailable(monkeypatch, offset):
+    # A caching exporter serves counters from before these prompts. A clock running ahead proves nothing either.
+    def shifted(endpoint, text):
+        stamp = int((telemetry.time.time() + offset) * 1000)
+        return "".join(f"{line} {stamp}\n" for line in text.splitlines())
+
+    for row in rows(run(monkeypatch, render=shifted)).values():
+        assert row["state"] == "unavailable"
+        assert "timestamped outside Giraffe's read" in row["reason"]
+
+
+def created(endpoint, text, when):
+    return text + f'vllm:request_prefill_time_seconds_created{{engine="0",model_name="fake-model"}} {when}\n'
+
+
+def test_one_server_process_keeps_the_rate(monkeypatch):
+    server_wide = rows(run(monkeypatch, render=lambda endpoint, text: created(endpoint, text, 1.798312291860405e+09)))
+    assert {row["state"] for row in server_wide.values()} == {"measured"}
+
+
+@pytest.mark.parametrize("replaced", [
+    lambda endpoint, text: created(endpoint, text, 1.7983122919e+09), lambda endpoint, text: text])
+def test_reads_from_different_server_processes_are_unavailable(monkeypatch, replaced):
+    # The other process's counters fit this run, so only its creation time tells them apart.
+    def render(endpoint, text):
+        return created(endpoint, text, 1.7983e+09) if endpoint.totals["tokens"] < 5000 else replaced(endpoint, text)
+
+    server_wide = rows(run(monkeypatch, render=render))
+    assert server_wide[1024]["state"] == "measured"
+    assert server_wide[2048]["reason"].startswith("vLLM's metrics came from different server processes")
+
+
+@pytest.mark.parametrize(("label", "model"), [('model_name="other"', "other"), ('replica="a"', "unknown")])
+def test_metrics_for_another_model_are_unavailable(monkeypatch, label, model):
+    render = lines(lambda line: line.replace('model_name="fake-model"', label))
+    for row in rows(run(monkeypatch, render=render)).values():
+        assert row["state"] == "unavailable"
+        assert row["reason"].startswith(f"vLLM's metrics are for model {model}, but the responses name fake-model.")
+
+
+@pytest.mark.parametrize("names", [(None,) * 3, ("fake-model", "fake-model", "other")])
+def test_every_response_must_name_the_metrics_model(monkeypatch, names):
+    records = [r for r in run(monkeypatch).requests if r.scenario == "prefill_cold_1024"]
+    tokens = sum(record.input_tokens - record.cached_prompt_tokens for record in records)
+    reading = {"model": "fake-model", "requests": 3, "computed_tokens": tokens, "prefill_seconds": .01}
+    assert server_wide_row(reading, records, 3)["state"] == "measured"
+    records = [record.model_copy(update={"observed_model": name}) for record, name in zip(records, names, strict=True)]
+    assert "but the responses name" in server_wide_row(reading, records, 3)["reason"]
+
+
+def test_an_idle_second_model_keeps_the_rate(monkeypatch):
+    def render(endpoint, text):
+        return second_engine(endpoint, text).replace('engine="1",model_name="fake-model"', 'engine="1",model_name="other"')
+
+    assert {row["state"] for row in rows(run(monkeypatch, render=render)).values()} == {"measured"}
 
 
 def test_tokens_without_a_request_are_unavailable(monkeypatch):
@@ -357,7 +413,7 @@ def test_one_failed_read_ends_the_reads_so_requests_keep_their_time(monkeypatch)
     original, timeouts = telemetry.read_runtime_metrics, []
 
     async def hanging(config, target, url, timeout, parse_body):
-        if parse_body is not telemetry._parse_vllm_prefill:
+        if getattr(parse_body, "func", None) is not telemetry._parse_vllm_prefill:
             return await original(config, target, url, timeout, parse_body)
         timeouts.append(timeout)
         await asyncio.sleep(timeout)
@@ -492,6 +548,20 @@ assert.match(html, /vLLM metrics · server-wide/);
 assert.ok(html.includes(%s));
 assert.ok(!html.includes('40,000 tok/s'));
 """ % (json.dumps(display), json.dumps(reason)))
+
+
+def test_saved_rates_need_the_requests_they_were_measured_on(monkeypatch):
+    report = json.loads(run(monkeypatch).model_dump_json())
+    first, second = [i for i, r in enumerate(report["requests"]) if r["scenario"] == "prefill_cold_1024"][-2:]
+    report["requests"][second] = report["requests"][first]
+    entries = shown(RunReport.model_validate(report))
+    assert entries[1024]["reason"] == "Saved prompt processing evidence is inconsistent. Rerun the check."
+    assert entries[2048]["state"] == "measured"
+
+
+def shown(report):
+    display = next(row for row in api_report(report)["checks"] if row["id"] == "prefill")
+    return {entry["requested_input_tokens"]: entry["server_wide"] for entry in display["metrics"]["prefill"]["lengths"]}
 
 
 @pytest.mark.parametrize("change", [

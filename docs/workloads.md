@@ -799,12 +799,25 @@ The row needs vLLM 0.16.0 or later with statistics logging on. It is unavailable
 unless the counters rose by exactly the unique prompts Giraffe sent, at most 10%
 of their tokens came from a cache, any cached counts in the responses agree, and
 the prefill time fits within the time Giraffe measured. The counters must also be
-fresh, valid and from the same engines in both reads. Other traffic, several
-replicas behind one URL, or a decode worker with a separate prefill worker
-therefore leave it unavailable. A request from other traffic that has not
-finished can still slow the rate. The row is never a sample, is never compared
-and does not change the check's status. After one failed `/metrics` read, Giraffe
-reads no more vLLM prefill counters during the check.
+valid and from the same engines in both reads. Any timestamps on them must fall
+within Giraffe's read, which rules out stamped copies from a caching exporter.
+A decode worker with a separate prefill worker leaves the row unavailable.
+
+The metrics' `model_name` must match the model named in the responses. An adapter
+or a gateway alias answers under another name, so its row stays unavailable.
+Giraffe also withholds the rate when vLLM's histogram creation time changes
+between reads, which shows a restart or another replica. vLLM does not publish
+that time with several API server processes.
+
+These checks catch most other traffic and replicas, but cannot rule them out.
+Metrics do not name the requests they cover, so another replica of the same model
+with matching counts would look the same. Point `metrics_url` at the one server
+that answers. A request from other traffic that has not finished can still slow
+the rate.
+
+The row is never a sample, is never compared and does not change the check's
+status. After one failed `/metrics` read, Giraffe reads no more vLLM prefill
+counters during the check.
 Giraffe recognizes vLLM from its metrics or the target settings. If `/metrics`
 is missing, set `deployment: {runtime: {engine: vllm}}` to see the row and its reason.
 

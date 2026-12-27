@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from giraffe import reason_codes as rc, states
 from giraffe.concurrent_load import nonce_pattern
+from giraffe.deployment import sanitize
 from giraffe.load_observations import WINDOW_TOLERANCE_MS
 from giraffe.models import CheckResult, Prefill, RequestRecord, RequestSpec, _check_config
 from giraffe.request_measurements import (
@@ -378,6 +379,12 @@ def _server_wide_exclusion(reading, records, planned):
         return (f"vLLM recorded {requests:,} finished requests while Giraffe sent {planned:,}. "
                 + ("Other requests finished on this server." if requests > planned else
                    "The metrics endpoint does not cover every request."))
+    # vLLM labels its metrics with the name its responses use, except for adapters.
+    model = reading.get("model")
+    answered = ", ".join(sorted({sanitize(record.observed_model or "") for record in records}))
+    if not model or model != answered:
+        return (f"vLLM's metrics are for model {model or 'unknown'}, but the responses name {answered or 'no model'}. "
+                "An adapter, a gateway alias or another server's metrics can cause this.")
     prompt_tokens = sum(record.input_tokens for record in records)
     if computed > prompt_tokens or not cache_matches(PLANNED_CACHE[COLD], computed, prompt_tokens - computed):
         return f"vLLM computed {computed:,} of the {prompt_tokens:,} prompt tokens, so these prompts were not cold."
