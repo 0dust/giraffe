@@ -536,9 +536,13 @@ or when only one run sent requests at it. A request mix that shifted by more tha
 This applies to built-in mixed traffic too, where a few requests per level can
 shift the mix.
 
-If the baseline sent requests at a level that cannot be matched, the comparison is
-inconclusive (exit code 2), even when the other levels show no regression. A
-regression at any other level still fails. A level that only the current run
+A level that failed input calibration sends no requests but is still judged not
+accepted. If the other run accepted it, the level is listed as compared on
+acceptance only: losing it fails the comparison, and gaining it can pass.
+
+If the baseline sent requests at any other level that cannot be matched, the
+comparison is inconclusive (exit code 2), even when the remaining levels show no
+regression. A regression at any of those still fails. A level that only the current run
 measured is listed and does not change the verdict.
 
 A slower server sends fewer saved prompts in a timed window, so a slowdown can

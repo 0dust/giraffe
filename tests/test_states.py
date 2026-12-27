@@ -195,7 +195,7 @@ def test_describe():
         "baseline_comparability": list(states.BASELINE_COMPARABILITY),
         "baseline_reason_codes": dict(states.BASELINE_REASON_CODES),
         "load_acceptance_changes": list(states.LOAD_ACCEPTANCE_CHANGES),
-        "load_level_comparisons": ["compared", "partial", "excluded", "insufficient"],
+        "load_level_comparisons": ["compared", "partial", "acceptance_only", "excluded", "insufficient"],
         "server_activities": list(states.SERVER_ACTIVITIES),
         "admission": {operation: list(blockers) for operation, blockers in states.ADMISSION_BLOCKERS.items()},
         "run_in_progress_states": sorted(states.RUN_IN_PROGRESS_STATES),

@@ -1587,8 +1587,9 @@ def _compare_load_tests(
                 row["unmatched"] = f"No requests were sent in the {'baseline' if point.get('dispatched') else 'current'} run."
             elif mix_changed and not before == after == "pass":
                 row["unmatched"] = "Request mix shifted by more than 10 percentage points."
-        # Only a baseline whose records confirm it sent nothing leaves no level to verify.
-        if row.get("unmatched") and previous and (previous.get("dispatched") or records_for(baseline, previous) is None):
+        # A gain or loss is already decided. Only a baseline whose records confirm it sent nothing leaves no level to verify.
+        if (row.get("unmatched") and row["status"] == "inconclusive" and previous
+                and (previous.get("dispatched") or records_for(baseline, previous) is None)):
             result["unmatched_levels"] += 1
         result["points"].append(row)
     counts = Counter(row["acceptance_change"] for row in result["points"])
@@ -3734,11 +3735,12 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         compared_points = {row["load_point"]["point_id"] for row in primary if row.get("load_point")}
         for row in (load_tests or {}).get("points", []):
             measured = any(point["id"] in compared_points for side in ("current", "baseline") if (point := row[side]))
+            decided = row["status"] in {"pass", "fail"}
             if row.get("unmatched"):
-                row["comparison"] = states.LOAD_LEVEL_PARTIAL if measured else states.LOAD_LEVEL_EXCLUDED
+                row["comparison"] = (states.LOAD_LEVEL_PARTIAL if measured
+                                     else states.LOAD_LEVEL_ACCEPTANCE_ONLY if decided else states.LOAD_LEVEL_EXCLUDED)
             else:
-                row["comparison"] = (states.LOAD_LEVEL_COMPARED if measured or row["status"] in {"pass", "fail"}
-                                     else states.LOAD_LEVEL_INSUFFICIENT)
+                row["comparison"] = states.LOAD_LEVEL_COMPARED if measured or decided else states.LOAD_LEVEL_INSUFFICIENT
         covered = {row["check"] for row in primary
                    if row["metric"] in verdict_metrics.get(row["check"], {row["metric"]})}
         if current_access and (current_access.status != "pass"
@@ -4542,6 +4544,7 @@ def load_level_sentences(target: dict[str, Any]) -> list[str]:
     for comparison, title, ending in (
             (states.LOAD_LEVEL_COMPARED, "Load levels compared", "."),
             (states.LOAD_LEVEL_PARTIAL, "Load levels partly compared", "."),
+            (states.LOAD_LEVEL_ACCEPTANCE_ONLY, "Load levels compared on acceptance only", "."),
             (states.LOAD_LEVEL_EXCLUDED, "Load levels not compared", "."),
             (states.LOAD_LEVEL_INSUFFICIENT, "Load levels with too little evidence", "; see comparison details.")):
         groups = defaultdict(list)
