@@ -562,38 +562,48 @@ def _mask_reasoning_tags(text: str) -> str:
     return _REASONING_TAG.sub(lambda tag: " " * len(tag[0]), text)
 
 
-# Request settings that ask for no reasoning: path, value, and whether the setting is recognized.
+# Request settings that ask for no reasoning: name, value, and whether the setting is recognized.
 # OpenAI, vLLM, SGLang, Ollama and llama.cpp document the first for chat completions; vLLM, SGLang
 # and llama.cpp document the second. The others depend on the server or chat template.
-_REASONING_OFF_SETTINGS: tuple[tuple[tuple[str, ...], str | bool, bool], ...] = (
-    (("reasoning_effort",), "none", True),
-    (("chat_template_kwargs", "enable_thinking"), False, True),
-    (("chat_template_kwargs", "thinking"), False, False),
-    (("chat_template_kwargs", "reasoning_effort"), "none", False),
-    (("enable_thinking",), False, False),
-    (("think",), False, False),
-    (("thinking", "type"), "disabled", False),
-    (("reasoning", "effort"), "none", False),
-    (("reasoning", "reasoning_effort"), "none", False),
-    (("reasoning", "enabled"), False, False),
+_REASONING_OFF_SETTINGS: tuple[tuple[str, str | bool, bool], ...] = (
+    ("reasoning_effort", "none", True),
+    ("chat_template_kwargs.enable_thinking", False, True),
+    ("chat_template_kwargs.thinking", False, False),
+    ("chat_template_kwargs.reasoning_effort", "none", False),
+    ("reasoning_effort", "off", False),
+    ("enable_thinking", False, False),
+    ("think", False, False),
+    ("thinking.type", "disabled", False),
+    ("reasoning.effort", "none", False),
+    ("reasoning.reasoning_effort", "none", False),
+    ("reasoning.enabled", False, False),
+    ("reasoning.enable", False, False),
 )
+
+
+def _reasoning_settings(options: dict[str, Any]) -> dict[str, Any]:
+    """Every request setting whose name mentions reasoning or thinking, by dotted name."""
+    template = options.get("chat_template_kwargs")
+    named = options | {f"chat_template_kwargs.{key}": value for key, value in
+                       (template.items() if isinstance(template, dict) else ())}
+    settings: dict[str, Any] = {}
+    for name, value in named.items():
+        if "reason" in name or "think" in name:
+            settings |= {f"{name}.{key}": part for key, part in value.items()} if isinstance(value, dict) else {name: value}
+    return {name: value for name, value in settings.items() if value is not None}
 
 
 def _reasoning_off_setting(options: dict[str, Any]) -> tuple[str, bool] | None:
     """The setting that asks for no reasoning and whether it is recognized, or None without one."""
-    found, contradicted = None, False
-    for path, off, recognized in _REASONING_OFF_SETTINGS:
-        value: Any = options
-        for key in path:
-            value = value.get(key) if isinstance(value, dict) else None
-        if value is None:
-            continue
-        if type(value) is not type(off) or value != off:
-            # Servers disagree on which of two opposite settings wins.
-            contradicted = True
-        elif found is None:
-            found = f"{'.'.join(path)}: {json.dumps(off)}", recognized
-    return found and (found[0], found[1] and not contradicted)
+    settings = _reasoning_settings(options)
+    off = [(name, value, recognized) for name, value, recognized in _REASONING_OFF_SETTINGS
+           if type(settings.get(name)) is type(value) and settings[name] == value]
+    if not off:
+        return None
+    name, value, recognized = off[0]
+    # Any other reasoning setting may ask for reasoning, and servers disagree on which one wins.
+    # A list of those settings would miss some and turn them into false mismatches.
+    return f"{name}: {json.dumps(value)}", recognized and len(off) == len(settings)
 
 
 def _reasoning_texts(value: Any) -> list[str]:
@@ -1397,6 +1407,10 @@ class LLMClient:
             content = choice.get("delta" if streaming else "message")
             if not isinstance(content, dict):
                 raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "response is missing assistant content")
+            if reasoning_off_setting is not None:
+                # Before the checks below, which can reject a reply that shows reasoning.
+                for field, parts in reasoning_fields.items():
+                    parts.extend(_reasoning_texts(content.get(field)))
             if conversation:
                 if content.get("role", "assistant") != "assistant":
                     raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "conversation response must have assistant role")
@@ -1444,9 +1458,6 @@ class LLMClient:
                                                           spec.workload["top_logprobs"])
             if not access_probe:
                 reasoning = _text(content.get("reasoning_content") or content.get("reasoning"))
-                if reasoning_off_setting is not None:
-                    for field, parts in reasoning_fields.items():
-                        parts.extend(_reasoning_texts(content.get(field)))
             now = observed_at
             if streaming:
                 token_evidence = choice.get("logprobs")

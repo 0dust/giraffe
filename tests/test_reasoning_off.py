@@ -12,10 +12,14 @@ from giraffe.fixtures import score_response
 from giraffe.report_html import WRITTEN, write_report_html
 from giraffe.reporting import write_report
 from giraffe.request_pack import pack_specs
+from giraffe.runner import run_suite
+from tests.sim_endpoint import SimEndpoint
 from tests.test_question_tools import execute, pack_config
 from tests.test_report_export import mount
 from tests.test_request_prefill_comparison import timed_report
+from tests.test_tool_conversations import config as tool_config
 from tests.test_ux_results import run_render_checks
+from tests.virtual_clock import run_virtual
 
 EFFORT_NONE = {"reasoning_effort": "none"}
 THINKING_FALSE = {"chat_template_kwargs": {"enable_thinking": False}}
@@ -86,6 +90,8 @@ def test_a_request_without_an_off_setting_reports_nothing(monkeypatch, options):
     ({"reasoning": {"effort": "none"}}, 'reasoning.effort: "none"'),
     ({"reasoning": {"reasoning_effort": "none"}}, 'reasoning.reasoning_effort: "none"'),
     ({"reasoning": {"enabled": False}}, "reasoning.enabled: false"),
+    ({"reasoning": {"enable": False}}, "reasoning.enable: false"),
+    ({"reasoning_effort": "off"}, 'reasoning_effort: "off"'),
     ({"chat_template_kwargs": {"thinking": False}}, "chat_template_kwargs.thinking: false"),
     ({"chat_template_kwargs": {"reasoning_effort": "none"}}, 'chat_template_kwargs.reasoning_effort: "none"'),
     # Opposite settings: servers differ on which one wins.
@@ -97,13 +103,52 @@ def test_an_unverified_setting_is_never_a_mismatch(monkeypatch, options, setting
     assert found(record) == (setting, "unverified_setting", ["field"])
 
 
+@pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("question", [
-    {"reasoning": {"effort": "high"}}, {"reasoning": {"reasoning_effort": "high"}}, {"reasoning": {"enabled": True}},
-    {"chat_template_kwargs": {"reasoning_effort": "high"}}])
-def test_a_question_that_asks_for_reasoning_another_way_is_unverified(monkeypatch, question):
-    record, payload = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), EFFORT_NONE, question)
+    {"reasoning": {"effort": "high"}}, {"reasoning": {"reasoning_effort": "high"}},  # OpenRouter, SGLang
+    {"reasoning": {"enabled": True}}, {"reasoning": {"enable": True}}, {"reasoning": {"max_tokens": 1024}},
+    {"reasoning": "high"}, {"thinking": {"type": "enabled"}}, {"thinking": {"budget_tokens": 1024}},
+    {"thinking_token_budget": 1024},  # vLLM
+    {"reasoning_budget_tokens": 1024}, {"thinking_budget_tokens": 1024},  # llama.cpp
+    {"chat_template_kwargs": {"reasoning_effort": "high"}}, {"chat_template_kwargs": {"thinking_budget": 1024}},
+    {"a_future_thinking_setting": True}])
+def test_another_reasoning_setting_makes_a_recognized_one_unverified(monkeypatch, question, stream):
+    record, payload = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), EFFORT_NONE,
+                          question, stream=stream)
     assert payload.items() >= {**EFFORT_NONE, **question}.items()
     assert found(record) == ('reasoning_effort: "none"', "unverified_setting", ["field"])
+
+
+@pytest.mark.parametrize("others", [
+    THINKING_FALSE, {"think": False}, {"reasoning": {"effort": "none", "max_tokens": None}}, {"reasoning": {}},
+    {"temperature": 0, "chat_template_kwargs": {"tone": "brief"}},
+    {"response_format": {"type": "json_schema", "json_schema": {"name": "a", "schema": {
+        "type": "object", "properties": {"reasoning": {"type": "string"}}}}}}])
+def test_settings_that_do_not_ask_for_reasoning_keep_the_mismatch(monkeypatch, others):
+    record, _ = ask(monkeypatch, reply({"reasoning_content": "Two and two.", "content": "4"}), {**EFFORT_NONE, **others})
+    assert found(record) == ('reasoning_effort: "none"', "mismatch", ["field"])
+
+
+def test_a_tool_conversation_reply_that_is_rejected_still_shows_its_reasoning(monkeypatch):
+    send = httpx.AsyncHTTPTransport.handle_async_request
+
+    async def handle(transport, request):
+        payload = json.loads(request.content or "{}")
+        if not payload.get("tools"):
+            return await send(transport, request)
+        return reply({"role": "assistant", "content": None, "tool_calls": [{
+            "index": 0, "id": "call-1", "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Warsaw"}'}}],
+            "reasoning_details": [{"type": "reasoning.text", "text": "Need weather."}]}, finish="tool_calls")(payload)
+
+    monkeypatch.setattr(httpx.AsyncHTTPTransport, "handle_async_request", handle)
+    with SimEndpoint() as endpoint:
+        report = run_virtual(monkeypatch, run_suite(tool_config(endpoint, request_options=EFFORT_NONE)))
+    records = [record for record in report.requests if record.workload.get("selection") == "conversation"]
+    assert {record.stream for record in records} == {False, True}
+    for record in records:
+        assert (record.status, record.error_code) == ("failed", rc.INVALID_ASSISTANT_MESSAGE)
+        assert found(record) == ('reasoning_effort: "none"', "mismatch", ["field"])
 
 
 @pytest.mark.parametrize("stream", [False, True])
@@ -267,7 +312,7 @@ assert.match(dialog.querySelector('.statline').textContent,/Correct answer/);
 assert.match(dialog.querySelector('.request-reasoning').textContent,/This report does not contain the reasoning text/);
 assert.doesNotMatch(dialog.textContent,/does not establish whether the model reasoned/);
 dialog=show({setting,result:'not_observed',evidence:[]});
-assert.deepEqual(cells(dialog),[setting,'No reasoning text','No reasoning observed']);
+assert.deepEqual(cells(dialog),[setting,'No reasoning text found','No reasoning observed']);
 assert(!block(dialog).querySelector('.notice'));
 dialog=show({setting:'think: false',result:'unverified_setting',evidence:['field']});
 assert.deepEqual(cells(dialog),['think: false','Reasoning in a separate field','Unverified']);

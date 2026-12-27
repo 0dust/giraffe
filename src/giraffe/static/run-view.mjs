@@ -2424,7 +2424,7 @@ function renderRequestWarning(record) {
 const reasoningOffResults={
   mismatch:['Mismatch','The server or model may not support this setting.'],
   not_observed:['No reasoning observed',''],
-  unverified_setting:['Unverified','Giraffe cannot confirm what this setting does on this server.'],
+  unverified_setting:['Unverified','Giraffe cannot confirm what this setting does on this server, alone or with the other reasoning settings in the request.'],
   unverified_reply:['Unverified','The reply did not complete with an answer.'],
   unverified_usage:['Unverified','The server reported reasoning tokens but returned no reasoning text.']
 };
@@ -2432,7 +2432,7 @@ function renderReasoningOff(record) {
   const check=record.reasoning_off;if(!check)return '';
   const places={field:'Reasoning in a separate field',inline:'Reasoning inside the answer text'};
   const [result,detail]=reasoningOffResults[check.result] || ['Unverified',''];
-  const reply=check.evidence.map(place=>places[place]).join(' · ') || 'No reasoning text';
+  const reply=check.evidence.map(place=>places[place]).join(' · ') || 'No reasoning text found';
   return `<section class="request-reasoning-off"><h3>Reasoning setting ${infoHelp('request-reasoning-off','Reasoning setting','The request asked the server not to reason. This compares that setting with the reasoning the reply shows. It does not change the answer score. A server can also reason without showing it.')}</h3>${check.result==='mismatch'?notice('The request asked for no reasoning, but the reply contains reasoning.','warning'):''}<dl class="metrics-grid">${metric('Requested',check.setting)}${metric('Reply',reply)}${metric('Result',result,detail)}</dl></section>`;
 }
 function renderReasoningOutput(record,retention) {
