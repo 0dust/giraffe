@@ -1056,7 +1056,7 @@ class LLMClient:
         prefill_candidate = None
         observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
         previous_completion = previous_reasoning = previous_output = None
-        reads_truncated = False
+        first_omitted_offset: int | None = None
         read_id = 0
         finish_read_id = None
         reasoning_read_ids: set[int] = set()
@@ -1214,7 +1214,7 @@ class LLMClient:
             record.response_events.append({"sequence": response_sequence, "kind": kind, **metadata})
 
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
-            nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
+            nonlocal last_answer, response_sequence, assistant_content_present, tool_output, first_omitted_offset
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
             nonlocal reasoning_usage_seen
@@ -1451,8 +1451,8 @@ class LLMClient:
                 if not content_reads or content_reads[-1][2] != read_id:
                     if len(content_reads) < _MAX_CONTENT_READS:
                         content_reads.append((len(record.output), now, read_id, completion_tokens, reasoning_tokens))
-                    else:
-                        reads_truncated = True
+                    elif first_omitted_offset is None:
+                        first_omitted_offset = len(record.output)
                 else:
                     # Missing usage on a later content event invalidates this boundary.
                     content_reads[-1] = (content_reads[-1][0], now, read_id, completion_tokens, reasoning_tokens)
@@ -1902,6 +1902,7 @@ class LLMClient:
                 last_read = at
                 last_read_id = content_read_id
                 last_counts = (completion_count, reasoning_count)
+            reads_truncated = first_omitted_offset is not None
             if usage_consistent and not reads_truncated and not tool_parts:
                 needs_reasoning = bool(record.reasoning.strip() or stripped or previous_reasoning)
                 def answer_count(counts):
@@ -1924,6 +1925,11 @@ class LLMClient:
                         if event["read_id"] <= last_read_id)
                     record.read_output_tokens_source = "logprobs"
             reasoning_reads_truncated = record.read_timestamps_truncated
+            # Inline reasoning shares the content read limit. Only reasoning
+            # text beyond it loses timestamps, not a closing tag or answer.
+            if stripped and first_omitted_offset is not None:
+                reasoning_reads_truncated |= any(
+                    reasoning_output[max(a, first_omitted_offset):b].strip() for a, b in reasoning_spans)
             if reads_truncated:
                 record.read_timestamps_truncated = True
                 record.answer_reads = 0

@@ -195,6 +195,53 @@ def test_engine_http_failure_requires_a_bounded_status(status, expected):
     assert failed.missing_reasons["outcome"] == expected
 
 
+@pytest.mark.parametrize("reads,expected", [
+    (("<think>a", "b</think>yes"), "read_timestamps_capped"),
+    (("start", "<thi", "nk>a", "b</think>yes"), "read_timestamps_capped"),
+    (("<think>a", "b", "</think>yes"), "read_timestamps_capped"),
+    (("<think>a</th", "ink>yes"), "single_reasoning_read"),
+    (("<think>a", "  </think>yes"), "single_reasoning_read"),
+    (("answer", "only"), "no_reasoning"),
+])
+def test_inline_reasoning_gap_depends_on_what_the_cap_omitted(monkeypatch, reads, expected):
+    from giraffe.reporting import _without_response
+
+    monkeypatch.setattr("giraffe.client._MAX_CONTENT_READS", 1)
+    events = [(i / 10, sse({"content": text})) for i, text in enumerate(reads, 1)]
+    reply = streamed(monkeypatch, [*events, (.5, sse(finish="stop")), (.6, b"data: [DONE]\n\n")])
+    assert reply.valid and reply.read_timestamps_truncated
+    assert reply.missing_reasons["reasoning_read_gaps_ms"] == expected
+    value = report([_without_response(reply)], config={"targets": [{"name": "fake"}]})
+    saved = RunReport.model_validate_json(value.model_dump_json())
+    assert saved.requests[0].missing_reasons["reasoning_read_gaps_ms"] == expected
+    row = summary(saved)["metrics"]["reasoning_read_gap"]
+    assert row["value"] is None
+    assert ("timestamp cap" in row["reason"]) == (expected == "read_timestamps_capped")
+
+
+@pytest.mark.parametrize("coalesced", [True, False])
+def test_inline_reasoning_counts_network_reads_before_the_cap(monkeypatch, coalesced):
+    monkeypatch.setattr("giraffe.client._MAX_CONTENT_READS", 2)
+    first, second = sse({"content": "<think>a"}), sse({"content": "b</think>yes"})
+    events = [(.1, first + second)] if coalesced else [(.1, first), (.2, second)]
+    reply = streamed(monkeypatch, [*events, (.3, sse(finish="stop")), (.4, b"data: [DONE]\n\n")])
+    assert reply.valid and not reply.read_timestamps_truncated
+    if coalesced:
+        assert reply.missing_reasons["reasoning_read_gaps_ms"] == "single_reasoning_read"
+    else:
+        assert reply.reasoning_read_gaps_ms == [100]
+        assert "reasoning_read_gaps_ms" not in reply.missing_reasons
+
+
+def test_answer_cap_preserves_a_single_separate_reasoning_read(monkeypatch):
+    monkeypatch.setattr("giraffe.client._MAX_CONTENT_READS", 1)
+    reply = streamed(monkeypatch, [(.1, sse({"reasoning_content": "thinking"})),
+        (.2, sse({"content": "yes"})), (.3, sse({"content": "!"})),
+        (.4, sse(finish="stop")), (.5, b"data: [DONE]\n\n")])
+    assert reply.valid and reply.read_timestamps_truncated
+    assert reply.missing_reasons["reasoning_read_gaps_ms"] == "single_reasoning_read"
+
+
 def test_reasoning_read_cap_does_not_erase_answer_timings(monkeypatch):
     monkeypatch.setattr("giraffe.client._MAX_CONTENT_READS", 1)
     record = streamed(monkeypatch, [(.1, sse({"reasoning_content": "thinking"})),
