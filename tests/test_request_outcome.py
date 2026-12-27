@@ -525,7 +525,7 @@ def test_tools_check_follows_shared_outcome_rule(outcome, expected):
     from giraffe.workloads import results
 
     target = Target(name="service", url="http://service", model="test")
-    run = runner._Run(RunConfig(targets=[target], checks=["tools"],
+    run = runner._Run(RunConfig(targets=[target], checks=["tools"], samples=1,
                                 tool_checks={"modes": ["complete"]}), None, None)
     score = {"ok": True, "invalid": False}.get(outcome)
     run.records = [record(id=item.fixture_id, check_ids=["tools"], score=score, **OUTCOME_ROWS[outcome], workload={

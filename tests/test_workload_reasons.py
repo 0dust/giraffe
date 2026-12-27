@@ -535,18 +535,24 @@ FAILED = {"status": "failed", "valid": False, "error": "request failed", "error_
 LENIENT = {"min_samples": 2, "max_error_rate": 1}
 
 
-def tool_check(monkeypatch, change=None, **values):
-    from giraffe import workloads
-    from giraffe.models import RunConfig
+def tool_check(monkeypatch, change=None, evaluated=None, **values):
+    """The finalized check; ``evaluated`` collects the verdict before a run stop replaces its headline."""
+    from giraffe import interaction_evaluation, workloads
+    from giraffe.models import CheckResult, RunConfig
     from tests.virtual_clock import run_virtual
 
     configured = RunConfig.model_validate({
-        "targets": [TARGET], "checks": ["tools"], "samples": 2, "max_output_tokens": 96,
+        "targets": [TARGET], "checks": ["tools"], "samples": 1, "max_output_tokens": 96,
         "request_timeout_seconds": .5, "context_limit": 8192, "limits": {"min_samples": 2}, **values})
 
     async def body():
         run = runner._Run(configured, None, None)
         await workloads.tools(run, configured.targets[0], ToolClient(change))
+        if evaluated is not None:
+            status, summary, reason = interaction_evaluation._evaluate_tools(
+                run.records, run.observations["local"].get("tool_conversations", []), configured, {})
+            evaluated.append(CheckResult(id="tools", target="local", title="Tools", status=status, summary=summary,
+                                         reasons=[reason]))
         return next(check for check in runner._checks(run, configured.targets[0]) if check.id == "tools")
     return run_virtual(monkeypatch, body())
 
@@ -627,18 +633,23 @@ def test_tool_evaluation_unverified_names_the_conversation_reason(monkeypatch):
 
 def test_a_conversation_the_run_refused_is_named_as_refused_not_as_a_spent_budget(monkeypatch):
     """The session keeps its persisted value; the reason states only that the run refused the next turn."""
-    check = tool_check(monkeypatch, max_requests=1, limits=LENIENT,
+    evaluated = []
+    check = tool_check(monkeypatch, evaluated=evaluated, max_requests=1, limits=LENIENT,
                        tool_checks={"conversations": [CONVERSATION], "modes": ["complete"]})
     assert [(session["status"], session["reason"]) for session in check.metrics["conversations"]] == [
         ("inconclusive", "budget_exhausted")]
-    assert_reasons(check, "tool_evaluation_unverified",
+    assert_reasons(check, "budget_limited", sentence="Request budget reached before this check finished.")
+    assert_reasons(evaluated[0], "tool_evaluation_unverified",
                    sentence="Tool fixture evaluation could not establish correctness. See component outcomes.",
                    conversation_reasons=["run_refused"])
 
 
 def test_tool_coverage_incomplete_names_the_missing_cases(monkeypatch):
-    check = tool_check(monkeypatch, max_requests=1)
-    assert_reasons(check, "tool_coverage_incomplete",
+    evaluated = []
+    check = tool_check(monkeypatch, evaluated=evaluated, max_requests=1)
+    assert_reasons(check, "budget_limited", sentence="Request budget reached before this check finished.")
+    assert check.metrics["missing_cases"] == [{"fixture_id": "weather", "mode": "stream"}]
+    assert_reasons(evaluated[0], "tool_coverage_incomplete",
                    sentence="Tool fixture coverage unfinished. Legacy forced selection is separate diagnostic evidence.",
                    count=1)
 
@@ -671,6 +682,7 @@ async def test_mixed_workload_reasons_survive_report_round_trip(mode, tmp_path, 
                 consistency={"strict": True, "levels": [1], "repetitions": 2, "shapes": ["short"]},
                 tool_calling=True,
                 tool_checks={"modes": ["complete", "stream"]},
+                test_options={"tools": {"samples": 1}},
                 retention="none",
             ),
             stop_event=stop,
@@ -702,10 +714,11 @@ async def test_mixed_workload_reasons_survive_report_round_trip(mode, tmp_path, 
     assert restored["tools"].status == "inconclusive"
     assert_reasons(
         restored["tools"],
-        "tool_coverage_incomplete",
-        sentence="Tool fixture coverage unfinished.",
-        count=1,
+        "run_stopped_by_user",
+        sentence="Stopped by you after 11 of 11 planned requests.",
     )
+    assert [(row["mode"], row["passed"], row["unfinished"]) for row in restored["tools"].metrics["attempts"]] == [
+        ("stream", 0, 1), ("complete", 1, 0)]
     assert runner.stop_kind_of(saved) == states.STOP_KIND_USER
     assert saved.observations["request_counts"]["sent"] == sent
     if mode == "variable_correct":

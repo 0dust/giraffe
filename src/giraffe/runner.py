@@ -398,6 +398,8 @@ class _Run:
         self.dispatch_stopped = asyncio.Event()
         self.limits_reached = set()
         self.request_limit_scopes: set[str] = set()
+        # Targets denied a request because their share of the budget was used up, before any other stop.
+        self.budget_refused_targets: set[str] = set()
         self.concurrency_limit_scopes: set[str] = set()
         self.duration_limit_scope: str | None = None
         self._gateway_only_phase = False
@@ -429,6 +431,9 @@ class _Run:
             self.quotas = {t.name: base + (i < extra) for i, t in enumerate(config.targets)}
         self.preparation_residency = {}
         self.placement_tasks: dict[str, asyncio.Task | None] = {}
+        self.placement_named: dict[str, dict[str, set[str]]] = {}
+        self.runtime_facts: dict[str, dict[str, list]] = {t.name: {"start": [], "end": []} for t in config.targets
+                                                          if t.deployment.expected_placement}
         self.unfinished = defaultdict(set)
         self.session_stop_codes: dict[str, str] = {}
         self.observations = {t.name: {
@@ -881,7 +886,9 @@ class _Run:
             return
         from .deployment import model_placement
         self.placement_tasks[target.name] = asyncio.create_task(
-            model_placement(target, self.config, deadline=self.deadline, stop=self.stop))
+            model_placement(target, self.config, deadline=self.deadline, stop=self.stop,
+                            **({"named": self.placement_named.setdefault(target.name, {})}
+                               if target.deployment.expected_placement else {})))
 
     async def request(self, target, client, spec, event=None, on_start=None, timeout_override=None,
                       *, slot_reserved=False, budget_reserved=False, deadline_override=None,
@@ -1119,7 +1126,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             run.unfinished[target.name].update(enabled)
             return
         run.observations[target.name]["deployment"] = await deployment.snapshot(target, config, run.deadline, run.stop,
-                    **({"run_start": run.start} if "scale_down" in config.checks else {}))
+                    **({"run_start": run.start} if "scale_down" in config.checks else {}),
+                    **({"runtime_facts": run.runtime_facts[target.name]["start"]} if target.name in run.runtime_facts else {}))
         run.observations[target.name]["deployment"]["model_residency"] = {
             states.RESIDENCY_BEFORE_PREPARATION: run.preparation_residency.get(target.name, deployment.unknown_residency(target, "Initial observation unavailable.")),
             states.RESIDENCY_AFTER_PREPARATION: deployment.unknown_residency(target, "Preparation did not reach the second observation."),
@@ -1337,7 +1345,8 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             current = run.observations[target.name]["deployment"]
             if current and (target.deployment.discovery != "none" or target.deployment.collector_url):
                 end = await deployment.snapshot(target, config, run.deadline, run.stop,
-                    **({"run_start": run.start} if "scale_down" in config.checks else {}))
+                    **({"run_start": run.start} if "scale_down" in config.checks else {}),
+                    **({"runtime_facts": run.runtime_facts[target.name]["end"]} if target.name in run.runtime_facts else {}))
                 run.observations[target.name]["deployment_history"].append(end)
                 observations = [current, *run.observations[target.name]["deployment_history"]]
                 initial_signature = deployment.observed_signature(current)
@@ -1773,7 +1782,8 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             else:
                 check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
             continue
-        if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_REQUEST_BUDGET and check.id not in {"load", "recovery"}:
+        if (interrupted or stopped_short_of_samples) and check.id not in {"load", "recovery"} and (
+                stop_kind == states.STOP_KIND_REQUEST_BUDGET or target.name in run.budget_refused_targets):
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
             check.summary = check.finding_summary + " " + budget
@@ -2562,6 +2572,11 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     target_abort_reasons = {target: health["abort_reason"] for target, health in run.endpoint_health.items()
                            if health["abort_reason"]}
     apply_interruptions(run, checks, target_abort_reasons)
+    if any(target.deployment.expected_placement for target in config.targets):
+        from .placement_check import evaluate_placement
+        checks.extend(evaluate_placement(config, target, run.observations[target.name], run.records,
+                                         run.placement_named.get(target.name, {}), run.runtime_facts[target.name])
+                      for target in config.targets if target.deployment.expected_placement)
     gateway_conditions = []
     for check in checks:
         if check.id in SHARED_BASELINE_EXCLUDED_WORKLOADS:

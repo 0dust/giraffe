@@ -9,7 +9,7 @@ targets:
 checks: [tools]
 stream: true
 max_requests: 20
-max_duration_seconds: 120
+max_duration_seconds: 240
 request_timeout_seconds: 30
 max_output_tokens: 256
 samples: 3

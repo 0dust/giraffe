@@ -200,6 +200,8 @@ def allowed(run: _Run, target: str, *, gateway_probe: bool = False) -> bool:
     remaining = run.remaining(target)
     if remaining == 0:
         run.mark_request_limit(gateway_probe=gateway_probe)
+        if reason in {None, states.STOP_REQUEST_BUDGET}:
+            run.budget_refused_targets.add(target)
     if run.config.max_requests is not None and run.budget_used >= run.config.max_requests:
         run._latch_stop(states.STOP_KIND_REQUEST_BUDGET)
     return not reason and not run.reason and (remaining is None or remaining > 0)
@@ -946,7 +948,7 @@ async def request(
                     logger.exception("Could not persist terminal request %s", record.id)
 
 
-def _record_occurrence(cycle: int, record: RequestRecord) -> None:
+def record_occurrence(cycle: int, record: RequestRecord) -> None:
     record.answer_occurrence = cycle
 
 
@@ -984,7 +986,7 @@ async def group(run: _Run, target, client, specs, scenario, count=None, concurre
                 try:
                     results[index] = await run.request(
                         target, client, spec, request_parameters=request_parameters,
-                        finalize_record=partial(_record_occurrence, index // len(specs)))
+                        finalize_record=partial(record_occurrence, index // len(specs)))
                 except BaseException:
                     failed = True
                     current = asyncio.current_task()

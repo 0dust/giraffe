@@ -37,6 +37,7 @@ COMPACT_REQUEST_FIELDS = frozenset({
     "valid", "score", "elapsed_ms", "first_output_ms", "max_stream_gap_ms", "dispatch_ms", "completed_ms",
     "started_at", "completed_at", "intentional", "http_status", "error", "error_code", "score_message",
     "output_chars", "stream", "finish_reason", "response_warnings", "tool_call_reply", "input_tokens", "output_tokens", "evaluation_error",
+    "reasoning_off",
     "requested_input_tokens", "requested_output_tokens", "input_chars", "requested_max_tokens",
     "traffic_rate_rps", "traffic_class", "arrival_elapsed_ms", "arrival_first_output_ms",
     "load_point", "workload"})

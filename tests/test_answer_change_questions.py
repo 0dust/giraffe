@@ -325,7 +325,7 @@ async def test_tool_answers_pair_by_the_options_that_were_sent(tmp_path, fixture
             options = {} if fixture_changes else {"tool_choice": "required" if current else "none"}
             return reloaded(await run_suite(RunConfig(
                 targets=[{"name": "local", "url": endpoint.url, "model": "fake-model"}], checks=["tools"],
-                tool_checks={"fixtures": [text_tool_fixture() | override]}, retention="none",
+                tool_checks={"fixtures": [text_tool_fixture() | override]}, samples=1, retention="none",
                 request_options=options)), tmp_path / name)
 
         baseline = await run("baseline", False)
@@ -336,6 +336,31 @@ async def test_tool_answers_pair_by_the_options_that_were_sent(tmp_path, fixture
         assert reasons(changes)["task_compatibility_unknown"] == (2, 2)
     else:
         assert attempts(changes)[0] == 2 and unmatched(changes) == (0, 0)
+
+
+def test_repeated_tool_cases_pair_by_attempt(tmp_path, monkeypatch):
+    """Tool cases repeat one after another, so a miss on another attempt is both a loss and a gain."""
+    sent, wrong = count(), 0
+
+    def respond(request):
+        if "tools" not in json.loads(request.content):
+            return response("OK")
+        city = "Berlin" if next(sent) == wrong else "Delhi"
+        call = {"id": "call_1", "type": "function",
+                "function": {"name": "get_weather", "arguments": json.dumps({"city": city})}}
+        return httpx.Response(200, json={"choices": [{"message": {"content": None, "tool_calls": [call]},
+                                                      "finish_reason": "tool_calls"}]})
+
+    def run(label):
+        config = RunConfig(targets=[{"name": "local", "url": "http://target", "model": "candidate"}],
+                           checks=["tools"], samples=3, stream=False, max_memory_mb=0)
+        return reloaded(run_virtual(monkeypatch, run_suite(config)), tmp_path / label)
+
+    transport(monkeypatch, respond)
+    baseline = run("baseline")
+    sent, wrong = count(), 1
+    changes = changes_between(run("current"), baseline)
+    assert attempts(changes) == (1, 1, 1, 0) and unmatched(changes) == (0, 0)
 
 
 @pytest.mark.asyncio
