@@ -378,11 +378,40 @@ def test_the_plan_report_and_advice_name_the_limits_that_were_sent(monkeypatch, 
     assert "raise max_output_tokens " in serving.summary and "above 128" in serving.summary
 
 
+def test_advice_ignores_good_answers_that_ended_at_their_own_cap(monkeypatch):
+    config = configured(checks=["access", "serving"], samples=5, restart_first_case="other", max_output_tokens=128,
+                        test_options={"serving": {"max_output_tokens": 32}})
+
+    def exhausted(body):
+        return stream({"reasoning_content": "Hmm"}, finish="length")
+
+    def complete(body):
+        return stream({"content": "K7P4"}, finish="length")
+
+    def summary(*replies):
+        with monkeypatch.context() as patch:
+            Server(patch, *replies)
+            report, _, _ = run(patch, config)
+        assert any(record.finish_reason == "length" and record.requested_max_tokens == 32 for record in report.requests)
+        return next(check for check in report.checks if check.id == "serving").summary
+    first = summary(exhausted, *[complete] * 6)
+    assert "raise max_output_tokens " in first and "above 128" in first
+    # When a warm request is the one that ran out, its own setting is named.
+    assert "raise test_options.serving.max_output_tokens above 32" in summary(answer, answer, exhausted, *[complete] * 4)
+
+
 def test_built_in_limits_are_reported_whenever_the_built_in_request_is_sent():
     for config in (configured(restart_first_case=None),
                    configured(targets=[TARGET, TARGET | {"name": "second", "restart_command": None}])):
         assert request_plan(config)["initial_request_settings"] == config.effective_initial()
     assert "restart_first_request_settings" not in request_plan(configured(restart_first_case=None))
+
+
+def test_a_choice_that_waits_for_a_restart_does_not_block_overlapping_targets():
+    several = {"targets": [TARGET, TARGET | {"name": "second"}], "overlap_models": True}
+    assert configured(restart_target=None, **several).restart_first_case == "capital"
+    with pytest.raises(ValidationError, match="one after another"):
+        configured(**several)
 
 
 def test_settings_that_cannot_work_are_refused():
@@ -422,11 +451,14 @@ def test_the_plan_names_the_question_and_does_not_call_its_dataset_unused():
 
 def test_the_plan_warns_about_the_built_in_request_only_when_it_is_sent():
     def warned(**overrides):
-        warnings = request_plan(configured(checks=["access"], max_output_tokens=128, context_limit=128, **overrides))
+        warnings = request_plan(configured(**{"checks": ["access"], "max_output_tokens": 128, "context_limit": 128}
+                                           | overrides))
         return any("max_output_tokens=128 leaves no room" in warning for warning in warnings["warnings"])
     assert warned(restart_first_case=None)
     assert not warned()  # The question's own limit of 33 is what is sent.
     assert warned(targets=[TARGET, TARGET | {"name": "second", "restart_command": None}])
+    # Warm requests still use the built-in limits after the chosen question.
+    assert warned(checks=["serving"]) and warned(checks=["first_output"])
 
 
 @pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
@@ -460,10 +492,25 @@ assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
 mode('cold-start');assert.equal(chosen(),'alpha');
 // So does opening the UI with a configuration that names one.
 const served=api,startup={...structuredClone(config),restart_first_case:'beta'};
-api=async path=>path==='/api/bootstrap'?{...structuredClone(state.bootstrap),config:startup}:path==='/api/baselines'?{baselines:[]}:served(path);
+api=async (path,options)=>path==='/api/bootstrap'?{...structuredClone(state.bootstrap),config:startup}:path==='/api/baselines'?{baselines:[]}:served(path,options);
 state.formMode='normal';state.formFirstCase=null;initReticulate=()=>{};await init();renderNew();
 assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
 mode('cold-start');assert.equal(chosen(),'beta');
+// A reload keeps the draft's own choice, including the built-in question, over that configuration.
+const store={};globalThis.sessionStorage={getItem:key=>store[key]??null,setItem:(key,value)=>{store[key]=value;},removeItem:key=>{delete store[key];}};
+for(const [choice,restarting] of [['alpha',true],['alpha',false],['',true],['',false]]){
+ mode('cold-start');change(select(),choice);if(!restarting)mode('normal');
+ saveDraft();state.formMode='normal';state.formFirstCase='stale';await init();renderNew();
+ assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
+ mode('cold-start');assert.equal(chosen(),choice||null);
+}
+// A draft of another configuration is dropped, with its choice.
+saveDraft();startup.restart_first_case='alpha';await init();renderNew();mode('cold-start');assert.equal(chosen(),'alpha');
+// The JSON shows a choice that waits for a restart, so applying another edit keeps it and removing it clears it.
+change(select(),'beta');mode('normal');switchConfigView('json');
+const shown=JSON.parse(state.jsonDraft);assert.equal(shown.restart_target,null);assert.equal(shown.restart_first_case,'beta');
+await applyConfig(JSON.stringify({...shown,concurrency:7}));assert.equal(state.config.concurrency,7);mode('cold-start');assert.equal(chosen(),'beta');
+await applyConfig(JSON.stringify({...shown,restart_first_case:null}));mode('cold-start');assert.equal(chosen(),null);
 """)
 
 

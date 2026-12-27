@@ -2263,7 +2263,7 @@ class RunConfig(Model):
                 raise PydanticCustomError("restart_first_case",
                     "restart_first_case must be the ID of one of this run's saved questions; none has the ID {case}.",
                     {"case": repr(self.restart_first_case), **fields})
-            if self.overlap_models and len(names) > 1:
+            if self.restart_target and self.overlap_models and len(names) > 1:
                 raise PydanticCustomError("restart_first_case",
                     "restart_first_case needs targets tested one after another: with overlap_models, another target's "
                     "requests could reach the restarted server first.", {**fields, "values": {"overlap_models": True}})

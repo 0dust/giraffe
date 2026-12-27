@@ -3154,10 +3154,11 @@ function readForm(allowEmpty=false,{gatewayAccessDraft=null,metricsProfile=null}
   config=configureGatewayPolicy(config,data,{allowInvalid:allowEmpty});
   config.restart_target=null;
   // Null unless restarting, so a choice in a hidden control never blocks a run.
-  config.restart_first_case=data.get('mode')==='cold-start'&&questionCases(config).some(item=>item.fixture_id===data.get('restart_first_case'))?data.get('restart_first_case'):null;
+  config.restart_first_case=data.get('mode')==='cold-start'?availableFirstCase(config,data.get('restart_first_case')):null;
   return {config,baseline_id:data.get('baseline_id') || null,mode:data.get('mode') || 'normal',restart_target:data.get('mode')==='cold-start'?data.get('restart_target'):null};
 }
 function questionCases(config){return config.request_source==='request_pack'?config.request_pack?.cases || []:[];}
+function availableFirstCase(config,id){return questionCases(config).some(item=>item.fixture_id===id)?id:null;}
 function firstCaseOptions(config,selected){
   return `<option value="">Built-in readiness question</option>${questionCases(config).map(({fixture_id:id})=>`<option value="${escape(id)}" ${id===selected?'selected':''}>${escape(id)}</option>`).join('')}`;
 }
@@ -3931,7 +3932,11 @@ async function rerun({step=1,baseline,focusPath=null}={}){
   if(step===2){state.catalogueFilter='all';state.catalogueCategory='all';state.catalogueSearch='';}
   invalidateModelDiscovery();state.datasetSelection=[];state.config.restart_target=null;state.formMode='normal';state.formRestartTarget=null;state.formFirstCase=source.restart_first_case;resetJsonDraft();state.configView='form';configChanged();state.prefillBaseline=baseline ?? (detail.baseline_id || '');pendingTimeoutSetting=focusPath;location.hash='#new';
 }
-function portableConfig(payload) {return {...payload.config,restart_target:payload.mode==='cold-start'?payload.restart_target:null};}
+function portableConfig(payload) {
+  // Unlike a run, this keeps a first question that waits for a restart, so applying or importing it loses nothing.
+  return {...payload.config,restart_target:payload.mode==='cold-start'?payload.restart_target:null,
+    restart_first_case:availableFirstCase(payload.config,$('#new-run-form')?.elements.restart_first_case?.value)};
+}
 function hasJsonChanges() {return state.jsonDraft!==null&&state.jsonDraft!==state.jsonBase;}
 function assertAppliedConfig() {if(hasJsonChanges())throw new Error('Apply or discard the JSON changes first.');}
 function captureFormDraft({metricsProfile=null,remember=true}={}) {
@@ -3946,14 +3951,14 @@ async function restoreDraft() {
     const draft=JSON.parse(sessionStorage.getItem('giraffe-draft-v1'));
     if(draft&&draft.config?.targets?.length&&sameConfig(draft.bootstrap&&normalizeRateThreshold(draft.bootstrap),normalizeRateThreshold(state.bootstrap.config))){
       const gatewayAccessDraft=draft.gatewayAccessDraft || {};
-      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;rememberMetricsProfiles(state.config.targets);
+      state.config=normalizeRateThreshold(omitInactiveGatewayAccess(draft.config,gatewayAccessDraft));state.gatewayAccessDraft=gatewayAccessDraft;state.formFirstCase=draft.firstCase;rememberMetricsProfiles(state.config.targets);
     }else sessionStorage.removeItem('giraffe-draft-v1');
   }catch{}
 }
 function saveDraft() {
   if(!state.bootstrap||!state.config)return;
   captureFormDraft();
-  try{sessionStorage.setItem('giraffe-draft-v1',JSON.stringify({bootstrap:state.bootstrap.config,config:state.config,gatewayAccessDraft:state.gatewayAccessDraft}));}catch{}
+  try{sessionStorage.setItem('giraffe-draft-v1',JSON.stringify({bootstrap:state.bootstrap.config,config:state.config,gatewayAccessDraft:state.gatewayAccessDraft,firstCase:state.formFirstCase}));}catch{}
 }
 function syncConfigView() {
   const dirty=hasJsonChanges();
@@ -4350,5 +4355,5 @@ document.addEventListener('pointermove',event=>{
 window.addEventListener('hashchange',()=>{if(state.bootstrap)return route();});
 window.addEventListener('pagehide',saveDraft);
 document.addEventListener('visibilitychange',()=>applyPollMode());
-async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);rememberMetricsProfiles(state.config.targets);state.loadPanels={};await restoreDraft();state.config.restart_target=null;state.formFirstCase=bootstrap.config.restart_first_case;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
+async function init(){initReticulate();try{const [bootstrap,baselines]=await Promise.all([api('/api/bootstrap'),api('/api/baselines')]);state.bootstrap=bootstrap;connectionError();state.baselines=baselines.baselines || [];state.config=clone(bootstrap.config);rememberMetricsProfiles(state.config.targets);state.loadPanels={};state.formFirstCase=bootstrap.config.restart_first_case;await restoreDraft();state.config.restart_target=null;state.diskActive=bootstrap.disk_active_id || null;setActive(bootstrap.active_run_id);$('#suite-version').textContent=`suite ${bootstrap.suite_version || 'unknown'}`;$('#runner-location').textContent=bootstrap.hostname || 'UI server connected';const detailLink=location.hash.startsWith('#runs/');if(!detailLink)await refreshRuns().catch(()=>{});await route();if(detailLink)refreshRuns().catch(()=>{});}catch(error){if(state.accessExpired){$('#main').innerHTML='<div class="page-heading"><h1>Access expired</h1></div>';return;}if(document.body)document.body.dataset.runner='unavailable';$('#main').innerHTML=`<div class="page-heading"><h1>Local runner unavailable</h1></div>${notice(error.message,'error')}<button class="button" data-action="reconnect">Reconnect</button>`;}}
 init();

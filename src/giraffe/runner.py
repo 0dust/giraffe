@@ -1893,7 +1893,8 @@ def _output_budget_guidance(config, records, check_id):
             return REPEATED_TEXT_STEP + ", then rerun"
         others = [r for r in records if r.score_code != rc.ANSWER_REPEATED_TEXT]
         return _output_budget_guidance(config, others, check_id) + "; for replies that repeated text, " + REPEATED_TEXT_STEP
-    capped = [r for r in records if _reasoning_budget(r) or r.finish_reason == "length"]
+    # A good answer that ended at its cap did not cause this result.
+    capped = [r for r in unscored if _reasoning_budget(r)] or unscored
     owner = check_id
     value = config.max_output_tokens
     if check_id in {"access", "serving", "first_output"}:
@@ -1906,11 +1907,9 @@ def _output_budget_guidance(config, records, check_id):
         # They also count requests sent by the checks below, which use that check's own cap.
         # config already carries this check's cap, so read the sender's cap from its requests.
         own_checks = ("correctness", "json", "generation")
-        # A good answer that ended at its cap did not cause this result.
-        unanswered = [r for r in capped if _reasoning_budget(r)] or [r for r in capped if r.score is None]
-        own = [r for r in unanswered if r.workload.get("request_source") != "custom_fixtures"]
+        own = [r for r in capped if r.workload.get("request_source") != "custom_fixtures"]
         if own and all(r.workload.get("request_source") != "request_pack"
-                       and any(name in r.check_ids for name in own_checks) for r in unanswered):
+                       and any(name in r.check_ids for name in own_checks) for r in capped):
             owner = next(name for name in own_checks if any(name in r.check_ids for r in own))
             value = max(r.requested_max_tokens for r in own if owner in r.check_ids)
     options = config.test_options.get(owner)

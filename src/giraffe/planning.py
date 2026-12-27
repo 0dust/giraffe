@@ -1265,6 +1265,11 @@ def _count_state(config: RunConfig | ConfigDraft, *,
         warn_output_space("Initial connection" if initial else "Restart readiness",
                           preparation_batch.max_output_tokens, config.context_limit,
                           f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
+    elif warm_batch := response.get("warm"):
+        # Otherwise covered by the warning above, because both take the same limit.
+        owner = warm_batch.output_cap_check
+        warn_output_space("Warm requests", warm_batch.max_output_tokens, config.context_limit,
+                          f"test_options.{owner}.max_output_tokens" if owner else "max_output_tokens")
     if first_case is not None:
         index, case = next((index, case) for index, case in enumerate(config.request_pack.cases)
                            if case.fixture_id == first_case)
