@@ -369,15 +369,23 @@ def test_every_response_must_name_the_metrics_model(monkeypatch, names):
     reading = {"model": "fake-model", "requests": 3, "computed_tokens": tokens, "prefill_seconds": .01}
     assert server_wide_row(reading, records, 3)["state"] == "measured"
     records = [record.model_copy(update={"observed_model": name}) for record, name in zip(records, names, strict=True)]
-    assert "but the responses name" in server_wide_row(reading, records, 3)["reason"]
+    assert server_wide_row(reading, records, 3)["reason"] == "Not every response names the model in vLLM's metrics."
 
 
-@pytest.mark.parametrize(("metrics", "state"), [("company/sk-7B", "measured"), ("company/sk-72B", "unavailable")])
-def test_model_names_that_redact_alike_stay_distinct(monkeypatch, metrics, state):
-    report = run(monkeypatch, target={"model": "company/sk-7B"},
-                 render=lines(lambda line: line.replace("fake-model", metrics)))
+@pytest.mark.parametrize(("model", "label", "state"), [
+    # The last three pairs differ, but look the same once redacted or while still escaped.
+    ("company/sk-7B", "company/sk-7B", "measured"),
+    ('My "Model"', r'My \"Model\"', "measured"),
+    ("a\\b", r"a\\b", "measured"),
+    ("company/sk-7B", "company/sk-72B", "unavailable"),
+    ("[redacted]", "sk-72B", "unavailable"),
+    (r"a\\b", r"a\\b", "unavailable"),
+])
+def test_only_the_exact_model_name_matches(monkeypatch, model, label, state):
+    report = run(monkeypatch, target={"model": model}, render=lines(lambda line: line.replace("fake-model", label)))
     restored = RunReport.model_validate_json(report.model_dump_json())
-    assert {row["state"] for row in (rows(report) | shown(restored)).values()} == {state}
+    for shown_rows in (rows(report), shown(restored)):
+        assert [row["state"] for row in shown_rows.values()] == [state] * 2
     assert "sk-72B" not in report.model_dump_json()
 
 

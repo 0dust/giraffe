@@ -1325,9 +1325,14 @@ def vllm_prefill_interval(before, after, answered):
     models = {dict(labels).get("model_name", "") for labels, count in requests.items() if count}
     if len(models) > 1:
         return {"reason": "vLLM's metrics count requests for several models."}
-    # Two names can redact alike, so keep an exact match and redact only a name the responses did not give.
-    model = "".join(models)
-    return {"model": model if model in answered else sanitize(model), "requests": int(sum(requests.values())), "computed_tokens": int(sum(computed.values())),
+    # Compare the served name itself: Prometheus escapes labels, and two names can redact alike.
+    model = re.sub(r"\\(.)", lambda escape: "\n" if escape[1] == "n" else escape[1], "".join(models))
+    if models and model not in answered:
+        # vLLM labels its metrics with the name its responses use, except for adapters.
+        names = ", ".join(sorted(sanitize(name) for name in answered if name))
+        return {"reason": f"vLLM's metrics are for model {sanitize(model) or 'unknown'}, but the responses name "
+                          f"{names or 'no model'}. An adapter, a gateway alias or another server's metrics can cause this."}
+    return {"model": model, "requests": int(sum(requests.values())), "computed_tokens": int(sum(computed.values())),
             "prefill_seconds": sum(seconds.values())}
 
 
