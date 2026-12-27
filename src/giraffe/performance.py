@@ -1235,14 +1235,15 @@ def _window_catalog(name, records, observation):
     return groups, cohorts, default, windows
 
 
-def _measured_in(windows, cohorts, default, selected, values):
+def _measured_in(windows, cohorts, default, selected, values, found):
     """Find another window the Measurement menu offers that has a value for a measure.
 
     ``values(window)`` returns that window's own metrics, so advice cannot disagree with what the user then opens.
-    They are derived only when a missing measure asks, once per window. Several checks can record one measure, such as
-    an arrival rate, so windows of the check it is named after come first but others count too. A full window covers
-    all its stages, so only this workload's stages are searched, for measures that are not pooled. Advice quotes the menu label, so a window
-    whose label is shared with another one, or too long to quote, is never returned.
+    They are derived only when a missing measure asks, once per window, and kept in ``found``. Several checks can record
+    one measure, such as an arrival rate, so windows of the check it is named after come first but others count too. A
+    full window covers all its stages, so only this workload's stages are searched, for measures that are not pooled.
+    Advice quotes the menu label, so a window whose label is shared with another one, or too long to quote, is never
+    returned.
     """
     labels = Counter(w["selection_label"] for w in windows)
     offered = {row["id"] for row in cohorts if row["measurement_scope"] and not row["preparation"]}
@@ -1251,7 +1252,6 @@ def _measured_in(windows, cohorts, default, selected, values):
                          and labels[w["selection_label"]] == 1
                          and len(window_action(w["selection_label"])) <= LIMITS["action"]),
                         key=lambda w: (w["cohort_id"] != own, w["cohort_id"] != default))
-    found = {}
 
     def measured_in(key, check, kind):
         for item in sorted(candidates, key=lambda w: check is not None and check not in w["check_ids"]):
@@ -1266,7 +1266,7 @@ def _measured_in(windows, cohorts, default, selected, values):
     return measured_in
 
 
-def build_performance(report, *, target=None, window=None):
+def build_performance(report, *, target=None, window=None, measured=None):
     """Use saved default metrics, or derive an explicitly selected target/window.
 
     Only the default selection is persisted, without the raw request series.
@@ -1275,6 +1275,8 @@ def build_performance(report, *, target=None, window=None):
     dispatch-ordered series occurs once per target. Summaries reference its row
     indices instead of copying rows. Missing selectors choose the first target
     and the performance workload with most valid completions (earliest on ties). Unknown explicit selectors are errors.
+    A caller that builds many selections of one unchanged report passes the same ``measured`` dict to each, so the
+    windows searched for advice are summarized once.
     """
     if target is None and window is None and getattr(report, "_stored_derived", False):
         # Reuse the current-schema headline and catalog. Raw rows and alternate
@@ -1315,7 +1317,8 @@ def build_performance(report, *, target=None, window=None):
             return _window_summary(report, name, item, groups.get(cohort, []),
                                    [row for row in series if row["cohort_id"] == cohort], observation, **options)
         measured_in = _measured_in(windows, cohorts, default, descriptor,
-                                   lambda item: summarize(item, values_only=True))
+                                   lambda item: summarize(item, values_only=True),
+                                   {} if measured is None else measured.setdefault(name, {}))
         group = groups.get(descriptor["cohort_id"], [])
         summaries = {selected_window: summarize(descriptor, measured_in=measured_in)}
         full_start, full_end = _observed_interval(records)

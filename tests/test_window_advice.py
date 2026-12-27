@@ -306,6 +306,31 @@ def test_search_reads_each_other_workload_once_and_no_stages(monkeypatch):
     assert all(window.startswith("full:") for window in calls)
 
 
+def test_export_reads_each_window_once_for_advice(monkeypatch):
+    from giraffe import report_export
+
+    value = run(gateway(), generation(), *[record(f"json{index}", start=9000 + index * 1000, end=9000 + index * 1100,
+                                                  check_ids=["json"], scenario=f"json_c{index}") for index in range(1, 6)])
+    # The other target has the same window ids, without a value in its Generation window.
+    value.requests += [record(row.id + "_u", **{**row.model_dump(exclude={"id"}), "target": "u", "output_tokens": None,
+                                                "completion_tokens": None}) for row in value.requests]
+    value.manifest["config"]["targets"].append({"name": "u"})
+    value.performance = build_performance(value)
+    alone = {(target, window["id"]): build_performance(value, target=target, window=window["id"])["targets"][0]["summaries"]
+             for target in ("t", "u") for window in build_performance(value, target=target)["targets"][0]["windows"]}
+    searched, original = [], performance._window_summary
+
+    def counted(*args, **options):
+        if options.get("values_only"):
+            searched.append((args[1], args[2]["id"]))
+        return original(*args, **options)
+    monkeypatch.setattr(performance, "_window_summary", counted)
+    exported = report_export.performance_selections(value)
+    assert sorted(searched) == sorted(alone)
+    for (target, window), summaries in alone.items():
+        assert exported["values"][exported["keys"][f"{target}|{window}"]]["targets"][0]["summaries"] == summaries
+
+
 @pytest.mark.parametrize("schema", [8, 9])  # Main saved this advice under both.
 def test_saved_report_with_earlier_advice_is_explained_again(schema):
     value = run(gateway())

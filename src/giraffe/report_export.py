@@ -114,10 +114,11 @@ def performance_selections(report: RunReport) -> dict:
     keys: dict[str, int] = {}
     series: dict[str, Any] = {}
     errors: dict[str, str] = {}
+    measured: dict = {}
 
     def add(key: str, target: str | None, window: str | None) -> dict | None:
         try:
-            value = run_wire.saved_performance(report, target=target, window=window)
+            value = run_wire.saved_performance(report, target=target, window=window, measured=measured)
         except ValueError as error:
             errors[key] = str(error)
             return None
