@@ -46,7 +46,7 @@ if _required_modules_available():
     from giraffe.stop_cause import StopSignal, cause_of, finished_fields, stopping_fields
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
-    from giraffe.models import CHECK_NAMES, ConfigDraft, RunConfig, RunReport, known_request_counts
+    from giraffe.models import ConfigDraft, RunConfig, RunReport, known_request_counts
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
@@ -975,6 +975,8 @@ def _main(argv: list[str] | None = None) -> int:
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 print(f"Comparison: {status}. {summary['reason']}")
+                if improvement := summary.get("improvement"):
+                    print(improvement)
                 for name, rates in prefill_rates.items():
                     for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
                         print(f"{'  ' * indent}{line}")
@@ -1054,6 +1056,9 @@ def _main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"Saved baseline {report.run_id} ({report.overall}): {args.destination.resolve()}")
             return 0
+        if getattr(args, "lmcache_events", None):
+            from .lmcache_evidence import check_capture_path
+            check_capture_path(args.lmcache_events)
         reference = None
         if args.command == "try-example":
             from giraffe.dataset_import import try_example_config
@@ -1085,6 +1090,8 @@ def _main(argv: list[str] | None = None) -> int:
                              "without --runs-dir, --output must be inside the default runs directory")
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Output directory is not empty: {directory}; choose a new directory")
+        if getattr(args, "lmcache_events", None):
+            opened["--lmcache-events"] = args.lmcache_events
         from giraffe.report_html import output_collision
         # Nothing this run writes may be a file it read: checked before any output is written.
         if collision := output_collision({"report JSON": directory / "report.json",
@@ -1255,6 +1262,9 @@ def _main(argv: list[str] | None = None) -> int:
                         _stop_cause_observer.reset(observer_token)
                     from giraffe.invocation import cli_invocation
                     report.manifest["invocation"] = cli_invocation(arguments)
+                    if getattr(args, "lmcache_events", None) and cancelled is None:
+                        from .lmcache_evidence import attach_lmcache_events
+                        attach_lmcache_events(report, args.lmcache_events)
                     if guard is not None:
                         report.manifest["open_files"] = guard
                     if baseline:
@@ -1452,15 +1462,16 @@ def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory
     all state ``message``; the preflight guard adds its ``target``, the open-file guard its ``errors``.
     ``server_message`` (the preflight server's own words) goes to stderr alone, under the line.
     """
-    from giraffe.models import CheckResult
+    from giraffe.models import CheckResult, planned_results
     reason = rc.reason("blocked_before_start", blocker=blocker)
     now = datetime.now(timezone.utc).isoformat()
     report = RunReport(run_id=directory.name, started_at=now, finished_at=now, overall="blocked",
                        abort_reason=message, manifest={
                            "config": config.model_dump(mode="json"), "outcome_counting_version": states.OUTCOME_COUNTING_VERSION},
-                       checks=[CheckResult(id=check, target=item.name, title=CHECK_NAMES[check],
+                       checks=[CheckResult(id=check, target=item.name, title=title,
                                            status="blocked", summary=message, reasons=[reason])
-                               for item in config.targets for check in config.checks])
+                               for item in config.targets for check, title in planned_results(
+                                   config.checks, item.deployment.expected_placement).items()])
     for check in report.checks:
         rc.check_reasons(check, labelled=True)
     _say(f"giraffe: preflight failed for {target}: {message}" if blocker == "preflight_failed"

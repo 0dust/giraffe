@@ -778,7 +778,7 @@ diagnostics do not change run acceptance or baseline verdicts.
 
 Select `prefill` to measure the median prompt processing rate at each prompt
 length on llama.cpp and Ollama. Giraffe evaluates the fingerprint, timing and
-counts reported by each response.
+counts reported by each response. vLLM gets a separate server-wide rate.
 
 For llama.cpp, the `system_fingerprint` must consistently report a
 build in the form `b<build>-<revision>`, with a positive decimal build number
@@ -796,6 +796,43 @@ Ollama can silently shorten a prompt that does not fit its context window. When
 usage counts under 75% of the prepared tokens, Giraffe reports the input as
 shortened and withholds the rate and first-answer sample, even without timings.
 A response without token usage gives no rate, and shortening is not detected.
+
+By default, vLLM responses carry no prefill timing, so its **Cold** and **Cache hit** rates stay
+unavailable. Each length instead gets a **Server-wide** row. Giraffe reads
+`/metrics` just before the first unique prompt and just after the last, then
+divides the increase in `vllm:request_prefill_kv_computed_tokens_sum` by the
+increase in `vllm:request_prefill_time_seconds_sum`. vLLM records both once per
+finished request. The tokens exclude cached ones. The time runs from first
+scheduling to the first token, so it excludes queueing but includes sampling
+that token and any slowdown from other requests in the batch.
+See the [metric definitions](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/stats.py)
+and [how they are recorded](https://github.com/vllm-project/vllm/blob/v0.36.0/vllm/v1/metrics/loggers.py).
+
+The row needs vLLM 0.16.0 or later with statistics logging on. It is unavailable
+unless the counters rose by exactly the unique prompts Giraffe sent, at most 10%
+of their tokens came from a cache, any cached counts in the responses agree, and
+the prefill time fits within the time Giraffe measured. The counters must also be
+valid and from the same engines in both reads. Any timestamps on them must fall
+within Giraffe's read, which rules out stamped copies from a caching exporter.
+A decode worker with a separate prefill worker leaves the row unavailable.
+
+The metrics must count these requests under one `model_name`, and every response
+must name that model. An adapter or a gateway alias answers under another name,
+so its row stays unavailable. Giraffe also withholds the rate when a process
+start time or counter creation time changes between reads, which shows a restart
+or another replica. vLLM publishes neither with several API server processes.
+
+These checks catch most other traffic and replicas, but cannot rule them out.
+Metrics do not name the requests they cover, so another replica of the same model
+with matching counts would look the same. Point `metrics_url` at the one server
+that answers. A request from other traffic that has not finished can still slow
+the rate.
+
+The row is never a sample, is never compared and does not change the check's
+status. After one failed `/metrics` read, Giraffe reads no more vLLM prefill
+counters during the check.
+Giraffe recognizes vLLM from its metrics or the target settings. If `/metrics`
+is missing, set `deployment: {runtime: {engine: vllm}}` to see the row and its reason.
 
 Set the endpoint and served model in [examples/prefill.yaml](../examples/prefill.yaml),
 adjust the lengths to fit the model, then run `giraffe run --config examples/prefill.yaml`.
@@ -848,12 +885,12 @@ comparison reports matched cold-rate differences.
 | `load_test.workloads` | Combinations, seeded mixed traffic, active-stream interference and token stress | Point tables report delivered windows, load evidence, errors, valid responses, latency, throughput and token coverage. |
 | `load_test.patterns` | Maintained concurrency, constant/Poisson arrivals and bursts | Arrival timing starts at the planned arrival, including dispatch delay. Reports distinguish scheduled, sent, locally dropped, late and unsent work. Local delivery gaps are not endpoint errors. |
 | `prefix` | Shared prefix plus deterministic independent prose controls, then increasing fixed history | Order, character shape, observed input tokens, separate first/repeat timing and `usage.prompt_tokens_details.cached_tokens` when provided. No cache flushing; first use is not proof of an empty cache. Missing cache usage means reuse is unverified; independent controls must report less than the reuse threshold. Controls match characters; observed token counts disclose tokenizer-dependent differences. |
-| `prefill` | Unique opening lines and an exact repeat at each configured length | New and reused token counts, server prefill time and the resulting rate when supported. |
+| `prefill` | Unique opening lines and an exact repeat at each configured length | New and reused token counts, server prefill time and the resulting rate when supported. vLLM supplies one server-wide rate per length. |
 | `sessions` | Fixed-history or live-response conversations, sequential turns and bounded concurrent sessions | Live history appends the completed final answer after stripping inline reasoning; fixed history uses the seeded session name at every turn. Sessions refill as each conversation finishes. Per-turn metrics, IDs, history/request hashes, requested delay and actual dispatch are saved. Failed/cancelled/truncated turns stop the session. Required history is never cropped. Conservative character admission can stop before the server context limit; actual tokens remain separate. |
 | `consistency` | Identical independent requests, sequentially then at selected load levels | SHA-256 answer hashes and modal agreement fraction are computed before retention removes bodies. Equality is byte-for-byte by default; whitespace normalization is explicit. Correctness, errors and repeatability stay separate. Variation is inconclusive unless `strict: true` makes it fail; full agreement can pass. Temperature/seed support is requested, not universally verified. |
-| `tool_calling` / `checks: [tools]` | Automatic tool selection using the built-in Delhi weather request or configured `tool_checks.fixtures` | Separate response protocol, tool-call and optional assistant-text outcomes. Calls must match the expected count, names, argument schemas and any exact argument values; call order is not enforced. No tool is executed. |
+| `tool_calling` / `checks: [tools]` | Automatic tool selection using the built-in Delhi weather request or configured `tool_checks.fixtures` | Separate response protocol, tool-call and optional assistant-text outcomes. Calls must match the expected count, names, argument schemas and any exact argument values; call order is not enforced. Each case is sent `samples` times and every attempt must pass. No tool is executed. |
 | `tool_checks` | Custom tool fixtures and complete/stream response modes | Every declared expectation must pass. Empty fixtures preserve the built-in weather check; omitted modes inherit the run streaming setting. See the mixed text/tool example below. |
-| `forced_tool_diagnostic` | Optional forced-selection probe when tool calling is selected | Diagnostic results appear separately. Forced success cannot establish automatic selection; forced failures do not independently fail automatic capability. |
+| `forced_tool_diagnostic` | Optional forced-selection probe when tool calling is selected | Runs once, after all other tool requests. Diagnostic results appear separately. Forced success cannot establish automatic selection; forced failures do not independently fail automatic capability. |
 
 Conversation fixtures, modes, generation options, schedules and seeds contribute
 to the workload fixture hash in the manifest, together with explicit versions in
@@ -922,6 +959,112 @@ is inconclusive ("cache reuse unverified"). Reports show k of n repeat misses;
 only a majority of the planned repeats missing reuse fails ("no prefix reuse
 observed"). At least `min_samples` reuses are required to pass. Timing improvement
 alone cannot pass.
+
+### Inspecting LMCache restores
+
+Two requests can both report 960 cached tokens. One may have used the engine's
+own prefix cache. The other may have loaded 960 tokens from LMCache. To see the
+difference, select a point on the cached-token chart under **Workload & tokens**.
+
+Enable `--enable-prompt-tokens-details` on vLLM so the API reports the cached
+count. Pass a local LMCache MP EventBus capture to the CLI.
+
+```sh
+giraffe run --config giraffe.yaml --lmcache-events ./events.jsonl --output runs/cache
+```
+
+Giraffe checks that it can open the file before sending requests. The file can
+start empty. Giraffe reads it after the run. If the file disappears or becomes
+unreadable, the report explains why the evidence is unavailable. Opening the
+saved report never reads the event file again.
+
+#### Creating the capture
+
+Giraffe expects JSON Lines from the MP server. To try this on a single worker,
+save the following as `capture.py` in a private directory. This example uses
+the [LMCache EventBus at f581e6f5](https://github.com/LMCache/LMCache/blob/f581e6f5/lmcache/v1/mp_observability/event_bus.py).
+It subscribes when the server starts its bus and writes only the fields needed
+to match requests. Keep the capture private because it contains session IDs.
+
+```python
+import json
+import sys
+
+from lmcache.cli.main import main
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import EventBus
+
+fields = {"prompt_tokens", "engine_hit_tokens", "apc_covered_tokens",
+          "hit_tokens", "l1_hit_tokens", "l2_hit_tokens", "request_hit_tokens",
+          "unfull_chunk_boundary", "num_tokens", "engine_id"}
+start = EventBus.start
+
+def record(event):
+    row = dict(ts=event.timestamp, type=event.event_type.value, session=event.session_id,
+               meta={k: v for k, v in event.metadata.items() if k in fields})
+    output.write(json.dumps(row) + "\n")
+
+def start_capture(bus):
+    EventBus.start = start
+    for kind in (EventType.MP_LOOKUP_PREFETCH_END, EventType.MP_RETRIEVE_SUBMITTED,
+                 EventType.MP_RETRIEVE_END):
+        bus.subscribe(kind, record)
+    return start(bus)
+
+with open("events.jsonl", "x", encoding="utf-8", buffering=1) as output:
+    EventBus.start = start_capture
+    main(sys.argv[1:])
+```
+
+In your LMCache environment run `python capture.py server` with your usual
+server arguments and observability enabled. Use a fresh directory per capture.
+Start vLLM as usual, then run Giraffe from another terminal with the path to
+that same file. The wrapper changes only this Python process.
+
+| Example for a 1,000-token input | API cached | Engine hint | L1 / L2 full chunks (tokens) | Retrieved |
+| --- | ---: | ---: | ---: | ---: |
+| Warm engine cache | 960 | 960 | 0 / 0 | — |
+| Warm L1 with a 192-token tail | 960 | 0 | 768 / 0 | 960 |
+| Full chunks in L2 | 768 | 0 | 0 / 768 | 768 |
+| Block-aligned engine hint | 992 | 832 | 0 / 0 | — |
+
+A dash means no matching retrieval event. The transfer total already includes
+the full chunks. Do not add 768 to 960. L1 and L2 describe the configured cache
+tiers. A filesystem adapter can hit the OS page cache, so L2 alone cannot prove
+a physical disk read.
+
+When a transfer starts inside a prefix the engine already holds, Giraffe
+counts only the engine tokens before the transfer (`apc_covered_tokens`).
+For example, if the engine holds 320 tokens and LMCache retrieves 512 starting
+at token 256, the API sees 256 + 512 = 768 cached tokens. The two ranges
+overlap by 64 tokens. Without a transfer, all 320 engine tokens count.
+
+In the last example vLLM passed a block-aligned count to the connector.
+Giraffe shows the hint of 832 separately and leaves the remaining 160 tokens
+unattributed. Partial requests stay out of the fully matched totals. Conflicting
+counts or ambiguous IDs leave the source unavailable. None of these observations
+affects test verdicts.
+
+#### Event format
+
+Supply one JSON object per line with a Unix timestamp in seconds (`ts`),
+`type`, `session` and `meta`. For example, the warm L1 case above could produce:
+
+```jsonl
+{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":0,"l1_hit_tokens":768,"l2_hit_tokens":0,"hit_tokens":768,"unfull_chunk_boundary":960}}
+{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":960}}
+```
+
+The capture must come from the server under test. Its clock must agree with
+the client's. Giraffe matches a unique response ID inside the request window,
+allowing the [eight hex digits vLLM can append](https://github.com/vllm-project/vllm/blob/c410543d9/vllm/v1/engine/input_processor.py).
+A submitted retrieval without a completion is incomplete. Partial hints require
+both `apc_covered_tokens` and `request_hit_tokens` to agree with the engine hint
+and no full-chunk hits or retrieval.
+
+The report retains counts and status codes only. An unreadable or malformed
+capture, a line over 16 KiB or a file over 16 MiB makes this observation
+unavailable.
 
 ### Sampled conversation traffic
 
@@ -1075,8 +1218,8 @@ on the wire.
 `modes: [complete]`, `[stream]` or `[complete, stream]` selects the request modes.
 Omitting modes runs both when global `stream: true`, and complete responses when
 `stream: false`. Any explicit streaming mode requires global streaming to be
-turned on. Every fixture/mode combination has its own sample coverage. The review
-screen includes these combinations in its request budget.
+turned on. The review screen includes every fixture/mode combination in its
+request budget.
 
 Request evidence shows separate **Response protocol**, **Assistant text** and
 **Tool calls** outcomes, the declared expectations, and retained actual calls.
@@ -1090,6 +1233,28 @@ Complete and streaming requests are independent generations. Different outputs d
 not by themselves prove that a runtime dropped text. Replayed identical outputs
 can establish reconstruction correctness; live runs establish only whether the
 observed responses met the declared acceptance requirements.
+
+### Repeated attempts
+
+Each fixture and conversation is sent `samples` times in each response mode, so a
+tool call that fails only sometimes can be caught. The global `samples` default is
+6 and multiplies tool requests; `test_options.tools.samples` (**Attempts per case**
+in the catalogue) changes it for this check only. Requests are serial and run in
+rounds: every case once, then every case again. The forced diagnostic runs once at
+the end. One wrong or failed attempt fails the check. An unverified or unfinished
+attempt prevents a pass. Results list the attempts passed for each case.
+
+A case whose first attempt ends in a request error (an HTTP error, a timeout or a
+malformed response), or cannot be prepared locally, is not repeated. A server that cannot handle a tool request
+therefore uses no more of `stop_after_errors` and `unresponsive_after_failures` than a
+single attempt, and the other checks and targets still run. Once a case has been
+answered, later errors are treated as intermittent and its attempts continue.
+
+Single-response requests use temperature 0 unless you set one, so repeats mostly
+expose variation in serving. Set `temperature` in `request_options` or in a
+fixture's `options` to test your production sampling. If `max_requests` or
+`max_duration_seconds` is too low for all attempts, the check is inconclusive and
+names the limit to raise.
 
 ### Tool-choice contract checks
 
@@ -1131,7 +1296,7 @@ this response honored the mode; it is not a guarantee about other prompts or mod
 Protocol/completeness, choice compliance, argument schemas, task expectations and
 assistant text have separate outcomes in JSON, HTML and request details. Giraffe
 assembles streamed fragments before evaluation. Timeouts, truncation and early EOF
-cannot pass `none`. Every configured fixture/transport pair needs coverage; budget
+cannot pass `none`. Every configured fixture/transport pair needs all its attempts; budget
 exhaustion cannot turn an incomplete matrix into a pass. Existing request, token,
 duration, concurrency and retention limits apply. Stored response bodies follow
 retention; configured expectations, sent tool options and verdicts remain available.
@@ -1753,8 +1918,10 @@ call IDs. Unplanned calls fail without being supplied results.
 Request and duration limits, cancellation, error-stop limits, response-size and
 output limits still apply. Histories also use the configured context ceiling,
 with a serialized UTF-8 byte admission bound for history and tool definitions.
-This is a heuristic because tokenization is endpoint-specific. A timeout, truncated answer, or exhausted budget leaves a
-conversation inconclusive; it never promotes a successful first call to a passed
+This is a heuristic because tokenization is endpoint-specific. Each conversation
+runs `samples` times per response mode, and every session must pass. A timeout, truncated
+answer, or exhausted budget leaves a conversation inconclusive, so a timed-out
+attempt counts as not verified rather than failed; it never promotes a successful first call to a passed
 conversation. A verified repeat remains a failure even if the response later
 truncates. Protocol/API errors, unexpected calls, and final-answer mismatches have
 separate reasons. A pass establishes the configured bounded conversation, not
@@ -1827,8 +1994,53 @@ successful inference request also leave placement unavailable with a short reaso
 placement is not shown.
 A baseline comparison shows both runs' placement and, for observed and memory-only
 readings, memory differences only for values with the same source, measure and
-device; readings that repeat a measure and device have no worker identity and are not compared. Placement never changes a check status, verdict, comparability or outcome;
-issue #13 tracks asserting an expected placement.
+device; readings that repeat a measure and device have no worker identity and are not compared. Without a declared expectation, placement never changes a check status,
+verdict, comparability or outcome.
+
+#### Expected placement
+
+`deployment.expected_placement` adds one required **Expected placement** result
+(check ID `placement`) to that target. It sends no request, and setting it does not change
+baseline comparability. [How to set it](running.md#check-where-the-model-was-loaded).
+
+| Expected | Passes when the runtime reports | Fails on |
+| --- | --- | --- |
+| `gpu` | The entire model on GPU | A CPU/GPU split, CPU |
+| `partial` | Any amount on GPU, including full GPU | CPU |
+| `cpu` | CPU only | A CPU/GPU split, full GPU |
+
+The result is inconclusive, never a CPU verdict, when:
+
+- Placement was not observed: any unavailable or memory-only reading described above.
+- The reading cannot be tied to the server that answered: a gateway route, a target that another
+  target names as `parent`, or a response in the run whose `X-Backend-Id` and `X-Replica-Id`
+  headers differ from the reading's. Both sides must carry exactly the same ones, or none; an
+  error response without them is ignored. Responses whose bodies name different `backend_id`
+  values are not tied either. The connection check before the run is not compared.
+  Test each server as its own target.
+- A response, or any part of a stream, names a model that is neither the requested one nor the
+  one whose placement was read. A model name a server does not send is not a mismatch.
+- The placement reading came from an HTTP cache (an `Age` header other than zero).
+- The loaded model's digest differs from a declared `deployment.model.digest`, or from any
+  digest Ollama lists as loaded for that model at the end of the run. It can list two after a
+  tag is pulled again. Case and a `sha256:` prefix are ignored, and 12 or more declared hex
+  characters match as a prefix. A missing digest is not a mismatch. The end-of-run digest and
+  the version shown count only from an uncached response with the same server headers as the
+  placement reading, and never from a collector.
+- llama.cpp reports a split and `gpu` is expected. It keeps some weights in host memory even
+  with every layer on the GPU, so use `partial`.
+- llama.cpp keeps every weight in host memory but allocated GPU memory for context or compute
+  buffers, and `cpu` is expected.
+
+A failure establishes a mismatch with the expectation, not its cause: drivers, libraries,
+free memory and server settings can all change placement.
+
+Limits: placement is read once, after the first successful request, so a later reload of the
+same model is not seen. Ollama's own figures are trusted, and its size can fall back to the
+model file size. With `cpu`, any GPU allocation Ollama reports counts as a mismatch. For
+llama.cpp, placement describes the weights: `gpu` can pass with the context cache in host
+memory. A load balancer that sends no backend header cannot be detected; other replicas stay
+unverified.
 
 
 ## Persistent multi-user work

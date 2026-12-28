@@ -184,6 +184,40 @@ stale sample, or ambiguous device blocks the whole run before any inference.
 The saved report records each device's source, sample time, measured MiB,
 limit and outcome under `observations.targets.<name>.starting_gpu_memory`.
 
+### Check where the model was loaded
+
+A server can keep answering after an update while running the model on CPU. Declare where
+you expect the model, and the run fails if the server reports something else.
+
+```sh
+giraffe run --url http://localhost:11434/v1 --model llama3.2 \
+  --runtime-discovery ollama --expected-placement gpu
+```
+
+`gpu` needs the entire model on GPU, `partial` needs any amount on GPU (full GPU also
+passes) and `cpu` needs CPU only. Leave it unset to disable the check (the default).
+Only Ollama (`ollama`) and llama.cpp's router started with `--models-memory-margin`
+(`llamacpp`) report placement. llama.cpp normally keeps some weights in host memory, so use
+`partial` there. With another server the result is inconclusive.
+
+In the local UI, expand **Expected model placement** under the connection settings. The UI
+fields and CLI flags edit the first target. Configure other targets in YAML or JSON.
+
+```yaml
+config_version: 2
+targets:
+  - name: local
+    url: http://localhost:11434/v1
+    model: llama3.2
+    deployment:
+      discovery: ollama
+      expected_placement: gpu
+```
+
+A mismatch exits 1. A placement that cannot be verified is inconclusive and exits 2 with
+the default `--fail-on`. A mismatch does not establish its cause. See
+[expected placement](workloads.md#expected-placement) for the rules and limits.
+
 ### Reasoning models
 
 YAML `request_options` are defaults for ordinary requests: a fixture or request-pack
@@ -201,9 +235,23 @@ request_options:
 Models and servers differ: GPT-OSS takes `low`, `medium` or `high`; on Ollama,
 `none` falls back to `low` and still reasons. For models with on/off thinking, such
 as Qwen3, Ollama's `none` turns reasoning off. Ollama ignores `chat_template_kwargs`.
-A server may ignore a field it does not support, so check the reasoning output in
-the request evidence. When a server rejects a field, the preflight warning can point
-to `request_options` and the serving check reports the HTTP error. See
+A server may ignore a field it does not support. When a request sends
+`reasoning_effort: none` or `chat_template_kwargs: {enable_thinking: false}`, its
+request evidence shows that setting beside what the reply contained. It flags a
+mismatch if the reply still has reasoning, in a separate field or in inline reasoning
+tags. This does not change the answer score. The result is **Unverified** for
+`reasoning_effort: "off"`, `think: false`, `enable_thinking: false`,
+`thinking: {type: disabled}`, `chat_template_kwargs` with `thinking: false` or
+`reasoning_effort: none`, and `reasoning` with `effort: none`,
+`reasoning_effort: none`, `enabled: false` or `enable: false`. It is also
+**Unverified** when the request has any other reasoning or thinking setting, such as a
+token budget, `include_reasoning` or an empty `reasoning: {}`, and for replies that did
+not complete with an answer or only report reasoning tokens.
+Requests without one of these settings show no result. `report.json` keeps it in
+`requests[].reasoning_off` with every retention setting.
+
+When a server rejects a field, the preflight warning can point to `request_options`
+and the serving check reports the HTTP error. See
 [`examples/reasoning.yaml`](https://github.com/0dust/giraffe/blob/main/examples/reasoning.yaml).
 
 The optional context check verifies recall at 80% of the full declared window.
@@ -405,7 +453,7 @@ one the UI's **Run again** uses. The targets (endpoint, model and key) come from
 run, so `--url`, `--model` and `--api-key-env` are refused. These flags override the rest;
 `--checks` replaces the checks:
 
-`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
+`--simultaneous-limit`, `--default-concurrency`, `--no-simultaneous-limit`, `--max-requests`, `--no-max-requests`, `--no-max-duration`, `--max-memory`, `--max-duration`, `--request-timeout`, `--max-output-tokens`, `--context-limit`, `--samples`, `--sustained-seconds`, `--stop-after-errors`, `--unresponsive-after-failures`, `--unresponsive-for`, `--checks`, `--deployment-file`, `--metrics-url`, `--max-starting-gpu-memory-mib`, `--gpu-devices`, `--expected-placement`, `--runtime-discovery`, `--host-metrics-url`, `--metrics-api-key-env`, `--metrics-profile`, `--no-stream`, `--overlap-models`, `--fixtures`, `--request-pack`, `--retention`, `--ca-bundle`, `--proxy`, `--first-output-ms`, `--latency-ms`, `--stream-gap-ms`, `--min-output-tokens-per-second`, `--max-error-rate`, `--min-correctness`, `--regression-percent`, `--regression-rate-points`
 
 ```sh
 giraffe run --from runs/before
@@ -495,7 +543,8 @@ giraffe run --config examples/local.yaml --baseline "Before upgrade"
 ```
 
 `compare` reads the two saved reports and prints each run's acceptance verdict,
-the comparison verdict, and its reason. It sends no model requests and leaves
+the comparison verdict, its reason, and an [established improvement](#established-improvements)
+if there is one. It sends no model requests and leaves
 both reports untouched. Use `--output-format json` for the evidence summary.
 Its exit code is 0 for a passing comparison, 1 for a regression, 2 for an
 inconclusive comparison and 4 for invalid input.
@@ -529,6 +578,54 @@ Timing and output-rate regressions use `limits.regression_percent`; error,
 correctness, and other percentage rates use `limits.regression_rate_points`
 (5 percentage points by default).
 Answer lengths are observations, not better/worse judgments.
+
+#### Established improvements
+
+A measurement is marked **Improvement detected** when its whole 95% interval is better
+than the baseline by at least the regression threshold. This is the regression rule in
+the other direction, so fewer than `limits.min_samples` responses, noisy results and
+measurements with warnings never qualify.
+
+These measurements can qualify: correct answers, valid responses, request errors,
+response time, first output, longest pause, output rate and generation pace. Three
+results never do:
+
+- **Cached and uncached groups.** Each run chooses its own cached prompts, so a faster
+  group may only hold different requests.
+- **Newly accepted load levels.** A level can pass because fewer answers were scored or
+  more requests were sent. It keeps its **Newly accepted** label.
+- **Load sent on a schedule** (constant, Poisson or burst arrivals). Giraffe compares
+  only whether each level is accepted, not its response times or correct answers. At a
+  maintained concurrency, those measurements are compared and can qualify.
+
+A gain must also not depend on which requests were measured, because two runs may
+measure different ones. Giraffe repeats the comparison on the work both runs set out to
+do. Each run needs at least `limits.min_samples` measured requests there, and the gain
+must still qualify when every request that timed out, went unscored or was never sent
+counts against it: as the best result in the baseline and the worst in the current run.
+A threshold of zero still needs a gain.
+
+Work that both runs set out to do includes every request scheduled for a user in the
+multi-user check, and every turn of a conversation that both runs started, whatever
+stopped them. Traffic that repeats until its time is up, such as maintained concurrency,
+has no planned number, and a slower server reaches less of it. There Giraffe compares
+only as many requests, in sending order, as both runs sent. Work that neither run
+reached and questions that neither run measured are left out, except scheduled requests,
+which always count.
+
+A few lost requests rarely hide a real gain in a median, but can hide one in a p95. The
+result is saved with the comparison, so comparisons saved by earlier versions show no
+improvement. Compare the runs again to check them.
+
+The summary names one improvement, choosing correct answers first, then response
+time, then first output, and says whether other measurements also improved. If
+correct answers, valid responses or request errors got worse in the same traffic,
+and that change is a regression or inconclusive, the summary names it next to the improvement.
+
+An improvement never changes the comparison verdict or exit code. It compares the
+responses in these two runs, does not show that the gain will repeat, and does not
+pick a better configuration. Request throughput is not compared because it has no
+per-response samples to estimate variation from.
 
 **Pass / fail** reports acceptance separately. A failed
 baseline can still provide measured differences. Whether a previously passing

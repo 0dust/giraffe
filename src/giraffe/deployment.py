@@ -10,7 +10,7 @@ import json
 import math
 import re
 import shlex
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
@@ -326,9 +326,12 @@ class _ResponseTooLarge(ValueError):
     """A discovery response body exceeded its byte bound."""
 
 
-async def _read(client, url, *, body=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
+async def _read(client, url, *, body=None, limit=MAX_DEPLOYMENT_BODY_BYTES, headers=None):
+    """The JSON body; ``headers``, when given, is filled with the response's own."""
     async with client.stream("POST" if body is not None else "GET", url, json=body) as response:
         response.raise_for_status()
+        if headers is not None:
+            headers.update(response.headers)
         data = bytearray()
         async with aclosing(response.aiter_bytes()) as chunks:
             async for chunk in chunks:
@@ -553,7 +556,8 @@ class _RunStopped(Exception):
     """The run stopped or its deadline passed before a runtime route could be read."""
 
 
-async def _read_runtime_route(target, config, route, *, deadline=None, stop=None, limit=MAX_DEPLOYMENT_BODY_BYTES):
+async def _read_runtime_route(target, config, route, *, deadline=None, stop=None, limit=MAX_DEPLOYMENT_BODY_BYTES,
+                              headers=None):
     """GET one route on the target's origin within the run budget; no inference request."""
     from .client import _headers
 
@@ -568,7 +572,7 @@ async def _read_runtime_route(target, config, route, *, deadline=None, stop=None
         client = await asyncio.to_thread(_discovery_client, config, remaining)
         async with client:
             client.headers.update(_headers(target))
-            return await _read(client, url, limit=limit)
+            return await _read(client, url, limit=limit, headers=headers)
 
 
 async def model_residency(target, config, *, deadline=None, stop=None):
@@ -598,6 +602,7 @@ async def model_residency(target, config, *, deadline=None, stop=None):
     return result
 
 
+SERVER_ID_HEADERS = ("x-backend-id", "x-replica-id")
 PLACEMENT_RUNTIMES = {"ollama": "/api/ps", "llamacpp": "/models", "sglang": "/get_server_info"}
 _PLACEMENT_UNREPORTED = {
     "vllm": "vLLM reports KV-cache usage only as a fraction, not where it loaded the model.",
@@ -617,6 +622,17 @@ _PLACEMENT_INVALID_VALUES = "Runtime reported invalid placement values."
 _PLACEMENT_NOT_LOADED = "Requested model was not loaded when placement was observed."
 _PLACEMENT_AMBIGUOUS = "Runtime listed the requested model more than once; placement is ambiguous."
 _PLACEMENT_OBSERVED = "Runtime reported placement for the requested model."
+_PLACEMENT_CACHED = "Runtime placement came from an HTTP cache, so it may predate this run."
+
+
+def _server_names(headers):
+    """The server IDs a response's headers carry, unredacted, by header."""
+    return {header: {headers[header]} for header in SERVER_ID_HEADERS if headers.get(header)}
+
+
+def _from_cache(headers):
+    """Only a cache sends Age, and zero means it just fetched the answer."""
+    return bool(headers.get("age", "").strip("0, "))
 
 
 class _PlacementUnavailable(Exception):
@@ -632,7 +648,8 @@ def unknown_placement(target, reason):
 
 
 def _byte_count(value):
-    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+    # Runtimes report signed 64-bit sizes; anything larger is not a measurement and cannot be displayed.
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value < 1 << 63
 
 
 def _single_match(matches):
@@ -643,7 +660,8 @@ def _single_match(matches):
     return matches[0]
 
 
-def _ollama_placement(payload, target):
+def _ollama_loaded(payload, target):
+    """Every loaded entry of the target's model; Ollama lists two after its tag is pulled again and reloaded."""
     entries = payload.get("models") if isinstance(payload, dict) else None
     if not isinstance(entries, list) or any(
         not isinstance(entry, dict) or not isinstance(entry.get("model", entry.get("name")), str)
@@ -655,14 +673,20 @@ def _ollama_placement(payload, target):
         names = [_ollama_model_name(entry.get("model", entry.get("name"))) for entry in entries]
     except ValueError:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_INVENTORY) from None
-    entry = _single_match([entry for entry, name in zip(entries, names) if name == requested])
+    return [entry for entry, name in zip(entries, names) if name == requested]
+
+
+def _ollama_placement(payload, target):
+    entry = _single_match(_ollama_loaded(payload, target))
     size, vram = entry.get("size"), entry.get("size_vram")
     if not _byte_count(size) or size == 0 or not _byte_count(vram) or vram > size:
         raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES)
     placement = "cpu" if vram == 0 else "gpu" if vram == size else "mixed"
+    digest = entry.get("digest") if target.deployment.expected_placement else None
     return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
+            **({"digest": sanitize(digest)} if isinstance(digest, str) else {}),
             "placement": placement, "gpu_share": vram / size, "share_basis": "total_allocation",
-            "model": sanitize(entry.get("model", entry.get("name"))),
+            "model": entry.get("model", entry.get("name")),
             "memory": [{"measure": "total_allocation", "device": None, "location": None, "bytes": size},
                        {"measure": "gpu_allocation", "device": None, "location": "gpu", "bytes": vram}]}
 
@@ -709,7 +733,7 @@ def _llamacpp_placement(payload, target):
     placement = "gpu" if host == 0 else "cpu" if gpu == 0 else "mixed"
     return {"state": "observed", "reason": _PLACEMENT_OBSERVED,
             "placement": placement, "gpu_share": gpu / (gpu + host), "share_basis": "weights",
-            "model": sanitize(item["id"]), "memory": rows}
+            "model": item["id"], "memory": rows}
 
 
 _SGLANG_GPU_DEVICES = {"cuda", "xpu", "musa", "mps"}
@@ -750,14 +774,19 @@ def _sglang_placement(payload, target):
     return {"state": "partial", "reason": "SGLang reports device memory for the model but not a CPU/GPU split.",
             "scope": "configured endpoint; one reading per data-parallel rank in reply order, ranks not identified, "
                      "each measured on that rank's first tensor-parallel device; other replicas unverified",
-            "model": sanitize(payload["served_model_name"]), "memory": rows}
+            "model": payload["served_model_name"], "memory": rows}
 
 
 _PLACEMENT_PARSERS = {"ollama": _ollama_placement, "llamacpp": _llamacpp_placement, "sglang": _sglang_placement}
 
 
-async def model_placement(target, config, *, deadline=None, stop=None):
-    """Observe where the runtime loaded the tested model, once, without an inference request."""
+async def model_placement(target, config, *, deadline=None, stop=None, named=None):
+    """Observe where the runtime loaded the tested model, once, without an inference request.
+
+    ``named``, given for a declared expectation, receives the model and server names behind the reading as the
+    runtime sent them. They are compared with those in the responses and stay out of the report: redaction can make
+    different names equal.
+    """
     discovery = target.deployment.discovery
     if discovery == "none":
         return unknown_placement(target, "Runtime discovery is not enabled.")
@@ -766,15 +795,22 @@ async def model_placement(target, config, *, deadline=None, stop=None):
         return unknown_placement(target, _PLACEMENT_UNREPORTED[discovery])
     result = unknown_placement(target, _PLACEMENT_INVALID_INVENTORY)
     result["source"] = f"{discovery} {route}"
+    headers = {}
     try:
         payload = await _read_runtime_route(target, config, route, deadline=deadline, stop=stop,
-                                            limit=MAX_PLACEMENT_BODY_BYTES)
+                                            limit=MAX_PLACEMENT_BODY_BYTES, headers=headers)
         result["collected_at"] = now()
+        if named is not None:
+            named.update(_server_names(headers))
+            if _from_cache(headers):
+                raise _PlacementUnavailable(_PLACEMENT_CACHED)
         try:
             parsed = _PLACEMENT_PARSERS[discovery](payload, target)
         except (TypeError, AttributeError, KeyError):
             raise _PlacementUnavailable(_PLACEMENT_INVALID_VALUES) from None
-        result.update(parsed)
+        if named is not None:
+            named["model"] = {parsed["model"]}
+        result.update(parsed, model=sanitize(parsed["model"]))
     except _RunStopped:
         result.update(source=None, reason="Run stopped before placement could be observed.")
     except _PlacementUnavailable as error:
@@ -855,9 +891,25 @@ def _lifecycle_snapshot(payload, target, run_start, start, end, wall_start, wall
     return snap.model_dump(mode="json"), limitations
 
 
-async def snapshot(target, config, deadline, stop, *, run_start=None):
+def _same_ollama_model(name, model):
+    try:
+        return _ollama_model_name(name) == _ollama_model_name(model)
+    except (ValueError, AttributeError):
+        return False
+
+
+async def snapshot(target, config, deadline, stop, *, run_start=None, runtime_facts=None):
+    """``runtime_facts``, given for a declared placement, receives the runtime's own version and loaded digests.
+
+    Each comes with the server IDs of the response that reported it, and cached responses are left out. They stay
+    out of the report, where a collector's value can replace the runtime's.
+    """
     import time
     from giraffe.client import _headers, models_url
+
+    def note_fact(path, value, headers):
+        if runtime_facts is not None and value is not None and not _from_cache(headers):
+            runtime_facts.append({"path": path, "value": sanitize(value), "named": _server_names(headers)})
 
     deployment = target.deployment
     lifecycle_enabled = scale_down_enabled(target, config)
@@ -943,11 +995,11 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
         async with asyncio.timeout(remaining) as budget:
             client = await asyncio.to_thread(_discovery_client, config, remaining)
             async with client:
-                reported = {}
+                reported, version_headers = {}, {}
                 if deployment.discovery != "none":
                     client.headers.update(_headers(target))
                     if deployment.discovery == "ollama":
-                        version = await _read(client, origin + "/api/version")
+                        version = await _read(client, origin + "/api/version", headers=version_headers)
                         model = await _read(
                             client, origin + "/api/show", body={"model": target.model}
                         )
@@ -963,9 +1015,15 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
                             )
                         for route in ("/api/tags", "/api/ps"):
                             try:
-                                inventory = await _read(client, origin + route)
+                                headers = {}
+                                inventory = await _read(client, origin + route, headers=headers)
+                                if route == "/api/ps":
+                                    with suppress(_PlacementUnavailable):
+                                        note_fact("model.digest", [entry["digest"] for entry in _ollama_loaded(inventory, target)
+                                                                   if isinstance(entry.get("digest"), str)], headers)
                                 for entry in inventory.get("models", []):
-                                    if entry.get("model", entry.get("name")) != target.model:
+                                    name = entry.get("model", entry.get("name"))
+                                    if name != target.model:
                                         continue
                                     if isinstance(entry.get("digest"), str):
                                         reported["model"]["digest"] = entry["digest"]
@@ -990,20 +1048,20 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
                             {"status": "available", "source": "ollama /api/version and /api/show"}
                         )
                     elif deployment.discovery == "sglang":
-                        info = await _read(client, origin + "/get_server_info")
+                        info = await _read(client, origin + "/get_server_info", headers=version_headers)
                         reported = _sglang_metadata(info)
                         result["discovery"].append(
                             {"status": "available", "source": "sglang /get_server_info"}
                         )
                     elif deployment.discovery in ENGINE_DISCOVERY_ROUTES:
                         route = ENGINE_DISCOVERY_ROUTES[deployment.discovery]
-                        info = await _read(client, origin + route)
+                        info = await _read(client, origin + route, headers=version_headers)
                         reported = _engine_metadata(deployment.discovery, info, target.model)
                         result["discovery"].append(
                             {"status": "available", "source": deployment.discovery + " " + route}
                         )
                     else:
-                        version = await _read(client, origin + "/version")
+                        version = await _read(client, origin + "/version", headers=version_headers)
                         reported = {
                             "runtime": {"engine": "vllm", "version": version.get("version")}
                         }
@@ -1028,6 +1086,7 @@ async def snapshot(target, config, deadline, stop, *, run_start=None):
                                 result["fields"].setdefault(f"{category}.{key}", {})["reported"] = (
                                     _fact(value, "runtime-reported", deployment.scope, now())
                                 )
+                    note_fact("runtime.version", reported.get("runtime", {}).get("version"), version_headers)
                 if deployment.collector_url:
                     # Separate configured collector never inherits inference credentials.
                     client.headers.clear()

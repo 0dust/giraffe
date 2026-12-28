@@ -125,7 +125,7 @@ async def test_tool_conversation_uses_effective_settings_on_every_turn():
         "final_content": [{"mode": "contains", "value": "sunny"},
                           {"mode": "contains", "value": "{{observation_id}}"}],
     }
-    config = configuration("tools", context_limit=128,
+    config = configuration("tools", samples=1, context_limit=128,
         tool_checks={"conversations": [fixture], "modes": ["complete"]},
         test_options={"tools": {"max_output_tokens": 96, "request_timeout_seconds": .5,
                                 "context_limit": 8192}})
@@ -241,7 +241,7 @@ async def test_auto_selected_sessions_retain_suite_derived_default_output_budget
 
 
 async def test_standalone_tool_context_override_preserves_requests_without_cropping():
-    config = configuration("tools", context_limit=128,
+    config = configuration("tools", samples=1, context_limit=128,
         test_options={"tools": {"request_timeout_seconds": .5}})
     rejected_run, rejected_client = _Run(config, None, None), Client()
     await tools(rejected_run, config.targets[0], rejected_client)
@@ -263,7 +263,7 @@ async def test_standalone_tool_context_override_preserves_requests_without_cropp
 
 async def test_standalone_tool_fixtures_all_send_without_silent_context_rejection():
     template = default_tool_fixture().model_dump()
-    config = configuration("tools", context_limit=128, tool_checks={"fixtures": [
+    config = configuration("tools", samples=1, context_limit=128, tool_checks={"fixtures": [
         template | {"fixture_id": f"weather-{index}"} for index in range(9)]})
     run, client = _Run(config, None, None), Client()
     await tools(run, config.targets[0], client)
