@@ -284,7 +284,7 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
         run.add_argument("--lmcache-events", type=local_state_file, metavar="JSONL",
-                         help="Read a local LMCache MP event capture after the run for request-level cache evidence")
+                         help="Check an existing LMCache MP event file before the run and read it after the run")
         run.add_argument("--max-starting-gpu-memory-mib", type=int, metavar="MIB",
                          help="Block before inference if any selected GPU exceeds this MiB limit or cannot be verified (first target)")
         run.add_argument("--gpu-devices", metavar="DEVICES",

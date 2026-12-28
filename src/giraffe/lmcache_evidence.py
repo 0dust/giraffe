@@ -7,13 +7,36 @@ import math
 import os
 import re
 
-from .storage import open_run_file
+from .storage import NotRegularFileError, open_run_file
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_LINE = 16 * 1024
 LOOKUP = "mp.lookup_prefetch.end"
 RETRIEVE = "mp.retrieve.end"
 SUBMITTED = "mp.retrieve.submitted"
+
+
+def _read_error(error):
+    # Reports can be shared. Do not include the local path or the exception text.
+    if isinstance(error, (FileNotFoundError, NotADirectoryError)):
+        return "The LMCache event file was not found."
+    if isinstance(error, (NotRegularFileError, IsADirectoryError)):
+        return "The LMCache event file must be a regular file without symlinks."
+    if isinstance(error, PermissionError):
+        return "Permission denied reading the LMCache event file."
+    return "The LMCache event file could not be read."
+
+
+def check_capture_path(path):
+    """Check access before traffic. An active capture may still be empty."""
+    try:
+        os.close(open_run_file(path))
+    except (OSError, NotRegularFileError) as error:
+        raise ValueError(f"--lmcache-events: {_read_error(error)}") from None
+
+
+class _CaptureTooLarge(ValueError):
+    pass
 
 
 def _unique_fields(pairs):
@@ -29,7 +52,7 @@ def _events(path):
         while line := stream.readline(MAX_LINE + 1):
             remaining -= len(line)
             if remaining < 0 or len(line) > MAX_LINE:
-                raise ValueError("Capture too large")
+                raise _CaptureTooLarge
             event = json.loads(line, object_pairs_hook=_unique_fields)
             if not isinstance(event, dict):
                 raise ValueError("Invalid event")
@@ -46,7 +69,7 @@ def _counts(record, lookup, retrieve):
     prompt = lookup.get("prompt_tokens")
     if not all(type(v) is int and v >= 0 for v in (engine, l1, l2, full, cached, prompt)):
         return None
-    if prompt != record.input_tokens or cached > prompt or full != l1 + l2:
+    if prompt != record.input_tokens or not engine <= cached <= prompt or full != l1 + l2:
         return None
     covered = lookup.get("apc_covered_tokens", engine)
     if type(covered) is not int or not 0 <= covered <= engine:
@@ -67,14 +90,16 @@ def _counts(record, lookup, retrieve):
         if cached != engine or full:
             return None
     elif (type(transferred) is not int or transferred <= 0
-          or engine + transferred != cached or full > transferred):
+          or covered + transferred != cached or full > transferred):
         return None
     elif transferred > full:
         # A tail is counted by the transfer but not by the full-chunk hit split.
         boundary = lookup.get("unfull_chunk_boundary")
         if type(boundary) is not int or boundary != cached:
             return None
-    return {"engine_tokens": engine, "l1_full_tokens": l1, "l2_full_tokens": l2,
+    # A transfer starts at the chunk boundary and may include the engine's last partial chunk.
+    return {"engine_tokens": covered if retrieve is not None else engine,
+            "l1_full_tokens": l1, "l2_full_tokens": l2,
             "retrieved_tokens": transferred}
 
 
@@ -117,9 +142,12 @@ def attach_lmcache_events(report, path):
                 continue
             group[kind] = meta
             group[kind + "_ts"] = ts
-    except (OSError, ValueError, OverflowError, RecursionError):
-        reason = "LMCache capture unavailable, malformed or over the size limit."
-        matches.clear()
+    except (OSError, NotRegularFileError) as error:
+        reason = _read_error(error)
+    except _CaptureTooLarge:
+        reason = "The LMCache event file or a line in it exceeds the size limit."
+    except (ValueError, OverflowError, RecursionError):
+        reason = "The LMCache event file contains invalid JSON Lines data."
 
     targets = report.observations.get("targets", {})
     for target in targets.values():
@@ -127,6 +155,8 @@ def attach_lmcache_events(report, path):
             "scope": "request", "source": "LMCache MP events", "reason": reason,
             "requests": {}, "partial_requests": {}, "unavailable": {},
         }
+    if reason:
+        return
     for record in records:
         key = record.server_request_id
         group = matches.get(key, {})

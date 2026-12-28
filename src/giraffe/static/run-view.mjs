@@ -2021,6 +2021,8 @@ function performancePlotView(id) {
 }
 function lmcachePanel(rows) {
   if(!rows.some(row=>'lmcache_restore' in row))return '';
+  const error=rows.find(row=>row.lmcache_error)?.lmcache_error;
+  if(error)return `<div class="lmcache-evidence">${notice(error,'warning')}</div>`;
   const matched=rows.map(row=>row.lmcache_restore).filter(Boolean);
   const partial=rows.map(row=>row.lmcache_partial).filter(Boolean);
   const missing=rows.length-matched.length-partial.length;
@@ -2049,6 +2051,7 @@ function lmcachePanel(rows) {
 }
 
 function lmcacheInspection(row) {
+  if(row.lmcache_error)return ' · '+row.lmcache_error;
   const hit=row.lmcache_restore, partial=row.lmcache_partial;
   if(hit){
     const retrieval=hit.retrieved_tokens==null?'no matching transfer event':`retrieved ${number(hit.retrieved_tokens)} tokens`;

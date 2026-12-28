@@ -52,6 +52,25 @@ def test_retrieval_and_lookup_are_not_added_twice(tmp_path, cached, args, expect
     assert build_performance(value)["targets"][0]["request_series"][0]["lmcache_restore"] == data["0"]
 
 
+def test_retrieval_overlaps_last_partial_engine_chunk(tmp_path):
+    value = run(768)
+    rows = events(engine=320, l1=256, l2=256, transferred=512)
+    rows[0]["meta"].update(apc_covered_tokens=256, request_hit_tokens=768)
+    assert attach(value, tmp_path, rows)["0"] == {
+        "engine_tokens": 256, "l1_full_tokens": 256,
+        "l2_full_tokens": 256, "retrieved_tokens": 512,
+    }
+    # The old double-counted total must no longer pass validation.
+    assert not attach(run(832), tmp_path, rows)
+    assert value.requests[0].cached_prompt_tokens == 768
+
+
+def test_lookup_without_a_transfer_keeps_the_full_engine_prefix(tmp_path):
+    rows = events(engine=320, l1=0, transferred=None)
+    rows[0]["meta"].update(apc_covered_tokens=256, request_hit_tokens=320)
+    assert attach(run(320), tmp_path, rows)["0"]["engine_tokens"] == 320
+
+
 @pytest.mark.parametrize("problem", [
     "duplicate", "truncated", "wrong_id", "different_session", "stale", "reversed", "missing_tier",
     "inconsistent", "non_integer", "unknown_tail", "wrong_prompt", "duplicate_response", "collision",
@@ -102,7 +121,50 @@ def test_optional_capture_may_be_unavailable_without_losing_the_report(tmp_path,
     attach_lmcache_events(value, path)
     evidence = value.observations["targets"]["t"]["lmcache_restore"]
     assert evidence["reason"] and not evidence["requests"]
+    assert "missing_lookup" not in evidence["unavailable"].values()
+    assert str(tmp_path) not in value.model_dump_json()
     assert value.overall == "inconclusive"
+
+
+@pytest.mark.parametrize("kind", ["absent", "directory"])
+def test_bad_capture_path_stops_before_run(tmp_path, capsys, monkeypatch, kind):
+    from giraffe import cli
+
+    path = tmp_path / "private"
+    if kind == "directory":
+        path.mkdir()
+    monkeypatch.setattr(cli, "_run", lambda *a, **kw: pytest.fail("unexpected traffic"))
+    out = tmp_path / "out"
+    assert cli.main(["run", "--url", "http://localhost:11434/v1", "--model", "test",
+                     "--skip-preflight", "--output", str(out), "--lmcache-events", str(path)]) == 4
+    message = capsys.readouterr().err
+    assert "--lmcache-events" in message and "private" not in message
+    assert not out.exists()
+
+
+@pytest.mark.realtime(reason="Inspect a saved report after the capture disappeared")
+def test_capture_removed_during_run_is_not_a_lookup_miss(tmp_path):
+    from giraffe.lmcache_evidence import check_capture_path
+    from giraffe.report_html import write_report_html
+    from giraffe.reporting import write_report
+    from tests.test_report_export import mount
+
+    path = tmp_path / "private.jsonl"
+    path.touch()
+    check_capture_path(path)
+    path.unlink()
+    value = run()
+    attach_lmcache_events(value, path)
+    saved = write_report(value, tmp_path / "out")
+    assert "private.jsonl" not in saved.read_text()
+    write_report_html(saved.parent)
+    mount(saved.with_suffix(".html"), r"""
+assert.match($('.lmcache-evidence').textContent,/file was not found/);
+await fire('keydown',$('[data-performance-chart="cached"]'),{key:'Home'});
+const label=$('#performance-inspection-cached').textContent;
+assert.match(label,/file was not found/);
+assert.doesNotMatch(label,/No matching lookup/);
+""")
 
 
 @pytest.mark.realtime(reason="Renders and mounts a saved HTML report in the Node UI harness")

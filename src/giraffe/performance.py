@@ -453,6 +453,8 @@ def _request_series(records, observation):
                     "tpot_direct_ms": getattr(record, "tpot_direct_ms", None) if modern else None}))
         if isinstance(linked, dict):
             rows[-1]["lmcache_restore"] = linked.get(record.id)
+            if restore.get("reason"):
+                rows[-1]["lmcache_error"] = restore["reason"]
             if isinstance(partial, dict) and record.id in partial:
                 rows[-1]["lmcache_partial"] = partial[record.id]
             if isinstance(unavailable, dict) and record.id in unavailable:

@@ -1036,6 +1036,9 @@ def _main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"Saved baseline {report.run_id} ({report.overall}): {args.destination.resolve()}")
             return 0
+        if getattr(args, "lmcache_events", None):
+            from .lmcache_evidence import check_capture_path
+            check_capture_path(args.lmcache_events)
         reference = None
         if args.command == "try-example":
             from giraffe.dataset_import import try_example_config

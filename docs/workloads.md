@@ -816,16 +816,60 @@ Two requests can both report 960 cached tokens. One may have used the engine's
 own prefix cache. The other may have loaded 960 tokens from LMCache. To see the
 difference, select a point on the cached-token chart under **Workload & tokens**.
 
-If you already capture LMCache MP EventBus events, pass the JSON Lines file to
-the CLI. Enable `--enable-prompt-tokens-details` on vLLM so that the API
-reports the cached count.
+Enable `--enable-prompt-tokens-details` on vLLM so the API reports the cached
+count. Pass a local LMCache MP EventBus capture to the CLI.
 
 ```sh
 giraffe run --config giraffe.yaml --lmcache-events ./events.jsonl --output runs/cache
 ```
 
-Giraffe reads the local file once after the run. It does not enable tracing or
-clear caches. A saved report never triggers a read of the original event file.
+Giraffe checks that it can open the file before sending requests. The file can
+start empty. Giraffe reads it after the run. If the file disappears or becomes
+unreadable, the report explains why the evidence is unavailable. Opening the
+saved report never reads the event file again.
+
+#### Creating the capture
+
+Giraffe expects JSON Lines from the MP server. To try this on a single worker,
+save the following as `capture.py` in a private directory. This example uses
+the [LMCache EventBus at f581e6f5](https://github.com/LMCache/LMCache/blob/f581e6f5/lmcache/v1/mp_observability/event_bus.py).
+It subscribes when the server starts its bus and writes only the fields needed
+to match requests. Keep the capture private because it contains session IDs.
+
+```python
+import json
+import sys
+
+from lmcache.cli.main import main
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import EventBus
+
+fields = {"prompt_tokens", "engine_hit_tokens", "apc_covered_tokens",
+          "hit_tokens", "l1_hit_tokens", "l2_hit_tokens", "request_hit_tokens",
+          "unfull_chunk_boundary", "num_tokens", "engine_id"}
+start = EventBus.start
+
+def record(event):
+    row = dict(ts=event.timestamp, type=event.event_type.value, session=event.session_id,
+               meta={k: v for k, v in event.metadata.items() if k in fields})
+    output.write(json.dumps(row) + "\n")
+
+def start_capture(bus):
+    EventBus.start = start
+    for kind in (EventType.MP_LOOKUP_PREFETCH_END, EventType.MP_RETRIEVE_SUBMITTED,
+                 EventType.MP_RETRIEVE_END):
+        bus.subscribe(kind, record)
+    return start(bus)
+
+with open("events.jsonl", "x", encoding="utf-8", buffering=1) as output:
+    EventBus.start = start_capture
+    main(sys.argv[1:])
+```
+
+In your LMCache environment run `python capture.py server` with your usual
+server arguments and observability enabled. Use a fresh directory per capture.
+Start vLLM as usual, then run Giraffe from another terminal with the path to
+that same file. The wrapper changes only this Python process.
 
 | Example for a 1,000-token input | API cached | Engine hint | L1 / L2 full chunks (tokens) | Retrieved |
 | --- | ---: | ---: | ---: | ---: |
@@ -838,6 +882,12 @@ A dash means no matching retrieval event. The transfer total already includes
 the full chunks. Do not add 768 to 960. L1 and L2 describe the configured cache
 tiers. A filesystem adapter can hit the OS page cache, so L2 alone cannot prove
 a physical disk read.
+
+When a transfer starts inside a prefix the engine already holds, Giraffe
+counts only the engine tokens before the transfer (`apc_covered_tokens`).
+For example, if the engine holds 320 tokens and LMCache retrieves 512 starting
+at token 256, the API sees 256 + 512 = 768 cached tokens. The two ranges
+overlap by 64 tokens. Without a transfer, all 320 engine tokens count.
 
 In the last example vLLM passed a block-aligned count to the connector.
 Giraffe shows the hint of 832 separately and leaves the remaining 160 tokens
