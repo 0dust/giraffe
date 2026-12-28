@@ -1450,8 +1450,15 @@ class LLMClient:
             content = choice.get("delta" if streaming else "message")
             if not isinstance(content, dict):
                 raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "response is missing assistant content")
-            if reasoning_off is None and "reasoning_details" in content:
-                reasoning_details.extend(_readable_texts(content["reasoning_details"]))
+            if reasoning_off is None:
+                if "reasoning_details" in content:
+                    reasoning_details.extend(_readable_texts(content["reasoning_details"]))
+                # A blank primary field can hide readable reasoning. In a stream
+                # the nonempty primary already records a reasoning read.
+                if not streaming and content.get("reasoning_content") and "reasoning" in content:
+                    secondary = "".join(_readable_texts(content["reasoning"]))
+                    if _mask_reasoning_tags(secondary).strip():
+                        reasoning_seen = True
             if conversation:
                 if content.get("role", "assistant") != "assistant":
                     raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "conversation response must have assistant role")

@@ -288,21 +288,24 @@ def test_the_question_setting_overrides_the_run_setting(monkeypatch, run, questi
 
 
 @pytest.mark.parametrize("options", [EFFORT_NONE, {}])
-@pytest.mark.parametrize("details,usage,result", [
-    ([{"type": "reasoning.text", "text": "Private thoughts."}], {}, "mismatch"),
-    ([{"type": "reasoning.summary", "summary": "Private thoughts."}], {}, "mismatch"),
-    (None, {"reasoning_tokens": 2}, "unverified_usage"),
-    (None, {"reasoning_tokens": 0}, "not_observed"),
-    ([{"type": "reasoning.text", "text": "  "}], {}, "not_observed"),
-    ([{"type": "reasoning.encrypted", "data": "opaque"}], {}, "not_observed"),
-    (None, {}, "not_observed"),
+@pytest.mark.parametrize("stream,fields,usage,result", [
+    (True, {"reasoning_details": [{"type": "reasoning.text", "text": "Private thoughts."}]}, {}, "mismatch"),
+    (True, {"reasoning_details": [{"type": "reasoning.summary", "summary": "Private thoughts."}]}, {}, "mismatch"),
+    (True, {}, {"reasoning_tokens": 2}, "unverified_usage"),
+    (True, {}, {"reasoning_tokens": 0}, "not_observed"),
+    (True, {"reasoning_details": [{"type": "reasoning.text", "text": "  "}]}, {}, "not_observed"),
+    (True, {"reasoning_details": [{"type": "reasoning.encrypted", "data": "opaque"}]}, {}, "not_observed"),
+    (True, {}, {}, "not_observed"),
+    (False, {"reasoning_content": "\n", "reasoning": "Private thoughts."}, {}, "mismatch"),
+    (False, {"reasoning_content": "\n", "reasoning": " "}, {}, "not_observed"),
+    (False, {"reasoning_content": "\n", "reasoning": "<think></think>"}, {}, "not_observed"),
 ])
-def test_saved_measurement_reasons_preserve_reply_evidence(monkeypatch, tmp_path, options, details, usage, result):
-    respond_with(reply({"content": "4", "reasoning_details": details},
+def test_saved_measurement_reasons_preserve_reply_evidence(monkeypatch, tmp_path, options, stream, fields, usage, result):
+    respond_with(reply({"content": "4", **fields},
                        usage={"prompt_tokens": 5, "completion_tokens": 9, **usage}))(monkeypatch, [])
     config = pack_config([{"fixture_id": "sum", "scorer": "exact", "expected": "4",
                            "messages": [{"role": "user", "content": "2+2?"}]}],
-                         request_options=options, stream=True, retention="none", context_limit=8192)
+                         request_options=options, stream=stream, retention="none", context_limit=8192)
     report = run_virtual(monkeypatch, run_suite(config))
     path = write_report(report, tmp_path / "saved")
     assert "Private thoughts." not in path.read_text()
@@ -311,12 +314,27 @@ def test_saved_measurement_reasons_preserve_reply_evidence(monkeypatch, tmp_path
     assert record.score is True and not record.output and not record.reasoning
     assert (record.reasoning_off and record.reasoning_off.result) == (result if options else None)
     assert record.first_reasoning_ms is None and record.reasoning_tokens is None
+    assert record.output_tokens == 9
     observed = result != "not_observed"
     assert record.missing_reasons["first_reasoning_ms"] == ("reasoning_untimed" if observed else "no_reasoning")
     assert record.missing_reasons["reasoning_tokens"] == ("no_reasoning_tokens" if observed else "no_reasoning")
     metrics = summary(saved)["metrics"]
     for key in ("first_reasoning", "reasoning_read_gap", "reasoning_tokens", "reasoning_length"):
+        if key == "reasoning_read_gap" and not stream:
+            assert record.missing_reasons["reasoning_read_gaps_ms"] == "not_streamed"
+            continue
         assert metrics[key]["cause"] == ("data_missing" if observed else "not_applicable")
+
+
+@pytest.mark.parametrize("options", [EFFORT_NONE, {}])
+def test_split_secondary_reasoning_does_not_replace_the_primary_field(monkeypatch, options):
+    response = streamed({"reasoning_content": "\n", "reasoning": "Two "},
+                        {"reasoning_content": " ", "reasoning": "and two."}, {"content": "4"})
+    record, _ = ask(monkeypatch, response, options, stream=True)
+    assert record.score is True and record.reasoning == "\n "
+    assert record.first_reasoning_ms is None and record.reasoning_tokens is None
+    assert record.missing_reasons["first_reasoning_ms"] == "reasoning_untimed"
+    assert record.missing_reasons["reasoning_tokens"] == "no_reasoning_tokens"
 
 
 @pytest.mark.parametrize("retention", ["failures", "none"])
