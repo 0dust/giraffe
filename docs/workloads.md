@@ -214,8 +214,12 @@ Giraffe probes gaps near the boundary until it has measured the first qualifying
 integer and its lower neighbour. These two levels must be the final two
 measurements, in either order. Otherwise a speed change during the search
 can look like a gain from adding concurrency. Giraffe rechecks the missing
-level and recomputes the whole curve. At the window size limit, each level
-can have one more pair of the same size solely for this confirmation.
+level and recomputes the whole curve. At the window size limit, each of
+the two levels can have one more pair of the same size for confirmation.
+This allowance renews only when a previously tested concurrency above the
+proposed knee completes a larger pair of windows. Each such increase can
+require both levels to be confirmed again, adding 2,048 requests if all
+four windows contain 512 requests each. Request and time limits still apply.
 If the curve supports a different knee during confirmation, discovery
 stops as inconclusive. A temporary peak can still affect the first estimate
 and a change between consecutive measurements can still affect the result.

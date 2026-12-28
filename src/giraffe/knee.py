@@ -179,6 +179,10 @@ async def execute(run, target, client):
                     if run.allowed(name):
                         metrics["stop_reason"] = problem
                     break
+                # A longer measurement above the knee can displace the final
+                # pair. Only strict growth there can renew capped confirmations.
+                if provisional is not None and level > provisional and 0 < previous < count:
+                    confirmed_at_limit.clear()
                 latest[level] = points[-1]
                 level, estimate, reason = next_measurement(latest, points, config.knee_cap)
                 if estimate is not None:

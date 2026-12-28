@@ -527,6 +527,66 @@ def test_interrupted_boundary_confirmation_keeps_partial_evidence(monkeypatch, b
     assert len(sent) == len(result.evidence_ids) == sum(p["sent"] for p in points)
 
 
+@pytest.mark.parametrize(("limits", "cause"), [
+    ({}, None),
+    ({"max_requests": 324}, states.STOP_REQUEST_BUDGET),
+    ({"max_duration_seconds": 21.25}, states.STOP_MAX_DURATION),
+    ({}, states.STOP_CANCELLED_BY_USER),
+    ({}, "drift"),
+])
+def test_larger_peak_measurement_displaces_a_capped_confirmation(monkeypatch, limits, cause):
+    # Reach the size limit early at two so the real search and scheduler
+    # can exercise the second confirmation with a small request budget.
+    from giraffe import knee, knee_search
+
+    monkeypatch.setattr(knee, "window_limit", lambda level: 8 if level == 2 else 512)
+    monkeypatch.setattr(knee_search, "window_limit", knee.window_limit)
+    stop = asyncio.Event()
+
+    class Queue(FakeClient):
+        closed = []
+        scenarios = []
+
+        async def execute(self, spec, **kwargs):
+            level, attempt = spec.workload["concurrency"], spec.workload["attempt"]
+            delay = .125 * max(1, level / 2)
+            # One order at two falls below 95% of the original peak at
+            # four. A larger measurement at four resolves the disagreement.
+            if level == 2 and attempt > 1 and spec.workload["window"] == 2:
+                delay *= 1.0625
+            if level == 8 or (level == 4 and attempt > 1):
+                delay *= 1.03125
+            if level == 2 and attempt == 3:
+                if cause == states.STOP_CANCELLED_BY_USER:
+                    stop.set()
+                if cause == "drift":
+                    delay *= 1.25
+            type(self).delay = delay
+            return await super().execute(spec, **kwargs)
+
+    monkeypatch.setattr(runner, "LLMClient", Queue)
+    report = run_virtual(monkeypatch, runner.run_suite(configured(**limits), stop_event=stop))
+    result = check(report, "knee")
+    points = result.metrics["points"]
+    assert [p["sent"] for p in points if p["concurrency"] == 4] == [40, 160]
+    first, displaced, renewed = [p for p in points if p["concurrency"] == 2]
+    assert first["superseded"] and displaced["superseded"]
+    assert len(report.requests) == len(result.evidence_ids) == sum(p["sent"] for p in points)
+    if cause is None:
+        assert result.status == "pass" and result.metrics["knee"] == 2
+        assert [p["concurrency"] for p in points[-3:]] == [4, 2, 1]
+        assert first["sent"] == displaced["sent"] == renewed["sent"] == 16
+        return
+    assert result.status == "inconclusive" and result.metrics["knee"] is None
+    if cause == "drift":
+        assert_reasons(result, "knee_not_established", sentence="differ by over 10%")
+    else:
+        assert result.metrics["stop_reason"] == cause
+        assert points[-1] is renewed and not renewed["complete"] and 0 < renewed["sent"] < 16
+        if cause == states.STOP_REQUEST_BUDGET:
+            assert len(report.requests) == limits["max_requests"]
+
+
 @pytest.mark.parametrize("minimum", [4, 512])
 def test_confirmation_cannot_replace_a_previously_supported_boundary(monkeypatch, minimum):
     # The initial rate at eight is 8.72, close enough to the later peak
