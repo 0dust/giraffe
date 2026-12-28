@@ -11,6 +11,7 @@ describe the current configuration contract (`config_version: 2`).
 | [Experiments and saved rechecks](experiments.md) | A/A and A/B Load comparisons, plus offline First answer and Answer correctness reassessment |
 | [States and lifecycles](states.md) | Every status, run state, stop reason and exit code, with where each appears |
 | [Workloads and measurements](workloads.md) | Load patterns, check settings, acceptance criteria and evidence limits |
+| [LMCache worker captures](lmcache-capture.md) | Record the tokens restored by a tensor-parallel group without counting each shard separately |
 | [Multi-turn conversation settings](workloads.md#sampled-conversation-traffic) | Fixed/dynamic pauses, sampled token lengths and turn counts, and a downloadable YAML example |
 | [Offline and container use](offline.md) | Dependency wheels, bundled encoding, Hugging Face caches and Docker commands |
 | [Resource limits](resources.md) | Disk and RAM limits, response retention and cleanup |
