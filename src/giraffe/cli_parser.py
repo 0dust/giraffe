@@ -15,12 +15,13 @@ import re
 import sys
 from copy import deepcopy
 from pathlib import Path
+from typing import get_args
 
 import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, DATASET_SCORERS, RunConfig, RunReport
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -300,10 +301,19 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
+        run.add_argument("--lmcache-events", type=local_state_file, metavar="JSONL",
+                         help="Check an existing LMCache MP event file before the run and read it after the run")
         run.add_argument("--max-starting-gpu-memory-mib", type=int, metavar="MIB",
                          help="Block before inference if any selected GPU exceeds this MiB limit or cannot be verified (first target)")
         run.add_argument("--gpu-devices", metavar="DEVICES",
                          help="Comma-separated GPU indices or GPU- UUIDs for --max-starting-gpu-memory-mib (first target)")
+        run.add_argument("--expected-placement", choices=["gpu", "partial", "cpu"],
+                         help="Where the runtime must report the model (first target): gpu = entire model on GPU; partial = any "
+                              "amount on GPU, full GPU also passes; cpu = CPU only. Needs --runtime-discovery ollama, or llamacpp "
+                              "with a router started with --models-memory-margin (llama.cpp normally keeps some weights on the "
+                              "host, so use partial there)")
+        run.add_argument("--runtime-discovery", choices=get_args(Deployment.model_fields["discovery"].annotation),
+                         help="Model server whose read-only information Giraffe records (first target; default: none)")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
         run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
@@ -548,7 +558,7 @@ def reject_removed_command(arguments: list[str]) -> None:
 TARGET_FLAGS = ("url", "model", "api_key_env")
 # Flags that change the first configured target.
 FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url",
-                      "max_starting_gpu_memory_mib", "gpu_devices")
+                      "max_starting_gpu_memory_mib", "gpu_devices", "expected_placement", "runtime_discovery")
 # RunConfig fields set by a flag of another name, and the flags that leave a field unset.
 FIELD_DESTINATIONS = {"concurrency": "simultaneous_limit"}
 UNSET_FLAGS = {"no_max_requests": "max_requests", "no_max_duration": "max_duration_seconds",
@@ -658,6 +668,13 @@ def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:
     for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
         if getattr(args, key) is not None:
             target[key] = getattr(args, key)
+    declared = {key: value for key, value in (("expected_placement", args.expected_placement),
+                                              ("discovery", args.runtime_discovery)) if value is not None}
+    if declared:
+        deployment = target.get("deployment", {})
+        if not isinstance(deployment, dict):
+            raise ValueError("deployment must be an object")
+        target["deployment"] = {**deployment, **declared}
     if args.max_starting_gpu_memory_mib is None and args.gpu_devices is None:
         return
     guard = target.get("starting_gpu_memory")

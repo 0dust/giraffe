@@ -87,6 +87,12 @@ follow-up uses `followup_failed` with the simulated user ID. Measurement-only
 runs use `missing_acceptance_limit`. Missing acceptance evidence uses
 `multi_user_evidence_incomplete`.
 
+Expected placement (`placement`, present only when a target sets
+`deployment.expected_placement`) uses `placement_mismatch` with `expected` and `observed`
+when the runtime reports another placement. It uses `placement_unverified` with `expected`
+and a `cause` when no verdict is possible: `not_observed`, `replicas_unresolved`,
+`identity_mismatch` or `split_not_conclusive`.
+
 Load reports the reason for the leading cause of its verdict first, then the
 remaining causes shown under Details. Reasons with identical codes and parameters
 appear once. A blocked condition can lead with `context_exceeded` and the known
@@ -772,6 +778,9 @@ The Prompt processing speed check records the state in
 **Exact repeat** describe planned traffic. **Cold** and **Cache hit** require
 supporting reuse counts. The condition's `excluded` counts explain gaps in
 measured rates.
+
+On vLLM, `metrics.prefill.lengths[].server_wide.state` uses the same two values
+for the server-wide rate, and `server_wide.reason` explains why it is unavailable.
 
 | Value | Meaning |
 | --- | --- |

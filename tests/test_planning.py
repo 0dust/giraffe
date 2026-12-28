@@ -280,7 +280,8 @@ def test_basic_presets_have_complete_counts_before_caps(checks, expected):
     ("arrivals", {}, 8),
     ("prefix", {}, 15),
     ("consistency", {"consistency": {"levels": [1, 2]}}, 66),
-    ("tools", {"forced_tool_diagnostic": True}, 4),
+    ("tools", {"forced_tool_diagnostic": True, "samples": 1}, 4),
+    ("tools", {"forced_tool_diagnostic": True, "samples": 3}, 8),
 ])
 def test_fixed_specialist_workloads_follow_their_own_runner_controls(check, updates, expected):
     result = plan(load_config(duration=4, rates=[2]) if check == "arrivals" else config(checks=[check], **updates))

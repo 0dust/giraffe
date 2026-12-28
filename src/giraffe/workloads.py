@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import random
 import uuid
+from collections import Counter
 from functools import partial
 
 from giraffe import clock, reason_codes as rc, states
 from giraffe.check_catalog import CHECK_CATALOG
+from giraffe.conditions import condition_for
 from giraffe.fixtures import final_answer, reasoning_budget
 from giraffe.logprob_workload import refill, sample_count
 from giraffe.models import INTERNAL_CHECK_NAMES as CHECK_NAMES, CORE_CHECKS, CheckResult, RequestSpec, ToolExpectation
@@ -18,7 +20,7 @@ from giraffe.question_templates import fragment, template
 from giraffe.response_evaluation import context_rejection as _context_rejection
 from giraffe.response_evaluation import serving_failure as _serving_failure
 from giraffe.session_sampling import session_prompt, session_value
-from giraffe.tool_checks import default_tool_fixture, resolved_tool_fixtures, resolved_tool_modes
+from giraffe.tool_checks import default_tool_fixture, got_no_answer, tool_cases, tool_schedule
 
 # One settings block can drive multiple selectable workloads.
 WORKLOAD_CHECKS: dict[str, set[str]] = {}
@@ -516,13 +518,10 @@ async def consistency(run, target, client, fixtures):
 TOOL = default_tool_fixture().tools[0]
 
 
-def tool_request(config, fixture, mode, *, forced=False):
-    """Build the tool request sent in one selected mode."""
-    custom = bool(config.tool_checks and config.tool_checks.fixtures)
+def tool_request(config, case):
+    """Build the single-response request of one tool case."""
+    fixture, mode, scenario, forced = case.fixture, case.mode, case.scenario, case.kind == "forced"
     selection = "forced diagnostic" if forced else "contract" if fixture.choice else "automatic"
-    prefix = f"tools_{fixture.fixture_id}" if custom else "tools"
-    choice_mode = "forced" if forced else fixture.choice.mode if fixture.choice else "auto"
-    scenario = f"{prefix}_{choice_mode}_{mode}"
     messages = [message.model_dump() for message in fixture.messages]
     request = RequestSpec(
         fixture_id=f"{scenario}.v1", scenario=scenario, check_ids=["tools"],
@@ -545,29 +544,44 @@ def tool_request(config, fixture, mode, *, forced=False):
 
 
 async def tools(run, target, client):
-    config = _check_config(run.config, "tools")
-    fixtures = resolved_tool_fixtures(config)
-    modes = resolved_tool_modes(config)
     from giraffe.tool_conversations import run_conversation
-    for fixture in config.tool_checks.conversations if config.tool_checks else []:
-        for mode in modes:
-            await run_conversation(run, target, client, fixture, mode)
-    for forced in [False, True] if config.forced_tool_diagnostic else [False]:
-        for fixture in fixtures:
-            if forced and fixture.choice:
+
+    config = _check_config(run.config, "tools")
+    cases = tool_cases(config)
+    planned = Counter()  # A conversation and a fixture can be named so that they share one condition.
+    for case in cases:
+        condition_id = condition_for(case.scenario)["id"]
+        planned[condition_id] += case.planned
+        run.plan_condition(target.name, case.scenario, planned=planned[condition_id],
+                           planned_kind="upper_bound" if case.kind == "conversation" else "exact")
+    answered, given_up = set(), set()
+    try:
+        for case in tool_schedule(config, given_up):
+            if not run.allowed(target.name):
+                run.unfinished[target.name].add("tools")
+                return
+            if case.kind == "conversation":
+                record = await run_conversation(run, target, client, case.fixture, case.mode)
+            else:
+                record = await run.request(target, client, tool_request(config, case))
+            if record is None:
                 continue
-            for mode in modes:
-                if not run.allowed(target.name):
-                    run.unfinished[target.name].add("tools")
-                    return
-                request = tool_request(config, fixture, mode, forced=forced)
-                scenario = request.scenario
-                run.start_condition(target.name, scenario, request.workload, planned=1)
-                reason = None
-                try:
-                    await run.request(target, client, request)
-                finally:
-                    run.finish_condition(target.name, scenario, request.workload, reason=reason)
+            if not got_no_answer(record):
+                answered.add(case.scenario)
+            elif case.attempts > 1 and case.scenario not in answered:
+                # Repeating a case the server never answered could end the run or mark the server
+                # unresponsive, which would cost the other checks and targets their results.
+                given_up.add(case.scenario)
+                run.finish_condition(target.name, case.scenario, reason="not repeated after a request error")
+    finally:
+        sessions = run.observations[target.name].get("tool_conversations", [])
+        for case in cases:
+            if case.scenario in given_up:
+                continue
+            short = case.kind == "conversation" and any(
+                (session["fixture_id"], session["mode"]) == (case.fixture.fixture_id, case.mode)
+                and len(session["request_ids"]) < case.requests for session in sessions)
+            run.finish_condition(target.name, case.scenario, reason="dependent turns skipped" if short else None)
 
 
 async def execute(run, target, client, fixtures, *, defer_attribution=False, defer_policy=False, defer_access=False):
