@@ -960,6 +960,112 @@ only a majority of the planned repeats missing reuse fails ("no prefix reuse
 observed"). At least `min_samples` reuses are required to pass. Timing improvement
 alone cannot pass.
 
+### Inspecting LMCache restores
+
+Two requests can both report 960 cached tokens. One may have used the engine's
+own prefix cache. The other may have loaded 960 tokens from LMCache. To see the
+difference, select a point on the cached-token chart under **Workload & tokens**.
+
+Enable `--enable-prompt-tokens-details` on vLLM so the API reports the cached
+count. Pass a local LMCache MP EventBus capture to the CLI.
+
+```sh
+giraffe run --config giraffe.yaml --lmcache-events ./events.jsonl --output runs/cache
+```
+
+Giraffe checks that it can open the file before sending requests. The file can
+start empty. Giraffe reads it after the run. If the file disappears or becomes
+unreadable, the report explains why the evidence is unavailable. Opening the
+saved report never reads the event file again.
+
+#### Creating the capture
+
+Giraffe expects JSON Lines from the MP server. To try this on a single worker,
+save the following as `capture.py` in a private directory. This example uses
+the [LMCache EventBus at f581e6f5](https://github.com/LMCache/LMCache/blob/f581e6f5/lmcache/v1/mp_observability/event_bus.py).
+It subscribes when the server starts its bus and writes only the fields needed
+to match requests. Keep the capture private because it contains session IDs.
+
+```python
+import json
+import sys
+
+from lmcache.cli.main import main
+from lmcache.v1.mp_observability.event import EventType
+from lmcache.v1.mp_observability.event_bus import EventBus
+
+fields = {"prompt_tokens", "engine_hit_tokens", "apc_covered_tokens",
+          "hit_tokens", "l1_hit_tokens", "l2_hit_tokens", "request_hit_tokens",
+          "unfull_chunk_boundary", "num_tokens", "engine_id"}
+start = EventBus.start
+
+def record(event):
+    row = dict(ts=event.timestamp, type=event.event_type.value, session=event.session_id,
+               meta={k: v for k, v in event.metadata.items() if k in fields})
+    output.write(json.dumps(row) + "\n")
+
+def start_capture(bus):
+    EventBus.start = start
+    for kind in (EventType.MP_LOOKUP_PREFETCH_END, EventType.MP_RETRIEVE_SUBMITTED,
+                 EventType.MP_RETRIEVE_END):
+        bus.subscribe(kind, record)
+    return start(bus)
+
+with open("events.jsonl", "x", encoding="utf-8", buffering=1) as output:
+    EventBus.start = start_capture
+    main(sys.argv[1:])
+```
+
+In your LMCache environment run `python capture.py server` with your usual
+server arguments and observability enabled. Use a fresh directory per capture.
+Start vLLM as usual, then run Giraffe from another terminal with the path to
+that same file. The wrapper changes only this Python process.
+
+| Example for a 1,000-token input | API cached | Engine hint | L1 / L2 full chunks (tokens) | Retrieved |
+| --- | ---: | ---: | ---: | ---: |
+| Warm engine cache | 960 | 960 | 0 / 0 | — |
+| Warm L1 with a 192-token tail | 960 | 0 | 768 / 0 | 960 |
+| Full chunks in L2 | 768 | 0 | 0 / 768 | 768 |
+| Block-aligned engine hint | 992 | 832 | 0 / 0 | — |
+
+A dash means no matching retrieval event. The transfer total already includes
+the full chunks. Do not add 768 to 960. L1 and L2 describe the configured cache
+tiers. A filesystem adapter can hit the OS page cache, so L2 alone cannot prove
+a physical disk read.
+
+When a transfer starts inside a prefix the engine already holds, Giraffe
+counts only the engine tokens before the transfer (`apc_covered_tokens`).
+For example, if the engine holds 320 tokens and LMCache retrieves 512 starting
+at token 256, the API sees 256 + 512 = 768 cached tokens. The two ranges
+overlap by 64 tokens. Without a transfer, all 320 engine tokens count.
+
+In the last example vLLM passed a block-aligned count to the connector.
+Giraffe shows the hint of 832 separately and leaves the remaining 160 tokens
+unattributed. Partial requests stay out of the fully matched totals. Conflicting
+counts or ambiguous IDs leave the source unavailable. None of these observations
+affects test verdicts.
+
+#### Event format
+
+Supply one JSON object per line with a Unix timestamp in seconds (`ts`),
+`type`, `session` and `meta`. For example, the warm L1 case above could produce:
+
+```jsonl
+{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":0,"l1_hit_tokens":768,"l2_hit_tokens":0,"hit_tokens":768,"unfull_chunk_boundary":960}}
+{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":960}}
+```
+
+The capture must come from the server under test. Its clock must agree with
+the client's. Giraffe matches a unique response ID inside the request window,
+allowing the [eight hex digits vLLM can append](https://github.com/vllm-project/vllm/blob/c410543d9/vllm/v1/engine/input_processor.py).
+A submitted retrieval without a completion is incomplete. Partial hints require
+both `apc_covered_tokens` and `request_hit_tokens` to agree with the engine hint
+and no full-chunk hits or retrieval.
+
+The report retains counts and status codes only. An unreadable or malformed
+capture, a line over 16 KiB or a file over 16 MiB makes this observation
+unavailable.
+
 ### Sampled conversation traffic
 
 Choose **Fixed** or **Dynamic** under **Pause between turns** to use one delay or
