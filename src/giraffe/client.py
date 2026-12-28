@@ -1167,7 +1167,8 @@ class LLMClient:
         # (output offset, read time, read ID, completion tokens, reasoning tokens).
         content_reads: list[tuple[int, float, int, int | None, int | None]] = []
         usage_consistent = True
-        reasoning_usage_seen = False
+        reasoning_seen = False
+        reasoning_details: list[str] = []
         fingerprint_conflict = False
         prefill_candidate = None
         observe_prefill = spec.identity is None and spec.scenario not in states.SETUP_PROBE_SCENARIOS
@@ -1337,7 +1338,7 @@ class LLMClient:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, first_omitted_offset
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
-            nonlocal reasoning_usage_seen
+            nonlocal reasoning_seen
             if reasoning_off is not None:
                 reasoning_off.observe(data, streaming=streaming)
             server_id = data.get("id")
@@ -1410,9 +1411,9 @@ class LLMClient:
                     if cached_tokens is not None:
                         record.cache_source = "usage.prompt_tokens_details.cached_tokens"
                 record.reasoning_tokens = reasoning_tokens
-                # Even a partial usage event can establish that reasoning occurred.
-                if reasoning_tokens:
-                    reasoning_usage_seen = True
+                # A partial count or a top-level count establishes presence, not a final breakdown.
+                if reasoning_tokens or _token_count(usage.get("reasoning_tokens")):
+                    reasoning_seen = True
                 if record.output_tokens is not None and reasoning_tokens is not None:
                     record.output_tokens = max(0, record.output_tokens - reasoning_tokens)
                 if completion_tokens is None:
@@ -1449,6 +1450,8 @@ class LLMClient:
             content = choice.get("delta" if streaming else "message")
             if not isinstance(content, dict):
                 raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "response is missing assistant content")
+            if reasoning_off is None and "reasoning_details" in content:
+                reasoning_details.extend(_readable_texts(content["reasoning_details"]))
             if conversation:
                 if content.get("role", "assistant") != "assistant":
                     raise _ProtocolError(rc.INVALID_ASSISTANT_MESSAGE, "conversation response must have assistant role")
@@ -1978,6 +1981,10 @@ class LLMClient:
             reasoning_output = _mask_reasoning_tags(record.output) if stripped else ""
             if reasoning_off is not None:
                 record.reasoning_off = reasoning_off.result(valid=record.valid)
+                if reasoning_off.tokens_reported or record.reasoning_off.evidence:
+                    reasoning_seen = True
+            elif reasoning_details and _mask_reasoning_tags("".join(reasoning_details)).strip():
+                reasoning_seen = True
             # Inline reasoning is known only once all fragments/tags have been
             # parsed. Reclassify bounded metadata without retaining extra text.
             answer_events = 0
@@ -2082,7 +2089,7 @@ class LLMClient:
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             record_client_reasons(record, reads_truncated=reads_truncated,
-                                  reasoning_usage_seen=reasoning_usage_seen,
+                                  reasoning_seen=reasoning_seen,
                                   reasoning_reads_truncated=reasoning_reads_truncated)
             observe("terminal")
             if spec.identity is not None:

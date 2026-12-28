@@ -67,7 +67,7 @@ def record_engine_reasons(record: RequestRecord) -> None:
 
 
 def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = False,
-                          reasoning_usage_seen: bool = False,
+                          reasoning_seen: bool = False,
                           reasoning_reads_truncated: bool = False) -> None:
     """Finish a client observation while read limits and parsed content are still known."""
     from . import states
@@ -75,7 +75,7 @@ def record_client_reasons(record: RequestRecord, *, reads_truncated: bool = Fals
     missing = record.missing_reasons
     outcome = _outcome_reason(record)
     # A partial reply can establish reasoning presence, never its absence.
-    reasoning = bool(reasoning_usage_seen or record.reasoning.strip() or record.reasoning_stripped or record.reasoning_tokens
+    reasoning = bool(reasoning_seen or record.reasoning.strip() or record.reasoning_stripped or record.reasoning_tokens
                      or record.first_reasoning_ms is not None or record.reasoning_read_timestamps_ms)
     if reasoning or not outcome:
         if record.first_reasoning_ms is None:
