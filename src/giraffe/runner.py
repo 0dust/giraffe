@@ -619,7 +619,8 @@ class _Run:
             return
         row["not_sent"] = max(0, row["planned"] - row["sent"]) if row["planned"] is not None else None
         reason = reason or row["reason"]
-        row["reason"] = reason or (self.condition_reason(target) if row["not_sent"] else None)
+        not_started = row["planned"] is not None and row["started"] < row["planned"]
+        row["reason"] = reason or (self.condition_reason(target) if not_started else None)
         row["status"] = "finished"
         if load_point_result is not None:
             row["load_point_result"] = dict(load_point_result)
