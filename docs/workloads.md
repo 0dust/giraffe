@@ -1030,6 +1030,104 @@ only a majority of the planned repeats missing reuse fails ("no prefix reuse
 observed"). At least `min_samples` reuses are required to pass. Timing improvement
 alone cannot pass.
 
+### Inspecting LMCache restores
+
+Two requests can both report 960 cached tokens. One may have used the engine's
+own prefix cache. The other may have loaded 960 tokens from LMCache. To see the
+difference, select a point on the cached-token chart under **Workload & tokens**.
+
+Enable `--enable-prompt-tokens-details` on vLLM so the API reports the cached
+count. Pass a local LMCache MP EventBus capture to the CLI.
+
+```sh
+giraffe run --config giraffe.yaml --lmcache-events ./events.jsonl --output runs/cache
+```
+
+Giraffe checks that it can open the file before sending requests. The file can
+start empty. Giraffe reads it after the run. If the file disappears or becomes
+unreadable, the report explains why the evidence is unavailable. Opening the
+saved report never reads the event file again.
+
+To create the file, follow [Capturing LMCache events](lmcache-capture.md).
+
+#### Reading the counts
+
+| Example for a 1,000-token input | API cached | Engine hit | Retrieved from LMCache | In both | From L1 / L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm engine cache | 960 | 960 | — | 0 | 0 / 0 |
+| Warm L1 with a 192-token tail | 960 | 0 | 960 | 0 | 960 / 0 |
+| Full chunks in L2 | 768 | 0 | 768 | 0 | 0 / 768 |
+| Engine holds part of a chunk | 768 | 320 | 512 | 64 | 512 / 0 |
+| Engine cached 512 tokens while the request waited | 768 | at least 512 | 256 | at least 0 | 256 / 0 |
+
+The cached tokens equal the engine hit plus the retrieved tokens minus the
+tokens in both. A dash means no matching retrieval.
+
+LMCache retrieves whole chunks, so a retrieval can repeat tokens the engine
+already held. In the fourth example the engine holds 320 tokens. LMCache
+retrieves 512 starting at token 256. The two ranges share 64 tokens, so the API
+sees 320 + 512 − 64 = 768 cached tokens.
+
+vLLM must compute at least one token. When the whole prompt is cached, it can
+recompute the last token and report one fewer than this sum. Giraffe accepts
+that difference only when the retrieval reaches the end of the prompt.
+
+L1 and L2 describe the configured cache tiers and add up to the retrieved
+tokens. A partial last chunk always comes from L1. A filesystem adapter can hit
+the OS page cache, so L2 alone cannot prove a physical disk read.
+
+LMCache can find tokens that vLLM never retrieves because the engine already
+holds them. Giraffe then shows only the engine hit.
+
+The engine hit is the count vLLM reported at the lookup. In a burst, vLLM can
+cache more of a shared prefix while a request waits. The retrieval then starts
+later, and Giraffe counts everything before it as an engine hit. In the last
+example the engine held nothing at the lookup, but the retrieval started at
+token 512.
+
+A retrieval starts at a whole chunk, so vLLM may have held a little more than
+that. The report therefore says "at least" for the engine hit and the tokens in
+both. The retrieved, L1 and L2 counts stay exact. vLLM's own split by source can
+still differ by less than one chunk per request.
+
+Newer LMCache versions include a partial last chunk in the L1 count. If both
+tiers had hits, a retrieval that starts later cannot then be split by tier.
+Giraffe leaves the source unavailable.
+
+Sometimes the API reports more cached tokens than the engine hit and there is no
+retrieval. For example, vLLM can pass a hint of 832 for a request with 992
+cached tokens. Giraffe shows the 832 separately and leaves the source of the
+other 160 unknown, even if the lookup found tokens in LMCache. This requires
+both `apc_covered_tokens` and `request_hit_tokens` in the lookup event. These
+partial requests stay out of the table totals.
+
+Conflicting counts or ambiguous IDs leave the source unavailable. None of these
+observations affects test verdicts.
+
+#### Event format
+
+Supply one JSON object per line with a Unix timestamp in seconds (`ts`),
+`type`, `session` and `meta`. For example, the fourth row above could come from:
+
+```jsonl
+{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":320,"apc_covered_tokens":256,"hit_tokens":512,"l1_hit_tokens":512,"l2_hit_tokens":0,"request_hit_tokens":768,"unfull_chunk_boundary":0}}
+{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":512}}
+```
+
+The capture must come from the server under test. Its clock must agree with
+the client's. Giraffe matches a unique response ID inside the request window,
+allowing the [eight hex digits vLLM can append](https://github.com/vllm-project/vllm/blob/c410543d9/vllm/v1/engine/input_processor.py).
+A submitted retrieval without a completion is incomplete.
+
+The file can cover many runs and has no size limit. Giraffe reads what was
+there when it opened the file. It skips lines that are not valid JSON objects
+or are over 16 KiB, and the report says how many. A last line that is still
+being written is not counted. If the file has unreadable lines and no LMCache
+events, the evidence is unavailable.
+
+`lmcache.mp.eager_prefetch` sends no engine hit with its lookup and is not
+supported. The report retains counts and status codes only.
+
 ### Sampled conversation traffic
 
 Choose **Fixed** or **Dynamic** under **Pause between turns** to use one delay or
@@ -1520,6 +1618,9 @@ GPU sample and the final `end` scrape, bounded by the run deadline; a shorter wi
 is inconclusive. No extra GPU `after` scrape is added: start, periodic and end
 scrapes all share `metrics_max_samples`, with a slot reserved for `end`. Constant pre-existing XID values are historical warnings;
 a new nonzero XID during observation fails.
+
+Giraffe does not collect GPU power or energy. The [GPU power investigation](gpu-power.md)
+compares available sources and explains when their readings could describe a run.
 
 Clock events are optional. To check them, uncomment `DCGM_EXP_CLOCK_EVENTS_COUNT` in
 the exporter's counters CSV. Each value counts DCGM samples with that `clock_event`

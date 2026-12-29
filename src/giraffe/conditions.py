@@ -477,6 +477,9 @@ def condition_aggregate(summary: Mapping[str, Any], *, verdict: str | None = Non
     statuses = dict(statuses if statuses is not None else summary.get("request_statuses") or {})
     failed = summary.get("failed", statuses.get("failed", 0) + statuses.get("timed_out", 0)) or 0
     not_started = max(0, planned - started) if planned is not None else None
+    # A merged plan can cover more requests than the observed segment.
+    if planned is not None and summary.get("sent") is not None:
+        summary = {**summary, "not_sent": max(0, planned - summary["sent"])}
     reason = summary.get("reason")
     terminal = summary.get("status") not in states.CONDITION_UNFINISHED
     explicit = verdict or summary.get("condition_verdict") or (summary.get("load_point_result") or {}).get("status")

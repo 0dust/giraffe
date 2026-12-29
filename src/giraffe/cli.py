@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .live_progress import LiveProgress
+    from .summary_model import TaskResult
 
 from . import reason_codes as rc, states
 
@@ -103,10 +104,25 @@ def _report_published(directory: Path | None, report: RunReport) -> bool:
         return False
 
 
-def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> RunReport:
+def _report_for_render(path: Path, deferred: list[OSError] | None = None, *,
+                       task_results: tuple[TaskResult, ...] = ()) -> RunReport:
     """Load (or recover) a run's report for rendering. A failed .web.json update is
     appended to ``deferred`` rather than raised, so the caller still renders and prints
     every output it wrote before exiting 4 with that one error. Without a list it raises."""
+    def check_targets(report: RunReport) -> None:
+        if task_results:
+            from .summary_model import target_names
+
+            targets = target_names(report)
+            for index, task in enumerate(task_results, 1):
+                if targets.count(task.target) != 1:
+                    raise ValueError(f"--task-result #{index} TARGET must match exactly one target in the report.")
+
+    def loaded(report: RunReport) -> RunReport:
+        check_targets(report)
+        _defer(deferred, _reconcile, path)
+        return report
+
     try:
         report = load_report(path)
     except ValueError as error:
@@ -129,8 +145,7 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 except FileNotFoundError:
                     pass
                 else:
-                    _defer(deferred, _reconcile, path)
-                    return report
+                    return loaded(report)
                 try:
                     _reconcile(path)  # e.g. a summary.json run left running (R-e)
                 except OSError:
@@ -164,22 +179,20 @@ def _report_for_render(path: Path, deferred: list[OSError] | None = None) -> Run
                 report = load_report(path)  # e.g. the web sweep recovered it meanwhile
             except FileNotFoundError:
                 raise error from None
-            _defer(deferred, _reconcile, path)
-            return report
+            return loaded(report)
+        # Publishing changes cleanup eligibility and consumes the automatic HTML render.
+        check_targets(recovered)
         # The single recovery publisher (C1): under the run's lock it backs off when a
         # valid report.json was published (by the web sweep) after the journal read.
         with run_folder_lock(path):
             if not publish_recovered_report(path, recovered, preserve_evidence=True, writer=write_report):
-                report = load_report(path)
-                _defer(deferred, _reconcile, path)
-                return report
+                return loaded(load_report(path))
             _defer(deferred, _reconcile, path, alive=False, published=True)
         print(f"Recovered {len(recovered.requests)} recorded requests from an interrupted run; "
               "results are incomplete.", file=sys.stderr)
         recovered._recovered_now = True
         return recovered
-    _defer(deferred, _reconcile, path)
-    return report
+    return loaded(report)
 
 
 def _corrupt_report_with_journal(path: Path) -> bool:
@@ -877,10 +890,13 @@ def _main(argv: list[str] | None = None) -> int:
                     print("\nGiraffe UI stopped.")
             return 0
         if args.command == "report":
+            from .summary_model import user_task_results
+
             if args.output and not args.html:
                 raise ValueError("--output requires --html")
             deferred: list[OSError] = []
-            report = _report_for_render(args.run_dir, deferred)
+            tasks = user_task_results(args.task_result or [])
+            report = _report_for_render(args.run_dir, deferred, task_results=tasks)
             directory = args.run_dir if args.run_dir.is_dir() else args.run_dir.parent
             html_path = None
             from giraffe.report_html import (INTERRUPTED, companion_html, default_html_path, output_collision,
@@ -894,6 +910,9 @@ def _main(argv: list[str] | None = None) -> int:
             # A run recovered just now gets its page once, like every finished run; a page that is not
             # written (its report.html not safe to replace, say) leaves the run a warning, as after a run.
             recovered_page = not args.html and getattr(report, "_recovered_now", False)
+            if tasks and (args.html or recovered_page or args.junit):
+                _warn("HTML (--html) and JUnit (--junit) omit user-supplied task results. "
+                      "Use --summary-md PATH to save them with endpoint checks.")
             if args.html or recovered_page:
                 result = _write_report_html(
                     directory, max_run_storage=_saved_run_storage_limit(report),
@@ -917,8 +936,8 @@ def _main(argv: list[str] | None = None) -> int:
             json_path = directory / "report.json" if args.run_dir.is_dir() else args.run_dir
             if html_path is None and args.run_dir.is_dir():
                 html_path = companion_html(json_path)
-            _ci_outputs(report, args, json_path, html_path, directory)
-            _print_result(report, json_path, html_path, {}, directory=directory, verbose=args.verbose)
+            _ci_outputs(report, args, json_path, html_path, directory, task_results=tasks)
+            _print_result(report, json_path, html_path, {}, directory=directory, verbose=args.verbose, task_results=tasks)
             if deferred:
                 raise deferred[0]  # exit 4 after every output above was written
             return 0
@@ -1057,6 +1076,9 @@ def _main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"Saved baseline {report.run_id} ({report.overall}): {args.destination.resolve()}")
             return 0
+        if getattr(args, "lmcache_events", None):
+            from .lmcache_evidence import check_capture_path
+            check_capture_path(args.lmcache_events)
         reference = None
         if args.command == "try-example":
             from giraffe.dataset_import import try_example_config
@@ -1088,6 +1110,8 @@ def _main(argv: list[str] | None = None) -> int:
                              "without --runs-dir, --output must be inside the default runs directory")
         if directory.exists() and any(directory.iterdir()):
             raise ValueError(f"Output directory is not empty: {directory}; choose a new directory")
+        if getattr(args, "lmcache_events", None):
+            opened["--lmcache-events"] = args.lmcache_events
         from giraffe.report_html import output_collision
         # Nothing this run writes may be a file it read: checked before any output is written.
         if collision := output_collision({"report JSON": directory / "report.json",
@@ -1258,6 +1282,9 @@ def _main(argv: list[str] | None = None) -> int:
                         _stop_cause_observer.reset(observer_token)
                     from giraffe.invocation import cli_invocation
                     report.manifest["invocation"] = cli_invocation(arguments)
+                    if getattr(args, "lmcache_events", None) and cancelled is None:
+                        from .lmcache_evidence import attach_lmcache_events
+                        attach_lmcache_events(report, args.lmcache_events)
                     if guard is not None:
                         report.manifest["open_files"] = guard
                     if baseline:
@@ -1479,24 +1506,26 @@ def _blocked_before_start(config: RunConfig, args: argparse.Namespace, directory
 
 
 def _ci_outputs(report: RunReport, args: argparse.Namespace, json_path: Path | None, html_path: Path | None,
-                directory: Path | None) -> None:
+                directory: Path | None, *, task_results: tuple[TaskResult, ...] = ()) -> None:
     from giraffe.ci_output import write_junit, write_summary_md
     if getattr(args, "junit", None):
         write_junit(report, args.junit)
     if getattr(args, "summary_md", None):
-        write_summary_md(report, args.summary_md, json_path, html_path=html_path, directory=directory)
+        write_summary_md(report, args.summary_md, json_path, html_path=html_path, directory=directory,
+                         task_results=task_results)
 
 
 def _print_result(report: RunReport, json_path: Path, html_path: Path | None, resources: dict, *,
                   directory: Path | None = None, verbose: bool = False, quiet: bool = False,
-                  after_progress: bool = False) -> None:
+                  after_progress: bool = False, task_results: tuple[TaskResult, ...] = ()) -> None:
     """``after_progress``: the run printed its header and progress on stderr. The blank line that separates them
     from the summary goes there too, so stdout still starts with the verdict line."""
     from .terminal_summary import print_run_summary
 
     if after_progress and not quiet:
         _console().write([""])
-    print_run_summary(report, json_path, html_path, directory=directory, verbose=verbose, quiet=quiet)
+    print_run_summary(report, json_path, html_path, directory=directory, verbose=verbose, quiet=quiet,
+                      task_results=task_results)
     if verbose and not quiet:
         _print_memory(resources)
 

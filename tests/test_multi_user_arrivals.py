@@ -54,6 +54,10 @@ def test_preparation_failures_are_unissued_and_do_not_stop_peer_arrivals(monkeyp
         assert window["users"][0]["stop_reason"] == "request could not be prepared"
         assert all(offer["outcome"] == "unissued" for offer in window["offers"]
                    if offer["user_id"] == "user-01")
+        assert [user["dispatched_count"] for user in window["users"]] == [0, 2]
+        assert sum(offer["dispatched"] for offer in window["offers"]) == 2
+        assert not next(offer for offer in window["offers"] if offer["request_id"] == failed.id)["dispatched"]
+        assert window["dispatched_requests_per_second"] == pytest.approx(2 / window["duration_seconds"])
         check = result(state, target)
         assert check.status == "inconclusive"
         assert check.metrics["multi_user"]["worst_user"]["user_id"] == "user-01"
