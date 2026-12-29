@@ -167,8 +167,8 @@ not participate. `comparable` can coexist with an `inconclusive` comparison
 `side: "baseline"`; setting and field names use `key`.
 Unrecorded reasons retain the `comparison_unavailable` fallback and log a warning
 in production; strict test mode raises, so new reason paths must declare a code.
-`giraffe describe` exposes `baseline_comparability`, `baseline_reason_codes`, and
-`load_acceptance_changes` in its `states` block.
+`giraffe describe` exposes `baseline_comparability`, `baseline_reason_codes`,
+`load_acceptance_changes` and `load_level_comparisons` in its `states` block.
 
 | Code | Verdict | Meaning |
 | --- | --- | --- |
@@ -233,6 +233,25 @@ These preserve the existing acceptance comparison independently of comparability
 | `accepted_baseline_not_established` | Accepted now; baseline acceptance was not established. |
 | `not_established_in_current` | Preservation is unverified in the current run. |
 | `not_established_in_baseline` | Baseline acceptance was not established. |
+
+`baseline.targets[].load_test.points[].comparison` says whether the comparison
+verdict covers the level. When the two runs' requests do not match, `unmatched`
+gives the reason. An unmatched level that the baseline sent requests at makes the
+comparison inconclusive unless a regression was found. `comparability`
+reflects only `work_changed` levels, so read `comparison` for a level that one run
+did not send or whose request mix shifted.
+
+| Value | Meaning |
+| --- | --- |
+| `compared` | Requests match, and acceptance or at least one metric was compared. |
+| `partial` | Requests do not match, but at least one metric was still compared. |
+| `acceptance_only` | Only one run sent requests, but whether each run accepted the level was still compared. |
+| `excluded` | Requests do not match, and nothing was compared. |
+| `insufficient` | Requests match, but there is too little evidence to conclude. |
+
+`comparison_summary.load_levels` holds the same coverage as sentences. The CLI,
+run page, HTML export and JUnit show them unchanged. `giraffe compare --output-format
+json` returns them as `comparison.load_levels`.
 
 ## Gateway policy qualification
 
