@@ -151,7 +151,8 @@ def test_from_errors_and_partial_runs(tmp_path, capsys):
 def from_values(tmp_path):
     """A saved run folder for --from: defaults, plus limits a no-limit flag can clear."""
     directory = tmp_path / "saved"
-    target = TARGET | {"starting_gpu_memory": {"max_mib": 1024, "devices": ["0"]}}
+    target = TARGET | {"starting_gpu_memory": {"max_mib": 1024, "devices": ["0"]},
+                       "deployment": {"discovery": "ollama"}}
     report = saved({"targets": [target], "checks": ["access"], "concurrency": 8, "max_requests": 50,
                     "max_duration_seconds": 60})
     directory.mkdir()

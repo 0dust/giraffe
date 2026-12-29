@@ -490,6 +490,7 @@ def test_standalone_tool_observations_do_not_predict_conversation_histories():
 
     values = yaml.safe_load((Path(__file__).parents[1] / "examples/tool-result-conversation.yaml").read_text())
     values["tool_checks"]["fixtures"] = [default_tool_fixture().model_dump(mode="json")]
+    values["samples"] = 1
     configured = RunConfig.model_validate(values)
     measured = {"local": [{"family": "tools", "concurrency": 1, "stream": mode == "stream",
         "output_cap": configured.max_output_tokens,

@@ -21,7 +21,7 @@ from .reporting import _CACHE_SPLIT_METRICS, PREFILL_RATE_EXCLUSION_LABELS, comp
 from .traffic import load_rate_text
 
 if TYPE_CHECKING:  # annotations only
-    from .summary_model import ExtraSection, PerformanceBlock, RunSummary
+    from .summary_model import ExtraSection, PerformanceBlock, RunSummary, TaskResult
 
 SectionLine = tuple[int, str]
 LoadLine = tuple[int, str, Sequence[str]]  # depth, text and the parts of it that must not break when wrapped
@@ -358,6 +358,16 @@ def check_status_label(status: str) -> str:
     return CHECK_STATUS_LABELS.get(status) or status.replace("_", " ").capitalize()
 
 
+TASK_RESULTS_TITLE = "User-supplied task results"
+TASK_RESULTS_NOTE = ("These results do not affect the endpoint verdict or change report.json. "
+                     "Repeat --task-result on later reports.")
+
+
+def task_result_label(result: TaskResult) -> str:
+    label = check_status_label(result.status)
+    return f"{label} (verifier {result.cause})" if result.cause else label
+
+
 def unselected_hint(summary: RunSummary) -> Hint:
     """The rerun hint; its ``--checks`` command, placeholder included, is one unit like every action command."""
     command = "--checks " + ",".join([*summary.selected_ids, "<check id>"])
@@ -480,6 +490,18 @@ def _gateway_access(policy: dict, target: str) -> tuple[str, list[SectionLine]]:
                  f" · {case['status']} · HTTP {case['http_status'] or 'not observed'} · {case['reason']}")
              for case in policy.get("cases", [])]
     return titled("Gateway access policy", target), [*lines, (0, policy["qualification"])]
+
+
+def _tool_attempts(rows: list[dict], target: str) -> tuple[str, list[SectionLine]]:
+    lines = []
+    for row in rows:
+        parts = [f"{row['passed']} of {row['planned']} passed", f"{row['wrong']} wrong" if row["wrong"] else "",
+                 f"{row['errored']} request error{'' if row['errored'] == 1 else 's'}" if row["errored"] else "",
+                 f"{row['unverified']} not verified" if row["unverified"] else "",
+                 f"{row['unfinished']} not finished" if row["unfinished"] else "",
+                 "not repeated after a request error" if row["not_repeated"] else ""]
+        lines.append((0, f"{row['name']}: {titled(*parts)}"))
+    return titled("Tool-call attempts", target), lines
 
 
 def _rate(value: float) -> str:
@@ -709,4 +731,5 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
 _SECTIONS: dict[str, Callable[[Any, str], tuple[str, list[SectionLine]]]] = {
     "response_warnings": _response_warnings,
     "gateway_policy": _gateway_policy, "gateway_attribution": _gateway_attribution,
-    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill}
+    "gateway_access": _gateway_access, "multi_user": _multi_user, "prefill": _prefill,
+    "tool_attempts": _tool_attempts}

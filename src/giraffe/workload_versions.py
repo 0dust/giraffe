@@ -11,7 +11,7 @@ WORKLOAD_VERSIONS: dict[str, int] = {
     "prefix": 1,
     "prefill": 2,
     "consistency": 1,
-    "tools": 1,
+    "tools": 2,
     "cancellation": 1,
     "fixed_sessions": 1,
     "session_plan": 1,
@@ -21,5 +21,5 @@ WORKLOAD_VERSIONS: dict[str, int] = {
     "scale_down": 1,
     "load_test": 1,
     "logprob": 1,
-    "tool_conversations": 1,
+    "tool_conversations": 2,
 }

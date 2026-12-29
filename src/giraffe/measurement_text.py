@@ -182,8 +182,11 @@ def _side_lines(label: str, side: dict) -> Iterator[str]:
         ("first_answer_p95_ms", "first answer p95 (ms)"), ("completion_p95_ms", "completion p95 (ms)"),
         ("clock", "clock"),
     ))
+    coverage, valid = observation["coverage"], observation["counts"]["valid"]
+    yield (f"    Known timing samples among valid responses: first answer {coverage['first_answer_known']}/{valid}, "
+           f"completion {coverage['completion_known']}/{valid}.")
     for heading, distribution, total in (
-        (_generation_heading(observation), observation["generation"], observation["counts"]["valid"]),
+        (_generation_heading(observation), observation["generation"], valid),
         ("Answer length (tokens)", observation["lengths"]["output_tokens"], observation["counts"]["completed"]),
     ):
         yield f"    {heading}: {distribution['count']}/{total} samples, " + _fields(distribution, (
@@ -266,7 +269,8 @@ def experiment_lines(result: dict) -> list[str]:
     lines = [
         f"Load point {result['point_id']} for {result['target']}",
         f"Pairs: {summary['attempted']} attempted, {summary['matched']} matched, {summary['invalid']} invalid",
-        "Observed differences at this load point. Positive performance differences favor B.",
+        "Positive performance differences favor B.",
+        result["interpretation"],
     ]
     for order, counts in summary["orders"].items():
         lines.append(f"  {order}: {counts['matched']}/{counts['attempted']} matched")

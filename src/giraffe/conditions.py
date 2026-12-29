@@ -304,7 +304,7 @@ def planned_conditions(config: Any, *,
     from .planning import count_plan
     from .prefill import CACHE_HIT, COLD, scenario as prefill_scenario
     from .session_metrics import workload_plan
-    from .tool_checks import resolved_tool_fixtures, resolved_tool_modes
+    from .tool_checks import tool_cases
 
     selected = set(config.checks)
     response = _response if _response is not None else {batch.scenario: batch for batch in response_batches(config)}
@@ -410,18 +410,8 @@ def planned_conditions(config: Any, *,
                          if settings.logprobs else settings.prompts_per_shape * sample_count(settings.repetitions, level))
                 add(f"consistency_c{level}_{shape}", count, "exact")
     if "tools" in selected:
-        custom = bool(config.tool_checks and config.tool_checks.fixtures)
-        for fixture in config.tool_checks.conversations if config.tool_checks else []:
-            for mode in resolved_tool_modes(config):
-                add(f"tools_{fixture.fixture_id}_{mode}_turn0", len(fixture.steps) + 1, "upper_bound")
-        for forced in ([False, True] if config.forced_tool_diagnostic else [False]):
-            for fixture in resolved_tool_fixtures(config):
-                if forced and fixture.choice:
-                    continue
-                choice = "forced" if forced else fixture.choice.mode if fixture.choice else "auto"
-                prefix = f"tools_{fixture.fixture_id}" if custom else "tools"
-                for mode in resolved_tool_modes(config):
-                    add(f"{prefix}_{choice}_{mode}", 1, "exact")
+        for case in tool_cases(config):
+            add(case.scenario, case.planned, "upper_bound" if case.kind == "conversation" else "exact")
     rows = []
     for target in config.targets:
         rows.extend(condition_aggregate({"target": target.name, **summary}) for summary in scenarios.values()
@@ -489,6 +479,9 @@ def condition_aggregate(summary: Mapping[str, Any], *, verdict: str | None = Non
     statuses = dict(statuses if statuses is not None else summary.get("request_statuses") or {})
     failed = summary.get("failed", statuses.get("failed", 0) + statuses.get("timed_out", 0)) or 0
     not_started = max(0, planned - started) if planned is not None else None
+    # A merged plan can cover more requests than the observed segment.
+    if planned is not None and summary.get("sent") is not None:
+        summary = {**summary, "not_sent": max(0, planned - summary["sent"])}
     reason = summary.get("reason")
     terminal = summary.get("status") not in states.CONDITION_UNFINISHED
     explicit = verdict or summary.get("condition_verdict") or (summary.get("load_point_result") or {}).get("status")
@@ -549,6 +542,9 @@ def _condition_verdicts(checks: list[dict]) -> dict[tuple[str, str], str]:
             add(target, f"consistency_c{row['level']}_{row['shape']}", row.get("status"))
         for row in metrics.get("conversations", []):
             add(target, f"tools_{row.get('fixture_id')}_{row.get('mode')}", row.get("status"))
+        for row in metrics.get("attempts", []):  # Adds attempts that never became a session.
+            if row["kind"] == "conversation":
+                add(target, row["condition_id"], row["status"])
         for scenario in (metrics.get("scenarios") or {}).values():
             visit(scenario, target)
 

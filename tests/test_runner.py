@@ -932,12 +932,11 @@ def test_resolved_default_tool_fixture_changes_only_selected_identity(monkeypatc
 
 def test_resolved_tool_modes_are_part_of_workload_identity(monkeypatch):
     async def scenario():
-        from giraffe import tool_checks, workloads
+        from giraffe import tool_checks
 
         settings = config(checks=["tools"])
         baseline = await runner.run_suite(settings)
         monkeypatch.setattr(tool_checks, "resolved_tool_modes", lambda config: ["complete"])
-        monkeypatch.setattr(workloads, "resolved_tool_modes", tool_checks.resolved_tool_modes)
         current = await runner.run_suite(settings)
         assert (baseline.manifest["fixture_pack"]["workload_fixture_sha256"]
                 != current.manifest["fixture_pack"]["workload_fixture_sha256"])
