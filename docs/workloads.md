@@ -1471,6 +1471,28 @@ The counts cover the whole server and may include other traffic. Selecting a
 different request group does not change them. An external transfer alone
 cannot distinguish RAM from disk. These observations do not affect verdicts.
 
+**Cached prompt tokens by source** shows which cache tier supplied the reused
+tokens. It needs vLLM 0.32 or later, which publishes
+`vllm:prompt_tokens_cached_by_source_total`:
+
+| Source | Meaning |
+| --- | --- |
+| `device` | Already in the server's own KV cache |
+| `host` | Restored from the RAM host pool. An earlier request may have brought the blocks into RAM from disk |
+| `disk` | Restored from the disk tier. The file read may come from the operating system's page cache, so this does not prove a physical disk read |
+| `p2p` | Transferred from another vLLM server |
+| `external_unspecified` | Reused from outside the device, but vLLM did not report the tier. Never counted as RAM or disk |
+
+These counts are also server-wide and follow the same interval rules. Giraffe
+does not assign a source to individual requests. vLLM counts these tokens when
+it admits a request and the prompt sources above when it returns the first
+output, so the two tables can differ while requests are in flight.
+
+A server restart also excludes the interval. Giraffe detects one when a counter
+falls, or when the creation times in `vllm:prompt_tokens_cached_by_source_created`
+change or appear in only one scrape. If vLLM does not expose creation times, a
+restart goes unnoticed when every counter has already reached its earlier value.
+
 For vLLM speculative decoding, **Server observations** in the live UI and exported
 HTML report draft count, proposed/accepted token counts, average proposed tokens
 per draft, and token acceptance rate (accepted / proposed). The same evidence is
