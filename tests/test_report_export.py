@@ -733,6 +733,66 @@ async def test_ui_started_run_writes_report_html_and_download_serves_it(tmp_path
 
 
 @pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
+@pytest.mark.parametrize("with_html", [True, False], ids=["existing-html", "json-only"])
+async def test_saved_compare_and_html_download_without_recovery_control_ids(tmp_path, with_html):
+    from giraffe.reporting import write_report
+    from tests.test_baseline_comparability import _recovery_report
+    from tests.test_web import browser
+
+    def recovery_users(report):
+        return report["checks"][0]["metrics"]["multi_user"]["windows"][-1]["recovery"]["users"]
+
+    for name in ("before", "after"):
+        run = _recovery_report()
+        run.run_id = name
+        write_report(run, tmp_path / name)
+    current = tmp_path / "after"
+    if with_html:
+        assert write_report_html(current).status == WRITTEN
+    path = current / "report.json"
+    original = json.loads(path.read_bytes())
+    users = recovery_users(original)
+    del users[0]["control_request_ids"]
+    path.write_text(json.dumps(original), encoding="utf-8")
+
+    async with browser(tmp_path) as client:
+        baseline = await client.post("/api/baselines", json={"run_id": "before", "name": "Before"})
+        assert baseline.status_code == 201, baseline.text
+        baseline_id = baseline.json()["id"]
+        compared = await client.post("/api/runs/after/compare", json={"baseline_id": baseline_id})
+        assert compared.status_code == 200, compared.text
+        assert compared.json()["warning"] is None
+        saved = json.loads(path.read_bytes())
+        assert recovery_users(saved) == users
+        comparison = saved["baseline"]
+        assert comparison["saved_baseline_id"] == baseline_id
+        assert comparison["status"] == "inconclusive" and comparison["comparability"] == "unknown"
+        reason, = comparison["targets"][0]["reason_details"]
+        assert (reason["code"], reason["side"]) == ("user_delivery_incomplete", "current")
+
+        page = current / "report.html"
+        assert page_payload(page.read_text(encoding="utf-8"))["detail"]["baseline_id"] == baseline_id
+        if not with_html:
+            # Compare writes a page in both cases. Exercise on-demand rendering as well as reuse.
+            page.unlink()
+        download = await client.get("/api/runs/after/report.html")
+        assert download.status_code == 200, download.text
+    detail = page_payload(download.text)["detail"]
+    assert detail["baseline_id"] == baseline_id
+    assert recovery_users(detail["report"]) == users
+    downloaded = tmp_path / "download.html"
+    downloaded.write_bytes(download.content)
+    mount(downloaded, r'''
+await fire('click',$('[data-check="local:multi_user"]'));
+const table=$$('[aria-label]').find(el=>el.getAttribute('aria-label')==='Per-user recovery');
+const users=payload.detail.report.checks[0].metrics.multi_user.windows.at(-1).recovery.users;
+const links=row=>row.querySelectorAll('[data-request]').map(button=>button.dataset.request);
+assert.deepEqual(table.querySelectorAll('tbody tr').map(links),
+  users.map(u=>[...(u.control_request_ids||[]),...u.sustained_request_ids,...u.lighter_request_ids]));
+''')
+
+
+@pytest.mark.realtime(reason="renders the export in a child process and mounts it in a Node subprocess")
 def test_cli_storage_limit_skips_html_with_one_warning(tmp_path, capsys):
     with FakeEndpoint() as endpoint:
         output = tmp_path / "limited"
