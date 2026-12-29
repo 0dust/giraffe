@@ -20,6 +20,11 @@ Engine configurations live in [`examples/`](../examples/). Edit their endpoint,
 model and limits for your deployment, then use `giraffe validate` and
 `giraffe preview` before running them. Validation and preview send no test traffic.
 
+## Investigations
+
+[GPU power during a benchmark](gpu-power.md) compares telemetry sources and
+explains when a reading could describe a run. Giraffe does not collect power yet.
+
 ## Live validation
 
 | Record | Scope |

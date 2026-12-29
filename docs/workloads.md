@@ -1549,6 +1549,9 @@ is inconclusive. No extra GPU `after` scrape is added: start, periodic and end
 scrapes all share `metrics_max_samples`, with a slot reserved for `end`. Constant pre-existing XID values are historical warnings;
 a new nonzero XID during observation fails.
 
+Giraffe does not collect GPU power or energy. The [GPU power investigation](gpu-power.md)
+compares available sources and explains when their readings could describe a run.
+
 Clock events are optional. To check them, uncomment `DCGM_EXP_CLOCK_EVENTS_COUNT` in
 the exporter's counters CSV. Each value counts DCGM samples with that `clock_event`
 in the trailing `window_size_in_ms` window (default 5 minutes), so it can include
