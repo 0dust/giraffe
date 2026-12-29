@@ -112,8 +112,8 @@ def test_the_chosen_question_is_the_first_inference_on_the_wire(monkeypatch):
     assert report.observations["request_counts"]["budget_exempt_by_reason"] == {"restart_readiness": 1}
     assert lines == [
         "Question: capital", "Model before the first attempt: unknown whether it was loaded.",
-        "First attempt: answered. First visible answer after 4s; complete after 4s.",
-        "Restart to ready: 4s, including the restart command, readiness polls and the attempts above."]
+        "First attempt: answered. First visible answer after 4 s; complete after 4 s.",
+        "Restart to ready: 4 s, including the restart command, readiness polls and the attempts above."]
 
 
 @pytest.mark.parametrize("checks", [["load"], ["access"], ["json"]])
@@ -151,7 +151,7 @@ def test_default_mode_keeps_one_built_in_attempt_and_no_new_report_text(monkeypa
 
 
 @pytest.mark.parametrize(("failure", "outcome"), [
-    (30, "timed out after 20s."), (503, "failed after 0 ms (Server rejected the request: HTTP 503)."),
+    (30, "timed out after 20 s."), (503, "failed after 0 ms (Server rejected the request: HTTP 503)."),
     (429, "failed after 0 ms (HTTP 429).")])
 def test_a_failed_first_attempt_stays_visible_and_the_next_is_a_retry(monkeypatch, failure, outcome):
     server = Server(monkeypatch, failure)
@@ -188,7 +188,7 @@ def test_a_cut_by_the_readiness_limit_reads_as_a_timeout(monkeypatch):
     server = Server(monkeypatch, 30)
     _, observed, lines = run(monkeypatch, configured(readiness_timeout_seconds=5))
     assert len(server.wire) == 1 and observed["restart"]["status"] == states.RESTART_BLOCKED
-    assert lines[2] == "First attempt: timed out after 5s, when readiness_timeout_seconds ran out."
+    assert lines[2] == "First attempt: timed out after 5 s, when readiness_timeout_seconds ran out."
 
 
 def test_a_reply_that_spends_its_cap_on_reasoning_proves_the_server_ready(monkeypatch):
@@ -268,7 +268,7 @@ def test_settings_of_a_check_that_is_not_selected_do_not_apply(monkeypatch):
     server = Server(monkeypatch, 3)
     _, observed, lines = run(monkeypatch, configured(checks=["access"], **settings))
     assert server.wire[0]["max_tokens"] == 128 and len(observed["readiness_requests"]) == 1
-    assert lines[2].startswith("First attempt: answered. First visible answer after 3s")
+    assert lines[2].startswith("First attempt: answered. First visible answer after 3 s")
 
 
 @pytest.mark.parametrize(("status", "retried"), [

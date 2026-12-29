@@ -18,6 +18,22 @@ def number(value: float | int | None, digits: int = 0) -> str:
     return text.rstrip("0").rstrip(".") if digits else text
 
 
+def plain_number(value: float | int | None) -> str:
+    """Three significant digits, whole and grouped from 100 up, never an exponent."""
+    if value is None:
+        return "—"
+    return f"{value:,.0f}" if abs(value) >= 100 else f"{Decimal(f'{value:.3g}'):f}"
+
+
+def quantity(value: float | int | None, unit: str) -> str:
+    """A measured value with its unit; milliseconds that would round to 1,000 or more read in seconds."""
+    if value is None:
+        return "—"
+    if unit in {"ms", "ms/token"} and abs(value) >= 999.5:
+        value, unit = value / 1000, unit.removeprefix("m")
+    return f"{plain_number(value)} {unit}"
+
+
 def elapsed(seconds: float | None) -> str:
     """``5.5s`` below a minute, then ``3m 1s``."""
     if seconds is None:

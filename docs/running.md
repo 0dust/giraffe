@@ -415,6 +415,47 @@ giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+### Include results from your own task verifier
+
+If an agent wrote a patch, run your tests separately in an environment you
+trust. Then add the outcome to the saved run's terminal summary. Use
+`--summary-md` to keep a report with both endpoint checks and task results.
+
+```sh
+giraffe report runs/before \
+  --task-result local 'tests/test_patch.py::test_patch[t0]' pass \
+  --task-result local update-index timeout \
+  --summary-md results/combined.md
+```
+
+Repeat `--task-result TARGET TASK_ID OUTCOME` once per task and target.
+Use the exact target name from the run (`local` for `giraffe run --url`).
+Use a public task ID of 1–256 printable characters without leading or
+trailing spaces. Quote names that contain spaces or shell characters such
+as brackets. Avoid option-like names such as `-prod` for targets and tasks.
+Parameter values in pytest names can include private data. Use a short
+public label instead if needed. Keep secrets and logs out of command arguments.
+An error naming `--task-result #2` refers to the second occurrence of the flag.
+
+| Outcome | Result shown |
+| --- | --- |
+| `pass` | Passed |
+| `fail` | Failed |
+| `error` | Inconclusive (verifier error) |
+| `timeout` | Inconclusive (verifier timeout) |
+
+Use `fail` only when the verifier established a task failure. For example,
+if pytest collected no tests or its setup broke, use `error`. A nonzero
+[pytest exit code](https://docs.pytest.org/en/stable/reference/exit-codes.html)
+alone cannot establish that the patch failed.
+
+Giraffe runs no verifier or agent code and reads no task files. It trusts
+you to check the verifier and match its outcome to the right run, target
+and task. The combined Markdown file keeps the results. Giraffe leaves
+`report.json`, the endpoint verdict and the exit policy unchanged. HTML and
+JUnit omit task results. Supply the outcomes again on later invocations,
+including when replacing a combined Markdown file.
+
 ### Response warnings
 
 If the run summary shows response warnings, select **Show flagged requests**
@@ -563,6 +604,66 @@ For runs containing only access, serving, correctness, JSON, first-output and
 generation checks, changing grading limits does not invalidate measured baseline
 comparisons. Sampling requirements must still match. Other workloads retain their
 limit identity checks because limits can change executed traffic or capacity acceptance.
+
+### Run saved checks when the served model changes
+
+Run Giraffe as the last step of your local model switch. This works even when
+the API name stays the same. A timed `cron` or `launchd` job would send requests
+on unchanged deployments and could miss a revision between runs.
+
+Polling [`/v1/models`](https://developers.openai.com/api/reference/resources/models)
+can't reliably detect a swap. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+can keep the same API name across revisions with `--alias`.
+[vLLM](https://docs.vllm.ai/en/stable/configuration/engine_args/) and
+[SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments)
+can do the same with `--served-model-name`. Ollama exposes digests for
+[installed models](https://docs.ollama.com/api/tags) and
+[loaded models](https://docs.ollama.com/api/ps), but installing a model doesn't
+tell you when your endpoint starts serving it.
+
+In a private working directory, save your checks as `checks.yaml` (start from
+[an example](../examples/local.yaml)). Use a stable endpoint and model ID and
+omit deployment metadata specific to the old revision. Run once on the known
+good model and confirm it passes before using the result as your reference.
+
+```sh
+giraffe run --config checks.yaml --output ./reference
+```
+
+Save this script as `switch-checked.sh` in the same directory.
+
+```sh
+#!/bin/sh
+if [ -z "${1:-}" ] || ! "$@"; then
+  echo 'Missing or failed model switch. Giraffe did not run.' >&2
+  exit 5
+fi
+giraffe run --from ./reference --baseline ./reference
+```
+
+From that directory, wrap your usual switch command and its arguments. Replace
+`./switch-and-wait v2` with your own command that exits successfully only when
+the intended revision is serving. Keep credentials in the environment.
+
+```sh
+sh switch-checked.sh ./switch-and-wait v2
+```
+
+The script reserves exit code `5` for a missing or failed switch command.
+In that case Giraffe never runs. After a successful switch, the script runs
+the checks and returns [Giraffe's exit code](#results-and-stopping), even if
+nothing changed. The script misses changes made elsewhere. Wait for the checks
+to finish before switching again.
+
+`--from` reuses the saved configuration and `--baseline` compares against the
+original measurements. Each completed run writes a new report under `runs/`.
+A failure can come from an absolute limit or a regression. Check **Baseline
+comparison** in the report for the verdict and any reasons a comparison was
+inconclusive.
+
+If the API model ID changes, update `checks.yaml` and repeat the setup in a
+fresh directory. The saved configuration still requests the old ID, and
+Giraffe treats different model IDs as incompatible for comparison.
 
 ### Read a before/after comparison
 

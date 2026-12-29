@@ -6,7 +6,7 @@ HTML export. The lines rest only on saved records and on the restart observation
 from __future__ import annotations
 
 from . import reason_codes as rc, states
-from .display_format import elapsed, number
+from .display_format import quantity
 from .models import RequestRecord, RunReport
 from .request_outcome import request_outcome
 
@@ -54,14 +54,10 @@ def first_request_lines(report: RunReport) -> dict[str, list[str]]:
         if restart.get("readiness_ms") is not None:
             ready = restart.get("status") == states.RESTART_READY
             lines.append(f"{'Restart to ready' if ready else 'Restart to giving up'}: "
-                         f"{_duration(restart['readiness_ms'])}, including the restart command, readiness polls "
+                         f"{quantity(restart['readiness_ms'], 'ms')}, including the restart command, readiness polls "
                          "and the attempts above.")
         result[target] = lines
     return result
-
-
-def _duration(milliseconds: float) -> str:
-    return f"{number(milliseconds)} ms" if milliseconds < 1000 else elapsed(milliseconds / 1000)
 
 
 def _model_line(residency: dict | None) -> str:
@@ -74,20 +70,20 @@ def _model_line(residency: dict | None) -> str:
 
 
 def _attempt(record: RequestRecord) -> str:
-    seconds = _duration(record.elapsed_ms)
+    duration = quantity(record.elapsed_ms, "ms")
     outcome = request_outcome(record)
     if outcome == "ok":
-        result = f"answered. {_first_answer(record)}; complete after {seconds}."
+        result = f"answered. {_first_answer(record)}; complete after {duration}."
     elif outcome == "budget_exhausted":
-        result = f"no visible answer: reasoning used the whole output cap after {seconds}."
+        result = f"no visible answer: reasoning used the whole output cap after {duration}."
     elif record.termination_reason == "intentional_deadline":
-        result = f"timed out after {seconds}, when readiness_timeout_seconds ran out."
+        result = f"timed out after {duration}, when readiness_timeout_seconds ran out."
     elif outcome == "timeout":
-        result = f"timed out after {seconds}."
+        result = f"timed out after {duration}."
     elif outcome in {"cancelled", "intentional_stop"}:
-        result = f"stopped after {seconds} ({record.error or 'run stopped'})."
+        result = f"stopped after {duration} ({record.error or 'run stopped'})."
     else:
-        result = f"failed after {seconds} ({record.error or 'no usable answer'})."
+        result = f"failed after {duration} ({record.error or 'no usable answer'})."
     # A reply cut off while its body was read reports the cut, not the status that decided the retry.
     if _error_status(record) and f"HTTP {record.http_status}" not in result:
         result += f" The server had replied HTTP {record.http_status}."
@@ -99,7 +95,7 @@ def _attempt(record: RequestRecord) -> str:
 def _first_answer(record: RequestRecord) -> str:
     # first_output_ms also starts at a tool call, which is not a visible answer.
     if record.answer_read_timestamps_ms:
-        return f"First visible answer after {_duration(record.answer_read_timestamps_ms[0])}"
+        return f"First visible answer after {quantity(record.answer_read_timestamps_ms[0], 'ms')}"
     why = ("streaming is off" if not record.stream else "the reply was a tool call" if record.tool_call_reply
            else "no answer text was timed")
     return f"First visible answer not observed ({why})"

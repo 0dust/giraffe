@@ -3,6 +3,7 @@
 import math
 
 from .deployment import fixture_hash
+from .display_format import quantity
 from .fixtures import FIXTURE_VERSION
 from .load_test import admission_limit, point_shapes, test_points
 from .models import RunConfig
@@ -112,7 +113,7 @@ def guidance(config, observations):
             latencies = {entry["shape"]: entry["completion_p95_ms"] for entry in cohort}
             trial = point["rate"] / 2 if dropped else None
             correctness = f"{correct}/{scored} scored answers correct" if scored else "correctness unknown"
-            latency_text = ", ".join(f"{shape}: {value:g} ms" if value is not None else f"{shape}: unknown"
+            latency_text = ", ".join(f"{shape}: {quantity(value, 'ms')}" if value is not None else f"{shape}: unknown"
                                      for shape, value in latencies.items())
             message = (f"{target.name}, {point['workload']} at {point['rate']:g} requests/s: run {latest['run_id']} "
                 f"({latest['finished_at']}) sent {sent}/{scheduled}; {dropped} not sent "
