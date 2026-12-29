@@ -3,6 +3,7 @@ import asyncio
 
 import pytest
 
+from giraffe.check_verdicts import with_advice
 from giraffe import load_test as load
 from giraffe import reason_codes as rc
 from giraffe import states
@@ -588,10 +589,10 @@ def _classified(build):
     run, config, points, by_id = _clean_points()
     build(by_id)
     status = load.aggregate([point["status"] for point in points])
-    summary, _, detail, reasons = load._result_text(
+    finding, advice, detail, reasons = load._result_text(
         run, config.targets[0], points, status, config.load_test, point_reason_params={},
     )
-    return status, summary, detail, reasons
+    return status, with_advice(finding, advice), detail, reasons
 
 
 def _unchecked(by_id):

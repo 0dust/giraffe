@@ -9,6 +9,7 @@ from giraffe import clock, reason_codes as rc, runner
 from giraffe.backend_cancellation import exercise
 from giraffe.check_verdicts import _CAUSE_STEPS, mechanism_remedy
 from giraffe.models import CheckOptions, CheckResult, RunConfig, Target
+from tests.check_text import shown
 from tests.reasons import assert_reasons
 from tests.test_runner import FakeClient, check, config, stopped_evidence
 from tests.virtual_clock import run_virtual
@@ -64,7 +65,7 @@ def test_issue_repro_default_cancellation_without_trace_is_inconclusive_not_pass
                                      "server stopped: inconclusive; answer check: pass. ")
     assert_reasons(result, "backend_unverified", backend_cause="trace_not_configured",
                    sentence="server-side stop inconclusive (no vLLM trace_file is configured")
-    assert "To conclude, start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler" in result.summary
+    assert "Start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler" in result.advice
     # No trace: nothing extra is sent for server stop.
     assert not any(r.scenario.startswith("backend_cancel") for r in report.requests)
 
@@ -181,7 +182,7 @@ def test_model_copy_miss_does_not_mask_unconfirmed_server_stop(monkeypatch):
                    sentence="the serving engine is not declared")
 
 
-# The visible "To conclude" step for each reason server stop or client cancellation stayed inconclusive.
+# The advised step for each reason server stop or client cancellation stayed inconclusive.
 REMEDIES = {
     "server_no_stream": "enable streaming",
     "server_runtime_unsupported": "accept server stop as unconfirmed: this engine writes no per-request termination trace",
@@ -221,16 +222,16 @@ def _concluded(cause, runtime=None):
                          summary="Client cancelled: pass; follow-up: pass; output limits: pass; "
                                  "server stopped: inconclusive; answer check: pass. Measured.",
                          metrics={"mechanism_cause": cause, "cancellation_results": {"server_stopped": stopped}})
-    return runner._verdict_summary(result, settings, [], "", None)
+    return runner._verdict_summary(result, settings, [], "", None)[1]
 
 
 @pytest.mark.parametrize("cause", sorted(REMEDIES))
 def test_inconclusive_cancellation_names_the_step_for_its_reason(cause):
-    summary = _concluded(cause)
-    assert "To conclude, " + REMEDIES[cause] in summary
+    advice = _concluded(cause)
+    assert advice.lower().startswith(REMEDIES[cause].lower())
     rerun = cause not in {"server_runtime_unsupported", "server_capacity_only", "server_natural_completion_race",
                           "server_remote_target"}
-    assert summary.endswith(", then rerun.") == rerun
+    assert advice.endswith(", then rerun.") == rerun
 
 
 @pytest.mark.parametrize("cause", sorted(REMEDIES))
@@ -244,15 +245,15 @@ def test_only_buffering_evidence_gets_buffering_advice(cause):
     ("ollama", "check server_log is the log this Ollama server writes now"),
 ])
 def test_unmatched_trace_step_is_engine_specific(runtime, step):
-    summary = _concluded("server_no_matching_trace", runtime)
-    assert "To conclude, check" in summary and step in summary
+    advice = _concluded("server_no_matching_trace", runtime)
+    assert advice.startswith("Check") and step in "c" + advice[1:]
     # vLLM's scheduler hook is the only reader of GIRAFFE_TRACE_MODEL.
-    assert ("GIRAFFE_TRACE_MODEL" in summary) == (runtime == "vllm")
+    assert ("GIRAFFE_TRACE_MODEL" in advice) == (runtime == "vllm")
 
 
 @pytest.mark.parametrize("runtime", sorted(TRACE_SETUP))
 def test_missing_trace_step_names_the_engine_setup(runtime):
-    assert "To conclude, " + TRACE_SETUP[runtime] in _concluded("server_no_trace_configured", runtime)
+    assert _concluded("server_no_trace_configured", runtime)[1:].startswith(TRACE_SETUP[runtime][1:])
 
 
 def test_every_server_stop_reason_has_a_step():
@@ -362,8 +363,8 @@ def test_reasoning_model_without_a_trace_gets_the_trace_step_not_budget_advice(m
     assert result.metrics["reasoning_budget_exhausted"]
     assert result.metrics["cancellation_results"]["output_limits"]["status"] == "pass"
     assert result.metrics["mechanism_cause"] == "server_no_trace_configured"
-    assert "To conclude, start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler" in result.summary
-    assert "tokens" not in result.summary.split("To conclude, ", 1)[1]
+    assert "Start vLLM with --scheduler-cls giraffe.vllm_cancellation_hooks.CancellationScheduler" in result.advice
+    assert "tokens" not in result.advice
     assert_reasons(result, "backend_unverified", backend_cause="trace_not_configured",
                    sentence="server-side stop inconclusive (no vLLM trace_file is configured")
 
@@ -749,13 +750,13 @@ def test_ollama_reference_and_server_stop_survive_saved_run(
             setting = ("test_options.cancellation.max_output_tokens" if override
                        else "max_output_tokens (--max-output-tokens, or in the web UI: Launch step > "
                             "Edit advanced configuration > Advanced editor)")
-            assert f"To conclude, raise {setting} above {reference_cap} " in result.summary
-            assert "follow-up output budget" not in result.summary
-            assert "inspect runtime evidence" not in result.summary
+            assert f"Raise {setting} above {reference_cap} " in result.advice
+            assert "follow-up output budget" not in shown(result)
+            assert "inspect runtime evidence" not in shown(result).lower()
             assert not re.search(r"\b0 tokens\b", result.summary)
         elif reference == "failed":
             assert_reasons(result, "followup_failed", sentence="uncancelled Ollama reference failed")
-            assert "inspect the failed uncancelled Ollama reference request" in result.summary
+            assert "Inspect the failed uncancelled Ollama reference request" in result.advice
         elif reference == "exhausted_with_cap_violation":
             assert_reasons(result, "output_cap_exceeded", sentence="the server exceeded the requested output cap")
 
@@ -1226,7 +1227,7 @@ def _sweep_run(monkeypatch, tmp_path, *, max_requests=None, stop_at=None, deadli
     if statuses["output_limits"] == "pass":
         assert sections["output_limits"]["output_cap"] == "pass"
     assert backend["verified"] == sections["server_stopped"]["verified"]
-    assert "server error" not in result.summary
+    assert "server error" not in shown(result)
     for probe in backend.get("probes", []):
         if "trace_wait" in probe and (cut := re.search(r"after ([\d.]+) s", probe["server_stop"]["summary"])):
             assert float(cut[1]) <= probe["trace_wait"]["seconds"]
@@ -1281,7 +1282,7 @@ def test_interrupted_followup_counts_every_sent_request(monkeypatch, tmp_path, s
     else:
         assert_reasons(result, "time_limited", sentence="Run deadline reached")
     assert rc.reason("followup_not_run") in result.reasons[1:]
-    assert "request budget" not in result.summary
+    assert "request budget" not in shown(result)
 
 
 @pytest.mark.parametrize("limit,summary", [("stop_at", "Stopped by you"), ("max_requests", "Request budget reached")])
@@ -1353,7 +1354,7 @@ def test_a_user_stop_counts_the_server_stop_bound_as_planned(monkeypatch, tmp_pa
     planned = planning.count_plan(settings)["planned_total"]
     assert planned is not None and planned > len(sent)
     assert result.summary.startswith(f"Stopped by you after 6 of {planned} planned requests."), result.summary
-    assert "duration-based" not in result.summary
+    assert "duration-based" not in shown(result)
 
 
 # PR 332 round 3, class C: buffering is diagnosed only from the recorded per-read count of the read that
@@ -1443,7 +1444,8 @@ def test_verdict_text_matches_its_sections_and_runtime(cause, runtime, variant):
                                      "mechanism": {"status": "inconclusive", "summary": "Not confirmed.", "cause": cause}}
     result = CheckResult(id="cancellation", title="Cancellation", target="service", status=status,
                          summary=_PREFIX + "Measured.", metrics=metrics)
-    summary = runner._verdict_summary(result, config(checks=["cancellation"], stream=variant != "no_stream"), [], "", None)
+    summary = " ".join(filter(None, runner._verdict_summary(
+        result, config(checks=["cancellation"], stream=variant != "no_stream"), [], "", None)))
     # Every part stays in front, and nothing says the mechanism worked while a section is open.
     assert summary.startswith(_PREFIX)
     assert not any(word in summary.removeprefix(_PREFIX).lower() for word in ("worked", "passed", "checks passed"))

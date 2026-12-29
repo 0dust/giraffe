@@ -17,7 +17,7 @@ from typing import Any
 from . import reason_codes as rc, states
 from .conditions import condition_labels
 from .deployment import placement_visible, redact_url
-from .check_verdicts import caveat_text
+from .check_verdicts import caveat_text, with_advice
 from .models import CHECK_NAMES, PREFILL_SOURCES, CheckResult, RequestRecord, ResponseWarning, RunReport, known_request_counts
 from .performance import UnavailableKpis, default_window_summaries
 from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
@@ -287,8 +287,8 @@ def user_stopped(report: RunReport) -> bool:
 
 
 def short_reason(reason: str) -> tuple[str, str]:
-    """First two sentences and the rest (``shortReason`` in app.js)."""
-    text = re.sub(r"To conclude,\s*", "", reason or "", flags=re.I).strip()
+    """First two sentences and the rest (``shortReason`` in run-view.mjs)."""
+    text = (reason or "").strip()
     sentences = [re.sub(r"^(\s*[\"'“‘(\[{]*)([^\W\d_])", lambda match: match[1] + match[2].upper(), sentence, count=1)
                  for sentence in re.findall(r"[\s\S]+?(?:[.!?]+(?=\s|\Z)|\Z)", text) or [text]]
     return "".join(sentences[:2]).strip(), "".join(sentences[2:]).strip()
@@ -471,7 +471,7 @@ def under_headline(report: RunReport) -> tuple[str, list[str]]:
         return ((f"{counts['budget_counted']:,} requests counted. " if counts else "") + "Partial results below."), []
     named, summary = headline_detail(report), _summary_text(report)
     issues = run_issues(report)
-    raw = named or summary or abort or (issues[0].summary if issues else "") or result_guidance(report)
+    raw = named or summary or abort or (with_advice(issues[0].summary, issues[0].advice) if issues else "") or result_guidance(report)
     line, rest = (named, "") if named else short_reason(raw)
     if line == run_headline(report):
         line = ""  # the headline already says it (a connection failure)
@@ -573,14 +573,14 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
         affected = [check for check in target_checks if check.id in regressed]
         # Legacy comparison records may not identify a check; annotate a real check rather than invent one.
         for check in affected or target_checks[:1]:
-            notes[check.target, check.id] = f"Baseline comparison: {comparison.summary}"
+            notes[check.target, check.id] = "Baseline comparison: " + with_advice(comparison.summary, comparison.advice)
     return [(check, notes.get((check.target, check.id), "")) for check in checks]
 
 
 def _check_lines(report: RunReport, targets: list[str], prefill: dict[str, tuple[dict, str]]) -> list[CheckLine]:
     rows = []
     for position, (check, note) in enumerate(checks_with_baseline_notes(report)):
-        summary = check.summary
+        summary = with_advice(check.summary, check.advice)
         if check.id == "prefill" and check.target in prefill:
             _, summary = prefill[check.target]
         rows.append(CheckLine(check.target, check.id, check_name(check), check.status, " ".join(summary.split()),

@@ -11,7 +11,9 @@ from giraffe import reason_codes as rc, states
 from giraffe.fixtures import reasoning_budget
 from giraffe.planning import request_plan
 from giraffe.reporting import compare_baseline
+from giraffe.run_wire import api_report
 from giraffe.runner import run_suite
+from giraffe.summary_model import build_run_summary
 from tests.sim_endpoint import SimEndpoint
 from tests.test_gpu_reliability import NAMES as GPU_METRIC_NAMES
 from tests.test_prefill import FailingLongPrompts, LLAMACPP, OLLAMA, lengths, plan, runs
@@ -38,6 +40,11 @@ def test_prefill_http_error_fails_serving_and_reaches_error_threshold(monkeypatc
     assert report.observations["stop_cause"]["kind"] == states.STOP_KIND_ERROR_THRESHOLD
     assert prefill.status == "inconclusive"
     assert prefill.reasons[0].code == "error_threshold_reached"
+    assert prefill.advice == "Inspect the failed requests, fix the error cause, then rerun the unfinished checks."
+    # The per-length text replaces the whole line in the check list and the web report, so the step stays out.
+    line = next(row for row in build_run_summary(report).checks if row.id == "prefill")
+    shown = next(row for row in api_report(report)["checks"] if row["id"] == "prefill")
+    assert "Inspect the failed requests" not in line.finding + shown["summary"] and "advice" not in shown
 
 
 class ReasoningOnLongPrompts(SimEndpoint):

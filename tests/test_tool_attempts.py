@@ -17,6 +17,7 @@ from giraffe.runner import run_suite
 from giraffe.summary_model import build_run_summary
 from giraffe.summary_text import extra_section
 from giraffe.tool_checks import default_tool_fixture, tool_schedule
+from tests.check_text import shown
 from tests.evidence_helpers import workload_records
 from tests.fake_endpoint import _Scenario
 from tests.sim_endpoint import SimEndpoint
@@ -170,7 +171,7 @@ def test_request_budget_leaves_attempts_unfinished_and_names_the_budget(monkeypa
     assert check.metrics["reason_code"] == "unfinished"
     assert check.reasons[0].code == "budget_limited"
     assert check.reasons[0].params["minimum"] >= 12
-    assert "Request budget reached" in check.summary and "tool parser" not in check.summary
+    assert "Request budget reached" in shown(check) and "tool parser" not in shown(check)
     assert condition(report, "tools_auto_complete")["reason"] == "request budget reached"
 
 
@@ -202,7 +203,7 @@ def test_target_that_uses_up_its_share_is_told_to_raise_the_budget(
     assert report.abort_reason == abort
     assert sum(record.target == "local" for record in report.requests) == 5
     assert (check.status, check.reasons[0].code) == ("inconclusive", "budget_limited")
-    assert "Request budget reached" in check.summary and "tool parser" not in check.summary
+    assert "Request budget reached" in shown(check) and "tool parser" not in shown(check)
 
 
 def test_user_stop_still_explains_a_target_that_had_used_up_its_share(monkeypatch):
@@ -262,7 +263,7 @@ def test_truncation_keeps_its_own_explanation_when_the_budget_also_ends(monkeypa
     assert "reason_code" not in check.metrics
     assert check.reasons[0].code == "tool_evaluation_unverified"
     assert check.reasons[0].params["conversation_reasons"] == ["truncated"]
-    assert "Request budget reached" not in check.summary
+    assert "Request budget reached" not in shown(check)
 
 
 def test_exhausted_reasoning_keeps_the_output_cap_advice_when_the_budget_also_ends(monkeypatch):
@@ -275,7 +276,7 @@ def test_exhausted_reasoning_keeps_the_output_cap_advice_when_the_budget_also_en
     assert check.status == "inconclusive"
     assert counts(row(check, "complete")) == {"unverified": 2, "unfinished": 1}
     assert "reason_code" not in check.metrics
-    assert "max_output_tokens" in check.summary and "Request budget reached" not in check.summary
+    assert "max_output_tokens" in check.advice and "Request budget reached" not in check.advice
 
 
 def test_history_limit_is_unverified_not_unfinished(monkeypatch):

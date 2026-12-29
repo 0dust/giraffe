@@ -922,7 +922,7 @@ async def _restart(run: _Run, target: Target) -> bool:
         run.restart_reasons[target.name] = rc.reason("restart_command_missing")
         return False
     if not run.allowed(target.name):
-        observation["reason"] = "No remaining run budget for restart and readiness"
+        observation.update(reason="No remaining run budget for restart and readiness", refused=True)
         run.restart_reasons[target.name] = run.refusal_reason(target.name)
         return False
     process = None
@@ -1551,6 +1551,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             restart_reason = run.halt_reason(target.name)
         else:
             restart_reason = rc.reason("restart_not_ready")
+    restart_context = [rc.reason("restart_refused")] if restart_summary and restart.get("refused") else []
     client_error = observations.get("client_error")
     client_reason = run.client_error_reasons.get(target.name) if client_error else None
     result = []
@@ -1602,6 +1603,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
             status, summary, assessment, why = evaluate_first_answer(
                 records, limits, quality, unfinished=unfinished, restart_blocker=restart_summary,
                 client_error=client_error, blocker_reason=restart_reason if restart_summary else client_reason)
+            why = [*why, *restart_context]
             metrics.update(assessment)
             if "measured_gap_samples" in assessment:
                 metrics["initial"] = _stats(initial_records(ordinary))
@@ -1611,7 +1613,7 @@ def _checks(run: _Run, target: Target) -> list[CheckResult]:
                 "preparation_failure": first_answer_preparation_failure(all_records),
             }}
         elif restart_summary:
-            status, summary, why = "blocked", restart_summary, rc.lead(restart_reason, [])
+            status, summary, why = "blocked", restart_summary, rc.lead(restart_reason, restart_context)
         elif client_error:
             status, summary, why = "blocked", client_error, rc.lead(client_reason, [])
         elif check_id == "gpu":
@@ -1768,6 +1770,7 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
             planned = plan["planned_total"]
             if planned is None:
                 planned = run.config.max_requests
+            check.advice = None
             check.summary = user_stop_summary(
                 len(run.records), planned,
                 "Stopped by you" if stop_kind == states.STOP_KIND_USER else "Stopped by a shutdown")
@@ -1786,35 +1789,37 @@ def _finalize_target_checks(run: _Run, target: Target, checks: list[CheckResult]
                 stop_kind == states.STOP_KIND_REQUEST_BUDGET or target.name in run.budget_refused_targets):
             check.finding_summary = "Request budget reached before this check finished."
             check.remediation = _budget_remediation(run.config, check.id)
-            check.summary = check.finding_summary + " " + budget
+            check.summary, check.advice = check.finding_summary, budget or None
             check.reasons = rc.lead(rc.reason("budget_limited", minimum=check.remediation["minimum"]), check.reasons)
             continue
         if (interrupted or stopped_short_of_samples) and stop_kind == states.STOP_KIND_DURATION and check.id not in {"load", "recovery"}:
             if check.id != "gateway_attribution" or check.metrics.get("reason_code") != "time_limited":
                 check.finding_summary = "Run deadline reached before this check finished."
             check.remediation = _deadline_remediation(run.config)
-            check.summary = check.finding_summary + " " + _deadline_guidance(run.config)
+            check.summary, check.advice = check.finding_summary, _deadline_guidance(run.config)
             check.reasons = rc.lead(rc.reason("time_limited", minimum_seconds=check.remediation["minimum"])
                                     if "minimum" in check.remediation else rc.reason("time_limited"), check.reasons)
             continue
         if check.status == "inconclusive" and check.id in run.unfinished[target.name] and stop_kind == states.STOP_KIND_ERROR_THRESHOLD:
             check.finding_summary = "Run stopped after the configured number of request errors before this check finished."
-            check.summary = (check.finding_summary + " Inspect the failed requests, fix the error cause, "
-                             "then rerun the unfinished checks.")
+            check.summary = check.finding_summary
+            check.advice = "Inspect the failed requests, fix the error cause, then rerun the unfinished checks."
             check.reasons = rc.lead(run.stop_cause_reason(target.name), check.reasons)
         elif check.id != "load":
             # Section labels describe measured evidence. Guidance uses the verdict's own cause.
-            check.summary = prefix + _verdict_summary(check, config, records, budget, remedy_engine(run, target)) + copy_note
+            summary, check.advice = _verdict_summary(check, config, records, budget, remedy_engine(run, target))
+            check.summary = prefix + summary + copy_note
         if disconnected:
             check.finding_summary = disconnected + "."
             check.remediation = {"action": "review_check", "check": "access", "code": "endpoint_unavailable"}
         if disconnected and check.id == "load":
             count = check.summary.split(": ", 1)[0]
-            check.summary = (f"{count}: {disconnected}. "
-                             "Start the server and verify the target URL, port, proxy and TLS settings.")
+            check.summary = f"{count}: {disconnected}."
+            check.advice = "Start the server and verify the target URL, port, proxy and TLS settings."
         elif disconnected:
-            check.summary = (f"{disconnected}. {check.summary} "
-                             "Start the server and verify the target URL, port, proxy and TLS settings, then rerun.")
+            check.summary = f"{disconnected}. {check.summary.rstrip('.')}."
+            check.advice = " ".join(filter(None, (
+                check.advice, "Start the server and verify the target URL, port, proxy and TLS settings, then rerun.")))
         if disconnected:
             check.reasons = rc.lead(rc.reason("endpoint_unavailable", error_classes=connection_error_classes(all_records)),
                                     check.reasons)
@@ -1948,8 +1953,38 @@ def _repeated_text_failure(check, records) -> bool:
             and all(r.score_code == rc.ANSWER_REPEATED_TEXT for r in wrong))
 
 
-def _verdict_summary(check, config, records, budget, engine=None):
+# The evidence a check that did not fail is missing, by its recorded reason code.
+_MISSING_EVIDENCE = {
+    "no_applicable_requests_completed": "budget", "restart_refused": "budget",
+    "missing_concurrent_answers": "overlap", "session_concurrency_below_two": "overlap",
+    "repetition_coverage_insufficient": "overlap",
+    "missing_timing": "timing", "too_few_streamed_samples": "timing", "recovery_ratio_evidence_missing": "timing",
+    "policy_timing_unavailable": "timing", "missing_acceptance_limit": "timing", "client_delayed": "timing",
+    "missing_judgments": "samples", "pack_coverage_incomplete": "samples", "cancelled": "samples",
+}
 
+
+def _missing_evidence(check, reason) -> str | None:
+    """What one recorded reason leaves missing: run ``budget``, ``overlap``, ``timing`` or ``samples``."""
+    code, params = reason.code, reason.params
+    if params.get("run_budget") or code == "gateway_not_exercised" and "planned" in params:
+        return "budget"
+    if code == "unfinished":
+        # Other workloads share one coverage step. Cancellation can keep its own finding when follow-ups did not run.
+        return ("budget" if check.id in CORE_CHECKS
+                and check.metrics.get("mechanism_cause") not in {"followup_not_run", "not_exercised"} else None)
+    if code == "timing_limit_exceeded":
+        return "overlap" if params.get("qualified") else "timing"
+    if code == "too_few_samples":
+        return "samples" if "mode" not in params else None  # a session mode needs whole conversations
+    if (code == "priority_evidence_incomplete" and params["missing"] in {"overlap", "comparable_work"}
+            or code == "saturation_not_established" and params["cause"] == "overlap"):
+        return "overlap"
+    return _MISSING_EVIDENCE.get(code)
+
+
+def _verdict_summary(check, config, records, budget, engine=None) -> tuple[str, str | None]:
+    """The check's finding with its observed evidence, and the next step chosen from recorded facts."""
     summary, metrics, limits = check.summary, check.metrics, config.limits
     if check.finding_summary is None:
         check.finding_summary = summary
@@ -1967,14 +2002,23 @@ def _verdict_summary(check, config, records, budget, engine=None):
         check.remediation = _deadline_remediation(config)
     else:
         check.remediation = {"action": "review_check", "check": check.id, "code": reason or check.status}
-    if check.status == "blocked" and summary.startswith("Internal error in Giraffe ("):
-        return summary
+    # Gateway policy joins one sentence per reason, and a refused restart is context after the stop that
+    # blocked the check. Elsewhere the first reason is the finding's cause.
+    causes = ([] if check.status == "fail" else check.reasons if check.id == "gateway_policy" or check.status == "blocked"
+              else check.reasons[:1])
+    lead = causes[0].code if causes else None
+    if check.status == "blocked" and lead == "internal_error":
+        return summary, None
     if check.id in {"gateway_access", "prefill"}:
         # Prompt processing speed states per-length facts; no remedy is inferred from them.
-        return summary
+        return summary, None
     answer_failed = False
     reason = metrics.get("reason_code")
-    text = summary.lower() if check.status != "fail" else ""
+    missing = {_missing_evidence(check, cause) for cause in causes}
+    if check.id == "consistency" and check.status == "inconclusive":
+        gaps = {code for row in (metrics.get("logprobs") or {}).get("conditions", []) for code in row["coverage_codes"]}
+        missing.update(name for code, name in (("overlap_not_evidenced", "overlap"), ("streaming_off", "timing"),
+                                               ("no_samples_sent", "timing")) if code in gaps)
     if check.status == "fail":
         details = []
         if check.id == "gpu":
@@ -2119,7 +2163,9 @@ def _verdict_summary(check, config, records, budget, engine=None):
                       + ("" if config.stream else " with streaming on (stream: true, omit --no-stream)"))
         remedy += "; or rerun with --simultaneous-limit 1 --default-concurrency 1 to check answers sequentially, which does not test concurrent load"
     elif check.status == "inconclusive" and (reason == "client_delayed" or (
-            reason is None and "scheduling delay" in text and metrics.get("timing_quality", {}).get("status") == "client_delayed")):
+            reason is None and metrics.get("timing_quality", {}).get("status") == "client_delayed"
+            and any(cause.code == "client_delayed" or cause.code == "timing_limit_exceeded" and cause.params.get("qualified")
+                    for cause in causes))):
         remedy = "rerun from an idle load-generator machine and reduce competing client work so streaming timing can be measured"
     elif reason == "rate_limited":
         remedy = "verify the endpoint or gateway request quota and rerun within that allowance"
@@ -2163,9 +2209,7 @@ def _verdict_summary(check, config, records, budget, engine=None):
     elif check.id == "context":
         remedy = (f"set context_limit to the server's actual token window (currently {config.context_limit}), "
                   "enable prompt token usage reporting and rerun all fact positions with enough output tokens for complete answers")
-    elif check.id == "recovery" and summary in {
-            "Sustained duration or light-load recovery was not fully observed.",
-            "Sustained or recovery requests were cancelled by the run deadline or a stop; recovery was not fully observed."}:
+    elif check.id == "recovery" and lead in {"sustained_not_fully_observed", "cancelled"}:
         remedy = (f"allow {config.sustained_seconds:g} seconds of sustained traffic with at least {limits.min_samples} successful sustained requests "
                   f"and {config.samples} successful requests in each baseline and recovery batch; "
                   + (_deadline_guidance(config) + " "
@@ -2174,11 +2218,11 @@ def _verdict_summary(check, config, records, budget, engine=None):
         remedy = _deadline_guidance(config).rstrip(".")
     elif check.id == "gateway_attribution" and reason == "budget_limited":
         remedy = f"raise max_requests (or --max-requests) to at least {check.remediation['minimum']} and rerun the configured attribution probes"
-    elif any(word in text for word in ("run budget", "run deadline", "no applicable")):
+    elif "budget" in missing:
         remedy = budget + (" Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic"
                           if config.max_duration_seconds is not None else "")
     elif check.status == "inconclusive" and (pack_overlap_missing(metrics["request_pack"])
-            if metrics.get("request_pack") else any(word in text for word in ("overlap", "concurrent"))):
+            if metrics.get("request_pack") else "overlap" in missing):
         remedy = ("enable parallel serving on the server and streaming (stream: true, omit --no-stream), "
                   "disable response buffering along the route, and rerun the same workload; raising client concurrency alone cannot make a serial server process requests in parallel")
     elif check.id == "cancellation" and not config.stream:
@@ -2194,13 +2238,13 @@ def _verdict_summary(check, config, records, budget, engine=None):
             remedy += "; also " + _READ_COUNT_GUIDANCE
         if set(metrics.get("missing_timing_metrics", [])) - {"generation_tokens_per_second"}:
             remedy += "; disable response buffering along the route so the other configured timing limits can be measured"
-    elif any(word in text for word in ("stream", "timing", "measurable", "measured", "token measurements", "first-output baseline")) and check.status == "inconclusive":
+    elif "timing" in missing:
         usage_guidance = (_READ_COUNT_GUIDANCE + "; "
                           if "generation_tokens_per_second" in metrics.get("missing_timing_metrics", []) else "")
         remedy = (f"enable streaming (stream: true, omit --no-stream), disable response buffering along the route; "
                   f"{usage_guidance}"
                   f"collect at least {limits.min_samples} responses with the required timing measurements, then rerun the same workload")
-    elif "sample" in text or "score" in text or "scor" in text:
+    elif "samples" in missing:
         remedy = (f"collect at least {samples} complete scored answers per tested condition; "
                   "check the fixture's expected answer and AI judge errors, increase the output budget for truncated answers, then rerun")
     else:
@@ -2222,8 +2266,10 @@ def _verdict_summary(check, config, records, budget, engine=None):
               "inspect the failed request and coverage details, correct the reported server or workload issue, then rerun the same workload")
     if forbidden and not only_forbidden and check.status == "fail" and remedy.strip():
         remedy = remedy.rstrip(".") + "; also " + forbidden_step(forbidden_fixtures(forbidden))
-    return (summary.rstrip(".") + ". To conclude, " + remedy[:1].lower() + remedy[1:].rstrip(".") + "."
-            if remedy.strip() else summary)
+    remedy = remedy.lstrip()
+    if not remedy:
+        return summary, None
+    return summary.rstrip(".") + ".", remedy[:1].upper() + remedy[1:].rstrip(".") + "."
 
 
 async def run_suite(config: RunConfig, *, progress: Callable[[dict], None] | None = None,

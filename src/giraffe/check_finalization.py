@@ -63,6 +63,7 @@ def apply_preparation_blockers(checks: list[CheckResult], target_records: list[R
                 reassessment["reason"] = preparation_reason
             check.status = "inconclusive"
             check.summary = check.finding_summary = preparation_reason
+            check.advice = None
             check.metrics["reason_code"] = "not_dispatched"
             check.reasons = rc.lead(rc.reason("not_dispatched"), check.reasons)
             if preparation_only:
@@ -73,8 +74,8 @@ def apply_client_errors(run: _Run, checks: list[CheckResult]) -> None:
     for check in checks:
         error = run.observations[check.target].get("client_error")
         if error and check.id in run.config.checks and check.status not in {"fail", "blocked"}:
-            check.status, check.summary, check.reasons = (
-                "blocked", error, rc.lead(run.client_error_reasons.get(check.target), check.reasons))
+            check.status, check.summary, check.advice, check.reasons = (
+                "blocked", error, None, rc.lead(run.client_error_reasons.get(check.target), check.reasons))
 
 
 def apply_interruptions(run: _Run, checks: list[CheckResult], target_abort_reasons: dict[str, str]) -> None:

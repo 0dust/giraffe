@@ -8,6 +8,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -16,6 +17,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -26,6 +28,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -34,6 +37,7 @@
         "correctness",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -44,6 +48,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -52,6 +57,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -62,6 +68,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -70,6 +77,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -80,6 +88,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -89,6 +98,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -96,7 +106,8 @@
         "service",
         "serving",
         "inconclusive",
-        "Request budget reached before this check finished. Raise max_requests (or --max-requests) to at least 5, or select fewer checks. The plan has 5 known planned requests; adaptive traffic may need more.",
+        "Request budget reached before this check finished.",
+        "Raise max_requests (or --max-requests) to at least 5, or select fewer checks. The plan has 5 known planned requests; adaptive traffic may need more.",
         "Request budget reached before this check finished.",
         "{\"action\": \"set_limit\", \"limit\": \"max_requests\", \"minimum\": 5}",
         "unfinished"
@@ -155,6 +166,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -163,6 +175,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -173,6 +186,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -181,6 +195,7 @@
         "correctness",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -191,6 +206,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -199,6 +215,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -209,6 +226,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -217,6 +235,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -227,6 +246,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -236,6 +256,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -244,6 +265,7 @@
         "serving",
         "inconclusive",
         "Stopped by you after 1 of 5 planned requests.",
+        null,
         "This check was unfinished when a run budget or stop condition was reached.",
         "null",
         "unfinished"
@@ -305,6 +327,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -313,6 +336,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -323,6 +347,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -331,6 +356,7 @@
         "correctness",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -341,6 +367,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -349,6 +376,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -359,6 +387,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -367,6 +396,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -377,6 +407,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -386,6 +417,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -393,7 +425,8 @@
         "service",
         "serving",
         "inconclusive",
-        "Run deadline reached before this check finished. Increase --max-duration (current 1 s) or select fewer checks.",
+        "Run deadline reached before this check finished.",
+        "Increase --max-duration (current 1 s) or select fewer checks.",
         "Run deadline reached before this check finished.",
         "{\"action\": \"set_limit\", \"limit\": \"max_duration\"}",
         "unfinished"
@@ -465,6 +498,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -473,6 +507,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -483,6 +518,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -490,7 +526,8 @@
         "service",
         "correctness",
         "inconclusive",
-        "Some fixtures have no complete, locally scored answer. To conclude, finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
+        "Some fixtures have no complete, locally scored answer.",
+        "Finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
         "Some fixtures have no complete, locally scored answer.",
         "{\"action\": \"review_check\", \"check\": \"correctness\", \"code\": \"inconclusive\"}",
         null
@@ -501,6 +538,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -509,6 +547,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -519,6 +558,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -527,6 +567,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -537,6 +578,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -546,6 +588,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -554,6 +597,7 @@
         "serving",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -599,6 +643,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -607,6 +652,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -617,6 +663,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -624,7 +671,8 @@
         "service",
         "correctness",
         "inconclusive",
-        "Some fixtures have no complete, locally scored answer. To conclude, finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
+        "Some fixtures have no complete, locally scored answer.",
+        "Finish scoring both passes for every request-pack case and inspect any AI judge errors or unfinished answers; global samples does not select the case count. .",
         "Some fixtures have no complete, locally scored answer.",
         "{\"action\": \"review_check\", \"check\": \"correctness\", \"code\": \"inconclusive\"}",
         null
@@ -635,6 +683,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -643,6 +692,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -653,6 +703,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -661,6 +712,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -671,6 +723,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -680,6 +733,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -688,6 +742,7 @@
         "serving",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -742,6 +797,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -750,6 +806,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -760,6 +817,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -768,6 +826,7 @@
         "correctness",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -778,6 +837,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -786,6 +846,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -796,6 +857,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -805,6 +867,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -813,6 +876,7 @@
         "load",
         "inconclusive",
         "1 of 1 load conditions unfinished: stopped by you.",
+        null,
         "1 of 1 load conditions unfinished: stopped by you.",
         "null",
         "run_stopped"
@@ -823,6 +887,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -831,6 +896,7 @@
         "serving",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -885,6 +951,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -893,6 +960,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -903,6 +971,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -911,6 +980,7 @@
         "correctness",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -921,6 +991,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -929,6 +1000,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -939,6 +1011,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -947,6 +1020,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -957,6 +1031,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -966,6 +1041,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -973,7 +1049,8 @@
         "service",
         "serving",
         "inconclusive",
-        "No applicable requests completed within the run budget. To conclude,  Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
+        "No applicable requests completed within the run budget.",
+        "Allow more max_duration_seconds (or --max-duration) if the run deadline stops traffic.",
         "No applicable requests completed within the run budget.",
         "{\"action\": \"review_check\", \"check\": \"serving\", \"code\": \"unfinished\"}",
         "unfinished"
@@ -1011,6 +1088,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1019,6 +1097,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1029,6 +1108,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1037,6 +1117,7 @@
         "correctness",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1047,6 +1128,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1055,6 +1137,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1065,6 +1148,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1073,6 +1157,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1083,6 +1168,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -1092,6 +1178,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1100,6 +1187,7 @@
         "serving",
         "pass",
         "5 of 5 responses valid and complete (connection, warm-up requests); error rate 0% (allowed 0%).",
+        null,
         null,
         "null",
         null
@@ -1152,6 +1240,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1160,6 +1249,7 @@
         "cancellation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1170,6 +1260,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1178,6 +1269,7 @@
         "correctness",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1188,6 +1280,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1196,6 +1289,7 @@
         "generation",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1206,6 +1300,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1214,6 +1309,7 @@
         "json",
         "skipped",
         "Not selected for this run.",
+        null,
         null,
         "null",
         null
@@ -1224,6 +1320,7 @@
         "skipped",
         "Not selected.",
         null,
+        null,
         "null",
         null
       ],
@@ -1233,6 +1330,7 @@
         "skipped",
         "Not selected for this run.",
         null,
+        null,
         "null",
         null
       ],
@@ -1241,6 +1339,7 @@
         "serving",
         "inconclusive",
         "Stopped by you after 1 of 5 planned requests.",
+        null,
         "This check was unfinished when a run budget or stop condition was reached.",
         "null",
         "unfinished"

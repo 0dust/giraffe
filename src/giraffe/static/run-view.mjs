@@ -699,8 +699,10 @@ export function knownCounts(value) {
   const validTarget=value=>object(value)&&['sent','budget_counted','budget_counted_unsent','budget_exempt','saved_observations'].every(key=>count(value[key]))&&object(value.budget_exempt_by_reason)&&Object.entries(value.budget_exempt_by_reason).every(([reason,value])=>['preflight','restart_readiness'].includes(reason)&&count(value));
   return object(value)&&value.available===true&&typeof value.complete==='boolean'&&validTarget(value)&&object(value.targets)&&Object.values(value.targets).every(validTarget)?value:null;
 }
+// A check's finding followed by its next step (with_advice in check_verdicts.py).
+export function withAdvice(check) {return [check?.summary,check?.advice].filter(Boolean).join(' ');}
 export function shortReason(reason) {
-  const text=String(reason || '').replace(/To conclude,\s*/gi,'').trim();
+  const text=String(reason || '').trim();
   const sentences=(text.match(/[\s\S]+?(?:[.!?]+(?=\s|$)|$)/g)||[text])
     .map(sentence=>sentence.replace(/^(\s*["'“‘(\[{]*)(\p{L})/u,(_,prefix,letter)=>prefix+letter.toUpperCase()));
   const summary=sentences.slice(0,2).join('').trim();
@@ -1288,7 +1290,7 @@ function timingFailureReason(record,check,report,violations) {
   const reasons=timings.filter(([field,limit])=>(check.id!=='first_output'||field==='first_output_ms')&&(check.id!=='generation'||field!=='first_output_ms')&&Number.isFinite(measured[field])&&Number.isFinite(limits[limit])&&measured[field]>limits[limit])
     .map(([field,limit,label])=>`${label} ${number(measured[field]/1000,2)} s > ${number(limits[limit]/1000,2)} s`);
   if(Number.isFinite(record.generation_tokens_per_second)&&Number.isFinite(limits.min_output_tokens_per_second)&&record.generation_tokens_per_second<limits.min_output_tokens_per_second)reasons.push(`generation ${number(record.generation_tokens_per_second,2)} tok/s < ${number(limits.min_output_tokens_per_second,2)} tok/s`);
-  return reasons.length?`Too slow: ${reasons.join(' · ')}`:`Timing limit exceeded: ${shortReason(check.summary).summary}`;
+  return reasons.length?`Too slow: ${reasons.join(' · ')}`:`Timing limit exceeded: ${shortReason(withAdvice(check)).summary}`;
 }
 function inlineAnswerRequests(check,report) {
   if(check.status==='pass'||unselectedCheck(check,report))return [];
@@ -1454,7 +1456,7 @@ function renderCheck(check,report) {
     metrics.push(metric('End-to-end output rate · median',m.output_tokens_per_second_p50==null?'Not reported':`${number(m.output_tokens_per_second_p50,1)} tok/s`,current?'Includes waiting for first output; separate from generation pace':'Older report: the output-rate limit used this end-to-end definition'));
   }
   const extras=Object.fromEntries(Object.entries(m).filter(([k,v])=>!['multi_user','gateway_policy','prefill','reply_overlap'].includes(k)&&!(check.id==='gateway_attribution'&&k==='identities')&&(typeof v==='object'&&v!==null || ['backend_cancellation','near_limit_coverage','tls','tls_expiry'].includes(k))));
-  return `<div class="check-detail-head"><div class="check-detail-heading"><h2>${escape(checkGuide[check.id]?.name || check.title)}</h2>${badge(check.status)}</div><p>${escape(check.summary)}</p>${!check.required?'<p class="hint">Optional check</p>':''}</div>
+  return `<div class="check-detail-head"><div class="check-detail-heading"><h2>${escape(checkGuide[check.id]?.name || check.title)}</h2>${badge(check.status)}</div><p>${escape(withAdvice(check))}</p>${!check.required?'<p class="hint">Optional check</p>':''}</div>
   ${check.id==='cancellation'&&check.status!=='skipped'?renderCancellationResults(m):''}
   ${check.status==='skipped'?`<div class="empty-state" style="padding:35px 24px"><p>${unselectedCheck(check,report)?'This check was not selected. No result is inferred.':'This check was skipped. The recorded reason is shown above; no passing result is inferred.'}</p></div>`:(['prefill','placement'].includes(check.id)?'':`<dl class="metrics-grid">${metrics.join('')}</dl>`)}
   ${check.id==='cancellation'&&m.backend_cancellation?.attempted>0?`<div class="notice" style="margin:20px 24px 0">${escape(m.backend_cancellation.summary)}${m.backend_cancellation.followup_summary?` ${escape(m.backend_cancellation.followup_summary)}`:''} Physical device memory reclamation is not measured.</div>`:''}
@@ -1891,7 +1893,7 @@ function renderGuidance(report,detail) {
   }
   // Under the headline, the same thing the headline is about: the checks it counts, or the one it names.
   const named=headlineDetail(report),reason=runIssues(report)[0];
-  const raw=named || reportSummary(report) || report.abort_reason || reason?.summary || resultGuidance(report),text=named?{summary:named,rest:''}:shortReason(raw);
+  const raw=named || reportSummary(report) || report.abort_reason || withAdvice(reason) || resultGuidance(report),text=named?{summary:named,rest:''}:shortReason(raw);
   const stopped=Object.entries(report.observations?.target_abort_reasons||{}).filter(([,item])=>typeof item==='string'&&item&&item!==report.abort_reason).map(([target,item])=>`Target stopped: ${target} — ${item}`);
   const savedSummary=named?reportSummary(report):'';
   const cancelled=report.abort_reason==='run cancelled';  // the bare "Stopped" headline: the line under it says why
@@ -2375,7 +2377,7 @@ function renderChecks(report) {
   const attention=selected.filter(c=>c.status!=='pass'),passed=selected.filter(c=>c.status==='pass');
   const item=c=>{
     const key=`${c.target}:${c.id}`,excerpts=inlineAnswerRequests(c,report);
-    const reason=shortReason(c.summary);
+    const reason=shortReason(withAdvice(c));
     return `<article class="panel finding-check ${escape(c.status)}" data-finding="${escape(key)}"><div class="finding-check-heading"><h2><button class="text-button" data-check="${escape(key)}" aria-pressed="${viewState.selectedCheck===key}">${escape(checkGuide[c.id]?.name || c.title)}${(reportConfig(report).targets||[]).length>1?` · ${escape(c.target)}`:''}</button></h2>${badge(c.status)}</div><p class="finding-check-reason">${escape(reason.summary)}</p>${renderReplyOverlap(c,key)}${reason.rest||c.detail?`<details><summary>Details</summary>${reason.rest?`<p>${escape(reason.rest)}</p>`:''}${detailBody(c.detail)}</details>`:''}${renderCaveat(c,key)}${excerpts.length?`<div class="finding-requests">${excerpts.map(r=>`<div class="finding-request"><div class="finding-question"><button class="text-button" data-request="${escape(r.id)}">${escape(requestQuestion(r,report))}</button><small>${escape(scenarioLabel(r,report))}</small>${findingOutcome(r,report)}</div>${renderInlineAnswer(r,report)}</div>`).join('')}</div>`:''}${c.id==='scale_down'?renderScaleDownResults(c,report):''}${viewState.selectedCheck===key&&c.id!=='scale_down'?`<div class="finding-expanded check-detail">${renderCheck(c,report)}</div>`:''}</article>`;
   };
   const available=checkGroups.flatMap(group=>group.checks).filter(id=>!source.bootstrap?.checks||source.bootstrap.checks.some(check=>check.id===id));

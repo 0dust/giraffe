@@ -305,7 +305,7 @@ def parity_cases():
     return {**cases(), "stopped and summary": stopped,
             "clean pass": report([check("access", "pass"), check("json", "pass")]),
             "summary only": report([check("access", "pass")], overall="inconclusive",
-                                   observations={"summary": "Saved note. To conclude, rerun the same checks."}),
+                                   observations={"summary": "Saved note. Rerun the same checks."}),
             "user stop": report([check("access", "pass")], overall="inconclusive", abort_reason="cancelled by user"),
             "run cancelled": cancelled_report(),
             "run cancelled without summary": report([check("access", "pass")], overall="inconclusive",

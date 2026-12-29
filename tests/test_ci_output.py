@@ -8,6 +8,7 @@ import pytest
 from giraffe.ci_output import write_junit, write_summary_md
 from giraffe.models import CheckResult, RunReport
 from giraffe.summary_text import check_status_label
+from tests.check_text import shown
 from tests.summary_fixtures import check as make_check, report as make_report_with
 
 
@@ -127,9 +128,9 @@ def test_inconclusive_baseline_preserves_current_error_or_failure(tmp_path, stat
                            'errors': str(int(status == 'blocked'))}
     case, baseline_case = root.findall('testsuite/testcase')
     assert case.find('skipped') is None
-    assert baseline_case.get('name') == 'baseline' and baseline_case.find('skipped').text == comparison.summary
+    assert baseline_case.get('name') == 'baseline' and baseline_case.find('skipped').text == shown(comparison)
     assert case.find(element).get('message') == current.checks[0].summary
-    assert case.find('system-out').text == 'Title: Answer correctness\nBaseline comparison: ' + comparison.summary
+    assert case.find('system-out').text == 'Title: Answer correctness\nBaseline comparison: ' + shown(comparison)
     write_summary_md(compared, summary, tmp_path / 'report.json')
     assert f'| Answer correctness | {check_status_label(status)} | {current.checks[0].summary} |' in summary.read_text()
 

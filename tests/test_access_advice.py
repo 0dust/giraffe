@@ -33,11 +33,12 @@ def timed_out(index=0, **fields):
 
 def summary(records, status="inconclusive", text=SUMMARY):
     check = CheckResult(id="access", target="service", title="Access", status=status, summary=text)
-    return runner._verdict_summary(check, config(checks=["access"]), records, "")
+    return " ".join(runner._verdict_summary(check, config(checks=["access"]), records, ""))
 
 
 def remedy(records):
-    return summary(records).removeprefix(SUMMARY[:-1] + ". To conclude, ")
+    advice = summary(records).removeprefix(SUMMARY + " ")
+    return advice[:1].lower() + advice[1:]
 
 
 @pytest.mark.parametrize("http", [500, 501, 599])
@@ -49,7 +50,7 @@ def test_fast_5xx_points_to_server_logs_without_access_causes(http):
 
 def test_reported_case_500_after_61_seconds_mentions_loading():
     assert summary([record(http=500, elapsed=61_000.0)]) == (
-        SUMMARY[:-1] + ". To conclude, check the model server's logs: it returned an internal error; "
+        SUMMARY + " Check the model server's logs: it returned an internal error; "
         "the model may still have been loading, so wait until it is ready, then rerun.")
 
 
@@ -138,7 +139,7 @@ def test_unrecognised_inconclusive_cause_gets_the_neutral_serving_remedy():
     [record(exception_class="ConnectError")]])
 def test_denied_and_transport_wording_is_unchanged(records):
     text = "Authentication or transport continuity failed on the configured route."
-    assert summary(records, "blocked", text) == text[:-1] + ". To conclude, " + ACCESS + "."
+    assert summary(records, "blocked", text) == text + " " + ACCESS[:1].upper() + ACCESS[1:] + "."
 
 
 def test_end_to_end_500_after_61_seconds(monkeypatch):
@@ -151,15 +152,15 @@ def test_end_to_end_500_after_61_seconds(monkeypatch):
                                                max_duration_seconds=600))
         check = next(check for check in report.checks if check.id == "access")
         assert check.status == "inconclusive"
-        assert check.summary == (SUMMARY[:-1] + ". To conclude, check the model server's logs: it returned an "
-                                 "internal error; the model may still have been loading, so wait until it is "
-                                 "ready, then rerun.")
+        assert check.summary == SUMMARY
+        assert check.advice == ("Check the model server's logs: it returned an internal error; the model may still "
+                                "have been loading, so wait until it is ready, then rerun.")
     run_virtual(monkeypatch, scenario())
 
 
 @pytest.mark.parametrize("http_status,advice", [
-    (404, "check the target URL path and the model name"),
-    (429, "verify the endpoint or gateway request quota"),
+    (404, "Check the target URL path and the model name"),
+    (429, "Verify the endpoint or gateway request quota"),
 ])
 @pytest.mark.parametrize("stall_body", [True, False], ids=["timeout", "drop"])
 def test_access_preserves_rejection_when_error_body_read_fails(monkeypatch, http_status, advice, stall_body):
@@ -183,7 +184,7 @@ def test_access_preserves_rejection_when_error_body_read_fails(monkeypatch, http
         else:
             assert (request.status, request.exception_class) == ("failed", "RemoteProtocolError")
         check = next(check for check in report.checks if check.id == "access")
-        assert check.summary == f"{SUMMARY} To conclude, {advice}, then rerun."
+        assert (check.summary, check.advice) == (SUMMARY, f"{advice}, then rerun.")
 
     run_virtual(monkeypatch, scenario())
 

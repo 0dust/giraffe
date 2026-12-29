@@ -261,6 +261,8 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "restart_command_missing": ReasonSpec(frozenset({BLOCKED})),
     "restart_hook_failed": ReasonSpec(frozenset({BLOCKED}), optional={"exit_status": "int"}),
     "restart_not_ready": ReasonSpec(frozenset({BLOCKED, INCONCLUSIVE})),
+    # Context after the stop cause: the run refused the restart before its hook started.
+    "restart_refused": ReasonSpec(frozenset({BLOCKED})),
     # access, serving.
     "auth_or_transport_failed": ReasonSpec(frozenset({BLOCKED, FAIL}), required={
         "failed": "list[str]", "denied": "int", "disconnected": "int"},
@@ -522,8 +524,11 @@ VERDICT_REASONS: dict[str, ReasonSpec] = {
     "spend_log_row_limit": ReasonSpec(frozenset({INCONCLUSIVE}), required={"planned": "int", "row_limit": "int"}),
     "reader_url_invalid": ReasonSpec(frozenset({INCONCLUSIVE})),
     "spend_logs_unsupported": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"http_status": "int"}),
-    "spend_logs_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"http_status": "int"}),
-    "spend_log_collection_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={"attempts": "int"}),
+    # run_budget: the run's remaining allowance bounded the read.
+    "spend_logs_unavailable": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "http_status": "int", "run_budget": "bool"}),
+    "spend_log_collection_incomplete": ReasonSpec(frozenset({INCONCLUSIVE}), optional={
+        "attempts": "int", "run_budget": "bool"}),
 }
 
 # Named ``source literal -> code`` tables for codes that come from a runtime value.

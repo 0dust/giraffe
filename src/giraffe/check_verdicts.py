@@ -1,8 +1,8 @@
 """Per-check verdict wording: who to blame, what was measured, and the one next step.
 
 The runner decides each check's status; these helpers only phrase it. Every surface (terminal, CI Markdown,
-live web UI and exported HTML) renders ``CheckResult.summary`` and ``CheckResult.caveat``, so wording lives
-here once.
+live web UI and exported HTML) renders ``CheckResult.summary``, ``CheckResult.advice`` and
+``CheckResult.caveat``, so wording lives here once.
 """
 from __future__ import annotations
 
@@ -22,6 +22,11 @@ MECHANISM = {"cancellation": "Cancellation", "recovery": "Recovery after load"}
 # The cancellation sections that make up the mechanism (the answer section is judged on its own).
 MECHANISM_SECTIONS = (("client_cancelled", "client cancelled"), ("output_limits", "output limits"),
                       ("followup", "follow-up"), ("server_stopped", "server stop"))
+
+
+def with_advice(summary: str, advice: str | None) -> str:
+    """The finding followed by its next step (``withAdvice`` in run-view.mjs)."""
+    return f"{summary} {advice}" if advice else summary
 
 
 def user_stop_summary(retained: int, planned: int | None, opening: str) -> str:
@@ -119,7 +124,7 @@ def capped_unscored(record: RequestRecord) -> bool:
 
 
 def capped_sentence(records: list) -> str:
-    """How many replies reached the output cap unscored, or "". Its words must not match a ``_verdict_summary`` remedy."""
+    """How many replies reached the output cap unscored, or ""."""
     codes = [r.score_code for r in records if capped_unscored(r)]
     if not codes:
         return ""

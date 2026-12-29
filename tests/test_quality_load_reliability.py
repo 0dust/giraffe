@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from giraffe import answer_evaluation, runner
+from tests.check_text import shown
 from tests.test_runner import FakeClient, check, config, pack_config
 from tests.reasons import assert_reasons
 
@@ -114,7 +115,7 @@ async def test_configured_concurrency_without_observed_overlap_is_inconclusive(c
     else:
         assert result.status == "pass"
         # The concurrency limitation is a separate caveat, never part of the pass sentence.
-        assert "concurren" not in result.summary.lower()
+        assert "concurren" not in shown(result).lower()
         assert result.caveat["label"] == "Concurrency not tested"
         # No engine is declared, so no engine-specific setting is named.
         assert "OLLAMA_NUM_PARALLEL" not in result.caveat["next_step"]
@@ -147,11 +148,11 @@ def test_end_only_parallel_responses_do_not_prove_serial_execution(unscored):
     }) for i in range(14 if unscored else 4)]
     result = next(c for c in runner._checks(state, settings.targets[0]) if c.id == "correctness")
     assert result.metrics["evidenced_overlap"] < 2
-    assert "one at a time" not in result.summary and "one request at a time" not in result.summary
+    assert "one at a time" not in shown(result) and "one request at a time" not in shown(result)
     if unscored:
         assert result.status == "inconclusive"
         assert result.metrics.get("reason_code") != "missing_concurrent_answers"
-        assert "max_output_tokens" in result.summary and "OLLAMA_NUM_PARALLEL" not in result.summary
+        assert "max_output_tokens" in result.advice and "OLLAMA_NUM_PARALLEL" not in result.advice
     else:
         assert result.status == "pass" and result.caveat["label"] == "Concurrency not tested"
 
@@ -171,7 +172,7 @@ async def test_serial_wrong_scores_do_not_claim_concurrent_failure(client, monke
     assert result.status == "fail" and "answers correct (0%; required 100%)" in result.summary
     # Never a concurrency claim; overlapping answers only earn a conditional rerun suggestion.
     assert "concurrent correctness" not in result.summary.lower()
-    assert ("--simultaneous-limit 1 --default-concurrency 1" in result.summary) == (result.metrics["concurrency_role"] == "untested")
+    assert ("--simultaneous-limit 1 --default-concurrency 1" in result.advice) == (result.metrics["concurrency_role"] == "untested")
 
 
 @pytest.mark.parametrize(("level", "expected"), [(1, "One request at a time (repeat)"), (4, "Concurrent requests")])
@@ -229,7 +230,7 @@ def test_pack_load_with_scored_answers_and_no_overlap_explains_missing_overlap(c
     assert result.status == "inconclusive"
     assert "lack evidence of overlapping responses" in result.summary
     assert_reasons(result, "missing_concurrent_answers", sentence="some scored cases lack evidence of overlapping responses.")
-    assert "enable parallel serving" in result.summary
+    assert "Enable parallel serving" in result.advice
     assert "requests/second" in result.summary
 
 

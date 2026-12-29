@@ -22,6 +22,7 @@ from giraffe.planning import request_plan
 from giraffe.reporting import _settings_reasons, compare_baseline, write_report
 from giraffe.runner import _Run, _checks, run_suite
 from giraffe.stop_cause import StopSignal
+from tests.check_text import shown
 from tests.reasons import assert_reason_codes, assert_reasons
 from tests.virtual_clock import run_virtual
 from tests.test_gateway_attribution import config, immediate_spend_polls, spend_page
@@ -354,6 +355,27 @@ def test_observer_denial_keeps_attempted_identity_coverage(monkeypatch, status, 
     run_virtual(monkeypatch, scenario())
 
 
+@pytest.mark.parametrize("deferred,sentence,advice", [
+    (True, "unavailable within the remaining run budget", ("Raise max_requests", "Allow more max_duration_seconds")),
+    (False, "unavailable during preflight", ("Inspect the failed request and coverage details",)),
+])
+def test_unavailable_spend_logs_name_the_run_budget_only_when_it_bounded_the_read(monkeypatch, deferred, sentence, advice):
+    async def scenario():
+        async def observer(request, rows):
+            return httpx.Response(503)
+        cfg, run, _ = setup(monkeypatch, observer)
+        if not deferred:
+            cfg.checks, cfg.max_requests = ["access", "gateway_attribution"], 1
+            run.reserve_offer("proxy")
+        async with LLMClient(cfg.targets[0], cfg) as client:
+            await execute(run, cfg.targets[0], client, deferred=deferred)
+        return next(check for check in _checks(run, cfg.targets[0]) if check.id == "gateway_attribution")
+
+    check = run_virtual(monkeypatch, scenario())
+    assert_reasons(check, "spend_logs_unavailable", sentence=sentence, http_status=503, run_budget=deferred)
+    assert check.advice.startswith(advice)
+
+
 @pytest.mark.usefixtures("local_tokenizer")
 @pytest.mark.parametrize("status,state,required,overall", [
     (404, "unsupported", False, "pass"), (403, "unavailable", True, "inconclusive"),
@@ -492,7 +514,7 @@ def test_mixed_attribution_retains_known_reader_state_at_exhausted_quota(
         elif state != "verified":
             assert "reason_code" not in attribution.metrics
             assert attribution.remediation["action"] == "review_check"
-            assert "max_requests" not in attribution.summary
+            assert "max_requests" not in shown(attribution)
 
     run_virtual(monkeypatch, scenario())
 
@@ -756,8 +778,9 @@ def test_collection_discards_late_status_and_retains_prior_read(
                                        "user": "cancelled by user"}[interruption]
         # Each final sentence replaces the earlier evidence-incomplete one; its own label must replace that label.
         if interruption == "settle":
-            assert_reasons(check, "spend_log_collection_incomplete", attempts=2,
+            assert_reasons(check, "spend_log_collection_incomplete", attempts=2, run_budget=True,
                            sentence="The final spend-log read could not qualify within the run budget.")
+            assert check.advice.startswith(("Raise max_requests", "Allow more max_duration_seconds"))
         elif interruption == "duration":
             assert_reasons(check, "time_limited", sentence="did not leave the configured spend-log settle window")
         else:
@@ -1055,7 +1078,7 @@ def test_attribution_request_limit_covers_earlier_streamed_setup(
         else:
             assert check.status == "inconclusive" and check.metrics["reason_code"] == "budget_limited"
             assert check.remediation == {"action": "set_limit", "limit": "max_requests", "minimum": 6}
-            assert "--max-requests) to at least 6" in check.summary
+            assert "--max-requests) to at least 6" in check.advice
 
     run_virtual(monkeypatch, scenario())
 
@@ -1329,6 +1352,7 @@ def test_final_read_timeout_does_not_reuse_early_complete_evidence(monkeypatch):
         assert "bounded window" in check.metrics["reason"] and "reason_code" not in check.metrics
         assert_reasons(check, "spend_log_collection_incomplete", attempts=3, sentence=(
             "Gateway evidence collection did not complete within its bounded window."))
+        assert "run_budget" not in check.reasons[0].params
 
     run_virtual(monkeypatch, scenario())
 
@@ -1408,8 +1432,8 @@ def test_duration_plan_and_remedy_cover_spend_log_settle(monkeypatch, local_toke
         assert "spend-log settle window" in check.metrics["reason"]
         assert_reasons(check, "time_limited", sentence="spend-log settle window")
         assert check.remediation == {"action": "set_limit", "limit": "max_duration", "minimum": 2}
-        assert "--max-duration" in check.summary
-        assert "max_requests" not in check.summary
+        assert "--max-duration" in check.advice
+        assert "max_requests" not in shown(check)
 
     run_virtual(monkeypatch, scenario())
 
@@ -1462,7 +1486,7 @@ async def test_interrupted_attribution_probes_retain_partial_evidence(monkeypatc
         assert "interrupted the configured attribution probes" in check.finding_summary
         assert_reasons(check, "time_limited", sentence="interrupted the configured attribution probes")
         assert check.remediation == {"action": "set_limit", "limit": "max_duration", "minimum": 5}
-        assert "--max-duration" in check.summary and "max_requests" not in check.summary
+        assert "--max-duration" in check.advice and "max_requests" not in check.advice
 
 
 @pytest.mark.parametrize("interruption", ["duration", "user"])
@@ -1583,7 +1607,7 @@ def test_duration_remedy_covers_restart_and_attribution(monkeypatch, local_token
         check = next(item for item in report.checks if item.id == "gateway_attribution")
         assert check.metrics["reason_code"] == "time_limited"
         assert check.remediation == {"action": "set_limit", "limit": "max_duration", "minimum": 5}
-        assert "at least 5 seconds" in check.summary
+        assert "at least 5 seconds" in check.advice
 
     run_virtual(monkeypatch, scenario())
 

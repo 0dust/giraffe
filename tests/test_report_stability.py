@@ -13,6 +13,7 @@ from giraffe.models import (CURRENT_SCHEMA, RunConfig, RunReport,
                             is_supported_schema)
 from giraffe.performance import build_performance, refresh_performance
 from giraffe.reporting import _portable_json_chunks, _report_json_chunks, compare_baseline
+from tests.check_text import shown
 from tests.test_reporting import baseline_check, make_report
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -47,15 +48,15 @@ def test_saved_default_derived_values_are_used_without_recomputation(chunks, mon
     assert build_performance(saved, target="local")["targets"][0]["summaries"][target["default_window"]]["metrics"]["response_latency"]["value"] != 987654
 
 
-@pytest.mark.parametrize("version", [8, "8"])
+@pytest.mark.parametrize("version", [9, "9"])
 def test_supported_saved_schema_forms_load_as_current_string(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
     assert is_supported_schema(version)
-    assert RunReport.model_validate(raw).schema_version == "8"
+    assert RunReport.model_validate(raw).schema_version == "9"
 
 
-@pytest.mark.parametrize("version", [2, 3, 4, 5, "5", 6, "6", 7, "7"])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, "5", 6, "6", 7, "7", 8, "8"])
 def test_older_saved_schemas_ask_for_a_rerun(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
@@ -82,7 +83,7 @@ def test_older_saved_schema_is_rejected_by_cli_and_listed_unsupported_by_web(tmp
     assert message in json.dumps(row)
 
 
-@pytest.mark.parametrize("version", [True, None, "unknown", "9", 9])
+@pytest.mark.parametrize("version", [True, None, "unknown", "10", 10])
 def test_unsupported_saved_schemas_are_rejected(version):
     raw = json.loads("".join(_report_json_chunks(make_report())))
     raw["schema_version"] = version
@@ -131,7 +132,7 @@ def test_missing_selected_timing_check_names_its_required_samples():
             record.first_output_ms = None
     check = baseline_check(compare_baseline(current, previous))
     assert check.status == "inconclusive"
-    assert "first_output" in check.summary and "at least 5 measured samples" in check.summary
+    assert "first_output" in check.summary and "at least 5 measured samples" in check.advice
 
 
 def test_streamed_export_preserves_stored_default_summary(tmp_path):
@@ -148,7 +149,7 @@ def test_streamed_export_preserves_stored_default_summary(tmp_path):
     assert "derived_recomputed" not in exported["observations"]
 
 
-@pytest.mark.parametrize("source_schema", [8, None])
+@pytest.mark.parametrize("source_schema", [9, None])
 def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, source_schema):
     from giraffe.reporting import save_baseline_report
     raw = json.loads("".join(_report_json_chunks(make_report(count=5))))
@@ -160,7 +161,7 @@ def test_baseline_save_canonicalizes_integer_and_unversioned_sources(tmp_path, s
     source.write_text(json.dumps(raw))
     destination = tmp_path / "baseline.json"
     save_baseline_report(source, destination)
-    assert json.loads(destination.read_text())["schema_version"] == "8"
+    assert json.loads(destination.read_text())["schema_version"] == "9"
     assert destination.stat().st_ino != source.stat().st_ino
 
 
@@ -212,7 +213,7 @@ def test_optional_request_check_does_not_create_a_baseline_regression():
     assert baseline_check(result).status == "inconclusive"
     assert baseline_check(result).summary == "Nothing comparable between the runs."
     assert result.baseline["targets"][0]["comparisons"] == []
-    assert "collect at least" not in baseline_check(result).summary
+    assert "collect at least" not in shown(baseline_check(result)).lower()
 
 
 def test_unknown_required_check_with_requests_retains_comparison_path():
@@ -236,7 +237,7 @@ def test_optional_acceptance_points_do_not_create_a_baseline_regression():
     assert baseline_check(result).status == "inconclusive"
     assert baseline_check(result).summary == "Nothing comparable between the runs."
     assert "load_test" not in result.baseline["targets"][0]
-    assert "collect at least" not in baseline_check(result).summary
+    assert "collect at least" not in shown(baseline_check(result)).lower()
 
 
 
@@ -253,7 +254,7 @@ def test_telemetry_only_comparability_gate_does_not_suggest_request_samples():
     assert result.status == "inconclusive"
     assert result.summary.startswith("Nothing comparable between the runs")
     assert "measurement methods differ" in result.summary
-    assert "collect at least" not in result.summary
+    assert "collect at least" not in shown(result).lower()
 
 
 def test_identical_gpu_only_runs_have_nothing_comparable():
@@ -266,7 +267,7 @@ def test_identical_gpu_only_runs_have_nothing_comparable():
     check = baseline_check(compare_baseline(current, previous))
     assert check.status == "inconclusive"
     assert check.summary == "Nothing comparable between the runs."
-    assert "collect at least" not in check.summary
+    assert "collect at least" not in shown(check).lower()
 
 
 def test_unknown_check_name_is_not_treated_as_telemetry_without_evidence():
@@ -285,7 +286,7 @@ def test_required_check_without_any_samples_reports_nothing_comparable():
     check = baseline_check(compare_baseline(make_report(count=0), make_report("baseline", count=0)))
     assert check.status == "inconclusive"
     assert check.summary.startswith("Nothing comparable between the runs")
-    assert "correctness" in check.summary and "collect at least" in check.summary
+    assert "correctness" in check.summary and "Collect at least" in check.advice
 
 
 def test_empty_comparison_summary_separates_excluded_metrics_with_a_period():
@@ -303,9 +304,9 @@ def test_empty_comparison_summary_separates_excluded_metrics_with_a_period():
 
 
 @pytest.mark.parametrize(("version", "older"), [
-    (5, True), ("5", True), (1, True), ("1", True), (6, True), ("6", True), (7, True), ("7", True), (8, None), ("8", None),
+    (5, True), ("5", True), (1, True), ("1", True), (6, True), ("6", True), (7, True), ("7", True), (8, True), ("8", True), (9, None), ("9", None),
     ("0", False), ("05", False), (" 5", False), ("5 ", False), pytest.param("9" * 5000, False, id="5000-digit-str"), pytest.param(10 ** 5000, False, id="5000-digit-int"),
-    ("²", False), ("٣", False), ("-1", False), (-1, False), ("9", False), (9, False), ("", False),
+    ("²", False), ("٣", False), ("-1", False), (-1, False), ("10", False), (10, False), ("", False),
     (True, False), (False, False), (None, False), (5.0, False), ("5.0", False), (["5"], False), ({}, False),
 ])
 def test_report_schema_error_is_total(version, older):

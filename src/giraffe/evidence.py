@@ -495,7 +495,7 @@ def _recovered_report(directory, meta, header, records, checks, conditions, stop
                 title=CHECK_NAMES.get(check_id, check_id), status="inconclusive", summary="", reasons=[recovered]))
     reason = f"Giraffe stopped before this run finished; {len(records)} requests recorded."
     for check in checks.values():
-        check.status, check.summary, check.reasons = "inconclusive", reason, [recovered]
+        check.status, check.summary, check.advice, check.reasons = "inconclusive", reason, None, [recovered]
     targets = {}
     for (target, condition_id), condition in conditions.items():
         # Journal rows describe executor lifecycle, not persisted verdicts.

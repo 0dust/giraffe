@@ -7,6 +7,7 @@ import pytest
 from giraffe import load_test
 from giraffe.models import RunConfig
 from giraffe.runner import _Run
+from tests.check_text import shown
 from tests.test_load_test_phase_a import values
 
 
@@ -52,41 +53,41 @@ def summary(monkeypatch, *, causes, pattern="constant", budget=3, targets=1, rea
 
 def test_budget_summary_counts_conditions_and_retains_details(monkeypatch):
     check, _ = summary(monkeypatch, causes=["budget_limited"] * 9)
-    assert check.summary == (
+    assert shown(check) == (
         "9 of 9 load conditions unfinished: request budget reached. "
         "Raise --max-requests (max_requests) to at least 10 or select fewer rates."
     )
     assert "Full condition reason 0. More detail stays here." == check.metrics["points"][0]["reason"]
-    assert len(check.summary.split(". ")) == 2
-    assert ";" not in check.summary
+    assert len(shown(check).split(". ")) == 2
+    assert ";" not in shown(check)
 
 
 def test_budget_summary_uses_seeded_arrival_count(monkeypatch):
     check, run = summary(monkeypatch, causes=["budget_limited"], pattern="poisson")
     point = check.metrics["points"][0]
     planned = len(load_test.planned_arrivals(run.config.load_test, point)[0])
-    assert f"at least {max(4, planned)} or select fewer rates" in check.summary
+    assert f"at least {max(4, planned)} or select fewer rates" in check.advice
 
 
 def test_budget_summary_accounts_for_per_target_quota(monkeypatch):
     check, _ = summary(monkeypatch, causes=["budget_limited"], budget=6, targets=2)
     # Both targets need ten slots on a fresh rerun.
-    assert "at least 20 or select fewer rates" in check.summary
+    assert "at least 20 or select fewer rates" in check.advice
 
 
 def test_duration_concurrency_budget_advises_time_bound_without_a_request_number(monkeypatch):
     check, _ = summary(monkeypatch, causes=["budget_limited"], pattern="concurrent")
-    assert "at least" not in check.summary
-    assert "--max-duration (max_duration_seconds)" in check.summary
-    assert "--no-max-requests (max_requests: null)" in check.summary
-    assert "Duration-based" in check.summary
-    assert len(check.summary.split(". ")) == 2
+    assert "at least" not in shown(check)
+    assert "--max-duration (max_duration_seconds)" in check.advice
+    assert "--no-max-requests (max_requests: null)" in check.advice
+    assert "Duration-based" in check.advice
+    assert len(shown(check).split(". ")) == 2
 
 
 def test_summary_leads_with_one_cause_and_lists_every_condition_in_detail(monkeypatch):
     # No majority vote is hidden: the leading cause is visible, every condition is in the detail.
     check, _ = summary(monkeypatch, causes=["missing_timing", "missing_judgments", "missing_judgments"])
-    assert check.summary == (
+    assert shown(check) == (
         "3 of 3 load conditions unfinished; leading cause (2 of 3): answer judgments missing. "
         "Configure answer scorers and collect the required scored responses."
     )
@@ -123,22 +124,22 @@ def test_single_cause_summary_still_names_each_condition_in_detail(monkeypatch):
 
 def test_measure_only_summary_names_acceptance_keys(monkeypatch):
     check, _ = summary(monkeypatch, causes=["measure_only"])
-    assert "load_test.pass_criteria.max_first_answer_ms" in check.summary
-    assert "load_test.pass_criteria.max_completion_ms" in check.summary
-    assert len(check.summary.split(". ")) == 2
+    assert "load_test.pass_criteria.max_first_answer_ms" in check.advice
+    assert "load_test.pass_criteria.max_completion_ms" in check.advice
+    assert len(shown(check).split(". ")) == 2
 
 
 def test_deadline_summary_names_duration_minimum(monkeypatch):
     check, _ = summary(monkeypatch, causes=["time_limited"])
     assert "run deadline reached" in check.summary
-    assert "--max-duration (max_duration_seconds) to at least 301 seconds" in check.summary
-    assert "max-requests" not in check.summary
+    assert "--max-duration (max_duration_seconds) to at least 301 seconds" in check.advice
+    assert "max-requests" not in shown(check)
 
 
 def test_user_stop_never_proposes_budget_remedy(monkeypatch):
     check, _ = summary(monkeypatch, causes=["budget_limited"], reason="cancelled by user")
     assert check.summary == "1 of 1 load conditions unfinished: stopped by you."
-    assert "Raise" not in check.summary
+    assert "Raise" not in shown(check)
 
 
 def test_advised_budget_covers_the_entire_selected_plan_on_rerun(monkeypatch):
@@ -188,10 +189,10 @@ def test_default_twelve_duration_conditions_never_advertise_a_request_minimum(mo
     monkeypatch.setattr(load_test, 'publish_point', lambda *args: None)
     check = load_test.result(run, config.targets[0])
     assert check.summary.startswith('12 of 12 load conditions unfinished: request budget reached.')
-    assert 'at least' not in check.summary
-    assert '--no-max-requests (max_requests: null)' in check.summary
-    assert '--max-duration (max_duration_seconds)' in check.summary
-    assert len(check.summary.split('. ')) == 2
+    assert 'at least' not in shown(check)
+    assert '--no-max-requests (max_requests: null)' in check.advice
+    assert '--max-duration (max_duration_seconds)' in check.advice
+    assert len(shown(check).split('. ')) == 2
 
 
 def test_poisson_overflow_never_advertises_a_sufficient_request_budget(monkeypatch):
@@ -200,12 +201,12 @@ def test_poisson_overflow_never_advertises_a_sufficient_request_budget(monkeypat
     _, overflow = load_test.planned_arrivals(run.config.load_test, check.metrics['points'][0])
     assert overflow
     check = load_test.result(run, run.config.targets[0])
-    assert 'at least' not in check.summary
-    assert 'load_test.patterns.rates' in check.summary
-    assert 'load_test.schedule.duration_seconds' in check.summary
-    assert 'Reduce' in check.summary
-    assert '--no-max-requests' not in check.summary
-    assert len(check.summary.split('. ')) == 2
+    assert 'at least' not in shown(check)
+    assert 'load_test.patterns.rates' in check.advice
+    assert 'load_test.schedule.duration_seconds' in check.advice
+    assert 'Reduce' in check.advice
+    assert '--no-max-requests' not in shown(check)
+    assert len(shown(check).split('. ')) == 2
 
 
 def test_seeded_poisson_budget_admits_all_arrivals_and_fixed_work_for_each_target(monkeypatch):
@@ -251,12 +252,12 @@ def test_measure_only_load_keeps_detail_out_of_concise_stop_summary(
 
     assert result.status == "inconclusive"
     assert result.summary.startswith(f"1 of 1 load conditions unfinished: {cause}.")
-    assert remedy in result.summary
-    assert "--max-requests" not in result.summary
-    assert "load_test.pass_criteria.max_first_answer_ms" in result.summary
-    assert "load_test.pass_criteria.max_completion_ms" in result.summary
-    assert "configure scorers for unscored answers" in result.summary
-    assert len(result.summary.split(". ")) == 2
+    assert remedy in result.advice
+    assert "--max-requests" not in shown(result)
+    assert "load_test.pass_criteria.max_first_answer_ms" in result.advice
+    assert "load_test.pass_criteria.max_completion_ms" in result.advice
+    assert "configure scorers for unscored answers" in result.advice
+    assert len(shown(result).split(". ")) == 2
     assert detail not in result.summary
     recorded = result.metrics["points"][0]
     assert recorded["reason_code"] == reason_code

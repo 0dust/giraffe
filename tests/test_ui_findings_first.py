@@ -369,9 +369,9 @@ def test_compact_saved_reports_fetch_inline_answer_evidence_and_reject_stale_res
 
 def test_long_answers_expand_and_reason_details_keep_backend_text():
     run_render_checks(r"""
-const value=report([check('correctness','fail',{summary:'First reason. Second reason. Third reason.',evidence_ids:['bad']})],{overall:'fail',observations:{summary:'First sentence. Second sentence. To conclude, Raise the budget. Fourth sentence.'},requests:[{id:'bad',score:false,status:'completed',output:'x'.repeat(300),evaluation:{expected:'y'.repeat(300)}}]});
+const value=report([check('correctness','fail',{summary:'First reason. Second reason. Third reason.',evidence_ids:['bad']})],{overall:'fail',observations:{summary:'First sentence. Second sentence. Raise the budget. Fourth sentence.'},requests:[{id:'bad',score:false,status:'completed',output:'x'.repeat(300),evaluation:{expected:'y'.repeat(300)}}]});
 const html=detail(value);assert.match(html,/<details class="answer-excerpt">/);assert.match(html,/x{300}/);assert.match(html,/y{300}/);
-const guidance=html.match(/<p class="result-guidance">(.*?)<\/p>/)[1];assert.equal(guidance,'First sentence. Second sentence.');assert.match(html,/Raise the budget/);assert.doesNotMatch(html,/To conclude,/);
+const guidance=html.match(/<p class="result-guidance">(.*?)<\/p>/)[1];assert.equal(guidance,'First sentence. Second sentence.');assert.match(html,/Raise the budget/);
 assert.equal((html.match(/<div class="finding-request">/g)||[]).length,1);
 """)
 

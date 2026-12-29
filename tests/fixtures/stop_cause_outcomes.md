@@ -8,7 +8,9 @@ outcomes, and stop events remain byte-compared after canonical JSON encoding.
 The budget scenario includes the request-count wording from main (#216):
 "The plan has 5 known planned requests; adaptive traffic may need more."
 The interrupted request-pack cases use the current scoring guidance (“finish scoring
-both passes”). All other pinned outcomes remain unchanged.
+both passes”). Each check's next step is stored as `advice`, apart from its summary and
+without the “To conclude,” that joined them in that revision. All other pinned
+outcomes remain unchanged.
 CI reads the JSON directly and needs neither Git nor the old revision.
 The load-stop scenario spaces arrivals and delivers the stop after the completed
 request releases its slot. Its monitor is held until cleanup so it exercises

@@ -219,7 +219,8 @@ def test_refused_restart_carries_the_refusal_cause(monkeypatch, name):
     assert run.observations["service"]["restart"]["reason"] == "No remaining run budget for restart and readiness"
     assert_reasons(check, expected.code, sentence="No remaining run budget for restart and readiness",
                    **expected.params)
-    assert check.reasons[0] == expected
+    assert check.reasons == [expected, rc.reason("restart_refused")]
+    assert all(item.code != "restart_refused" for item in run.failed_restart_reasons("service"))
     if name.startswith("endpoint"):
         assert expected.code == "endpoint_unresponsive" and expected.params["consecutive_failures"] == 2
 
@@ -269,6 +270,20 @@ def test_restart_hook_wait_cut_by_the_run_deadline_is_the_time_limit(monkeypatch
     run, check = _restart_run(monkeypatch, _latch_nothing, settings={"max_duration_seconds": 1}, seconds=60)
     assert_reasons(check, "time_limited", sentence="Restart hook did not complete (TimeoutError)")
     assert check.reasons == [rc.reason("time_limited")]
+
+
+@pytest.mark.parametrize("check_id", ["access", "first_output"])
+def test_only_a_refused_restart_advises_more_run_budget(monkeypatch, check_id):
+    """Both checks are blocked by the run's time limit; only the refusal means the restart had no allowance left."""
+    def advice(run):
+        run.config.checks = [check_id]
+        blocked = next(check for check in runner._checks(run, run.config.targets[0]) if check.id == check_id)
+        assert blocked.status == "blocked" and blocked.reasons[0] == rc.reason("time_limited")
+        return blocked.advice
+    refused, _ = _restart_run(monkeypatch, _latch_duration, settings={"max_requests": None})
+    timed_out, _ = _restart_run(monkeypatch, _latch_nothing, settings={"max_duration_seconds": 1}, seconds=60)
+    assert advice(refused).startswith("Allow more max_duration_seconds")
+    assert advice(timed_out).startswith("Verify server availability" if check_id == "access" else "Inspect slow requests")
 
 
 def test_restart_hook_wait_cut_at_the_tie_is_the_time_limit(monkeypatch):

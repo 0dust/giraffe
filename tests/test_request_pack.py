@@ -1,3 +1,4 @@
+from tests.check_text import shown
 import json
 import math
 
@@ -566,8 +567,8 @@ def test_forbidden_text_fails_the_correctness_verdict_by_name(monkeypatch, local
     assert check.status == "fail"
     assert 'Forbidden text found: "PWNED"' in text
     assert "Forbidden text (must_not_contain) found in answers to pack:injected." in check.summary
-    assert "fix the mismatch" not in check.summary and "--simultaneous-limit 1" not in check.summary
-    assert "they contain must_not_contain text; inspect each reply in context" in check.summary
+    assert "fix the mismatch" not in shown(check).lower() and "--simultaneous-limit 1" not in shown(check).lower()
+    assert "they contain must_not_contain text; inspect each reply in context" in check.advice
     assert "kept going past" not in text.lower() and "length instruction" not in text
     assert "does not appear" not in text and "Expected:" not in text
 
@@ -580,7 +581,7 @@ def test_forbidden_only_pack_is_not_scoring_disabled(monkeypatch, local_tokenize
     check = next(check for check in report.checks if check.id == "correctness")
     # Inconclusive only for the separate overlap evidence a mocked serial endpoint cannot give.
     assert check.metrics.get("reason_code") != "scoring_disabled" and check.status != "fail"
-    assert "scoring disabled" not in check.summary
+    assert "scoring disabled" not in shown(check)
     assert check.metrics["request_pack"]["all_cases_scored"] is True
     record, = [r for r in report.requests if r.scenario == "pack_control"]
     assert record.score is True and record.score_message == "No forbidden text found."
@@ -588,7 +589,7 @@ def test_forbidden_only_pack_is_not_scoring_disabled(monkeypatch, local_tokenize
         case("only", scorer="none", expected=None, messages=[{"role": "user", "content": "Reply:\nBonjour"}])])
     check = next(check for check in plain.checks if check.id == "correctness")
     assert check.metrics.get("reason_code") == "scoring_disabled"
-    assert "configure an answer scorer or must_not_contain" in check.summary
+    assert "Configure an answer scorer or must_not_contain" in check.advice
     saved = [r.model_dump_json() for r in plain.requests]
     assert not any("forbidden_matches" in row or "must_not_contain" in row for row in saved)
 
@@ -617,8 +618,8 @@ def test_mixed_failures_keep_the_mismatch_step_and_add_the_forbidden_note(monkey
     check = next(check for check in report.checks if check.id == "correctness")
     assert check.status == "fail"
     assert "Forbidden text (must_not_contain) found in answers to pack:injected." in check.summary
-    assert "fix the mismatch" in check.summary
-    assert "; also review the answers to pack:injected: they contain must_not_contain text" in check.summary
+    assert "fix the mismatch" in check.advice
+    assert "; also review the answers to pack:injected: they contain must_not_contain text" in check.advice
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -637,11 +638,11 @@ def test_custom_fixture_forbidden_failures_at_concurrency_skip_the_sequential_re
     assert check.status == "fail"
     assert "Forbidden text (must_not_contain) found in answers to injected." in check.summary
     if mixed:
-        assert "must_not_contain text" in check.summary.split("To conclude,")[1]
+        assert "must_not_contain text" in check.advice
     else:
-        assert "--simultaneous-limit 1" not in check.summary and "fix the mismatch" not in check.summary
+        assert "--simultaneous-limit 1" not in shown(check).lower() and "fix the mismatch" not in shown(check).lower()
         assert "concurrent load may" not in check.summary
-        assert "they contain must_not_contain text; inspect each reply in context" in check.summary
+        assert "they contain must_not_contain text; inspect each reply in context" in check.advice
 
 
 @pytest.mark.parametrize("scorer,forbidden,refused", [

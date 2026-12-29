@@ -478,6 +478,8 @@ def test_logprob_coverage_gaps_follow_the_sample_count_branch(stream, gap, sente
     assert sentence in check.summary and check.reasons[0].code == "repetition_coverage_insufficient"
     _, comparison_reason = assess_logprobs(run.records, run.config.consistency, min_samples=2)
     assert comparison_reason.params["coverage_gaps"] == [gap, "too_few_positions"]
+    # The gap picks the step whatever reason leads: this lead alone would always ask for parallel serving.
+    assert check.advice.startswith("Enable parallel serving")
 
 
 def test_logprob_budget_stop_does_not_infer_delivery_from_zero_samples(monkeypatch):
@@ -496,6 +498,8 @@ def test_logprob_budget_stop_does_not_infer_delivery_from_zero_samples(monkeypat
         sentence="Token probability consistency or capability expectation is not satisfied",
         coverage_gaps=["too_few_positions"],
     )
+    assert "no_samples_sent" in check.metrics["logprobs"]["conditions"][-1]["coverage_codes"]
+    assert check.advice.startswith("Enable streaming (stream: true")
 
 
 # --- tools ---------------------------------------------------------------------------------------
