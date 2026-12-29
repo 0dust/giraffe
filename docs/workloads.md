@@ -408,9 +408,9 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   That leaves about 750 KB for the image files of all cases together. A custom fixture
   file (`custom_fixtures`) has no such limit.
 - **What is saved:** the type, size and SHA-256 of each image, as
-  `omitted:image/png;bytes=1234;sha256=...`. The image data is not written to reports,
-  the run journal or logs, and is not shown in results or by `giraffe validate` and
-  `giraffe preview`. If the server quotes the image data in an error or an answer, or a
+  `omitted:image/png;bytes=1234;sha256=...`. Except in the cases described here and under
+  **Scale-down limits**, the image data is not written to reports, the run journal or logs,
+  and is not shown in progress, results or by `giraffe validate` and `giraffe preview`. If the server quotes the image data in an error or an answer, or a
   server or collector reports it as a name or an ID, Giraffe replaces it with
   `[image data omitted 3f2a91c04b7e]` before saving it or sending it to a judge. The code is
   the start of the SHA-256 of the replaced characters, so different names and IDs stay
@@ -421,6 +421,20 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   a data URL prefix may not be recognized. Files and commands you ask for that must run again keep the images:
   `--save-config`, imported datasets, and in the UI the configuration export and
   **Copy CLI** before a run.
+- **Scale-down limits:** two rare cases of the [scale-down check](#scale-down-continuity)
+  are not handled. Both need a deployment that puts the data of a submitted image in its IDs.
+  - *The removal marker names a replica whose ID contains image data.* The marker is kept as
+    entered, so it does not match the collector's cleaned ID. All three results are
+    inconclusive, even if the removal broke answers. The image data also appears in live
+    progress, the run journal, a report recovered from it, and the control files that stay in
+    the run folder (`.scale-down-event.json` and `.scale-down-status.json`, or `.web.json` for
+    a run from the UI). The report of a run that finishes normally does not contain it. To
+    avoid this, leave the replica ID out of the marker: it is optional, and the collector's
+    evidence identifies the replica.
+  - *The collector reports an ID close to the limit of 256 characters that contains a short
+    piece of image data.* The replacement text has 33 characters, so it can make the ID too
+    long. The run then ends with exit code 4 and saves no JSON or HTML report. To avoid this,
+    use shorter IDs in the collector's export.
 - **Run again:** `giraffe run --from RUN_DIR` needs the original questions. For a request
   pack, add `--request-pack FILE`. Custom fixtures are read again from their file, so keep
   it in place and do not add the flag. Two runs count as the same workload only if their images are
