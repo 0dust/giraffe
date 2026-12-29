@@ -614,10 +614,6 @@ def test_labels_cover_every_stop_kind_and_termination_reason():
     assert "shutdown" not in states.STOP_SOFT_KINDS
     assert set(summary_model.STOP_LABELS) == set(states.STOP_KINDS)
     source = (web.Path(web.__file__).parent / "static" / "run-view.mjs").read_text()
-    kinds = re.search(r"const stopLabels=\{(.*?)\};", source)[1]
-    assert dict(re.findall(r"(\w+):'([^']*)'", kinds)) == summary_model.STOP_LABELS
-    reasons = re.search(r"const stopReasonKinds=\{(.*?)\};", source)[1]
-    assert dict(re.findall(r"'([^']+)':'([^']+)'", reasons)) == states.STOP_REASON_KIND
     termination = re.search(r"const labels=\{(request_timeout:.*?)\};", source)[1]
     labelled = set(re.findall(r"(\w+):'", termination))
     assert "server_shutdown" in AUTHORITATIVE_TERMINATION_REASONS

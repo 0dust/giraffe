@@ -878,9 +878,10 @@ def test_scoring_facts_reject_unbounded_unknown_strings():
 
 
 
+USER_STOP = {'stop_cause': {'kind': 'user', 'text': states.STOP_CANCELLED_BY_USER, 'scope': None}}
 STOP_CASES = [
     (states.STOP_MAX_DURATION, ['max_duration_seconds'], {}, 'maximum duration', '--max-duration'),
-    (states.STOP_CANCELLED_BY_USER, [], {}, 'stopped', 'Rerun'),
+    (states.STOP_CANCELLED_BY_USER, [], USER_STOP, 'stopped', 'Rerun'),
     (states.STOP_REQUEST_BUDGET, ['max_requests'], {}, 'request budget', '--max-requests'),
     (states.STOP_ERROR_THRESHOLD, [], {}, 'error threshold', '--stop-after-errors'),
     (None, [], {'target_abort_reasons': {'t': 'SECRET-URL'}}, 'stopped responding', 'reachable'),
@@ -1132,7 +1133,7 @@ def test_judging_stop_attribution_respects_phase(stop, limits, expected, mixed):
         rows.append(record('cancelled', status='cancelled', valid=False, termination_reason='run_duration_limit',
                            check_ids=['correctness']))
     value = report(rows, config={'targets': [{'name': 't'}], 'checks': ['correctness']},
-                   abort_reason=stop, limits_reached=limits)
+                   abort_reason=stop, limits_reached=limits, observations=USER_STOP if expected else {})
     row = summary(value)['metrics']['correctness']
     assert ('The run was stopped' in row['reason']) is expected
     assert '--max-duration' not in row['action'] and '--max-requests' not in row['action']

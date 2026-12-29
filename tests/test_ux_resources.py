@@ -1,7 +1,11 @@
 """RAM measurements and guardrails remain distinct from saved disk storage."""
 
-from giraffe.models import RunConfig
+import json
 
+from giraffe.models import RunConfig
+from giraffe.run_wire import api_report
+
+from tests.summary_fixtures import check, report
 from tests.test_run_limits_phase6_ui import Markup, rendered_form
 from tests.test_ux_results import run_render_checks
 
@@ -69,20 +73,29 @@ assert.match(html,/Run could not finish/);assert.match(html,/Export failed/);ass
 
 
 def test_memory_stop_verdict_is_inconclusive_without_erasing_blocked_checks():
-    run_render_checks(r"""
-const value=report([check('access','blocked')],{overall:'inconclusive',abort_reason:'memory limit reached',observations:{resources:{memory_limit_reached:true,memory_limit_stopped_run:true,memory_interrupted_checks:[{target:'local',id:'access'}]}}});
-let html=detail(value);
+    def value(checks, overall):
+        return api_report(report(checks, overall=overall, abort_reason="memory limit reached", observations={"resources": {
+            "memory_limit_reached": True, "memory_limit_stopped_run": True,
+            "memory_interrupted_checks": [{"target": "local", "id": "access"}]}}))
+
+    blocked = value([check("access", "blocked")], "inconclusive")
+    failed = value([check("access", "blocked"), check("correctness", "fail")], "fail")
+    run_render_checks(f"const blocked={json.dumps(blocked)},failed={json.dumps(failed)};" + r"""
+let html=detail(blocked);
 assert.match(html,/result-heading inconclusive/);assert.match(html,/<h1>Run stopped with partial results<\/h1>/);assert.doesNotMatch(html,/result-heading blocked/);
 assert.match(html,/Recorded blocked reason/);
-value.checks.push(check('correctness','fail'));value.overall='fail';html=detail(value);
+html=detail(failed);
 assert.match(html,/result-heading fail/);assert.match(html,/<h1>1 check failed, 1 blocked<\/h1>/);
 """)
 
 
 def test_ram_growth_warning_preserves_completed_results_and_binary_units():
-    run_render_checks(r"""
-const resources={memory_limit_reached:true,memory_limit_stopped_run:false,memory_interrupted_checks:[],memory_limit_bytes:4096*1024**2,rss_at_start_bytes:8*1024**3,sampled_peak_rss_bytes:{traffic:12*1024**3},sampled_peak_growth_bytes:{traffic:4*1024**3}};
-let html=detail(report([check('access','pass')],{observations:{resources}}));
+    resources = {"memory_limit_reached": True, "memory_limit_stopped_run": False, "memory_interrupted_checks": [],
+                 "memory_limit_bytes": 4096 * 1024**2, "rss_at_start_bytes": 8 * 1024**3,
+                 "sampled_peak_rss_bytes": {"traffic": 12 * 1024**3}, "sampled_peak_growth_bytes": {"traffic": 4 * 1024**3}}
+    value = api_report(report([check("access", "pass")], observations={"resources": resources}))
+    run_render_checks(f"const value={json.dumps(value)},{{resources}}=value.observations;" + r"""
+let html=detail(value);
 assert.match(html,/result-heading pass/);assert.match(html,/<h1>Selected acceptance checks passed<\/h1>/);assert.doesNotMatch(html,/result-heading inconclusive|stopped with partial results/);
 assert.match(html,/Memory limit exceeded; completed checks keep their results. No work was stopped/);
 assert.match(html,/<dt>At run start<\/dt><dd>8 GiB/);assert.match(html,/<dt>Traffic RAM growth<\/dt><dd>4 GiB/);
@@ -103,11 +116,16 @@ assert.match(html,/not measured on this platform/);assert.match(html,/Memory gua
 
 
 def test_only_interrupted_required_checks_make_ram_verdict_inconclusive():
-    run_render_checks(r"""
-const resources={memory_limit_reached:true,memory_limit_stopped_run:true,memory_interrupted_checks:[{target:'second',id:'access'}]};
-const checks=[check('access','pass'),check('access','inconclusive',{target:'second',required:false})];
-let html=detail(report(checks,{observations:{resources}}));
+    def value(required, overall):
+        second = check("access", "inconclusive", required=required).model_copy(update={"target": "second"})
+        return api_report(report([check("access", "pass"), second], overall=overall, observations={"resources": {
+            "memory_limit_reached": True, "memory_limit_stopped_run": True,
+            "memory_interrupted_checks": [{"target": "second", "id": "access"}]}}))
+
+    values = [value(False, "pass"), value(True, "inconclusive")]
+    run_render_checks(f"const [optional,required]={json.dumps(values)};" + r"""
+let html=detail(optional);
 assert.match(html,/result-heading pass/);assert.match(html,/<h1>Selected acceptance checks passed<\/h1>/);assert.match(html,/unfinished work stopped with partial results/);
-checks[1].required=true;html=detail(report(checks,{overall:'inconclusive',observations:{resources}}));
+html=detail(required);
 assert.match(html,/result-heading inconclusive/);assert.match(html,/<article class="panel finding-check pass" data-finding="local:access"/);
 """)

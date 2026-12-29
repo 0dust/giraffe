@@ -101,6 +101,7 @@ def test_request_plan_uses_check_names_for_initial_and_repeated_requests():
 def test_results_respect_backend_optional_observations(gpu_status, required, overall):
     import json
     from giraffe.models import RunReport
+    from giraffe.run_wire import api_report
     from tests.test_ux_results import run_render_checks
 
     checks = [
@@ -116,7 +117,7 @@ def test_results_respect_backend_optional_observations(gpu_status, required, ove
                       finished_at='2026-10-29T00:00:01Z', overall=overall, checks=checks,
                       manifest={'config': {'targets': [{'name': 'local', 'model': 'm'}],
                                            'checks': ['access', 'gpu', 'prefix']}})
-    run_render_checks('const value=' + value.model_dump_json() + ';const expected='
+    run_render_checks('const value=' + json.dumps(api_report(value)) + ';const expected='
                       + json.dumps(overall) + r''';
 const html=detail(value);
 assert(!html.includes('undefined'));

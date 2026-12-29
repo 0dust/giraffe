@@ -40,7 +40,8 @@ async function browser(config=defaults,hash='#new'){
       paths.push(path);
       const body=path==='/api/bootstrap'?{config:structuredClone(config),suite_version:'0.3.0'}:
         path==='/api/baselines'?{baselines:[]}:path==='/api/runs'?{runs:[]}:
-        {id:decodeURIComponent(path.slice('/api/runs/'.length)),state:'completed',report:{run_id:'suite-run',overall:'inconclusive',checks:[],requests:[],manifest:{config}}};
+        {id:decodeURIComponent(path.slice('/api/runs/'.length)),state:'completed',report:{run_id:'suite-run',overall:'inconclusive',
+          finding:{headline:'Recorded headline',detail:''},comparison_summary:{current_acceptance:'inconclusive',comparison_status:'absent'},checks:[],requests:[],manifest:{config}}};
       return {ok:true,json:async()=>body};
     }};
   const app=await loadApp(context);
@@ -204,7 +205,7 @@ document.activeElement=null;runViewState.mosaicPage=0;
 await pollDetail(state.routeVersion);assert.equal(runViewState.mosaicPage,2);assert.equal(runViewState.mosaicFollow,true);
 // Ending a run keeps the shown page even when following was enabled.
 runViewState.mosaicPage=0;
-next={id:'live',state:'completed',report:{run_id:'live',overall:'inconclusive',checks:[],
+next={id:'live',state:'completed',report:{run_id:'live',overall:'inconclusive',finding:{headline:'Recorded headline',detail:''},comparison_summary:{current_acceptance:'inconclusive',comparison_status:'absent'},checks:[],
  requests:Array.from({length:600},(_,i)=>({id:'request-'+i,status:'completed'})),manifest:{config:state.config}}};
 await pollDetail(state.routeVersion);assert.equal(runViewState.mosaicPage,0);
 assert.doesNotMatch(nodes['#main'].innerHTML,/mosaic-live|Following live/);
@@ -310,7 +311,12 @@ await assert.rejects(api('/api/config/validate'),error=>error.message==='targets
 
 
 def test_run_summary_heads_connection_failures_without_capacity_wording():
-    run_browser_script(r"""
+    from giraffe.run_wire import api_report
+    from tests.summary_fixtures import check, report
+
+    findings = [api_report(report([check("load", "inconclusive")], overall="inconclusive", observations=observations))["finding"]
+                for observations in ({"summary": "Could not connect to <local> (ConnectError); no checks could run"}, {})]
+    run_browser_script(f"const findings={json.dumps(findings)};" + r"""
 const page=await browser(defaults,'#runs/connection-failure');await page.run('init()');
 page.run(`
 const report=state.detail.report;
@@ -319,6 +325,7 @@ report.checks=[{id:'load',title:'Load test',target:'local',status:'inconclusive'
 report.requests=[{id:'failed-request',fixture_id:'short',target:'local',scenario:'initial',status:'failed',error:'ConnectError',elapsed_ms:1}];
 const summary='Could not connect to <local> (ConnectError); no checks could run';
 report.observations={summary};
+report.finding=${JSON.stringify(findings[0])};
 const before=JSON.stringify(report);
 renderDetail();
 const markup=nodes['#main'].innerHTML,heading=markup.split('<div class="report-toolbar')[0];
@@ -330,7 +337,7 @@ assert.equal(report.checks[0].status,'inconclusive');assert.equal(report.overall
 assert.equal(JSON.stringify(report),before);
 // Reports written before observations.summary retain their existing headline and guidance.
 for(const observations of [undefined,{}, {summary:''}, {summary:'  '}, {summary:null}]){
-  report.observations=observations;renderDetail();
+  report.observations=observations;report.finding=${JSON.stringify(findings[1])};renderDetail();
   const fallback=nodes['#main'].innerHTML.split('<div class="report-toolbar')[0];
   assert.match(fallback,/<h1>Load test is inconclusive<\\/h1>/);
   assert.match(nodes['#main'].innerHTML,/Highest tested acceptable arrival rate: not established/);

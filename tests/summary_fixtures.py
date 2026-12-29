@@ -2,7 +2,7 @@
 import io
 from pathlib import Path
 
-from giraffe import states
+from giraffe import reason_codes as rc, states
 from giraffe.models import CheckResult, RunReport
 from giraffe.summary_model import build_run_summary
 from giraffe.terminal_summary import Terminal, summary_lines
@@ -28,9 +28,16 @@ def check(id, status, summary=None, **extra):
                        summary=summary or f"Recorded {status} reason.", **extra)
 
 
+def not_selected(id, summary="Not selected.", **extra):
+    return check(id, "skipped", summary, required=False, reasons=[rc.reason("not_selected")], **extra)
+
+
 def report(checks, *, overall="pass", selected=None, targets=("local",), **extra):
     config = {"targets": [{"name": name, "model": "tiny", "url": f"http://{name}/v1"} for name in targets],
               "checks": selected if selected is not None else [c.id for c in checks if c.status != "skipped"]}
+    if kind := states.STOP_REASON_KIND.get(extra.get("abort_reason")):
+        cause = {"stop_cause": {"kind": kind, "text": extra["abort_reason"], "scope": None}}
+        extra["observations"] = {**cause, **extra.get("observations", {})}
     return RunReport(run_id="run", started_at="2026-11-29T10:00:00+00:00", finished_at="2026-11-29T10:00:05.5+00:00",
                      overall=overall, manifest={"config": config}, checks=checks, **extra)
 
@@ -61,7 +68,7 @@ def full_report():
     from tests.test_check_intent_round2_core import record
 
     value = with_unavailable_probe(report(
-        [check("access", "pass"), check("correctness", "fail"), check("json", "skipped", "Not selected.")],
+        [check("access", "pass"), check("correctness", "fail"), not_selected("json")],
         overall="fail", selected=["access", "correctness"], requests=[record(target="local", scenario="initial")],
         abort_reason="maximum run duration reached"))
     value.observations["targets"]["local"]["serving_telemetry"] = {"snapshots": [{"status": "available"}]}

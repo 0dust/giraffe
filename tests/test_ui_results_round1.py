@@ -14,14 +14,16 @@ def test_hashchange_after_tab_navigation_does_not_steal_focus():
 """, dom=True)
 
 
-def test_user_stop_uses_exact_reason_and_authoritative_finished_count():
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_user_stop_uses_the_recorded_kind_and_authoritative_finished_count():
     run_render_checks(r"""
-const value=report([check('generation','inconclusive')],{overall:'inconclusive',abort_reason:'cancelled by user',requests:[{status:'completed'}]});
+const value=report([check('generation','inconclusive')],{overall:'inconclusive',abort_reason:'cancelled by user',
+ observations:{stop_cause:{kind:'user',text:'cancelled by user',scope:null}},requests:[{status:'completed'}]});
 const html=detail(value,{progress:{completed:16,request_counts:requestCounts({sent:16,budget_counted:16})},request_plan:{planned_total:20}});
 assert.match(html,/16 of 20 planned requests counted/);
-for(const reason of ['User queue exhausted','Not cancelled by user','cancelled by user: memory limit'])assert.equal(userStopped({...value,abort_reason:reason}),false);
-assert.equal(userStopped({...value,abort_reason:'Cancelled by user'}),true);
-state.detail={id:'old',state:'cancelled'};assert.equal(userStopped({...value,abort_reason:null}),false);
+assert.equal(userStopped({stop_kind:'user',abort_reason:'Reworded stop.'}),true);
+for(const stop_kind of ['duration','memory','shutdown',null,undefined])
+ assert.equal(userStopped({stop_kind,abort_reason:'cancelled by user',progress:{abort_reason:'cancelled by user'}}),false);
 """)
 
 
@@ -93,7 +95,7 @@ def test_baseline_groups_condition_rows_discloses_noise_and_links_to_section():
 (async()=>{
  const row=(metric,status,extra={})=>({check:'generation',scenario:'warm',metric,status,baseline:10,current:10,reason:'No material worsening detected in these samples.',...extra});
  const baseline={run_id:'old',status:'pass',targets:[{target:'local',comparisons:[row('latency_ms','pass'),row('first_output_ms','inconclusive',{reason:'Too few samples.'})],load_test:{status:'pass',reason:'Load qualification improved.',points:[{status:'pass',reason:'Current load passes.',baseline:{type:'combinations',shape:'short_short',pattern:'concurrent',level:2,status:'fail'},current:{type:'combinations',shape:'short_short',pattern:'concurrent',level:2,status:'pass'}}]}}]};
- detail(report([check('access','pass')],{baseline}));assert.match($('.baseline-delta').textContent,/2 measurements · 1 with warnings/);
+ detail(report([check('access','pass')],{baseline}));$('.comparison-summary').innerHTML=renderBaselineSummary({baseline});assert.match($('.baseline-delta').textContent,/2 measurements · 1 with warnings/);
  const html=renderComparison(state.detail.report);assert.equal((html.match(/data-metric=/g)||[]).length,2);assert.match(html,/Too few samples/);assert.doesNotMatch(html,/No material worsening detected in these samples/);assert.match(html,/Load qualification improved/);assert.match(html,/data-comparison-group/);assert.match(html,/Current load passes/);
  const link=$('.baseline-delta a');assert.equal(link.getAttribute('href'),'#runs/saved-run/results/comparison');await listeners.click({target:link,preventDefault(){}});await route();assert($('#report-baseline-reference').open);assert.equal(document.activeElement,$('#report-baseline-reference summary'));
 })()
@@ -122,7 +124,7 @@ def test_baseline_94_rows_stay_grouped_and_summary_counts_all_evidence():
     run_render_checks(r"""
 const comparisons=Array.from({length:94},(_,index)=>({check:'generation',scenario:'warm',metric:'metric_'+index,status:index<64?'pass':'inconclusive',baseline:10,current:10,reason:index<64?'No material worsening detected in these samples.':'No eligible samples.'}));
 const value=report([check('access','pass')],{baseline:{run_id:'before-upgrade',targets:[{target:'local',comparisons}]}});
-const hero=detail(value);assert.match(hero,/vs baseline before-upgrade: 94 measurements · 30 with warnings/);
+detail(value);assert.match(renderBaselineSummary({baseline:value.baseline}),/vs baseline before-upgrade: 94 measurements · 30 with warnings/);
 const html=renderComparison(value);assert.equal((html.match(/data-comparison-group=/g)||[]).length,1);assert.equal((html.match(/data-metric=/g)||[]).length,94);
 assert.equal((html.match(/Median · No material regression/g)||[]).length,64);assert.equal((html.match(/Median · Warning/g)||[]).length,30);assert.match(html,/No eligible samples/);
 runViewState.comparisonFilter='with_warnings';const filtered=renderComparison(value);assert.equal((filtered.match(/data-metric=/g)||[]).length,30);

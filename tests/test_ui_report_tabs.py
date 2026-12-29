@@ -27,7 +27,7 @@ function performanceFixture(target='local',windowId='full') {
 
 def test_saved_report_defaults_to_results_with_honest_performance_kpis_and_windows():
     run_render_checks(PERFORMANCE + r"""
-detail(report([check('correctness','pass'),check('capacity','inconclusive'),check('skipped','skipped')],{performance:performanceFixture()}));
+detail(report([check('correctness','pass'),check('capacity','inconclusive'),notSelected('skipped')],{performance:performanceFixture()}));
 const tabs=$$('[role="tab"]');assert.equal(tabs.length,2);
 assert.deepEqual(tabs.map(tab=>tab.textContent),['Results','Performance']);
 assert.equal($('#tab-results').getAttribute('aria-selected'),'true');
@@ -131,7 +131,7 @@ def test_results_put_single_check_findings_before_collapsed_conditions_and_diagn
     run_render_checks(r"""
 const record={id:'request-1',target:'local',scenario:'initial',status:'completed',valid:true,score:true};
 detail(report([check('correctness','fail',{summary:'A required answer was wrong',evidence_ids:['request-1']})],{
-  requests:[record],abort_reason:'Stopped after endpoint errors',conditions:[{target:'local',condition_id:'initial',check_id:'correctness',name:'Initial request',aggregate_status:'failed',planned:1,planned_kind:'exact',started:1,running:0,completed:1,failed:1,not_started:0}]
+  finding:{headline:'Answer correctness failed',detail:''},requests:[record],abort_reason:'Stopped after endpoint errors',conditions:[{target:'local',condition_id:'initial',check_id:'correctness',name:'Initial request',aggregate_status:'failed',planned:1,planned_kind:'exact',started:1,running:0,completed:1,failed:1,not_started:0}]
 }),{state:'completed'});
 chooseReportTab('results');
 const panel=$('#report-results'),html=panel.innerHTML;

@@ -42,8 +42,6 @@ def run_stop_cause(report, target=None):
         if code not in {"user_stop", "memory"} and (observations.get("target_abort_reasons") or {}).get(target):
             code = "endpoint_unresponsive"
         return (code, _STOP_MESSAGES[code]) if code else None
-    if report.abort_reason in {states.STOP_CANCELLED_BY_USER, states.STOP_RUN_CANCELLED} or observations.get("user_stop_scope"):
-        return "user_stop", _STOP_MESSAGES["user_stop"]
     if observations.get("resources", {}).get("memory_limit_reached"):
         return "memory", _STOP_MESSAGES["memory"]
     if (observations.get("target_abort_reasons") or {}).get(target):

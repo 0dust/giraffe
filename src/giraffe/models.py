@@ -3406,4 +3406,6 @@ def overall_status(checks: list[CheckResult], abort_reason: str | None = None, *
         return "inconclusive"
     if all(check.status == "skipped" for check in required):
         return "skipped"
+    if any(check.status == "skipped" for check in required):
+        return "inconclusive"
     return "pass"

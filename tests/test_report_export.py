@@ -852,7 +852,7 @@ console.log(JSON.stringify(texts.join('\\n')));
 
 @pytest.mark.parametrize("outcome", ["pass", "fail", "stopped"])
 def test_the_page_without_javascript_leads_with_the_cli_and_run_page_headline(tmp_path, capsys, outcome):
-    """A7: the noscript fallback uses run_headline, the Python port of the run page's mainFinding."""
+    """A7: the noscript fallback uses run_headline, which the run page shows too."""
     from giraffe.reporting import write_report
     from giraffe.summary_model import run_headline
     from tests.summary_fixtures import check, report

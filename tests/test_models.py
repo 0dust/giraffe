@@ -26,6 +26,21 @@ def test_optional_missing_telemetry_does_not_block_api_checks():
     assert overall_status([serving, gpu]) == "pass"
 
 
+def test_a_required_check_that_did_not_run_withholds_a_pass():
+    def checks(*rows):
+        return [CheckResult(id=f"check-{index}", target="t", title="Check", status=status, summary="", required=required)
+                for index, (status, required) in enumerate(rows)]
+
+    passed, skipped, optional = ("pass", True), ("skipped", True), ("skipped", False)
+    assert overall_status(checks(passed, skipped)) == "inconclusive"
+    assert overall_status(checks(skipped, skipped)) == "skipped"
+    assert overall_status(checks(passed, optional)) == "pass"
+    assert overall_status(checks(passed, skipped, ("fail", False))) == "fail"
+    assert overall_status(checks(passed, skipped, ("blocked", True))) == "blocked"
+    assert overall_status(checks(skipped, ("blocked", True)), memory_limit_interrupted=True) == "inconclusive"
+    assert overall_status(checks(skipped, skipped), "cancelled by user") == "inconclusive"
+
+
 def test_request_overrides_cannot_escape_token_or_concurrency_budget():
     with pytest.raises(ValidationError, match="request_options"):
         RunConfig(targets=[Target(name="local", url="http://localhost", model="example")], request_options={"n": 100})

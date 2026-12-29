@@ -281,7 +281,7 @@ def test_saved_analysis_skips_live_report_even_if_a_file_exists(tmp_path):
 @pytest.mark.parametrize(("code", "kind", "detail"), [
     ([], "duration", "Inconclusive"),
     ({}, "duration", "Inconclusive"),
-    ("time_limited", ["duration"], "Not finished (time limit reached)"),
+    ("time_limited", ["duration"], "Not finished (run stopped)"),
     ("time_limited", "duration", "Not finished (time limit reached)"),
 ])
 def test_stopped_run_detail_uses_only_known_reason_codes(tmp_path, code, kind, detail):

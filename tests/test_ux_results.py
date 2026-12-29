@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from giraffe.capabilities import capabilities
+from giraffe.run_wire import api_report
 
 
 def run_render_checks(
@@ -40,14 +41,20 @@ function check(id,status,extra={}) {
   return {id,target:'local',title:id+' check',status,required:true,
     summary:'Recorded '+status+' reason',metrics:{},evidence_ids:[],...extra};
 }
+function notSelected(id,extra={}) {
+  return check(id,'skipped',{required:false,summary:'Not selected for this run.',reasons:[{code:'not_selected'}],...extra});
+}
+// Python's decisions (run_wire.api_report) are given, never derived here; tests about them set their own.
 function report(checks,extra={}) {
   return {run_id:'saved-run',overall:'pass',started_at:'2026-10-15T10:00:00Z',
     finished_at:'2026-10-15T10:00:10Z',requests:[],checks,
     manifest:{config:{targets:[{name:'local',model:'test-model',url:'http://localhost:8000/v1'}],
-      checks:checks.filter(c=>c.status!=='skipped').map(c=>c.id),limits:{}}},...extra};
+      checks:checks.filter(c=>c.status!=='skipped').map(c=>c.id),limits:{}}},
+    finding:{headline:'Recorded headline',detail:''},
+    comparison_summary:{current_acceptance:extra.overall||'pass',comparison_status:extra.baseline?extra.baseline.status||'inconclusive':'absent'},...extra};
 }
 function detail(value,extra={}) {
-  state.detail={id:'saved-run',state:'completed',report:value,...extra};
+  state.detail={id:'saved-run',state:'completed',stop_kind:value?.observations?.stop_cause?.kind??null,report:value,...extra};
   runViewState.tab='checks';runViewState.selectedCheck=null;renderDetail();return nodes['#main'].innerHTML;
 }
 `+ASSERTIONS);
@@ -320,10 +327,24 @@ renderRuns();assert(search.focused);assert.equal(search.start,1);assert.equal(se
 """)
 
 
+def python_decisions(value) -> dict:
+    """The verdict and headline Python gives this report, for the matching browser fixture."""
+    wire = api_report(value)
+    return {"finding": wire["finding"], "comparison_summary": wire["comparison_summary"]}
+
+
 def test_failures_and_partial_results_do_not_promote_saving_a_baseline():
-    run_render_checks(r"""
+    from tests.summary_fixtures import check, report
+
+    decided = {name: python_decisions(value) for name, value in {
+        "failed": report([check("correctness", "fail", metrics={"correct": 1, "scored": 3})], overall="fail"),
+        "stopped": report([check("access", "pass")], overall="inconclusive", abort_reason="maximum request budget reached"),
+        "optional": report([check("access", "pass"), check("gpu", "inconclusive", required=False)]),
+        "regressed": report([check("access", "pass")], overall="fail", baseline={"status": "fail"}),
+        "empty": report([], overall="inconclusive")}.items()}
+    run_render_checks(f"const decided={json.dumps(decided)};" + r"""
 const failed=report([check('correctness','fail',{
-  summary:'Expected <Paris>; inspect the returned answer.',metrics:{correct:1,scored:3},evidence_ids:['bad']})],{overall:'fail',requests:[{id:'bad',target:'local',status:'completed',score:false,output:'Lyon',evaluation:{expected:'Paris',expected_provided:true}}]});
+  summary:'Expected <Paris>; inspect the returned answer.',metrics:{correct:1,scored:3},evidence_ids:['bad']})],{...decided.failed,overall:'fail',requests:[{id:'bad',target:'local',status:'completed',score:false,output:'Lyon',evaluation:{expected:'Paris',expected_provided:true}}]});
 let html=detail(failed);
 assert.match(html,/<h1>Answer correctness: 1 of 3 correct<\/h1>/);
 assert.match(html,/Expected &lt;Paris&gt;/);
@@ -338,29 +359,51 @@ const passed=report([check('access','pass')]);
 html=detail(passed);
 assert.match(html,/class="button primary" data-action="baseline-dialog"/);
 assert.match(html,/applies to the endpoint and traffic tested here/);
-html=detail({...passed,abort_reason:'maximum request budget reached',overall:'inconclusive'});
+html=detail({...passed,...decided.stopped,abort_reason:'maximum request budget reached',overall:'inconclusive'});
 assert.match(html,/Run stopped with partial results/);
 assert.doesNotMatch(html,/class="button primary" data-action="baseline-dialog"/);
 html=detail(passed,{state:'error',error:'Could not save all artifacts'});
 assert.doesNotMatch(html,/class="button primary" data-action="baseline-dialog"/);
-html=detail({...passed,checks:[...passed.checks,check('gpu','inconclusive',{required:false})]});
+html=detail({...passed,...decided.optional,checks:[...passed.checks,check('gpu','inconclusive',{required:false})]});
 assert.match(html,/<h1>Selected acceptance checks passed<\/h1>/);
 assert.match(html,/class="button primary" data-action="baseline-dialog"/);
-html=detail({...passed,overall:'fail',baseline:{status:'fail'}});
+html=detail({...passed,...decided.regressed,overall:'fail',baseline:{status:'fail'}});
 assert.match(html,/A material regression was detected/);
 assert.match(html,/data-comparison-summary-section="comparison">Open full comparison/);
 assert.doesNotMatch(html,/data-action="show-failing"/);
-html=detail(report([]));
+html=detail(report([],decided.empty));
 assert.match(html,/<h1>No checks ran<\/h1>/);
 assert.doesNotMatch(html,/Selected acceptance checks passed|checks met their configured limits/);
 assert.doesNotMatch(html,/class="button primary" data-action="baseline-dialog"/);
 """)
 
 
-def test_skipped_checks_are_disclosed_without_misreporting_selection():
+@pytest.mark.realtime(reason="renders the run view in a Node subprocess")
+def test_result_heading_shows_the_acceptance_and_headline_python_decided():
     run_render_checks(r"""
+const acceptance=['pass','fail','inconclusive','blocked','skipped'];
+for(const status of acceptance)for(const current_acceptance of acceptance){
+  const value=report([check('access',status)],{overall:status,finding:{headline:'Python headline',detail:'Python detail'},
+    comparison_summary:{current_acceptance,comparison_status:'absent'}});
+  const html=detail(value);
+  assert.match(html,new RegExp('class="page-heading result-heading '+current_acceptance+'[ "]'));
+  assert.match(html,/<h1>Python headline<\/h1><p class="result-guidance">Python detail<\/p>/);
+  const failed=detail(value,{state:'error',error:'Disk full'});
+  assert.match(failed,/class="page-heading result-heading error[ "]/);
+  assert.match(failed,/<h1>Run could not finish<\/h1>/);
+}
+""")
+
+
+def test_skipped_checks_are_disclosed_without_misreporting_selection():
+    from tests.summary_fixtures import check, not_selected, report
+
+    decided = {"allSkipped": python_decisions(report([not_selected("json")], overall="inconclusive")),
+               "selectedSkipped": python_decisions(report([check("access", "pass"), check("tools", "skipped")],
+                                                          selected=["access", "tools"], overall="inconclusive"))}
+    run_render_checks(f"const decided={json.dumps(decided)};" + r"""
 const value=report([
-  check('json','skipped',{summary:'Not selected for this run.'}),
+  notSelected('json'),
   check('access','pass'),check('generation','inconclusive'),check('correctness','fail'),
   check('tools','skipped',{summary:'Server did not expose <tools>.'})
 ],{overall:'fail'});
@@ -377,13 +420,13 @@ runViewState.selectedCheck='local:tools';html=renderChecks(value);
 assert.match(html,/This check was skipped/);
 runViewState.selectedCheck='local:json';html=renderChecks(value);
 assert.doesNotMatch(html,/data-check="local:json"/);
-const allSkipped=report([check('json','skipped',{summary:'Not selected for this run.'})],{overall:'skipped'});
+const allSkipped=report([notSelected('json')],{...decided.allSkipped,overall:'inconclusive'});
 html=detail(allSkipped);
 assert.match(html,/<h1>No checks ran<\/h1>/);
 assert.match(html,/<details class="checks-not-selected">/);
 assert.equal(runViewState.selectedCheck,null);
 const selectedSkipped=report([check('access','pass'),check('tools','skipped',{
-  summary:'The server did not expose <tools>.'})]);
+  summary:'The server did not expose <tools>.'})],{...decided.selectedSkipped,overall:'inconclusive'});
 selectedSkipped.manifest.config.checks.push('tools');
 html=detail(selectedSkipped);
 assert.match(html,/<h1>Some selected checks did not run<\/h1>/);

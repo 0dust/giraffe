@@ -370,7 +370,7 @@ const recovered={abort_reason:'cancelled by user',observations:{request_counts:c
 const staleDetail={progress:{budget_used:99},request_plan:{planned_total:100}};
 assert.equal(countedRequests(recovered,staleDetail),null);
 assert.equal(countedRequests({}, {...staleDetail,summary:{request_counts:counts}}),null);
-const guidance=renderGuidance(recovered,staleDetail);
+const guidance=renderGuidance(recovered,{...staleDetail,stop_kind:'user'});
 assert.doesNotMatch(guidance,/requests counted|99|0 of/);
 assert.equal(guidance,'<p class="result-guidance">Partial results below.</p>');
 assert.match(renderRequestCounts(recovered),/Requests: counts unavailable for this recovered run · 2 saved observations/);
@@ -403,7 +403,7 @@ const saved=requestCounts({sent:3,budget_counted:3});
 const reportCounts=requestCounts({sent:2,budget_counted:2});
 const unavailable={available:false,complete:false,saved_observations:1};
 const currentReport={observations:{request_counts:unavailable},abort_reason:'cancelled by user',checks:[]};
-const currentDetail={report:currentReport,summary:{request_counts:{available:true}},progress:{request_counts:live},request_plan:{planned_total:5}};
+const currentDetail={stop_kind:'user',report:currentReport,summary:{request_counts:{available:true}},progress:{request_counts:live},request_plan:{planned_total:5}};
 assert.equal(bestKnownCounts(currentReport,currentDetail).budget_counted,4);
 assert.equal(countedRequests(currentReport,currentDetail),4);
 assert.match(renderGuidance(currentReport,currentDetail),/4 of 5 planned requests counted/);

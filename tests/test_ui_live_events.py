@@ -111,7 +111,7 @@ const page=await browser();await page.run('init()');
 await page.run(`
 (async()=>{
   const paths=[],scheduled=[];schedulePoll=(...args)=>scheduled.push(args);
-  const config=state.config,final={id:'live',state:'completed',seq:3,report:{run_id:'live',overall:'pass',checks:[],requests:[],manifest:{config}}};
+  const config=state.config,final={id:'live',state:'completed',seq:3,report:{run_id:'live',overall:'pass',finding:{headline:'Recorded headline',detail:''},comparison_summary:{current_acceptance:'pass',comparison_status:'absent'},checks:[],requests:[],manifest:{config}}};
   let detailReads=0,eventReads=0;
   api=async path=>{paths.push(path);
     if(path==='/api/runs/live')return ++detailReads===1?{id:'live',state:'running',seq:1,config,events:[]}:final;

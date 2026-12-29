@@ -61,7 +61,7 @@ for(const source of [ORIGINAL,BROKEN]){
   const context={assert,structuredClone,document:{querySelector:q=>q==='#main'?main:null,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}}};
   const app=await loadApp(context,{source});
   outcomes.push(app.run(`(()=>{patchHTML=(element,html)=>{element.innerHTML=html;};
-    state.detail={id:'stopped',state:'interrupted',error:'Stopped',report:null,summary:{overall:'inconclusive',abort_reason:'Cancelled by user',checks:[],request_counts:null}};
+    state.detail={id:'stopped',state:'interrupted',error:'Stopped',stop_kind:'user',report:null,summary:{overall:'inconclusive',abort_reason:'Cancelled by user',checks:[],request_counts:null}};
     try{renderDetail();return 'rendered';}catch(error){return error.name+': '+error.message;}})()`));
 }
 assert.equal(outcomes[0],'rendered');

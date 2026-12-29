@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
+from giraffe import reason_codes as rc
 from giraffe.ci_output import write_junit, write_summary_md
 from giraffe.models import CheckResult, RunReport
 from giraffe.summary_text import check_status_label
@@ -18,7 +19,8 @@ def report() -> RunReport:
             "targets": [{"name": "local", "model": "test-model", "url":
                 "https://user:p'ass@[::1]:8000/v1?api_key=SECRET#TOKEN"}]}},
         checks=[CheckResult(id=check, target="local", title=title, status=status, summary=reason,
-                            required=check != "gpu") for check, title, status, reason in [
+                            required=check not in {"gpu", "context"},
+                            reasons=[rc.reason("not_selected")] if check == "context" else []) for check, title, status, reason in [
             ("access", "Endpoint access", "pass", "Connected"),
             ("json", "JSON format", "fail", "Invalid <JSON> & syntax"),
             ("tools", "Tool calling", "inconclusive", "No comparable samples"),

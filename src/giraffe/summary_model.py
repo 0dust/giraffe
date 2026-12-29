@@ -2,7 +2,7 @@
 
 ``RunSummary`` is built once from a report and rendered by the terminal printer and by the CI Markdown and
 JUnit exports, so they cannot disagree. It holds facts and the one-line finding; the words around them live in
-``summary_text``. ``run_headline`` mirrors ``mainFinding`` in ``static/app.js``; tests keep the two in step.
+``summary_text``. The run page shows ``run_headline`` and ``headline_detail`` as the wire's ``finding``.
 """
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_
 from .reporting import comparison_summary, ollama_version, request_count_breakdown, request_count_summary
 from .server_errors import server_error_lines
 from .speculation import observe_speculation
+from .stop_cause import stop_kind_of
 
 ATTENTION_ORDER = {status: rank for rank, status in enumerate((
     states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIVE, states.CHECK_SKIPPED, states.CHECK_PASS))}
@@ -266,24 +267,13 @@ def check_name(check: CheckResult) -> str:
     return CHECK_NAMES.get(check.id) or check.title
 
 
-def unselected_check(check: CheckResult, report: RunReport) -> bool:
-    """Skipped because the run did not select it; the one definition (``unselectedCheck`` in app.js).
-
-    The configured check list decides when the report has one, so an explicitly selected skip stays a result.
-    Otherwise the runner's wording does: "Not selected." for checks it lists without running them, and
-    "Not selected for this run." in older reports."""
-    if check.status != states.CHECK_SKIPPED:
-        return False
-    configured = _config(report).get("checks")
-    if isinstance(configured, list):
-        return check.id not in configured
-    return re.fullmatch(r"Not selected(?: for this run)?\.?", check.summary or "", re.I) is not None
+def unselected_check(check: CheckResult) -> bool:
+    """Skipped because the run did not select it, by its recorded reason code (``unselectedCheck`` in run-view.mjs)."""
+    return check.status == states.CHECK_SKIPPED and any(reason.code == "not_selected" for reason in check.reasons)
 
 
 def user_stopped(report: RunReport) -> bool:
-    # Parity with userStopped in app.js, which matches this text case-insensitively; the runner writes
-    # states.STOP_CANCELLED_BY_USER.
-    return re.fullmatch(r"cancel(?:l)?ed by user", report.abort_reason or "", re.I) is not None
+    return stop_kind_of(report) == states.STOP_KIND_USER
 
 
 def short_reason(reason: str) -> tuple[str, str]:
@@ -307,7 +297,7 @@ ISSUE_ORDER = (states.CHECK_FAIL, states.CHECK_BLOCKED, states.CHECK_INCONCLUSIV
 # Reason codes of an inconclusive check that a run stop cut short (the runner's interrupted checks).
 STOPPED_REASON_CODES = frozenset({"unfinished", "cancelled", "run_stopped", "budget_limited", "time_limited"})
 NOT_FINISHED = "not finished"
-# Why the run stopped, in a few words for "Not finished (…)" (``stopLabels`` in run-view.mjs).
+# Why the run stopped, in a few words for "Not finished (…)".
 STOP_LABELS = {states.STOP_KIND_USER: "stopped by you", states.STOP_KIND_SHUTDOWN: "shut down",
                states.STOP_KIND_CANCELLED: "run cancelled",
                states.STOP_KIND_DURATION: "time limit reached", states.STOP_KIND_REQUEST_BUDGET: "request limit reached",
@@ -318,15 +308,11 @@ STOP_LABELS = {states.STOP_KIND_USER: "stopped by you", states.STOP_KIND_SHUTDOW
 
 def stop_label(report: RunReport) -> str:
     """The stop in a few words; the full reason stays in the details."""
-    cause = report.observations.get("stop_cause")
-    kind = cause.get("kind") if isinstance(cause, dict) else None
-    if not isinstance(kind, str) or not kind:
-        kind = states.STOP_REASON_KIND.get(report.abort_reason or "")
-    return STOP_LABELS.get(kind, "run stopped")
+    return STOP_LABELS.get(stop_kind_of(report), "run stopped")
 
 
 def unfinished_by_stop(check: CheckResult, report: RunReport) -> bool:
-    """Inconclusive only because the run stopped before it finished (``unfinishedByStop`` in run-view.mjs)."""
+    """Inconclusive only because the run stopped before it finished."""
     code = check.metrics.get("reason_code")
     return (bool(report.abort_reason) and check.status == states.CHECK_INCONCLUSIVE
             and isinstance(code, str) and code in STOPPED_REASON_CODES)
@@ -334,7 +320,7 @@ def unfinished_by_stop(check: CheckResult, report: RunReport) -> bool:
 
 def _attention(report: RunReport) -> list[tuple[str, CheckResult]]:
     """(group, check) for every check that keeps the run from passing, failed first; a check the stop left
-    unfinished is grouped apart from one that ran and could not conclude (``attention`` in run-view.mjs)."""
+    unfinished is grouped apart from one that ran and could not conclude."""
     rows = []
     for check in report.checks:
         if check.id == states.CHECK_ID_BASELINE:
@@ -389,7 +375,7 @@ def _counted(report: RunReport) -> list[tuple[str, CheckResult]] | None:
 
 
 def run_headline(report: RunReport) -> str:
-    """The one-line finding the run-detail page leads with (``mainFinding`` in run-view.mjs).
+    """The one-line finding the run-detail page leads with.
 
     It speaks for the whole run: one check needing attention is named, several are counted and
     ``headline_detail`` names them. Checks the run's stop left unfinished are counted apart."""
@@ -417,7 +403,7 @@ def run_headline(report: RunReport) -> str:
     baseline = (report.baseline or {}).get("status")
     if baseline == states.CHECK_FAIL:
         return "A material regression was detected"
-    if any(check.required is not False and check.status == states.CHECK_SKIPPED and not unselected_check(check, report)
+    if any(check.required is not False and check.status == states.CHECK_SKIPPED and not unselected_check(check)
            for check in checks):
         return "Some selected checks did not run"
     if all(check.status == states.CHECK_SKIPPED for check in checks):
@@ -429,7 +415,7 @@ def run_headline(report: RunReport) -> str:
 
 
 def headline_detail(report: RunReport) -> str:
-    """Names the checks a counted or stopped-run headline is about (``headlineDetail`` in run-view.mjs); else empty.
+    """Names the checks a counted or stopped-run headline is about; else empty.
 
     The terminal, CI summary, run page and export all put this line directly under the headline."""
     if user_stopped(report) or report.abort_reason == states.STOP_RUN_CANCELLED:
@@ -455,7 +441,7 @@ def result_guidance(report: RunReport) -> str:
     """The next step after a clean pass (``resultGuidance`` in run-view.mjs)."""
     checks = [check for check in report.checks if check.id != states.CHECK_ID_BASELINE]
     if (not report.baseline and report.overall == states.CHECK_PASS and any(c.status == states.CHECK_PASS for c in checks)
-            and all(c.status == states.CHECK_PASS or unselected_check(c, report) for c in checks)):
+            and all(c.status == states.CHECK_PASS or unselected_check(c) for c in checks)):
         return ("The recorded checks met their configured limits. Save a baseline to compare your next change. "
                 "This result applies to the endpoint and traffic tested here.")
     return ""
@@ -545,7 +531,7 @@ def checks_with_baseline_notes(report: RunReport) -> list[tuple[CheckResult, str
     """Each selected check with its own result, and a note when a baseline regression touches it."""
     config = _config(report)
     checks = [check for check in report.checks
-              if check.id != states.CHECK_ID_BASELINE and not unselected_check(check, report)]
+              if check.id != states.CHECK_ID_BASELINE and not unselected_check(check)]
     selected = config.get("checks")
     if report.overall == states.CHECK_BLOCKED and isinstance(selected, list):
         present = {(check.target, check.id) for check in checks}
@@ -668,7 +654,7 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
                       directory: Path | None = None, task_results: tuple[TaskResult, ...] = ()) -> RunSummary:
     targets = target_names(report)
     target = next((item for item in _config(report).get("targets") or [] if isinstance(item, dict)), {})
-    unselected = {check.id: check_name(check) for check in report.checks if unselected_check(check, report)}
+    unselected = {check.id: check_name(check) for check in report.checks if unselected_check(check)}
     selected = _config(report).get("checks")
     if not isinstance(selected, list):
         selected = list(dict.fromkeys(check.id for check in report.checks if check.id not in unselected))

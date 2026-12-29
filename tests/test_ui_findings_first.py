@@ -19,7 +19,7 @@ runViewState.reportView.id=null;location.hash='#runs/saved-run/performance';deta
 
 def test_findings_show_answer_difference_and_disclose_unselected_and_diagnostics():
     run_render_checks(r"""
-const value=report([check('correctness','fail',{summary:'Wrong city.',evidence_ids:['bad']}),check('json','skipped',{summary:'Not selected for this run.'})],{overall:'fail',requests:[{id:'bad',target:'local',scenario:'correctness',status:'completed',score:false,output:'Lyon',evaluation:{expected:'Paris',expected_provided:true}}]});
+const value=report([check('correctness','fail',{summary:'Wrong city.',evidence_ids:['bad']}),notSelected('json')],{overall:'fail',requests:[{id:'bad',target:'local',scenario:'correctness',status:'completed',score:false,output:'Lyon',evaluation:{expected:'Paris',expected_provided:true}}]});
 const html=detail(value);
 assert.match(html,/Show failing requests/);assert.match(html,/Expected:.*Paris/);assert.match(html,/Received:.*Lyon/);
 assert.doesNotMatch(html,/verdict-word|Acceptance failed|check-verdicts|data-check="local:json"/);
@@ -31,7 +31,7 @@ assert.match(html,/<p class="finding-check-reason">Wrong city\.<\/p>/);
 
 def test_stopped_by_user_overrides_backend_budget_guidance():
     run_render_checks(r"""
-const value=report([check('generation','inconclusive',{summary:'Raise max_requests above 200.'})],{overall:'inconclusive',abort_reason:'Cancelled by user',observations:{request_counts:requestCounts({sent:2,budget_counted:2})},requests:[{status:'completed'},{status:'cancelled'}],manifest:{request_plan:{planned_total:8},config:{checks:['generation'],targets:[]}}});
+const value=report([check('generation','inconclusive',{summary:'Raise max_requests above 200.'})],{overall:'inconclusive',abort_reason:'cancelled by user',finding:{headline:'Stopped by you',detail:''},observations:{stop_cause:{kind:'user',text:'cancelled by user',scope:null},request_counts:requestCounts({sent:2,budget_counted:2})},requests:[{status:'completed'},{status:'cancelled'}],manifest:{request_plan:{planned_total:8},config:{checks:['generation'],targets:[]}}});
 const html=detail(value);assert.match(html,/<h1>Stopped by you<\/h1>/);assert.match(html,/2 of 8 planned requests counted\. Partial results below\./);
 assert.doesNotMatch(html.split('report-toolbar')[0],/Raise max_requests/);
 assert.equal(shortReason('One. Two. Three.').summary,'One. Two.');
@@ -73,7 +73,7 @@ const baseline={run_id:'old',status:'fail',targets:[{target:'local',comparisons:
  {metric:'latency_ms',baseline:100,current:90,status:'pass',worsening:-10,threshold:20,reason:'Within threshold'},
  {metric:'latency_ms',status:'inconclusive',reason:'Too few samples'}]}]};
 state.baselines=[{id:'chosen',run_id:'old',name:'Before deploy'}];let html=detail(report([check('access','pass')],{baseline,overall:'fail'}));
-assert.match(html,/vs baseline Before deploy: 4 measurements · 1 with warnings/);
+assert.match(renderBaselineSummary({baseline}),/vs baseline Before deploy: 4 measurements · 1 with warnings/);
 html=renderComparison(state.detail.report);assert.equal((html.match(/data-metric=/g)||[]).length,4);for(const heading of ['Baseline','Current','Change'])assert(html.includes('<dt>'+heading+'</dt>'));
 assert.match(html,/\+30%/);assert.match(html,/-30%/);assert.match(html,/Regression detected/);assert.match(html,/No material regression/);assert.match(html,/Too few samples/);assert.match(html,/Why this warning/);assert.doesNotMatch(html,/Entry \d/);
 """)
@@ -469,7 +469,7 @@ def test_returning_to_same_run_during_evidence_fetch_starts_current_visit_fetch(
 
 def test_saved_partial_summary_uses_findings_and_user_stop_copy():
     run_render_checks(r"""
-state.detail={id:'partial',state:'interrupted',abort_reason:'cancelled by user',request_plan:{planned_total:8},config:{targets:[],checks:['access']},summary:{overall:'inconclusive',request_counts:requestCounts({sent:2,budget_counted:2}),checks:[check('access','inconclusive'),check('json','skipped',{summary:'Not selected for this run.'})]},live_requests:[{id:'a',status:'completed'},{id:'b',status:'cancelled'}]};
+state.detail={id:'partial',state:'interrupted',abort_reason:'cancelled by user',stop_kind:'user',request_plan:{planned_total:8},config:{targets:[],checks:['access']},summary:{overall:'inconclusive',request_counts:requestCounts({sent:2,budget_counted:2}),checks:[check('access','inconclusive'),notSelected('json')]},live_requests:[{id:'a',status:'completed'},{id:'b',status:'cancelled'}]};
 renderDetail();const html=nodes['#main'].innerHTML;assert.match(html,/<h1>Stopped by you<\/h1>/);assert.match(html,/2 of 8 planned requests counted/);
 assert.match(html,/Not selected: JSON correctness/);assert.doesNotMatch(html,/data-verdict-check|data-check="local:json"/);assert.match(html,/<details class="run-diagnostics">/);
 nodes['#result-content']={innerHTML:''};listeners.click({target:{closest:q=>q==='[data-check]'?{dataset:{check:'local:access'}}:null}});
@@ -513,7 +513,8 @@ def test_blocked_comparison_shows_the_reason_beside_verdicts_and_links_to_eviden
  const baseline={run_id:'before',status:'inconclusive',acceptance:{baseline:'pass',current:'pass'},
    targets:[{target:'local',reasons:[reason]}]};
  const value=report([check('access','pass'),check('serving','pass'),check('baseline','inconclusive',{summary:reason})],
-   {overall:'inconclusive',baseline,comparison_summary:{comparison_status:'inconclusive',reference,
+   {overall:'inconclusive',baseline,finding:{headline:'Selected acceptance checks passed',detail:''},
+     comparison_summary:{comparison_status:'inconclusive',reference,
      current_acceptance:'pass',reason,rows:[]},observations:{targets:{local:{preparations:{
      performance_evidence_probe:{status:'unavailable',reason:'Missing stream tokens.'}}}}}});
  detail(value);

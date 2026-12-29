@@ -26,7 +26,7 @@ failRuns=true;await assert.rejects(refreshRuns(),/Runs unavailable/);
 def test_completed_report_warning_does_not_override_passing_verdict():
     run_render_checks(r"""
 const warning='HTML report could not be saved: disk full; report.json is complete';
-const html=detail(report([check('access','pass')]),{state:'completed',error:warning});
+const html=detail(report([check('access','pass')],{finding:{headline:'Selected acceptance checks passed',detail:''}}),{state:'completed',error:warning});
 assert.match(html,/<h1>Selected acceptance checks passed<\/h1>/);assert.doesNotMatch(html,/verdict-word|Acceptance passed/);
 assert.match(html,/class="notice warning"/);assert.match(html,/HTML report could not be saved/);
 assert.match(html,/data-action="baseline-dialog">Save baseline/);
