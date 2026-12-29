@@ -8,6 +8,7 @@ from pathlib import Path
 from . import states
 from .deployment import redact_url
 from .models import RunReport, known_request_counts, unavailable_request_counts
+from .reporting import load_level_sentences
 from .summary_model import CheckLine, RunSummary, TaskResult, build_run_summary, check_name, detail_lines
 from .summary_text import (OPTIONAL_NOTE, Hint, checks_title, extra_section, identity, optional_title, performance_title,
                            TASK_RESULTS_NOTE, TASK_RESULTS_TITLE, task_result_label,
@@ -29,8 +30,10 @@ def write_junit(report: RunReport, path: Path) -> None:
     A baseline regression never changes a check's own testcase; its verdict is the ``baseline`` testcase, so a
     run whose only problem is a regression still has a failing suite."""
     rows = sorted(build_run_summary(report).checks, key=lambda row: row.position)
+    load_levels = {target.get("target"): "\n".join(load_level_sentences(target))
+                   for target in (report.baseline or {}).get("targets", [])}
     rows += [CheckLine(check.target, states.CHECK_ID_BASELINE, check_name(check), check.status,
-                       " ".join(check.summary.split()), len(rows) + index)
+                       " ".join(check.summary.split()), len(rows) + index, detail=load_levels.get(check.target, ""))
              for index, check in enumerate(check for check in report.checks if check.id == states.CHECK_ID_BASELINE)]
 
     def counts(selected):

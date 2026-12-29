@@ -1493,6 +1493,7 @@ function renderBaselineSummary(report,absolute) {
     `vs baseline ${name}: ${number(rawRows.length)} measurements · ${number(rawRows.filter(row=>comparisonWarnings(row).length).length)} with warnings`)}</p>`:'';
   const run=reference?.run_id?(reference.run_id!==name?` · Run <code>${escape(reference.run_id)}</code>`:''):' · Run not recorded';
   const reason=summary?.reason||(baseline?.targets||[]).flatMap(target=>target.reasons||[]).join(' ')||'Summary unavailable for this report. Open the full comparison for recorded evidence.';
+  const explanation=[reason,...(summary?.load_levels||[])];
   const highlights=rows.map(row=>{
     const other=row.other_scopes>0?` · same result in ${escape(row.other_scopes)} other scope${row.other_scopes===1?'':'s'}`:'';
     const values=[['Baseline',row.baseline],['Current',row.current],['Observed change',row.change]];
@@ -1507,8 +1508,8 @@ function renderBaselineSummary(report,absolute) {
     <ul class="comparison-summary-rows">${highlights.join('')}</ul>
     ${summary.omitted_rows?`<p class="hint">${number(summary.omitted_rows)} more comparisons in the full report.</p>`:''}</details>`:'';
   return `<section class="comparison-summary" aria-labelledby="comparison-summary-title">
-    <h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${status==='inconclusive'?'':infoHelp('comparison-summary-reason','Baseline comparison',reason)}</h2>
-    ${status==='inconclusive'?`<p class="comparison-summary-reason">${escape(reason)}</p>`:''}
+    <h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${status==='inconclusive'?'':infoHelp('comparison-summary-reason','Baseline comparison',explanation.join(' '))}</h2>
+    ${status==='inconclusive'?explanation.map(text=>`<p class="comparison-summary-reason">${escape(text)}</p>`).join(''):''}
     <div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance||baseline?.acceptance?.current||absolute))}</strong></p><p>Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong></p></div>
     ${summary?.improvement?`<p class="comparison-summary-reason">${escape(summary.improvement)} ${infoHelp('comparison-summary-improvement','Improvement','Named when the whole 95% interval is better by at least the regression threshold. It compares the responses in these two runs, does not show that the gain will repeat, and does not change the comparison verdict.')}</p>`:''}
     <div class="comparison-summary-reference">Reference: <strong>${escape(name)}</strong>${run} · ${timestamp?`<time datetime="${escape(when)}">${escape(timestamp)}</time>`:'Date not recorded'} ${infoHelp('comparison-summary-reference','Reference run','Saving a reference does not approve its acceptance result.')}</div>

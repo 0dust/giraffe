@@ -726,6 +726,29 @@ per-response samples to estimate variation from.
 baseline can still provide measured differences. Whether a previously passing
 load level was lost remains a separate assessment in the comparison data.
 
+**Load levels** next to the verdict lists which levels were compared, which were
+not, and why. A level is not compared when the two runs sent different prompts,
+output caps, inputs or stream options, when its request records are incomplete,
+or when only one run sent requests at it. A request mix that shifted by more than
+10 percentage points also prevents comparison, unless both runs accepted the level.
+This applies to built-in mixed traffic too, where a few requests per level can
+shift the mix.
+
+A level that failed input calibration sends no requests but is still judged not
+accepted. If the other run accepted it, the level is listed as compared on
+acceptance only: losing it fails the comparison, and gaining it can pass.
+
+If the baseline sent requests at any other level that cannot be matched, the
+comparison is inconclusive (exit code 2), even when the remaining levels show no
+regression. A regression at any of those still fails. A level that only the current run
+measured is listed and does not change the verdict.
+
+A slower server sends fewer saved prompts in a timed window, so a slowdown can
+itself leave a level unmatched. Use longer load windows or fewer saved prompts so
+that every level sends all of them in similar shares. Short-answer comparison
+(interference) levels are named in the comparison's reasons instead. Changing the
+load settings between the runs blocks the whole comparison.
+
 Each target's **Deployment** section in the Runs UI and `giraffe run --baseline`
 shows host-wide RAM and swap used for the baseline and current runs. The
 comparison shows the start and peak usage, the capacity at the peak, and how
