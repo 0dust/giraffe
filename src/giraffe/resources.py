@@ -21,6 +21,19 @@ from .caps import MAX_SANITIZE_STRING_CHARS
 SAMPLING = "about once per second; short spikes between samples can be missed"
 
 
+def memory_measurement(measured: bool) -> str:
+    return "sampled process RSS" if measured else "not measured on this platform"
+
+
+def with_export_peaks(resources: dict, peaks: dict) -> dict:
+    """A run's saved ``resources`` plus the memory peaks of writing its report."""
+    return {**resources,
+            "sampled_peak_rss_bytes": {**resources.get("sampled_peak_rss_bytes", {}), **peaks},
+            "memory_measurement": (resources.get("memory_measurement")
+                                   or memory_measurement(peaks.get("export") is not None)),
+            "sampling": SAMPLING}
+
+
 class _ProcessMemoryCounters(ctypes.Structure):
     """Windows PROCESS_MEMORY_COUNTERS from psapi.h. Working sets are in bytes."""
     _fields_ = [

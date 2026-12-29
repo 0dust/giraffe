@@ -92,6 +92,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
+                             final_run_metadata, report_identity, report_revision_metadata,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
                              RecoverySelection, committing, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
@@ -1818,15 +1819,14 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     def commit_report(token: RecoverySelection, compute, *, extra: dict | None = None) -> bool:
         """Every derived-metadata commit: computed from the report.json read ``token`` names,
         and made only while report.json still reads the same (storage.committing). A valid
-        report also records its ``report_identity`` (listings trust it unparsed) and
-        removes the summary.json it supersedes."""
+        report also records its ``report_identity`` (listings trust it unparsed) with its run ID
+        and finish time, and removes the summary.json it supersedes."""
         directory = token.directory
         identity = validated_report_identity(directory / "report.json", token.report)
 
         def with_identity(current):
             changes, remove = compute(current, token.report)
-            if identity:
-                changes.update(report_identity=identity, run_id=token.report.run_id)
+            changes.update(report_revision_metadata(current, token.report, identity))
             return {**(extra or {}), **changes}, remove
 
         with run_folder_lock(directory, blocking=False), committing(token) as holds:
@@ -1909,13 +1909,11 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         # Tied to the rebuild: only while report.json is still the valid report read right
         # after publishing. Same metadata as `giraffe report` recovery: no error once the
         # report is saved (R-d); report_unsaved is resolved by the report.
-        # The run ID and stop fields come from on_disk, the report the token (and its
+        # Every shared field comes from on_disk, the report the token (and its
         # report_identity) names, so a report another publisher put in place meanwhile
         # is never recorded under this rebuild's run ID.
         if isinstance(on_disk, ReportFacts):
-            commit_report(selection.after_publish(on_disk), derived,
-                          extra={"run_id": on_disk.run_id,
-                                 **finished_fields(cause_of(on_disk), on_disk.abort_reason)})
+            commit_report(selection.after_publish(on_disk), derived, extra=final_run_metadata(on_disk))
         return False, True
 
     # Recovery's blocking work runs in worker threads and returns to the event loop; the report write is
@@ -2468,6 +2466,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         stop_wait_attempted = False
         condition_rows = []
         export_error_id = None
+        report = None
         server_loop = asyncio.get_running_loop()
 
         def progress(event: dict) -> None:
@@ -2497,28 +2496,25 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     for row in merged if row.get("target") == target.name]
             report.conditions = aggregate_conditions(report)
             sampler = PhaseSampler("export")
+            state, error, error_kind = states.RUN_COMPLETED, None, None
             try:
                 with sampler:
                     write_report(report, job["directory"], max_run_storage=max_run_storage,
                                  preserve_evidence=writer is not None and not writer.stopped)
-            except OSError as error:
+            except OSError as failure:
                 logger.exception("Report export failed [error %s]", export_error_id)
-                if getattr(error, "json_complete", False):
-                    result = dict(state=states.RUN_COMPLETED, finished_at=_now(), error=report_write_warning(error),
-                                  error_kind=states.ERROR_KIND_REPORT_CLEANUP)
+                if getattr(failure, "json_complete", False):
+                    error, error_kind = report_write_warning(failure), states.ERROR_KIND_REPORT_CLEANUP
                 else:
-                    message = save_failure_summary(report, job["directory"], error)
-                    result = dict(state=states.RUN_ERROR, finished_at=_now(), error=message,
-                                  error_kind=states.ERROR_KIND_REPORT_UNSAVED)
-                result["error_id"] = export_error_id
-                result["error"] += f" [error {export_error_id}]"
-            else:
-                result = dict(state=states.RUN_COMPLETED, finished_at=_now())
-            result.update(run_id=report.run_id, **finished_fields(cause_of(report), report.abort_reason), resources={
-                "sampled_peak_rss_bytes": dict(sampler.peaks),
-                "memory_measurement": "unavailable" if sampler.peaks.get("export") is None else "sampled process RSS",
-                "sampling": SAMPLING})
-            return result
+                    state, error_kind = states.RUN_ERROR, states.ERROR_KIND_REPORT_UNSAVED
+                    error = save_failure_summary(report, job["directory"], failure)
+                error += f" [error {export_error_id}]"
+            # Read under the folder lock this operation holds: listings, storage and cleanup trust
+            # this unchanged report.json without parsing it (storage.report_ownership).
+            identity = report_identity(job["directory"] / "report.json") if state == states.RUN_COMPLETED else None
+            return {**final_run_metadata(report, state=state, error=error, error_kind=error_kind,
+                                         identity=identity, export_peaks=sampler.peaks),
+                    **({"error_id": export_error_id} if error is not None else {})}
 
         try:
             writer = await run_in_threadpool(EvidenceWriter, job["directory"],
@@ -2630,14 +2626,17 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                         pass
                     except Exception:
                         logger.exception("Run failed while stopping %s", job["id"])
-            meta.update(state=states.RUN_INTERRUPTED, finished_at=_now(), error_kind=states.ERROR_KIND_SERVER_STOPPED,
-                        error="The local server stopped before a report was saved. Recorded evidence will be recovered on the next start.")
+            meta.update(final_run_metadata(
+                report, state=states.RUN_INTERRUPTED, stop=run_wire.job_stop(job),
+                error="The local server stopped before a report was saved. Recorded evidence will be recovered on the next start.",
+                error_kind=states.ERROR_KIND_SERVER_STOPPED))
         except Exception as error:
             error_id = uuid.uuid4().hex[:8]
             logger.exception("Run could not finish [error %s]", error_id)
-            meta.update(state=states.RUN_ERROR, finished_at=_now(), error_id=error_id,
-                        error_kind=states.ERROR_KIND_RUN_FAILED,
-                        error=f"Run could not finish ({type(error).__name__}). Review the configuration and retry. [error {error_id}]")
+            meta.update(final_run_metadata(
+                report, state=states.RUN_ERROR, stop=run_wire.job_stop(job),
+                error=f"Run could not finish ({type(error).__name__}). Review the configuration and retry. [error {error_id}]",
+                error_kind=states.ERROR_KIND_RUN_FAILED), error_id=error_id)
         finally:
             async def finalize():
                 if (writer is not None and not writer_close_attempted

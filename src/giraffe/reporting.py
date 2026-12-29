@@ -50,7 +50,7 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
 from .prefill import saved_settings as _prefill_settings
 from .stats import median, percentile
 from .run_files import is_link, replace_run_file
-from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version,
+from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version, final_run_metadata,
                       fsync_directory, is_baseline_path, journal_intact, open_run_file,
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
@@ -5147,8 +5147,6 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
         return f"Report could not be saved ({_write_failure_reason(error)}); baselines are left untouched."
     if getattr(error, "json_complete", False):
         return report_write_warning(error)
-    from .runner import cause_of, finished_fields
-
     reason = _write_failure_reason(error)
     directory = Path(directory)
     # An intact journal still holds the evidence; recovery rebuilds the report from it.
@@ -5164,8 +5162,7 @@ def save_failure_summary(report: RunReport, directory: Path, error: OSError) -> 
         except OSError:
             pass
     message = prefix + "a summary was saved."
-    summary = {**finished_fields(cause_of(report), report.abort_reason), "run_id": report.run_id, "overall": report.overall, "state": states.RUN_ERROR,
-               "started_at": report.started_at, "finished_at": report.finished_at,
+    summary = {**final_run_metadata(report, state=states.RUN_ERROR), "overall": report.overall, "started_at": report.started_at,
                "request_counts": report.observations.get("request_counts"), "summary_saved": True, "error": message,
                "checks": [{"id": check.id, "target": check.target, "title": check.title[:MAX_FAILURE_SUMMARY_TITLE_CHARS],
                            "status": check.status, "summary": (

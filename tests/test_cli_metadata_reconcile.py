@@ -49,6 +49,14 @@ def write_journal(directory: Path, meta: dict | None) -> None:
     writer.close()
 
 
+def assert_names_report(directory: Path) -> None:
+    """The run ID, finish time and identity all describe the report.json on disk."""
+    meta, saved = meta_of(directory), json.loads((directory / "report.json").read_text())
+    assert {key: meta.get(key) for key in ("run_id", "finished_at", "report_identity")} == {
+        "run_id": saved["run_id"], "finished_at": saved["finished_at"],
+        "report_identity": storage.report_identity(directory / "report.json")}
+
+
 def assert_consistent(directory: Path) -> None:
     meta = meta_of(directory)
     _, changes, remove = storage.derived_run_metadata(directory)
@@ -90,8 +98,9 @@ def test_report_on_read_only_run_with_superseded_summary(tmp_path, monkeypatch, 
 
 @pytest.mark.parametrize("read_only", [False, True])
 @pytest.mark.parametrize("repair", [{}, {"state": states.RUN_INTERRUPTED},
-                                    {"run_id": "stale"}, {"abort_reason": "stale"}],
-                         ids=["identity-only", "lifecycle", "run-id", "stop-field"])
+                                    {"run_id": "stale"}, {"abort_reason": "stale"},
+                                    {"finished_at": "stale"}, {"finished_at": None}],
+                         ids=["identity-only", "lifecycle", "run-id", "stop-field", "finish-time", "no-finish-time"])
 def test_report_on_copied_run_refreshes_identity_when_writable(tmp_path, monkeypatch, read_only, repair):
     finished_run(monkeypatch)
     original = tmp_path / "original" / "run"
@@ -109,16 +118,41 @@ def test_report_on_copied_run_refreshes_identity_when_writable(tmp_path, monkeyp
             path.chmod(0o444)
         directory.chmod(0o555)
     try:
-        assert main(["report", str(directory)]) == (4 if read_only and repair else 0)
+        # A finish time that differs is refreshed with the identity, so it can wait too.
+        required = repair and repair != {"finished_at": "stale"}
+        assert main(["report", str(directory)]) == (4 if read_only and required else 0)
         if read_only:
             assert metadata_path.read_bytes() == before
         else:
             assert meta_of(directory)["report_identity"] == current_identity
+            assert_names_report(directory)
             assert_consistent(directory)
     finally:
         directory.chmod(0o755)
         for path in files:
             path.chmod(0o644)
+
+
+@pytest.mark.parametrize("read_only", [False, True])
+@pytest.mark.parametrize("stamped", [False, True])
+def test_report_leaves_a_settled_row_unchanged(tmp_path, monkeypatch, read_only, stamped):
+    """A finish time that differs, or no recorded identity, is no reason to write a settled row."""
+    finished_run(monkeypatch)
+    directory = tmp_path / "run"
+    assert main([*RUN, "--no-html", "--output", str(directory)]) == 0
+    metadata_path = directory / ".web.json"
+    settled = {**meta_of(directory), "finished_at": STALE}
+    if not stamped:
+        del settled["report_identity"]
+    metadata_path.write_text(json.dumps(settled))
+    before = metadata_path.read_bytes()
+    if read_only:
+        directory.chmod(0o555)
+    try:
+        assert main(["report", str(directory)]) == 0
+        assert metadata_path.read_bytes() == before
+    finally:
+        directory.chmod(0o755)
 
 
 def test_report_cleans_summary_symlink_without_reading_target(tmp_path, monkeypatch):
@@ -187,6 +221,7 @@ STARTS = {
     "dead_running": {"state": "running", "heartbeat_at": STALE, "owner_pid": DEAD_PID,
                      "owner_host": socket.gethostname()},
     "interrupted_attempt_2": {"state": "interrupted", "heartbeat_at": STALE, "recovery_attempts": 2,
+                              "run_id": "old", "finished_at": STALE,
                               "recovery_retry_at": 1.0, "error_id": "bbbb2222",
                               "error_kind": states.ERROR_KIND_RECOVERY_FAILED,
                               "error": "Recovery failed: disk full (attempt 2/5). [error bbbb2222]"},
@@ -228,6 +263,9 @@ def test_report_recovery_converges(tmp_path, monkeypatch, start, fault):
         assert not set(states.RUN_ERROR_KEYS) & saved.keys(), saved
     else:
         assert_consistent(directory)
+        # Once the recovery's own write failed, a completed row that never named a report looks settled.
+        if start != "completed_journal_only" or fault is None:
+            assert_names_report(directory)
         expected_state = states.RUN_COMPLETED if start == "completed_journal_only" else states.RUN_INTERRUPTED
         assert meta_of(directory)["state"] == expected_state
         assert not meta_of(directory).get("error"), meta_of(directory)
@@ -280,7 +318,21 @@ def test_run_interrupt_after_publish_keeps_derived_state(tmp_path, monkeypatch, 
     meta = meta_of(directory)
     assert meta["state"] == (states.RUN_INTERRUPTED if interrupted else states.RUN_COMPLETED), meta
     assert meta["run_id"] == "finished-run" and meta["abort_reason"] is None, meta
+    assert_names_report(directory)
     assert_consistent(directory)
+
+
+def test_run_interrupt_before_publish_names_no_report(tmp_path, monkeypatch):
+    finished_run(monkeypatch)
+
+    def interrupted(*args, **kwargs):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(reporting, "write_report", interrupted)
+    directory = tmp_path / "run"
+    assert main([*RUN, "--output", str(directory)]) == 130
+    meta = meta_of(directory)
+    assert meta["state"] == states.RUN_INTERRUPTED and meta["finished_at"], meta
+    assert not {"run_id", "report_identity", "resources"} & meta.keys(), meta
 
 
 @pytest.mark.parametrize("html", [False, True])
@@ -303,6 +355,7 @@ def test_run_completed_metadata_enospc_then_report_repairs(tmp_path, monkeypatch
     assert main(["report", str(directory)]) == 0
     assert meta_of(directory)["state"] == states.RUN_COMPLETED
     assert (directory / "report.json").read_bytes() == published
+    assert_names_report(directory)
     assert_consistent(directory)
 
 

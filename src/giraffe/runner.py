@@ -121,7 +121,7 @@ from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
 from .request_pack import pack_identity, pack_preview, pack_specs
-from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
+from .resources import SAMPLING, PhaseSampler, memory_measurement, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
     evaluate_access,
     evaluate_context,
@@ -2639,7 +2639,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
                             for target, check in sorted(run.memory_interrupted_checks)],
                         "measurement_available": run.memory_measured,
                         "guardrail_active": bool(config.max_memory_mb and run.rss_at_start_bytes is not None),
-                        "memory_measurement": "sampled process RSS" if run.memory_measured else "not measured on this platform",
+                        "memory_measurement": memory_measurement(run.memory_measured),
                         "sampling": SAMPLING},
                     "targets": run.observations, "generator_max_lag_ms": round(run.max_lag_ms, 3),
                     "target_abort_reasons": target_abort_reasons,

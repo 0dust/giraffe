@@ -29,7 +29,8 @@ from pydantic import ValidationError
 from . import states
 from . import models
 from .run_files import NonRegularFileError, is_link, open_regular, replace_run_file
-from .stop_cause import cause_of, finished_fields
+from .resources import with_export_peaks
+from .stop_cause import final_stop_fields
 
 if os.name == "nt":
     from . import _windows_files
@@ -429,6 +430,41 @@ def _probe_journal(path: Path) -> bool:
         return journal_header_usable(line)
 
 
+def final_run_metadata(report: "models.RunReport | ReportFacts | None" = None, *, state: str | None = None,
+                       stop: dict | None = None, error: str | None = None, error_kind: str | None = None,
+                       identity: list[int] | None = None, export_peaks: dict | None = None) -> dict:
+    """The final ``.web.json`` fields every writer shares (CLI, web app, recovery); pure.
+
+    A ``report`` supplies the run ID, finish time and stop fields. Without one, the run ends
+    now with the ``stop`` fields and has no run ID. Pass ``identity`` (``report_identity``) only once
+    report.json is published: ``resources`` then holds just the export peaks, since the
+    report has the rest; an unpublished report's own measurements are kept beside them.
+    """
+    fields: dict = {} if state is None else {"state": state}
+    if report is not None:
+        fields.update(run_id=report.run_id, finished_at=report.finished_at, **final_stop_fields(report))
+    else:
+        fields.update(finished_at=datetime.now(timezone.utc).isoformat(), **(stop or final_stop_fields(None)))
+    if error is not None:
+        fields.update(error=error, error_kind=error_kind)
+    if identity is not None:
+        fields["report_identity"] = identity
+    if export_peaks is not None:
+        resources = report.observations.get("resources", {}) if report is not None else {}
+        if identity is not None:
+            resources = {key: resources[key] for key in ("memory_measurement",) if key in resources}
+        fields["resources"] = with_export_peaks(resources, export_peaks)
+    return fields
+
+
+def report_revision_metadata(meta: dict, report: Any, identity: list[int] | None) -> dict:
+    """The fields naming the report ``meta`` was finished from, when ``identity`` (the validated
+    ``report_identity`` of ``report``) is not the one it records: always recorded together."""
+    if identity is None or meta.get("report_identity") == identity:
+        return {}
+    return {"report_identity": identity, "run_id": report.run_id, "finished_at": report.finished_at}
+
+
 def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | None", summary: dict | None,
                         journal: bool, html: bool, alive: bool,
                         now: str | None = None) -> tuple[dict, tuple[str, ...]]:
@@ -464,17 +500,16 @@ def derive_run_metadata(meta: dict, *, name: str, report: "models.RunReport | No
                else states.RUN_INTERRUPTED if report.observations.get("interrupted") else states.RUN_COMPLETED)
         # error -> completed is undeclared: a failed finalization keeps its error state.
         move(new)
-        for key, value in (("run_id", report.run_id), ("finished_at", report.finished_at)):
-            if not meta.get(key) and value:
-                target[key] = value
+        for key, value in final_run_metadata(report).items():
+            if key in ("run_id", "finished_at"):
+                if not meta.get(key) and value:
+                    target[key] = value
+            elif value is not None or key in meta:
+                target[key] = value  # The saved report owns the stop fields (stop_kind, abort_reason).
         # A stored report identity ties the run ID to that revision. A later
         # authoritative export supersedes it; legacy, unstamped rows retain their IDs.
         if meta.get("report_identity"):
             target["run_id"] = report.run_id
-        # The saved report owns the stop fields (stop_kind, abort_reason).
-        for key, value in finished_fields(cause_of(report), report.abort_reason).items():
-            if value is not None or key in meta:
-                target[key] = value
         drop.update(states.RUN_RECOVERY_KEYS)
         resolved = (kind in states.ERROR_KINDS_RESOLVED_BY_REPORT
                     or (kind == states.ERROR_KIND_HTML_EXPORT and html))
@@ -754,8 +789,9 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
     Recheck the report revision under that lock so a CLI read before a concurrent
     replacement can never write the old report's fields. A settled run needs no lock.
     The optional in-memory ``report`` remains accepted for existing callers; only the
-    current revision on disk can authorize a write. ``published`` records the revision
-    this caller just recovered together with its run ID.
+    current revision on disk can authorize a write. A row this call repairs from the
+    report, one that already names a report, and one whose report this caller just
+    recovered (``published``) also record that revision with its run ID and finish time.
     """
     directory = Path(directory)
     # Nothing, not even the summary.json removal, touches a baseline directory.
@@ -773,23 +809,21 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
             return None
         _, changes, remove = derived_run_metadata(directory, meta=meta, report=report, alive=alive, now=now)
         owned = meta.get("id") == directory.name
-        if owned and isinstance(report, ReportFacts) and (published or meta.get("report_identity")):
-            identity = validated_report_identity(path, report)
-            if identity and meta.get("report_identity") != identity:
-                changes["report_identity"] = identity
-                if meta.get("run_id") != report.run_id:
-                    changes["run_id"] = report.run_id
+        repairs = bool(changes or remove)
+        if owned and isinstance(report, ReportFacts) and (published or repairs or meta.get("report_identity")):
+            revision = report_revision_metadata(meta, report, validated_report_identity(path, report))
+            changes.update({key: value for key, value in revision.items() if meta.get(key) != value})
         summary = directory / "summary.json"
         needs_write = owned and bool(changes or remove)
-        needs_repair = owned and bool(remove or changes.keys() - {"report_identity"})
+        needs_repair = owned and (repairs or "run_id" in changes)
         settled = meta if owned else None
         try:
             if not needs_write:
                 if report is None:
                     return settled
                 summary.lstat()  # Inspect the optional cleanup entry without following symlinks.
-            # Identity refresh and summary cleanup can wait if the folder is busy
-            # or read-only. Lifecycle, run ID, and stop-field repairs must succeed.
+            # Identity and finish time refresh and summary cleanup can wait if the folder
+            # is busy or read-only. Lifecycle, run ID, and stop-field repairs must succeed.
             with run_folder_lock(directory, blocking=needs_repair):
                 if report_facts(path) is not report:
                     continue

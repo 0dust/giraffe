@@ -62,6 +62,12 @@ def cause_of(report_or_observations) -> StopCause | None:
     return StopCause(kind, text, scope if isinstance(scope, str) else None)
 
 
+def final_stop_fields(report, latest: dict | None = None) -> dict:
+    """The stop fields of an ended run: its report's, else those of the ``latest`` raw cause seen live."""
+    cause = cause_of(report) or cause_of({"stop_cause": latest})
+    return finished_fields(cause, report.abort_reason if report is not None else cause.text if cause else None)
+
+
 def stop_kind_of(report_or_observations) -> str | None:
     """Read the raw cause, independently of verdict or recovery prose."""
     cause = cause_of(report_or_observations)
