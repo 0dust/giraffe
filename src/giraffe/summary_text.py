@@ -21,7 +21,7 @@ from .reporting import _CACHE_SPLIT_METRICS, PREFILL_RATE_EXCLUSION_LABELS, comp
 from .traffic import load_rate_text
 
 if TYPE_CHECKING:  # annotations only
-    from .summary_model import ExtraSection, PerformanceBlock, RunSummary
+    from .summary_model import ExtraSection, PerformanceBlock, RunSummary, TaskResult
 
 SectionLine = tuple[int, str]
 LoadLine = tuple[int, str, Sequence[str]]  # depth, text and the parts of it that must not break when wrapped
@@ -356,6 +356,16 @@ CHECK_STATUS_LABELS = {states.CHECK_PASS: "Passed", states.CHECK_FAIL: "Failed",
 
 def check_status_label(status: str) -> str:
     return CHECK_STATUS_LABELS.get(status) or status.replace("_", " ").capitalize()
+
+
+TASK_RESULTS_TITLE = "User-supplied task results"
+TASK_RESULTS_NOTE = ("These results do not affect the endpoint verdict or change report.json. "
+                     "Repeat --task-result on later reports.")
+
+
+def task_result_label(result: TaskResult) -> str:
+    label = check_status_label(result.status)
+    return f"{label} (verifier {result.cause})" if result.cause else label
 
 
 def unselected_hint(summary: RunSummary) -> Hint:

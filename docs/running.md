@@ -414,6 +414,47 @@ giraffe report runs/before --html
 giraffe inspect runs/before/report.json
 ```
 
+### Include results from your own task verifier
+
+If an agent wrote a patch, run your tests separately in an environment you
+trust. Then add the outcome to the saved run's terminal summary. Use
+`--summary-md` to keep a report with both endpoint checks and task results.
+
+```sh
+giraffe report runs/before \
+  --task-result local 'tests/test_patch.py::test_patch[t0]' pass \
+  --task-result local update-index timeout \
+  --summary-md results/combined.md
+```
+
+Repeat `--task-result TARGET TASK_ID OUTCOME` once per task and target.
+Use the exact target name from the run (`local` for `giraffe run --url`).
+Use a public task ID of 1–256 printable characters without leading or
+trailing spaces. Quote names that contain spaces or shell characters such
+as brackets. Avoid option-like names such as `-prod` for targets and tasks.
+Parameter values in pytest names can include private data. Use a short
+public label instead if needed. Keep secrets and logs out of command arguments.
+An error naming `--task-result #2` refers to the second occurrence of the flag.
+
+| Outcome | Result shown |
+| --- | --- |
+| `pass` | Passed |
+| `fail` | Failed |
+| `error` | Inconclusive (verifier error) |
+| `timeout` | Inconclusive (verifier timeout) |
+
+Use `fail` only when the verifier established a task failure. For example,
+if pytest collected no tests or its setup broke, use `error`. A nonzero
+[pytest exit code](https://docs.pytest.org/en/stable/reference/exit-codes.html)
+alone cannot establish that the patch failed.
+
+Giraffe runs no verifier or agent code and reads no task files. It trusts
+you to check the verifier and match its outcome to the right run, target
+and task. The combined Markdown file keeps the results. Giraffe leaves
+`report.json`, the endpoint verdict and the exit policy unchanged. HTML and
+JUnit omit task results. Supply the outcomes again on later invocations,
+including when replacing a combined Markdown file.
+
 ### Response warnings
 
 If the run summary shows response warnings, select **Show flagged requests**

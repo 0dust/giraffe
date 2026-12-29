@@ -370,6 +370,9 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report = commands.add_parser("report", help="Print a saved or recovered run summary; optionally export HTML or CI artifacts",
                                  description="Print the verdict, request counts and check results for a saved or recovered run without sending model requests. Optionally export HTML or CI artifacts.")
     report.add_argument("run_dir", type=Path, metavar="RUN_DIR")
+    report.add_argument("--task-result", nargs=3, action="append", metavar=("TARGET", "TASK_ID", "OUTCOME"),
+                        help="Include a user-supplied pass, fail, error or timeout in the terminal and --summary-md "
+                             "only. Repeat per task. Runs no verifier and leaves the endpoint verdict unchanged.")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
