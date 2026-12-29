@@ -9,7 +9,6 @@ import re
 
 from .storage import NotRegularFileError, open_run_file
 
-MAX_BYTES = 16 * 1024 * 1024
 MAX_LINE = 16 * 1024
 LOOKUP = "mp.lookup_prefetch.end"
 RETRIEVE = "mp.retrieve.end"
@@ -35,10 +34,6 @@ def check_capture_path(path):
         raise ValueError(f"--lmcache-events: {_read_error(error)}") from None
 
 
-class _CaptureTooLarge(ValueError):
-    pass
-
-
 def _unique_fields(pairs):
     result = dict(pairs)
     if len(result) != len(pairs):
@@ -46,61 +41,124 @@ def _unique_fields(pairs):
     return result
 
 
+def _lines(stream):
+    """Yield (line, finished) up to the size at open. The server may still be appending.
+
+    A line over MAX_LINE is read to its end and yielded once as None.
+    """
+    remaining = os.fstat(stream.fileno()).st_size
+
+    def read():
+        nonlocal remaining
+        part = stream.readline(min(MAX_LINE + 1, remaining))
+        remaining -= len(part)
+        return part
+
+    while line := read():
+        end, too_long = line, len(line) > MAX_LINE
+        while not end.endswith(b"\n") and (part := read()):
+            end = part
+        yield None if too_long else line, end.endswith(b"\n")
+
+
+def _parse(line):
+    """Return the JSON object on this line, or None."""
+    if line is None:
+        return None
+    try:
+        event = json.loads(line, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return None
+    return event if isinstance(event, dict) else None
+
+
 def _events(path):
+    """Yield each LMCache event, and None for each line that cannot be read.
+
+    The file is a log that outlives many runs, so one bad line must not hide the rest.
+    """
+    recognised = unreadable = False
     with os.fdopen(open_run_file(path), "rb") as stream:
-        remaining = MAX_BYTES
-        while line := stream.readline(MAX_LINE + 1):
-            remaining -= len(line)
-            if remaining < 0 or len(line) > MAX_LINE:
-                raise _CaptureTooLarge
-            event = json.loads(line, object_pairs_hook=_unique_fields)
-            if not isinstance(event, dict):
-                raise ValueError("Invalid event")
-            if event.get("type") in (LOOKUP, SUBMITTED, RETRIEVE):
+        for line, finished in _lines(stream):
+            if line is not None and not line.strip():
+                continue
+            event = _parse(line)
+            if event is None:
+                unreadable = True
+                if finished:  # otherwise the server is still writing it
+                    yield None
+            elif event.get("type") in (LOOKUP, SUBMITTED, RETRIEVE):
+                recognised = True
                 yield event
+    if unreadable and not recognised:
+        raise ValueError("Not an LMCache capture")
 
 
 def _counts(record, lookup, retrieve):
-    """Keep the engine, full-chunk lookup and actual transfer counts separate."""
+    """Split the cached tokens between the engine and LMCache, if every count agrees."""
     engine = lookup.get("engine_hit_tokens")
     l1, l2 = lookup.get("l1_hit_tokens"), lookup.get("l2_hit_tokens")
-    full = lookup.get("hit_tokens")
+    hit = lookup.get("hit_tokens")
     cached = record.cached_prompt_tokens
     prompt = lookup.get("prompt_tokens")
-    if not all(type(v) is int and v >= 0 for v in (engine, l1, l2, full, cached, prompt)):
+    if not all(type(v) is int and v >= 0 for v in (engine, l1, l2, hit, cached, prompt)):
         return None
-    if prompt != record.input_tokens or not engine <= cached <= prompt or full != l1 + l2:
+    if prompt != record.input_tokens or not engine <= cached <= prompt or hit != l1 + l2:
         return None
+    # LMCache works in whole chunks, so its range starts at or before the engine's end.
     covered = lookup.get("apc_covered_tokens", engine)
     if type(covered) is not int or not 0 <= covered <= engine:
         return None
     # LMCache's request count is the longer prefix, not a sum of overlapping ranges.
-    expected = max(engine, covered + full)
+    expected = max(engine, covered + hit)
     request_hits = lookup.get("request_hit_tokens", expected)
     if type(request_hits) is not int or request_hits != expected:
         return None
-    transferred = retrieve.get("num_tokens") if retrieve is not None else None
     if retrieve is None:
-        # vLLM can pass a block-aligned hint to the connector, e.g. 832
-        # for an API hit of 992. Neither the gap nor a lookup boundary
-        # establishes a restore. Keep this out of the matched totals.
-        if (not full and engine < cached and covered == engine
-                and "apc_covered_tokens" in lookup and "request_hit_tokens" in lookup):
+        # A lookup hit may go unused, because the engine already holds as much.
+        if cached == engine:
+            return {"engine_tokens": engine, "retrieved_tokens": None, "overlap_tokens": 0,
+                    "l1_tokens": 0, "l2_tokens": 0}
+        # vLLM can pass a block-aligned hint to the connector, e.g. 832 for an API
+        # hit of 992. Nothing here says where the other tokens came from.
+        if "apc_covered_tokens" in lookup and "request_hit_tokens" in lookup:
             return {"engine_hint_tokens": engine, "unattributed_tokens": cached - engine}
-        if cached != engine or full:
-            return None
-    elif (type(transferred) is not int or transferred <= 0
-          or covered + transferred != cached or full > transferred):
         return None
-    elif transferred > full:
-        # A tail is counted by the transfer but not by the full-chunk hit split.
-        boundary = lookup.get("unfull_chunk_boundary")
-        if type(boundary) is not int or boundary != cached:
-            return None
-    # A transfer starts at the chunk boundary and may include the engine's last partial chunk.
-    return {"engine_tokens": covered if retrieve is not None else engine,
-            "l1_full_tokens": l1, "l2_full_tokens": l2,
-            "retrieved_tokens": transferred}
+    retrieved = retrieve.get("num_tokens")
+    if type(retrieved) is not int or retrieved <= 0:
+        return None
+    # A retrieval ends where the lookup's hit ends. LMCache f581e6f5 leaves a partial
+    # last chunk out of the hit counts, so there it can end at the boundary instead.
+    hit_end = covered + hit
+    boundary = lookup.get("unfull_chunk_boundary")
+    ends = [hit_end]
+    if type(boundary) is int and boundary > hit_end:
+        ends.append(boundary)
+    for end in ends:
+        start = end - retrieved
+        # vLLM must compute at least one token. When the whole prompt is cached it can
+        # recompute the last one and report one token fewer.
+        reached = cached == end or end == prompt == cached + 1
+        # A later start is a whole number of chunks away, and chunk sizes are even. An odd
+        # distance means LMCache held back the last prompt token.
+        if reached and start >= covered and (start - covered) % 2 == 0:
+            break
+    else:
+        return None
+    # Newer versions count the partial last chunk in L1, which hides where L2 begins.
+    if start > covered and l1 and l2 and boundary == hit_end:
+        return None
+    # The hit is L1 chunks, then L2 chunks. A partial last chunk always comes from L1.
+    from_l2 = max(0, hit_end - max(start, covered + l1))
+    engine = max(engine, start)
+    row = {"engine_tokens": engine, "retrieved_tokens": retrieved,
+           "overlap_tokens": engine - start,
+           "l1_tokens": retrieved - from_l2, "l2_tokens": from_l2}
+    if start > covered:
+        # vLLM cached more while the request waited. The start is rounded down to a
+        # chunk, so the engine and overlap counts are only minimums.
+        row["engine_grew"] = True
+    return row
 
 
 def attach_lmcache_events(report, path):
@@ -110,10 +168,14 @@ def attach_lmcache_events(report, path):
     matches = defaultdict(dict)
     ambiguous = set()
     reason = None
+    skipped = 0
     try:
         start = datetime.fromisoformat(report.started_at).timestamp()
         end = datetime.fromisoformat(report.finished_at).timestamp()
         for event in _events(path):
+            if event is None:
+                skipped += 1
+                continue
             session = event.get("session")
             if not isinstance(session, str) or not session:
                 continue
@@ -127,7 +189,8 @@ def attach_lmcache_events(report, path):
             key = candidates.pop()
             ts = event.get("ts")
             meta = event.get("meta")
-            if type(ts) not in (int, float) or not math.isfinite(ts):
+            # isfinite overflows on a huge integer. The window check below rejects those.
+            if type(ts) is not int and (type(ts) is not float or not math.isfinite(ts)):
                 ambiguous.add(key)
                 continue
             if not start <= ts <= end:
@@ -144,15 +207,14 @@ def attach_lmcache_events(report, path):
             group[kind + "_ts"] = ts
     except (OSError, NotRegularFileError) as error:
         reason = _read_error(error)
-    except _CaptureTooLarge:
-        reason = "The LMCache event file or a line in it exceeds the size limit."
-    except (ValueError, OverflowError, RecursionError):
+    except (ValueError, OverflowError):
         reason = "The LMCache event file contains invalid JSON Lines data."
 
     targets = report.observations.get("targets", {})
     for target in targets.values():
         target["lmcache_restore"] = {
             "scope": "request", "source": "LMCache MP events", "reason": reason,
+            "skipped_lines": skipped,
             "requests": {}, "partial_requests": {}, "unavailable": {},
         }
     if reason:

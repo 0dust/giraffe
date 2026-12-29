@@ -455,6 +455,8 @@ def _request_series(records, observation):
             rows[-1]["lmcache_restore"] = linked.get(record.id)
             if restore.get("reason"):
                 rows[-1]["lmcache_error"] = restore["reason"]
+            if restore.get("skipped_lines"):
+                rows[-1]["lmcache_skipped_lines"] = restore["skipped_lines"]
             if isinstance(partial, dict) and record.id in partial:
                 rows[-1]["lmcache_partial"] = partial[record.id]
             if isinstance(unavailable, dict) and record.id in unavailable:

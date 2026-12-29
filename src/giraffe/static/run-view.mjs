@@ -2083,10 +2083,13 @@ function lmcachePanel(rows) {
   const matched=rows.map(row=>row.lmcache_restore).filter(Boolean);
   const partial=rows.map(row=>row.lmcache_partial).filter(Boolean);
   const missing=rows.length-matched.length-partial.length;
-  let body=`<h3 class="performance-table-heading">LMCache restore evidence · selected requests</h3>
+  const skipped=rows.find(row=>row.lmcache_skipped_lines)?.lmcache_skipped_lines;
+  const help='The engine hit is the count vLLM reported at the lookup, or the tokens before the retrieval if vLLM cached more while the request waited. A retrieval starts at a whole chunk, so vLLM may have held more than that. Those counts say at least. LMCache retrieves whole chunks, so a retrieval can repeat tokens the engine already held. L1 and L2 add up to the retrieved tokens. An L2 hit alone cannot prove a physical disk read. Only fully matched requests are included in the table.';
+  let body=`<h3 class="performance-table-heading">LMCache restore evidence · selected requests ${infoHelp('lmcache-restore','LMCache restore evidence',help)}</h3>
     <p class="performance-caption">Matched ${number(matched.length)} of ${number(rows.length)} requests in full.
     Partial: ${number(partial.length)}. Unavailable: ${number(missing)}.
     Select a point on the cached-token chart to inspect one request.</p>`;
+  if(skipped)body+=notice(`${counted(skipped,'line')} in the LMCache event file could not be read. Requests recorded there may be missing evidence.`,'warning');
   if(partial.length){
     const hints=partial.reduce((total,x)=>total+x.engine_hint_tokens,0);
     const unknown=partial.reduce((total,x)=>total+x.unattributed_tokens,0);
@@ -2094,15 +2097,15 @@ function lmcachePanel(rows) {
       The engine hints cover ${number(hints)}. The source of the remaining ${number(unknown)} is unknown.</p>`;
   }
   if(matched.length){
-    const columns=[['engine_tokens','Engine hits'],['l1_full_tokens','L1 full chunks'],
-      ['l2_full_tokens','L2 full chunks'],['retrieved_tokens','Retrieved including tails']];
+    const columns=[['engine_tokens','Engine hit'],['retrieved_tokens','Retrieved from LMCache'],
+      ['overlap_tokens','In both'],['l1_tokens','From L1'],['l2_tokens','From L2']];
+    const grew=matched.some(row=>row.engine_grew),least=key=>grew&&['engine_tokens','overlap_tokens'].includes(key)?'at least ':'';
     const sum=key=>matched.reduce((total,row)=>total+(row[key]??0),0);
     body+=`<div class="metric-table"><table aria-label="Fully matched requests in tokens">
       <thead><tr>${columns.map(([,label])=>`<th scope="col">${label}</th>`).join('')}</tr></thead>
-      <tbody><tr>${columns.map(([key])=>`<td>${matched.some(row=>row[key]!=null)?number(sum(key))+' tokens':'—'}</td>`).join('')}</tr></tbody>
-      </table></div><p class="performance-caption">Only fully matched requests are included in this table.
-      L1 and L2 count full chunks. The retrieval total already includes those tokens and may also include a tail.
-      A dash means no matching transfer event. A filesystem hit alone cannot prove physical disk I/O.</p>`;
+      <tbody><tr>${columns.map(([key])=>`<td>${matched.some(row=>row[key]!=null)?least(key)+number(sum(key))+' tokens':'—'}</td>`).join('')}</tr></tbody>
+      </table></div><p class="performance-caption">Cached tokens = engine hit + retrieved − in both, minus one for each request where vLLM recomputes the last prompt token.
+      A dash means no matching retrieval.</p>`;
   }
   return `<div class="lmcache-evidence">${body}</div>`;
 }
@@ -2111,8 +2114,10 @@ function lmcacheInspection(row) {
   if(row.lmcache_error)return ' · '+row.lmcache_error;
   const hit=row.lmcache_restore, partial=row.lmcache_partial;
   if(hit){
-    const retrieval=hit.retrieved_tokens==null?'no matching transfer event':`retrieved ${number(hit.retrieved_tokens)} tokens`;
-    return ` · LMCache evidence: engine ${number(hit.engine_tokens)}, L1/L2 full chunks ${number(hit.l1_full_tokens)}/${number(hit.l2_full_tokens)}, ${retrieval}`;
+    const least=hit.engine_grew?'at least ':'';
+    const retrieval=hit.retrieved_tokens==null?'no matching retrieval'
+      :`retrieved from LMCache ${number(hit.retrieved_tokens)} (L1 ${number(hit.l1_tokens)}, L2 ${number(hit.l2_tokens)}), in both ${least}${number(hit.overlap_tokens)}`;
+    return ` · LMCache evidence in tokens: engine hit ${least}${number(hit.engine_tokens)}, ${retrieval}`;
   }
   if(partial)return ` · Engine hint: ${number(partial.engine_hint_tokens)} tokens. Source unknown for ${number(partial.unattributed_tokens)} tokens.`;
   const reasons={
@@ -2120,7 +2125,7 @@ function lmcacheInspection(row) {
     ambiguous_session:'The request ID or session is ambiguous.',
     missing_lookup:'No matching lookup was found.',
     invalid_window:'Event times do not match the request.',
-    incomplete_retrieval:'A transfer started without a matching completion.',
+    incomplete_retrieval:'A retrieval started without a matching completion.',
     inconsistent_counts:'Token counts disagree or are incomplete.',
   };
   return ' · LMCache evidence unavailable. '+(reasons[row.lmcache_unavailable]||'No unique match.');

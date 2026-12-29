@@ -978,93 +978,85 @@ start empty. Giraffe reads it after the run. If the file disappears or becomes
 unreadable, the report explains why the evidence is unavailable. Opening the
 saved report never reads the event file again.
 
-#### Creating the capture
+To create the file, follow [Capturing LMCache events](lmcache-capture.md).
 
-Giraffe expects JSON Lines from the MP server. To try this on a single worker,
-save the following as `capture.py` in a private directory. This example uses
-the [LMCache EventBus at f581e6f5](https://github.com/LMCache/LMCache/blob/f581e6f5/lmcache/v1/mp_observability/event_bus.py).
-It subscribes when the server starts its bus and writes only the fields needed
-to match requests. Keep the capture private because it contains session IDs.
+#### Reading the counts
 
-```python
-import json
-import sys
+| Example for a 1,000-token input | API cached | Engine hit | Retrieved from LMCache | In both | From L1 / L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm engine cache | 960 | 960 | — | 0 | 0 / 0 |
+| Warm L1 with a 192-token tail | 960 | 0 | 960 | 0 | 960 / 0 |
+| Full chunks in L2 | 768 | 0 | 768 | 0 | 0 / 768 |
+| Engine holds part of a chunk | 768 | 320 | 512 | 64 | 512 / 0 |
+| Engine cached 512 tokens while the request waited | 768 | at least 512 | 256 | at least 0 | 256 / 0 |
 
-from lmcache.cli.main import main
-from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.event_bus import EventBus
+The cached tokens equal the engine hit plus the retrieved tokens minus the
+tokens in both. A dash means no matching retrieval.
 
-fields = {"prompt_tokens", "engine_hit_tokens", "apc_covered_tokens",
-          "hit_tokens", "l1_hit_tokens", "l2_hit_tokens", "request_hit_tokens",
-          "unfull_chunk_boundary", "num_tokens", "engine_id"}
-start = EventBus.start
+LMCache retrieves whole chunks, so a retrieval can repeat tokens the engine
+already held. In the fourth example the engine holds 320 tokens. LMCache
+retrieves 512 starting at token 256. The two ranges share 64 tokens, so the API
+sees 320 + 512 − 64 = 768 cached tokens.
 
-def record(event):
-    row = dict(ts=event.timestamp, type=event.event_type.value, session=event.session_id,
-               meta={k: v for k, v in event.metadata.items() if k in fields})
-    output.write(json.dumps(row) + "\n")
+vLLM must compute at least one token. When the whole prompt is cached, it can
+recompute the last token and report one fewer than this sum. Giraffe accepts
+that difference only when the retrieval reaches the end of the prompt.
 
-def start_capture(bus):
-    EventBus.start = start
-    for kind in (EventType.MP_LOOKUP_PREFETCH_END, EventType.MP_RETRIEVE_SUBMITTED,
-                 EventType.MP_RETRIEVE_END):
-        bus.subscribe(kind, record)
-    return start(bus)
+L1 and L2 describe the configured cache tiers and add up to the retrieved
+tokens. A partial last chunk always comes from L1. A filesystem adapter can hit
+the OS page cache, so L2 alone cannot prove a physical disk read.
 
-with open("events.jsonl", "x", encoding="utf-8", buffering=1) as output:
-    EventBus.start = start_capture
-    main(sys.argv[1:])
-```
+LMCache can find tokens that vLLM never retrieves because the engine already
+holds them. Giraffe then shows only the engine hit.
 
-In your LMCache environment run `python capture.py server` with your usual
-server arguments and observability enabled. Use a fresh directory per capture.
-Start vLLM as usual, then run Giraffe from another terminal with the path to
-that same file. The wrapper changes only this Python process.
+The engine hit is the count vLLM reported at the lookup. In a burst, vLLM can
+cache more of a shared prefix while a request waits. The retrieval then starts
+later, and Giraffe counts everything before it as an engine hit. In the last
+example the engine held nothing at the lookup, but the retrieval started at
+token 512.
 
-| Example for a 1,000-token input | API cached | Engine hint | L1 / L2 full chunks (tokens) | Retrieved |
-| --- | ---: | ---: | ---: | ---: |
-| Warm engine cache | 960 | 960 | 0 / 0 | — |
-| Warm L1 with a 192-token tail | 960 | 0 | 768 / 0 | 960 |
-| Full chunks in L2 | 768 | 0 | 0 / 768 | 768 |
-| Block-aligned engine hint | 992 | 832 | 0 / 0 | — |
+A retrieval starts at a whole chunk, so vLLM may have held a little more than
+that. The report therefore says "at least" for the engine hit and the tokens in
+both. The retrieved, L1 and L2 counts stay exact. vLLM's own split by source can
+still differ by less than one chunk per request.
 
-A dash means no matching retrieval event. The transfer total already includes
-the full chunks. Do not add 768 to 960. L1 and L2 describe the configured cache
-tiers. A filesystem adapter can hit the OS page cache, so L2 alone cannot prove
-a physical disk read.
+Newer LMCache versions include a partial last chunk in the L1 count. If both
+tiers had hits, a retrieval that starts later cannot then be split by tier.
+Giraffe leaves the source unavailable.
 
-When a transfer starts inside a prefix the engine already holds, Giraffe
-counts only the engine tokens before the transfer (`apc_covered_tokens`).
-For example, if the engine holds 320 tokens and LMCache retrieves 512 starting
-at token 256, the API sees 256 + 512 = 768 cached tokens. The two ranges
-overlap by 64 tokens. Without a transfer, all 320 engine tokens count.
+Sometimes the API reports more cached tokens than the engine hit and there is no
+retrieval. For example, vLLM can pass a hint of 832 for a request with 992
+cached tokens. Giraffe shows the 832 separately and leaves the source of the
+other 160 unknown, even if the lookup found tokens in LMCache. This requires
+both `apc_covered_tokens` and `request_hit_tokens` in the lookup event. These
+partial requests stay out of the table totals.
 
-In the last example vLLM passed a block-aligned count to the connector.
-Giraffe shows the hint of 832 separately and leaves the remaining 160 tokens
-unattributed. Partial requests stay out of the fully matched totals. Conflicting
-counts or ambiguous IDs leave the source unavailable. None of these observations
-affects test verdicts.
+Conflicting counts or ambiguous IDs leave the source unavailable. None of these
+observations affects test verdicts.
 
 #### Event format
 
 Supply one JSON object per line with a Unix timestamp in seconds (`ts`),
-`type`, `session` and `meta`. For example, the warm L1 case above could produce:
+`type`, `session` and `meta`. For example, the fourth row above could come from:
 
 ```jsonl
-{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":0,"l1_hit_tokens":768,"l2_hit_tokens":0,"hit_tokens":768,"unfull_chunk_boundary":960}}
-{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":960}}
+{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":320,"apc_covered_tokens":256,"hit_tokens":512,"l1_hit_tokens":512,"l2_hit_tokens":0,"request_hit_tokens":768,"unfull_chunk_boundary":0}}
+{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":512}}
 ```
 
 The capture must come from the server under test. Its clock must agree with
 the client's. Giraffe matches a unique response ID inside the request window,
 allowing the [eight hex digits vLLM can append](https://github.com/vllm-project/vllm/blob/c410543d9/vllm/v1/engine/input_processor.py).
-A submitted retrieval without a completion is incomplete. Partial hints require
-both `apc_covered_tokens` and `request_hit_tokens` to agree with the engine hint
-and no full-chunk hits or retrieval.
+A submitted retrieval without a completion is incomplete.
 
-The report retains counts and status codes only. An unreadable or malformed
-capture, a line over 16 KiB or a file over 16 MiB makes this observation
-unavailable.
+The file can cover many runs and has no size limit. Giraffe reads what was
+there when it opened the file. It skips lines that are not valid JSON objects
+or are over 16 KiB, and the report says how many. A last line that is still
+being written is not counted. If the file has unreadable lines and no LMCache
+events, the evidence is unavailable.
+
+`lmcache.mp.eager_prefetch` sends no engine hit with its lookup and is not
+supported. The report retains counts and status codes only.
 
 ### Sampled conversation traffic
 
