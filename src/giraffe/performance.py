@@ -18,6 +18,7 @@ import re
 
 from . import states
 from .availability import action_commands, window_check_ids
+from .display_format import quantity
 from .load_observations import WINDOW_TOLERANCE_MS, load_stage_window_consistent
 from .request_outcome import request_outcome
 from .stats import PERCENTILES, distribution as sample_distribution, percentile as percentile
@@ -1385,7 +1386,7 @@ def default_window_summaries(report) -> list[DefaultWindowSummary]:
                     note.append(f"same as {same}: no reasoning in this window")
                 if (grouping := row.get("grouping")) and grouping["multi_token_arrivals"]:
                     note.append(f"about {grouping['tokens_per_arrival_mean']:.1f} tokens/arrival")
-                rows.append((row["label"], f"{row['value']:.3g} {row['unit']}" + (f" ({'; '.join(note)})" if note else "")))
+                rows.append((row["label"], quantity(row["value"], row["unit"]) + (f" ({'; '.join(note)})" if note else "")))
             elif availability and all(row.get(field) == availability.get(field) for field in ("cause", "reason", "action")):
                 shared.append(row)
             else:
