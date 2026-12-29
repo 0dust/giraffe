@@ -34,7 +34,7 @@ def config():
     )
 
 
-def save(root, cfg=None, *, age=0, folder="previous", sent=4):
+def save(root, cfg=None, *, age=0, folder="previous", sent=4, completion_p95_ms=2400):
     cfg = cfg or config()
     timestamp = (datetime.now(timezone.utc) - timedelta(days=age)).isoformat()
     point = points(cfg.load_test)[0]
@@ -50,7 +50,7 @@ def save(root, cfg=None, *, age=0, folder="previous", sent=4):
             "completed": sent,
             "scored": sent,
             "correct": sent - 1,
-            "completion_p95_ms": 2400,
+            "completion_p95_ms": completion_p95_ms,
         }
     ]
     report = RunReport(
@@ -84,6 +84,13 @@ def test_delivery_counts_correctness_and_trial_are_advisory(tmp_path):
     assert row["message"] in value["warnings"]
     assert "not a capacity estimate" in row["message"]
     assert cfg.model_dump_json() == before
+
+
+def test_measured_completion_reads_in_seconds(tmp_path):
+    save(tmp_path, completion_p95_ms=2780.12)
+    row = plan(tmp_path)["arrival_history"][0]
+    assert "Client completion p95 by shape: short_short: 2.78 s; 3/4 scored answers correct." in row["message"]
+    assert row["completion_p95_ms_by_shape"] == {"short_short": 2780.12}
 
 
 def test_delivery_history_keeps_latency_measurements_contract(tmp_path):

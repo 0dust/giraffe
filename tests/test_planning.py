@@ -167,6 +167,13 @@ def test_deadline_remedy_omits_minimum_when_the_estimate_fits_the_failed_cap():
     assert _deadline_guidance(configuration) == "Increase --max-duration (current 10 s) or select fewer checks."
 
 
+def test_deadline_hint_echoes_a_long_setting_exactly():
+    from giraffe.runner import _deadline_guidance
+
+    configuration = config(checks=["access"], request_timeout_seconds=10, max_duration_seconds=1234.5)
+    assert _deadline_guidance(configuration) == "Increase --max-duration (current 1,234.5 s) or select fewer checks."
+
+
 def test_context_unknown_timeout_bounds_and_sessions_include_fixed_pauses():
     result = plan(config(checks=["context"], samples=2, request_timeout_seconds=10))
     first = next(row["requests_per_target"] for row in result["rows"] if row["id"] == "context_first_batch")
@@ -247,7 +254,8 @@ def test_basic_presets_have_complete_counts_before_caps(checks, expected):
     ("arrivals", {}, 8),
     ("prefix", {}, 15),
     ("consistency", {"consistency": {"levels": [1, 2]}}, 66),
-    ("tools", {"forced_tool_diagnostic": True}, 4),
+    ("tools", {"forced_tool_diagnostic": True, "samples": 1}, 4),
+    ("tools", {"forced_tool_diagnostic": True, "samples": 3}, 8),
 ])
 def test_fixed_specialist_workloads_follow_their_own_runner_controls(check, updates, expected):
     result = plan(load_config(duration=4, rates=[2]) if check == "arrivals" else config(checks=[check], **updates))

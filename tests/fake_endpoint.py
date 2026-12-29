@@ -388,6 +388,8 @@ class _Scenario:
                 timing = {"system_fingerprint": "fp_ollama"}
                 if payload.get("stream"):
                     timing["timings"] = {"prompt_n": usage["prompt_tokens"], "prompt_ms": int(duration)}
+            elif endpoint.timings.get("engine") == "vllm":
+                timing = {}
         yield ("wait", endpoint.first_token_delay)
         if not payload.get("stream"):
             yield from self._json(200, {
@@ -448,6 +450,7 @@ class FakeEndpoint:
         # "context" (tokens; longer prompts get llama-server's context-size 400)}.
         # "engine": "ollama" reports Ollama's fields instead, adds "overhead_ms" to each prompt,
         # serves "version", and shortens prompts that reach "context" to about half of it.
+        # "engine": "vllm" sends usage and no timings.
         self.timings = timings
         self._previous_tokens: list[str] = []
         self.prompt_tokens_total = 0

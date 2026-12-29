@@ -22,7 +22,7 @@ from .models import CHECK_NAMES, PREFILL_SOURCES, CheckResult, RequestRecord, Re
 from .performance import UnavailableKpis, default_window_summaries
 from .prefill import (CACHE_HIT, COLD, CONDITION_LABELS, DEFINITION_ID, PLANNED_CACHE, PLANNED_LABELS,
                       PREFILL_SCOPE, THRESHOLDS, saved_settings,
-                      summary_text as prefill_summary_text, validated_condition_summary)
+                      server_wide_row, summary_text as prefill_summary_text, validated_condition_summary)
 from .reporting import comparison_summary, ollama_version, request_count_breakdown, request_count_summary
 from .server_errors import server_error_lines
 from .speculation import observe_speculation
@@ -89,6 +89,19 @@ def _prefill_measurement(candidate: Any, condition: str, length: int, planned: i
     return result
 
 
+def _prefill_server_wide(saved: Any, reading: Any, cold: Any, length: int, planned: int, known_definition: bool,
+                         records: list[RequestRecord]) -> dict:
+    """Recompute the server-wide row from the saved counters so an altered or outdated row cannot show a rate."""
+    row = saved if isinstance(saved, dict) else {}
+    if row.get("state") == states.PREFILL_UNAVAILABLE and isinstance(row.get("reason"), str) and row["reason"]:
+        return server_wide_row({"reason": row["reason"]}, records, planned)
+    expected = server_wide_row(reading if isinstance(reading, dict) else {}, records, planned)
+    # The unique prompts' own row lists the requests this rate must cover.
+    same_requests = validated_condition_summary(cold, records, condition=COLD, length=length, planned=planned) is not None
+    return expected if known_definition and same_requests and row == expected else server_wide_row(
+        {"reason": _PREFILL_INCONSISTENT}, records, planned)
+
+
 def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
     """Project each saved Prefill check once, covering every configured length."""
     checks = [check for check in report.checks if check.id == "prefill"
@@ -120,6 +133,8 @@ def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
                 if isinstance(entry, dict) and type(length := entry.get("requested_input_tokens")) is int:
                     entries[length].append(entry)
         version = ollama_version(report, check.target)
+        counters = (report.observations.get("targets", {}).get(check.target) or {}).get("prefill_server_wide")
+        counters = counters if isinstance(counters, dict) else {}
         lengths = []
         for length in settings.input_tokens:
             candidates = entries[length]
@@ -133,7 +148,13 @@ def prefill_for_display(report: RunReport) -> dict[str, tuple[dict, str]]:
             for row in measurements.values():
                 if version and row["state"] == states.PREFILL_MEASURED and row["source"] == "ollama.timings":
                     row["engine_version"] = version
-            lengths.append({"requested_input_tokens": length, "conditions": measurements})
+            entry = {"requested_input_tokens": length, "conditions": measurements}
+            if len(candidates) == 1 and "server_wide" in candidates[0]:
+                entry["server_wide"] = _prefill_server_wide(
+                    candidates[0]["server_wide"], counters.get(str(length)), conditions.get(COLD), length,
+                    settings.cold_repeats, known_definition,
+                    records_by_condition[check.target, length, PLANNED_CACHE[COLD]])
+            lengths.append(entry)
         summary = prefill_summary_text(lengths)
         if isinstance(note := prefill.get("note"), str) and note:
             summary += f" · {note}"
@@ -166,6 +187,14 @@ class CheckLine:
     caveat: str = ""  # a labelled limitation shown under the finding, never inside it
     detail: str = ""  # evidence behind a short finding; terminal --verbose and the HTML Details only
     overlap: str = ""  # how many scored answers overlapped, against the request limit; never changes the status
+
+
+@dataclass(frozen=True)
+class TaskResult:
+    target: str
+    task_id: str
+    status: str
+    cause: str = ""
 
 
 @dataclass(frozen=True)
@@ -206,6 +235,7 @@ class RunSummary:
     abort_reason: str | None
     note: str
     checks: list[CheckLine] = field(default_factory=list)  # attention first within each target
+    task_results: tuple[TaskResult, ...] = ()
     optional: list[OptionalItem] = field(default_factory=list)
     performance: list[PerformanceBlock] = field(default_factory=list)
     sections: list[ExtraSection] = field(default_factory=list)
@@ -464,6 +494,26 @@ def target_names(report: RunReport) -> list[str]:
     return [name for name in configured if name] or list(dict.fromkeys(check.target for check in report.checks))
 
 
+def user_task_results(entries: list[list[str]]) -> tuple[TaskResult, ...]:
+    """Validate supplied outcomes before opening or recovering a run."""
+    results = {}
+    for index, (target, task_id, outcome) in enumerate(entries, 1):
+        entry = f"--task-result #{index}"
+        if not 1 <= len(task_id) <= 256 or not task_id.isprintable() or task_id != task_id.strip():
+            raise ValueError(f"{entry} TASK_ID must contain 1–256 printable characters "
+                             "without leading or trailing spaces.")
+        if (target, task_id) in results:
+            raise ValueError(f"{entry} repeats a TASK_ID for the same target.")
+        if outcome in (states.CHECK_PASS, states.CHECK_FAIL):
+            result = TaskResult(target, task_id, outcome)
+        elif outcome in ("error", "timeout"):
+            result = TaskResult(target, task_id, states.CHECK_INCONCLUSIVE, outcome)
+        else:
+            raise ValueError(f"{entry} OUTCOME must be pass, fail, error or timeout.")
+        results[target, task_id] = result
+    return tuple(results.values())
+
+
 def _duration_seconds(report: RunReport) -> float | None:
     try:
         seconds = (datetime.fromisoformat(report.finished_at) - datetime.fromisoformat(report.started_at)).total_seconds()
@@ -595,6 +645,8 @@ def _sections(report: RunReport, prefill: dict[str, tuple[dict, str]]) -> list[E
             sections.append(ExtraSection("gateway_access", check.target, policy))
         if check.id == "multi_user" and (users := check.metrics.get("multi_user")):
             sections.append(ExtraSection("multi_user", check.target, users))
+        if check.id == "tools" and (attempts := check.metrics.get("attempts")):
+            sections.append(ExtraSection("tool_attempts", check.target, attempts))
         if check.id == "prefill" and check.target in prefill:
             projected, _ = prefill[check.target]
             sections.append(ExtraSection("prefill", check.target, projected))
@@ -613,7 +665,7 @@ def _load_workloads(report: RunReport) -> dict[str, list[dict]]:
 
 
 def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_path: Path | None = None,
-                      directory: Path | None = None) -> RunSummary:
+                      directory: Path | None = None, task_results: tuple[TaskResult, ...] = ()) -> RunSummary:
     targets = target_names(report)
     target = next((item for item in _config(report).get("targets") or [] if isinstance(item, dict)), {})
     unselected = {check.id: check_name(check) for check in report.checks if unselected_check(check, report)}
@@ -632,4 +684,4 @@ def build_run_summary(report: RunReport, *, json_path: Path | None = None, html_
         speculation=_speculation(report, targets),
         placement=_placement(report, targets), server_errors=server_error_lines(report),
         unselected=list(unselected.items()), selected_ids=selected, json_path=json_path, html_path=html_path,
-        directory=directory)
+        directory=directory, task_results=task_results)

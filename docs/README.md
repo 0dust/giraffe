@@ -11,6 +11,7 @@ describe the current configuration contract (`config_version: 2`).
 | [Experiments and saved rechecks](experiments.md) | A/A and A/B Load comparisons, plus offline First answer and Answer correctness reassessment |
 | [States and lifecycles](states.md) | Every status, run state, stop reason and exit code, with where each appears |
 | [Workloads and measurements](workloads.md) | Load patterns, check settings, acceptance criteria and evidence limits |
+| [Capturing LMCache events](lmcache-capture.md) | Record what LMCache restored for each request, with one worker or a tensor-parallel group |
 | [Multi-turn conversation settings](workloads.md#sampled-conversation-traffic) | Fixed/dynamic pauses, sampled token lengths and turn counts, and a downloadable YAML example |
 | [Offline and container use](offline.md) | Dependency wheels, bundled encoding, Hugging Face caches and Docker commands |
 | [Resource limits](resources.md) | Disk and RAM limits, response retention and cleanup |
@@ -18,6 +19,11 @@ describe the current configuration contract (`config_version: 2`).
 Engine configurations live in [`examples/`](../examples/). Edit their endpoint,
 model and limits for your deployment, then use `giraffe validate` and
 `giraffe preview` before running them. Validation and preview send no test traffic.
+
+## Investigations
+
+[GPU power during a benchmark](gpu-power.md) compares telemetry sources and
+explains when a reading could describe a run. Giraffe does not collect power yet.
 
 ## Live validation
 

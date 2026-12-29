@@ -154,9 +154,19 @@ def test_partial_unknown_upper_bound_and_failed_counts_are_honest_in_dialog():
     run_render_checks(DIALOG_SETUP+r"""
 (async()=>{
  aggregate={...aggregate,aggregate_status:'stopped',status:'stopped',planned:32,planned_kind:'upper_bound',started:24,running:0,completed:24,failed:3,not_started:8,reasons:['sending window ended']};remaining=24;draw();openConditionDialog([...runViewState.conditionViews.keys()][0]);await settle();
- assert.match($('#test-dialog').textContent,/up to 32/);assert.match($('#test-dialog').textContent,/8 not sent: sending window ended/);assert.match($('#test-dialog').textContent,/STOPPED/);
+ assert.match($('#test-dialog').textContent,/up to 32/);assert.match($('#test-dialog').textContent,/8 not sent/);assert.match($('#test-dialog').textContent,/STOPPED/);
+ assert.match($('#test-dialog').textContent,/sending window ended/);
  assert.match($('#test-dialog').innerHTML,/<dt>Completed<\/dt><dd>24<\/dd>/);assert.match($('#test-dialog').innerHTML,/<dt>Failed \/ timed out<\/dt><dd>3<\/dd>/);
- aggregate={...aggregate,planned:null,planned_kind:'unknown',not_started:null};draw();await refreshConditionDialog({force:true});assert.match($('#test-dialog').innerHTML,/<dt>Planned<\/dt><dd>—<\/dd>/);assert.match($('#test-dialog').innerHTML,/<dt>Not started<\/dt><dd>—<\/dd>/);
+ aggregate={...aggregate,planned:3,planned_kind:'exact',started:2,completed:2,failed:1,sent:1,not_sent:2,not_started:1,reasons:['request budget reached']};
+ remaining=2;draw();await refreshConditionDialog({force:true});
+ assert.equal($('.condition-shortfall',$('#test-dialog')).textContent,'2 not sent');
+ assert.match($('#test-dialog').textContent,/request budget reached/);
+ assert.match($('#test-dialog').innerHTML,/<dt>Not started<\/dt><dd>1<\/dd>/);
+ aggregate={...aggregate,aggregate_status:'failed',status:'failed',planned:2,not_sent:1,not_started:0,reasons:[]};
+ draw();await refreshConditionDialog({force:true});
+ assert.equal($('.condition-shortfall',$('#test-dialog')).textContent,'1 not sent');
+ assert.doesNotMatch($('#test-dialog').textContent,/request budget reached|check stopped early/);
+ aggregate={...aggregate,planned:null,planned_kind:'unknown',not_started:null,not_sent:null};draw();await refreshConditionDialog({force:true});assert.match($('#test-dialog').innerHTML,/<dt>Planned<\/dt><dd>—<\/dd>/);assert.match($('#test-dialog').innerHTML,/<dt>Not started<\/dt><dd>—<\/dd>/);
 })()
 """, dom=True)
 def test_card_request_focus_does_not_pause_individual_request_mosaic_following():
