@@ -67,7 +67,7 @@ from giraffe.conditions import ConditionRequestIndex, aggregate_conditions, cond
 from giraffe.deployment import probe_context_windows, safe_config
 from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
 from giraffe.latency import load_observations
-from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model, PrefillEvidence,
+from giraffe.models import (ConfigDraft, CleanupCriteria, DatasetScorer, Model,
                             RequestRecord, RunConfig, RunReport, ScaleDownMarker)
 from giraffe.models import known_request_counts, unavailable_request_counts
 from giraffe.planning import request_plan
@@ -86,6 +86,7 @@ from giraffe.stop_cause import StopSignal
 from giraffe.diagnostics import configure_logging, run_logging
 from giraffe.evidence import EvidenceWriter, recover_evidence
 from giraffe import report_html, run_wire
+from giraffe.live_journal import LiveJournals
 from giraffe.transport import inference_header_bindings
 from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, check_start, cleanup_plan,
                              is_giraffe_run, remove_abandoned_pages, run_alive, set_kept, storage_summary, update_metadata,
@@ -119,7 +120,6 @@ _PARTIAL_REPORT_SECONDS = 30.0
 _DELTA_WINDOW = 16384
 _REPORT_CACHE_BYTES = 256 * 1024 * 1024
 _ISOLATED_REPORT_BYTES = 256 * 1024
-_JOURNAL_STOP_TAIL_BYTES = 256 * 1024
 _IN_REPORT_PROCESS = False
 BROWSER_DEFAULT_RUN_LIMITS = {"max_requests": 50_000, "max_duration_seconds": 7200, "concurrency": 128}
 
@@ -1209,226 +1209,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
     metadata_revisions: dict[str, int] = {}
     last_auto_cleanup: dict = {}
     observation_cache: dict = {}
-    live_journals: OrderedDict = OrderedDict()
-    live_journal_lock = threading.Lock()
-    live_journal_stops: OrderedDict = OrderedDict()
-    live_journal_stop_lock = threading.Lock()
     slot_invariant_log = (OrderedDict(), threading.Lock())
-    # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
-    # across journal generations so replacement/reopened files invalidate clients.
-    journal_cursor = clock.time_ns() // 1000
-
-    def journal_live_state(directory: Path, after: int | None = None) -> dict:
-        """Tail CLI warnings and bounded request measurements without retaining bodies."""
-        nonlocal journal_cursor
-        with live_journal_lock:
-            path = directory / "evidence.jsonl"
-            if _storage.is_link(path):
-                return {}
-            try:
-                stat = path.stat()
-                identity = (stat.st_dev, stat.st_ino)
-                cached = live_journals.get(directory.name)
-                if cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]:
-                    journal_cursor += 1
-                    cached = {"id": directory.name, "slot_invariant_log": slot_invariant_log,
-                              "identity": identity, "offset": 0, "warnings": OrderedDict(),
-                              "seq": journal_cursor, "reset_after": journal_cursor,
-                              "config": metadata(directory).get("config", {}),
-                              **finished_fields(None, None),
-                              "request_versions": OrderedDict(), "progress": {},
-                              "requests": OrderedDict(), "live_request_count": 0,
-                              "live_request_summary": {"evicted": 0, "through_slot": None, "statuses": {}},
-                              "evicted_running": set()}
-                with os.fdopen(open_run_file(path), "rb") as stream:
-                    stream.seek(cached["offset"])
-                    while line := stream.readline():
-                        if not line.endswith(b"\n"):
-                            break  # Retry an incomplete append on the next poll.
-                        cached["offset"] = stream.tell()
-                        journal_cursor += 1
-                        cached["seq"] = journal_cursor
-                        try:
-                            value = json.loads(line)
-                        except (ValueError, UnicodeError):
-                            continue
-                        if isinstance(value, dict) and value.get("type") == "header":
-                            manifest = value.get("manifest")
-                            config = manifest.get("config") if isinstance(manifest, dict) else None
-                            if isinstance(config, dict):
-                                cached["config"] = config
-                            continue
-                        if isinstance(value, dict) and value.get("type") == "stop_cause":
-                            cause = cause_of(value)
-                            cached.update(stopping_fields(cause))
-                            continue
-                        if isinstance(value, dict) and value.get("type") == "record":
-                            record = value.get("record")
-                            if isinstance(record, dict) and record.get("status") in {"completed", "failed", "timeout", "cancelled"}:
-                                # Explicit measurement allowlist: journal records can contain full responses.
-                                request = {key: record[key] for key in (
-                                    "id", "target", "fixture_id", "scenario", "condition_id", "intentional",
-                                    "status", "valid", "score", "elapsed_ms", "first_output_ms", "check_ids",
-                                    "http_status", "request_timeout_seconds", "termination_reason",
-                                    "termination_limit_seconds", "started_at", "dispatch_ms", "completed_ms",
-                                    "timing_start_ms", "request_body_sent_ms", "timing_schema", "first_token_ms",
-                                    "first_reasoning_ms", "last_output_ms", "stream", "stream_end_ms",
-                                    "answer_reads", "answer_chunks", "answer_chars", "first_read_answer_chars",
-                                    "first_read_output_tokens", "last_read_output_tokens", "read_output_tokens_source",
-                                    "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
-                                    "reasoning_tokens", "cached_prompt_tokens", "finish_reason", "tool_call_reply",
-                                    "input_chars", "requested_max_tokens", "requested_input_tokens") if key in record}
-                                if isinstance(record.get("prefill"), dict) and PrefillEvidence.request_is_eligible(
-                                        status=record.get("status"), http_status=record.get("http_status"),
-                                        identity=record.get("identity"), scenario=record.get("scenario")):
-                                    with contextlib.suppress(ValidationError):
-                                        timing = PrefillEvidence.model_validate(record["prefill"], strict=True)
-                                        request["prefill"] = timing.measurements()
-                                if type(value.get("sent")) is bool:
-                                    request["sent"] = value["sent"]
-                                elif type(record.get("sent")) is bool:
-                                    request["sent"] = record["sent"]
-                                budget_slot = value.get("budget_request_slot")
-                                if (value.get("budget_exempt") or not isinstance(budget_slot, int)
-                                        or isinstance(budget_slot, bool) or budget_slot < 0):
-                                    continue
-                                through = cached["live_request_summary"]["through_slot"]
-                                late = through is not None and budget_slot <= through
-                                # The runner writes one terminal record per slot; the
-                                # append cursor consumes it once, including late outcomes.
-                                _track_live_request(cached, {"event": "request_completed",
-                                    "uncounted_evicted_completion": late,
-                                    "request_slot": value.get("request_slot"), "budget_request_slot": budget_slot,
-                                    "request_budget_exempt": value.get("budget_exempt", False),
-                                    "request": request,
-                                    "intentional": record.get("intentional", False),
-                                    **{key: record.get(key) for key in (
-                                        "input_chars", "requested_max_tokens", "requested_input_tokens")}},
-                                    cached["config"].get("max_requests"), source="replay")
-                                versions = cached["request_versions"]
-                                if not value.get("budget_exempt") and budget_slot in cached["requests"]:
-                                    versions[budget_slot] = cached["seq"]
-                                for evicted_slot in list(versions):
-                                    if evicted_slot not in cached["requests"]:
-                                        cached["reset_after"] = max(cached["reset_after"], versions.pop(evicted_slot))
-                            continue
-                        if isinstance(value, dict) and value.get("type") == "request_counts":
-                            counts = known_request_counts({key: child for key, child in value.items() if key != "type"})
-                            run_wire.remember_request_counts(cached, counts)
-                            continue
-                        event = value.get("progress", {}) if isinstance(value, dict) else {}
-                        if not isinstance(event, dict):
-                            continue
-                        # Journal progress carries request bodies and condition state in
-                        # other fields; replay only explicit accounting and timing.
-                        cached["progress"].update({key: event[key] for key in (
-                            "completed", "max_requests", "planned_total", "elapsed_seconds")
-                            if key in event and (event[key] is None or type(event[key]) in (int, float))})
-                        if event.get("event") != "timeout_warning":
-                            continue
-                        warning = event.get("timeout_warning")
-                        if not isinstance(warning, dict) or not isinstance(warning.get("key"), str):
-                            continue
-                        warnings = cached["warnings"]
-                        warnings[warning["key"]] = warning
-                        warnings.move_to_end(warning["key"])
-                        while len(warnings) > 16:
-                            warnings.popitem(last=False)
-                live_journals[directory.name] = cached
-                live_journals.move_to_end(directory.name)
-                while len(live_journals) > 16:
-                    live_journals.popitem(last=False)
-                reset = after is not None and (after < cached["reset_after"] or after > cached["seq"])
-                requests = {slot: row for slot, row in cached["requests"].items()
-                            if after is None or reset or cached["request_versions"][slot] > after}
-                return {"seq": cached["seq"], "reset": reset, "config": deepcopy(cached["config"]),
-                        **{key: cached[key] for key in stopping_fields(None)},
-                        "idle": after == cached["seq"] and not reset,
-                        "timeout_warnings": deepcopy(list(cached["warnings"].values())),
-                        "requests": deepcopy(requests), "progress": deepcopy(run_wire.progress_snapshot(cached)),
-                        "live_request_count": cached["live_request_count"],
-                        "live_request_summary": deepcopy(cached["live_request_summary"])}
-            except (OSError, ValueError):
-                return {}
-
-    def journal_stop_fields(directory: Path) -> dict:
-        """Find the latest journaled stop cause incrementally without parsing request rows."""
-        path = directory / "evidence.jsonl"
-        if _storage.is_link(path):
-            return {}
-        needle = b'"stop_cause"'
-        overlap = len(needle) - 1
-        max_cause_line = 65536
-        with live_journal_stop_lock:
-            try:
-                stat = path.stat()
-                identity = (stat.st_dev, stat.st_ino)
-                cached = live_journal_stops.get(directory.name)
-                if cached is None or cached["identity"] != identity or stat.st_size < cached["offset"]:
-                    cached = {"identity": identity, "offset": 0, "fields": finished_fields(None, None)}
-                start_offset = cached["offset"]
-                with os.fdopen(open_run_file(path), "rb") as stream:
-                    # Only advance through complete newline-terminated lines.
-                    complete_end = stat.st_size
-                    if complete_end > start_offset:
-                        stream.seek(complete_end - 1)
-                        if stream.read(1) != b"\n":
-                            probe = complete_end
-                            complete_end = start_offset
-                            while probe > start_offset:
-                                probe_start = max(start_offset, probe - _JOURNAL_STOP_TAIL_BYTES)
-                                stream.seek(probe_start)
-                                tail = stream.read(probe - probe_start)
-                                nl = tail.rfind(b"\n")
-                                if nl != -1:
-                                    complete_end = probe_start + nl + 1
-                                    break
-                                probe = probe_start
-                    pos = complete_end
-                    found = None
-                    while pos > start_offset and found is None:
-                        read_start = max(start_offset, pos - _JOURNAL_STOP_TAIL_BYTES)
-                        read_end = min(complete_end, pos + overlap)
-                        stream.seek(read_start)
-                        buf = stream.read(read_end - read_start)
-                        idx = buf.rfind(needle)
-                        while idx != -1:
-                            ls = buf.rfind(b"\n", 0, idx)
-                            if ls != -1:
-                                line_start = read_start + ls + 1
-                            elif read_start == start_offset:
-                                line_start = start_offset
-                            else:
-                                # Find the newline before a stop_cause line that straddles read_start.
-                                back_start = max(start_offset, read_start - max_cause_line)
-                                stream.seek(back_start)
-                                prefix = stream.read(read_start - back_start)
-                                pls = prefix.rfind(b"\n")
-                                line_start = back_start + pls + 1 if pls != -1 else (
-                                    start_offset if back_start == start_offset else -1)
-                            if line_start != -1:
-                                stream.seek(line_start)
-                                line = stream.readline(max_cause_line)
-                                if line.endswith(b"\n") and line_start + len(line) <= complete_end:
-                                    try:
-                                        value = json.loads(line)
-                                    except (ValueError, UnicodeError):
-                                        value = None
-                                    if isinstance(value, dict) and value.get("type") == "stop_cause":
-                                        found = stopping_fields(cause_of(value))
-                                        break
-                            idx = buf.rfind(needle, 0, idx)
-                        pos = read_start
-                if found is not None:
-                    cached["fields"] = found
-                cached["offset"] = complete_end
-                live_journal_stops[directory.name] = cached
-                live_journal_stops.move_to_end(directory.name)
-                while len(live_journal_stops) > 16:
-                    live_journal_stops.popitem(last=False)
-                return dict(cached["fields"])
-            except (OSError, ValueError):
-                return {}
     ContextRoute = tuple[str | None, str | None, str | None, dict[str, str]]
     context_window_cache: dict[tuple[str, str, str], tuple[dict, float, ContextRoute | None]] = {}
 
@@ -1588,6 +1369,8 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
         if saved.get("released_evidence") is not None:
             meta["released_evidence"] = deepcopy(saved["released_evidence"])
         return meta
+
+    live_journals = LiveJournals(metadata, _track_live_request, slot_invariant_log)
 
     def merge_resources(current: dict, saved: dict) -> dict:
         resources = {**saved, **current}
@@ -2317,7 +2100,7 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
             read_api_report=lambda path: api_report(str(path), *_file_revision(path)),
             read_listing_report=lambda path: listing_report(str(path), *_file_revision(path)),
             read_summary=lambda path: saved_summary(str(path), *_file_revision(path)),
-            journal_live_state=journal_live_state, journal_stop_fields=journal_stop_fields,
+            journal_live_state=live_journals.state, journal_stop_fields=live_journals.stop_fields,
             recovery=partial(run_wire.run_recovery, active_id=active.get("id")))
 
     # Two selections per run, four runs total. Cache derived values only, never

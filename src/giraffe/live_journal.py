@@ -1,0 +1,188 @@
+"""Follow the evidence journal of a run another process owns, for the web's live views."""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable
+from copy import deepcopy
+import os
+from pathlib import Path
+import threading
+
+from giraffe import clock
+
+from . import run_wire
+from .evidence import open_journal
+from .journal import (HeaderLine, ProgressLine, RecordLine, RequestCountsLine, StopCauseLine, last_stop_cause,
+                      read_lines)
+from .stop_cause import cause_of, stopping_fields
+
+MAX_FOLLOWED_JOURNALS = 16
+MAX_TIMEOUT_WARNINGS = 16
+# Explicit measurement allowlist: journal records can contain full responses.
+_REQUEST_FIELDS = frozenset({
+    "id", "target", "fixture_id", "scenario", "condition_id", "intentional",
+    "status", "valid", "score", "elapsed_ms", "first_output_ms", "check_ids",
+    "http_status", "request_timeout_seconds", "termination_reason",
+    "termination_limit_seconds", "started_at", "dispatch_ms", "completed_ms",
+    "timing_start_ms", "request_body_sent_ms", "timing_schema", "first_token_ms",
+    "first_reasoning_ms", "last_output_ms", "stream", "stream_end_ms",
+    "answer_reads", "answer_chunks", "answer_chars", "first_read_answer_chars",
+    "first_read_output_tokens", "last_read_output_tokens", "read_output_tokens_source",
+    "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
+    "reasoning_tokens", "cached_prompt_tokens", "finish_reason", "tool_call_reply",
+    "input_chars", "requested_max_tokens", "requested_input_tokens", "sent"})
+
+
+class LiveJournals:
+    """Incremental readers of the most recently viewed journals.
+
+    ``metadata`` reads a run's saved metadata. ``track_request`` is the web's bounded
+    request window, which runs the server owns also use.
+    """
+
+    def __init__(self, metadata: Callable[[Path], dict], track_request: Callable[..., None],
+                 slot_invariant_log: tuple):
+        self._metadata = metadata
+        self._track_request = track_request
+        self._slot_invariant_log = slot_invariant_log
+        self._runs: OrderedDict[str, dict] = OrderedDict()
+        self._runs_lock = threading.Lock()
+        self._stops: OrderedDict[str, dict] = OrderedDict()
+        self._stops_lock = threading.Lock()
+        # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
+        # across journal generations so replacement/reopened files invalidate clients.
+        self._cursor = clock.time_ns() // 1000
+
+    def state(self, directory: Path, after: int | None = None) -> dict:
+        """Tail CLI warnings and bounded request measurements without retaining bodies."""
+        with self._runs_lock:
+            try:
+                with open_journal(directory / "evidence.jsonl") as stream:
+                    info = os.fstat(stream.fileno())
+                    run = _current(self._runs, directory, info)
+                    if run is None:
+                        self._cursor += 1
+                        run = self._new_run(directory, info)
+                    for line, offset in read_lines(stream, run["offset"]):
+                        run["offset"] = offset
+                        self._cursor += 1
+                        run["seq"] = self._cursor
+                        self._apply(run, line)
+            except (OSError, ValueError):
+                return {}
+            _remember(self._runs, directory, run)
+            reset = after is not None and (after < run["reset_after"] or after > run["seq"])
+            requests = {slot: row for slot, row in run["requests"].items()
+                        if after is None or reset or run["request_versions"][slot] > after}
+            return {"seq": run["seq"], "reset": reset, "config": deepcopy(run["config"]),
+                    **{key: run[key] for key in stopping_fields(None)},
+                    "idle": after == run["seq"] and not reset,
+                    "timeout_warnings": deepcopy(list(run["warnings"].values())),
+                    "requests": deepcopy(requests), "progress": deepcopy(run_wire.progress_snapshot(run)),
+                    "live_request_count": run["live_request_count"],
+                    "live_request_summary": deepcopy(run["live_request_summary"])}
+
+    def stop_fields(self, directory: Path) -> dict:
+        """Find the latest journaled stop cause incrementally without parsing request rows."""
+        with self._stops_lock:
+            try:
+                with open_journal(directory / "evidence.jsonl") as stream:
+                    info = os.fstat(stream.fileno())
+                    stop = _current(self._stops, directory, info) or {
+                        "identity": _identity(info), "offset": 0, "fields": stopping_fields(None)}
+                    line, stop["offset"] = last_stop_cause(stream, stop["offset"], info.st_size)
+            except (OSError, ValueError):
+                return {}
+            if line is not None:
+                stop["fields"] = _announced(line)
+            _remember(self._stops, directory, stop)
+            return dict(stop["fields"])
+
+    def _new_run(self, directory: Path, info: os.stat_result) -> dict:
+        return {"id": directory.name, "slot_invariant_log": self._slot_invariant_log,
+                "identity": _identity(info), "offset": 0, "warnings": OrderedDict(),
+                "seq": self._cursor, "reset_after": self._cursor,
+                "config": self._metadata(directory).get("config", {}),
+                **stopping_fields(None),
+                "request_versions": OrderedDict(), "progress": {},
+                "requests": OrderedDict(), "live_request_count": 0,
+                "live_request_summary": {"evicted": 0, "through_slot": None, "statuses": {}},
+                "evicted_running": set()}
+
+    def _apply(self, run: dict, line) -> None:
+        match line:
+            case HeaderLine():
+                if "config" in line.manifest:
+                    run["config"] = line.manifest["config"]
+            case StopCauseLine():
+                run.update(_announced(line))
+            case RecordLine():
+                self._apply_record(run, line)
+            case RequestCountsLine():
+                run_wire.remember_request_counts(run, line.counts)
+            case ProgressLine():
+                _apply_progress(run, line.progress)
+
+    def _apply_record(self, run: dict, line: RecordLine) -> None:
+        slot = line.budget_request_slot
+        if line.budget_exempt or slot is None:
+            return
+        record = line.record
+        request = record.model_dump(mode="json", include=_REQUEST_FIELDS)
+        if record.prefill is not None:
+            request["prefill"] = record.prefill.measurements()
+        if line.sent is not None:
+            request["sent"] = line.sent
+        through = run["live_request_summary"]["through_slot"]
+        # The runner writes one terminal record per slot; the append cursor
+        # consumes it once, including late outcomes.
+        self._track_request(run, {"event": "request_completed",
+            "uncounted_evicted_completion": through is not None and slot <= through,
+            "budget_request_slot": slot, "request": request, "intentional": record.intentional,
+            **{key: getattr(record, key) for key in (
+                "input_chars", "requested_max_tokens", "requested_input_tokens")}},
+            run["config"].get("max_requests"), source="replay")
+        versions = run["request_versions"]
+        if slot in run["requests"]:
+            versions[slot] = run["seq"]
+        for evicted_slot in list(versions):
+            if evicted_slot not in run["requests"]:
+                run["reset_after"] = max(run["reset_after"], versions.pop(evicted_slot))
+
+
+def _apply_progress(run: dict, event: dict) -> None:
+    # Journal progress carries request bodies and condition state in
+    # other fields; replay only explicit accounting and timing.
+    run["progress"].update({key: event[key] for key in (
+        "completed", "max_requests", "planned_total", "elapsed_seconds")
+        if key in event and (event[key] is None or type(event[key]) in (int, float))})
+    if event.get("event") == "timeout_warning":
+        warnings, warning = run["warnings"], event["timeout_warning"]
+        warnings[warning["key"]] = warning
+        warnings.move_to_end(warning["key"])
+        while len(warnings) > MAX_TIMEOUT_WARNINGS:
+            warnings.popitem(last=False)
+
+
+def _announced(line: StopCauseLine) -> dict:
+    return stopping_fields(cause_of({"stop_cause": line.stop_cause}))
+
+
+def _identity(info: os.stat_result) -> tuple:
+    return info.st_dev, info.st_ino
+
+
+def _current(entries: OrderedDict, directory: Path, info: os.stat_result) -> dict | None:
+    """The saved position in this journal, unless the file was replaced or truncated."""
+    entry = entries.get(directory.name)
+    if entry is None or entry["identity"] != _identity(info) or info.st_size < entry["offset"]:
+        return None
+    return entry
+
+
+def _remember(entries: OrderedDict, directory: Path, entry: dict) -> None:
+    entries[directory.name] = entry
+    entries.move_to_end(directory.name)
+    while len(entries) > MAX_FOLLOWED_JOURNALS:
+        entries.popitem(last=False)

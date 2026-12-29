@@ -9,8 +9,9 @@ from datetime import datetime, timezone
 
 import pytest
 
-from giraffe import evidence, web
+from giraffe import journal, live_journal, web
 from giraffe.storage import write_metadata
+from tests import journal_lines
 from tests.test_runner import FakeClient, client as client, config
 from tests.test_stop_cause_contract import assert_stop_contract, wait_event
 from tests.test_web import browser, finished, start
@@ -27,8 +28,8 @@ async def test_live_cli_journal_uses_announced_cause(tmp_path, monkeypatch, kind
     write_metadata(directory, {"id": directory.name, "state": "running",
         "heartbeat_at": datetime.now(timezone.utc).isoformat(),
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
-    (directory / "evidence.jsonl").write_text(json.dumps({"type": "stop_cause",
-        "stop_cause": {"kind": kind, "text": text, "scope": None}}) + "\n")
+    (directory / "evidence.jsonl").write_text(
+        journal_lines.header() + journal_lines.stop_cause(kind, text))
     async with browser(tmp_path) as api:
         detail = (await api.get("/api/runs/cli")).json()
         row = (await api.get("/api/runs")).json()["runs"][0]
@@ -44,9 +45,9 @@ async def test_cli_listing_does_not_copy_request_rows(tmp_path, monkeypatch):
     write_metadata(directory, {"id": directory.name, "state": "running",
         "heartbeat_at": datetime.now(timezone.utc).isoformat(),
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
-    (directory / "evidence.jsonl").write_text(json.dumps({"type": "record", "request_slot": 0, "budget_request_slot": 0,
-        "record": {"id": "request-sentinel", "target": "service", "status": "completed"}}) + "\n")
-    original = web.deepcopy
+    (directory / "evidence.jsonl").write_text(
+        journal_lines.header() + journal_lines.record(0, id="request-sentinel"))
+    original = live_journal.deepcopy
     copied = []
 
     def copy(value, *args, **kwargs):
@@ -55,7 +56,7 @@ async def test_cli_listing_does_not_copy_request_rows(tmp_path, monkeypatch):
             copied.append(value)
         return original(value, *args, **kwargs)
 
-    monkeypatch.setattr(web, "deepcopy", copy)
+    monkeypatch.setattr(live_journal, "deepcopy", copy)
     async with browser(tmp_path) as api:
         assert (await api.get("/api/runs")).status_code == 200
         assert copied == []
@@ -313,81 +314,60 @@ async def test_cli_listing_uses_metadata_stop_fields_without_reading_journal(tmp
         "stop_kind": kind, "abort_reason": reason,
         "heartbeat_at": datetime.now(timezone.utc).isoformat(),
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
-    journal = directory / "evidence.jsonl"
-    journal.write_text("".join(
-        json.dumps({"type": "record", "request_slot": idx, "budget_request_slot": idx,
-                    "record": {"id": f"req-{idx}", "target": "service", "status": "completed"}}) + "\n"
-        for idx in range(50)
-    ))
+    path = directory / "evidence.jsonl"
+    path.write_text(journal_lines.header() + "".join(journal_lines.record(idx) for idx in range(50)))
     tracked = []
     original_track = web._track_live_request
     monkeypatch.setattr(web, "_track_live_request", lambda *a, **kw: (tracked.append(a), original_track(*a, **kw))[1])
     opened = []
-    original_open = type(journal).open
+    original_open = live_journal.open_journal
 
-    def watch_open(self, *args, **kwargs):
-        if self == journal:
-            opened.append(self)
-        return original_open(self, *args, **kwargs)
+    def watch_open(name):
+        opened.append(name)
+        return original_open(name)
 
-    monkeypatch.setattr(type(journal), "open", watch_open)
+    monkeypatch.setattr(live_journal, "open_journal", watch_open)
     async with browser(tmp_path) as api:
         row = (await api.get("/api/runs")).json()["runs"][0]
         assert row["stop_kind"] == kind
         assert row["abort_reason"] == reason
         assert tracked == []
         assert opened == []
+        # The detail view does read it, through the watched functions.
+        await api.get("/api/runs/cli")
+        assert opened == [path] and len(tracked) == 50
 
 
 async def test_cli_listing_journal_fallback_reads_bounded_tail_without_parsing_records(tmp_path, monkeypatch):
-    monkeypatch.setattr(web, "_JOURNAL_STOP_TAIL_BYTES", 4096)
+    monkeypatch.setattr(journal, "STOP_SEARCH_CHUNK", 4096)
     directory = tmp_path / "cli"
     directory.mkdir()
     write_metadata(directory, {"id": directory.name, "state": "running",
         "heartbeat_at": datetime.now(timezone.utc).isoformat(),
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
     padding = "x" * 2048
-    lines = [
-        json.dumps({"type": "record", "request_slot": idx, "budget_request_slot": idx,
-                    "record": {"id": f"req-{idx}", "target": "service", "status": "completed", "output": padding}}) + "\n"
-        for idx in range(30)
-    ]
-    lines.append(json.dumps({"type": "stop_cause",
-                             "stop_cause": {"kind": "user", "text": "cancelled by user", "scope": None}}) + "\n")
+    lines = [journal_lines.header(), *(journal_lines.record(idx, output=padding) for idx in range(30)),
+             journal_lines.stop_cause()]
     (directory / "evidence.jsonl").write_text("".join(lines))
     tracked = []
     original_track = web._track_live_request
     monkeypatch.setattr(web, "_track_live_request", lambda *a, **kw: (tracked.append(a), original_track(*a, **kw))[1])
     parsed_records = []
-    original_loads = web.json.loads
-
-    probing = []
+    original_loads = json.loads
 
     def watch_loads(raw, *args, **kwargs):
         value = original_loads(raw, *args, **kwargs)
-        if not probing and isinstance(value, dict) and value.get("type") == "record":
+        if isinstance(value, dict) and value.get("type") == "record":
             parsed_records.append(value)
         return value
 
-    monkeypatch.setattr(web.json, "loads", watch_loads)
-    # The intactness probe (journal_intact) validates lines exactly as recovery would;
-    # only the listing's own parsing is under test here.
-    original_usable = evidence.journal_header_usable
-
-    def probe(line):
-        probing.append(1)
-        try:
-            return original_usable(line)
-        finally:
-            probing.pop()
-
-    monkeypatch.setattr(evidence, "journal_header_usable", probe)
+    monkeypatch.setattr(json, "loads", watch_loads)
     async with browser(tmp_path) as api:
         row = (await api.get("/api/runs")).json()["runs"][0]
         assert row["stop_kind"] == "user"
         assert row["abort_reason"] == "cancelled by user"
         assert tracked == []
-        # No record is parsed beyond the intactness probe (#8).
+        # No record is parsed (#8).
         assert parsed_records == []
 
 
@@ -473,46 +453,23 @@ async def test_cli_listing_journal_fallback_finds_stop_cause_before_large_reques
         "heartbeat_at": datetime.now(timezone.utc).isoformat(),
         "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config().model_dump(mode="json")})
     padding = "x" * (100 * 1024)
-    lines = [
-        json.dumps({"type": "stop_cause",
-                    "stop_cause": {"kind": "user", "text": "cancelled by user", "scope": None}}) + "\n",
-        *[
-            json.dumps({"type": "record", "request_slot": idx, "budget_request_slot": idx,
-                        "record": {"id": f"req-{idx}", "target": "service", "status": "completed",
-                                   "output": padding}}) + "\n"
-            for idx in range(3)
-        ],
-    ]
-    journal = directory / "evidence.jsonl"
-    journal.write_text("".join(lines))
-    assert journal.stat().st_size > web._JOURNAL_STOP_TAIL_BYTES
+    path = directory / "evidence.jsonl"
+    path.write_text(journal_lines.header() + journal_lines.stop_cause()
+                    + "".join(journal_lines.record(idx, output=padding) for idx in range(3)))
+    assert path.stat().st_size > journal.STOP_SEARCH_CHUNK
     tracked = []
     original_track = web._track_live_request
     monkeypatch.setattr(web, "_track_live_request", lambda *a, **kw: (tracked.append(a), original_track(*a, **kw))[1])
     parsed_records = []
-    original_loads = web.json.loads
-
-    probing = []
+    original_loads = json.loads
 
     def watch_loads(raw, *args, **kwargs):
         value = original_loads(raw, *args, **kwargs)
-        if not probing and isinstance(value, dict) and value.get("type") == "record":
+        if isinstance(value, dict) and value.get("type") == "record":
             parsed_records.append(value)
         return value
 
-    monkeypatch.setattr(web.json, "loads", watch_loads)
-    # The intactness probe (journal_intact) validates lines exactly as recovery would;
-    # only the listing's own parsing is under test here.
-    original_usable = evidence.journal_header_usable
-
-    def probe(line):
-        probing.append(1)
-        try:
-            return original_usable(line)
-        finally:
-            probing.pop()
-
-    monkeypatch.setattr(evidence, "journal_header_usable", probe)
+    monkeypatch.setattr(json, "loads", watch_loads)
     async with browser(tmp_path) as api:
         row = (await api.get("/api/runs")).json()["runs"][0]
         assert row["stop_kind"] == "user"

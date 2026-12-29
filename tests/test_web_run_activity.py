@@ -1,7 +1,6 @@
 """External run activity is current even when the journal and its cursor are unchanged."""
 
 import asyncio
-import json
 import os
 import signal
 import socket
@@ -12,6 +11,7 @@ from datetime import datetime, timezone
 import pytest
 
 from giraffe import storage, web
+from tests import journal_lines
 from tests.test_web import browser
 from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME, views
 
@@ -28,8 +28,7 @@ async def test_external_owner_activity_follows_stop_resume_and_exit(tmp_path, mo
             "owner_host": socket.gethostname(), "owner_process_identity": storage.process_identity(owner.pid),
             "heartbeat_at": datetime.now(timezone.utc).isoformat()})
         evidence = directory / "evidence.jsonl"
-        evidence.write_text(json.dumps({"type": "record", "request_slot": 0, "budget_request_slot": 0,
-            "record": {"id": "recorded-request", "status": "completed", "target": "service"}}) + "\n")
+        evidence.write_text(journal_lines.header() + journal_lines.record(0, id="recorded-request"))
         os.kill(owner.pid, signal.SIGSTOP)
         _, status = os.waitpid(owner.pid, os.WUNTRACED)
         assert os.WIFSTOPPED(status)

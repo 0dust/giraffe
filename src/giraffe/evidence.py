@@ -15,11 +15,14 @@ from pathlib import Path
 import queue
 import threading
 import time
+from typing import BinaryIO
 
 from pydantic import ValidationError
 
 from . import reason_codes as rc, states
 from .caps import MAX_SANITIZE_ITEMS
+from .journal import (LOCKED_HEADER, LOCKED_HEADER_PREFIX, DroppedLine, HeaderLine, InvalidJournalHeader, ProgressLine,
+                      RecordLine, RequestCountsLine, RequestCountsStartLine, StopCauseLine, read_lines)
 from .models import (CURRENT_SCHEMA, MAX_SCALE_DOWN_SNAPSHOTS, CHECK_NAMES, CheckResult, RequestRecord, RunReport,
                      known_request_counts, planned_results)
 from .run_files import open_regular
@@ -34,21 +37,11 @@ CLOSE_SECONDS = 5.0
 QUEUE_WAIT_SECONDS = 0.1
 
 
-# Written at offset zero only by the writer that exclusively creates the journal.
-# A later writer can append a header to an old journal without claiming its inode.
-_LOCKED_HEADER = {"type": "header", "journal_lock": 1}
-_LOCKED_PREFIX = json.dumps(_LOCKED_HEADER, separators=(",", ":"))[:-1].encode() + b","
-# How a current header line starts (EvidenceWriter key order), for lines too long to parse.
-CURRENT_HEADER_PREFIXES = tuple(
-    json.dumps({**start, "schema_version": CURRENT_SCHEMA}, separators=(",", ":"))[:-1] + ","
-    for start in (_LOCKED_HEADER, {"type": "header"}))
-
-
 def created_with_evidence_lock(directory: Path) -> bool:
     """Recognize our own bounded header prefix. Other journals are kept after recovery."""
     try:
         with os.fdopen(open_run_file(directory / "evidence.jsonl"), "rb") as stream:
-            return stream.read(len(_LOCKED_PREFIX)) == _LOCKED_PREFIX
+            return stream.read(len(LOCKED_HEADER_PREFIX)) == LOCKED_HEADER_PREFIX
     except (OSError, NotRegularFileError):
         return False
 
@@ -208,7 +201,7 @@ class EvidenceWriter:
         try:
             self.directory.mkdir(parents=True, exist_ok=True)
             with self._append_stream(create=True) as (stream, created):
-                header = {**(_LOCKED_HEADER if created else {"type": "header"}), "schema_version": CURRENT_SCHEMA,
+                header = {**(LOCKED_HEADER if created else {"type": "header"}), "schema_version": CURRENT_SCHEMA,
                           "run_id": self.run_id, "started_at": self.started_at,
                           "manifest": self._retained().manifest}
                 stream.write(_json_line(header, non_finite=_has_non_finite(self.manifest)))
@@ -329,49 +322,10 @@ class EvidenceWriter:
             raise self._error
 
 
-def _valid_header(value: dict) -> bool:
-    """A header recovery can build a report from (the fields recover_evidence reads).
-
-    Written by this report schema: an older journal's records would be counted by
-    rules they were not written for.
-    """
-    if value.get("schema_version") != CURRENT_SCHEMA:
-        return False
-    manifest = value.get("manifest", {})
-    if not isinstance(manifest, dict):
-        return False
-    config = manifest.get("config", {})
-    if not isinstance(config, dict):
-        return False
-    targets, checks = config.get("targets", []), config.get("checks", [])
-    if not (isinstance(targets, list) and isinstance(checks, list)
-            and all(isinstance(target, dict) and isinstance(target.get("name"), str) for target in targets)
-            and all(isinstance(check, str) for check in checks)):
-        return False
-    return all(isinstance(value.get(key, ""), str) for key in ("run_id", "started_at"))
-
-
-def journal_header_usable(line: str) -> bool:
-    """Whether a journal's first complete line is a header recover_evidence accepts.
-
-    The single source of truth shared with ``storage.journal_intact``: a journal is
-    usable exactly when its first line is a valid header of the current report schema
-    (a missing, invalid or older header makes the whole journal unusable), so the
-    probe and recovery agree.
-    """
-    try:
-        value = json.loads(line)
-    except ValueError:
-        return False
-    return isinstance(value, dict) and value.get("type") == "header" and _valid_header(value)
-
-
-def open_journal(path: Path | str):
-    """Open evidence.jsonl exactly as recovery decodes it (text, UTF-8, errors replaced);
-    see storage.open_run_file: never blocks or follows a symlink, and only a regular file."""
-    from .storage import open_run_file
-
-    return open(open_run_file(path), encoding="utf-8", errors="replace")
+def open_journal(path: Path | str) -> BinaryIO:
+    """Open evidence.jsonl for the readers in ``journal``; see storage.open_run_file: never
+    blocks or follows a symlink, and only a regular file."""
+    return os.fdopen(open_run_file(path), "rb")
 
 
 def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunReport | None:
@@ -381,12 +335,9 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     non-regular file there). An I/O error opening or reading it (EIO, EACCES, EMFILE, ...)
     propagates as OSError: transient, so recovery retries it instead of giving the run up.
     """
-    from .storage import NotRegularFileError
-
     directory = Path(directory)
-    path = directory / "evidence.jsonl"
     try:
-        stream = open_journal(path)
+        stream = open_journal(directory / "evidence.jsonl")
     except (FileNotFoundError, NotADirectoryError, NotRegularFileError):
         return None
     header, records, checks, conditions = {}, {}, {}, {}
@@ -395,77 +346,36 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     timeout_warnings = {}
     dropped = meta.get("evidence_dropped_count", 0)
     preflight, snapshot = {}, None
-    first = True
     with stream:
-        for line in stream:
-            if pause is not None and pause.is_set():
-                return None
-            if not line.endswith("\n"):
-                break
-            if first:
-                first = False
-                if not journal_header_usable(line):
-                    logger.warning("Evidence journal in %s has no current header; not recovered", directory.name)
+        try:
+            for line, _ in read_lines(stream):
+                if pause is not None and pause.is_set():
                     return None
-            try:
-                value = json.loads(line)
-                if value.get("type") == "header":
-                    if not _valid_header(value):
-                        raise ValueError("Invalid journal header")
-                    header = value
-                elif value.get("type") == "request_counts_start":
-                    preflight = value["preflight"]
-                elif value.get("type") == "request_counts":
-                    counts = known_request_counts({key: child for key, child in value.items() if key != "type"})
-                    if counts is None:
-                        raise ValueError("Invalid request counts")
-                    snapshot = counts
-                elif value.get("type") == "dropped":
-                    dropped = max(dropped, int(value["count"]))
-                elif value.get("type") == "record":
-                    record = RequestRecord.model_validate(value["record"])
-                    if type(value.get("sent")) is bool:
-                        record.sent = value["sent"]
-                    record._budget_exempt = value.get("budget_exempt", False)
-                    record._budget_exemption = value.get("budget_exemption")
-                    # The journal precedes judging; never infer a judge outcome. A must_not_contain
-                    # failure or a tool-call reply was decided locally and is never judged.
-                    if not (record.forbidden_matches or record.tool_call_reply) and (
-                            record.judgement is not None
-                            or (record.evaluation and record.evaluation.scorer == "judge")):
-                        record.score, record.score_message, record.score_code, record.judgement = None, None, None, None
-                    records[record.id] = record
-                elif value.get("type") == "stop_cause":
-                    cause = value["stop_cause"]
-                    if cause is not None and (not isinstance(cause, dict)
-                            or cause.get("kind") not in states.STOP_KINDS
-                            or not isinstance(cause.get("text"), str)
-                            or cause.get("scope") not in (None, "gateway")):
-                        raise ValueError("Invalid stop cause")
-                    stop_cause = cause
-                elif value.get("type") == "progress":
-                    event = value["progress"]
-                    if event.get("event") == "timeout_warning":
-                        warning = event["timeout_warning"]
-                        # Validate the fields the shared formatter needs before retaining.
-                        format_timeout_warning(warning)
-                        warnings = timeout_warnings.setdefault(warning["target"], OrderedDict())
-                        warnings[warning["key"]] = warning
-                        warnings.move_to_end(warning["key"])
-                        while len(warnings) > 16:
-                            warnings.popitem(last=False)
-                    if event.get("event") == "scale_down_updated":
-                        _recover_scale_down_event(scale_down, event)
-                    if isinstance(event.get("check"), dict):
-                        check = CheckResult.model_validate(event["check"])
-                        checks[(check.target, check.id)] = check
-                    if isinstance(event.get("condition_summary"), dict):
-                        condition = event["condition_summary"]
-                        condition_id = condition.get("condition_id") or (condition.get("condition") or {}).get("id")
-                        conditions[(condition.get("target"), condition_id)] = condition
-            except (ValueError, TypeError, KeyError, AttributeError, ValidationError):
-                logger.warning("Ignoring incomplete evidence line in %s", directory.name)
-    if not header and not records:
+                match line:
+                    case HeaderLine():
+                        header = line.model_dump(exclude_unset=True)
+                    case RequestCountsStartLine():
+                        preflight = line.preflight
+                    case RequestCountsLine():
+                        snapshot = line.counts
+                    case DroppedLine():
+                        dropped = max(dropped, line.count)
+                    case RecordLine():
+                        record = _recovered_record(line)
+                        records[record.id] = record
+                    case StopCauseLine():
+                        stop_cause = line.stop_cause
+                    case ProgressLine():
+                        try:
+                            _recover_progress(line.progress, checks, conditions, scale_down, timeout_warnings)
+                        except (ValueError, TypeError, KeyError, AttributeError):
+                            logger.warning("Ignoring incomplete evidence line in %s", directory.name)
+                    case None:
+                        logger.warning("Ignoring incomplete evidence line in %s", directory.name)
+        except InvalidJournalHeader:
+            logger.warning("Evidence journal in %s has no current header; not recovered", directory.name)
+            return None
+    if not header:
         return None
     try:
         return _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,
@@ -473,6 +383,40 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     except (ValueError, TypeError, KeyError, AttributeError, ValidationError):
         logger.warning("Evidence journal in %s cannot be rebuilt into a report", directory.name)
         return None
+
+
+def _recovered_record(line: RecordLine) -> RequestRecord:
+    record = line.record
+    if line.sent is not None:
+        record.sent = line.sent
+    record._budget_exempt = bool(line.budget_exempt)
+    record._budget_exemption = line.budget_exemption
+    # The journal precedes judging; never infer a judge outcome. A must_not_contain
+    # failure or a tool-call reply was decided locally and is never judged.
+    if not (record.forbidden_matches or record.tool_call_reply) and (
+            record.judgement is not None
+            or (record.evaluation and record.evaluation.scorer == "judge")):
+        record.score, record.score_message, record.score_code, record.judgement = None, None, None, None
+    return record
+
+
+def _recover_progress(event: dict, checks: dict, conditions: dict, scale_down: dict, timeout_warnings: dict) -> None:
+    if event.get("event") == "timeout_warning":
+        warning = event["timeout_warning"]
+        warnings = timeout_warnings.setdefault(warning["target"], OrderedDict())
+        warnings[warning["key"]] = warning
+        warnings.move_to_end(warning["key"])
+        while len(warnings) > 16:
+            warnings.popitem(last=False)
+    if event.get("event") == "scale_down_updated":
+        _recover_scale_down_event(scale_down, event)
+    if isinstance(event.get("check"), dict):
+        check = CheckResult.model_validate(event["check"])
+        checks[(check.target, check.id)] = check
+    if isinstance(event.get("condition_summary"), dict):
+        condition = event["condition_summary"]
+        condition_id = condition.get("condition_id") or (condition.get("condition") or {}).get("id")
+        conditions[(condition.get("target"), condition_id)] = condition
 
 
 def _recovered_report(directory, meta, header, records, checks, conditions, stop_cause,

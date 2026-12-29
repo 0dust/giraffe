@@ -8,7 +8,7 @@ import tracemalloc
 
 import pytest
 
-from giraffe import storage, web
+from giraffe import journal, storage, web
 
 BIG = 16 * 1024 * 1024
 
@@ -26,7 +26,7 @@ def test_journal_intact_holds_only_a_bounded_prefix(tmp_path):
     (tmp_path / "evidence.jsonl").write_bytes(b"x" * BIG)  # corrupt, newline-less
     intact, peak = peak_bytes(lambda: storage.journal_intact(tmp_path))
     assert not intact
-    assert peak < 4 * storage.MAX_JOURNAL_PROBE_BYTES
+    assert peak < 4 * journal.MAX_HEADER_PROBE_BYTES
 
 
 @pytest.mark.parametrize("terminated", [True, False])
@@ -35,7 +35,7 @@ def test_journal_intact_accepts_an_oversized_complete_header_only(tmp_path, term
     (tmp_path / "evidence.jsonl").write_text(header + ("\n" if terminated else ""))
     intact, peak = peak_bytes(lambda: storage.journal_intact(tmp_path))
     assert intact is terminated
-    assert peak < 4 * storage.MAX_JOURNAL_PROBE_BYTES
+    assert peak < 4 * journal.MAX_HEADER_PROBE_BYTES
 
 
 def oversized(path):

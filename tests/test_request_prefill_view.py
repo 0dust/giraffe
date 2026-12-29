@@ -12,6 +12,7 @@ from giraffe.caps import DEFAULT_HTML_REQUEST_DETAILS
 from giraffe.report_html import WRITTEN, write_report_html
 from giraffe.reporting import compare_baseline, write_report
 from giraffe.storage import write_metadata
+from tests import journal_lines
 from tests.test_report_export import mount
 from tests.test_ui_report_additions import HOST_MEMORY_COMPARISON
 from tests.test_ux_results import run_render_checks
@@ -193,11 +194,10 @@ async def test_cli_live_journal_exposes_only_qualified_prefill_measurements(tmp_
         {"scenario": states.SETUP_PROBE_READINESS},
     ]
     with (directory / "evidence.jsonl").open("w") as journal:
+        journal.write(journal_lines.header())
         for index, sample in enumerate(samples):
-            row = {"id": str(index), "target": "local", "scenario": "warm", "status": "completed",
-                   "http_status": 200, "first_output_ms": 45, "prefill": measurement, **sample}
-            event = {"type": "record", "request_slot": index, "budget_request_slot": index, "record": row}
-            journal.write(json.dumps(event) + "\n")
+            journal.write(journal_lines.record(index, **{"target": "local", "http_status": 200,
+                "first_output_ms": 45, "prefill": measurement, **sample}))
     async with browser(tmp_path) as client:
         response = await client.get("/api/runs/cli")
     assert response.status_code == 200
