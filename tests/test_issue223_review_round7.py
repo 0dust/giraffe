@@ -119,7 +119,9 @@ def test_derivation_reads_only_the_deciding_file(tmp_path, monkeypatch, report_c
         assert after == before
     else:
         assert reconciled == after
-        assert after == {key: value for key, value in (before | expected[0]).items() if key not in expected[1]}
+        # A repair decided by the report also records which report it came from.
+        named = {"report_identity": storage.report_identity(directory / "report.json")} if report_case == "valid" else {}
+        assert after == {key: value for key, value in (before | expected[0] | named).items() if key not in expected[1]}
 
 
 @pytest.mark.parametrize("journal_case", JOURNALS)
