@@ -563,6 +563,66 @@ generation checks, changing grading limits does not invalidate measured baseline
 comparisons. Sampling requirements must still match. Other workloads retain their
 limit identity checks because limits can change executed traffic or capacity acceptance.
 
+### Run saved checks when the served model changes
+
+Run Giraffe as the last step of your local model switch. This works even when
+the API name stays the same. A timed `cron` or `launchd` job would send requests
+on unchanged deployments and could miss a revision between runs.
+
+Polling [`/v1/models`](https://developers.openai.com/api/reference/resources/models)
+can't reliably detect a swap. [llama.cpp](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)
+can keep the same API name across revisions with `--alias`.
+[vLLM](https://docs.vllm.ai/en/stable/configuration/engine_args/) and
+[SGLang](https://docs.sglang.io/docs/advanced_features/server_arguments)
+can do the same with `--served-model-name`. Ollama exposes digests for
+[installed models](https://docs.ollama.com/api/tags) and
+[loaded models](https://docs.ollama.com/api/ps), but installing a model doesn't
+tell you when your endpoint starts serving it.
+
+In a private working directory, save your checks as `checks.yaml` (start from
+[an example](../examples/local.yaml)). Use a stable endpoint and model ID and
+omit deployment metadata specific to the old revision. Run once on the known
+good model and confirm it passes before using the result as your reference.
+
+```sh
+giraffe run --config checks.yaml --output ./reference
+```
+
+Save this script as `switch-checked.sh` in the same directory.
+
+```sh
+#!/bin/sh
+if [ -z "${1:-}" ] || ! "$@"; then
+  echo 'Missing or failed model switch. Giraffe did not run.' >&2
+  exit 5
+fi
+giraffe run --from ./reference --baseline ./reference
+```
+
+From that directory, wrap your usual switch command and its arguments. Replace
+`./switch-and-wait v2` with your own command that exits successfully only when
+the intended revision is serving. Keep credentials in the environment.
+
+```sh
+sh switch-checked.sh ./switch-and-wait v2
+```
+
+The script reserves exit code `5` for a missing or failed switch command.
+In that case Giraffe never runs. After a successful switch, the script runs
+the checks and returns [Giraffe's exit code](#results-and-stopping), even if
+nothing changed. The script misses changes made elsewhere. Wait for the checks
+to finish before switching again.
+
+`--from` reuses the saved configuration and `--baseline` compares against the
+original measurements. Each completed run writes a new report under `runs/`.
+A failure can come from an absolute limit or a regression. Check **Baseline
+comparison** in the report for the verdict and any reasons a comparison was
+inconclusive.
+
+If the API model ID changes, update `checks.yaml` and repeat the setup in a
+fresh directory. The saved configuration still requests the old ID, and
+Giraffe treats different model IDs as incompatible for comparison.
+
 ### Read a before/after comparison
 
 The **Baseline comparison** panel shows all measurements by default: baseline,
