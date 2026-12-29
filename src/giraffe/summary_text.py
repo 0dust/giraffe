@@ -687,6 +687,7 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     reference_verdict = comparison["reference"].get("acceptance") or "not recorded"
     lines: list[SectionLine] = [(0, f"{verdict} · current acceptance: {comparison['current_acceptance']} "
                                    f"· reference acceptance: {reference_verdict}")]
+    lines.extend((1, sentence) for sentence in comparison.get("load_levels", []))
     if comparison["comparison_status"] == "inconclusive":
         lines.append((0, comparison["reason"]))
     if improvement := comparison.get("improvement"):
