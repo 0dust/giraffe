@@ -50,6 +50,8 @@ def _old_omit_response(record: RequestRecord) -> None:
     record.tool_calls = []
     if record.logprob_evidence:
         record.logprob_evidence.tokens = []
+    if record.answer_tokens:
+        record.answer_tokens.sequence = None
     record.assistant_message = None
     if record.tool_conversation:
         record.tool_conversation["final_content"] = None
@@ -65,6 +67,7 @@ def _old_omit_response(record: RequestRecord) -> None:
 def _has_response(record: RequestRecord) -> bool:
     return bool(record.output or record.reasoning or record.tool_calls or record.assistant_message
                 or (record.logprob_evidence and record.logprob_evidence.tokens)
+                or (record.answer_tokens and record.answer_tokens.sequence)
                 or (record.judgement and any(v.reason for v in record.judgement.votes))
                 or (record.tool_conversation and (record.tool_conversation.get("final_content")
                     or any(call.get("result") is not None
