@@ -12,6 +12,7 @@ from giraffe.storage import write_metadata
 from giraffe.web import _now, _track_live_progress
 from tests import journal_lines
 from tests.test_web import browser, config, detail_when, finished, report, start
+from tests.test_web_metadata_reconcile import WEB_THREADS_REALTIME
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
 
@@ -218,6 +219,37 @@ async def test_cli_journal_event_cursor_sends_only_new_rows_and_resets(tmp_path,
         assert len(reset["records"]) == 4096
         latest = (await client.get('/api/runs/cli')).json()
         assert latest["seq"] == reset["seq"] and latest["live_requests"] == reset["records"]
+
+
+@pytest.mark.realtime(reason=WEB_THREADS_REALTIME)
+@pytest.mark.parametrize("replacement", [journal_lines.line("header", schema_version="7"), journal_lines.record(9)],
+                         ids=["older_header", "missing_header"])
+async def test_replacing_a_journal_with_an_unusable_one_clears_live_requests(tmp_path, monkeypatch, replacement):
+    monkeypatch.setattr("giraffe.web._EVENT_WAIT_SECONDS", 0)
+    directory = tmp_path / "cli"
+    write_metadata(directory, {"id": "cli", "state": "running", "heartbeat_at": _now(),
+        "owner_pid": os.getpid(), "owner_host": socket.gethostname(), "config": config()})
+    journal = directory / "evidence.jsonl"
+    journal.write_text(journal_lines.header() + journal_lines.record(0) + journal_lines.record(1))
+    async with browser(tmp_path) as client:
+        async def poll(after):
+            return (await client.get(f"/api/runs/cli/events?after={after}")).json()
+
+        detail = (await client.get("/api/runs/cli")).json()
+        assert len(detail["live_requests"]) == 2
+        assert (await poll(detail["seq"]))["idle"]
+        other = directory / "other.jsonl"
+        other.write_text(replacement)
+        other.replace(journal)
+        # Two clients hold the earlier cursor; the second polls after the rejection is cached.
+        for _ in range(2):
+            events = await poll(detail["seq"])
+            assert events["reset"] and not events["idle"]
+            assert events["records"] == [] and events["seq"] > detail["seq"]
+        settled = await poll(events["seq"])
+        assert settled["idle"] and not settled["reset"] and settled["seq"] == events["seq"]
+        fresh = (await client.get("/api/runs/cli")).json()
+        assert fresh["live_requests"] == [] and fresh["seq"] == events["seq"]
 
 
 @pytest.mark.parametrize("state", ["queued", "running", "stopping"])

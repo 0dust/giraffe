@@ -257,13 +257,13 @@ def test_a_rejected_header_is_not_read_again_until_the_file_is_replaced(tmp_path
     monkeypatch.setattr(journal, "_parse", lambda raw: parsed.append(raw) or parse(raw))
     older = lines.line("header", schema_version="7", manifest={})
     path.write_text(older.removesuffix("\n"))
-    assert read(tmp_path) != {} and parsed == []  # unfinished: tried again below
+    assert read(tmp_path)["stop_kind"] is None and parsed == []  # unfinished: tried again below
     with path.open("a") as stream:
         stream.write("\n")
-    assert read(tmp_path) == {} and parsed == [older.encode()]
+    assert read(tmp_path)["stop_kind"] is None and parsed == [older.encode()]
     with path.open("a") as stream:
         stream.write(lines.stop_cause())
-    assert read(tmp_path) == {} and len(parsed) == 1
+    assert read(tmp_path)["stop_kind"] is None and len(parsed) == 1
     replacement = tmp_path / "replacement"
     replacement.write_text(lines.header() + lines.stop_cause())
     replacement.replace(path)

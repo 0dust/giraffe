@@ -50,10 +50,6 @@ class _Followed:
             return None
         return position
 
-    def reject(self, info: os.stat_result) -> None:
-        """Appending cannot repair an unusable first line, so do not read it on every poll."""
-        self.position = {"identity": _identity(info), "offset": info.st_size, "unusable": True}
-
 
 class LiveJournals:
     """Incremental readers of the most recently viewed journals.
@@ -82,15 +78,14 @@ class LiveJournals:
                 with open_journal(directory / "evidence.jsonl") as stream:
                     info = os.fstat(stream.fileno())
                     run = followed.current(info) or self._new_run(directory, info)
-                    if "unusable" in run:
-                        return {}
-                    for line, offset in read_lines(stream, run["offset"]):
-                        run["offset"] = offset
-                        run["seq"] = next(self._cursors)
-                        self._apply(run, line)
-            except InvalidJournalHeader:
-                followed.reject(info)
-                return {}
+                    try:
+                        for line, offset in () if run.get("unusable") else read_lines(stream, run["offset"]):
+                            run["offset"] = offset
+                            run["seq"] = next(self._cursors)
+                            self._apply(run, line)
+                    except InvalidJournalHeader:
+                        # The view stays empty, with a cursor that clears rows clients kept from an earlier file.
+                        _reject(run, info)
             except (OSError, ValueError):
                 return {}
             followed.position = run
@@ -114,16 +109,15 @@ class LiveJournals:
                     info = os.fstat(stream.fileno())
                     stop = followed.current(info) or {
                         "identity": _identity(info), "offset": 0, "fields": stopping_fields(None)}
-                    if "unusable" in stop:
-                        return {}
-                    line, stop["offset"] = last_stop_cause(stream, stop["offset"], info.st_size)
-            except InvalidJournalHeader:
-                followed.reject(info)
-                return {}
+                    try:
+                        if not stop.get("unusable"):
+                            line, stop["offset"] = last_stop_cause(stream, stop["offset"], info.st_size)
+                            if line is not None:
+                                stop["fields"] = _announced(line)
+                    except InvalidJournalHeader:
+                        _reject(stop, info)
             except (OSError, ValueError):
                 return {}
-            if line is not None:
-                stop["fields"] = _announced(line)
             followed.position = stop
             return dict(stop["fields"])
 
@@ -204,6 +198,11 @@ def _apply_progress(run: dict, event: dict) -> None:
 
 def _announced(line: StopCauseLine) -> dict:
     return stopping_fields(cause_of({"stop_cause": line.stop_cause}))
+
+
+def _reject(position: dict, info: os.stat_result) -> None:
+    """Appending cannot repair an unusable first line, so later polls do not read the file."""
+    position.update(offset=info.st_size, unusable=True)
 
 
 def _identity(info: os.stat_result) -> tuple:
