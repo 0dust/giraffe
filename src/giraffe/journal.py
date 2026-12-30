@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 import json
+import re
 from typing import Annotated, Any, BinaryIO, Literal
 
 from pydantic import (BaseModel, Field, StrictBool, StrictInt, TypeAdapter, ValidationError, WrapValidator,
@@ -31,10 +32,16 @@ LOCKED_HEADER_PREFIX = _line_start(LOCKED_HEADER)
 # How a current header line starts (EvidenceWriter key order), for lines too long to parse.
 CURRENT_HEADER_PREFIXES = tuple(_line_start({**start, "schema_version": CURRENT_SCHEMA})
                                 for start in (LOCKED_HEADER, {"type": "header"}))
-# How a stop-cause line starts, so finding one parses no other line.
-STOP_CAUSE_PREFIX = _line_start({"type": "stop_cause"})
-# How a request row starts, so the header probe rejects one without parsing it.
-RECORD_PREFIX = _line_start({"type": "record"})
+# ``type`` is a line's first field, so every reader identifies a line from its start: listing
+# runs finds stop causes and rejects a missing header without parsing request rows.
+_SPACE = rb"[ \t]{0,16}"
+_TYPE_FIELD = _SPACE + rb"\{" + _SPACE + rb'"type"' + _SPACE + b":" + _SPACE
+_LINE_TYPE = re.compile(_TYPE_FIELD + rb'"([a-z_]+)"')
+_STOP_CAUSE_START = re.compile(rb"\n" + _TYPE_FIELD + rb'"stop_cause"')
+_MAX_STOP_CAUSE_START = len(b'\n{"type":"stop_cause"') + 4 * 16
+_NEWLINE = re.compile(rb"\n")
+# A longer stop-cause line is invalid, so looking one up holds a bounded part of the journal.
+MAX_STOP_CAUSE_BYTES = 64 * 1024
 # Bound on the header line the probe holds in memory.
 MAX_HEADER_PROBE_BYTES = 1024 * 1024
 _HEADER_SCAN_CHUNK = 64 * 1024
@@ -161,8 +168,16 @@ JournalLine = (HeaderLine | RecordLine | RequestCountsStartLine | RequestCountsL
 _LINE = TypeAdapter(Annotated[JournalLine, Field(discriminator="type")])
 
 
+def _line_type(raw: bytes) -> bytes | None:
+    match = _LINE_TYPE.match(raw)
+    return match[1] if match else None
+
+
 def _parse(raw: bytes) -> JournalLine | None:
     """One complete line, or None when it matches no line type. Invalid UTF-8 is replaced."""
+    kind = _line_type(raw)
+    if kind is None or (kind == b"stop_cause" and len(raw) > MAX_STOP_CAUSE_BYTES):
+        return None
     try:
         return _LINE.validate_python(json.loads(raw.decode("utf-8", errors="replace")))
     except ValueError:  # includes ValidationError
@@ -192,8 +207,8 @@ def header_usable(stream: BinaryIO) -> bool:
     """
     stream.seek(0)
     raw = stream.readline(MAX_HEADER_PROBE_BYTES)
-    if raw.startswith(RECORD_PREFIX):
-        return False  # Listing runs probes a journal without a header on every call.
+    if _line_type(raw) != b"header":
+        return False
     if raw.endswith(b"\n"):
         return isinstance(_parse(raw), HeaderLine)
     # Shorter than the bound: empty, or an interrupted first append.
@@ -207,33 +222,35 @@ def header_usable(stream: BinaryIO) -> bool:
 def last_stop_cause(stream: BinaryIO, offset: int, size: int) -> tuple[StopCauseLine | None, int]:
     """The last valid stop-cause line from ``offset`` and the offset after the last complete line.
 
-    Searches backwards for the bytes such a line starts with, so no other line is parsed. A
+    Searches backwards for how such a line starts, so no other line is parsed. A
     newline inside a JSON string is escaped: a match is always the start of a line. From
     offset 0, raises InvalidJournalHeader as ``read_lines`` does.
     """
-    end = next(_find_backwards(stream, b"\n", offset, size), offset - 1) + 1
+    end = next(_find_backwards(stream, _NEWLINE, 1, offset, size), offset - 1) + 1
     if end == offset:
         return None, end
     if offset == 0 and not header_usable(stream):
         raise InvalidJournalHeader("The evidence journal has no current header")
     # Start at the newline before ``offset`` and stop before the last one, which starts no complete line.
-    for newline in _find_backwards(stream, b"\n" + STOP_CAUSE_PREFIX, max(0, offset - 1), end - 1):
+    for newline in _find_backwards(stream, _STOP_CAUSE_START, _MAX_STOP_CAUSE_START,
+                                   max(0, offset - 1), end - 1):
         stream.seek(newline + 1)
-        line = _parse(stream.readline())
+        line = _parse(stream.readline(MAX_STOP_CAUSE_BYTES + 1))
         if isinstance(line, StopCauseLine):
             return line, end
     return None, end
 
 
-def _find_backwards(stream: BinaryIO, pattern: bytes, start: int, end: int) -> Iterator[int]:
-    """Offsets in [start, end) where ``pattern`` begins, last first, reading bounded chunks."""
+def _find_backwards(stream: BinaryIO, pattern: re.Pattern, longest: int, start: int, end: int) -> Iterator[int]:
+    """Offsets in [start, end) where ``pattern`` begins, last first, reading bounded chunks.
+
+    ``longest`` is the length of its longest match.
+    """
     while end > start:
         low = max(start, end - STOP_SEARCH_CHUNK)
         stream.seek(low)
         # A match can begin in this chunk and finish in the next.
-        chunk = stream.read(end - low + len(pattern) - 1)
-        index = chunk.rfind(pattern)
-        while index != -1:
-            yield low + index
-            index = chunk.rfind(pattern, 0, index)
+        chunk = stream.read(end - low + longest - 1)
+        found = [match.start() for match in pattern.finditer(chunk)]
+        yield from (low + index for index in reversed(found) if index < end - low)
         end = low

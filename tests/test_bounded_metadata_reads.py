@@ -9,6 +9,7 @@ import tracemalloc
 import pytest
 
 from giraffe import journal, storage, web
+from tests import journal_lines
 
 BIG = 16 * 1024 * 1024
 
@@ -36,6 +37,16 @@ def test_journal_intact_accepts_an_oversized_complete_header_only(tmp_path, term
     intact, peak = peak_bytes(lambda: storage.journal_intact(tmp_path))
     assert intact is terminated
     assert peak < 4 * journal.MAX_HEADER_PROBE_BYTES
+
+
+def test_stop_lookup_holds_only_a_bounded_part_of_a_corrupt_line(tmp_path):
+    corrupt = '{"type":"stop_cause","stop_cause":"' + "x" * BIG + '\n'
+    path = tmp_path / "evidence.jsonl"
+    path.write_text(journal_lines.header() + journal_lines.stop_cause() + corrupt)
+    with open(path, "rb") as stream:
+        (line, end), peak = peak_bytes(lambda: journal.last_stop_cause(stream, 0, path.stat().st_size))
+    assert line.stop_cause["kind"] == "user" and end == path.stat().st_size
+    assert peak < 4 * journal.STOP_SEARCH_CHUNK
 
 
 def oversized(path):

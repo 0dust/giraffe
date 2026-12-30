@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable
 from copy import deepcopy
+from dataclasses import dataclass, field
+from itertools import count
 import os
 from pathlib import Path
 import threading
@@ -34,6 +36,21 @@ _REQUEST_FIELDS = frozenset({
     "input_chars", "requested_max_tokens", "requested_input_tokens", "sent"})
 
 
+@dataclass
+class _Followed:
+    """One journal's saved position. Its own lock keeps a long read from delaying other runs."""
+
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    position: dict | None = None
+
+    def current(self, info: os.stat_result) -> dict | None:
+        """The saved position, unless the file was replaced or truncated."""
+        position = self.position
+        if position is None or position["identity"] != _identity(info) or info.st_size < position["offset"]:
+            return None
+        return position
+
+
 class LiveJournals:
     """Incremental readers of the most recently viewed journals.
 
@@ -46,32 +63,28 @@ class LiveJournals:
         self._metadata = metadata
         self._track_request = track_request
         self._slot_invariant_log = slot_invariant_log
-        self._runs: OrderedDict[str, dict] = OrderedDict()
-        self._runs_lock = threading.Lock()
-        self._stops: OrderedDict[str, dict] = OrderedDict()
-        self._stops_lock = threading.Lock()
+        self._runs: OrderedDict[str, _Followed] = OrderedDict()
+        self._stops: OrderedDict[str, _Followed] = OrderedDict()
+        self._lock = threading.Lock()  # Guards the two maps, never held while reading a journal.
         # Microsecond epoch remains exact in JavaScript numbers. Allocate cursors
         # across journal generations so replacement/reopened files invalidate clients.
-        self._cursor = clock.time_ns() // 1000
+        self._cursors = count(clock.time_ns() // 1000 + 1)
 
     def state(self, directory: Path, after: int | None = None) -> dict:
         """Tail CLI warnings and bounded request measurements without retaining bodies."""
-        with self._runs_lock:
+        followed = self._follow(self._runs, directory)
+        with followed.lock:
             try:
                 with open_journal(directory / "evidence.jsonl") as stream:
                     info = os.fstat(stream.fileno())
-                    run = _current(self._runs, directory, info)
-                    if run is None:
-                        self._cursor += 1
-                        run = self._new_run(directory, info)
+                    run = followed.current(info) or self._new_run(directory, info)
                     for line, offset in read_lines(stream, run["offset"]):
                         run["offset"] = offset
-                        self._cursor += 1
-                        run["seq"] = self._cursor
+                        run["seq"] = next(self._cursors)
                         self._apply(run, line)
             except (OSError, ValueError):
                 return {}
-            _remember(self._runs, directory, run)
+            followed.position = run
             reset = after is not None and (after < run["reset_after"] or after > run["seq"])
             requests = {slot: row for slot, row in run["requests"].items()
                         if after is None or reset or run["request_versions"][slot] > after}
@@ -85,24 +98,34 @@ class LiveJournals:
 
     def stop_fields(self, directory: Path) -> dict:
         """Find the latest journaled stop cause incrementally without parsing request rows."""
-        with self._stops_lock:
+        followed = self._follow(self._stops, directory)
+        with followed.lock:
             try:
                 with open_journal(directory / "evidence.jsonl") as stream:
                     info = os.fstat(stream.fileno())
-                    stop = _current(self._stops, directory, info) or {
+                    stop = followed.current(info) or {
                         "identity": _identity(info), "offset": 0, "fields": stopping_fields(None)}
                     line, stop["offset"] = last_stop_cause(stream, stop["offset"], info.st_size)
             except (OSError, ValueError):
                 return {}
             if line is not None:
                 stop["fields"] = _announced(line)
-            _remember(self._stops, directory, stop)
+            followed.position = stop
             return dict(stop["fields"])
 
+    def _follow(self, journals: OrderedDict[str, _Followed], directory: Path) -> _Followed:
+        with self._lock:
+            followed = journals.setdefault(directory.name, _Followed())
+            journals.move_to_end(directory.name)
+            while len(journals) > MAX_FOLLOWED_JOURNALS:
+                journals.popitem(last=False)
+            return followed
+
     def _new_run(self, directory: Path, info: os.stat_result) -> dict:
+        cursor = next(self._cursors)
         return {"id": directory.name, "slot_invariant_log": self._slot_invariant_log,
                 "identity": _identity(info), "offset": 0, "warnings": OrderedDict(),
-                "seq": self._cursor, "reset_after": self._cursor,
+                "seq": cursor, "reset_after": cursor,
                 "config": self._metadata(directory).get("config", {}),
                 **stopping_fields(None),
                 "request_versions": OrderedDict(), "progress": {},
@@ -171,18 +194,3 @@ def _announced(line: StopCauseLine) -> dict:
 
 def _identity(info: os.stat_result) -> tuple:
     return info.st_dev, info.st_ino
-
-
-def _current(entries: OrderedDict, directory: Path, info: os.stat_result) -> dict | None:
-    """The saved position in this journal, unless the file was replaced or truncated."""
-    entry = entries.get(directory.name)
-    if entry is None or entry["identity"] != _identity(info) or info.st_size < entry["offset"]:
-        return None
-    return entry
-
-
-def _remember(entries: OrderedDict, directory: Path, entry: dict) -> None:
-    entries[directory.name] = entry
-    entries.move_to_end(directory.name)
-    while len(entries) > MAX_FOLLOWED_JOURNALS:
-        entries.popitem(last=False)

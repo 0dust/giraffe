@@ -45,6 +45,11 @@ CASES = {
     "invalid_scope_after_valid_cause": (
         journal(RECORDS, USER, lines.stop_cause("request_budget", "budget", "other")), (2, 2, 0, "user", True)),
     "cleared_cause": (journal(RECORDS, USER, lines.line("stop_cause", stop_cause=None)), (2, 2, 0, None, True)),
+    # json.dumps's default spacing, which EvidenceWriter does not use.
+    "spaced_cleared_cause": (journal(RECORDS, USER, json.dumps({"type": "stop_cause", "stop_cause": None}) + "\n"),
+                             (2, 2, 0, None, True)),
+    "type_not_first": (journal(RECORDS, USER, '{"stop_cause":null,"type":"stop_cause"}\n'), (2, 2, 0, "user", True)),
+    "oversized_cause": (journal(RECORDS, USER, lines.stop_cause("duration", "x" * 70_000)), (2, 2, 0, "user", True)),
     "invalid_utf8": (journal(lines.record(0), lines.record(1, output="bad@byte"), USER).replace(b"@", b"\xff"),
                      (2, 2, 0, "user", True)),
     "incomplete_record": (journal(lines.record(0), lines.line(

@@ -68,10 +68,13 @@ def test_a_real_journal_reads_back_as_every_defined_type(tmp_path):
         read = [line for line, _ in journal.read_lines(stream)]
     assert {line.type for line in read} == DEFINED
     assert [line.type for line in read] == [json.loads(line)["type"] for line in raw]
-    # The lookup finds stop-cause lines by these bytes, from the running writer and after it stops.
+    # The lookup finds stop-cause lines from the running writer and after it stops.
     stops = [text for text, line in zip(raw, read) if line.type == "stop_cause"]
     assert json.loads(stops[0])["stop_cause"] == CAUSE and json.loads(stops[-1])["stop_cause"] is None
-    assert all(line.startswith(journal.STOP_CAUSE_PREFIX) for line in stops)
+    for stop in stops:
+        text = raw[0] + b"\n" + stop + b"\n"
+        found, _ = journal.last_stop_cause(io.BytesIO(text), 0, len(text))
+        assert found.stop_cause == json.loads(stop)["stop_cause"]
     assert raw[0].startswith(journal.CURRENT_HEADER_PREFIXES)
 
 
@@ -94,9 +97,11 @@ def test_reading_resumes_after_an_unfinished_line():
     assert line.stop_cause == CAUSE and end == len(text)
 
 
-@pytest.mark.parametrize("shift", range(-2, len(journal.STOP_CAUSE_PREFIX) + 3))
-def test_stop_cause_is_found_across_a_chunk_boundary(monkeypatch, shift):
-    head = (lines.header() + lines.stop_cause()).encode()
+@pytest.mark.parametrize("shift", range(-2, 30))
+@pytest.mark.parametrize("separators", [(",", ":"), (", ", ": ")])
+def test_stop_cause_is_found_across_a_chunk_boundary(monkeypatch, shift, separators):
+    stop = json.dumps({"type": "stop_cause", "stop_cause": CAUSE}, separators=separators)
+    head = (lines.header() + stop + "\n").encode()
     tail = lines.record(0).encode()
     # The search reads back from the last newline, so one chunk starts ``shift`` bytes into the line.
     monkeypatch.setattr(journal, "STOP_SEARCH_CHUNK",
@@ -170,3 +175,54 @@ def test_read_error_stays_transient(tmp_path, monkeypatch):
             storage.journal_intact(tmp_path)
     assert storage.journal_intact(tmp_path) is True
     assert len(recover_evidence(tmp_path, {}).requests) == 1
+
+
+def test_replay_checks_repeated_tool_schemas_once(tmp_path, monkeypatch):
+    from giraffe import models, tool_schema
+
+    tools = [{"type": "function", "function": {"name": f"tool_{index}", "parameters": {
+        "type": "object", "properties": {f"value_{index}": {"type": "string"}}}}} for index in range(3)]
+    evaluation = {"messages": [], "scorer": "tool", "tool_expectation": {
+        "tools": tools, "expected_calls": [{"name": "tool_0", "arguments": {"value_0": "x"}}]}}
+    rows = [lines.record(index, evaluation=evaluation) for index in range(20)]
+    evaluation["tool_expectation"]["expected_calls"][0]["arguments"] = {"value_0": 1}  # breaks tool_0's schema
+    (tmp_path / "evidence.jsonl").write_text(lines.header() + "".join(rows) + lines.record(20, evaluation=evaluation))
+    checked, check = [], models.validated_json_schema
+    monkeypatch.setattr(models, "validated_json_schema", lambda schema: checked.append(schema) or check(schema))
+    tool_schema._validator.cache_clear()
+    # Each row's arguments are still checked, so the last row is invalid.
+    assert list(live_journals().state(tmp_path)["requests"]) == list(range(20))
+    assert checked == [tool["function"]["parameters"] for tool in tools]
+
+
+@pytest.mark.realtime(reason="two real threads read different journals")
+@pytest.mark.parametrize("view", ["state", "stop_fields"])
+def test_a_slow_read_does_not_delay_another_run(tmp_path, monkeypatch, view):
+    live, reading, release = live_journals(), threading.Event(), threading.Event()
+    for name in ("slow", "other"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "evidence.jsonl").write_text(lines.header() + lines.stop_cause())
+    opener = evidence.open_journal
+
+    def open_journal(path):
+        if path.parent.name == "slow":
+            reading.set()
+            assert release.wait(10)
+        return opener(path)
+
+    monkeypatch.setattr("giraffe.live_journal.open_journal", open_journal)
+    results = {}
+    threads = {name: threading.Thread(target=lambda name=name: results.update({name: getattr(live, view)(tmp_path / name)}))
+               for name in ("slow", "other")}
+    try:
+        threads["slow"].start()
+        assert reading.wait(10)
+        threads["other"].start()
+        threads["other"].join(10)
+        assert results["other"]["stop_kind"] == "user" and "slow" not in results
+    finally:
+        release.set()
+        for thread in threads.values():
+            if thread.ident is not None:
+                thread.join(10)
+    assert results["slow"]["stop_kind"] == "user"
