@@ -95,6 +95,7 @@ def discard_identity_response(record):
     """Gateway probes retain counts/timing, never arbitrary credential echoes."""
     record.output = record.reasoning = ""
     record.observed_model = record.backend_id = record.server_request_id = record._system_fingerprint = None
+    record._observed_models.clear()
     record._named = {}
     record.answer_hash = record.assistant_message = record.logprob_evidence = record.server_message = None
     record.tool_calls = []

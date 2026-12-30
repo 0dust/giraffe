@@ -268,8 +268,6 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
         parameters["input_tokens_target"] = details["requested_input_tokens"]
     elif workload.get("requested_input_tokens") is not None:
         parameters["input_tokens_approx"] = workload["requested_input_tokens"]
-    elif parameters.get("input_chars") is not None:
-        parameters["input_tokens_approx"] = (parameters["input_chars"] + 3) // 4
     rate = workload.get("rate_rps", workload.get("requests_per_second", workload.get("traffic_rate_rps")))
     if rate is not None:
         parameters["rate_rps"] = rate

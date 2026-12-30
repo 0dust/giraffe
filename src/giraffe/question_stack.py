@@ -1,7 +1,7 @@
 """Stack details for a saved question: one numbered row per message, sizes in chars.
 
-The size formula is shared with the web UI: content code points plus the code points
-of the compact JSON of any tool calls; offered tools count their compact JSON. Compact
+The size formula is shared with the web UI: code points of the text plus the code points
+of the compact JSON of any tool calls; images are counted, not sized; offered tools count their compact JSON. Compact
 JSON is written as the browser's JSON.stringify writes it (numbers such as 1.0 as 1,
 integer-like keys first), so both sides count the same characters.
 """
@@ -13,6 +13,7 @@ import re
 from decimal import Decimal
 from typing import Any
 
+from .message_content import content_text, image_count, images_label, text_chars
 from .models import RequestPackCase, RequestPackMessage
 
 OPENING_CHARS = 60
@@ -65,10 +66,14 @@ def _message(message: RequestPackMessage | dict[str, Any]) -> dict[str, Any]:
 
 
 def message_chars(message: RequestPackMessage | dict[str, Any]) -> int:
-    """Characters sent for one message, including its tool-call JSON."""
+    """Text characters sent for one message, including its tool-call JSON. Images have no known size."""
     value = _message(message)
     calls = value.get("tool_calls")
-    return len(value.get("content") or "") + (len(_compact(calls)) if calls else 0)
+    return text_chars(value.get("content")) + (len(_compact(calls)) if calls else 0)
+
+
+def question_images(messages: list[RequestPackMessage] | list[dict[str, Any]]) -> int:
+    return sum(image_count(_message(message).get("content")) for message in messages)
 
 
 def tools_chars(tools: list[dict[str, Any]] | None) -> int:
@@ -82,11 +87,12 @@ def stack_details(case: RequestPackCase) -> dict[str, Any]:
         calls = message.tool_calls or []
         for call in calls:
             names[call["id"]] = call["function"]["name"]
-        content = message.content or ""
+        content, images = content_text(message.content), image_count(message.content)
         rows.append({
             "index": index, "role": message.role,
             "label": "Assistant tool call" if calls else ROLE_LABELS[message.role],
             "chars": message_chars(message), "opening": content[:OPENING_CHARS],
+            **({"images": images} if images else {}),
             "tool_names": [call["function"]["name"] for call in calls],
             "answers_call": message.tool_call_id,
             "answers_tool": names.get(message.tool_call_id) if message.tool_call_id else None,
@@ -118,12 +124,14 @@ def stack_text(case: RequestPackCase) -> str:
     lines = [" · ".join(header)]
     for row, message in zip(details["messages"], case.messages, strict=True):
         parts = [f"[{row['index']}] {row['label']}", f"{row['chars']:,} chars"]
+        if images := row.get("images"):
+            parts.append(images_label(images))
         if message.tool_calls:
             parts.append(", ".join(f"{call['function']['name']} ({call['id']})" for call in message.tool_calls))
         if row["answers_call"] is not None:
             tool = f" ({row['answers_tool']})" if row["answers_tool"] else ""
             parts.append(f"answers {row['answers_call']}{tool}")
-        if opening := _quoted(message.content or ""):
+        if opening := _quoted(content_text(message.content)):
             parts.append(opening)
         lines.append(" · ".join(parts))
     tools = details["tools"]

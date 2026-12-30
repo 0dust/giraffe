@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from giraffe.models import CheckResult, RequestRecord, RunReport
+from giraffe.models import CheckResult, RequestRecord, RunReport, tokens_sha256
 from giraffe.performance import build_performance
 from giraffe.reporting import _json_size, _retained, write_report
 
@@ -37,6 +37,8 @@ def report_fixture(policy):
             "logprob_evidence": {"status": "available", "reason": "measured", "requested_top_logprobs": 1,
                 "tokens": [{"token": "a", "bytes": [97], "logprob": -.2, "position": 0,
                             "top_logprobs": [{"token": "b", "bytes": [98], "logprob": -1.2}]}]},
+            "answer_tokens": {"request_sha256": "request", "identity": "id", "count": 1, "sequence": ["97"],
+                "sha256": tokens_sha256(["97"]), "sha256_without_stop": tokens_sha256(["97"]), "text_sha256": "text"},
             "judgement": {"status": "pass", "votes": [{"judge": "judge", "model": "model",
                 "url": "http://localhost:8000", "status": "completed", "verdict": True, "reason": "rationale"}]},
         }))

@@ -1070,6 +1070,7 @@ assert.match(cell.textContent,/insufficient evidence/);
 
 def test_ai_judge_configuration_evidence_and_evaluation_phase():
     from giraffe.capabilities import capabilities
+    from giraffe.request_pack import JUDGING_NOTICE
     from tests.test_ui_question_navigation import navigation_browser
 
     navigation_browser(r'''
@@ -1134,7 +1135,7 @@ assert.equal(renderJudging({...draft,request_source:'builtin'}),'');
 assert.equal(renderJudging({...draft,request_pack:{cases:[{scorer:'exact'}]}}),'');
 // Transactional Add/Remove/Save/Cancel runs against actual mounted forms above.
 state.config=structuredClone(config);
-state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:state.config,data:{active:true,consumers:['correctness'],cases:[],stages:[],warnings:['AI judging runs after target traffic. Messages, golden answers and generated answers are sent to every configured judge.','Other warning'],judging:{active:true,ready:false,readiness_errors:['Missing <model>'],planned_call_upper_bound:12,judge_count:1}}};
+state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:state.config,data:{active:true,consumers:['correctness'],cases:[],stages:[],warnings:[JUDGING_NOTICE,'Other warning'],judging:{active:true,ready:false,readiness_errors:['Missing <model>'],planned_call_upper_bound:12,judge_count:1}}};
 renderRequestPreview();markup=nodes['#request-pack-preview'].innerHTML;assert.match(markup,/Missing &lt;model&gt;/);assert(!markup.includes("Missing <model>"));assert.doesNotMatch(markup,/judge calls/);assert.doesNotMatch(markup,/AI judging runs after target traffic/);assert.match(markup,/Other warning/);assert.equal(state.requestPreview.data.warnings.length,2);
 const votes=[{judge:'<judge>',model:'<model>',url:'http://judge',status:'completed',verdict:true,reason:'<script>alert(1)</script>'},{judge:'second',status:'completed',verdict:false,reason:'Wrong quantity'}];
 markup=renderJudgement({status:'inconclusive',votes});assert.match(markup,/Tie/);assert.match(markup,/Disagreement/);assert.match(markup,/&lt;script&gt;/);assert(!markup.includes('<script>'));assert.match(markup,/&lt;judge&gt;/);
@@ -1148,6 +1149,8 @@ state.detail.progress={event:'request_finished',attempted:20,completed:19};rende
 `);
 """.replace("APP_PATH", json.dumps(str(static / "app.js"))).replace(
         "FORM_PATH", json.dumps((static / "form-config.mjs").as_uri()))
+    # The page hides this notice by its exact text, so the test uses the text the server sends.
+    script=script.replace("JUDGING_NOTICE", json.dumps(JUDGING_NOTICE))
     script=script.replace("BOOTSTRAP", json.dumps(capabilities()))
     result = subprocess.run([node, "--input-type=module", "-"], input=script,
                             capture_output=True, text=True, timeout=20)

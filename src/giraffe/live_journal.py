@@ -33,6 +33,7 @@ _REQUEST_FIELDS = frozenset({
     "first_read_output_tokens", "last_read_output_tokens", "read_output_tokens_source",
     "max_stream_gap_ms", "input_tokens", "output_tokens", "completion_tokens",
     "reasoning_tokens", "cached_prompt_tokens", "finish_reason", "tool_call_reply",
+    "tool_calls_stripped",
     "input_chars", "requested_max_tokens", "requested_input_tokens", "sent"})
 
 
@@ -161,6 +162,8 @@ class LiveJournals:
             return
         record = line.record
         request = record.model_dump(mode="json", include=_REQUEST_FIELDS)
+        if record.tool_calls:
+            request["tool_calls_stripped"] = True
         if record.prefill is not None:
             request["prefill"] = record.prefill.measurements()
         if line.sent is not None:
