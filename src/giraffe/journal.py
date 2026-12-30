@@ -65,8 +65,9 @@ def _none_if_invalid(value, handler):
         return None
 
 
+_Count = Annotated[StrictInt, Field(ge=0)]
 _OptionalBool = Annotated[StrictBool | None, WrapValidator(_none_if_invalid)]
-_OptionalSlot = Annotated[Annotated[StrictInt, Field(ge=0)] | None, WrapValidator(_none_if_invalid)]
+_OptionalSlot = Annotated[_Count | None, WrapValidator(_none_if_invalid)]
 _OptionalText = Annotated[str | None, WrapValidator(_none_if_invalid)]
 
 
@@ -105,7 +106,7 @@ class RecordLine(BaseModel):
 
 class RequestCountsStartLine(BaseModel):
     type: Literal["request_counts_start"]
-    preflight: dict[str, int]
+    preflight: dict[str, _Count]
 
 
 class RequestCountsLine(BaseModel):
@@ -125,7 +126,7 @@ class RequestCountsLine(BaseModel):
 
 class DroppedLine(BaseModel):
     type: Literal["dropped"]
-    count: int
+    count: _Count
 
 
 class StopCauseLine(BaseModel):

@@ -123,11 +123,15 @@ def bounded_tool_schema(schema: dict[str, Any], *, instance: Any = None):
     expanded = _check_schema_graph(schema)
     if instance is not None and expanded * bounded_json_tree(instance) > MAX_TOOL_EVALUATION_WORK:
         raise ToolSchemaBudgetExceeded("tool schema and arguments exceed the combined evaluation work limit")
-    return _validator(json.dumps(schema))
+    from giraffe.models import validated_json_schema
+
+    encoded = json.dumps(schema)
+    # YAML keys need not be text, and JSON would merge 200 with "200".
+    return _json_validator(encoded) if json.loads(encoded) == schema else validated_json_schema(schema)
 
 
 @lru_cache(maxsize=256)
-def _validator(schema: str):
+def _json_validator(schema: str):
     # Every request that offers the same tools records the same definitions, and
     # reading a run back checks them again for each request.
     from giraffe.models import validated_json_schema

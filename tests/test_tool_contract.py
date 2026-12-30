@@ -4,6 +4,7 @@ import subprocess
 import sys
 
 import pytest
+import yaml
 from pydantic import ValidationError
 
 from giraffe.fixtures import score_response
@@ -29,8 +30,8 @@ def config(**updates):
                      checks=["tools"], **updates)
 
 
-def scored(output="Checking now. Final sentence.", arguments='{"city":"Delhi"}', **updates):
-    configured = ToolFixture.model_validate(fixture())
+def scored(output="Checking now. Final sentence.", arguments='{"city":"Delhi"}', expectation=None, **updates):
+    configured = expectation or ToolFixture.model_validate(fixture())
     request = RequestSpec(fixture_id="weather-text", scenario="tools", check_ids=["tools"],
                           messages=[], scorer="tool", tool_expectation=configured)
     values = {"id": "r", "target": "test", "fixture_id": request.fixture_id, "scenario": "tools",
@@ -52,6 +53,19 @@ def test_mixed_expectations_require_complete_exact_text(output, passes):
     assert result.tool_evaluation.calls.status == "pass"
     assert result.tool_evaluation.protocol.status == "pass"
     assert result.evaluation.tool_expectation.expected_content.value == "Checking now. Final sentence."
+
+
+@pytest.mark.parametrize("properties,passes", [
+    ('{"200": {type: integer}, 200: {type: string}}', False),
+    ('{"200": {type: string}, 200: {type: integer}}', True),
+    ('{"200": {type: string}}', True),
+])
+def test_yaml_number_key_does_not_replace_the_text_property(properties, passes):
+    parameters = {"type": "object", "properties": yaml.safe_load(properties), "additionalProperties": False}
+    configured = ToolFixture.model_validate(fixture(
+        tools=[{"type": "function", "function": {"name": "weather", "parameters": parameters}}],
+        expected_calls=[{"name": "weather"}], expected_content=None))
+    assert scored(arguments='{"200":"good"}', expectation=configured).score is passes
 
 
 def test_failed_call_does_not_hide_successful_content():

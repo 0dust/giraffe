@@ -189,7 +189,7 @@ def test_replay_checks_repeated_tool_schemas_once(tmp_path, monkeypatch):
     (tmp_path / "evidence.jsonl").write_text(lines.header() + "".join(rows) + lines.record(20, evaluation=evaluation))
     checked, check = [], models.validated_json_schema
     monkeypatch.setattr(models, "validated_json_schema", lambda schema: checked.append(schema) or check(schema))
-    tool_schema._validator.cache_clear()
+    tool_schema._json_validator.cache_clear()
     # Each row's arguments are still checked, so the last row is invalid.
     assert list(live_journals().state(tmp_path)["requests"]) == list(range(20))
     assert checked == [tool["function"]["parameters"] for tool in tools]
@@ -247,6 +247,28 @@ def test_recovery_ignores_an_invalid_saved_dropped_count(tmp_path, saved, expect
     report = recover_evidence(tmp_path, {"evidence_dropped_count": saved})
     assert report.observations["evidence_dropped_count"] == expected
     assert [request.id for request in report.requests] == ["0"]
+
+
+@pytest.mark.parametrize("invalid", [
+    *({"type": "request_counts_start", "preflight": {"service": count}} for count in ("1_2", 1.0, True, -1, None)),
+    *({"type": "dropped", "count": count} for count in ("1_2", 12.0, True, -1, None)),
+    {"type": "request_counts", "available": True, "complete": True, "sent": "1_2", "targets": {}},
+])
+def test_recovery_skips_counts_that_are_not_whole_numbers(tmp_path, invalid):
+    counts = {"sent": 3, "budget_counted": 1, "budget_counted_unsent": 0, "budget_exempt": 2,
+              "saved_observations": 0, "budget_exempt_by_reason": {"preflight": 2}}
+    valid = [lines.header(), lines.line("request_counts_start", preflight={"service": 4}), lines.line("dropped", count=2),
+             lines.line("request_counts", **counts, available=True, complete=True, targets={"service": counts}),
+             lines.record(0)]
+
+    def recovered(content):
+        (tmp_path / "evidence.jsonl").write_text("".join(content))
+        return recover_evidence(tmp_path, {}).observations
+
+    expected = recovered(valid)
+    # The four preflight requests sent include the two the snapshot already counts.
+    assert expected["request_counts"]["sent"] == 5 and expected["evidence_dropped_count"] == 2
+    assert recovered([*valid, json.dumps(invalid) + "\n"]) == expected
 
 
 @pytest.mark.parametrize("view", ["state", "stop_fields"])
