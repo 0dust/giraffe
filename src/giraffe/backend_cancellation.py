@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from giraffe import clock, reason_codes as rc
 from giraffe.cancellation_recipe import server_request_bound
+from giraffe.engines import ENGINES, PROFILE_ENGINES
 from giraffe.models import Reason, RequestRecord
 from giraffe.ollama_cancellation import ISOLATION_PREREQUISITE, isolation_declared
 from giraffe.request_outcome import request_outcome
@@ -16,8 +17,8 @@ from giraffe.sglang_traces import TraceTail, TraceUnusable
 from giraffe.states import REQUEST_OUTCOME_ERRORS
 
 CHECK = "cancellation"
-SUPPORTED_RUNTIMES = {"sglang", "vllm", "ollama"}
-KNOWN_UNSUPPORTED_RUNTIMES = {"llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mlx-lm"}
+SUPPORTED_RUNTIMES = {engine.id for engine in ENGINES if engine.server_stop in {"confirmed", "capacity_only"}}
+KNOWN_UNSUPPORTED_RUNTIMES = {engine.id for engine in ENGINES if engine.server_stop == "unsupported"}
 REPLY_FINISHED = "Reply finished before cancellation could be exercised."
 # Why server stop stayed inconclusive, most specific first: the first code any probe
 # carries names the server-stop result.
@@ -228,7 +229,7 @@ def _declared_runtime(target) -> str | None:
             return None
         value = value.lower()
         if value not in {"unknown", "none"}:
-            declarations.add({"vllm-v1": "vllm", "vllm-legacy": "vllm"}.get(value, value))
+            declarations.add(PROFILE_ENGINES.get(value, value))
     return next(iter(declarations)) if len(declarations) == 1 else None
 
 

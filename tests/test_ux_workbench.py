@@ -244,18 +244,26 @@ assert.equal(type({metrics_url:'http://localhost:80/metrics'}),'vllm-v1');assert
 // Review 4810702906: an explicit, differently spelled scrape URL equal to the inferred one keeps the profile when cleared.
 await load({url:'http://localhost/v1',metrics_url:'http://LOCALHOST:80/metrics',metrics_profile:'vllm-v1'});
 assert.equal(type({metrics_url:''}),'vllm-v1');
-// Quick fill for every runtime without metrics_url: mlx-lm forces its parser, the others resolve normally, repeats are no-ops.
-const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
+// Quick fill for every runtime without metrics_url: mlx-lm and TensorRT-LLM force their profile, the others resolve normally, repeats are no-ops.
+const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1',
+ TGI:'http://localhost:8080/v1',LMDeploy:'http://localhost:23333/v1','TensorRT-LLM':'http://localhost:8000/v1'};
+const forced={'mlx-lm':'mlx-lm','TensorRT-LLM':'tensorrt-llm'};
+assert.deepEqual(Array.from(quickFillEngines(),engine=>engine.name),Object.keys(urls));
 for(const runtime of Object.keys(urls)){
  await load({url:'http://start/v1',metrics_profile:'sglang'});useRuntimeShortcut(runtime);
- assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),runtime==='mlx-lm'?'mlx-lm':'unknown');
+ assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),forced[runtime] || 'unknown');
  const revision=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,revision);
- // A stale mlx-lm on the runtime's own source is cleared once by any other runtime.
- if(runtime!=='mlx-lm'){await load({url:urls[runtime],metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);assert.equal(profile(),'unknown');
+ // Another engine's forced profile on the runtime's own source is replaced once.
+ for(const [other,stale] of Object.entries(forced))if(runtime!==other){await load({url:urls[runtime],metrics_profile:stale});useRuntimeShortcut(runtime);assert.equal(profile(),forced[runtime] || 'unknown');
   const again=state.configRevision;useRuntimeShortcut(runtime);assert.equal(state.configRevision,again);}
  // With an explicit metrics URL Quick fill never touches the profile.
  await load({url:'http://start/v1',metrics_url:'http://localhost:9400/metrics',metrics_profile:'mlx-lm'});useRuntimeShortcut(runtime);
  assert.equal(form.elements.url.value,urls[runtime]);assert.equal(profile(),'mlx-lm');
+}
+// Engines that share a default port: the second click never keeps the first engine's forced profile.
+for(const [first,second] of [['TensorRT-LLM','vLLM'],['mlx-lm','TGI']]){
+ await load({url:'http://start/v1',metrics_profile:'unknown'});
+ useRuntimeShortcut(first);assert.equal(profile(),forced[first]);useRuntimeShortcut(second);assert.equal(profile(),'unknown');
 }
 // Review 4810702896: a different URL on the same scrape source clears mlx-lm on the first vLLM click; the second is a no-op.
 await load({url:'http://localhost:8000/proxy/v1',metrics_profile:'mlx-lm'});

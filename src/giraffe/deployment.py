@@ -1060,7 +1060,7 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, runtime_fa
                         result["discovery"].append(
                             {"status": "available", "source": deployment.discovery + " " + route}
                         )
-                    else:
+                    elif deployment.discovery == "vllm":
                         version = await _read(client, origin + "/version", headers=version_headers)
                         reported = {
                             "runtime": {"engine": "vllm", "version": version.get("version")}
@@ -1080,6 +1080,10 @@ async def snapshot(target, config, deadline, stop, *, run_start=None, runtime_fa
                             result["discovery"].append(
                                 {"status": "unavailable", "source": "vllm /v1/models"}
                             )
+                    else:
+                        # Not caught below: a missing branch is a programming error, not an unavailable server.
+                        raise NotImplementedError(
+                            f"deployment.discovery {deployment.discovery!r} has no discovery branch")
                     for category, values in reported.items():
                         for key, value in values.items():
                             if value is not None:

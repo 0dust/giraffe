@@ -288,6 +288,21 @@ giraffe run --config giraffe.yaml
 With `--url`, `init` fills in the model when the server lists exactly one; when it
 lists several, `init` prints their IDs. Pass `--model ID` to write a specific one.
 
+The `engines` list in `giraffe describe` and GET `/api/capabilities` shows what
+Giraffe supports for each engine:
+
+| Field | Meaning |
+| --- | --- |
+| `default_port` | Port used by `init` and Quick fill; `null` when Giraffe offers no address. |
+| `metrics_profiles`, `reads_metrics` | Accepted `metrics_profile` values, and whether Giraffe reads metrics in those formats. |
+| `discovery` | The `deployment.discovery` value, or `null` when Giraffe has no discovery for the engine. |
+| `server_stop` | Evidence that a cancelled request stopped on the server. `confirmed`: a server trace can confirm it. `capacity_only`: Ollama logs show freed capacity, which does not confirm a stop. `unsupported`: the engine reports no per-request termination. `null`: Giraffe makes no claim. |
+| `quick_fill_sets_profile` | Whether Quick fill also sets the metrics profile, because `/metrics` does not identify the engine. |
+| `init_omitted`, `quick_fill_omitted` | Why the engine is not offered there; `null` when it is. |
+
+LM Studio is offered in Quick fill only, because it has no metrics profile for
+`init` to write. MTPLX is a metrics format only.
+
 Validate and preview send no test traffic. Preview shows effective settings,
 request estimates and limit warnings.
 

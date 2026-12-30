@@ -170,7 +170,9 @@ giraffe run --config giraffe.yaml
 `init` discovers the model when exactly one is served; otherwise edit the model
 placeholder. It refuses to overwrite `giraffe.yaml` without `--force`.
 Supported engines are `ollama`, `vllm`, `sglang`, `llamacpp`, `tgi`, `lmdeploy`,
-`tensorrt-llm` and `mlx-lm`. The repository also has detailed examples:
+`tensorrt-llm` and `mlx-lm`. The browser's **Quick fill** offers the same engines,
+plus LM Studio, for which it fills in the address only. `giraffe describe` lists
+what Giraffe supports for each engine. The repository also has detailed examples:
 
 | Engine | YAML configuration |
 | --- | --- |

@@ -2759,19 +2759,21 @@ function useRecentEndpoint(url,model) {
     $('[data-action="test-connection"]')?.focus();
   }catch(error){configError(error);}
 }
+const quickFillEngines=()=>state.bootstrap.engines.filter(engine=>!engine.quick_fill_omitted);
 function useRuntimeShortcut(runtime) {
-  const urls={Ollama:'http://localhost:11434/v1',vLLM:'http://localhost:8000/v1',SGLang:'http://localhost:30000/v1','LM Studio':'http://localhost:1234/v1','llama.cpp':'http://localhost:9931/v1','mlx-lm':'http://localhost:8080/v1'};
-  if(!urls[runtime])return;
+  const engine=quickFillEngines().find(item=>item.name===runtime);if(!engine)return;
+  const url=`http://localhost:${engine.default_port}/v1`;
   try {
     assertAppliedConfig();const form=$('#new-run-form');captureFormDraft();
-    const urlChanged=form.elements.url.value.trim()!==urls[runtime];
+    const urlChanged=form.elements.url.value.trim()!==url;
     // An explicit metrics URL keeps its own source, so only a URL-derived source takes the shortcut's profile;
-    // other runtimes never keep mlx-lm on the source they resolve to.
-    const current=state.config?.targets?.[0] || {},resolved=resolvedMetricsProfile(current,{...current,url:urls[runtime],metrics_url:null});
-    const metricsProfile=form.elements.metrics_url?.value.trim()?null:runtime==='mlx-lm'?'mlx-lm':resolved==='mlx-lm'?'unknown':null;
+    // other runtimes never keep a profile that Quick fill sets for one engine on the source they resolve to.
+    const current=state.config?.targets?.[0] || {},resolved=resolvedMetricsProfile(current,{...current,url,metrics_url:null});
+    const metricsProfile=form.elements.metrics_url?.value.trim()?null:engine.quick_fill_sets_profile?engine.metrics_profiles[0]
+      :quickFillEngines().some(item=>item.quick_fill_sets_profile&&item.metrics_profiles.includes(resolved))?'unknown':null;
     if(!urlChanged&&(!metricsProfile||current.metrics_profile===metricsProfile))return;
     if(urlChanged){
-      form.elements.url.value=urls[runtime];form.elements.url.setCustomValidity('');
+      form.elements.url.value=url;form.elements.url.setCustomValidity('');
       clearAPIKey();
       if(state.autoModel&&form.elements.model.value===state.autoModel)form.elements.model.value='';
       state.autoModel=null;invalidateModelDiscovery();
@@ -2827,7 +2829,7 @@ async function resolveTokenizerSelection(key,sequence,route) {
   }finally{clearTimeout(timeout);}
 }
 const expectedPlacements={gpu:'Full GPU',partial:'Partial GPU',cpu:'CPU only'};
-const modelServers={none:'Not set',ollama:'Ollama',llamacpp:'llama.cpp',vllm:'vLLM',sglang:'SGLang','tensorrt-llm':'TensorRT-LLM',lmdeploy:'LMDeploy',tgi:'TGI'};
+const modelServers=()=>({none:'Not set',...Object.fromEntries(state.bootstrap.engines.filter(engine=>engine.discovery).map(engine=>[engine.discovery,engine.name]))});
 function choiceOptions(choices,selected) {
   // A saved value this page does not know stays selected instead of being replaced.
   return Object.entries(selected in choices?choices:{...choices,[selected]:selected}).map(([value,label])=>`<option value="${escape(value)}" ${value===selected?'selected':''}>${escape(label)}</option>`).join('');
@@ -3090,7 +3092,7 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   <section class="setup-step-content" id="setup-panel-1" data-setup-panel="1" aria-label="Connect">
   <div class="connection-layout"><section class="setup-section" id="setup-deployment"><h2 class="sr-only">Connection settings</h2><div class="setup-body"><div class="fields">
   <div class="endpoint-connect">${field('url','Server address',target.url,{type:'url',required:true,full:true,placeholder:'http://localhost:11434/v1',hint:''})}<button type="button" class="button primary" data-action="test-connection">Connect</button></div></div><div class="setup-connection-status" id="model-discovery-status" role="status" aria-live="polite"></div>
-  <div class="start-from"><div class="start-row"><span class="start-label">Quick fill</span><div class="runtime-shortcuts">${['Ollama','vLLM','SGLang','LM Studio','llama.cpp','mlx-lm'].map(runtime=>`<button type="button" data-action="runtime-shortcut" data-runtime="${runtime}">${runtime}</button>`).join('')}</div></div>${renderRecentEndpoints()}<div class="start-row"><span class="start-label">Saved setup</span><div><button type="button" class="button small start-file" data-action="import-config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3.5M6.5 7 10 3.5 13.5 7M4 12.5v3A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3"/></svg>Load from file…</button></div></div></div>
+  <div class="start-from"><div class="start-row"><span class="start-label">Quick fill</span><div class="runtime-shortcuts">${quickFillEngines().map(({name:runtime})=>`<button type="button" data-action="runtime-shortcut" data-runtime="${runtime}">${runtime}</button>`).join('')}</div></div>${renderRecentEndpoints()}<div class="start-row"><span class="start-label">Saved setup</span><div><button type="button" class="button small start-file" data-action="import-config"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 13V3.5M6.5 7 10 3.5 13.5 7M4 12.5v3A1.5 1.5 0 0 0 5.5 17h9a1.5 1.5 0 0 0 1.5-1.5v-3"/></svg>Load from file…</button></div></div></div>
   <div class="connection-details" id="connection-options">
   <div class="connection-row model-options" id="model-options"><label class="row-label" for="field-model">Model</label><div class="row-control"><label for="connection-model-choice" hidden>Available models</label><select id="connection-model-choice" hidden></select><div id="manual-model-field">${field('model','Model',target.model || '',{required:true,placeholder:'Found when you connect',hint:''})}</div><p class="hint" id="model-options-label"></p></div></div>
   <div class="setup-advanced"><div class="details-content">
@@ -3105,7 +3107,7 @@ function renderNew(preset=inferSetupPreset(state.config,{limits:state.bootstrap?
   <details class="setup-disclosure" ${target.deployment?.expected_placement?'open':''}><summary>Expected model placement (optional)</summary>
   <div class="details-content"><div class="fields">
   ${selectField('expected_placement','Expected placement',choiceOptions({'':'Not checked',...expectedPlacements},target.deployment?.expected_placement || ''))}
-  ${selectField('runtime_discovery','Model server',choiceOptions(modelServers,target.deployment?.discovery || 'none'))}
+  ${selectField('runtime_discovery','Model server',choiceOptions(modelServers(),target.deployment?.discovery || 'none'))}
   </div></div></details>
   </div></div></div>
   ${(c.targets || []).length>1?`<div class="notice multi-target-notice"><strong>${c.targets.length} endpoints configured.</strong> This connection test checks the first endpoint. The run checks all configured endpoints.</div>`:''}

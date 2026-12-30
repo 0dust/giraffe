@@ -11,6 +11,7 @@ from decimal import Decimal
 
 from . import reason_codes as rc
 from .display_format import plain_number
+from .engines import ENGINES, PROFILE_ENGINES
 from .fixtures import RECALL_MISS_TEXT, final_answer, is_context_recall, is_refusal
 from .models import RequestRecord
 from .request_outcome import request_outcome
@@ -603,9 +604,8 @@ def mechanism_remedy(check_id: str, cause: str | None, problems: list[str], serv
 
 # Server parallelism: one evidence phrase, one engine identification and one remedy wording, shared by
 # the correctness/JSON "Concurrency not tested" caveat and the load test's serialisation diagnosis.
-ENGINE_NAMES = {"ollama": "Ollama", "llamacpp": "llama.cpp", "vllm": "vLLM", "sglang": "SGLang",
-                "tgi": "TGI", "lmdeploy": "LMDeploy", "tensorrt-llm": "TensorRT-LLM", "mlx-lm": "mlx-lm",
-                "mtplx": "MTPLX"}
+# An engine without a metrics profile is only an address, so verdicts do not identify it.
+ENGINE_NAMES = {engine.id: engine.name for engine in ENGINES if engine.metrics_profiles}
 # Settings that bound how many requests an engine runs at once.
 PARALLEL_REMEDIES = {
     "ollama": "Set OLLAMA_NUM_PARALLEL={level} or higher where Ollama runs (Ollama can fall back to 1 when memory is short), restart it and rerun.",
@@ -620,6 +620,7 @@ UNATTRIBUTED = "Giraffe cannot tell whether a gateway or the server limits it"
 
 def _engine_key(value: str) -> str:
     value = value.lower()
+    value = PROFILE_ENGINES.get(value, value)
     return "vllm" if value.startswith("vllm") else {"llama.cpp": "llamacpp"}.get(value, value)
 
 
