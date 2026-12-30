@@ -17,7 +17,7 @@ from typing import Callable
 
 from fastapi import HTTPException
 
-from giraffe import states, storage
+from giraffe import reason_codes as rc, states, storage
 from giraffe.conditions import condition_aggregate
 from giraffe.models import PrefillEvidence, RequestRecord, RunReport, known_request_counts, report_schema_error, unavailable_request_counts
 from giraffe.reporting import comparison_summary, comparison_target_for_display, scenario_measurements
@@ -269,6 +269,14 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     if summary_present and not is_link(summary_path) and not report_valid:
         try:
             summary = deepcopy(read_summary(summary_path))
+            # Summaries saved before check reasons record the selection only in the run's configuration
+            # (RunReport.label_unselected_checks does the same for reports).
+            selected = (meta.get("config") or {}).get("checks")
+            if isinstance(selected, list):
+                for check in summary.get("checks") or []:
+                    if (check.get("status") == states.CHECK_SKIPPED and not check.get("reasons")
+                            and check.get("id") not in selected):
+                        check["reasons"] = [rc.reason("not_selected").model_dump(mode="json")]
             # An intact journal of a run with its own metadata is still recoverable (F14).
             if not journal_present or not meta:
                 meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")

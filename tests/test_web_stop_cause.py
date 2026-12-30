@@ -13,6 +13,7 @@ from giraffe import evidence, web
 from giraffe.storage import write_metadata
 from tests.test_runner import FakeClient, client as client, config
 from tests.test_stop_cause_contract import assert_stop_contract, wait_event
+from tests.test_ux_results import run_render_checks
 from tests.test_web import browser, finished, start
 
 
@@ -109,6 +110,34 @@ async def test_summary_only_export_failure_keeps_stop_outcome(tmp_path, client, 
         for surface in (detail, feed, row, summary, metadata, feed["events"][-1]):
             assert surface["stop_kind"] == "user"
             assert surface["abort_reason"] == "cancelled by user"
+
+
+@pytest.mark.realtime(reason="runs a web job and renders its page in a Node subprocess")
+async def test_summary_only_run_saved_before_check_reasons_keeps_its_unselected_checks(tmp_path, client, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(web, "write_report", fail)
+    async with browser(tmp_path) as api:
+        identifier = await start(api, config().model_dump(mode="json"))
+        coded = await finished(api, identifier)
+        path = tmp_path / identifier / "summary.json"
+        summary = json.loads(path.read_text())
+        for row in summary["checks"]:
+            row.pop("reasons", None)
+            row["summary"] = "Reworded."
+        # A selected check that was skipped stays a result.
+        summary["checks"].append({"id": "serving", "target": "other", "title": "Serving", "status": "skipped", "summary": "Off."})
+        path.write_text(json.dumps(summary))
+        uncoded = (await api.get(f"/api/runs/{identifier}")).json()
+    assert coded["report"] is None and uncoded["report"] is None
+    unselected = {name: {row["id"] for row in detail["summary"]["checks"] if row.get("reasons") == [
+        {"code": "not_selected", "params": {}}]} for name, detail in (("coded", coded), ("uncoded", uncoded))}
+    assert unselected["uncoded"] == unselected["coded"] == {row["id"] for row in summary["checks"]} - {"serving"}
+    run_render_checks(f"""
+state.detail={json.dumps(uncoded)};renderDetail();
+assert.match(document.querySelector('.check-count').textContent,/^2 checks · 1 need attention · 1 passed/);
+""", dom=True)
 
 
 async def test_cancellation_during_evidence_close_preserves_head_fallback_and_journals_cause(tmp_path, client, monkeypatch):

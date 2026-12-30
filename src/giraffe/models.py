@@ -3313,9 +3313,10 @@ class RunReport(PersistedModel):
         config = self.manifest.get("config")
         selected = config.get("checks") if isinstance(config, dict) else None
         if isinstance(selected, list):
-            for check in self.checks:
+            for index, check in enumerate(self.checks):
                 if check.status == "skipped" and not check.required and not check.reasons and check.id not in selected:
-                    check.reasons = [rc.reason("not_selected")]
+                    # Another report can hold the same row under a different selection.
+                    self.checks[index] = check.model_copy(update={"reasons": [rc.reason("not_selected")]})
         return self
 
     @model_validator(mode="after")
