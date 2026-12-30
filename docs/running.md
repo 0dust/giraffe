@@ -864,11 +864,12 @@ shows, counts nor lists. A server that counts too few tokens and also leaves as 
 out of its list, or merges them, could still give a wrong position. No server is
 known to do that.
 
-Only plain answers are compared. A reply with separate reasoning or a tool call is
-unknown, because servers do not show which tokens they leave out around those. To
-compare reasoning, have the server return it inside the answer: start llama.cpp
-with `--reasoning-format none`, or vLLM without `--reasoning-parser`. This does not
-work for mlx-lm, or when the server also reports a number of reasoning tokens.
+Only plain answers are compared. A reply with a tool call, or with reasoning that the
+server returns or counts separately, is unknown, because servers do not show which
+tokens they leave out around those. To compare reasoning, have the server return it
+inside the answer: start llama.cpp with `--reasoning-format none`, or vLLM without
+`--reasoning-parser`. This does not work for mlx-lm, or when the server also reports a
+number of reasoning tokens, as SGLang does with a reasoning parser.
 
 Servers also report the stop token in different ways, so it never decides the
 result on its own. When two replies differ only in a last token that may be the

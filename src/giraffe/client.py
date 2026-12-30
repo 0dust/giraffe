@@ -625,13 +625,24 @@ def _readable_texts(value: Any) -> list[str]:
             for text in (part.get("text"), part.get("summary")) if isinstance(text, str)]
 
 
+# Where servers return reasoning apart from the answer.
+REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
+
+
+def _counts_reasoning(data: dict[str, Any]) -> bool:
+    """Whether a reply event reports reasoning tokens. SGLang gives the count directly under usage."""
+    usage = data.get("usage")
+    return isinstance(usage, dict) and any(
+        isinstance(counts, dict) and bool(_token_count(counts.get("reasoning_tokens")))
+        for counts in (usage, usage.get("completion_tokens_details")))
+
+
 class _ReasoningOffCheck:
     """Compare a request for no reasoning with the reasoning the raw reply shows.
 
     It reads each reply event before validation, so a rejected reply keeps its evidence.
     """
 
-    _REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
     _ANSWER_FIELDS = ("content", "refusal")
 
     def __init__(self, setting: str, recognized: bool):
@@ -642,17 +653,12 @@ class _ReasoningOffCheck:
         self.tokens_reported = False
 
     def observe(self, data: dict[str, Any], *, streaming: bool) -> None:
-        usage = data.get("usage")
-        if isinstance(usage, dict):
-            # SGLang reports the count directly under usage. Any count in any event is a report.
-            for counts in (usage, usage.get("completion_tokens_details")):
-                if isinstance(counts, dict) and _token_count(counts.get("reasoning_tokens")):
-                    self.tokens_reported = True
+        self.tokens_reported |= _counts_reasoning(data)  # Any count in any event is a report.
         choices = data.get("choices")
         for position, choice in enumerate(choices if isinstance(choices, list) else []):
             message = choice.get("delta" if streaming else "message") if isinstance(choice, dict) else None
             if isinstance(message, dict):
-                for field in (*self._REASONING_FIELDS, *self._ANSWER_FIELDS):
+                for field in (*REASONING_FIELDS, *self._ANSWER_FIELDS):
                     self.texts[position, field].extend(_readable_texts(message.get(field)))
 
     def result(self, *, valid: bool) -> ReasoningOff:
@@ -660,7 +666,7 @@ class _ReasoningOffCheck:
         for (_, field), parts in self.texts.items():
             text = "".join(parts)
             readable = _mask_reasoning_tags(text)
-            if field in self._REASONING_FIELDS:
+            if field in REASONING_FIELDS:
                 if readable.strip():
                     found.add("field")
                 continue
@@ -1191,7 +1197,7 @@ class LLMClient:
         logprob_collector = LogprobCollector(spec.workload["top_logprobs"], self.logprob_budget) if spec.workload.get("logprobs") and stream else None
         reported_tokens: list[Any] | None = [] if compares_tokens(spec) else None
         returned_ids: dict[str, list[Any]] = {}
-        unread_content = False
+        unread_content = separate_reasoning = False
         assistant_content_present = False
         assistant_extras: dict[str, list[str]] = {}
         answer_observed = False
@@ -1345,8 +1351,10 @@ class LLMClient:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
             nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content
+            nonlocal separate_reasoning
             if reasoning_off is not None:
                 reasoning_off.observe(data, streaming=streaming)
+            separate_reasoning |= _counts_reasoning(data)
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1499,13 +1507,14 @@ class LLMClient:
                         answer = _text(refusal)
             if logprob_collector is not None:
                 logprob_collector.add(choice.get("logprobs"))
+            separate_reasoning |= any(content.get(field) for field in REASONING_FIELDS)
             if reported_tokens is not None:
                 token_data = choice.get("logprobs")
                 token_data = token_data.get("content") if isinstance(token_data, dict) else None
                 if isinstance(token_data, list):
                     reported_tokens.extend(token_data)
                 # The record keeps none of these, except a refusal sent in place of an answer.
-                unread_content |= bool(content.get("function_call") or content.get("audio") or content.get("reasoning_details")
+                unread_content |= bool(content.get("function_call") or content.get("audio")
                                        or record.refused and content.get("content") and content.get("refusal"))
             if spec.workload.get("logprobs") and not streaming:
                 record.logprob_evidence = self.logprob_budget.collect(choice.get("logprobs"), answer,
@@ -2092,7 +2101,7 @@ class LLMClient:
             if reported_tokens is not None:
                 record.answer_tokens = answer_tokens(
                     record, payload, reported_tokens, returned_ids=returned_ids, unread_content=unread_content,
-                    usage_consistent=usage_consistent, earlier_reasoning_tokens=previous_reasoning)
+                    usage_consistent=usage_consistent, separate_reasoning=separate_reasoning)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")

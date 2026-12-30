@@ -1275,7 +1275,8 @@ def remove_quoted_images(record: RequestRecord, images: ImageData) -> None:
     # Kept tokens always rebuild the output, from their text or their bytes.
     record.logprob_evidence = evidence.model_copy(update={"tokens": []}) if evidence and changed else evidence
     # The digests are of the reply as received, so replies that quote different data still differ.
-    record.answer_tokens = tokens.model_copy(update={"sequence": None}) if tokens and changed else tokens
+    record.answer_tokens = tokens.model_copy(
+        update={"sequence": None, "quotes_image": True}) if tokens and tokens.sequence is not None and changed else tokens
     if record.answer_diff and changed:
         # Its positions point into the output.
         record.answer_diff = record_answer_difference(record, record.evaluation.scorer, record.evaluation.expected)[1]

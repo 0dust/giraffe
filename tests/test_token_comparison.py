@@ -11,6 +11,7 @@ from typing import get_args
 import pytest
 
 from giraffe.cli import main
+from giraffe.client import REASONING_FIELDS
 from giraffe.fixtures import remove_quoted_images
 from giraffe.message_content import ImageData, content_text
 from giraffe.models import AnswerTokens, RequestRecord
@@ -46,7 +47,8 @@ def reply(name, *pieces, reported=None, payload=PAYLOAD, text=None, workload=Non
         "check_ids": ["correctness"], "started_at": "now", "status": "completed", "valid": True, "sent": True,
         "finish_reason": "stop", "completion_tokens": len(reported), "output": "".join(pieces) if text is None else text,
         "workload": {"case_id": "story", **(workload or {})}, **changes})
-    record.answer_tokens = answer_tokens(record, payload, reported, returned_ids=returned_ids, unread_content=unread_content)
+    record.answer_tokens = answer_tokens(record, payload, reported, returned_ids=returned_ids, unread_content=unread_content,
+                                         separate_reasoning=bool(record.reasoning or record.reasoning_tokens))
     return record
 
 
@@ -349,7 +351,7 @@ def test_token_evidence_does_not_keep_the_reply():
     record = reply("x", "<think>", "why", "</think>", "think", "<eos>", text="<think>why</think>think")
     assert record.answer_tokens.count == 5
     saved = _without_response(record).answer_tokens.model_dump(exclude_none=True)
-    assert set(saved) == {"request_sha256", "identity", "count", "sha256", "sha256_without_stop", "text_sha256"}
+    assert set(saved) == {"request_sha256", "identity", "count", "sha256", "sha256_without_stop", "text_sha256", "quotes_image"}
 
 
 def test_ids_without_text_need_a_matching_token_count():
@@ -811,12 +813,12 @@ def test_tokens_never_change_the_verdict(after):
 
 def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all", prompt="Tell a story",
                  deltas=None, ids=None, finish="stop", count=None, reasoning_tokens=0, keep=False,
-                 whole=None, **options):
+                 whole=None, usage=None, **options):
     """One saved question asked through the real client, stream parser and runner.
 
     ``deltas`` replaces the reply with (delta, listed tokens, optional usage) events. ``ids`` adds token IDs next to the
     token data of each event, as vLLM does. ``count`` is the server's own token count. ``keep`` skips retention.
-    ``whole`` turns streaming off and adds these fields to the choice.
+    ``whole`` turns streaming off and adds these fields to the choice. ``usage`` adds fields to the final usage.
     """
     healthy, completion = _Scenario._logprobs, _Scenario._completion
 
@@ -831,7 +833,7 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
         if whole is not None:
             yield from self._json(200, {"model": "fake-model", "choices": [{
                 "index": 0, "message": {"role": "assistant", "content": output}, "finish_reason": finish, **whole}],
-                "usage": {"prompt_tokens": 5, "completion_tokens": count, "total_tokens": 5 + count}})
+                "usage": {"prompt_tokens": 5, "completion_tokens": count, "total_tokens": 5 + count, **(usage or {})}})
             return
         if deltas is None or output != answer:
             events = list(healthy(self, payload, mode, output))
@@ -840,15 +842,15 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
             events += [data({"choices": [{"index": 0, "delta": delta, "finish_reason": None,
                                           "logprobs": {"content": entries(*tokens)} if tokens else None,
                                           **({} if returned is None else {"token_ids": returned})}],
-                             **({"usage": usage[0]} if usage else {})})
-                       for (delta, tokens, *usage), returned in zip(deltas, ids or itertools.repeat(None))]
+                             **({"usage": earlier[0]} if earlier else {})})
+                       for (delta, tokens, *earlier), returned in zip(deltas, ids or itertools.repeat(None))]
             events += [data({"choices": [{"index": 0, "delta": {}, "finish_reason": finish}]}), ("data", b"data: [DONE]\n\n")]
         total = len(output.split()) + 1 if count is None else count
         if total and mode != "logprob_rejected":
             events.insert(-1, data({"choices": [], "usage": {
                 "prompt_tokens": 5, "completion_tokens": total, "total_tokens": 5 + total,
                 **({} if reasoning_tokens is None else {
-                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}})}}))
+                    "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}}), **(usage or {})}}))
         yield from events
 
     with monkeypatch.context() as patch, SimEndpoint(mode=mode, first_token_delay=.01) as endpoint:
@@ -896,14 +898,19 @@ def test_quoted_image_data_is_compared_but_never_saved(monkeypatch, tmp_path, ca
                        for form in (piece.encode().hex(), int.from_bytes(piece.encode())))
         return path
 
-    before, again, other = (run(name, data) for name, data in zip(("before", "again", "other"), (*images[:1] * 2, images[1])))
-    unsaved = run("unsaved", images[1], retention="none")
-    rows = compare_cli(capsys, before, again)[2]["token_comparison"]["local"]["rows"]
-    assert {(row["status"], row["reason"]) for row in rows} == {(same, None)}
-    for after in (other, unsaved):
-        # Both saved answers read "apple [image data omitted ...]". Their tokens still differ.
+    def outcomes(before, after):
         _, text, result = compare_cli(capsys, before, after)
-        assert {(row["status"], row["reason"]) for row in result["token_comparison"]["local"]["rows"]} == {("different", "image_data_removed")}
+        return text, {(row["status"], row["reason"]) for row in result["token_comparison"]["local"]["rows"]}
+
+    before, again, other = (run(name, data) for name, data in zip(("before", "again", "other"), (*images[:1] * 2, images[1])))
+    assert outcomes(before, again)[1] == {(same, None)}
+    # Retention can remove the answers as well. Keeping them would still not bring the tokens back.
+    unsaved = [run(f"{name}-{retention}", data, retention) for retention in ("failures", "none")
+               for name, data in zip(("before", "other"), images)]
+    for runs in ((before, other), (before, unsaved[1]), unsaved[:2], unsaved[2:]):
+        # Both saved answers read "apple [image data omitted ...]". Their tokens still differ.
+        text, rows = outcomes(*runs)
+        assert rows == {("different", "image_data_removed")}
         assert "Different · position not saved · 31 → 31 tokens" in text
         assert "Giraffe does not save that data or its tokens" in text and "--retention all" not in text
 
@@ -1019,12 +1026,15 @@ def test_every_saved_reason_has_wording():
     # The final event leaves out a reasoning count that an earlier one gave.
     ("{}", {"completion_tokens": 2, "completion_tokens_details": {"reasoning_tokens": 1}}, 2, "reasoning_or_tool_call"),
     ("{}", {"completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 1}}, 1, "reasoning_or_tool_call"),
+    # SGLang's place for the count.
+    ("{}", {"completion_tokens": 2, "reasoning_tokens": 1}, 2, "reasoning_or_tool_call"),
+    ("{}", {"completion_tokens": 1, "reasoning_tokens": 0}, 2, None),
     # The same reasoning, with a space that the reply leaves out.
     (" {}", {"completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 1}}, 1, "reasoning_or_tool_call"),
     (" {}", {"completion_tokens": 1}, 1, None),
     # The events contradict each other.
     ("{}", {"completion_tokens": 3}, 1, "token_data_incomplete"),
-    ("{}", {"completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 9}}, 2, "token_data_incomplete"),
+    ("{}", {"completion_tokens": 1, "completion_tokens_details": {"reasoning_tokens": 9}}, 2, "reasoning_or_tool_call"),
 ])
 def test_every_usage_event_counts(monkeypatch, local_tokenizer, listed, earlier, final, reason):
     four, five = (measured_run(monkeypatch, answer, deltas=[({"content": answer}, [listed.format(answer)],
@@ -1035,6 +1045,42 @@ def test_every_usage_event_counts(monkeypatch, local_tokenizer, listed, earlier,
         rows = compare_tokens(after.requests, four.requests)["rows"]
         assert rows and {(row["status"], row["reason"]) for row in rows} == {
             ("unknown", reason) if reason else (status, None)}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("finish", ["stop", "length"])
+@pytest.mark.parametrize("usage", [{"reasoning_tokens": 2}, {"completion_tokens_details": {"reasoning_tokens": 2}}],
+                         ids=["sglang", "nested"])
+def test_reasoning_that_the_server_counts_is_unknown_even_inside_the_answer(
+        monkeypatch, tmp_path, capsys, local_tokenizer, usage, finish, stream):
+    pieces = ("<think>", "two", " plus", " two", "</think>", "4")[:6 if finish == "stop" else 4]
+
+    def run(name, usage):
+        shape = ({"deltas": [({"content": piece}, [piece]) for piece in pieces], "reasoning_tokens": None} if stream else
+                 {"whole": {"logprobs": {"content": entries(*pieces)}}, "logprobs": True})
+        return saved(measured_run(monkeypatch, "".join(pieces), count=len(pieces), finish=finish, usage=usage, **shape), tmp_path / name)
+
+    for before, after, expected in (
+            (run("before", usage), run("after", usage), ("unknown", "reasoning_or_tool_call")),
+            (run("uncounted", None), run("zero", {"reasoning_tokens": 0}), ("same_bytes", None))):
+        rows = compare_cli(capsys, before, after)[2]["token_comparison"]["local"]["rows"]
+        assert rows and {(row["status"], row["reason"]) for row in rows} == {expected}
+
+
+@pytest.mark.parametrize("stream", [True, False])
+@pytest.mark.parametrize("extra,usage", [
+    *(({field: [{"type": "reasoning.text", "text": "Two."}] if field == "reasoning_details" else "Two."}, None)
+      for field in REASONING_FIELDS),
+    ({}, {"reasoning_tokens": 1}), ({}, {"completion_tokens_details": {"reasoning_tokens": 1}}),
+])
+def test_reasoning_that_the_reasoning_check_sees_is_never_compared(monkeypatch, local_tokenizer, extra, usage, stream):
+    message = {"role": "assistant", "content": "4", **extra}
+    shape = ({"deltas": [(message, ["4"])], "reasoning_tokens": None} if stream else
+             {"whole": {"message": message, "logprobs": {"content": entries("4")}}, "logprobs": True})
+    report = measured_run(monkeypatch, "4", count=1, usage=usage, reasoning_effort="none", **shape)
+    asked = [record for record in report.requests if record.answer_tokens]
+    assert asked and {(record.reasoning_off.result, record.answer_tokens.reason) for record in asked} == {
+        ("mismatch" if extra else "unverified_usage", "reasoning_or_tool_call")}
 
 
 def city_call(city):
@@ -1051,7 +1097,7 @@ def city_call(city):
     ("reasoning_or_tool_call", {"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": city_call("Rome")}]},
      {"tool_calls": [{"index": 0, "id": "b", "type": "function", "function": city_call("Oslo")}]},
      {"count": 9, "finish": "tool_calls"}),
-    ("token_data_incomplete", *({"reasoning_details": [{"type": "reasoning.text", "text": text}]} for text in ("Rome", "Oslo")),
+    ("reasoning_or_tool_call", *({"reasoning_details": [{"type": "reasoning.text", "text": text}]} for text in ("Rome", "Oslo")),
      {"count": 1}),
 ], ids=["hidden_reasoning", "one_hidden_reasoning_token", "no_count", "function_call", "function_call_cut_off", "tool_call",
         "reasoning_details"])

@@ -2,9 +2,9 @@
 
 When a result is definite:
 
-1. Every reply in both runs is a plain answer with complete evidence. A reply with separate reasoning or a tool call
-   is unknown, because servers do not show which tokens they leave out around those. The list has to be as long as
-   the server's own token count, and it has to be the whole answer:
+1. Every reply in both runs is a plain answer with complete evidence. A reply with a tool call, or with reasoning
+   that the server returns or counts separately, is unknown, because servers do not show which tokens they leave out
+   around those. The list has to be as long as the server's own token count, and it has to be the whole answer:
    - IDs may come with the log probabilities or in lists of their own. Each such list has to give every listed
      token one ID, and all IDs given for a token have to agree.
    - Tokens with bytes, with or without IDs: the listed text equals the answer. Only spaces around it and one
@@ -43,7 +43,6 @@ from typing import Any
 
 from . import states
 from .conditions import condition_for
-from .message_content import IMAGE_DATA_OMITTED
 from .models import AnswerTokens, RequestRecord, RequestSpec, tokens_sha256
 
 IDENTICAL, SAME_BYTES, DIFFERENT, UNKNOWN = "identical", "same_bytes", "different", "unknown"
@@ -62,9 +61,10 @@ REASONS: dict[str, tuple[str, str | None]] = {
     "temperature_not_zero": ("Temperature was not 0", "Set request_options.temperature to 0."),
     "request_failed": ("A request did not complete", None),
     "reasoning_or_tool_call": (
-        "The reply has separate reasoning or a tool call, so nothing shows that every token is listed",
+        "The reply has reasoning or a tool call, and nothing shows that every token is listed",
         "To compare reasoning, have the server return it inside the answer: start llama.cpp with "
-        "--reasoning-format none, or vLLM without --reasoning-parser."),
+        "--reasoning-format none, or vLLM without --reasoning-parser. This does not work when the server also counts "
+        "reasoning tokens."),
     "logprobs_not_requested": (
         "The request did not ask for token data",
         "Set request_options.logprobs to true. Giraffe adds it on its own only to streamed plain-text requests "
@@ -146,14 +146,14 @@ def _spells(pieces: list[bytes], answer: bytes) -> bool:
 
 
 def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list[Any],
-                  *, returned_ids: dict[str, list[Any]] | None = None, unread_content: bool = False, usage_consistent: bool = True,
-                  earlier_reasoning_tokens: int | None = None) -> AnswerTokens:
+                  *, returned_ids: dict[str, list[Any]] | None = None, separate_reasoning: bool = False,
+                  unread_content: bool = False, usage_consistent: bool = True) -> AnswerTokens:
     """Keep what the server reported about this reply's tokens, or why that cannot be compared.
 
     ``reported`` is the log probability list, and ``returned_ids`` are the IDs given outside it, by field.
     The record holds the final usage event only. ``usage_consistent`` says whether earlier events agree with it,
-    and ``earlier_reasoning_tokens`` is a count that the final event may leave out. ``unread_content`` says the
-    reply also held content that the record does not keep.
+    and ``separate_reasoning`` whether any event returned reasoning apart from the answer or counted its tokens.
+    ``unread_content`` says the reply also held content that the record does not keep.
     """
     # The model name is left out, because the runs may serve two builds of a model under different names.
     options = {key: value for key, value in payload.items() if key not in _EVIDENCE_OPTIONS | {"model"}}
@@ -171,7 +171,7 @@ def answer_tokens(record: RequestRecord, payload: dict[str, Any], reported: list
         return unusable("temperature_not_zero")
     if record.status != "completed":
         return unusable("request_failed")
-    if record.reasoning or record.reasoning_tokens or earlier_reasoning_tokens or record.tool_calls:
+    if separate_reasoning or record.tool_calls:
         return unusable("reasoning_or_tool_call")
     separate = list((returned_ids or {}).values())
     if not reported:
@@ -262,7 +262,7 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
         sequences = {side: next((reply.answer_tokens.sequence for reply in replies[side]
                                  if reply.answer_tokens.sequence is not None), None) for side in SIDES}
         if missing := [side for side in SIDES if sequences[side] is None]:
-            quotes_image = any(IMAGE_DATA_OMITTED.search(reply.output) for side in missing for reply in replies[side])
+            quotes_image = any(replies[side][0].answer_tokens.quotes_image for side in missing)
             return result(DIFFERENT, IMAGE_DATA_REMOVED if quotes_image else SEQUENCE_NOT_SAVED, missing)
         return result(DIFFERENT, position=_first_difference(sequences["baseline"], sequences["current"]))
     if old.answer_tokens.text_sha256 != new.answer_tokens.text_sha256:

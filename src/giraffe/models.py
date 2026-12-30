@@ -796,6 +796,8 @@ class AnswerTokens(PersistedModel):
     text_sha256: str | None = Field(default=None, description="Digest of the answer text.")
     sequence: list[str] | None = Field(default=None, repr=False,
                                        description="Token identities in order. Kept only with the response text.")
+    quotes_image: bool = Field(
+        default=False, description="Whether the sequence was removed because the reply repeated image data.")
 
     @model_validator(mode="after")
     def evidence_or_reason(self):
