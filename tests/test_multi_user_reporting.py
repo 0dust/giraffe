@@ -686,6 +686,12 @@ def test_fixed_acceptance_only_qualifies_work_behind_the_observed_miss(miss):
     ("fixed", "fixed", "miss", {"requested_max_tokens": 64}, "requested_work_changed", "inconclusive"),
     ("live", "live", "miss", {"request_hash": "other-history"}, "input_work_changed", "inconclusive"),
     ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None}, None, "fail"),
+    ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None,
+                              "request_hash": "other-history"}, None, "inconclusive"),
+    ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None,
+                              "request_hash": None}, None, "inconclusive"),
+    ("live", "live", "miss", {"score": False, "input_tokens": None, "output_tokens": None, "request_hash": "other-history",
+                              "requested_stream_logprobs": None, "requested_stream_usage": None}, None, "inconclusive"),
 ])
 @pytest.mark.parametrize("criterion", ["max_completion_ms", "max_first_answer_ms"])
 def test_mixed_conversation_deadline_compares_the_missed_turn(
@@ -702,6 +708,7 @@ def test_mixed_conversation_deadline_compares_the_missed_turn(
             request.workload["mode"] = mode
             request.fixture_id = f"session_{mode}_turn{request.workload['turn_id']}.v1"
             request.input_tokens, request.output_tokens, request.output_chars = 24, 1, 4
+            request.stream = request.requested_stream_logprobs = request.requested_stream_usage = True
             latest_user = report is current and request.workload["user_id"] == "user-05"
             missed = latest_user and mode == miss_mode and sequence <= 2 and request.workload["turn_id"] == 1
             if latest_user and mode == changed_mode and changed_turn == ("miss" if missed else "fast"):
@@ -723,6 +730,16 @@ def test_mixed_conversation_deadline_compares_the_missed_turn(
     rows = {row["metric"]: row for row in comparison["targets"][0]["comparisons"]
             if row.get("user_id") == "user-05"}
     assert rows["user_acceptance"]["status"] == comparison["status"] == expected
+    if expected == "inconclusive":
+        detail, = [detail for detail in comparison["targets"][0]["reason_details"]
+                   if detail["text"] == rows["user_acceptance"]["reason"]]
+        # An unmatched turn or a missing hash is missing evidence, not changed work.
+        side = "baseline" if "workload" in change else "current" if change.get("request_hash", "") is None else None
+        assert (detail["code"], detail.get("side")) == (
+            "user_delivery_incomplete" if side else "user_delivery_differs", side)
+        # A wrong answer is recorded, so it changes the completed mix even when its usage is missing.
+        assert comparison["targets"][0]["comparability"] == (
+            "unknown" if side and "score" not in change else "not_comparable")
     if warning:
         assert rows["latency_ms"]["status"] == "inconclusive"
         assert any(item["code"] == warning for item in rows["latency_ms"]["warnings"])
@@ -1539,71 +1556,79 @@ def test_faster_short_probes_do_not_create_a_heavy_user_delivery_regression():
     assert compared["status"] == target["status"] == "inconclusive"
 
 
+def interference_report(work, heavy_counts, *, limit=None, tokens=None, elapsed=350, prepare=lambda requests: None):
+    """Give each short pair, named by its work, that many heavy requests. Call prepare before summarizing."""
+    from tests.test_multi_user_scenarios import matched_observation
+
+    report = user_report()
+    source, templates = matched_observation()
+    source["settings"].update(duration_seconds=4)
+    source["settings"]["noisy_neighbors"]["max_slowdown"] = limit
+    report.manifest["config"]["multi_user"].update(source["settings"])
+    control_window, probe_window = source["windows"]
+    for start, window in zip((0, 4000), source["windows"]):
+        window.update(start_ms=start, end_ms=start + 4000, planned_end_ms=start + 4000,
+                      duration_seconds=4, planned_duration_seconds=4)
+        for user in window["users"]:
+            user.update(activated_ms=start, ready_count=0, dispatched_count=0, request_ids=[])
+
+    def add(template, window, sequence, dispatch, elapsed, **fields):
+        item = template.model_copy(deep=True, update={
+            "id": f"{template.id}-{sequence}-{dispatch}", "target": "local",
+            "dispatch_ms": dispatch, "timing_start_ms": dispatch, "request_body_sent_ms": dispatch,
+            "completed_ms": dispatch + elapsed, "elapsed_ms": elapsed, "stream_end_ms": elapsed,
+            "last_output_ms": elapsed - 5, **fields,
+        })
+        item.workload.update(scenario=window["scenario"], trigger=window["trigger"],
+                             heavy_profile=window["heavy_profile"], population=window["population"],
+                             request_sequence=sequence, matched_work_sequence=sequence, ready_ms=dispatch)
+        user = next(user for user in window["users"] if user["user_id"] == item.workload["user_id"])
+        user["ready_count"] += 1
+        user["dispatched_count"] += 1
+        user["request_ids"].append(item.id)
+        report.requests.append(item)
+        return item
+
+    report.requests = []
+    for sequence, (name, heavy_count) in enumerate(zip(work, heavy_counts, strict=True), 1):
+        offset = 100 + (sequence - 1) * 900
+        fields = {"fixture_id": name, "output_tokens": (tokens or {"A": 8, "B": 16, "C": 12})[name]}
+        pair = (add(templates[0], control_window, sequence, offset, 200, **fields),
+                add(templates[1], probe_window, sequence, 4000 + offset, elapsed, **fields))
+        for item in pair:
+            item.workload["matched_work_sha256"] = name
+        for index in range(heavy_count):
+            competitor = add(templates[2], probe_window, sequence, 4070 + offset + 120 * index, 110)
+            competitor.workload["trigger_ms"] = competitor.dispatch_ms
+
+    prepare(report.requests)
+    summary = summarize(source, report.requests)
+    report.checks[0].metrics["multi_user"] = summary
+    report.checks[0].status = report.overall = summary["status"]
+    return report
+
+
 @pytest.mark.parametrize("limit", [None, 3])
 @pytest.mark.parametrize("case", ["swapped_exposure", "swapped_short_work", "extra_repetitions", "missing_work"])
 def test_baseline_compares_competitor_exposure_for_the_same_short_work(limit, case):
-    from tests.test_multi_user_scenarios import matched_observation
+    from giraffe.reporting import _compare_heavy_interference_work, _heavy_interference_peers
 
-    current, baseline = user_report(), user_report()
     slow_case = case in {"swapped_exposure", "swapped_short_work"}
+    repeat = case == "extra_repetitions"
+    baseline = interference_report("AB", (2, 1), limit=limit)
+    current = interference_report(
+        "BABA" if repeat else "AB", (1, 2, 1, 2) if repeat else (1, 2) if case == "swapped_exposure" else (2, 1),
+        limit=limit, tokens={"A": 16, "B": 8} if case == "swapped_short_work" else None,
+        elapsed=850 if slow_case else 350)
     for report in (current, baseline):
-        source, templates = matched_observation()
-        source["settings"].update(duration_seconds=4)
-        source["settings"]["noisy_neighbors"]["max_slowdown"] = limit
-        report.manifest["config"]["multi_user"].update(source["settings"])
-        control_window, probe_window = source["windows"]
-        for start, window in zip((0, 4000), source["windows"]):
-            window.update(start_ms=start, end_ms=start + 4000, planned_end_ms=start + 4000,
-                          duration_seconds=4, planned_duration_seconds=4)
-            for user in window["users"]:
-                user.update(activated_ms=start, ready_count=0, dispatched_count=0, request_ids=[])
-
-        def add(template, window, sequence, dispatch, elapsed, **fields):
-            item = template.model_copy(deep=True, update={
-                "id": f"{template.id}-{sequence}-{dispatch}", "target": "local",
-                "dispatch_ms": dispatch, "timing_start_ms": dispatch, "request_body_sent_ms": dispatch,
-                "completed_ms": dispatch + elapsed, "elapsed_ms": elapsed, "stream_end_ms": elapsed,
-                "last_output_ms": elapsed - 5, **fields,
-            })
-            item.workload.update(scenario=window["scenario"], trigger=window["trigger"],
-                                 heavy_profile=window["heavy_profile"], population=window["population"],
-                                 request_sequence=sequence, matched_work_sequence=sequence, ready_ms=dispatch)
-            user = next(user for user in window["users"] if user["user_id"] == item.workload["user_id"])
-            user["ready_count"] += 1
-            user["dispatched_count"] += 1
-            user["request_ids"].append(item.id)
-            requests.append(item)
-            return item
-
-        requests = []
-        repeat = report is current and case == "extra_repetitions"
-        for sequence, work in enumerate("BABA" if repeat else "AB", 1):
-            offset = 100 + (sequence - 1) * 900
-            changed_work = report is current and case == "swapped_short_work"
-            tokens = 8 if (work == "A") != changed_work else 16
-            elapsed = 850 if report is current and slow_case else 350
-            control = add(templates[0], control_window, sequence, offset, 200,
-                          fixture_id=work, output_tokens=tokens)
-            probe = add(templates[1], probe_window, sequence, 4000 + offset, elapsed,
-                        fixture_id=work, output_tokens=tokens)
-            control.workload["matched_work_sha256"] = probe.workload["matched_work_sha256"] = work
-            swapped_exposure = report is current and case == "swapped_exposure"
-            heavy_count = 2 if (work == "A") != swapped_exposure else 1
-            for index in range(heavy_count):
-                competitor = add(templates[2], probe_window, sequence, 4070 + offset + 120 * index, 110)
-                competitor.workload["trigger_ms"] = competitor.dispatch_ms
-
-        summary = summarize(source, requests)
-        short, = summary["windows"][1]["interference"]["users"]
+        short, = report.checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"]
         assert short["qualified"], short["reasons"]
-        assert short["matched_samples"] == (4 if repeat else 2)
-        assert len(short["heavy_request_ids"]) == (6 if repeat else 3)
-        assert short["slowdown"] == (4.25 if report is current and slow_case else 1.75)
-        if report is current and case == "missing_work":
-            probe.workload.pop("matched_work_sha256")
-        report.requests = requests
-        report.checks[0].metrics["multi_user"] = summary
-        report.checks[0].status = report.overall = summary["status"]
+        repeated, slow = (report is current and flag for flag in (repeat, slow_case))
+        assert short["matched_samples"] == (4 if repeated else 2)
+        assert len(short["heavy_request_ids"]) == (6 if repeated else 3)
+        assert short["slowdown"] == (4.25 if slow else 1.75)
+    if case == "missing_work":
+        [item for item in current.requests if item.workload["user_id"] == "user-01"][-1].workload.pop("matched_work_sha256")
 
     compared = compare_baseline(current, baseline).baseline
     target, = compared["targets"]
@@ -1620,6 +1645,292 @@ def test_baseline_compares_competitor_exposure_for_the_same_short_work(limit, ca
         assert comparison["status"] == "inconclusive"
         assert "logical short work" in comparison["reason"]
         assert set(comparison["evidence_ids"]) == {item.id for item in current.requests}
+    if case == "swapped_exposure":
+        # Missing usage on other work, or another short user without evidence, does not hide the changed exposure.
+        records = [{item.id: item for item in report.requests} for report in (current, baseline)]
+        peers = [{"unmatched": {}, **_heavy_interference_peers(
+            report.checks[0].metrics["multi_user"]["windows"][1]["interference"], run)}
+            for report, run in zip((current, baseline), records)]
+        for item in current.requests:
+            if item.workload["matched_work_sequence"] == 1:
+                item.output_tokens = None
+        details = []
+        _compare_heavy_interference_work(*peers, *records, 10, details=details)
+        assert {detail["code"] for detail in details} == {"user_delivery_differs", "user_delivery_incomplete"}
+        target, = compare_baseline(current, baseline).baseline["targets"]
+        reasons = {row["reason"] for row in target["comparisons"] if row["metric"] in {metric, delivery["metric"]}
+                   and row.get("user_id") == "user-01" and row.get("role") == "probe"}
+        assert {detail["code"] for detail in target["reason_details"] if detail["text"] in reasons} == {
+            "user_delivery_differs"}
+        assert target["comparability"] == "not_comparable"
+
+
+def _without(role, sequence, fields):
+    def prepare(requests):
+        for item in requests:
+            shape = "heavy" if item.workload.get("trigger_ms") else item.workload["role"]
+            if shape == role and item.workload["matched_work_sequence"] == sequence:
+                for name, value in fields.items():
+                    setattr(item, name, value)
+    return prepare
+
+
+@pytest.mark.parametrize("limit", [None, 3])
+@pytest.mark.parametrize("missing_run", ["current", "baseline"])
+@pytest.mark.parametrize("role,fields", [
+    ("control", {"input_tokens": None, "output_tokens": None}),
+    ("probe", {"output_tokens": None}),
+    ("control", {"completion_tokens": 8}),
+    ("control", {"cached_prompt_tokens": 8}),
+    ("probe", {"second_answer_event_ms": None}),
+    ("heavy", {"request_body_sent_ms": None}),
+    ("heavy", {"first_output_ms": None, "first_token_ms": None}),
+    ("heavy", {"input_tokens": None, "cached_prompt_tokens": 0}),
+])
+@pytest.mark.parametrize("work", ["AA", "AB"])
+def test_missing_evidence_before_the_summary_never_changes_interference_work(work, role, fields, missing_run, limit):
+    """A matched pair that the summary leaves out for missing evidence still ran."""
+    complete = interference_report(work, (2, 1), limit=limit)
+    partial = interference_report(work, (2, 1), limit=limit, prepare=_without(role, 1, fields))
+    runs = (partial, complete) if missing_run == "current" else (complete, partial)
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+    # A run that reports cache reuse shows that the other run never reported it.
+    side = None if fields.get("cached_prompt_tokens") else missing_run
+    assert {(detail["code"], detail.get("side")) for detail in target["reason_details"]} == {
+        ("user_delivery_incomplete", side)}
+
+
+@pytest.mark.parametrize("role", ["control", "heavy"])
+def test_failed_request_leaves_matched_exposure_unknown(role):
+    failed = interference_report("AA", (2, 1), prepare=_without(role, 1, {"status": "failed", "valid": False}))
+    target, = compare_baseline(failed, interference_report("AA", (2, 1))).baseline["targets"]
+    assert target["comparability"] == "unknown"
+
+
+@pytest.mark.parametrize("work,heavy_counts,baseline_counts,expected", [
+    ("AB", (1, 1), (1, 2), "not_comparable"),
+    ("ABC", (1, 1, 2), (1, 2, 1), "not_comparable"),
+    ("AA", (1, 1), (1, 2), "unknown"),  # Repeats of one work are compared together, so one gap leaves it open.
+])
+def test_exposure_difference_needs_work_with_complete_evidence(work, heavy_counts, baseline_counts, expected):
+    missing = _without("control", 1, {"input_tokens": None, "output_tokens": None})
+    current = interference_report(work, heavy_counts, prepare=missing)
+    for prepare in (lambda requests: None, missing):
+        baseline = interference_report(work, baseline_counts, prepare=prepare)
+        target, = compare_baseline(current, baseline).baseline["targets"]
+        assert target["comparability"] == expected
+
+
+@pytest.mark.parametrize("changed_run", ["current", "baseline"])
+@pytest.mark.parametrize("missing,expected", [((1,), "not_comparable"), ((1, 3), "unknown")])
+def test_work_exposed_in_only_one_run_is_a_difference_despite_other_gaps(missing, expected, changed_run):
+    def unexposed(requests):
+        for sequence in missing:
+            _without("control", sequence, {"input_tokens": None})(requests)
+        heavy, = [item for item in requests if item.workload.get("trigger_ms")
+                  and item.workload["matched_work_sequence"] == 3]
+        heavy.workload["trigger_ms"] += 300  # After the short request has finished.
+        for name in ("dispatch_ms", "timing_start_ms", "request_body_sent_ms", "completed_ms"):
+            setattr(heavy, name, getattr(heavy, name) + 300)
+
+    runs = [interference_report("ABC", (1, 1, 1), prepare=unexposed), interference_report("ABC", (1, 1, 1))]
+    if changed_run == "baseline":
+        runs.reverse()
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == expected
+    # Without the list of gaps, any work could be missing from the baseline.
+    del runs[1].checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"][0]["unresolved_probe_request_ids"]
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+
+
+@pytest.mark.parametrize("emptied_run", ["current", "baseline"])
+@pytest.mark.parametrize("cause", ["cached_competitor", "missing_controls", "missing_summary"])
+def test_run_without_matched_overlap_never_confirms_changed_exposure(cause, emptied_run):
+    """Lost control requests and lost overlap both leave no pair, so neither is recorded as a difference."""
+    def prepare(requests):
+        if cause == "cached_competitor":
+            for item in requests:
+                item.cached_prompt_tokens = 0
+            _without("control", 1, {"input_tokens": None, "output_tokens": None})(requests)
+            _without("heavy", 2, {"cached_prompt_tokens": 192})(requests)
+        elif cause == "missing_controls":
+            requests[:] = [item for item in requests if item.workload["role"] != "control"]
+
+    def reused(requests):
+        for item in requests:
+            item.cached_prompt_tokens = 0
+
+    emptied = interference_report("AB", (1, 1), prepare=prepare)
+    window = emptied.checks[0].metrics["multi_user"]["windows"][1]
+    if cause == "missing_summary":
+        del window["interference"]
+    else:
+        assert window["interference"]["users"][0]["matched_samples"] == 0
+    runs = [emptied, interference_report("AB", (1, 1), prepare=reused if cause == "cached_competitor" else lambda requests: None)]
+    if emptied_run == "baseline":
+        runs.reverse()
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+
+
+@pytest.mark.parametrize("damaged_run", ["current", "baseline"])
+@pytest.mark.parametrize("damage", [
+    lambda evidence: evidence.pop("control_request_ids"),
+    lambda evidence: evidence.pop("probe_request_ids"),
+    lambda evidence: evidence.pop("heavy_request_ids"),
+    lambda evidence: evidence["control_request_ids"].pop(),
+    lambda evidence: evidence.update(probe_heavy_request_ids=[None]),
+    lambda evidence: evidence.update(probe_heavy_request_ids=dict.fromkeys(evidence["probe_request_ids"])),
+    lambda evidence: evidence.update(probe_heavy_request_ids=dict.fromkeys(evidence["probe_request_ids"], [{}])),
+    lambda evidence: evidence.update(unresolved_probe_request_ids=7),
+    lambda evidence: evidence.update(unresolved_probe_request_ids=[[]]),
+])
+def test_incomplete_saved_interference_evidence_leaves_changed_exposure_unknown(damage, damaged_run):
+    from giraffe.reporting import _unestablished_interference_work
+
+    runs = [interference_report("AB", (1, 1)), interference_report("AB", (1, 2))]
+    damaged = runs[damaged_run == "baseline"]
+    evidence, = damaged.checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"]
+    records = {item.id: item for item in damaged.requests}
+    assert _unestablished_interference_work(evidence, records, False) == set()
+    damage(evidence)
+    assert _unestablished_interference_work(evidence, records, False) == {None}
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+    assert damaged_run in {detail.get("side") for detail in target["reason_details"]}
+
+
+@pytest.mark.parametrize("missing_run", ["current", "baseline"])
+@pytest.mark.parametrize("role,fields", [
+    ("heavy", {"cached_prompt_tokens": None}),
+    ("heavy", {"cached_prompt_tokens": None, "input_tokens": None, "output_tokens": None}),
+    ("probe", {"cached_prompt_tokens": None}),
+])
+def test_missing_cache_usage_never_changes_interference_work(role, fields, missing_run):
+    """Reported cache reuse leaves a request out, so a run without that report can keep more requests."""
+    def reused(requests):
+        for item in requests:
+            item.cached_prompt_tokens = 0
+        _without(role, 1, {"cached_prompt_tokens": 192 if role == "heavy" else 48})(requests)
+
+    def unreported(requests):
+        reused(requests)
+        for name in ("control", role):
+            _without(name, 1, fields if name == role else {"cached_prompt_tokens": None})(requests)
+
+    runs = [interference_report("AA", (2, 1), prepare=prepare) for prepare in (unreported, reused)]
+    if missing_run == "baseline":
+        runs.reverse()
+    pairs = [run.checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"][0]["heavy_request_ids"] for run in runs]
+    assert len(pairs[0]) != len(pairs[1])
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+    assert {detail.get("side") for detail in target["reason_details"]} == {missing_run}
+
+
+def test_one_missing_cache_count_leaves_its_pair_open():
+    def reused(requests):
+        for item in requests:
+            item.cached_prompt_tokens = 0 if item.workload.get("trigger_ms") else 48
+
+    def partial(requests):
+        reused(requests)
+        _without("probe", 1, {"cached_prompt_tokens": None})(requests)
+
+    runs = [interference_report("AA", (2, 1), prepare=prepare) for prepare in (partial, reused)]
+    target, = compare_baseline(*runs).baseline["targets"]
+    assert target["comparability"] == "unknown"
+    assert {detail.get("side") for detail in target["reason_details"]} == {"current"}
+
+
+@pytest.mark.parametrize("heavy_counts", [(2, 1), (1, 2)])
+def test_summary_without_unresolved_probes_cannot_confirm_changed_exposure(heavy_counts):
+    def saved_before(report):
+        del report.checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"][0]["unresolved_probe_request_ids"]
+        return report
+
+    current = interference_report("AA", (2, 1))
+    target, = compare_baseline(current, saved_before(current.model_copy(deep=True))).baseline["targets"]
+    assert target["comparability"] == "comparable"
+    baseline = saved_before(interference_report(
+        "AA", heavy_counts, prepare=_without("control", 1, {"output_tokens": None})))
+    target, = compare_baseline(current, baseline).baseline["targets"]
+    assert target["comparability"] == "unknown"
+    assert {(detail["code"], detail.get("side")) for detail in target["reason_details"]} == {
+        ("user_delivery_incomplete", "baseline")}
+
+
+def test_missing_evidence_leaves_open_whether_a_heavy_user_was_exposed():
+    from giraffe.reporting import _compare_heavy_interference_work, _heavy_interference_peers
+
+    def peers(prepare=lambda requests: None):
+        report = interference_report("AB", (1, 1), prepare=prepare)
+        evidence = report.checks[0].metrics["multi_user"]["windows"][1]["interference"]
+        first, _ = [item.id for item in report.requests if item.workload.get("trigger_ms")]
+        return _heavy_interference_peers(evidence, [first]), {item.id: item for item in report.requests}
+
+    current, records = peers(_without("control", 1, {"output_tokens": None}))
+    baseline, old_records = peers()
+    not_exposed = {"heavy_request_ids": [], "unresolved_probe_request_ids": [
+        item.id for item in records.values() if item.workload["role"] == "probe" and item.workload["matched_work_sha256"] == "A"]}
+    assert current == {"user-01": not_exposed}
+    for runs, side in (((current, baseline), "current"), ((baseline, current), "baseline")):
+        details = []
+        _compare_heavy_interference_work(*runs, records, old_records, 10, details=details)
+        assert [(detail["code"], detail.get("side")) for detail in details] == [("user_delivery_incomplete", side)]
+    peer = baseline["user-01"]
+    uncached = {rid: item.model_copy(update={"cached_prompt_tokens": 0}) for rid, item in old_records.items()}
+    for other, cached, expected in (
+            (not_exposed, False, []),
+            ({}, False, [("user_delivery_incomplete", "current")]),
+            ({**peer, "unresolved_probe_request_ids": peer["probe_request_ids"]}, False, [("user_delivery_incomplete", "current")]),
+            (peer, True, [("user_delivery_incomplete", "current")]),  # Kept without the cache usage that the baseline has.
+            (peer, False, [("user_delivery_differs", None)])):
+        details = []
+        _compare_heavy_interference_work({**baseline, "other": other}, baseline, old_records, uncached, 10,
+                                         cache_reported=cached, details=details)
+        assert [(detail["code"], detail.get("side")) for detail in details] == expected
+    details = []
+    _compare_heavy_interference_work({**baseline, "other": not_exposed}, {**baseline, "other": {}}, old_records, old_records, 10,
+                                     details=details)
+    assert [(detail["code"], detail.get("side")) for detail in details] == [("user_delivery_incomplete", None)]
+    for work, expected in (("A", ("user_delivery_incomplete", "current")), ("B", ("user_delivery_differs", None))):
+        for item in old_records.values():
+            item.workload["matched_work_sha256"] = work
+        details = []
+        _compare_heavy_interference_work({**baseline, "other": not_exposed}, {**baseline, "other": peer}, records, old_records, 10,
+                                         details=details)
+        assert (details[0]["code"], details[0].get("side")) == expected
+
+
+@pytest.mark.parametrize("unresolved,expected", [
+    (None, ("user_delivery_differs", None)),
+    ("user-03", ("user_delivery_incomplete", "current")),
+    ("user-04", ("user_delivery_incomplete", "current")),  # A peer with no recorded exposure.
+])
+def test_unresolved_overlap_can_explain_fewer_heavy_requests(unresolved, expected):
+    from giraffe.reporting import _compare_heavy_interference_work
+
+    report = interference_report("AA", (1, 1))
+    short, = report.checks[0].metrics["multi_user"]["windows"][1]["interference"]["users"]
+    first, second = short["heavy_request_ids"]
+
+    def peers(*heavy_ids):
+        return {peer: {"user_id": peer, "matched_samples": 1, "control_request_ids": [control],
+                       "probe_request_ids": [probe], "heavy_request_ids": [heavy],
+                       "probe_heavy_request_ids": {probe: [heavy]}, "unresolved_probe_request_ids": []}
+                for peer, control, probe, heavy in zip(
+                    ("user-01", "user-03"), short["control_request_ids"], short["probe_request_ids"], heavy_ids)}
+
+    current, baseline = peers(first, first), peers(first, second)
+    if unresolved:
+        peer = current.setdefault(unresolved, {"heavy_request_ids": []})
+        peer["unresolved_probe_request_ids"] = short["probe_request_ids"][1:]
+    details, records = [], {item.id: item for item in report.requests}
+    _compare_heavy_interference_work(current, baseline, records, records, 10, details=details)
+    assert [(detail["code"], detail.get("side")) for detail in details] == [expected]
 
 
 def test_intentional_user_cancellation_is_not_an_ordinary_baseline_sample():

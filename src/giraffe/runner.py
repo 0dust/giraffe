@@ -89,6 +89,7 @@ from .fixtures import (
 from .fixtures import builtin_fixtures as _builtin_fixtures
 from .identities import gateway_identities_only
 from .local_tokenizer import TokenizerUnavailable
+from .message_content import image_data, without_quoted_images
 from .models import CHECK_NAMES as PUBLIC_CHECK_NAMES
 from .models import (
     CORE_CHECKS,
@@ -120,6 +121,7 @@ from .pack_results import (
 from .request_engine import _DispatchRefused as _DispatchRefused
 from .request_engine import _InflightPeaks as _InflightPeaks
 from .request_outcome import request_outcome
+from .question_stack import question_images
 from .request_pack import pack_identity, pack_preview, pack_specs
 from .resources import SAMPLING, PhaseSampler, not_measured_host_memory, peak_rss_bytes
 from .response_evaluation import (
@@ -255,11 +257,14 @@ def _reasoning_budget(record) -> bool:
     return reasoning_budget(record)
 
 
-def model_identity_warnings(config: RunConfig, records: list[RequestRecord]) -> list[str]:
+def model_identity_warnings(config: RunConfig, records: list[RequestRecord], *, every_name: bool = False) -> list[str]:
+    """Warn about reported models that weren't requested. ``every_name`` includes names that a later stream event
+    replaced, which saved records don't keep."""
     warnings = []
     for target in config.targets:
-        observed = sorted({r.observed_model for r in records
-                           if r.target == target.name and r.observed_model and r.observed_model != target.model})
+        observed = sorted({name for r in records if r.target == target.name
+                           for name in (r._observed_models if every_name else {r.observed_model})
+                           if name and name != target.model})
         if observed:
             warnings.append(f"Target {target.name} requested model {target.model!r}, but responses reported "
                             + ", ".join(repr(name[:256]) for name in observed[:8])
@@ -353,14 +358,19 @@ class _Run:
         self.config = config
         self.response_batches = {batch.scenario: batch for batch in response_batches(config)}
         self.pack_specs = pack_specs(config)
-        self.progress = progress
-        self.stop = stop_event or StopSignal()
-        self.start = clock.monotonic()
-        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         self.load_custom_specs: list[RequestSpec] = []
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
+        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs) if question_images(spec.messages)]
+        self.images = image_data(message for spec in questions for message in spec.messages)
+        for spec in questions:
+            spec.prepare_images()
+        self.progress = progress
+        self.stop = stop_event or StopSignal()
+        # After the questions are prepared: large images can take seconds, which no timing or limit may include.
+        self.start = clock.monotonic()
+        self.deadline = self.start + config.max_duration_seconds if config.max_duration_seconds is not None else math.inf
         peak = required_concurrency(config)
         pool_size = min(peak["peak"], config.concurrency) if config.concurrency is not None else peak["peak"]
         self.ceiling_constrains_pool = config.concurrency is not None and peak["peak"] > config.concurrency
@@ -1148,6 +1158,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
             if (defer_attribution or defer_policy or defer_access) and (context := getattr(client, "tls_context", None)) is not None:
                 run.deferred_tls_contexts[target.name] = context
             client.logprob_budget = run.logprob_budget
+            client.images = run.images
             client.on_response = lambda: run.endpoint_response(target.name)
             data = run.observations[target.name]["serving_telemetry"]
             data["host_configured"] = bool(target.host_metrics_url)
@@ -2327,6 +2338,27 @@ def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: R
     return report
 
 
+def attach_memory_sampler(run: _Run, sampler: PhaseSampler) -> Callable[[], None]:
+    """Stop the run once sampled RAM growth passes max_memory_mb. The returned function applies queued samples."""
+    loop = asyncio.get_running_loop()
+    run.rss_at_start_bytes = sampler.initial_rss_bytes
+    samples = []
+
+    def consume_samples():
+        with sampler._lock:
+            pending, samples[:] = samples[:], []
+        for rss, unfinished in pending:
+            run.memory_sample(rss, unfinished)
+
+    def sampled(rss):
+        samples.append((rss, tuple(run.pending_checks)))
+        loop.call_soon_threadsafe(consume_samples)
+
+    with sampler._lock:
+        sampler.on_sample = sampled
+    return consume_samples
+
+
 async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, starting_memory,
                      on_scale_down_control=None, preflight_counts=None) -> RunReport:
     """Run the built-in suite with one shared load budget and preserve partial evidence."""
@@ -2394,19 +2426,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if on_scale_down_control:
             on_scale_down_control(run.scale_down_control)
     run.preparation_residency = residency
-    loop = asyncio.get_running_loop()
-    run.rss_at_start_bytes = sampler.initial_rss_bytes
-    samples = []
-    def consume_samples():
-        with sampler._lock:
-            pending, samples[:] = samples[:], []
-        for rss, unfinished in pending:
-            run.memory_sample(rss, unfinished)
-    def sampled(rss):
-        samples.append((rss, tuple(run.pending_checks)))
-        loop.call_soon_threadsafe(consume_samples)
-    with sampler._lock:
-        sampler.on_sample = sampled
+    consume_samples = attach_memory_sampler(run, sampler)
     run.emit("run_started")
     sampler.sample()
     consume_samples()
@@ -2528,7 +2548,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         # Evaluation is outside every target's lifetime, telemetry task and
         # generator monitor. Inference budgets do not shorten this phase.
         evaluation = asyncio.create_task(judge_records(
-            config, run.records, run.pack_specs, stop_event=run.stop,
+            config, run.records, run.pack_specs, images=run.images, stop_event=run.stop,
             progress=lambda event: run.emit(**event, phase="judging"),
         ))
         async def memory_watch():
@@ -2728,9 +2748,12 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
     report = RunReport(run_id=run_id, suite_version=__version__,
                      started_at=started_at, finished_at=_now(),
                      overall=overall_status(checks, verdict_reason or next(iter(target_abort_reasons.values()), None),
-                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest, checks=checks,
-                     requests=run.records, warnings=warnings, observations=observations,
-                     abort_reason=verdict_reason, limits_reached=sorted(run.limits_reached))
+                                            memory_limit_interrupted=memory_required_interrupted), manifest=manifest,
+                     requests=run.records, limits_reached=sorted(run.limits_reached),
+                     # Results can quote server text that is in no request, such as a runtime version or a model name
+                     # kept for comparison. Requests are already clean, and the manifest holds only the configuration.
+                     **without_quoted_images({"checks": checks, "warnings": warnings, "observations": observations,
+                                              "abort_reason": verdict_reason}, run.images))
     if outer_cancellation is not None:
         # Callers can send the partial report through the existing writer even
         # when asyncio.timeout converts this cancellation into TimeoutError.
