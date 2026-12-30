@@ -15,12 +15,13 @@ import re
 import sys
 from copy import deepcopy
 from pathlib import Path
+from typing import get_args
 
 import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, DATASET_SCORERS, RunConfig, RunReport
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RequestPack, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -300,10 +301,19 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
         run.add_argument("--skip-preflight", action="store_true", help="Skip the bounded connection/model probe")
         run.add_argument("--deployment-file", type=Path, help="Bounded deployment JSON for the first target")
         run.add_argument("--metrics-url", help="Separate statistics endpoint for the first target")
+        run.add_argument("--lmcache-events", type=local_state_file, metavar="JSONL",
+                         help="Check an existing LMCache MP event file before the run and read it after the run")
         run.add_argument("--max-starting-gpu-memory-mib", type=int, metavar="MIB",
                          help="Block before inference if any selected GPU exceeds this MiB limit or cannot be verified (first target)")
         run.add_argument("--gpu-devices", metavar="DEVICES",
                          help="Comma-separated GPU indices or GPU- UUIDs for --max-starting-gpu-memory-mib (first target)")
+        run.add_argument("--expected-placement", choices=["gpu", "partial", "cpu"],
+                         help="Where the runtime must report the model (first target): gpu = entire model on GPU; partial = any "
+                              "amount on GPU, full GPU also passes; cpu = CPU only. Needs --runtime-discovery ollama, or llamacpp "
+                              "with a router started with --models-memory-margin (llama.cpp normally keeps some weights on the "
+                              "host, so use partial there)")
+        run.add_argument("--runtime-discovery", choices=get_args(Deployment.model_fields["discovery"].annotation),
+                         help="Model server whose read-only information Giraffe records (first target; default: none)")
         run.add_argument("--host-metrics-url", help="Optional node_exporter endpoint for server host CPU/RAM")
         run.add_argument("--metrics-api-key-env", help="Separate metrics secret reference")
         run.add_argument("--metrics-profile", choices=["unknown", "ollama", "vllm-v1", "vllm-legacy", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi", "mtplx", "mlx-lm"], help="Metrics format used by the statistics endpoint")
@@ -360,6 +370,9 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     report = commands.add_parser("report", help="Print a saved or recovered run summary; optionally export HTML or CI artifacts",
                                  description="Print the verdict, request counts and check results for a saved or recovered run without sending model requests. Optionally export HTML or CI artifacts.")
     report.add_argument("run_dir", type=Path, metavar="RUN_DIR")
+    report.add_argument("--task-result", nargs=3, action="append", metavar=("TARGET", "TASK_ID", "OUTCOME"),
+                        help="Include a user-supplied pass, fail, error or timeout in the terminal and --summary-md "
+                             "only. Repeat per task. Runs no verifier and leaves the endpoint verdict unchanged.")
     report.add_argument("--html", action="store_true", help="Write a standalone HTML report")
     report.add_argument("--junit", type=Path, metavar="PATH")
     report.add_argument("--summary-md", type=Path, metavar="PATH")
@@ -392,7 +405,21 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     experiment.add_argument("--pair", required=True, action="append", nargs=3, type=pair_value,
                             metavar=("ORDER", "A_REPORT", "B_REPORT"),
                             help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
-    for command in (idle, score, recheck, experiment):
+    models = commands.add_parser(
+        "compare-models", help="Alternate two models over the same questions and pair their answer times",
+        description="Send the Answer correctness questions to a configuration's two targets in alternating order, "
+                    "one request at a time, and report the median time ratio and win count for each question. "
+                    "The first target is A and the second is B.",
+    )
+    models.add_argument("--config", required=True, type=Path,
+                        help="YAML/JSON run configuration with exactly two targets (- reads stdin)")
+    models.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                        help="Compare the questions in a local request-pack JSON, as run --request-pack would")
+    models.add_argument("--rounds", type=int, default=8, metavar="N",
+                        help="Pairs to run for each question, 1 to 100 (default: 8; fewer than 6 is inconclusive)")
+    models.add_argument("--preview", action="store_true",
+                        help="Show the request plan without resolving credentials or sending traffic")
+    for command in (idle, score, recheck, experiment, models):
         command.add_argument("--output-format", choices=["text", "json"], default="text",
                              help="Result format on stdout")
         command.add_argument("--json", action="store_const", const="json", dest="output_format",
@@ -548,7 +575,7 @@ def reject_removed_command(arguments: list[str]) -> None:
 TARGET_FLAGS = ("url", "model", "api_key_env")
 # Flags that change the first configured target.
 FIRST_TARGET_FLAGS = ("deployment_file", "metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url",
-                      "max_starting_gpu_memory_mib", "gpu_devices")
+                      "max_starting_gpu_memory_mib", "gpu_devices", "expected_placement", "runtime_discovery")
 # RunConfig fields set by a flag of another name, and the flags that leave a field unset.
 FIELD_DESTINATIONS = {"concurrency": "simultaneous_limit"}
 UNSET_FLAGS = {"no_max_requests": "max_requests", "no_max_duration": "max_duration_seconds",
@@ -568,9 +595,16 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
 
 
 
+def _images_omitted(pack) -> bool:
+    try:
+        return RequestPack.model_validate(pack).images_omitted
+    except ValidationError:
+        return False
+
+
 def embed_request_pack_file(values: dict, path: str) -> None:
     """Embed a local request-pack file into config values, as `run --request-pack` does."""
-    if values.get("request_pack") is not None:
+    if values.get("request_pack") is not None and not _images_omitted(values["request_pack"]):
         raise ValueError("Do not combine an inline request_pack with --request-pack")
     if values.get("custom_fixtures"):
         raise ValueError("request_pack cannot be combined with custom_fixtures")
@@ -582,7 +616,7 @@ def embed_request_pack_file(values: dict, path: str) -> None:
     values["request_source"] = "request_pack"
 
 def configuration(args: argparse.Namespace, *, saved: dict | None = None,
-                  opened: dict[str, Path] | None = None) -> RunConfig:
+                  opened: dict[str, Path] | None = None, config_type: type[RunConfig] = RunConfig) -> RunConfig:
     """The RunConfig for parsed run arguments.
 
     `saved` is the configuration of the `--from` run when the caller already read it. `opened` receives every
@@ -648,7 +682,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
     if isinstance(targets, list) and targets and isinstance(targets[0], dict):
         _apply_first_target_flags(args, targets[0])
     args._configuration_input = values
-    return RunConfig.model_validate(values)
+    return config_type.model_validate(values)
 
 
 def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:
@@ -658,6 +692,13 @@ def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:
     for key in ("metrics_url", "metrics_api_key_env", "metrics_profile", "host_metrics_url"):
         if getattr(args, key) is not None:
             target[key] = getattr(args, key)
+    declared = {key: value for key, value in (("expected_placement", args.expected_placement),
+                                              ("discovery", args.runtime_discovery)) if value is not None}
+    if declared:
+        deployment = target.get("deployment", {})
+        if not isinstance(deployment, dict):
+            raise ValueError("deployment must be an object")
+        target["deployment"] = {**deployment, **declared}
     if args.max_starting_gpu_memory_mib is None and args.gpu_devices is None:
         return
     guard = target.get("starting_gpu_memory")

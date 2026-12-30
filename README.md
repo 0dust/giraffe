@@ -30,7 +30,7 @@ Use it to answer questions like:
 - Which tested traffic rates meet our correctness and response-time limits?
 - After a server upgrade, which checks or measurements got worse?
 
-Start with built-in checks, or supply your own questions and expected answers.
+Start with built-in checks, or [supply your own questions and expected answers](#3-test-your-own-prompts).
 You choose the checks, traffic and acceptance limits. A passing run applies to
 those tests and settings; it does not establish general model quality or certify
 production capacity.
@@ -91,6 +91,55 @@ is not enough evidence to decide; **blocked** means the run or check could not
 proceed. See the [results guide](https://github.com/0dust/giraffe/blob/main/docs/running.md#results-and-stopping)
 for exit codes and partial runs.
 
+### 3. Test your own prompts
+
+Put your prompts and the answers you expect in a JSON file, called a request pack.
+Save this example as `prompts.json`:
+
+```json
+{
+  "version": 1,
+  "cases": [
+    {
+      "fixture_id": "multiplication",
+      "messages": [
+        {"role": "user", "content": "What is 3 times 12? Reply with the number only."}
+      ],
+      "scorer": "exact",
+      "expected": "36"
+    },
+    {
+      "fixture_id": "landmark-city",
+      "messages": [
+        {"role": "user", "content": "Where is the Eiffel Tower? Answer in one sentence."}
+      ],
+      "scorer": "contains",
+      "expected": "Paris"
+    }
+  ]
+}
+```
+
+Then run it, adding `--model MODEL_ID` if you needed it in step 2:
+
+```sh
+giraffe run --url http://127.0.0.1:11434/v1 --request-pack prompts.json --checks correctness --default-concurrency 1
+```
+
+Give each prompt its own `fixture_id`. `scorer` sets how the reply is checked:
+`exact` passes when the whole reply is the expected text; `contains` passes when the
+expected text appears anywhere in the reply as whole words. Both are case-sensitive.
+
+This command asks every prompt in two rounds, so the example scores four answers.
+One wrong answer fails the run, and `report.html` shows the expected and received text.
+
+`--default-concurrency 1` sends one prompt at a time. Without it, the second round
+sends prompts together and, unlike the built-in questions, the result is inconclusive
+if your server answers them one by one.
+
+See [your own questions](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#your-own-questions)
+for other scorers, settings and a fuller example.
+
 ### Prefer the browser UI?
 
 Run this in your terminal:
@@ -100,6 +149,11 @@ giraffe ui
 ```
 
 Open the access link printed in the terminal (it contains a per-launch token), enter your endpoint and model, choose checks, then **Launch**. Keep the terminal open; **Ctrl+C** stops the UI. Use `--port` to choose a different port.
+
+To use your own prompts, open the settings for **Answer correctness**, select
+**My questions**, then **Manage questions** and **Import CSV / JSON**. Choose
+`prompts.json` and confirm **Replace current questions**. If your server answers one
+prompt at a time, also set **Simultaneous limit** to 1 under **Edit limits**.
 
 ## Inference engines
 
@@ -269,7 +323,7 @@ The four defaults are `access, serving, correctness, first_output`; select addit
 | Scale-down continuity · `scale_down` | Active responses, backend draining and survivor capacity during one external replica removal |
 | GPU metrics · `gpu` | Available GPU telemetry |
 | Prompt cache evidence · `prefix` | Reported cache reuse against independent controls |
-| Prompt processing speed · `prefill` | Median prompt processing rate by prompt length (llama.cpp or Ollama timing) |
+| Prompt processing speed · `prefill` | Prompt processing rate by prompt length (llama.cpp or Ollama timing, or vLLM server-wide metrics) |
 | Concurrent conversations · `sessions` | Recall and timing across concurrent conversations |
 | Multi-user · `multi_user` | Persistent users sharing request slots, with individual delivery and timing outcomes |
 | Gateway quotas & priorities · `gateway_policy` | [Opt-in LiteLLM policy observations](https://github.com/0dust/giraffe/blob/main/docs/gateway-policy.md) with separate identities, bounded traffic and continued peer service |
@@ -283,12 +337,17 @@ The catalog includes verdict checks and three server observations: **GPU metrics
 and an exceeded configured GPU temperature limit can fail the run. The prompt
 processing diagnostic measures rates from llama.cpp responses with a well-formed
 build fingerprint, or streamed Ollama responses, when timing and token counts are
-usable. Baseline comparisons describe changes in matched cold rates on the same
-llama.cpp build or reported Ollama version.
+usable. On vLLM it reports a server-wide rate from `/metrics`. Baseline comparisons
+describe changes in matched cold rates on the same llama.cpp build or reported
+Ollama version. They leave server-wide rates out.
 See [Prompt processing speed](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#prompt-processing-speed).
 
 For post-training comparisons on vLLM, use [`giraffe score-reply`](https://github.com/0dust/giraffe/blob/main/docs/workloads.md#fixed-reply-token-scores)
 to measure how the same supplied reply scores across replays and model versions.
+
+To compare two models while the server or laptop drifts, use
+[`giraffe compare-models`](https://github.com/0dust/giraffe/blob/main/docs/experiments.md#alternate-two-models-in-one-run).
+It alternates them over the same questions and reports a median time ratio and win count for each.
 
 Gateway access is an optional LiteLLM check with explicit expected allow and deny
 cases. Configure it in the UI or run the [example](https://github.com/0dust/giraffe/blob/main/examples/gateway-access.yaml)

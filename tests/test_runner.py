@@ -932,12 +932,11 @@ def test_resolved_default_tool_fixture_changes_only_selected_identity(monkeypatc
 
 def test_resolved_tool_modes_are_part_of_workload_identity(monkeypatch):
     async def scenario():
-        from giraffe import tool_checks, workloads
+        from giraffe import tool_checks
 
         settings = config(checks=["tools"])
         baseline = await runner.run_suite(settings)
         monkeypatch.setattr(tool_checks, "resolved_tool_modes", lambda config: ["complete"])
-        monkeypatch.setattr(workloads, "resolved_tool_modes", tool_checks.resolved_tool_modes)
         current = await runner.run_suite(settings)
         assert (baseline.manifest["fixture_pack"]["workload_fixture_sha256"]
                 != current.manifest["fixture_pack"]["workload_fixture_sha256"])
@@ -3611,7 +3610,7 @@ def test_judging_waits_for_every_target_telemetry_and_monitor(client, monkeypatc
 
         snapshots = []
 
-        async def evaluate(config, records, specs, *, stop_event=None, progress=None):
+        async def evaluate(config, records, specs, *, stop_event=None, progress=None, **kwargs):
             assert set(client.closed) == closed_telemetry == {"one", "two"}
             assert monitor_done.is_set() and client.active == 0
             snapshots.extend((r.id, r.dispatch_ms, r.completed_ms, r.elapsed_ms) for r in records)
@@ -3719,7 +3718,7 @@ def test_cancelling_evaluation_preserves_partial_report(monkeypatch, external_ca
 
         started, stopped = asyncio.Event(), asyncio.Event()
 
-        async def evaluate(config, records, specs, *, stop_event=None, progress=None):
+        async def evaluate(config, records, specs, *, stop_event=None, progress=None, **kwargs):
             records[0].score = True
             started.set()
             await stop_event.wait()
@@ -4581,7 +4580,7 @@ def test_dropped_offer_progress_survives_traffic_into_judging(client, monkeypatc
         schedule = [{"offset_seconds": offset, "shape": "short_short", "origin": "constant", "burst_index": None} for offset in [0, .001, .002]]
         monkeypatch.setattr(load_test, "planned_arrivals", lambda *_: (schedule, False))
 
-        async def evaluate(config, records, specs, *, stop_event=None, progress=None):
+        async def evaluate(config, records, specs, *, stop_event=None, progress=None, **kwargs):
             progress({"event": "judging_started", "judge_calls_total": len(records)})
             for record in records:
                 record.score = True

@@ -21,6 +21,7 @@ from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationErr
 
 
 from . import __version__, states
+from .message_content import accepted_content, image_count, images_omitted, without_images
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -57,6 +58,15 @@ CHECK_NAMES = {
     "tools": "Tool-call correctness",
 }
 CATALOGUE_NAMES = INTERNAL_CHECK_NAMES = CHECK_NAMES
+PLACEMENT_TITLE = "Expected placement"
+
+
+def planned_results(checks, expected_placement) -> dict[str, str]:
+    """ID and title of every result a target owes: its checks, then the placement it declares."""
+    names = {check: CHECK_NAMES.get(check, check) for check in checks}
+    return names | {states.CHECK_ID_PLACEMENT: PLACEMENT_TITLE} if expected_placement else names
+
+
 # These checks compare their own declared workload and evidence.
 SHARED_BASELINE_EXCLUDED_WORKLOADS = frozenset({"gateway_access", "gateway_attribution", "gateway_policy"})
 CORE_CHECKS = ("access", "serving", "first_output", "generation", "load", "context",
@@ -132,11 +142,30 @@ class Deployment(Model):
     metadata_file: str | None = None
     launch_command: str | list[str] | None = None
     discovery: Literal["none", "ollama", "vllm", "sglang", "llamacpp", "tensorrt-llm", "lmdeploy", "tgi"] = "none"
+    expected_placement: Literal["gpu", "partial", "cpu"] | None = Field(default=None, description=(
+        "Where the runtime must report the tested model: gpu needs the entire model on GPU; partial needs any amount "
+        "on GPU, and full GPU also passes; cpu needs CPU only. Verifiable only with Ollama and with llama.cpp's "
+        "router started with --models-memory-margin. llama.cpp normally keeps some weights on the host, so use "
+        "partial there."))
     collector_url: str | None = None
     intended_change: str | Annotated[
         list[Annotated[str, Field(min_length=1, max_length=MAX_SANITIZE_STRING_CHARS)]],
         Field(min_length=1, max_length=MAX_SANITIZE_ITEMS),
     ] | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_optional_settings(self, handler):
+        result = handler(self)
+        if self.expected_placement is None:
+            result.pop("expected_placement", None)
+        return result
+
+    @model_validator(mode="after")
+    def placement_needs_a_source(self) -> Deployment:
+        if self.expected_placement is not None and self.discovery == "none":
+            raise ValueError("Expected model placement needs a model server that reports it: choose Ollama or llama.cpp "
+                             "(deployment.discovery, --runtime-discovery ollama or llamacpp).")
+        return self
 
 
 class Prefix(Model):
@@ -1106,7 +1135,7 @@ CHECK_OPTION_FIELDS = {
     "prefill": {"request_timeout_seconds"},
     "sessions": {"context_limit", "request_timeout_seconds"},
     "consistency": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
-    "tools": {"context_limit", "max_output_tokens", "request_timeout_seconds"},
+    "tools": {"samples", "context_limit", "max_output_tokens", "request_timeout_seconds"},
     "gpu": {"metrics_max_age_seconds"},
 }
 _TRAFFIC_LIMITS = {"first_output_ms", "latency_ms", "stream_gap_ms",
@@ -1224,17 +1253,6 @@ def validated_json_schema(schema: dict[str, Any], expected: Any = None, *,
 _RESPONSE_ONLY_FIELDS = ("refusal", "audio", "function_call", "annotations", "reasoning", "reasoning_content")
 
 
-def _single_text_part(parts: list[Any]) -> str:
-    """The text of a one-part message. Anything else could change the prompt, so it is refused."""
-    if any(not isinstance(part, dict) or part.get("type") != "text" for part in parts) or not parts:
-        raise ValueError("message content parts must be text")
-    if len(parts) > 1:
-        raise ValueError("servers join content parts differently; combine them into one text")
-    if set(parts[0]) != {"type", "text"} or not isinstance(parts[0]["text"], str):
-        raise ValueError('a text content part must be exactly {"type": "text", "text": "..."}')
-    return parts[0]["text"]
-
-
 def _without_call_index(call: Any) -> Any:
     # Streamed calls carry their position. Requests do not send it.
     if isinstance(call, dict) and type(call.get("index")) is int:
@@ -1254,7 +1272,7 @@ class RequestPackMessage(Model):
     # Captured messages load as they are. Fields that carry no meaning are dropped. Anything
     # that can change the prompt is kept and sent.
     role: Literal["system", "developer", "user", "assistant", "tool"]
-    content: str | None = None
+    content: str | list[dict[str, Any]] | None = None
     name: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
@@ -1276,7 +1294,7 @@ class RequestPackMessage(Model):
         if isinstance(data.get("tool_calls"), list):
             data["tool_calls"] = [_without_call_index(call) for call in data["tool_calls"]]
         if isinstance(data.get("content"), list):
-            data["content"] = _single_text_part(data["content"])
+            data["content"] = accepted_content(data["content"])
         return data
 
     @model_serializer(mode="wrap")
@@ -1290,6 +1308,10 @@ class RequestPackMessage(Model):
     def nonempty_text(self):
         if self.name is not None and (not self.name.strip() or not self.name.isprintable()):
             raise ValueError("message name must be printable text")
+        if image_count(self.content):
+            if self.role != "user":
+                raise ValueError("only user messages can include images")
+            return self
         # Tool calls and tool results are checked per stack, where the index is known.
         if self.role != "tool" and self.tool_calls is None and self.tool_call_id is None and (
                 not isinstance(self.content, str) or not self.content.strip()):
@@ -1760,6 +1782,14 @@ class RequestPack(Model):
     version: Literal[1]
     cases: list[RequestPackCase] = Field(min_length=1, max_length=MAX_REQUEST_PACK_CASES)
 
+    @property
+    def has_images(self) -> bool:
+        return any(image_count(message.content) for case in self.cases for message in case.messages)
+
+    @property
+    def images_omitted(self) -> bool:
+        return any(images_omitted(message.content) for case in self.cases for message in case.messages)
+
     @model_validator(mode="after")
     def validate_pack(self):
         ids = [case.fixture_id for case in self.cases]
@@ -1770,7 +1800,8 @@ class RequestPack(Model):
                                  ensure_ascii=False, allow_nan=False).encode("utf-8")
         except (ValueError, TypeError, UnicodeError) as error:
             raise ValueError("request pack must contain finite JSON values") from error
-        if len(encoded) > MAX_REQUEST_PACK_BYTES:
+        # The omitted form of a small image is longer than its data, and a pack that holds it is never sent.
+        if len(encoded) > MAX_REQUEST_PACK_BYTES and not self.images_omitted:
             raise ValueError("request pack exceeds 1 MiB")
         return self
 
@@ -2269,11 +2300,20 @@ class RunConfig(Model):
         from giraffe.deployment import sanitize
         if self.request_source != "request_pack":
             self.request_options = sanitize(self.request_options)
+        self.validate_pack_images()
         return self
 
     def validate_request_pack_presence(self) -> None:
         if self.request_pack is None:
             raise ValueError("request_pack is required for the selected request source")
+
+    def validate_pack_images(self) -> None:
+        if (self.request_source == "request_pack" and self.request_pack
+                and {"load", "correctness"}.intersection(self.checks) and self.request_pack.images_omitted):
+            raise PydanticCustomError("request_pack_images_omitted",
+                "These questions come from a saved run, which does not keep image data. "
+                "Load the original request pack (--request-pack FILE) before running them.",
+                {"fields": ["request_pack"]})
 
     def validate_active_judges(self) -> None:
         if (self.request_source == "request_pack" and self.request_pack
@@ -2489,7 +2529,14 @@ class DraftTarget(Target):
     model: str
 
 
-class ConfigDraft(RunConfig):
+class SavedConfig(RunConfig):
+    """A configuration read back from a saved run, which does not keep image data. Never executed."""
+
+    def validate_pack_images(self) -> None:
+        pass
+
+
+class ConfigDraft(SavedConfig):
     """Editable configuration; validate as RunConfig before any execution."""
 
     targets: list[DraftTarget] = Field(min_length=1)
@@ -2506,6 +2553,7 @@ class ConfigDraft(RunConfig):
 
 
 class RequestSpec(Model):
+    model_config = ConfigDict(hide_input_in_errors=True)
     _gateway_access_credential_digest: bytes | None = PrivateAttr(default=None)
     identity: str | None = Field(default=None, pattern=r"^[A-Za-z][A-Za-z0-9_-]{0,63}$",
         description="Explicit gateway probe identity. Probes retain numeric response evidence, not response text.")
@@ -2533,6 +2581,7 @@ class RequestSpec(Model):
     timeout_check: str | None = Field(default=None, exclude=True)
     timeout_setting: str | None = Field(default=None, exclude=True)
     _fixture_request_timeout_seconds: float | None = PrivateAttr(default=None)
+    _messages_without_images: list[dict[str, Any]] | None = PrivateAttr(default=None)
     load_point: dict[str, Any] | None = None
     requested_input_tokens: int | None = None
     requested_output_tokens: int | None = None
@@ -2542,6 +2591,14 @@ class RequestSpec(Model):
     @property
     def answer_checked(self) -> bool:
         return self.scorer != "none" or self.must_not_contain is not None
+
+    def prepare_images(self) -> None:
+        """Read and hash the images once. Copies of this request, one for each time it is sent, share the result."""
+        self._messages_without_images = without_images(self.messages)
+
+    @property
+    def messages_without_images(self) -> list[dict[str, Any]]:
+        return self._messages_without_images or without_images(self.messages)
 
     @model_serializer(mode="wrap")
     def serialize_optional_identity(self, handler):
@@ -2662,6 +2719,7 @@ class GatewayResponseEvidence(PersistedModel):
 
 ResponseWarning = Literal["repeated_tail", "excessive_whitespace"]
 ChoiceDiagnostic = Literal["wrong_option", "missing_selection", "conflicting_selection"]
+ReasoningOffResult = Literal["mismatch", "not_observed", "unverified_setting", "unverified_reply", "unverified_usage"]
 RecallDiagnostic = Literal["different_casing", "extra_text", "wrong_value", "wrong_answer"]
 
 
@@ -2741,6 +2799,15 @@ class PrefillBuildEvidence(Model):
         return hashlib.sha256(binding.encode("ascii")).hexdigest()
 
 
+class ReasoningOff(PersistedModel):
+    """What a request for no reasoning asked for and what the reply showed."""
+
+    setting: str
+    result: ReasoningOffResult
+    # Where the reply carried reasoning text. It outlives the text, which retention may clear.
+    evidence: list[Literal["field", "inline"]]
+
+
 class RequestRecord(PersistedModel):
     identity: str | None = None
     gateway_evidence: GatewayResponseEvidence | None = None
@@ -2799,12 +2866,14 @@ class RequestRecord(PersistedModel):
             result.pop("response_warnings", None)
         if not self.tool_call_reply:
             result.pop("tool_call_reply", None)
+        if not self.tool_calls_stripped:
+            result.pop("tool_calls_stripped", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
                      "identity", "gateway_evidence",
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message"):
+                     "error_code", "exception_class", "server_message", "reasoning_off"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -2814,9 +2883,15 @@ class RequestRecord(PersistedModel):
     _budget_request_slot: int | None = PrivateAttr(default=None)
     _timeout_fixture: dict | None = PrivateAttr(default=None)
     _timing_started_monotonic: float | None = PrivateAttr(default=None)
+    # In-memory only: every model name in the reply. A gateway can name the served model in one stream event and the
+    # requested model in another, and observed_model keeps only the last.
+    _observed_models: set[str] = PrivateAttr(default_factory=set)
     # In-memory only: OpenAI-compatible build marker (Ollama sends "fp_ollama"),
     # used to name the engine in load-test advice; never persisted.
     _system_fingerprint: str | None = PrivateAttr(default=None)
+    # In-memory only, unredacted, and only with a declared placement: the reply's server ID headers, and every
+    # model name it carried under "model" (``observed_model`` keeps the last).
+    _named: dict[str, set[str]] = PrivateAttr(default_factory=dict)
     _prefill_build_invalid: bool = PrivateAttr(default=False)
     _prefill_candidate: PrefillEvidence | PrefillPromptCounts | None = PrivateAttr(default=None)
     _gateway_key_hash: str | None = PrivateAttr(default=None)
@@ -2905,12 +2980,16 @@ class RequestRecord(PersistedModel):
     output: str = ""
     reasoning: str = ""
     reasoning_stripped: bool = False
+    # Present only when the request asked for no reasoning. Never affects the score or validity.
+    reasoning_off: ReasoningOff | None = None
     chunks: int = 0
     stream_terminated: bool = False
     finish_reason: str | None = None
     # A saved question answered with complete tool calls, with or without text beside them.
     # The client decides this once. It stays when response bodies are not kept.
     tool_call_reply: bool = False
+    # The reply called a tool, and ``tool_calls`` no longer holds the calls because response bodies are not kept.
+    tool_calls_stripped: bool = False
     response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
@@ -3074,9 +3153,9 @@ class RequestRecord(PersistedModel):
         return self.stream and self.answer_reads >= 2 and self.max_stream_gap_ms is not None
 
     @property
-    def has_tool_call_output(self) -> bool:
+    def returned_tool_calls(self) -> bool:
         """Structural events survive removal of tool names and arguments."""
-        return (self.tool_call_reply or bool(self.tool_calls)
+        return (self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
                 or any(event.get("kind") == "tool_call" for event in self.response_events)
                 or any(event.get("kind") == "tool_arguments" for event in self.output_events))
 
@@ -3087,7 +3166,7 @@ class RequestRecord(PersistedModel):
             return "not_complete", "A valid completed reply is required."
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
-        if self.has_tool_call_output:
+        if self.returned_tool_calls:
             return "tool_call", "Tool-call replies do not establish answer-token pace."
         if self.output_tokens is None:
             if self.completion_tokens is None:

@@ -37,6 +37,18 @@ def test_local_preparation_failure_remains_failed_in_live_request_classes():
     assert request_status(row) == "failed"
 
 
+def test_saved_condition_shortfall_uses_sends_and_the_full_plan():
+    from giraffe.run_wire import merged_condition_rows
+
+    records = [record(1, sent=True),
+               record(2, status="failed", valid=False, score=None, sent=False, not_dispatched=True)]
+    report = saved_report(records, lifecycle(planned=2, started=1, completed=2, sent=1, not_sent=1))
+    saved, = aggregate_conditions(report)
+    assert (saved["started"], saved["not_started"], saved["not_sent"]) == (2, 0, 1)
+    merged, = merged_condition_rows([lifecycle(planned=3)], [saved])
+    assert (merged["planned"], merged["sent"], merged["not_sent"], merged["not_started"]) == (3, 1, 2, 1)
+
+
 @pytest.mark.parametrize("concurrency", [32, 1000])
 def test_one_aggregate_per_condition_not_per_request(concurrency):
     report = saved_report([record(i, scenario=f"correctness_c{concurrency}",

@@ -89,11 +89,17 @@ def test_scored_recipe_compares_saved_aa_ab_and_ba_reports(save_recipe_report, c
             assert counts["scheduled"] == counts["sent"] == counts["completed"] == 60
             assert counts["valid"] == counts["scored"] == counts["correct"] == 60
             assert observation["goodput"]["value"] == pytest.approx(2)
+            assert observation["generation"]["count"] == 60
+            assert observation["coverage"]["generation_timing_qualified"] is True
+        assert any("Matching workloads" in warning for warning in pair["warnings"])
         assert pair["deltas"]["correct_work_per_second"] == pytest.approx(0)
     assert pairs[0]["deltas"]["completion_p50_ms"] == pytest.approx(0)
+    assert pairs[0]["deltas"]["generation_p50_tokens_per_second"] == pytest.approx(0)
     assert pairs[0]["deployment_differences"]["launch_comparison"]["settings"] == []
     for pair in pairs[1:]:
-        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-15)
+        # The median reply has 10 chunks. Delays of 5 and 20 ms give 200 and 50 tokens/s.
+        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-150)
+        assert pair["deltas"]["generation_p50_tokens_per_second"] == pytest.approx(-150)
         settings = pair["deployment_differences"]["launch_comparison"]["settings"]
         assert [(item["flag"], item["change"], item["intended"]) for item in settings] == [
             ("--speculative-config", "added", True)]
@@ -173,7 +179,7 @@ def test_scored_recipe_checks_endpoint_preparation(save_recipe_report, capsys, m
     pair, = json.loads(capsys.readouterr().out)["pairs"]
     if reason is None:
         assert pair["status"] == "matched", pair["reasons"]
-        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-15)
+        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-150)
     else:
         assert pair["status"] == "invalid", pair["deltas"]
         assert any(reason in issue.lower() for issue in pair["reasons"])
@@ -216,7 +222,7 @@ def test_adjacent_rate_windows_match_across_roundoff(save_recipe_report, capsys)
                      "--pair", "AB", "a", "b", "--json"]) == 0
         pair, = json.loads(capsys.readouterr().out)["pairs"]
         assert pair["status"] == "matched", (rate, pair["reasons"])
-        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-15)
+        assert pair["deltas"]["completion_p50_ms"] == pytest.approx(-150)
 
 
 @pytest.mark.parametrize("skip_preflight", [False, True])

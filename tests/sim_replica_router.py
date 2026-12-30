@@ -23,6 +23,7 @@ from tests.sim_endpoint import HOST, NETWORK, PORTS, _ClientStream, _Pipe, _stat
 
 
 COLLECTOR_SECONDS = .002
+REQUEST_ID = "request-{}"
 _REAL_TIME = time.time
 _WALL = {"anchor": 0.0}
 
@@ -211,7 +212,7 @@ class SimReplicaRouter:
             replica = self.b
             self.late_admitted = True
         attempt = f"attempt-{len(self.attempts) + 1}"
-        request_id = f"request-{attempt}"
+        request_id = REQUEST_ID.format(attempt)
         correlation = request_id if self.attribution else f"unmapped-{attempt}"
         self.attempts.append(dict(request_id=request_id, attempt_id=attempt, replica_id=replica, long=long))
         self.active[attempt] = replica
