@@ -2930,9 +2930,12 @@ def result(run, target):
         run, target, points, status, settings, point_reason_params=point_reason_params,
     )
     summary = finding
-    for point in points:
-        if point.get("window_extension_note"):
-            summary += " " + point["window_extension_note"]
+    notes = [point["window_extension_note"] for point in points if point.get("window_extension_note")]
+    if detail is not None:
+        # The visible verdict is the finding and its next step, so window notes go behind them.
+        detail = "\n".join([detail, *notes])
+    else:
+        summary = " ".join([finding, *notes])
     deciding = [p for p in points if p["status"] == status]
     observation["reason_code"] = Counter(p.get("reason_code") for p in deciding).most_common(1)[0][0] if deciding else None
     return CheckResult(

@@ -146,6 +146,35 @@ assert(head.includes('Admitted requests exceeded')&&head.includes('HTTP 429')&&h
 """, dom=True)
 
 
+@pytest.mark.usefixtures("local_tokenizer")
+@pytest.mark.realtime(reason="renders the run page in a Node subprocess")
+@pytest.mark.parametrize("minimum", [5, 3], ids=["extended", "not_extended"])
+def test_a_failed_load_card_leads_with_its_step_before_a_window_note(minimum, monkeypatch, tmp_path):
+    from giraffe.load_test import execute, result
+    from tests import test_load_test_phase_a as phase_a
+    from tests.virtual_clock import run_virtual
+
+    monkeypatch.setattr(phase_a, "time", phase_a.seam_time())
+    settings = phase_a.config()
+    settings.load_test.pass_criteria.min_valid_responses = minimum
+    settings.load_test.pass_criteria.max_completion_ms = 200
+
+    async def scenario():
+        run = runner._Run(settings, None, None)
+        await execute(run, settings.targets[0], phase_a.Client((.3,)))
+        return result(run, settings.targets[0])
+
+    load, note = run_virtual(monkeypatch, scenario()), "Sending continued 0.2 s past the 1 s window so 5 requests could start."
+    step = "Reduce the offered load or adjust load_test.pass_criteria to the required service target."
+    assert load.status == "fail" and load.advice == step
+    verdict = f"1 of 1 load conditions fail: response timing limit exceeded. {step}"
+    assert shown(load) == verdict and load.detail.endswith(note) == (minimum == 5)
+    write_report(report([load], overall="fail"), tmp_path)
+    write_report_html(tmp_path)
+    assert rendered_text(tmp_path, checks=False, selector=".finding-check-reason") == verdict
+    assert (note in rendered_text(tmp_path, checks=False, selector=".finding-check details")) == (minimum == 5)
+
+
 @pytest.mark.parametrize("samples,status", [(2, "inconclusive"), (5, "pass")])
 def test_baseline_with_too_few_samples_keeps_its_step(samples, status, tmp_path):
     compared = compare_baseline(make_report(count=samples), make_report("baseline", count=samples))
