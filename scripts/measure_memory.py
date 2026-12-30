@@ -46,6 +46,7 @@ def _old_omit_response(record: RequestRecord) -> None:
         record.score_message = _without_answer_excerpts(record.score_message)
     record.output = ""
     record.reasoning = ""
+    record.tool_calls_stripped = record.tool_calls_stripped or bool(record.tool_calls)
     record.tool_calls = []
     if record.logprob_evidence:
         record.logprob_evidence.tokens = []

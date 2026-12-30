@@ -21,7 +21,7 @@ import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RunConfig, RunReport
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RequestPack, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -408,7 +408,21 @@ Run "giraffe describe" for every state, stop reason and exit code as JSON.""")
     experiment.add_argument("--pair", required=True, action="append", nargs=3, type=pair_value,
                             metavar=("ORDER", "A_REPORT", "B_REPORT"),
                             help="Repeat for each pair. ORDER is AB or BA, with report paths always given as A then B")
-    for command in (idle, score, recheck, experiment):
+    models = commands.add_parser(
+        "compare-models", help="Alternate two models over the same questions and pair their answer times",
+        description="Send the Answer correctness questions to a configuration's two targets in alternating order, "
+                    "one request at a time, and report the median time ratio and win count for each question. "
+                    "The first target is A and the second is B.",
+    )
+    models.add_argument("--config", required=True, type=Path,
+                        help="YAML/JSON run configuration with exactly two targets (- reads stdin)")
+    models.add_argument("--request-pack", dest="request_pack_file", metavar="PATH",
+                        help="Compare the questions in a local request-pack JSON, as run --request-pack would")
+    models.add_argument("--rounds", type=int, default=8, metavar="N",
+                        help="Pairs to run for each question, 1 to 100 (default: 8; fewer than 6 is inconclusive)")
+    models.add_argument("--preview", action="store_true",
+                        help="Show the request plan without resolving credentials or sending traffic")
+    for command in (idle, score, recheck, experiment, models):
         command.add_argument("--output-format", choices=["text", "json"], default="text",
                              help="Result format on stdout")
         command.add_argument("--json", action="store_const", const="json", dest="output_format",
@@ -584,9 +598,16 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
 
 
 
+def _images_omitted(pack) -> bool:
+    try:
+        return RequestPack.model_validate(pack).images_omitted
+    except ValidationError:
+        return False
+
+
 def embed_request_pack_file(values: dict, path: str) -> None:
     """Embed a local request-pack file into config values, as `run --request-pack` does."""
-    if values.get("request_pack") is not None:
+    if values.get("request_pack") is not None and not _images_omitted(values["request_pack"]):
         raise ValueError("Do not combine an inline request_pack with --request-pack")
     if values.get("custom_fixtures"):
         raise ValueError("request_pack cannot be combined with custom_fixtures")
@@ -598,7 +619,7 @@ def embed_request_pack_file(values: dict, path: str) -> None:
     values["request_source"] = "request_pack"
 
 def configuration(args: argparse.Namespace, *, saved: dict | None = None,
-                  opened: dict[str, Path] | None = None) -> RunConfig:
+                  opened: dict[str, Path] | None = None, config_type: type[RunConfig] = RunConfig) -> RunConfig:
     """The RunConfig for parsed run arguments.
 
     `saved` is the configuration of the `--from` run when the caller already read it. `opened` receives every
@@ -664,7 +685,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
     if isinstance(targets, list) and targets and isinstance(targets[0], dict):
         _apply_first_target_flags(args, targets[0])
     args._configuration_input = values
-    return RunConfig.model_validate(values)
+    return config_type.model_validate(values)
 
 
 def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:

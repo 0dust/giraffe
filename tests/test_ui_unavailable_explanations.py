@@ -2,6 +2,8 @@
 
 import json
 
+import pytest
+
 from giraffe.performance import build_performance
 from tests.test_performance import record, report
 from tests.test_ui_performance import render_assertions
@@ -113,4 +115,20 @@ const other=$('[data-live-key="kpi-output_throughput"]');
 assert(other.textContent.includes('Distinct endpoint evidence.'));
 assert(other.textContent.includes('Check distinct endpoint support.'));
 assert.equal(JSON.stringify(summary),before);
+''')
+
+
+@pytest.mark.realtime(reason="renders the Measurement menu in a Node subprocess")
+def test_named_window_is_an_option_the_menu_shows():
+    # The scenario's own label is "Structured JSON"; the menu shows the check's name.
+    reply = record('json', start=2000, end=2500, score=True).model_copy(
+        update={'scenario': 'json_c1', 'check_ids': ['json']})
+    value = build_performance(report([record('first'), reply], config={'targets': [{'name': 't'}], 'checks': ['generation', 'json']}),
+                              window='full:generation')
+    action = value['targets'][0]['summaries']['full:generation']['metrics']['structured_correctness']['action']
+    assert action.startswith('Choose "JSON correctness ')
+    render_assertions(value, r'''
+$('#main').innerHTML=`<select>${performanceWindowOptions(selected,selected.windows[0])}</select>`;
+const options=[...$('#main').querySelectorAll('option')].map(option=>`Choose "${option.textContent}" in the Measurement menu.`);
+assert(options.includes(summary.metrics.structured_correctness.action),options.join('|'));
 ''')

@@ -401,7 +401,8 @@ function renderInputMessage(message) {
   const calls=Array.isArray(message?.tool_calls)?message.tool_calls:[];
   const type=message?.role==='assistant'&&calls.length?'assistant_tool_call':message?.role;
   const heading=`${escape(INPUT_MESSAGE_LABELS[type] || message?.role)}${message?.role==='tool'?` · answers ${message.tool_call_id?`<code>${escape(message.tool_call_id)}</code>`:'no call'}`:''}`;
-  const text=typeof message?.content==='string'||!calls.length?`<div class="body-output"><pre>${escape(message?.content)}</pre></div>`:'';
+  const content=Array.isArray(message?.content)?message.content.map(part=>part.type==='text'?part.text:`[Image · ${part.image_url.url}]`).join('\n'):message?.content;
+  const text=typeof content==='string'||!calls.length?`<div class="body-output"><pre>${escape(content)}</pre></div>`:'';
   return `<h4 class="input-message">${heading}</h4>${text}${calls.length?`<div class="body-output"><pre>${escape(toolCallsText(calls))}</pre></div>`:''}`;
 }
 export function renderActualToolCalls(record) {
@@ -1062,8 +1063,8 @@ function requestIdentityContent(record,records) {
   return `${identity}${escape(requestIdentity(record,records))} · <span class="mono">${escape(record.id || (inProgress(requestStatus(record))?'Request ID pending':'Request ID not recorded'))}</span> · ${escape(statusLabels[requestStatus(record)] || record.status)} · ${requestTiming(record)}`;
 }
 function renderRequestContext(record,records) {
-  const condition=conditionInfo(record),p=condition.parameters,value=v=>Array.isArray(v)?v.map(n=>number(n)).join('–'):v==null?'Not recorded':number(v),chars=record.input_chars>0?record.input_chars:(p.input_chars ?? record.input_chars),tokens=record.requested_input_tokens ?? record.workload?.requested_input_tokens ?? (typeof chars==='number'?Math.ceil(chars/4):p.input_tokens_approx),cap=record.requested_max_tokens || p.output_tokens;
-  return `<p class="request-identity">${requestIdentityContent(record,records)}</p>${renderProbeReason(record)}<section class="request-sent"><h3>What was sent</h3><dl class="metrics-grid">${metric('Prompt size',`${value(chars)} characters · ~${value(tokens)} tokens`,'Approximate tokens; not server-reported usage')}${metric('Output cap',`${value(cap)} tokens`)}${metric('Concurrency',p.concurrency==null?'Not recorded':`${value(p.concurrency)} at once`)}${metric('Same prompt',(condition.summary?.planned===1||(condition.summary?.planned==null&&condition.summary?.started===1))?'Single request':p.same_prompt===true?'Yes · repeated across this test':p.same_prompt===false?(p.repetitions_per_prompt?`Different prompts · each repeated ${value(p.repetitions_per_prompt)} times`:'No · inputs vary across this test'):'Not recorded in this legacy report')}</dl>${record.evaluation?.messages?.some(message=>typeof message.content==='string'&&message.content.trim())?'<p><button type="button" class="text-button" data-action="request-input">View input messages</button></p>':''}</section><p class="hint request-internal"><small>Internal ID: <span class="mono">${escape(record.scenario || '')}${record.fixture_id?` · ${escape(record.fixture_id)}`:''}</span></small></p>`;
+  const condition=conditionInfo(record),p=condition.parameters,value=v=>Array.isArray(v)?v.map(n=>number(n)).join('–'):v==null?'Not recorded':number(v),chars=record.input_chars>0?record.input_chars:(p.input_chars ?? record.input_chars),tokens=record.requested_input_tokens ?? record.workload?.requested_input_tokens ?? (typeof chars==='number'?Math.ceil(chars/4):p.input_tokens_approx),cap=record.requested_max_tokens || p.output_tokens,images=(record.evaluation?.messages || []).flatMap(message=>Array.isArray(message.content)?message.content:[]).filter(part=>part.type==='image_url').length;
+  return `<p class="request-identity">${requestIdentityContent(record,records)}</p>${renderProbeReason(record)}<section class="request-sent"><h3>What was sent</h3><dl class="metrics-grid">${images?metric('Prompt size',`${number(record.input_chars)} characters · ${number(images)} ${images===1?'image':'images'}`,'Characters count text only. Image tokens are not estimated.'):metric('Prompt size',`${value(chars)} characters · ~${value(tokens)} tokens`,'Approximate tokens; not server-reported usage')}${metric('Output cap',`${value(cap)} tokens`)}${metric('Concurrency',p.concurrency==null?'Not recorded':`${value(p.concurrency)} at once`)}${metric('Same prompt',(condition.summary?.planned===1||(condition.summary?.planned==null&&condition.summary?.started===1))?'Single request':p.same_prompt===true?'Yes · repeated across this test':p.same_prompt===false?(p.repetitions_per_prompt?`Different prompts · each repeated ${value(p.repetitions_per_prompt)} times`:'No · inputs vary across this test'):'Not recorded in this legacy report')}</dl>${record.evaluation?.messages?.some(message=>Array.isArray(message.content)||typeof message.content==='string'&&message.content.trim())?'<p><button type="button" class="text-button" data-action="request-input">View input messages</button></p>':''}</section><p class="hint request-internal"><small>Internal ID: <span class="mono">${escape(record.scenario || '')}${record.fixture_id?` · ${escape(record.fixture_id)}`:''}</span></small></p>`;
 }
 function renderPhases(events) {
   const phases=[];
@@ -1304,7 +1305,8 @@ function inlineAnswerRequests(check,report) {
 }
 function responseSavingNote(record,report) {
   const text=record.output||'',calls=record.tool_calls||[],policy=reportConfig(report).retention||'failures';
-  if(text&&record.output_chars>[...text].length)return 'Response truncated';
+  // Text without its quoted image data is shorter than the response, but says so itself.
+  if(text&&!text.includes('[image data omitted ')&&record.output_chars>[...text].length)return 'Response truncated';
   if(text||calls.length)return '';
   if(['failed','timeout','timed_out'].includes(record.status)&&!(record.output_chars>0)){
     if(serverRejected(record))return errorWithServerMessage(record);

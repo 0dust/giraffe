@@ -19,6 +19,7 @@ from giraffe.models import (
     JUDGE_PROMPT_VERSION, JudgeEndpoint, JudgeVote, RequestJudgement,
     RequestRecord, RequestSpec, RunConfig, Target,
 )
+from .message_content import ImageData, without_quoted_images
 from .question_templates import template
 
 logger = logging.getLogger(__name__)
@@ -81,7 +82,7 @@ def _request(spec: RequestSpec, record: RequestRecord, config: RunConfig) -> Req
         fixture_id=spec.fixture_id, scenario="judging", check_ids=[], stream=False,
         max_tokens=config.judging.max_output_tokens,
         messages=[{"role": "system", "content": _policy()}, {"role": "user", "content": json.dumps({
-            "messages": spec.messages, "reference_answer": spec.expected,
+            "messages": spec.messages_without_images, "reference_answer": spec.expected,
             "generated_answer": final_answer(record.output)[0], "rubric": spec.rubric,
         }, ensure_ascii=False)}],
     )
@@ -98,7 +99,8 @@ def aggregate_votes(votes: list[JudgeVote]) -> tuple[RequestJudgement, bool]:
 
 async def judge_records(
     config: RunConfig, records: list[RequestRecord], specs: list[RequestSpec], *,
-    stop_event: asyncio.Event | None = None, progress: Callable[[dict], None] | None = None,
+    images: ImageData | None = None, stop_event: asyncio.Event | None = None,
+    progress: Callable[[dict], None] | None = None,
 ) -> dict:
     """Score every eligible output once per judge using a complete-panel majority.
 
@@ -193,7 +195,8 @@ async def judge_records(
                             # Endpoint-controlled content can also fail during transport
                             # finalization. Keep that failure local to this judge vote.
                             vote = _error(judges[j], states.JUDGE_VOTE_ERROR_REQUEST_FAILED)
-                    panels[i][j] = vote
+                    # A judge that also serves the target can return an image it saw there.
+                    panels[i][j] = without_quoted_images(vote, images)
                     summary["judge_calls_completed"] += 1
                     summary["judge_calls_errors"] += int(vote.status == "error")
                     emit("judging_progress")

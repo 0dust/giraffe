@@ -379,6 +379,77 @@ several answers. The report keeps the expected letter with the question
 and shows the detected letter when response retention permits it. The
 summary may still show that letter if storage limits remove the response body.
 
+### Images in saved questions
+
+A user message in a request pack or custom fixture file can hold a list of `text` and
+`image_url` parts, as in an OpenAI chat request:
+
+```json
+{
+  "fixture_id": "fruit",
+  "scorer": "contains",
+  "expected": "apple",
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Which fruit is this?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+  ]}]
+}
+```
+
+Giraffe sends the list unchanged: the same parts in the same order, with the optional
+text `detail` beside `url`. It scores the text reply as for any other question.
+
+- **Embed the image** as `data:image/<type>;base64,<data>`. Remote (`https://`) and file
+  URLs are refused, because the server would download the image during the measured
+  request and the content behind a URL can change between runs. Giraffe checks that the
+  data is valid base64. It does not open the image, so the server decides which types and
+  sizes it accepts.
+- **Size limit:** a request pack is limited to 1 MiB in total, and base64 adds a third.
+  That leaves about 750 KB for the image files of all cases together. A custom fixture
+  file (`custom_fixtures`) has no such limit.
+- **What is saved:** the type, size and SHA-256 of each image, as
+  `omitted:image/png;bytes=1234;sha256=...`. Except in the cases described here and under
+  **Scale-down limits**, the image data is not written to reports, the run journal or logs,
+  and is not shown in progress, results or by `giraffe validate` and `giraffe preview`. If the server quotes the image data in an error or an answer, or a
+  server or collector reports it as a name or an ID, Giraffe replaces it with
+  `[image data omitted 3f2a91c04b7e]` before saving it or sending it to a judge. The code is
+  the start of the SHA-256 of the replaced characters, so different names and IDs stay
+  different. Answers are scored as received. Each response is checked against every image of
+  the run, and only the matching characters are replaced. If the answer is another image,
+  a header of 20 or more characters that both share is replaced too, so a judge sees the
+  rest of that answer without it. Fragments shorter than 23 characters that do not follow
+  a data URL prefix may not be recognized. Files and commands you ask for that must run again keep the images:
+  `--save-config`, imported datasets, and in the UI the configuration export and
+  **Copy CLI** before a run.
+- **Scale-down limits:** two rare cases of the [scale-down check](#scale-down-continuity)
+  are not handled. Both need a deployment that puts the data of a submitted image in its IDs.
+  - *The removal marker contains such an ID in any field.* The marker is kept as entered, so
+    the image data appears in live progress, the run journal, a report recovered from it, and
+    the control files that stay in the run folder (`.scale-down-event.json` and
+    `.scale-down-status.json`, or `.web.json` for a run from the UI). The report of a run that
+    finishes normally does not contain it. If the marker's replica ID contains image data, it
+    also does not match the collector's cleaned ID, and all three results are inconclusive,
+    even if the removal broke answers. To avoid this, keep such IDs out of every marker field,
+    including the event ID. The replica ID is optional: the collector's evidence identifies
+    the replica.
+  - *The collector reports an ID that is longer than 256 characters after its image data is
+    replaced.* Each replacement text has 33 characters, so one or more short pieces of image
+    data can make the ID too long. The run then ends with exit code 4 and saves no JSON or HTML
+    report. To avoid this, use shorter IDs in the collector's export.
+- **Run again:** `giraffe run --from RUN_DIR` needs the original questions. For a request
+  pack, add `--request-pack FILE`. Custom fixtures are read again from their file, so keep
+  it in place and do not add the flag. Two runs count as the same workload only if their images are
+  identical.
+- **Sizes and tokens:** previews and results show the text characters and the number of
+  images. Giraffe does not estimate image tokens. Load test picks questions by input length.
+  Until the server has reported the token count of an image question in the same run, Load
+  test uses that question only when no question of known size fits the length. After that, it
+  picks the question by its reported size, like any other. The server's token counts decide
+  whether the length was met. To load-test images, use a file with only image questions.
+- **AI judges** see the text, the reference answer and the omitted form, not the image.
+  Write the reference answer or rubric so that it can be judged without the image.
+  Image data in a judge's own reply is removed before its vote is saved.
+
 ### Tool messages in saved questions
 
 A saved question can hold the tools offered to the model (case `tools`), assistant
@@ -419,8 +490,9 @@ Messages captured from an API load with these changes:
 - Anything that can change the prompt is kept and sent: a message `name`, the
   `developer` role, and empty tool-call `arguments`.
 - Content written as one text part (`[{"type": "text", "text": "..."}]`) becomes that
-  text. Several parts are refused, because servers join them differently. Combine them
-  into one text. Images and other parts are refused.
+  text. Several text parts are refused, because servers join them differently. Combine
+  them into one text. A list with [images](#images-in-saved-questions) is sent as it is.
+  Other parts, such as audio, are refused.
 
 Tool-check fixtures accept only plain system, user and assistant text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.
