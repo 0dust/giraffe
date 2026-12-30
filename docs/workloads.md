@@ -423,27 +423,29 @@ text `detail` beside `url`. It scores the text reply as for any other question.
   **Copy CLI** before a run.
 - **Scale-down limits:** two rare cases of the [scale-down check](#scale-down-continuity)
   are not handled. Both need a deployment that puts the data of a submitted image in its IDs.
-  - *The removal marker names a replica whose ID contains image data.* The marker is kept as
-    entered, so it does not match the collector's cleaned ID. All three results are
-    inconclusive, even if the removal broke answers. The image data also appears in live
-    progress, the run journal, a report recovered from it, and the control files that stay in
-    the run folder (`.scale-down-event.json` and `.scale-down-status.json`, or `.web.json` for
-    a run from the UI). The report of a run that finishes normally does not contain it. To
-    avoid this, leave the replica ID out of the marker: it is optional, and the collector's
-    evidence identifies the replica.
-  - *The collector reports an ID close to the limit of 256 characters that contains a short
-    piece of image data.* The replacement text has 33 characters, so it can make the ID too
-    long. The run then ends with exit code 4 and saves no JSON or HTML report. To avoid this,
-    use shorter IDs in the collector's export.
+  - *The removal marker contains such an ID in any field.* The marker is kept as entered, so
+    the image data appears in live progress, the run journal, a report recovered from it, and
+    the control files that stay in the run folder (`.scale-down-event.json` and
+    `.scale-down-status.json`, or `.web.json` for a run from the UI). The report of a run that
+    finishes normally does not contain it. If the marker's replica ID contains image data, it
+    also does not match the collector's cleaned ID, and all three results are inconclusive,
+    even if the removal broke answers. To avoid this, keep such IDs out of every marker field,
+    including the event ID. The replica ID is optional: the collector's evidence identifies
+    the replica.
+  - *The collector reports an ID that is longer than 256 characters after its image data is
+    replaced.* Each replacement text has 33 characters, so one or more short pieces of image
+    data can make the ID too long. The run then ends with exit code 4 and saves no JSON or HTML
+    report. To avoid this, use shorter IDs in the collector's export.
 - **Run again:** `giraffe run --from RUN_DIR` needs the original questions. For a request
   pack, add `--request-pack FILE`. Custom fixtures are read again from their file, so keep
   it in place and do not add the flag. Two runs count as the same workload only if their images are
   identical.
 - **Sizes and tokens:** previews and results show the text characters and the number of
-  images. Giraffe does not estimate image tokens. Load test picks questions by input length,
-  so it uses an image question only when no question of known size fits the length. The
-  server's token counts decide whether the length was met. To load-test images, use a
-  file with only image questions.
+  images. Giraffe does not estimate image tokens. Load test picks questions by input length.
+  Until the server has reported the token count of an image question in the same run, Load
+  test uses that question only when no question of known size fits the length. After that, it
+  picks the question by its reported size, like any other. The server's token counts decide
+  whether the length was met. To load-test images, use a file with only image questions.
 - **AI judges** see the text, the reference answer and the omitted form, not the image.
   Write the reference answer or rubric so that it can be judged without the image.
   Image data in a judge's own reply is removed before its vote is saved.
