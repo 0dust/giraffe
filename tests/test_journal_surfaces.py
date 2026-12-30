@@ -49,7 +49,9 @@ CASES = {
     "spaced_cleared_cause": (journal(RECORDS, USER, json.dumps({"type": "stop_cause", "stop_cause": None}) + "\n"),
                              (2, 2, 0, None, True)),
     "type_not_first": (journal(RECORDS, USER, '{"stop_cause":null,"type":"stop_cause"}\n'), (2, 2, 0, "user", True)),
-    "oversized_cause": (journal(RECORDS, USER, lines.stop_cause("duration", "x" * 70_000)), (2, 2, 0, "user", True)),
+    "repeated_type": (journal(RECORDS, USER, '{"type":"record","type":"stop_cause","stop_cause":null}\n'),
+                      (2, 2, 0, "user", True)),
+    "repeated_header_type": (journal(RECORDS, header='{"type":"record",' + lines.header().removeprefix("{")), UNUSABLE),
     "invalid_utf8": (journal(lines.record(0), lines.record(1, output="bad@byte"), USER).replace(b"@", b"\xff"),
                      (2, 2, 0, "user", True)),
     "incomplete_record": (journal(lines.record(0), lines.line(

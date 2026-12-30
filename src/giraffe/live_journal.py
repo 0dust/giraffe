@@ -15,7 +15,7 @@ from giraffe import clock
 
 from . import run_wire
 from .evidence import open_journal
-from .journal import (HeaderLine, ProgressLine, RecordLine, RequestCountsLine, StopCauseLine, last_stop_cause,
+from .journal import (HeaderLine, InvalidJournalHeader, ProgressLine, RecordLine, RequestCountsLine, StopCauseLine, last_stop_cause,
                       read_lines)
 from .stop_cause import cause_of, stopping_fields
 
@@ -50,6 +50,10 @@ class _Followed:
             return None
         return position
 
+    def reject(self, info: os.stat_result) -> None:
+        """Appending cannot repair an unusable first line, so do not read it on every poll."""
+        self.position = {"identity": _identity(info), "offset": info.st_size, "unusable": True}
+
 
 class LiveJournals:
     """Incremental readers of the most recently viewed journals.
@@ -78,10 +82,15 @@ class LiveJournals:
                 with open_journal(directory / "evidence.jsonl") as stream:
                     info = os.fstat(stream.fileno())
                     run = followed.current(info) or self._new_run(directory, info)
+                    if "unusable" in run:
+                        return {}
                     for line, offset in read_lines(stream, run["offset"]):
                         run["offset"] = offset
                         run["seq"] = next(self._cursors)
                         self._apply(run, line)
+            except InvalidJournalHeader:
+                followed.reject(info)
+                return {}
             except (OSError, ValueError):
                 return {}
             followed.position = run
@@ -105,7 +114,12 @@ class LiveJournals:
                     info = os.fstat(stream.fileno())
                     stop = followed.current(info) or {
                         "identity": _identity(info), "offset": 0, "fields": stopping_fields(None)}
+                    if "unusable" in stop:
+                        return {}
                     line, stop["offset"] = last_stop_cause(stream, stop["offset"], info.st_size)
+            except InvalidJournalHeader:
+                followed.reject(info)
+                return {}
             except (OSError, ValueError):
                 return {}
             if line is not None:

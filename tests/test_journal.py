@@ -226,3 +226,41 @@ def test_a_slow_read_does_not_delay_another_run(tmp_path, monkeypatch, view):
             if thread.ident is not None:
                 thread.join(10)
     assert results["slow"]["stop_kind"] == "user"
+
+
+def test_a_stop_cause_naming_many_targets_is_kept(tmp_path):
+    text = "; ".join(f"target-{index:064}: endpoint stopped responding (1 failed attempts)" for index in range(700))
+    writer = EvidenceWriter(tmp_path)
+    writer.record_stop_cause(CAUSE)
+    writer.close()
+    writer.append_final_stop_cause({"kind": "endpoints_unresponsive", "text": text, "scope": None})
+    live, stop = live_journals(), {"stop_kind": "endpoints_unresponsive", "abort_reason": text}
+    assert len(text) > 64 * 1024
+    assert live.stop_fields(tmp_path) == stop
+    assert live.state(tmp_path).items() >= stop.items()
+    assert recover_evidence(tmp_path, {}).observations["stop_cause"]["text"] == text
+
+
+@pytest.mark.parametrize("view", ["state", "stop_fields"])
+def test_a_rejected_header_is_not_read_again_until_the_file_is_replaced(tmp_path, monkeypatch, view):
+    path, live = tmp_path / "evidence.jsonl", live_journals()
+    read = getattr(live, view)
+    parsed, parse = [], journal._parse
+    monkeypatch.setattr(journal, "_parse", lambda raw: parsed.append(raw) or parse(raw))
+    older = lines.line("header", schema_version="7", manifest={})
+    path.write_text(older.removesuffix("\n"))
+    assert read(tmp_path) != {} and parsed == []  # unfinished: tried again below
+    with path.open("a") as stream:
+        stream.write("\n")
+    assert read(tmp_path) == {} and parsed == [older.encode()]
+    with path.open("a") as stream:
+        stream.write(lines.stop_cause())
+    assert read(tmp_path) == {} and len(parsed) == 1
+    replacement = tmp_path / "replacement"
+    replacement.write_text(lines.header() + lines.stop_cause())
+    replacement.replace(path)
+    # A failed read is not remembered either.
+    with monkeypatch.context() as patch:
+        patch.setattr("giraffe.live_journal.open_journal", lambda path: (_ for _ in ()).throw(OSError(errno.EIO, "x")))
+        assert read(tmp_path) == {}
+    assert read(tmp_path)["stop_kind"] == "user"

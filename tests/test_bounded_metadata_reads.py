@@ -46,7 +46,7 @@ def test_stop_lookup_holds_only_a_bounded_part_of_a_corrupt_line(tmp_path):
     with open(path, "rb") as stream:
         (line, end), peak = peak_bytes(lambda: journal.last_stop_cause(stream, 0, path.stat().st_size))
     assert line.stop_cause["kind"] == "user" and end == path.stat().st_size
-    assert peak < 4 * journal.STOP_SEARCH_CHUNK
+    assert peak < 4 * journal.MAX_STOP_CAUSE_LOOKUP_BYTES
 
 
 def oversized(path):

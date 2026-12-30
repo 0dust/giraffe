@@ -40,8 +40,9 @@ _LINE_TYPE = re.compile(_TYPE_FIELD + rb'"([a-z_]+)"')
 _STOP_CAUSE_START = re.compile(rb"\n" + _TYPE_FIELD + rb'"stop_cause"')
 _MAX_STOP_CAUSE_START = len(b'\n{"type":"stop_cause"') + 4 * 16
 _NEWLINE = re.compile(rb"\n")
-# A longer stop-cause line is invalid, so looking one up holds a bounded part of the journal.
-MAX_STOP_CAUSE_BYTES = 64 * 1024
+# Bound on a stop-cause line the run list's lookup holds in memory. The text can name
+# every unresponsive target, so this is far above any line the writer produces.
+MAX_STOP_CAUSE_LOOKUP_BYTES = 1024 * 1024
 # Bound on the header line the probe holds in memory.
 MAX_HEADER_PROBE_BYTES = 1024 * 1024
 _HEADER_SCAN_CHUNK = 64 * 1024
@@ -176,12 +177,14 @@ def _line_type(raw: bytes) -> bytes | None:
 def _parse(raw: bytes) -> JournalLine | None:
     """One complete line, or None when it matches no line type. Invalid UTF-8 is replaced."""
     kind = _line_type(raw)
-    if kind is None or (kind == b"stop_cause" and len(raw) > MAX_STOP_CAUSE_BYTES):
+    if kind is None:
         return None
     try:
-        return _LINE.validate_python(json.loads(raw.decode("utf-8", errors="replace")))
+        line = _LINE.validate_python(json.loads(raw.decode("utf-8", errors="replace")))
     except ValueError:  # includes ValidationError
         return None
+    # A repeated ``type`` key decodes to its last value.
+    return line if line.type.encode() == kind else None
 
 
 def read_lines(stream: BinaryIO, offset: int = 0) -> Iterator[tuple[JournalLine | None, int]]:
@@ -224,7 +227,8 @@ def last_stop_cause(stream: BinaryIO, offset: int, size: int) -> tuple[StopCause
 
     Searches backwards for how such a line starts, so no other line is parsed. A
     newline inside a JSON string is escaped: a match is always the start of a line. From
-    offset 0, raises InvalidJournalHeader as ``read_lines`` does.
+    offset 0, raises InvalidJournalHeader as ``read_lines`` does. A line longer than the
+    bound is skipped (the one difference from ``read_lines``).
     """
     end = next(_find_backwards(stream, _NEWLINE, 1, offset, size), offset - 1) + 1
     if end == offset:
@@ -235,7 +239,8 @@ def last_stop_cause(stream: BinaryIO, offset: int, size: int) -> tuple[StopCause
     for newline in _find_backwards(stream, _STOP_CAUSE_START, _MAX_STOP_CAUSE_START,
                                    max(0, offset - 1), end - 1):
         stream.seek(newline + 1)
-        line = _parse(stream.readline(MAX_STOP_CAUSE_BYTES + 1))
+        raw = stream.readline(MAX_STOP_CAUSE_LOOKUP_BYTES)
+        line = _parse(raw) if raw.endswith(b"\n") else None
         if isinstance(line, StopCauseLine):
             return line, end
     return None, end
