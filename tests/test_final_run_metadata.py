@@ -256,6 +256,33 @@ def test_recovery_finished_by_a_retry_describes_the_report(tmp_path, monkeypatch
     assert list_parses(tmp_path, monkeypatch, capsys) == 0
 
 
+@pytest.mark.parametrize("first_write_fails", [False, True])
+def test_a_recovery_without_an_identity_still_describes_the_report(tmp_path, monkeypatch, first_write_fails):
+    """The identity cannot be read; the run ID and finish time come from the validated report anyway."""
+    directory = tmp_path / "run"
+    journal(directory, {"state": states.RUN_ERROR, "error": "Report could not be saved (disk full).",
+                        "error_kind": states.ERROR_KIND_REPORT_UNSAVED,
+                        "run_id": "old", "finished_at": "2000-01-01T00:00:00Z"})
+
+    def failing(target, metadata):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_identity", lambda *args: None)
+        if first_write_fails:
+            with monkeypatch.context() as full:
+                full.setattr(storage, "_write_metadata", failing)
+                assert main(["report", str(directory)]) == 4
+            assert meta_of(directory)["run_id"] == "old"
+        assert main(["report", str(directory)]) == 0
+    saved = json.loads((directory / "report.json").read_text())
+    for _ in range(2):
+        meta = meta_of(directory)
+        assert (meta["state"], meta["run_id"], meta["finished_at"]) == (
+            states.RUN_INTERRUPTED, saved["run_id"], saved["finished_at"])
+        assert not {"report_identity", "error"} & meta.keys()
+        assert main(["report", str(directory)]) == 0  # a retry without the fault
+
+
 def cut(path):
     path.write_bytes(path.read_bytes()[:40])
 

@@ -812,7 +812,11 @@ def reconcile_run_metadata(directory: Path | str, report: "models.RunReport | No
         owned = meta.get("id") == directory.name
         repairs = bool(changes or remove)
         if owned and isinstance(report, ReportFacts) and (published or repairs or meta.get("report_identity")):
-            revision = report_revision_metadata(meta, report, validated_report_identity(path, report))
+            identity = validated_report_identity(path, report)
+            revision = report_revision_metadata(meta, report, identity)
+            if identity is None and (published or repairs):
+                # Only the identity is optional: once repaired, the row looks settled and is not revisited.
+                revision = {"run_id": report.run_id, "finished_at": report.finished_at}
             changes.update({key: value for key, value in revision.items() if meta.get(key) != value})
         summary = directory / "summary.json"
         needs_write = owned and bool(changes or remove)
