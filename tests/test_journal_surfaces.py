@@ -116,6 +116,35 @@ async def test_live_requests_show_only_recorded_measurements(tmp_path):
     assert rows == [{"id": "0", "slot": 0, **recorded, **unknown}, {"id": "1", "slot": 1, **recorded, **zeros}]
 
 
+async def test_live_requests_outlive_an_answer_check_that_cannot_be_read_back(tmp_path):
+    directory = running(tmp_path)
+    # Accepted from YAML, where 200 is a number. As JSON text the key matches the argument, which is not an integer.
+    parameters = {"type": "object", "properties": {200: {"type": "integer"}}, "additionalProperties": True}
+    evaluation = {"messages": [], "scorer": "tool", "tool_expectation": {
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": parameters}}],
+        "expected_calls": [{"name": "lookup", "arguments": {"200": "good"}}]}}
+    writer = EvidenceWriter(directory)
+    for index, check in enumerate((None, evaluation)):
+        request = RequestRecord(id=str(index), target="service", fixture_id="fixture", scenario="tools",
+            check_ids=["tools"], started_at="2026-10-27T10:00:00Z", status="completed", valid=True, score=False,
+            elapsed_ms=12, output="private answer", evaluation=check)
+        request._request_slot = request._budget_request_slot = index
+        writer.record_finished(request)
+    writer.close()
+    with (directory / "evidence.jsonl").open("a") as stream:  # Other invalid fields still reject the row.
+        stream.write(lines.record(2, elapsed_ms="soon", evaluation={"scorer": 1}))
+    async with browser(tmp_path) as api:
+        detail = (await api.get("/api/runs/cli")).json()
+        events = (await api.get("/api/runs/cli/events?after=0")).json()
+    rows = detail["live_requests"]
+    assert events["records"] == rows and detail["live_request_count"] == 2
+    assert [(row["id"], row["status"], row["score"], row["elapsed_ms"]) for row in rows] == [
+        ("0", "completed", False, 12), ("1", "completed", False, 12)]
+    assert not any(key in row for row in rows for key in ("evaluation", "output"))
+    # Recovery does not report a request whose answer check it cannot state.
+    assert [request.id for request in recover_evidence(directory, {}).requests] == ["0"]
+
+
 @pytest.mark.parametrize("stopped", [False, True])
 @pytest.mark.parametrize("case_id", ["stop_cause", "stop_reason"])
 @pytest.mark.parametrize("header", [True, False])

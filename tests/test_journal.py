@@ -190,8 +190,9 @@ def test_replay_checks_repeated_tool_schemas_once(tmp_path, monkeypatch):
     checked, check = [], models.validated_json_schema
     monkeypatch.setattr(models, "validated_json_schema", lambda schema: checked.append(schema) or check(schema))
     tool_schema._json_validator.cache_clear()
-    # Each row's arguments are still checked, so the last row is invalid.
-    assert list(live_journals().state(tmp_path)["requests"]) == list(range(20))
+    assert len(live_journals().state(tmp_path)["requests"]) == 21
+    # Each row's arguments are still checked, so recovery rejects the last row.
+    assert len(recover_evidence(tmp_path, {}).requests) == 20
     assert checked == [tool["function"]["parameters"] for tool in tools]
 
 

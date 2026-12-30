@@ -11,7 +11,7 @@ import json
 import re
 from typing import Annotated, Any, BinaryIO, Literal
 
-from pydantic import (BaseModel, Field, StrictBool, StrictInt, TypeAdapter, ValidationError, WrapValidator,
+from pydantic import (BaseModel, Field, PrivateAttr, StrictBool, StrictInt, TypeAdapter, ValidationError, WrapValidator,
                       field_validator, model_validator)
 
 from .models import CURRENT_SCHEMA, RequestRecord, known_request_counts
@@ -102,6 +102,22 @@ class RecordLine(BaseModel):
     budget_exempt: _OptionalBool = None
     budget_exemption: _OptionalText = None
     budget_request_slot: _OptionalSlot = None
+    # The answer check could not be read back: ``record`` holds the measurements without it.
+    _evaluation_rejected: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def keep_measurements(cls, value, handler):
+        # An accepted YAML tool schema with a numeric key fails its own check once saved as JSON.
+        try:
+            return handler(value)
+        except ValidationError as error:
+            if any(item["loc"][:2] != ("record", "evaluation") for item in error.errors(include_input=False)):
+                raise
+        record = {key: child for key, child in value["record"].items() if key != "evaluation"}
+        line = handler({**value, "record": record})
+        line._evaluation_rejected = True
+        return line
 
 
 class RequestCountsStartLine(BaseModel):

@@ -362,6 +362,9 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
                         snapshot = line.counts
                     case DroppedLine():
                         dropped = max(dropped, line.count)
+                    case RecordLine() if line._evaluation_rejected:
+                        # The live view shows its measurements; a report also states how it was checked.
+                        logger.warning("Ignoring evidence with an unreadable answer check in %s", directory.name)
                     case RecordLine():
                         record = _recovered_record(line)
                         records[record.id] = record
