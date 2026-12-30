@@ -1583,18 +1583,13 @@ def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
 
 
 def published_report_identity(directory: Path | str, report: "models.RunReport") -> list[int] | None:
-    """The identity of ``directory``'s report.json when it is ``report`` as just published; else None.
+    """The identity of the report.json ``write_report`` published for ``report``, while it is still that
+    exact file; else None (another process replaced or edited it).
 
-    The file is validated, never only opened: another process may have replaced or cut it since
-    the write, and a recorded identity lets cleanup trust the file without parsing it."""
-    path = Path(directory) / "report.json"
-    try:
-        facts = report_facts(path)
-    except ReportUnreadableError:
-        return None
-    if not isinstance(facts, ReportFacts) or (facts.run_id, facts.finished_at) != (report.run_id, report.finished_at):
-        return None
-    return validated_report_identity(path, facts)
+    A recorded identity lets cleanup trust the file without parsing it, so it must name what was
+    written, not whatever is there now."""
+    identity = report._published_identity
+    return identity if identity == report_identity(Path(directory) / "report.json") else None
 
 
 def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict | None = None) -> str:

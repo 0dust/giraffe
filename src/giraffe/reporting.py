@@ -51,7 +51,7 @@ from .prefill import saved_settings as _prefill_settings
 from .stats import median, percentile
 from .run_files import is_link, replace_run_file
 from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version, final_run_metadata,
-                      fsync_directory, is_baseline_path, journal_intact, open_run_file,
+                      fsync_directory, is_baseline_path, journal_intact, open_run_file, report_identity,
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
@@ -4987,7 +4987,8 @@ def request_count_breakdown(report: RunReport) -> list[str]:
     return lines
 
 
-def _atomic_write_chunks(path: Path, chunks) -> None:
+def _atomic_write_chunks(path: Path, chunks) -> list[int] | None:
+    """Return the ``report_identity`` of the file written here; None when ``path`` no longer holds it."""
     temporary = None
     try:
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n", prefix=path.name + ".",
@@ -4997,12 +4998,18 @@ def _atomic_write_chunks(path: Path, chunks) -> None:
                 file.write(chunk)
             file.flush()
             os.fsync(file.fileno())
+        written = report_identity(temporary)
         replace_run_file(temporary, path)
         temporary = None
+        published = report_identity(path)
+        # The rename itself may change ctime, the last field; the rest names the bytes written above.
+        if written is None or published is None or published[:-1] != written[:-1]:
+            published = None
         try:
             fsync_directory(path.parent)
         except OSError as error:
-            raise PublishedWriteError(error) from error
+            raise PublishedWriteError(error, published) from error
+        return published
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
@@ -5011,8 +5018,9 @@ def _atomic_write_chunks(path: Path, chunks) -> None:
 class PublishedWriteError(OSError):
     """A failure after the atomic rename: ``path`` already holds the complete new contents."""
 
-    def __init__(self, error: OSError):
+    def __init__(self, error: OSError, identity: list[int] | None):
         super().__init__(error.errno, error.strerror, error.filename)
+        self.identity = identity
 
 
 def _atomic_write(path: Path, contents: str) -> None:
@@ -5119,8 +5127,9 @@ def write_report(report: RunReport, directory: Path, *, max_run_storage: int = D
                 retained.warnings.append(warning)
         _storage_limited(retained, max_run_storage)
         try:
-            _atomic_write_chunks(json_path, _report_json_chunks(retained))
+            report._published_identity = _atomic_write_chunks(json_path, _report_json_chunks(retained))
         except PublishedWriteError as error:
+            report._published_identity = error.identity
             # report.json is durably renamed into place; only the directory fsync failed.
             raise ReportWriteError(error, "report.json", json_complete=True) from error
         except OSError as error:

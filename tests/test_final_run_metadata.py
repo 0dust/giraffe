@@ -250,12 +250,20 @@ def cut(path):
     path.write_bytes(path.read_bytes()[:40])
 
 
+def malformed(path):
+    """Valid JSON whose nested data RunReport cannot rebuild."""
+    saved = json.loads(path.read_text())
+    saved["performance"]["targets"] = [{}]
+    path.write_text(json.dumps(saved))
+
+
 def another_publisher(path):
     saved = json.loads(path.read_text())
     path.write_text(json.dumps({**saved, "run_id": "another", "finished_at": "2026-10-04T11:00:00+00:00"}))
 
 
-@pytest.mark.parametrize("replace", [cut, another_publisher, None], ids=["cut", "another-publisher", "unchanged"])
+@pytest.mark.parametrize("replace", [cut, malformed, another_publisher, None],
+                         ids=["cut", "malformed", "another-publisher", "unchanged"])
 @pytest.mark.parametrize("ending", ["cli-completed", "cli-interrupted", "web-completed", "web-cleanup-failed"])
 def test_a_replaced_report_is_never_recorded_as_this_runs(tmp_path, monkeypatch, ending, replace):
     """Only the report this run published is trusted unparsed; anything else keeps the journal protected."""
@@ -263,6 +271,7 @@ def test_a_replaced_report_is_never_recorded_as_this_runs(tmp_path, monkeypatch,
     journal(evidence, {})
     write, load = reporting.write_report, cli._report_published
     replaced = []
+    exits = []
 
     def change(directory):
         if replace is not None:
@@ -292,25 +301,50 @@ def test_a_replaced_report_is_never_recorded_as_this_runs(tmp_path, monkeypatch,
     root = tmp_path / "runs"
     if ending.startswith("cli"):
         directory = root / "run"
-        main(["run", "--config", str(source), "--no-html", "--json", "--skip-preflight", "--output", str(directory)])
+        exits.append(main(["run", "--config", str(source), "--no-html", "--json", "--skip-preflight",
+                           "--output", str(directory)]))
     else:
         async def served():
             async with browser(root) as client:
-                identifier = await start(client, values())
-                await finished(client, identifier)
-                return root / identifier
+                directory = root / await start(client, values())
+                # The saved row, not the run page: that one reads the changed report.
+                for _ in range(500):
+                    if meta_of(directory)["state"] not in states.RUN_OWNED_STATES:
+                        break
+                    await asyncio.sleep(0.01)
+                return directory
         directory = asyncio.run(served())
     assert replaced
+    # The run's own outcome never depends on what happened to the file afterwards.
+    assert exits == {"cli-completed": [states.EXIT_CODES["inconclusive"]],
+                     "cli-interrupted": [states.EXIT_CODE_CANCELLED]}.get(ending, [])
     meta = meta_of(directory)
     assert (meta["state"], meta["run_id"], meta["finished_at"]) == (
         states.RUN_COMPLETED, "partial", "2026-10-04T10:00:01+00:00")
+    if ending == "web-cleanup-failed":
+        assert meta["error_kind"] == states.ERROR_KIND_REPORT_CLEANUP
     if replace is None:
         assert meta["report_identity"] == storage.report_identity(directory / "report.json")
     else:
         assert "report_identity" not in meta
+    if replace is malformed:
+        return
     storage.report_facts.cache_clear()
     assert storage.report_ownership(directory, meta=meta) == (
         storage.REPORT_NOT_OWNS if replace is cut else storage.REPORT_OWNS)
     # An unreadable report never lets cleanup take the only intact evidence.
     planned = [run["id"] for run in storage.cleanup_plan(root, keep_latest=0)["candidates"]]
     assert planned == ([] if replace is cut else [directory.name])
+
+
+def test_finishing_a_run_never_parses_its_report(tmp_path, monkeypatch):
+    """The report is exported as a stream; a second full copy in memory could exhaust it."""
+    def parsed(path):
+        pytest.fail("Parsed the report just written")
+    stubbed(monkeypatch, partial_run)
+    monkeypatch.setattr(storage, "_parse_report_facts", parsed)
+    source = tmp_path / "config.json"
+    source.write_text(json.dumps(values()))
+    directory = tmp_path / "run"
+    main(["run", "--config", str(source), "--no-html", "--json", "--skip-preflight", "--output", str(directory)])
+    assert_from_report(directory)
