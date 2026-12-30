@@ -140,6 +140,47 @@ assert.match(document.querySelector('.check-count').textContent,/^2 checks · 1 
 """, dom=True)
 
 
+def _save_summary_run(root, name, checks):
+    directory = root / name
+    directory.mkdir()
+    write_metadata(directory, {"id": name, "state": "error", "error": "Disk full.",
+                               "config": config(checks=["serving"]).model_dump(mode="json")})
+    (directory / "summary.json").write_text(json.dumps({
+        "run_id": name, "overall": "pass", "started_at": "2026-12-12T00:00:00Z", "error": "Disk full.", "checks": checks}))
+
+
+SAVED_ROW = {"id": "serving", "target": "service", "title": "Serving", "status": "pass", "summary": "Recorded."}
+
+
+@pytest.mark.realtime(reason="reads saved runs through the web app; no asserted durations")
+@pytest.mark.parametrize("checks", [[None], [SAVED_ROW, "row"], "rows"])
+async def test_a_malformed_summary_does_not_hide_other_runs(tmp_path, checks):
+    _save_summary_run(tmp_path, "healthy", [SAVED_ROW])
+    _save_summary_run(tmp_path, "malformed", checks)
+    async with browser(tmp_path) as api:
+        history = await api.get("/api/runs")
+        assert history.status_code == 200
+        rows = {row["id"]: row for row in history.json()["runs"]}
+        assert rows["healthy"]["overall"] == "pass" and rows["healthy"]["check_counts"]["pass"] == 1
+        assert rows["malformed"]["error"] == "Saved run files are unreadable."
+        assert (await api.get("/api/runs/malformed")).status_code == 200
+        assert (await api.get("/api/runs/malformed/events?after=0")).status_code == 200
+
+
+@pytest.mark.realtime(reason="renders the run page in a Node subprocess")
+@pytest.mark.parametrize("reasons", [[None], {"code": "not_selected"}, "not_selected", None, [{"code": 1}, []]])
+async def test_malformed_summary_reasons_keep_the_other_saved_checks_visible(tmp_path, reasons):
+    _save_summary_run(tmp_path, "saved", [SAVED_ROW, {**SAVED_ROW, "id": "load", "status": "skipped", "reasons": reasons},
+                                          {**SAVED_ROW, "target": "other", "status": "skipped", "reasons": reasons}])
+    async with browser(tmp_path) as api:
+        detail = (await api.get("/api/runs/saved")).json()
+    run_render_checks(f"""
+state.detail={json.dumps(detail)};renderDetail();
+assert.match(document.querySelector('.check-count').textContent,/^2 checks · 1 need attention · 1 passed/);
+assert.equal(document.querySelector('.checks-not-selected summary').textContent,'Not selected: Load test');
+""", dom=True)
+
+
 async def test_cancellation_during_evidence_close_preserves_head_fallback_and_journals_cause(tmp_path, client, monkeypatch):
     from giraffe.evidence import EvidenceWriter
 

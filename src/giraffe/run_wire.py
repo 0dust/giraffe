@@ -129,6 +129,22 @@ def public_summary(value: dict) -> dict:
     return value
 
 
+def _label_unselected_summary_checks(summary: dict, config) -> None:
+    """RunReport.label_unselected_checks for summary.json, whose rows are not validated: reasons become a
+    list of coded objects, and a row that is not an object is left for the reader to reject."""
+    checks = summary.get("checks")
+    selected = config.get("checks") if isinstance(config, dict) else None
+    for check in checks if isinstance(checks, list) else ():
+        if not isinstance(check, dict):
+            continue
+        if "reasons" in check:
+            reasons = check["reasons"] if isinstance(check["reasons"], list) else []
+            check["reasons"] = [item for item in reasons if isinstance(item, dict) and isinstance(item.get("code"), str)]
+        if (isinstance(selected, list) and check.get("status") == states.CHECK_SKIPPED and not check.get("reasons")
+                and check.get("id") not in selected):
+            check["reasons"] = [rc.reason("not_selected").model_dump(mode="json")]
+
+
 def merged_condition_rows(planned: list[dict], observed: list[dict], *, terminal=False, reason=None) -> list[dict]:
     """Keep configured cell order through completion; evidence owns verdicts."""
     rows = {(row.get("target"), (row.get("condition") or {}).get("id")): row for row in planned}
@@ -269,14 +285,7 @@ def run_detail(directory: Path | None, identifier: str, *, metadata: Callable[[]
     if summary_present and not is_link(summary_path) and not report_valid:
         try:
             summary = deepcopy(read_summary(summary_path))
-            # Summaries saved before check reasons record the selection only in the run's configuration
-            # (RunReport.label_unselected_checks does the same for reports).
-            selected = (meta.get("config") or {}).get("checks")
-            if isinstance(selected, list):
-                for check in summary.get("checks") or []:
-                    if (check.get("status") == states.CHECK_SKIPPED and not check.get("reasons")
-                            and check.get("id") not in selected):
-                        check["reasons"] = [rc.reason("not_selected").model_dump(mode="json")]
+            _label_unselected_summary_checks(summary, meta.get("config"))
             # An intact journal of a run with its own metadata is still recoverable (F14).
             if not journal_present or not meta:
                 meta = {**meta, "state": states.RUN_ERROR, "error": summary.get("error") or meta.get("error")
