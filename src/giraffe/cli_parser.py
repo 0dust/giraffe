@@ -21,7 +21,7 @@ import yaml
 from pydantic import ValidationError
 
 from giraffe import __version__, reason_codes as rc, states
-from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RunConfig, RunReport
+from giraffe.models import CHECK_NAMES, DATASET_SCORERS, Deployment, RequestPack, RunConfig, RunReport
 from giraffe.storage import DEFAULT_LIMITS, NotRegularFileError, open_run_file, parse_size, read_metadata
 
 
@@ -595,9 +595,16 @@ def from_overrides(command: argparse.ArgumentParser) -> list[str]:
 
 
 
+def _images_omitted(pack) -> bool:
+    try:
+        return RequestPack.model_validate(pack).images_omitted
+    except ValidationError:
+        return False
+
+
 def embed_request_pack_file(values: dict, path: str) -> None:
     """Embed a local request-pack file into config values, as `run --request-pack` does."""
-    if values.get("request_pack") is not None:
+    if values.get("request_pack") is not None and not _images_omitted(values["request_pack"]):
         raise ValueError("Do not combine an inline request_pack with --request-pack")
     if values.get("custom_fixtures"):
         raise ValueError("request_pack cannot be combined with custom_fixtures")
@@ -609,7 +616,7 @@ def embed_request_pack_file(values: dict, path: str) -> None:
     values["request_source"] = "request_pack"
 
 def configuration(args: argparse.Namespace, *, saved: dict | None = None,
-                  opened: dict[str, Path] | None = None) -> RunConfig:
+                  opened: dict[str, Path] | None = None, config_type: type[RunConfig] = RunConfig) -> RunConfig:
     """The RunConfig for parsed run arguments.
 
     `saved` is the configuration of the `--from` run when the caller already read it. `opened` receives every
@@ -675,7 +682,7 @@ def configuration(args: argparse.Namespace, *, saved: dict | None = None,
     if isinstance(targets, list) and targets and isinstance(targets[0], dict):
         _apply_first_target_flags(args, targets[0])
     args._configuration_input = values
-    return RunConfig.model_validate(values)
+    return config_type.model_validate(values)
 
 
 def _apply_first_target_flags(args: argparse.Namespace, target: dict) -> None:

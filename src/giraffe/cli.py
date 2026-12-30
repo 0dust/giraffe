@@ -48,6 +48,7 @@ if _required_modules_available():
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
     from giraffe.models import ConfigDraft, RunConfig, RunReport, known_request_counts
+    from giraffe.message_content import without_pack_images
     from giraffe.storage import DEFAULT_LIMITS, Heartbeat, format_size as _disk_size
     from giraffe.resources import PhaseSampler, SAMPLING
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
@@ -743,7 +744,7 @@ def _main(argv: list[str] | None = None) -> int:
                 raise ValueError(plan["errors"][0]["msg"])
             warnings = plan["warnings"]
             if json_output:
-                emit("success", 0, config=config.model_dump(mode="json"), warnings=warnings)
+                emit("success", 0, config=without_pack_images(config.model_dump(mode="json")), warnings=warnings)
             else:
                 print("Configuration is valid. No traffic was sent.")
                 print("Targets: " + ", ".join(target.name for target in config.targets))
@@ -754,7 +755,7 @@ def _main(argv: list[str] | None = None) -> int:
                 for warning in warnings:
                     print(f"Warning: {warning}")
                 if args.show_config:
-                    print(json.dumps(config.model_dump(mode="json"), indent=2, allow_nan=False))
+                    print(json.dumps(without_pack_images(config.model_dump(mode="json")), indent=2, allow_nan=False))
             return 0
         if args.command == "preview":
             from giraffe.request_pack import pack_preview
@@ -776,7 +777,7 @@ def _main(argv: list[str] | None = None) -> int:
             plan["resource_warnings"] = guard["warnings"]
             plan["warnings"].extend(item["msg"] for item in guard["warnings"])
             if args.output_format == "json":
-                print(json.dumps({"config": config.model_dump(mode="json"),
+                print(json.dumps({"config": without_pack_images(config.model_dump(mode="json")),
                                   "request_pack_preview": preview, "request_plan": plan}, allow_nan=False))
             else:
                 print("Configuration preview. No traffic was sent.")

@@ -44,7 +44,7 @@ from .multi_user_metrics import (_error as _user_error, _length_mix_differs, _to
                                  _uncached_input_tokens, _valid as _user_valid_completion,
                                  fairness_applies, truncated_conversation_turn, user_delivery_completions, user_latency)
 from .models import (known_request_counts, unavailable_request_counts, CHECK_NAMES, SHAPES, SHARED_BASELINE_EXCLUDED_WORKLOADS, CheckResult, GatewayAccess,
-                     GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunConfig, RunReport,
+                     GatewayAttribution, GatewayEvidence, GatewayPolicy, RequestRecord, RunReport, SavedConfig,
                      TestIdentity, overall_status, load_shape_label,
                      is_supported_schema, parse_target_url, CURRENT_SCHEMA)
 from .prefill import saved_settings as _prefill_settings
@@ -158,7 +158,7 @@ def _comparison_manifest(manifest: dict) -> dict:
     config = _comparison_config(manifest.get("config", {}))
     value = {**manifest, "config": config}
     try:
-        resolved = RunConfig.model_validate({**config, "max_requests": None, "max_duration_seconds": None})
+        resolved = SavedConfig.model_validate({**config, "max_requests": None, "max_duration_seconds": None})
     except ValidationError as error:
         # An unsupported version or malformed selection makes the recorded workload unknown.
         if any(_config_field(item) in {"config_version", "checks"}

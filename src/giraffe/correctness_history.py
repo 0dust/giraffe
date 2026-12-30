@@ -4,7 +4,8 @@ from collections import defaultdict
 
 from .deployment import fixture_hash
 from .fixtures import FIXTURE_VERSION, builtin_fixtures, deterministic_options
-from .models import RunConfig
+from .message_content import without_images
+from .models import SavedConfig
 from .request_pack import active_pack, judging_identity, pack_specs
 
 
@@ -33,7 +34,7 @@ def fixture_keys(config):
                      ("name", "url", "model", "tokenizer", "identity", "route", "parent", "api_key_env", "headers_env")}
                     for target in config.targets]})
     return {spec.fixture_id: {"key": fixture_hash({"context": context,
-        "messages": spec.messages, "scorer": spec.scorer, "expected": spec.expected,
+        "messages": without_images(spec.messages), "scorer": spec.scorer, "expected": spec.expected,
         "expected_provided": spec.expected_provided, "schema": spec.schema_, "rubric": spec.rubric,
         "max_tokens": spec.max_tokens, "timeout": float(spec.request_timeout_seconds or config.request_timeout_seconds),
         "options": spec.options,
@@ -43,7 +44,7 @@ def fixture_keys(config):
 
 
 def measurements(report, target_name):
-    config = RunConfig.model_validate(report.manifest.get("config", {}))
+    config = SavedConfig.model_validate(report.manifest.get("config", {}))
     if config.restart_target:
         return []
     keys = fixture_keys(config)

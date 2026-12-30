@@ -63,11 +63,12 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
     loadConditionRequests:query=>{try{return settle(conditionPage(payload.conditions,query));}catch(error){return Promise.reject(error);}},
     loadFindingEvidence:ids=>ids.map(id=>data.loadRequest(id))};
   const jsonData=value=>`data:application/json;charset=utf-8,${encodeURIComponent(JSON.stringify(value,null,2))}`;
+  const commandNote=(note='')=>[note,next.needs_questions?'Replace <questions-file> with the original request pack. Saved runs do not keep image data.':''].filter(Boolean).join(' ');
   const actions={
     saveBaseline:()=>openCommand({title:'Save this run as a baseline',sentence:'Saves this report to the named baseline store.',command:`giraffe baseline save ${sourceShell} --name before-upgrade`,note:'Choose a name. Add --runs-dir PATH to save it in a Runs directory other than ./runs.'}),
     runAgain:(options={})=>options.baseline
-      ?openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next,{extra:' --baseline <baseline-file>'}),note:'Replace <baseline-file> with the saved baseline file.'})
-      :openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next),portable:nextRunCommand(next,{portable:true})}),
+      ?openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next,{extra:' --baseline <baseline-file>'}),note:commandNote('Replace <baseline-file> with the saved baseline file.')})
+      :openCommand({title:'Run again',sentence:'Runs the same checks against the same endpoint and model.',command:nextRunCommand(next),portable:nextRunCommand(next,{portable:true}),note:commandNote()}),
     compareWithBaseline:()=>openCommand({title:'Compare with a baseline',sentence:'Compares the two saved reports without sending model requests.',command:`giraffe compare ${sourceShell} --baseline before-upgrade`,note:'Use a baseline name, report file or run folder. For names outside ./runs, add --runs-dir PATH.'}),
     // The export carries no keep state (it can change after the report is saved), so the dialog offers both.
     // Keeping applies to run folders, so a page exported from a report file on its own offers no Keep run.
@@ -166,7 +167,7 @@ export function mountReport(payload,{document:doc=document,window:win=window}={}
       const ids=group.checks.filter(id=>available.has(id));if(!ids.length)return '';
       return `<fieldset class="export-check-group"><legend>${escape(group.title)}</legend>${ids.map(row).join('')}</fieldset>`;
     }).join('');
-    dialog.innerHTML=dialogShell({eyebrow:'Next run',title:'Choose checks for next run',body:`<p class="mono hint">${escape(scope)}</p><div class="export-check-list"><div class="export-check-groups">${groups}</div></div>${commandRegion({forms:Boolean(next.portable)})}`});
+    dialog.innerHTML=dialogShell({eyebrow:'Next run',title:'Choose checks for next run',body:`<p class="mono hint">${escape(scope)}</p><div class="export-check-list"><div class="export-check-groups">${groups}</div></div>${commandRegion({forms:Boolean(next.portable),note:commandNote()})}`});
     refreshCommand();
     const boxes=[...dialog.querySelectorAll('input[data-next-check]')];
     show(dialog,boxes.find(box=>!box.checked&&!box.hasAttribute('disabled'))||boxes[0]);

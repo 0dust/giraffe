@@ -35,6 +35,7 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
+from giraffe.message_content import IMAGE_DATA_OMITTED, ImageData, without_quoted_images
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, ReasoningOff, ReasoningOffResult, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
@@ -259,8 +260,11 @@ def _redact_credential_echoes(message: str, secrets: Iterable[str]) -> str | Non
     return "".join(parts)
 
 
-def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = ()) -> str | None:
-    """A one-line, credential-redacted excerpt of a non-2xx response's own error message, or None."""
+def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = (),
+                         images: ImageData | None = None) -> str | None:
+    """A one-line excerpt of a non-2xx response's own error message, or None.
+
+    Credentials and data quoted from these images are redacted."""
     media_type = (content_type or "").partition(";")[0].strip().lower()
     is_json = media_type == "application/json" or media_type.endswith("+json")
     if not is_json and media_type not in {"", "text/plain", "text/html", "text/event-stream"}:
@@ -290,10 +294,12 @@ def server_error_message(body: bytes, content_type: str | None, *, secrets: Iter
     message = _LABELLED_AUTH.sub(REDACTED, message)
     message = _LABELLED_COOKIE.sub(REDACTED, message)
     message = sanitize(_LABELLED_KEY.sub(REDACTED, message))
+    # After every credential step: a credential must be matched whole.
+    message = without_quoted_images(message, images)
     if len(message) > MAX_SERVER_MESSAGE_CHARS:
         cut = MAX_SERVER_MESSAGE_CHARS - 1
         # Never leave a partial marker that reads like server text.
-        cut = next((match.start() for match in re.finditer(re.escape(REDACTED), message)
+        cut = next((match.start() for match in re.finditer(f"{re.escape(REDACTED)}|{IMAGE_DATA_OMITTED.pattern}", message)
                     if match.start() < cut < match.end()), cut)
         message = message[:cut].rstrip() + "…"
     return message or None
@@ -780,6 +786,8 @@ class LLMClient:
             max_connections = min(required["per_target_peak"], pool)
         self.max_connections = max_connections
         self.logprob_budget = LogprobBudget()
+        # Of every image the run sends, to remove from server errors.
+        self.images: ImageData | None = None
         self._client: httpx.AsyncClient | HTTPClientPool | None = None
         self._tls_context = _tls_context
         self._stream_drains: set[asyncio.Task[None]] = set()
@@ -1703,7 +1711,8 @@ class LLMClient:
                             # from the server's own state.
                             if secrets or response.status_code not in {401, 403}:
                                 record.server_message = server_error_message(
-                                    error_body, response.headers.get("content-type"), secrets=secrets)
+                                    error_body, response.headers.get("content-type"), secrets=secrets,
+                                    images=self.images)
                         if access_probe and response.status_code in (401, 403):
                             custom_header = self.config.gateway_access.auth_header
                             anonymous = (selected_headers.keys() == {"Accept"}
