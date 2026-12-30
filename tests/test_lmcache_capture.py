@@ -90,6 +90,56 @@ def test_require_worker_count():
         Capture(StringIO(), 0)
 
 
+def test_only_chunk_size_from_mp_lookup_reaches_disk(tmp_path):
+    path = tmp_path / "events.jsonl"
+    with path.open("x") as output:
+        collect = Capture(output, 1, chunk_geometry=True)
+        collect(event(capture.GEOMETRY, 1, chunk_size=832, token_ids=[123456789] * 32768,
+                      chunk_hashes=[b"private"], model_name="private", request_id="private"))
+    assert json.loads(path.read_text()) == {
+        "session": "x", "ts": 1, "type": "mp.lookup", "meta": {"chunk_size": 832},
+    }
+
+
+@pytest.mark.parametrize("size", [None, True, -2, 0, "private", {"token_ids": [1234]}])
+def test_missing_or_malformed_chunk_size_is_not_recorded(size):
+    output = StringIO()
+    collect = Capture(output, 1, chunk_geometry=True)
+    collect(event(capture.GEOMETRY, 1, chunk_size=size, token_ids=[1234]))
+    assert not output.getvalue()
+
+
+def test_default_capture_keeps_the_old_format():
+    assert rows([event(capture.GEOMETRY, 1, chunk_size=256),
+                 event(LOOKUP, 2, found_count=5, prompt_tokens=1500)]) == [
+        {"session": "x", "ts": 2, "type": LOOKUP, "meta": {"prompt_tokens": 1500}}]
+
+
+@pytest.mark.parametrize("geometry", [False, True])
+def test_mixed_transfer_round_trip(tmp_path, geometry):
+    from giraffe.lmcache_evidence import attach_lmcache_events
+    from tests.test_lmcache_evidence import run, shown
+
+    value = run(1500, prompt=1500)
+    ts = datetime.fromisoformat(value.started_at).timestamp() + 1
+    path = tmp_path / "events.jsonl"
+    with path.open("x") as output:
+        collect = Capture(output, 1, chunk_geometry=geometry)
+        sid = "chatcmpl-x"
+        collect(event(capture.GEOMETRY, ts, sid, chunk_size=256))
+        collect(event(LOOKUP, ts + .01, sid, prompt_tokens=1500, engine_hit_tokens=0,
+                      apc_covered_tokens=0, hit_tokens=1500, l1_hit_tokens=220, l2_hit_tokens=1280,
+                      found_count=5, request_hit_tokens=1500, unfull_chunk_boundary=1500))
+        collect(event(SUBMITTED, ts + .02, sid))
+        collect(end(1, ts + .03, 988, sid))
+    attach_lmcache_events(value, path)
+    evidence = value.observations["targets"]["t"]["lmcache_restore"]
+    if geometry:
+        assert evidence["requests"] == {"0": shown(512, 988, 0, 220, 768, True)}
+    else:
+        assert evidence["unavailable"] == {"0": "inconsistent_counts"}
+
+
 @pytest.mark.parametrize("workers", [1, 2])
 def test_giraffe_reads_what_the_capture_writes(tmp_path, workers):
     from giraffe.lmcache_evidence import attach_lmcache_events

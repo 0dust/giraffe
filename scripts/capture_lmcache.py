@@ -7,6 +7,7 @@ import json
 import os
 
 
+GEOMETRY = "mp.lookup"
 LOOKUP = "mp.lookup_prefetch.end"
 SUBMITTED = "mp.retrieve.submitted"
 RETRIEVE = "mp.retrieve.end"
@@ -42,19 +43,28 @@ class _Retrieval:
 class Capture:
     """Called serially by the MP EventBus drain thread."""
 
-    def __init__(self, output, workers):
+    def __init__(self, output, workers, *, chunk_geometry=False):
         if workers < 1:
             raise ValueError("Expected at least one worker")
         self.output = output
         self.workers = workers
+        self.chunk_geometry = chunk_geometry
         self.pending = OrderedDict()
 
     def __call__(self, event):
         session, kind, meta = event.session_id, event.event_type.value, event.metadata
         if not session:
             return
-        if kind == LOOKUP:
-            self.write(event, {k: meta[k] for k in LOOKUP_FIELDS if k in meta})
+        if kind == GEOMETRY and self.chunk_geometry:
+            # The same event can contain token IDs and hashes. Never copy them.
+            size = meta.get("chunk_size")
+            if type(size) is int and size > 0:
+                self.write(event, {"chunk_size": size})
+        elif kind == LOOKUP:
+            counts = {k: meta[k] for k in LOOKUP_FIELDS if k in meta}
+            if self.chunk_geometry and type(meta.get("found_count")) is int:
+                counts["found_count"] = meta["found_count"]
+            self.write(event, counts)
         elif kind == SUBMITTED:
             if session not in self.pending:
                 # Publish immediately. A lost completion must still look incomplete.
@@ -91,6 +101,8 @@ class Capture:
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workers", type=int, required=True, help="Ranks per retrieval")
+    parser.add_argument("--chunk-geometry", action="store_true",
+                        help="Read the effective chunk size from MP_LOOKUP for partial chunks")
     parser.add_argument("--output", required=True, help="New local JSON Lines file")
     parser.add_argument("command", choices=["server"])
     parser.add_argument("server_args", nargs=argparse.REMAINDER)
@@ -107,6 +119,8 @@ def main():
 
     def start_capture(bus):
         EventBus.start = start
+        if args.chunk_geometry:
+            bus.subscribe(EventType.MP_LOOKUP, capture)
         for kind in (EventType.MP_LOOKUP_PREFETCH_END, EventType.MP_RETRIEVE_SUBMITTED,
                      EventType.MP_RETRIEVE_END):
             bus.subscribe(kind, capture)
@@ -114,7 +128,7 @@ def main():
 
     with open(args.output, "x", encoding="utf-8", buffering=1,
               opener=lambda path, flags: os.open(path, flags, 0o600)) as output:
-        capture = Capture(output, args.workers)
+        capture = Capture(output, args.workers, chunk_geometry=args.chunk_geometry)
         EventBus.start = start_capture
         try:
             return serve([args.command, *args.server_args])
