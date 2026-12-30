@@ -48,7 +48,7 @@ if _required_modules_available():
     from giraffe.configuration_errors import configuration_errors
     from giraffe.diagnostics import configure_logging, run_logging
     from giraffe.models import ConfigDraft, RunConfig, RunReport, known_request_counts
-    from giraffe.storage import DEFAULT_LIMITS, Heartbeat, final_run_metadata, format_size as _disk_size, report_identity
+    from giraffe.storage import DEFAULT_LIMITS, Heartbeat, final_run_metadata, format_size as _disk_size, published_report_identity
     from giraffe.resources import PhaseSampler, with_export_peaks
     from giraffe.cli_parser import (ModelSelectionError, UsageError, configuration, embed_request_pack_file,
                                     load_configuration, load_report, parser, reject_removed_command, report_file)
@@ -597,7 +597,7 @@ def _main(argv: list[str] | None = None) -> int:
                         save_state(preserve_terminal=True, **final_run_metadata(
                             report, state=states.RUN_INTERRUPTED if recovered else states.RUN_COMPLETED,
                             error=export_warning, error_kind=export_warning_kind,
-                            identity=report_identity(directory / "report.json")))
+                            identity=published_report_identity(directory, report)))
                     else:
                         # The unsaved report's run ID stays out, so recovery still sees a row to complete.
                         save_state(preserve_terminal=True, **final_run_metadata(state=states.RUN_INTERRUPTED, stop=fields))
@@ -1343,7 +1343,7 @@ def _main(argv: list[str] | None = None) -> int:
             metadata_saved = True
             # In the same write as the final state: listings, storage and cleanup trust this
             # unchanged report.json without parsing it (storage.report_ownership).
-            identity = report_identity(directory / "report.json")
+            identity = published_report_identity(directory, report)
             try:
                 save_state(**final_run_metadata(report, state=states.RUN_COMPLETED, error=export_warning,
                                                 error_kind=export_warning_kind, identity=identity,

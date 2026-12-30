@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from giraffe import models, reporting, runner, states, storage, web
+from giraffe import cli, models, reporting, runner, states, storage, web
 from giraffe.cli import main
 from giraffe.models import RunConfig, RunReport
 from tests.fake_endpoint import FakeEndpoint
@@ -28,8 +28,8 @@ def both(tmp_path, values, *, cli_error=None):
     """The same configuration run by the CLI and the web app; each run folder."""
     source = tmp_path / "config.json"
     source.write_text(json.dumps(values))
-    cli = tmp_path / "cli" / "run"
-    arguments = ["run", "--config", str(source), "--no-html", "--json", "--skip-preflight", "--output", str(cli)]
+    folder = tmp_path / "cli" / "run"
+    arguments = ["run", "--config", str(source), "--no-html", "--json", "--skip-preflight", "--output", str(folder)]
     if cli_error is None:
         main(arguments)
     else:
@@ -41,7 +41,7 @@ def both(tmp_path, values, *, cli_error=None):
             identifier = await start(client, values)
             await finished(client, identifier)
             return tmp_path / "web" / identifier
-    return cli, asyncio.run(served())
+    return folder, asyncio.run(served())
 
 
 def values(url="http://localhost", **updates):
@@ -244,3 +244,73 @@ def test_recovery_finished_by_a_retry_describes_the_report(tmp_path, monkeypatch
     assert meta["state"] == states.RUN_INTERRUPTED and "error" not in meta
     (directory / "evidence.jsonl").write_bytes(kept)
     assert list_parses(tmp_path, monkeypatch, capsys) == 0
+
+
+def cut(path):
+    path.write_bytes(path.read_bytes()[:40])
+
+
+def another_publisher(path):
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps({**saved, "run_id": "another", "finished_at": "2026-10-04T11:00:00+00:00"}))
+
+
+@pytest.mark.parametrize("replace", [cut, another_publisher, None], ids=["cut", "another-publisher", "unchanged"])
+@pytest.mark.parametrize("ending", ["cli-completed", "cli-interrupted", "web-completed", "web-cleanup-failed"])
+def test_a_replaced_report_is_never_recorded_as_this_runs(tmp_path, monkeypatch, ending, replace):
+    """Only the report this run published is trusted unparsed; anything else keeps the journal protected."""
+    evidence = tmp_path / "evidence"
+    journal(evidence, {})
+    write, load = reporting.write_report, cli._report_published
+    replaced = []
+
+    def change(directory):
+        if replace is not None:
+            replace(directory / "report.json")
+        replaced.append(1)
+
+    def writing(report, directory, **kwargs):
+        path = write(report, directory, **kwargs)
+        (directory / "evidence.jsonl").write_bytes((evidence / "evidence.jsonl").read_bytes())
+        if ending == "cli-interrupted":
+            raise KeyboardInterrupt
+        change(directory)
+        if ending == "web-cleanup-failed":
+            raise reporting.ReportWriteError(OSError(errno.EIO, "I/O error"), "report.json", json_complete=True)
+        return path
+
+    def published(directory, report):
+        found = load(directory, report)
+        change(directory)  # after the interrupted CLI saw its report
+        return found
+    stubbed(monkeypatch, partial_run)
+    monkeypatch.setattr(reporting, "write_report", writing)
+    monkeypatch.setattr(web, "write_report", writing)
+    monkeypatch.setattr(cli, "_report_published", published)
+    source = tmp_path / "config.json"
+    source.write_text(json.dumps(values()))
+    root = tmp_path / "runs"
+    if ending.startswith("cli"):
+        directory = root / "run"
+        main(["run", "--config", str(source), "--no-html", "--json", "--skip-preflight", "--output", str(directory)])
+    else:
+        async def served():
+            async with browser(root) as client:
+                identifier = await start(client, values())
+                await finished(client, identifier)
+                return root / identifier
+        directory = asyncio.run(served())
+    assert replaced
+    meta = meta_of(directory)
+    assert (meta["state"], meta["run_id"], meta["finished_at"]) == (
+        states.RUN_COMPLETED, "partial", "2026-10-04T10:00:01+00:00")
+    if replace is None:
+        assert meta["report_identity"] == storage.report_identity(directory / "report.json")
+    else:
+        assert "report_identity" not in meta
+    storage.report_facts.cache_clear()
+    assert storage.report_ownership(directory, meta=meta) == (
+        storage.REPORT_NOT_OWNS if replace is cut else storage.REPORT_OWNS)
+    # An unreadable report never lets cleanup take the only intact evidence.
+    planned = [run["id"] for run in storage.cleanup_plan(root, keep_latest=0)["candidates"]]
+    assert planned == ([] if replace is cut else [directory.name])

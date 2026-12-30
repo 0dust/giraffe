@@ -436,7 +436,7 @@ def final_run_metadata(report: "models.RunReport | ReportFacts | None" = None, *
     """The final ``.web.json`` fields every writer shares (CLI, web app, recovery); pure.
 
     A ``report`` supplies the run ID, finish time and stop fields. Without one, the run ends
-    now with the ``stop`` fields and has no run ID. Pass ``identity`` (``report_identity``) only once
+    now with the ``stop`` fields and has no run ID. Pass ``identity`` (``published_report_identity``) only once
     report.json is published: ``resources`` then holds just the export peaks, since the
     report has the rest; an unpublished report's own measurements are kept beside them.
     """
@@ -1580,6 +1580,21 @@ def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
     if identity is None or _report_facts_cache.get(str(path), tuple(identity)) is not facts:
         return None
     return identity
+
+
+def published_report_identity(directory: Path | str, report: "models.RunReport") -> list[int] | None:
+    """The identity of ``directory``'s report.json when it is ``report`` as just published; else None.
+
+    The file is validated, never only opened: another process may have replaced or cut it since
+    the write, and a recorded identity lets cleanup trust the file without parsing it."""
+    path = Path(directory) / "report.json"
+    try:
+        facts = report_facts(path)
+    except ReportUnreadableError:
+        return None
+    if not isinstance(facts, ReportFacts) or (facts.run_id, facts.finished_at) != (report.run_id, report.finished_at):
+        return None
+    return validated_report_identity(path, facts)
 
 
 def report_ownership(directory: Path | str, report: Any = _MISSING, meta: dict | None = None) -> str:

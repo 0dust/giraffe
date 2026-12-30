@@ -92,7 +92,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
-                             final_run_metadata, report_identity, report_revision_metadata,
+                             final_run_metadata, published_report_identity, report_revision_metadata,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
                              RecoverySelection, committing, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
@@ -2509,9 +2509,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     state, error_kind = states.RUN_ERROR, states.ERROR_KIND_REPORT_UNSAVED
                     error = save_failure_summary(report, job["directory"], failure)
                 error += f" [error {export_error_id}]"
-            # Read under the folder lock this operation holds: listings, storage and cleanup trust
-            # this unchanged report.json without parsing it (storage.report_ownership).
-            identity = report_identity(job["directory"] / "report.json") if state == states.RUN_COMPLETED else None
+            # Listings, storage and cleanup trust this unchanged report.json without parsing it
+            # (storage.report_ownership).
+            identity = published_report_identity(job["directory"], report) if state == states.RUN_COMPLETED else None
             return {**final_run_metadata(report, state=state, error=error, error_kind=error_kind,
                                          identity=identity, export_peaks=sampler.peaks),
                     **({"error_id": export_error_id} if error is not None else {})}
