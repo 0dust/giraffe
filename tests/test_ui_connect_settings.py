@@ -172,6 +172,8 @@ assert.equal(placed.targets[0].deployment.expected_placement,'gpu');assert.equal
 assert.equal(JSON.stringify(placed.targets[1]),JSON.stringify(second));
 assert.match(renderReviewScope({config:placed}),/<dt>Placement<\/dt><dd>Full GPU expected · Ollama<\/dd>/);
 assert.match(renderReviewScope({config:placed}),/<dt>Placement<\/dt><dd>Partial GPU expected · llama\.cpp<\/dd>/);
+const unlisted=structuredClone(placed);unlisted.targets[0].deployment.discovery='saved-server';
+assert.match(renderReviewScope({config:unlisted}),/<dd>Full GPU expected · saved-server<\/dd>/);
 await importConfig({text:async()=>JSON.stringify(placed)});
 assert.equal(form.elements.expected_placement.value,'gpu');assert.equal(form.elements.runtime_discovery.value,'ollama');
 assert.equal(JSON.parse(modelDiscoveryKey()).deployment.discovery,'ollama');
