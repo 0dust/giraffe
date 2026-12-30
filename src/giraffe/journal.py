@@ -157,7 +157,7 @@ class ProgressLine(BaseModel):
             try:
                 format_timeout_warning(warning)
                 usable = isinstance(warning["key"], str) and isinstance(warning["target"], str)
-            except (TypeError, KeyError, AttributeError) as error:
+            except (TypeError, KeyError, AttributeError, OverflowError) as error:
                 raise ValueError("Invalid timeout warning") from error
             if not usable:
                 raise ValueError("Invalid timeout warning")

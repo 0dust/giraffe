@@ -62,6 +62,9 @@ CASES = {
         "record", request_slot="x", budget_request_slot=1, sent="yes",
         record=json.loads(lines.record(1))["record"]), USER), (2, 2, 0, "user", True)),
     "invalid_timeout_warning": (journal(RECORDS, warning_line(finished=None), USER), (2, 2, 0, "user", True)),
+    "timeout_warning_with_huge_deadline": (
+        journal(lines.record(0), warning_line(deadline_seconds=10 ** 310), lines.record(1), USER),
+        (2, 2, 0, "user", True)),
     "timeout_warning_without_key": (journal(RECORDS, warning_line(key=None), USER), (2, 2, 0, "user", True)),
     "missing_header": (journal(RECORDS, USER, header=""), UNUSABLE),
     "older_header": (journal(RECORDS, USER, header=lines.line("header", schema_version="7")), UNUSABLE),

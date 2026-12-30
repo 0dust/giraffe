@@ -241,6 +241,14 @@ def test_a_stop_cause_naming_many_targets_is_kept(tmp_path):
     assert recover_evidence(tmp_path, {}).observations["stop_cause"]["text"] == text
 
 
+@pytest.mark.parametrize("saved,expected", [(None, 3), ("4", 3), (True, 3), (-1, 3), (2, 3), (5, 5)])
+def test_recovery_ignores_an_invalid_saved_dropped_count(tmp_path, saved, expected):
+    (tmp_path / "evidence.jsonl").write_text(lines.header() + lines.line("dropped", count=3) + lines.record(0))
+    report = recover_evidence(tmp_path, {"evidence_dropped_count": saved})
+    assert report.observations["evidence_dropped_count"] == expected
+    assert [request.id for request in report.requests] == ["0"]
+
+
 @pytest.mark.parametrize("view", ["state", "stop_fields"])
 def test_a_rejected_header_is_not_read_again_until_the_file_is_replaced(tmp_path, monkeypatch, view):
     path, live = tmp_path / "evidence.jsonl", live_journals()

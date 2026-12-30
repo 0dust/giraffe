@@ -344,7 +344,9 @@ def recover_evidence(directory: Path | str, meta: dict, *, pause=None) -> RunRep
     stop_cause = None
     scale_down = {}
     timeout_warnings = {}
-    dropped = meta.get("evidence_dropped_count", 0)
+    dropped = meta.get("evidence_dropped_count")
+    if type(dropped) is not int or dropped < 0:
+        dropped = 0
     preflight, snapshot = {}, None
     with stream:
         try:
