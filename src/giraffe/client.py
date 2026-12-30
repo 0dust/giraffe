@@ -35,9 +35,11 @@ from .caps import (
     MAX_GATEWAY_USAGE_TOKENS, MAX_SERVER_ID_CHARS, MAX_SERVER_MESSAGE_CHARS,
     MAX_TOKEN_EVIDENCE_PROBE_ATTEMPTS, MAX_TOOL_CALLS,
 )
+from giraffe.message_content import IMAGE_DATA_OMITTED, ImageData, without_quoted_images
 from giraffe.models import PrefillEvidence, PrefillPromptCounts, ReasoningOff, ReasoningOffResult, RequestRecord, RequestSpec, RunConfig, Target
 from .probe_questions import probe_messages
 from giraffe.logprobs import LogprobBudget, LogprobCollector
+from giraffe.token_comparison import answer_tokens, compares_tokens, separate_ids
 from giraffe.transport import HTTPClientPool, _finish_cleanup, inference_header_bindings
 
 logger = logging.getLogger(__name__)
@@ -259,8 +261,11 @@ def _redact_credential_echoes(message: str, secrets: Iterable[str]) -> str | Non
     return "".join(parts)
 
 
-def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = ()) -> str | None:
-    """A one-line, credential-redacted excerpt of a non-2xx response's own error message, or None."""
+def server_error_message(body: bytes, content_type: str | None, *, secrets: Iterable[str] = (),
+                         images: ImageData | None = None) -> str | None:
+    """A one-line excerpt of a non-2xx response's own error message, or None.
+
+    Credentials and data quoted from these images are redacted."""
     media_type = (content_type or "").partition(";")[0].strip().lower()
     is_json = media_type == "application/json" or media_type.endswith("+json")
     if not is_json and media_type not in {"", "text/plain", "text/html", "text/event-stream"}:
@@ -290,10 +295,12 @@ def server_error_message(body: bytes, content_type: str | None, *, secrets: Iter
     message = _LABELLED_AUTH.sub(REDACTED, message)
     message = _LABELLED_COOKIE.sub(REDACTED, message)
     message = sanitize(_LABELLED_KEY.sub(REDACTED, message))
+    # After every credential step: a credential must be matched whole.
+    message = without_quoted_images(message, images)
     if len(message) > MAX_SERVER_MESSAGE_CHARS:
         cut = MAX_SERVER_MESSAGE_CHARS - 1
         # Never leave a partial marker that reads like server text.
-        cut = next((match.start() for match in re.finditer(re.escape(REDACTED), message)
+        cut = next((match.start() for match in re.finditer(f"{re.escape(REDACTED)}|{IMAGE_DATA_OMITTED.pattern}", message)
                     if match.start() < cut < match.end()), cut)
         message = message[:cut].rstrip() + "…"
     return message or None
@@ -618,13 +625,24 @@ def _readable_texts(value: Any) -> list[str]:
             for text in (part.get("text"), part.get("summary")) if isinstance(text, str)]
 
 
+# Where servers return reasoning apart from the answer.
+REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
+
+
+def _counts_reasoning(data: dict[str, Any]) -> bool:
+    """Whether a reply event reports reasoning tokens. SGLang gives the count directly under usage."""
+    usage = data.get("usage")
+    return isinstance(usage, dict) and any(
+        isinstance(counts, dict) and bool(_token_count(counts.get("reasoning_tokens")))
+        for counts in (usage, usage.get("completion_tokens_details")))
+
+
 class _ReasoningOffCheck:
     """Compare a request for no reasoning with the reasoning the raw reply shows.
 
     It reads each reply event before validation, so a rejected reply keeps its evidence.
     """
 
-    _REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_details")
     _ANSWER_FIELDS = ("content", "refusal")
 
     def __init__(self, setting: str, recognized: bool):
@@ -635,17 +653,12 @@ class _ReasoningOffCheck:
         self.tokens_reported = False
 
     def observe(self, data: dict[str, Any], *, streaming: bool) -> None:
-        usage = data.get("usage")
-        if isinstance(usage, dict):
-            # SGLang reports the count directly under usage. Any count in any event is a report.
-            for counts in (usage, usage.get("completion_tokens_details")):
-                if isinstance(counts, dict) and _token_count(counts.get("reasoning_tokens")):
-                    self.tokens_reported = True
+        self.tokens_reported |= _counts_reasoning(data)  # Any count in any event is a report.
         choices = data.get("choices")
         for position, choice in enumerate(choices if isinstance(choices, list) else []):
             message = choice.get("delta" if streaming else "message") if isinstance(choice, dict) else None
             if isinstance(message, dict):
-                for field in (*self._REASONING_FIELDS, *self._ANSWER_FIELDS):
+                for field in (*REASONING_FIELDS, *self._ANSWER_FIELDS):
                     self.texts[position, field].extend(_readable_texts(message.get(field)))
 
     def result(self, *, valid: bool) -> ReasoningOff:
@@ -653,7 +666,7 @@ class _ReasoningOffCheck:
         for (_, field), parts in self.texts.items():
             text = "".join(parts)
             readable = _mask_reasoning_tags(text)
-            if field in self._REASONING_FIELDS:
+            if field in REASONING_FIELDS:
                 if readable.strip():
                     found.add("field")
                 continue
@@ -780,6 +793,8 @@ class LLMClient:
             max_connections = min(required["per_target_peak"], pool)
         self.max_connections = max_connections
         self.logprob_budget = LogprobBudget()
+        # Of every image the run sends, to remove from server errors.
+        self.images: ImageData | None = None
         self._client: httpx.AsyncClient | HTTPClientPool | None = None
         self._tls_context = _tls_context
         self._stream_drains: set[asyncio.Task[None]] = set()
@@ -1180,6 +1195,9 @@ class LLMClient:
         pending_live_chunks = 0
         conversation = spec.workload.get("selection") == "conversation"
         logprob_collector = LogprobCollector(spec.workload["top_logprobs"], self.logprob_budget) if spec.workload.get("logprobs") and stream else None
+        reported_tokens: list[Any] | None = [] if compares_tokens(spec) else None
+        returned_ids: dict[str, list[Any]] = {}
+        unread_content = separate_reasoning = False
         assistant_content_present = False
         assistant_extras: dict[str, list[str]] = {}
         answer_observed = False
@@ -1332,9 +1350,11 @@ class LLMClient:
         def receive(data: dict[str, Any], *, streaming: bool, observed_at: float) -> None:
             nonlocal last_answer, response_sequence, assistant_content_present, tool_output, reads_truncated
             nonlocal pending_live_first, finish_read_id, fingerprint_conflict, prefill_candidate
-            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output
+            nonlocal usage_consistent, previous_completion, previous_reasoning, previous_output, unread_content
+            nonlocal separate_reasoning
             if reasoning_off is not None:
                 reasoning_off.observe(data, streaming=streaming)
+            separate_reasoning |= _counts_reasoning(data)
             server_id = data.get("id")
             if (spec.cancel_after_chunks is not None and isinstance(server_id, str)
                     and len(server_id) > MAX_SERVER_ID_CHARS):
@@ -1345,8 +1365,9 @@ class LLMClient:
                     raise _ProtocolError(rc.INVALID_REQUEST_ID, "completion request ID changed during the response")
                 record.server_request_id = server_id
             model = data.get("model")
-            if isinstance(model, str) and model:
+            if isinstance(model, str) and model and model != record.observed_model:
                 record.observed_model = model
+                record._observed_models.add(model)
                 note_name("model", model)
             fingerprint = data.get("system_fingerprint")
             if isinstance(fingerprint, str) and fingerprint:
@@ -1430,6 +1451,9 @@ class LLMClient:
             choices = data.get("choices")
             if not isinstance(choices, list) or (not choices and not streaming):
                 raise _ProtocolError(rc.INVALID_CHOICES, "response is missing completion choices")
+            if reported_tokens is not None:
+                for field, event_ids in separate_ids(data).items():
+                    returned_ids.setdefault(field, []).extend(event_ids)
             if not choices:
                 return
             if len(choices) != 1 or not isinstance(choices[0], dict):
@@ -1483,6 +1507,15 @@ class LLMClient:
                         answer = _text(refusal)
             if logprob_collector is not None:
                 logprob_collector.add(choice.get("logprobs"))
+            separate_reasoning |= any(content.get(field) for field in REASONING_FIELDS)
+            if reported_tokens is not None:
+                token_data = choice.get("logprobs")
+                token_data = token_data.get("content") if isinstance(token_data, dict) else None
+                if isinstance(token_data, list):
+                    reported_tokens.extend(token_data)
+                # The record keeps none of these, except a refusal sent in place of an answer.
+                unread_content |= bool(content.get("function_call") or content.get("audio")
+                                       or record.refused and content.get("content") and content.get("refusal"))
             if spec.workload.get("logprobs") and not streaming:
                 record.logprob_evidence = self.logprob_budget.collect(choice.get("logprobs"), answer,
                                                           spec.workload["top_logprobs"])
@@ -1702,7 +1735,8 @@ class LLMClient:
                             # from the server's own state.
                             if secrets or response.status_code not in {401, 403}:
                                 record.server_message = server_error_message(
-                                    error_body, response.headers.get("content-type"), secrets=secrets)
+                                    error_body, response.headers.get("content-type"), secrets=secrets,
+                                    images=self.images)
                         if access_probe and response.status_code in (401, 403):
                             custom_header = self.config.gateway_access.auth_header
                             anonymous = (selected_headers.keys() == {"Accept"}
@@ -2064,6 +2098,10 @@ class LLMClient:
                 if record.workload.get("equality") == "whitespace":
                     answer = " ".join(answer.split())
                 record.answer_hash = hashlib.sha256(answer.encode()).hexdigest()
+            if reported_tokens is not None:
+                record.answer_tokens = answer_tokens(
+                    record, payload, reported_tokens, returned_ids=returned_ids, unread_content=unread_content,
+                    usage_consistent=usage_consistent, separate_reasoning=separate_reasoning)
             if not fingerprint_conflict:
                 record._prefill_candidate = prefill_candidate
             observe("terminal")
