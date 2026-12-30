@@ -268,8 +268,6 @@ def condition_for(scenario: str, workload: Mapping[str, Any] | None = None, conf
         parameters["input_tokens_target"] = details["requested_input_tokens"]
     elif workload.get("requested_input_tokens") is not None:
         parameters["input_tokens_approx"] = workload["requested_input_tokens"]
-    elif parameters.get("input_chars") is not None:
-        parameters["input_tokens_approx"] = (parameters["input_chars"] + 3) // 4
     rate = workload.get("rate_rps", workload.get("requests_per_second", workload.get("traffic_rate_rps")))
     if rate is not None:
         parameters["rate_rps"] = rate
@@ -479,6 +477,9 @@ def condition_aggregate(summary: Mapping[str, Any], *, verdict: str | None = Non
     statuses = dict(statuses if statuses is not None else summary.get("request_statuses") or {})
     failed = summary.get("failed", statuses.get("failed", 0) + statuses.get("timed_out", 0)) or 0
     not_started = max(0, planned - started) if planned is not None else None
+    # A merged plan can cover more requests than the observed segment.
+    if planned is not None and summary.get("sent") is not None:
+        summary = {**summary, "not_sent": max(0, planned - summary["sent"])}
     reason = summary.get("reason")
     terminal = summary.get("status") not in states.CONDITION_UNFINISHED
     explicit = verdict or summary.get("condition_verdict") or (summary.get("load_point_result") or {}).get("status")

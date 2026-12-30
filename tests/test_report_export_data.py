@@ -124,7 +124,7 @@ def test_an_unknown_selection_is_recorded_as_its_wire_error(monkeypatch):
     monkeypatch.setattr(run_wire, "saved_performance", failing)
     value = original(report)
     value["targets"][0]["windows"].append({"id": "broken"})
-    monkeypatch.setattr(run_wire, "saved_performance", lambda report, target=None, window=None:
+    monkeypatch.setattr(run_wire, "saved_performance", lambda report, target=None, window=None, **_:
                         value if window is None else failing(report, target, window))
     selections = report_export.performance_selections(report)
     assert selections["errors"][f"{value['selected_target']}|broken"] == "Unknown measurement window"

@@ -396,6 +396,28 @@ def test_cli_kpi_line_reports_tokens_per_arrival_for_grouped_itl():
     assert rows["Inter-token latency (ITL)"] == "200 ms (about 2.0 tokens/arrival)"
 
 
+def slow_report(gap):
+    """A 2780 ms answer with ``gap`` ms between tokens, beside a 3,000-token answer of the same length."""
+    slow=record("slow", end=2780, timing_schema=1, output_tokens=3, completion_tokens=3,
+        output_events=answer_events((100,1,1),(100+gap,2,1),(100+2*gap,3,1)))
+    return report([slow, record("fast", end=2780, output_tokens=3000, completion_tokens=3000)])
+
+
+@pytest.mark.parametrize("gap,itl,tpot", [(850, "850 ms", "850 ms/token"), (999.6, "1 s", "1 s/token"),
+                                          (1234.5, "1.23 s", "1.23 s/token")])
+def test_cli_kpi_lines_choose_readable_units_without_exponents(gap, itl, tpot):
+    from giraffe.performance import default_window_summaries
+    rows=dict(default_window_summaries(slow_report(gap))[0].rows)
+    assert rows == {"Completed request throughput": "0.719 req/s",
+        "Output token throughput (all requests)": "1,080 tok/s", "Response latency": "2.78 s",
+        "Time per output token (TPOT)": tpot, "Inter-token latency (ITL)": itl}
+
+
+def test_readable_cli_units_leave_the_saved_metric_in_milliseconds():
+    metric=summary(slow_report(850))["metrics"]["response_latency"]
+    assert (metric["value"], metric["unit"]) == (2780, "ms")
+
+
 def test_sessions_and_qualified_load_evidence_are_bound_instead_of_placeholder_rows():
     from giraffe.models import CheckResult
     r=record()

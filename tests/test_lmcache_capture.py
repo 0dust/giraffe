@@ -1,5 +1,6 @@
 """Capture one token range across tensor-parallel shards without importing LMCache."""
 
+from datetime import datetime
 from io import StringIO
 import json
 from types import SimpleNamespace
@@ -87,3 +88,27 @@ def test_single_rank_keeps_lookup_counts_without_private_fields():
 def test_require_worker_count():
     with pytest.raises(ValueError):
         Capture(StringIO(), 0)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_giraffe_reads_what_the_capture_writes(tmp_path, workers):
+    from giraffe.lmcache_evidence import attach_lmcache_events
+    from tests.test_lmcache_evidence import run, shown
+
+    ts = datetime.fromisoformat("2026-01-01T00:00:01+00:00").timestamp()
+    session = "chatcmpl-x-1234abcd"
+    path = tmp_path / "events.jsonl"
+    with path.open("w") as output:
+        collect = Capture(output, workers)
+        collect(event(LOOKUP, ts, session, prompt_tokens=1000, engine_hit_tokens=320,
+                      apc_covered_tokens=256, hit_tokens=512, l1_hit_tokens=512, l2_hit_tokens=0,
+                      request_hit_tokens=768, unfull_chunk_boundary=0))
+        for worker in range(workers):
+            collect(event(SUBMITTED, ts + .001, session))
+        for worker in range(workers):
+            collect(end(worker, ts + .002, 512, session))
+    value = run(768)
+    attach_lmcache_events(value, path)
+    evidence = value.observations["targets"]["t"]["lmcache_restore"]
+    assert evidence["requests"] == {"0": shown(320, 512, 64, 512, 0)}
+    assert evidence["skipped_lines"] == 0

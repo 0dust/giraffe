@@ -22,6 +22,7 @@ from tests.test_concurrent_load import run_load_virtual
 from tests.test_performance import record, report as make_report
 from tests.test_runner import FakeClient
 from tests.virtual_clock import run_virtual
+from tests.window_advice import assert_window_advice
 
 
 pytestmark = pytest.mark.usefixtures("local_tokenizer")
@@ -379,6 +380,7 @@ def test_executor_rows_hold_every_stage_invariant(monkeypatch, row):
         # the interrupted window closes a zero-length drain, so neither drains here.
         assert any(r.get("kind") == "drain" and r["end_ms"] > r["start_ms"] for r in rows), "latency rule: non-zero drains"
     outcomes = dict(assert_stage_invariants(value))
+    assert_window_advice(value)
     if row.startswith(("1 ", "3 ", "16", "17")):
         assert "load: agrees" in outcomes.values(), outcomes
     if row.startswith("19"):

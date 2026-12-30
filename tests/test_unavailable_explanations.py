@@ -217,6 +217,11 @@ def _old_pace(r):
     ({"first_read_output_tokens": None}, "final_only_usage"), ({"last_read_output_tokens": None}, "final_only_usage"),
     ({"last_read_output_tokens": 11}, "final_only_usage"),
     ({"tool_calls": [{"function": {"name": "test"}}]}, "tool_call"),
+    *[({"tool_calls": [{"function": {"name": "test"}}], **updates}, "tool_call") for updates in (
+        {"answer_reads": 0}, {"answer_reads": 1}, {"output_tokens": 1}, {"output_tokens": None}, {"last_output_ms": None})],
+    ({"tool_calls_stripped": True, "answer_reads": 0}, "tool_call"),
+    ({"tool_calls": [{"function": {"name": "test"}}], "valid": False}, "not_complete"),
+    ({"tool_calls": [{"function": {"name": "test"}}], "stream": False}, "not_streamed"),
     ({"reasoning": "private thought"}, "reasoning_unseparated"),
 ])
 def test_generation_pace_reason_matches_value(updates, code):
@@ -278,7 +283,7 @@ def test_empty_or_failed_window_uses_own_evidence_for_arrival_metrics(empty):
             continue
         assert row['cause'] == ('too_few_samples' if empty else 'data_missing'), (key, row)
         assert ('No requests fell' if empty else 'The request failed.') in row['reason']
-        assert ('Measurement menu' if empty else 'Fix the failing requests') in row['action']
+        assert ('Rerun with more requests.' if empty else 'Fix the failing requests') in row['action']
     assert '0 of 0' not in str(list(_all_rows(value.performance)))
 
 
@@ -289,8 +294,7 @@ def test_by_design_nonstreamed_gateway_never_blames_stream_setting():
         row = summary(value)['metrics'][key]
         assert row['cause'] == 'not_applicable'
         assert 'The reply was not streamed.' in row['reason']
-        assert 'Measurement menu' in row['action']
-        assert '--no-stream' not in row['action']
+        assert row['action'] is None  # No other window to open, and streaming is already on.
 
 
 def test_retained_reasoning_signals_and_missing_text_are_consistent():
@@ -359,13 +363,13 @@ def test_stale_profile_support_and_counter_reset_classification():
 def test_goodput_not_pooled_has_a_matching_next_step():
     facts = WindowFacts(issue_report(selected=('load',)), {}, [], [], [], 1)
     row = metric(label='Goodput', unit='req/s', source='test', target='t', window='full',
-                 reason='Separate load-point rates are not pooled; select one load-point window.')
+                 reason='Separate load-point rates are not pooled.')
     # The pooling rule is about load-point scope, so supply a nonempty valid window.
     r = record(check_ids=['load'])
     facts = replace(facts, population=[r], good=[r], cohort=[r], dispatched=[r])
     explain_window({'goodput': row}, {}, facts)
     assert row['cause'] == 'not_applicable'
-    assert row['action'] == 'Choose a single load point in the Measurement menu.'
+    assert row['action'] == 'Open the Load test results.'
 
 
 def test_observed_missing_usage_explains_token_timing_without_a_recorded_probe():
@@ -475,7 +479,7 @@ def test_goodput_respects_load_selection_and_window_ownership():
     assert '--checks access,serving,correctness,first_output,load' in row['action']
     row = summary(issue_report(selected=DEFAULT_CHECKS + ('load',)))['metrics']['goodput']
     assert row['cause'] == 'not_applicable'
-    assert 'Measurement menu' in row['action'] and '--checks' not in row['action']
+    assert row['action'] == 'Open the Load test results.'
 
 
 @pytest.mark.parametrize('dominant', ['tool_call', 'reasoning_unseparated', 'no_timing'])
@@ -528,7 +532,7 @@ def test_interference_execution_metadata_overrides_missing_manifest_toggle():
                    config={'targets': [{'name': 't'}], 'checks': ['load']})
     row = summary(value)['metrics']['decode_interference']
     assert row['cause'] == 'not_applicable' and 'matched' in row['reason']
-    assert 'Measurement menu' in row['action'] and 'Enable' not in row['action']
+    assert row['action'] == 'Open the Load test results.'
 
 
 OWNER_ROWS = {
@@ -551,10 +555,10 @@ def test_owner_applicability_precedes_missing_reply_data(empty):
     value.manifest['config']['checks'] = list(OWNER_ROWS)
     value.manifest['effective_checks'] = {check: {} for check in OWNER_ROWS}
     rows = summary(report(value.requests, config=value.manifest['config']))['metrics']
-    for keys in OWNER_ROWS.values():
+    for owner, keys in OWNER_ROWS.items():
         for key in keys:
             assert rows[key]['cause'] == 'not_applicable', (key, rows[key])
-            assert 'Measurement menu' in rows[key]['action']
+            assert rows[key]['action'] == f'Open the {CHECK_NAMES[owner]} results.'
 
 
 def test_gateway_design_does_not_imply_nonstreaming_without_recorded_codes():
@@ -735,8 +739,7 @@ def test_g1_explanations_never_contradict_window_identity(check, pattern, comple
     owner_explanations = {}
     for window in windows:
         if window['id'] == 'send-empty':
-            from giraffe.performance import _cohort_label, _window_summary
-            window['workload_label'] = _cohort_label(value.requests, value.observations['targets']['t'])[1]
+            from giraffe.performance import _window_summary
             rows = _window_summary(value, 't', window, value.requests, target['request_series'],
                                    value.observations['targets']['t'])['metrics']
         else:

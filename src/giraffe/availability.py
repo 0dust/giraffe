@@ -10,6 +10,7 @@ from .scoring_facts import scoring_gap
 
 CAUSES = ("check_not_selected", "data_missing", "too_few_samples", "not_applicable",
           "endpoint_unsupported", "not_configured", "collector_unavailable", "not_observed", "unknown")
+ELSEWHERE = {"not_applicable", "check_not_selected"}
 NO_ACTION_OK = {"not_applicable", "endpoint_unsupported", "not_observed"}
 FORBIDDEN_TEXT = ("No eligible observations in this scope.", "Collect eligible observations for this scope.",
     "Select the corresponding workload or transport to collect this measure.",
@@ -20,6 +21,11 @@ LIMITS = {"reason": 200, "action": 170}
 # Multi-word commands that fixed action texts contain; ``--checks`` commands are recorded as they are built.
 # Renderers keep each one whole, so a hint never splits a flag from its value.
 ACTION_COMMANDS = ("--retention all", "giraffe run --baseline REPORT")
+
+
+def window_action(label):
+    """The one sentence that sends the user to another Measurement window, by its menu label."""
+    return f'Choose "{label}" in the Measurement menu.'
 
 
 def action_commands(action, issued=()):
@@ -41,6 +47,10 @@ class Explanation:
     state: str | None = None
     full_reason: str | None = None
     full_action: str | None = None
+    # The kind of window ("full" or "stage") that may hold this measure; "full" unless set for the causes in
+    # ``ELSEWHERE``. ``explain_window`` names one only when its own summary has the value; ``action`` is the advice when
+    # none does, so it never names a window.
+    elsewhere: str | None = None
 
 
 def window_check_ids(window, cohort):
@@ -72,6 +82,8 @@ class WindowFacts:
     dispatched: list | None = None
     cache_den: int | None = None
     occupancy_average: float | None = None
+    # (measure, owning check, window kind) -> another offered window with a value, else None.
+    measured_in: object = None
 
     def __post_init__(self):
         from .models import CHECK_NAMES
@@ -130,8 +142,9 @@ class WindowFacts:
         arrival_patterns = {"constant", "poisson", "bursts", "steady_with_bursts"}
         self.arrival_pattern = bool(self.patterns.intersection(arrival_patterns))
         points = [r.load_point for r in self.cohort if r.load_point]
-        self.bursts_only = bool(self.patterns) and self.patterns <= {"bursts"}
-        self.all_bursty = bool(points) and all(point.get("bursts") or point.get("pattern") == "bursts" for point in points)
+        self.bursts_only = "bursts" in self.patterns and self.patterns <= {"bursts", "concurrent"}
+        arrivals = [point for point in points if point.get("pattern") != "concurrent"]
+        self.all_bursty = bool(arrivals) and all(point.get("bursts") or point.get("pattern") == "bursts" for point in arrivals)
         self.held_concurrency = self.load_window and bool(self.patterns) and self.patterns <= {"concurrent", "interference"}
         criteria = load.get("pass_criteria", {})
         self.latency_limits = any(criteria.get(key) is not None for key in ("max_first_answer_ms", "max_completion_ms"))
@@ -168,16 +181,25 @@ def applicability(check, f):
         from .models import CHECK_NAMES
         name = CHECK_NAMES[check]
         if not f.ran(check):
-            return Explanation("check_not_selected", f"{name} was not selected, and this measure comes from it.", f"Add it: {f.add_check(check)}.")
+            return Explanation("check_not_selected", f"{name} was not selected, and this window's workload does not record this measure.",
+                               f"Add it: {f.add_check(check)}.")
         if not f.owns(check):
             return Explanation("not_applicable", f"This window measures {f.window.get('workload_label', 'another workload')}, which is not part of {name}, so this measure does not apply.",
-                               f"Choose a {name} workload in the Measurement menu.")
+                               f"Open the {name} results.")
     return None
+
+
+def no_arrivals(key, reason):
+    """States what Load test needs for the measure; other checks may record it too, and then their window is named.
+    Whether other settings then validate, send requests or pass is not known here."""
+    steady = "Constant arrivals (load_test.patterns.constant.enabled) or Poisson arrivals"
+    needs = {"offered_rate": steady, "highest_acceptable_rate": steady + " without Bursts,"}.get(
+        key, "Constant arrivals (load_test.patterns.constant.enabled), Poisson arrivals or Bursts")
+    return Explanation("not_applicable", reason, f"Load test records this only with {needs} and never for interference.")
 
 
 # The client and scheduler choose these codes. Never inspect reply text, probe
 # metadata or missing timestamps here to reconstruct their decisions.
-ARRIVAL_ACTION = "Enable Constant arrivals (load_test.patterns.constant.enabled) in Load test settings."
 LATENCY_ACTION = "Set Maximum completion time per response (ms) (load_test.pass_criteria.max_completion_ms)."
 CHECK_OUTCOMES = "Open the request evidence in Outcomes."
 REASONS = {
@@ -195,7 +217,7 @@ REASONS = {
                                              "Raise Output cap (--max-output-tokens) so the model can finish reasoning and answer."),
     "tool_only_reply": Explanation("not_applicable", "Tool-call replies had no answer text.", "Use a workload that requests a text answer."),
     "tool_call": Explanation("not_applicable", "Tool-call replies lack a separate answer-token stream to time.", "Use a plain-text request."),
-    "not_streamed": Explanation("not_applicable", "The reply was not streamed.", "Choose a streamed workload in the Measurement menu."),
+    "not_streamed": Explanation("not_applicable", "The reply was not streamed.", "Turn streaming on (omit --no-stream)."),
     "no_content_event": Explanation("data_missing", "No qualifying streamed content event was observed.", "Check the streamed content events."),
     "no_reasoning": Explanation("not_applicable", "The reply had no reasoning content.", "No change is needed for replies without reasoning."),
     "reasoning_untimed": Explanation("data_missing", "Reasoning had no timestamp.", "Use a server parser that streams reasoning separately."),
@@ -230,8 +252,8 @@ REASONS = {
     "logprobs_not_returned": Explanation("endpoint_unsupported", "The endpoint returned no token boundaries.", "Check streamed logprobs.content."),
     "shape_unverified": Explanation("not_applicable", "Automatic logprobs were omitted for this request shape.", "Run a plain-text Generation check."),
     "disabled_by_request": Explanation("not_configured", "The request disabled logprobs.", "Remove the logprobs override from request_options."),
-    "not_scheduled": Explanation("not_applicable", "This request has no scheduled arrival time.", ARRIVAL_ACTION),
-    "held_concurrency": Explanation("not_applicable", "Requests at fixed concurrency have no scheduled arrival time.", ARRIVAL_ACTION),
+    "not_scheduled": no_arrivals("scheduled_ms", "This request has no scheduled arrival time."),
+    "held_concurrency": no_arrivals("scheduled_ms", "Requests at fixed concurrency have no scheduled arrival time."),
     "journal_not_retained": Explanation("data_missing", "The recovery journal does not retain this run-level observation.",
                                         "Let the workload finish and save the complete report."),
 }
@@ -289,8 +311,10 @@ def _measurement_action(code, item, f):
         return run_stop_action(f.run_stop[0])
     if code == "short_answer" and not f.ran("generation"):
         return f"Add Generation, which requests a longer answer: {f.add_check('generation')}."
-    if code == "not_streamed" and not f.configured_stream and not all(f.nonstreaming_by_design):
-        return "Turn streaming on (omit --no-stream)."
+    if code == "not_streamed" and (f.configured_stream or all(f.nonstreaming_by_design)):
+        return None
+    if code == "shape_unverified":
+        return None if f.ran("generation") else f"Run a plain-text Generation check: {f.add_check('generation')}."
     if code == "not_scheduled" and not f.ran("load"):
         return f"For arrival-based timing add Load test with an arrival rate: {f.add_check('load')}."
     return item.action
@@ -367,7 +391,7 @@ def no_replies(f):
             return Explanation("too_few_samples", f"{f.run_stop[1]} No request had been sent in this window.",
                                run_stop_action(f.run_stop[0]))
         return Explanation("too_few_samples", "No requests fell in this window.",
-                           "Choose a window that sent requests in the Measurement menu, or rerun with more requests.")
+                           "Rerun with more requests.")
     if not f.good:
         if any("outcome" in r.missing_reasons for r in f.population):
             return _counted(None, f.population, ("outcome",), f)
@@ -407,14 +431,13 @@ def request_rate(key, row, f):
     return Explanation("too_few_samples", f"This window has {f.d} dispatched request(s) spanning {span:g} ms; a rate needs a window longer than 0 s.", action)
 
 
-def fixed_concurrency():
-    return Explanation("not_applicable", "This Load test window holds a fixed concurrency, so requests have no scheduled arrival time.", ARRIVAL_ACTION)
+FIXED_CONCURRENCY = "This Load test window holds a fixed concurrency, so requests have no scheduled arrival time."
 
 
 def goodput(key, row, f):
     reason = row.get("reason") or "No scored and timing-qualified load-point evidence in this scope."
     if "not pooled" in reason:
-        return Explanation("not_applicable", reason, "Choose a single load point in the Measurement menu.")
+        return Explanation("not_applicable", reason, "Open the Load test results.", elsewhere="stage")
     if "unscored" in reason or (f.good and not f.answer_scored):
         gap = scoring_gap(f, "load")
         if gap:
@@ -427,11 +450,12 @@ def goodput(key, row, f):
 
 
 def load_owned(key, row, f):
-    if (key == "offered_rate" and f.bursts_only) or (key == "highest_acceptable_rate" and (f.bursts_only or f.all_bursty)):
-        return Explanation("not_applicable", "Bursts do not define a single steady arrival rate for this Load test window.",
-                           "Choose a Constant arrivals or Poisson arrivals window without Bursts in the Measurement menu.")
     if key in {"offered_rate", "drops", "highest_acceptable_rate"} and f.held_concurrency:
-        return fixed_concurrency()
+        return no_arrivals(key, FIXED_CONCURRENCY)
+    if key == "highest_acceptable_rate" and (f.bursts_only or f.all_bursty):
+        return no_arrivals(key, "Bursts were enabled, so this Load test tried no steady arrival rate without them.")
+    if key == "offered_rate" and f.bursts_only:
+        return no_arrivals(key, "Bursts do not define a single steady arrival rate for this Load test window.")
     if key == "latency_attainment":
         if not f.latency_limits:
             return Explanation("not_configured", "No first-answer or completion latency limit is configured for this Load test window.", LATENCY_ACTION)
@@ -440,7 +464,7 @@ def load_owned(key, row, f):
     if key in {"decode_interference", "response_interference"}:
         if f.interference_enabled:
             return Explanation("not_applicable", "This window has no matched short/long interference comparison; enabling interference alone does not create a comparison here.",
-                               "Choose an interference comparison in the Measurement menu.")
+                               "Open the Load test results.")
         from .load_test import workload_title
 
         label = workload_title("interference", f.interference_mode)
@@ -525,6 +549,14 @@ def telemetry(key, row, f):
                        "Check the recorded exporter collection status and required metric families.")))
 
 
+def error_rate(key, row, f):
+    reason = "No requests eligible for error accounting fell in this window."
+    if f.stop_affected:
+        return Explanation("too_few_samples", f"{f.run_stop[1]} {reason}", run_stop_action(f.run_stop[0]))
+    return Explanation("too_few_samples", reason,
+                       "See Outcomes for how these requests ended." if f.n else "Rerun with more requests.")
+
+
 def unknown_rule(key, row, f):
     return Explanation("unknown", f"Giraffe recorded no {row['label']} values in this window ({row['sample_count']} of {row['eligible_count']} eligible).",
                        "Open the request evidence for this workload and check whether the endpoint returned the fields this measure reads.")
@@ -532,7 +564,7 @@ def unknown_rule(key, row, f):
 
 RULES = {
     "request_throughput": request_rate, "dispatch_rate": request_rate,
-    "error_rate": lambda k, r, f: Explanation("too_few_samples", "No requests eligible for error accounting fell in this window.", "Check the request outcomes and the error-rate denominator."),
+    "error_rate": error_rate,
     "peak_concurrency": request_rate, "average_concurrency": request_rate,
     "delayed_intervals": event_loop, "timing_quality": request_rate,
     **dict.fromkeys(REQUEST_FIELDS, request_measurement),
@@ -603,6 +635,12 @@ def explain_window(metrics, distributions, facts):
                     explanation = rule(key, row, facts)
                 if journal and explanation.cause not in {"not_applicable", "not_configured"}:
                     explanation = journal
+            kind = explanation.elsewhere or ("full" if explanation.cause in ELSEWHERE else None)
+            if kind and facts.measured_in and (other := facts.measured_in(key, check, kind)):
+                explanation = replace(explanation, action=window_action(other["selection_label"]), full_action=None)
+                row["action_window"] = other["id"]
+                row.pop("full_action", None)
+                row.pop("action_commands", None)
             state = explanation.state or {
                 "not_applicable": "not_applicable", "endpoint_unsupported": "not_supported",
                 "check_not_selected": "not_collected", "collector_unavailable": "not_collected",
@@ -621,7 +659,14 @@ def explain_window(metrics, distributions, facts):
             row["action_commands"] = commands
         if key in distributions and distributions[key]["value"] is None:
             distributions[key].update({field: row[field] for field in
-                                       ("cause", "reason", "full_reason", "action", "full_action", "action_commands", "detail", "state", "partial") if field in row})
+                                       ("cause", "reason", "full_reason", "action", "full_action", "action_commands", "action_window", "detail", "state", "partial") if field in row})
+    # Non-streamed rows can share a reason but have different measured alternatives.
+    pace = metrics.get("generation_pace")
+    if pace and pace["value"] is None and facts.good and all(
+            r.missing_reasons.get("generation_pace") == "not_streamed" for r in facts.good):
+        actions = Counter(row["action"] for row in metrics.values() if row["value"] is None
+                          and all(row.get(field) == pace[field] for field in ("cause", "reason")))
+        availability = dict(cause=pace["cause"], reason=pace["reason"], action=actions.most_common(1)[0][0])
     if availability and (commands := action_commands(availability.get("full_action") or availability["action"], issued())):
         availability["action_commands"] = commands
 
