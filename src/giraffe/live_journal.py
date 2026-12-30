@@ -161,7 +161,8 @@ class LiveJournals:
         if line.budget_exempt or slot is None:
             return
         record = line.record
-        request = record.model_dump(mode="json", include=_REQUEST_FIELDS)
+        # Only what the row recorded: a default is not a measurement.
+        request = record.model_dump(mode="json", include=_REQUEST_FIELDS, exclude_unset=True)
         if record.tool_calls:
             request["tool_calls_stripped"] = True
         if record.prefill is not None:
@@ -174,7 +175,7 @@ class LiveJournals:
         self._track_request(run, {"event": "request_completed",
             "uncounted_evicted_completion": through is not None and slot <= through,
             "budget_request_slot": slot, "request": request, "intentional": record.intentional,
-            **{key: getattr(record, key) for key in (
+            **{key: request.get(key) for key in (
                 "input_chars", "requested_max_tokens", "requested_input_tokens")}},
             run["config"].get("max_requests"), source="replay")
         versions = run["request_versions"]

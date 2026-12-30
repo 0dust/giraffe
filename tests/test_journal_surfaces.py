@@ -101,6 +101,21 @@ async def test_surfaces_agree(tmp_path, case):
         assert len(report.observations["targets"].get("service", {}).get("timeout_warnings", [])) == warnings
 
 
+async def test_live_requests_show_only_recorded_measurements(tmp_path):
+    directory = running(tmp_path)
+    zeros = {"valid": False, "score": None, "elapsed_ms": 0, "first_output_ms": 0, "input_chars": 0,
+             "requested_max_tokens": 0, "requested_input_tokens": 0, "tool_calls_stripped": True}
+    (directory / "evidence.jsonl").write_bytes(journal(lines.record(0), lines.record(1, **zeros)))
+    async with browser(tmp_path) as api:
+        rows = (await api.get("/api/runs/cli")).json()["live_requests"]
+        assert (await api.get("/api/runs/cli/events?after=0")).json()["records"] == rows
+    recorded = {"target": "service", "fixture_id": "fixture", "scenario": "warm", "check_ids": ["serving"],
+                "started_at": "2026-10-27T10:00:00Z", "status": "completed", "intentional": False}
+    # The request window always carries the three request sizes; null means not recorded.
+    unknown = {"input_chars": None, "requested_max_tokens": None, "requested_input_tokens": None}
+    assert rows == [{"id": "0", "slot": 0, **recorded, **unknown}, {"id": "1", "slot": 1, **recorded, **zeros}]
+
+
 @pytest.mark.parametrize("stopped", [False, True])
 @pytest.mark.parametrize("case_id", ["stop_cause", "stop_reason"])
 @pytest.mark.parametrize("header", [True, False])
