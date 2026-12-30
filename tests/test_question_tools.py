@@ -651,7 +651,7 @@ def test_live_rows_the_journal_and_compact_rows_keep_the_tool_call_mark(monkeypa
         run_virtual(monkeypatch, run_suite(config, progress=progress.append))
     rows = [event["request"] for event in progress if event["event"] == "request_completed"
             and event["scenario"] == "pack_control"]
-    assert rows and all(row["tool_call_reply"] is True and "tool_calls" not in row for row in rows)
+    assert rows and all(row["tool_call_reply"] is row["tool_calls_stripped"] is True and "tool_calls" not in row for row in rows)
     assert "tool_call_reply" in COMPACT_REQUEST_FIELDS
 
 
@@ -678,7 +678,7 @@ async def test_recovered_journal_rows_keep_the_tool_call_mark(tmp_path):
     (directory / "evidence.jsonl").write_text("\n".join(map(json.dumps, lines)) + "\n")
     async with browser(tmp_path) as client:
         row, = (await client.get("/api/runs/live-tool")).json()["live_requests"]
-    assert row["tool_call_reply"] is True and "tool_calls" not in row
+    assert row["tool_call_reply"] is row["tool_calls_stripped"] is True and "tool_calls" not in row
 
 
 @pytest.mark.realtime(reason="uses the real Web app lifecycle")

@@ -2837,6 +2837,8 @@ class RequestRecord(PersistedModel):
             result.pop("response_warnings", None)
         if not self.tool_call_reply:
             result.pop("tool_call_reply", None)
+        if not self.tool_calls_stripped:
+            result.pop("tool_calls_stripped", None)
         for name in ("prefill", "prefill_prompt_counts", "prefill_build", "prefill_build_sha256",
                      "identity", "gateway_evidence",
                      "retry_after_seconds", "sent",
@@ -2957,6 +2959,8 @@ class RequestRecord(PersistedModel):
     # A saved question answered with complete tool calls, with or without text beside them.
     # The client decides this once. It stays when response bodies are not kept.
     tool_call_reply: bool = False
+    # The reply called a tool, and ``tool_calls`` no longer holds the calls because response bodies are not kept.
+    tool_calls_stripped: bool = False
     response_warnings: list[ResponseWarning] = Field(default_factory=list)
     valid: bool = False
     score: bool | None = None
@@ -3120,13 +3124,17 @@ class RequestRecord(PersistedModel):
         return self.stream and self.answer_reads >= 2 and self.max_stream_gap_ms is not None
 
     @property
+    def returned_tool_calls(self) -> bool:
+        return self.tool_call_reply or self.tool_calls_stripped or bool(self.tool_calls)
+
+    @property
     def generation_pace_reason(self) -> tuple[str, str] | None:
         """Why answer-read boundary counts cannot establish generation pace."""
         if not self.valid or self.status != "completed":
             return "not_complete", "A valid completed reply is required."
         if not self.stream:
             return "not_streamed", "Reply was not streamed."
-        if self.tool_call_reply:
+        if self.returned_tool_calls:
             return "tool_call", "Tool-call replies have no answer-token stream to time."
         if self.output_tokens is None:
             if self.completion_tokens is None:
@@ -3139,8 +3147,6 @@ class RequestRecord(PersistedModel):
         if (self.first_output_ms is None or self.last_output_ms is None
                 or self.last_output_ms <= self.first_output_ms):
             return "no_timing", "First/last answer times were not recorded."
-        if self.tool_calls:
-            return "tool_call", "Tool-call replies have no answer-token stream to time."
         first, last = self.first_read_output_tokens, self.last_read_output_tokens
         if first is None or last is None or not 0 < first < last <= self.output_tokens:
             return "final_only_usage", "Token counts at the first and last answer reads were not recorded."

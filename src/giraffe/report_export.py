@@ -103,7 +103,8 @@ def performance_selections(report: RunReport) -> dict:
     """The Performance tab's selections, each the `/api/runs/{id}/performance` value.
 
     Every target's default selection is embedded, with its default window and its
-    first EMBEDDED_WINDOWS_PER_TARGET windows; other windows are listed as not embedded.
+    first EMBEDDED_WINDOWS_PER_TARGET windows and every window their advice names; other
+    windows are listed as not embedded.
     The dispatch-ordered request series is shared by every selection of a target,
     as on the wire, so it is stored once per target; identical selections are
     stored once.
@@ -113,10 +114,11 @@ def performance_selections(report: RunReport) -> dict:
     keys: dict[str, int] = {}
     series: dict[str, Any] = {}
     errors: dict[str, str] = {}
+    measured: dict = {}
 
     def add(key: str, target: str | None, window: str | None) -> dict | None:
         try:
-            value = run_wire.saved_performance(report, target=target, window=window)
+            value = run_wire.saved_performance(report, target=target, window=window, measured=measured)
         except ValueError as error:
             errors[key] = str(error)
             return None
@@ -135,11 +137,18 @@ def performance_selections(report: RunReport) -> dict:
         name = available["target"]
         selected = add(f"{name}|", name, None)
         for entry in (selected or {}).get("targets", []):
-            for index, item in enumerate(entry.get("windows", [])):
-                if index < EMBEDDED_WINDOWS_PER_TARGET or item["id"] == entry.get("default_window"):
-                    add(f"{name}|{item['id']}", name, item["id"])
-                else:
-                    errors[f"{name}|{item['id']}"] = WINDOW_NOT_EMBEDDED
+            windows = [item["id"] for item in entry.get("windows", [])]
+            wanted = [wid for index, wid in enumerate(windows)
+                      if index < EMBEDDED_WINDOWS_PER_TARGET or wid == entry.get("default_window")]
+            for wid in wanted:  # Grows: advice in an embedded window must lead to an embedded window.
+                value = add(f"{name}|{wid}", name, wid)
+                for shown in (value or {}).get("targets", []):
+                    for row in shown["summaries"][wid]["metrics"].values():
+                        if row.get("action_window") and row["action_window"] not in wanted:
+                            wanted.append(row["action_window"])
+            for wid in windows:
+                if wid not in wanted:
+                    errors[f"{name}|{wid}"] = WINDOW_NOT_EMBEDDED
     return {"values": values, "keys": keys, "series": series, "errors": errors}
 
 

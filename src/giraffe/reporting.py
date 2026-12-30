@@ -4206,6 +4206,8 @@ def _without_response(record: RequestRecord) -> RequestRecord:
     if request_outcome(record) == "budget_exhausted":
         # Retain the existence of reasoning after removing its response body.
         updates["reasoning_stripped"] = True
+    if record.tool_calls:
+        updates["tool_calls_stripped"] = True
     if record.score_message:
         updates["score_message"] = _without_answer_excerpts(record.score_message)
     if record.logprob_evidence and record.logprob_evidence.tokens:
