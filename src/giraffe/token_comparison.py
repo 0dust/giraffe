@@ -43,6 +43,7 @@ from typing import Any
 
 from . import states
 from .conditions import condition_for
+from .message_content import IMAGE_DATA_OMITTED
 from .models import AnswerTokens, RequestRecord, RequestSpec, tokens_sha256
 
 IDENTICAL, SAME_BYTES, DIFFERENT, UNKNOWN = "identical", "same_bytes", "different", "unknown"
@@ -91,6 +92,7 @@ COMPARED_BY_BYTES = (
     "same bytes. To get token IDs, set request_options.return_token_ids to true on vLLM, or "
     "request_options.return_output_ids_in_sglext to true on SGLang.")
 SEQUENCE_NOT_SAVED = "sequence_not_saved"
+IMAGE_DATA_REMOVED = "image_data_removed"
 FINISH_REASON_DIFFERS = "finish_reason_differs"
 
 
@@ -260,7 +262,8 @@ def _compare(replies: dict[str, list[RequestRecord]]) -> dict[str, Any]:
         sequences = {side: next((reply.answer_tokens.sequence for reply in replies[side]
                                  if reply.answer_tokens.sequence is not None), None) for side in SIDES}
         if missing := [side for side in SIDES if sequences[side] is None]:
-            return result(DIFFERENT, SEQUENCE_NOT_SAVED, missing)
+            quotes_image = any(IMAGE_DATA_OMITTED.search(reply.output) for side in missing for reply in replies[side])
+            return result(DIFFERENT, IMAGE_DATA_REMOVED if quotes_image else SEQUENCE_NOT_SAVED, missing)
         return result(DIFFERENT, position=_first_difference(sequences["baseline"], sequences["current"]))
     if old.answer_tokens.text_sha256 != new.answer_tokens.text_sha256:
         return result(UNKNOWN, "text_differs")
@@ -344,6 +347,9 @@ def describe_token_comparison(comparison: dict[str, Any]) -> dict[str, Any]:
         sides = [side for side in SIDES if side in unsaved]
         notes.append(f"The first different token is unavailable because {_runs(sides)} did not keep every reply. "
                      f"Rerun {'them' if len(sides) == 2 else 'it'} keeping response text for all requests (--retention all).")
+    if any(row["reason"] == IMAGE_DATA_REMOVED for row in rows):
+        notes.append("The first different token is unavailable for replies that repeat image data, because Giraffe "
+                     "does not save that data or its tokens.")
     if any(row["compared_by"] == "bytes" for row in rows):
         notes.append(COMPARED_BY_BYTES)
     if any(row["status"] == DIFFERENT and 1 in (row[side]["replies"] for side in SIDES) for row in rows):

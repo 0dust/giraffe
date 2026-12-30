@@ -1263,8 +1263,9 @@ def remove_quoted_images(record: RequestRecord, images: ImageData) -> None:
     A server can put it in any field, and a faulty one can return one question's data to another."""
     if not images:
         return
-    output, evidence = record.output, record.logprob_evidence
-    record.logprob_evidence = None  # Split into tokens, so it is not searched but dropped with the output's data.
+    output, evidence, tokens = record.output, record.logprob_evidence, record.answer_tokens
+    # Split into tokens, so these are not searched. Their tokens are dropped with the output's data.
+    record.logprob_evidence = record.answer_tokens = None
     for name in type(record).model_fields:
         value = getattr(record, name)
         cleaned = without_quoted_images(value, images)
@@ -1273,6 +1274,8 @@ def remove_quoted_images(record: RequestRecord, images: ImageData) -> None:
     changed = record.output != output
     # Kept tokens always rebuild the output, from their text or their bytes.
     record.logprob_evidence = evidence.model_copy(update={"tokens": []}) if evidence and changed else evidence
+    # The digests are of the reply as received, so replies that quote different data still differ.
+    record.answer_tokens = tokens.model_copy(update={"sequence": None}) if tokens and changed else tokens
     if record.answer_diff and changed:
         # Its positions point into the output.
         record.answer_diff = record_answer_difference(record, record.evaluation.scorer, record.evaluation.expected)[1]

@@ -1,5 +1,6 @@
 """Exact token comparison between two runs at temperature 0."""
 
+import base64
 import functools
 import itertools
 import json
@@ -10,6 +11,8 @@ from typing import get_args
 import pytest
 
 from giraffe.cli import main
+from giraffe.fixtures import remove_quoted_images
+from giraffe.message_content import ImageData, content_text
 from giraffe.models import AnswerTokens, RequestRecord
 from giraffe.report_html import WRITTEN, write_report_html
 from giraffe.reporting import _has_response, _retained, _without_response, compare_baseline, write_report
@@ -815,7 +818,11 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
     token data of each event, as vLLM does. ``count`` is the server's own token count. ``keep`` skips retention.
     ``whole`` turns streaming off and adds these fields to the choice.
     """
-    healthy = _Scenario._logprobs
+    healthy, completion = _Scenario._logprobs, _Scenario._completion
+
+    def complete(self, payload):  # The endpoint reads text only.
+        return completion(self, {**payload, "messages": [
+            {**message, "content": content_text(message.get("content"))} for message in payload["messages"]]})
 
     def data(value):
         return "data", f"data: {json.dumps(value)}\n\n".encode()
@@ -846,7 +853,8 @@ def measured_run(monkeypatch, answer, *, mode="logprob_healthy", retention="all"
 
     with monkeypatch.context() as patch, SimEndpoint(mode=mode, first_token_delay=.01) as endpoint:
         patch.setattr(_Scenario, "_logprobs", reply_with_usage)
-        endpoint._answer = lambda question: answer if question == prompt else "ready"
+        patch.setattr(_Scenario, "_completion", complete)
+        endpoint._answer = lambda question: answer if question == content_text(prompt) else "ready"
         report = run_virtual(patch, run_suite(config(
             endpoint, checks=["correctness"], stream=whole is None, request_source="request_pack", retention=retention, max_memory_mb=0,
             request_options={"temperature": 0, **options}, request_pack={"version": 1, "cases": [{
@@ -868,6 +876,44 @@ def test_two_engines_are_compared_by_ids_alone(monkeypatch, tmp_path, capsys, lo
         assert "Identical · 3 tokens" in compare_cli(capsys, *paths)[1]
     for paths in ((waited, other), (other, waited)):
         assert "First difference at token 3 · 3 → 3 tokens" in compare_cli(capsys, *paths)[1]
+
+
+@pytest.mark.parametrize("ids,same", [(False, "same_bytes"), (True, "identical")])
+def test_quoted_image_data_is_compared_but_never_saved(monkeypatch, tmp_path, capsys, local_tokenizer, ids, same):
+    # A text-only server can turn the image into prompt text, so its model sees and repeats the data.
+    images = [base64.b64encode(bytes(range(first, first + 90))).decode() for first in (0, 100)]
+    question = [{"type": "text", "text": "Which fruit?"}, *(
+        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}} for data in images)]
+
+    def run(name, data, retention="all"):
+        pieces = ["apple ", *(data[at:at + 4] for at in range(0, len(data), 4))]
+        numbers = [int.from_bytes(piece.encode()) for piece in pieces] if ids else None
+        report = measured_run(monkeypatch, "".join(pieces), prompt=question, count=len(pieces), logprobs=True, keep=True,
+                              retention=retention, whole={"logprobs": {"content": entries(*pieces, ids=numbers)}})
+        path = saved(report, tmp_path / name)
+        contents = (tmp_path / name / "report.json").read_text()
+        assert not any(str(form) in contents for piece in pieces[5:9]
+                       for form in (piece.encode().hex(), int.from_bytes(piece.encode())))
+        return path
+
+    before, again, other = (run(name, data) for name, data in zip(("before", "again", "other"), (*images[:1] * 2, images[1])))
+    unsaved = run("unsaved", images[1], retention="none")
+    rows = compare_cli(capsys, before, again)[2]["token_comparison"]["local"]["rows"]
+    assert {(row["status"], row["reason"]) for row in rows} == {(same, None)}
+    for after in (other, unsaved):
+        # Both saved answers read "apple [image data omitted ...]". Their tokens still differ.
+        _, text, result = compare_cli(capsys, before, after)
+        assert {(row["status"], row["reason"]) for row in result["token_comparison"]["local"]["rows"]} == {("different", "image_data_removed")}
+        assert "Different · position not saved · 31 → 31 tokens" in text
+        assert "Giraffe does not save that data or its tokens" in text and "--retention all" not in text
+
+
+def test_an_image_never_changes_token_evidence_that_does_not_quote_it():
+    # Digests and token bytes are hexadecimal, which is also valid image data.
+    record = reply("a", "a" * 40, *STORY)
+    evidence = record.answer_tokens.model_copy(deep=True)
+    remove_quoted_images(record, ImageData([f"{evidence.sha256}{evidence.request_sha256}{evidence.sequence[0]}"]))
+    assert record.answer_tokens == evidence
 
 
 def story_with_ids(monkeypatch, *ids, **changes):
@@ -1005,7 +1051,10 @@ def city_call(city):
     ("reasoning_or_tool_call", {"tool_calls": [{"index": 0, "id": "a", "type": "function", "function": city_call("Rome")}]},
      {"tool_calls": [{"index": 0, "id": "b", "type": "function", "function": city_call("Oslo")}]},
      {"count": 9, "finish": "tool_calls"}),
-], ids=["hidden_reasoning", "one_hidden_reasoning_token", "no_count", "function_call", "function_call_cut_off", "tool_call"])
+    ("token_data_incomplete", *({"reasoning_details": [{"type": "reasoning.text", "text": text}]} for text in ("Rome", "Oslo")),
+     {"count": 1}),
+], ids=["hidden_reasoning", "one_hidden_reasoning_token", "no_count", "function_call", "function_call_cut_off", "tool_call",
+        "reasoning_details"])
 def test_streamed_replies_with_unlisted_content_are_unknown(monkeypatch, local_tokenizer, reason, first, second, server):
     runs = [measured_run(monkeypatch, "Checking", deltas=[({"content": "Checking"}, ["Checking"]), (extra, None)], **server)
             for extra in (first, second)]

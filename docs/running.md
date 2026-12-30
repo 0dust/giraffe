@@ -824,7 +824,7 @@ change the prompt or the reply, so it counts as a different request.
 | Identical | Every reply in both runs has the same token IDs. |
 | Same token bytes | The tokens spell the same bytes one by one, but Giraffe found no IDs to prove that they are the same tokens. |
 | First difference at token N | The first N − 1 tokens match. N counts from 1. When one reply is the start of the other, N is the first extra token. Without IDs it reads "First different bytes at token N". |
-| Different · position not saved | The tokens differ, but a run did not keep them. |
+| Different · position not saved | The tokens differ, but a run did not keep them. Giraffe never keeps the tokens of a reply that repeats [image data](workloads.md#images-in-saved-questions). |
 | Same tokens, different ending | The tokens match, but the finish reasons do not. |
 | Unknown | The evidence cannot settle it. The reason follows, and names the run it applies to. |
 

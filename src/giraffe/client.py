@@ -1505,7 +1505,7 @@ class LLMClient:
                 if isinstance(token_data, list):
                     reported_tokens.extend(token_data)
                 # The record keeps none of these, except a refusal sent in place of an answer.
-                unread_content |= bool(content.get("function_call") or content.get("audio")
+                unread_content |= bool(content.get("function_call") or content.get("audio") or content.get("reasoning_details")
                                        or record.refused and content.get("content") and content.get("refusal"))
             if spec.workload.get("logprobs") and not streaming:
                 record.logprob_evidence = self.logprob_budget.collect(choice.get("logprobs"), answer,
