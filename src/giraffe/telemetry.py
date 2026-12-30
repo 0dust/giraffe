@@ -741,8 +741,10 @@ def _parse_mtplx(payload, target, config):
     }
 
 
-def _cached_source_created(lines):
-    """When each cached-source series was created, by labels, and whether every such line was readable."""
+def _cached_source_created(lines, max_age_seconds):
+    """When each cached-source series was created, by labels, and whether every such line is usable.
+
+    A stale or duplicate line may describe an earlier server process."""
     created = {}
     for line in lines:
         name = re.match(r"\s*([^\s{]+)", line)
@@ -752,7 +754,10 @@ def _cached_source_created(lines):
         labels = strict_labels(match[2]) if match else None
         if labels is None or not math.isfinite(value := float(match[3])):
             return {}, False
-        created[tuple(sorted(labels.items()))] = value
+        key, age = tuple(sorted(labels.items())), time.time() - float(match[4]) / 1000 if match[4] else 0
+        if key in created or age > max_age_seconds or age < -5:
+            return {}, False
+        created[key] = value
     return created, True
 
 
@@ -796,7 +801,7 @@ def parse(body, target, config, *, host=False):
     passes += [{name} for name in SOURCE_COUNTERS if name in mapping and name in body]
     created = {}
     if CACHED_PROMPT_SOURCE_COUNTER in mapping:
-        created, valid = _cached_source_created(lines)
+        created, valid = _cached_source_created(lines, config.metrics_max_age_seconds)
         if not valid:
             invalid_families.add(CACHED_PROMPT_SOURCE_FAMILY)
     for index, names in enumerate(passes):

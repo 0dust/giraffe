@@ -1490,8 +1490,9 @@ output, so the two tables can differ while requests are in flight.
 
 A server restart also excludes the interval. Giraffe detects one when a counter
 falls, or when the creation times in `vllm:prompt_tokens_cached_by_source_created`
-change or appear in only one scrape. If vLLM does not expose creation times, a
-restart goes unnoticed when every counter has already reached its earlier value.
+change or appear in only one scrape. Stale or duplicate creation times also
+exclude the interval. If vLLM does not expose creation times, a restart goes
+unnoticed when every counter has already reached its earlier value.
 
 For vLLM speculative decoding, **Server observations** in the live UI and exported
 HTML report draft count, proposed/accepted token counts, average proposed tokens

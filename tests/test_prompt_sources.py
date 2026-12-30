@@ -1,6 +1,7 @@
 """Run-level vLLM evidence. No model, GPU or remote exporter required."""
 
 import json
+import time
 
 import pytest
 
@@ -176,6 +177,24 @@ def test_restart_without_a_falling_counter_is_excluded():
 def test_creation_times_may_be_absent_but_not_appear_or_vanish(before, after, expected):
     pair = snapshot(cached([0, 0, 0, 0, 0], before), 0), snapshot(cached([0, 992, 0, 0, 0], after), 1)
     assert values(tiers(*pair)) == expected
+
+
+@pytest.mark.parametrize("evidence", ["stale", "fresh", "old-last", "old-first"])
+def test_creation_times_must_be_fresh_and_unique(evidence):
+    """A metrics relay can serve the new process's totals with the old process's creation times."""
+    totals = cached([0, 0, 992, 0, 0], None)
+    old = cached([0] * 5).removeprefix(cached([0] * 5, None))
+    new = cached([0] * 5, 2000).removeprefix(cached([0] * 5, None))
+    age = {"stale": 90, "fresh": 1}.get(evidence)
+    created = {"old-last": new + old, "old-first": old + new}.get(evidence) or "".join(
+        f"{line} {int((time.time() - age) * 1000)}\n" for line in old.splitlines())
+    pair = (snapshot(body([5, 0, 0]) + cached([0] * 5), 0),
+            snapshot(body([11, 0, 992]) + totals + created, 2))
+    expected = [0, 0, 992, 0, 0] if evidence == "fresh" else [None] * 5
+    assert values(tiers(*pair)) == expected
+    assert values(breakdown(*pair)) == [6, 0, 992]
+    series = telemetry.summarize({"snapshots": list(pair)}, .95)["series"]
+    assert [row["delta"] for row in series if row["name"] == CACHED] == expected
 
 
 GOOD = cached([10, 1002, 10, 10, 10])
