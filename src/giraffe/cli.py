@@ -1014,11 +1014,16 @@ def _main(argv: list[str] | None = None) -> int:
             host_memory = {target.get("target"): target.get("host_memory") for target in targets}
             prefill_rates = {target["target"]: rates for target in targets if "prefill_rates" in target
                              and (rates := comparison_target_for_display(target).get("prefill_rates"))}
+            token_comparisons = {target["target"]: target["token_comparison"] for target in targets
+                                 if "token_comparison" in target}
             if json_output:
                 details = {"prefill_rates": prefill_rates} if prefill_rates else {}
+                if token_comparisons:
+                    details["token_comparison"] = token_comparisons
                 emit(status, exit_code, run_id=current.run_id, comparison=summary, host_memory=host_memory, **details)
             else:
-                from giraffe.summary_text import host_memory_comparison_lines, prefill_comparison_lines
+                from giraffe.summary_text import (host_memory_comparison_lines, prefill_comparison_lines,
+                                                  token_comparison_lines)
                 print(f"Baseline ({summary['reference']['name']}): {summary['reference']['acceptance']}")
                 print(f"Current ({current.run_id}): {summary['current_acceptance']}")
                 for sentence in summary.get("load_levels", []):
@@ -1028,6 +1033,9 @@ def _main(argv: list[str] | None = None) -> int:
                     print(improvement)
                 for name, rates in prefill_rates.items():
                     for indent, line in prefill_comparison_lines(rates, name if len(targets) > 1 else None):
+                        print(f"{'  ' * indent}{line}")
+                for name, comparison in token_comparisons.items():
+                    for indent, line in token_comparison_lines(comparison, name if len(targets) > 1 else None):
                         print(f"{'  ' * indent}{line}")
                 for name, comparison in host_memory.items():
                     lines = host_memory_comparison_lines(comparison)

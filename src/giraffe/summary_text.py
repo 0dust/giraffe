@@ -680,6 +680,20 @@ def prefill_comparison_lines(rates: list[dict], target: str | None = None) -> li
     return lines
 
 
+MAX_TOKEN_ROWS = 10
+
+
+def token_comparison_lines(comparison: dict, target: str | None = None) -> list[SectionLine]:
+    """Render the described token comparison shared by run and compare."""
+    lines: list[SectionLine] = [(0, titled(comparison["title"], target or "", comparison["headline"]))]
+    lines.extend((1, f"{row['prompt']} ({row['scope']}; replies {row['replies']}): {row['result']}")
+                 for row in comparison["rows"][:MAX_TOKEN_ROWS])
+    if (more := len(comparison["rows"]) - MAX_TOKEN_ROWS) > 0:
+        lines.append((1, f"{number(more)} more in the JSON output."))
+    lines.extend((1, note) for note in comparison["notes"])
+    return lines
+
+
 def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[SectionLine]]:
     """The comparison the way the run-detail page words it (``renderDeploymentChange`` in app.js)."""
     comparison = data["summary"]
@@ -701,6 +715,8 @@ def _baseline_section(summary: RunSummary, data: dict) -> tuple[str, list[Sectio
     for target in data["targets"]:
         if "prefill_rates" in target and (rates := comparison_target_for_display(target).get("prefill_rates")):
             lines.extend(prefill_comparison_lines(rates, target.get("target") if summary.multi else None))
+        if "token_comparison" in target:
+            lines.extend(token_comparison_lines(target["token_comparison"], target.get("target") if summary.multi else None))
         diff, placement, host_memory = (target.get(key) for key in ("configuration_diff", "placement", "host_memory"))
         if not (diff or placement or host_memory):
             continue

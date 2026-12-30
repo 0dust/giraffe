@@ -55,6 +55,7 @@ from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evid
                       run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
+from .token_comparison import UNKNOWN as TOKENS_UNKNOWN, compare_tokens, describe_token_comparison
 from .traffic import load_rate_text
 from .transport import inference_header_bindings
 
@@ -4107,10 +4108,18 @@ def compare_baseline(report: RunReport, baseline: RunReport) -> RunReport:
         )
         if prefill_rates:
             entry["prefill_rates"] = prefill_rates
+        token_comparison = compare_tokens([record for record in report.requests if record.target == name],
+                                          [record for record in baseline.requests if record.target == name])
+        if token_comparison:
+            entry["token_comparison"] = describe_token_comparison(token_comparison)
         if show_no_verdict_metrics:
-            headline = ("No pass/fail metrics were comparable. Prompt processing rates are reported separately."
-                        if any(row["tokens_per_second"] is not None for row in prefill_rates)
-                        else "Nothing comparable between the runs.")
+            separate = [label for label, compared in (
+                ("Prompt processing rates", any(row["tokens_per_second"] is not None for row in prefill_rates)),
+                ("Token comparisons", token_comparison and any(row["status"] != TOKENS_UNKNOWN
+                                                               for row in token_comparison["rows"])),
+            ) if compared]
+            headline = (f"No pass/fail metrics were comparable. {' and '.join(separate).capitalize()} are reported separately."
+                        if separate else "Nothing comparable between the runs.")
             summary = f"{headline} {summary.lstrip()}" if summary else headline
             entry["summary"] = summary
         entry["comparability"] = states.worst_baseline_comparability([
@@ -4223,6 +4232,8 @@ def _without_response(record: RequestRecord) -> RequestRecord:
         updates["score_message"] = _without_answer_excerpts(record.score_message)
     if record.logprob_evidence and record.logprob_evidence.tokens:
         updates["logprob_evidence"] = record.logprob_evidence.model_copy(update={"tokens": []})
+    if record.answer_tokens and record.answer_tokens.sequence is not None:
+        updates["answer_tokens"] = record.answer_tokens.model_copy(update={"sequence": None})
     if record.tool_conversation:
         updates["tool_conversation"] = {**record.tool_conversation, "final_content": None,
             "calls": [{**call, "result": None} for call in record.tool_conversation["calls"]]}
@@ -4240,6 +4251,7 @@ def _has_response(record: RequestRecord) -> bool:
     return bool(record.output or record.reasoning or record.tool_calls or record.assistant_message
                 or record.server_message
                 or (record.logprob_evidence and record.logprob_evidence.tokens)
+                or (record.answer_tokens and record.answer_tokens.sequence)
                 or (record.judgement and any(v.reason for v in record.judgement.votes))
                 or (record.tool_conversation and (record.tool_conversation.get("final_content")
                     or any(call.get("result") is not None
