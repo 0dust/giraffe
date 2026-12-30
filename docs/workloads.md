@@ -744,6 +744,9 @@ requests. The report's **First request after restart** section names the questio
 gives its time to first visible answer and completion time, separately from the time
 from restart to ready.
 
+- A question with [images](#images-in-saved-questions) can be chosen. The report keeps no image
+  data, so rerunning a saved run needs `--request-pack FILE`, even when no selected check uses
+  your questions.
 - The request is not scored, and an AI judge never sees it. The question still runs
   normally in the checks that use your questions.
 - As with the built-in question, the attempt that made the server ready counts toward

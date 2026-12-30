@@ -1831,8 +1831,8 @@ def image_warnings(config: RunConfig | ConfigDraft) -> list[str]:
     from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
     from giraffe.question_stack import question_images
 
-    if active_pack(config):
-        count = sum(question_images(case.messages) > 0 for case in config.request_pack.cases)
+    if cases := config.sent_pack_cases():
+        count = sum(question_images(case.messages) > 0 for case in cases)
     elif custom_fixtures_used(config):
         try:
             count = sum(question_images(spec.messages) > 0 for spec in load_custom_fixtures(config.custom_fixtures))

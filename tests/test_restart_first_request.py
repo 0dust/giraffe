@@ -14,16 +14,19 @@ from giraffe.cli_parser import configuration, parser
 from giraffe.dataset_import import try_example_config
 from giraffe.first_request import first_request_lines
 from giraffe.invocation import cli_invocation
+from giraffe.message_content import without_pack_images
 from giraffe.models import ConfigDraft, RequestRecord, RunConfig
 from giraffe.planning import request_plan
-from giraffe.reporting import compare_baseline
+from giraffe.reporting import compare_baseline, write_report
 from giraffe.request_outcome import request_outcome
-from giraffe.request_pack import pack_preview, pack_specs, restart_first_spec
+from giraffe.request_pack import JUDGING_NOTICE, pack_preview, pack_specs, restart_first_spec
 from giraffe.run_wire import api_report
 from giraffe.web import create_app
 from tests.test_gateway_attribution_review import restart_hook
+from tests.test_image_questions import CANARY, IMAGE, OMITTED, data_url
 from tests.test_server_error_message import mock_http
 from tests.test_ui_question_navigation import navigation_browser
+from tests.test_ux_catalogue import browser_logic
 from tests.test_ux_results import run_render_checks
 from tests.virtual_clock import run_virtual
 
@@ -507,6 +510,65 @@ def test_the_plan_warns_about_the_built_in_request_only_when_it_is_sent():
     assert warned(targets=[TARGET, TARGET | {"name": "second", "restart_command": None}])
     # Warm requests still use the built-in limits after the chosen question.
     assert warned(checks=["serving"]) and warned(checks=["first_output"])
+
+
+def image_pack(data=IMAGE):
+    parts = [{"type": "text", "text": "Which fruit?"}, {"type": "image_url", "image_url": {"url": data_url(data), "detail": "low"}}]
+    return {"version": 1, "cases": [
+        {"fixture_id": "fruit", "messages": [{"role": "user", "content": parts}], "scorer": "contains", "expected": "apple"},
+        PACK["cases"][1]]}
+
+
+@pytest.mark.parametrize("checks", [["access"], ["access", "correctness"]])
+@pytest.mark.parametrize("failure", [503, 30])
+def test_an_image_question_is_sent_unchanged_and_saved_without_its_image(monkeypatch, tmp_path, checks, failure):
+    pack = image_pack()
+    server = Server(monkeypatch, failure, lambda body: answer(body, f"An apple. {data_url()}"))
+    report, observed, lines = run(monkeypatch, configured(
+        checks=checks, request_pack=pack, restart_first_case="fruit", retention="all"))
+    # The same bytes both times, even when no selected check uses the saved questions.
+    assert [body["messages"] for body in server.wire[:2]] == [pack["cases"][0]["messages"]] * 2
+    assert observed["restart"]["status"] == states.RESTART_READY and len(observed["readiness_requests"]) == 2
+    assert lines[0] == "Question: fruit" and lines[3].startswith("Retry: answered. First visible answer after ")
+    assert OMITTED in str(report.requests[1].evaluation) and "[image data omitted " in report.requests[1].output
+    markdown(report, tmp_path)
+    write_report(report, tmp_path)
+    saved = {path.name: path.read_text() for path in tmp_path.rglob("*") if path.is_file()}
+    assert {"report.json", "summary.md"} <= set(saved) and not [name for name, text in saved.items() if CANARY in text]
+
+
+@pytest.mark.parametrize("checks", [["access"], ["correctness"]])
+def test_a_saved_image_question_needs_its_image_only_when_it_is_sent(checks):
+    settings = {"checks": checks, "restart_first_case": "fruit",
+                "request_pack": without_pack_images({"request_pack": image_pack()})["request_pack"]}
+    with pytest.raises(ValidationError, match="does not keep image data"):
+        configured(**settings)
+    assert ConfigDraft.model_validate({"targets": [TARGET], "request_source": "request_pack", **settings})
+    if checks == ["access"]:
+        assert configured(**settings | {"restart_first_case": "other"})
+        assert configured(**settings | {"restart_target": None})
+
+
+def test_the_plan_says_the_first_request_includes_an_image():
+    def noted(case):
+        config = configured(checks=["access"], request_pack=image_pack(), restart_first_case=case)
+        return any(warning.startswith("1 saved question includes images.") for warning in request_plan(config)["warnings"])
+    assert noted("fruit") and not noted("other")
+
+
+@pytest.mark.realtime(reason="runs the UI harness in a Node subprocess")
+def test_the_request_preview_describes_an_image_question_sent_only_after_the_restart():
+    config = configured(checks=["access"], request_pack=image_pack(), restart_first_case="fruit",
+                        judging={"judges": [{"name": "judge", "url": "http://judge", "model": "j"}]})
+    preview = pack_preview(config) | {"warnings": [JUDGING_NOTICE, "Another warning"]}
+    browser_logic(f"const preview={json.dumps(preview)};state.config={config.model_dump_json()};" + r"""
+state.requestPreview={status:'current',revision:state.configRevision,route:state.routeVersion,config:state.config,data:preview};
+nodes['#request-pack-preview']={innerHTML:''};renderRequestPreview();
+const markup=nodes['#request-pack-preview'].innerHTML;
+assert.match(markup,/Only the first request after the restart uses this dataset\./);
+assert.match(markup,/12 input characters · 1 image · weight/);
+assert.match(markup,/Another warning/);assert.doesNotMatch(markup,/AI judging runs after target traffic/);
+""")
 
 
 @pytest.mark.realtime(reason="drives the setup form in a Node subprocess")

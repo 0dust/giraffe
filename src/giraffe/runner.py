@@ -369,7 +369,9 @@ class _Run:
         self.custom_sha256: str | None = None
         if custom_fixtures_used(config):
             self.load_custom_specs, self.custom_sha256 = custom_fixture_snapshot(config.custom_fixtures)
-        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs) if question_images(spec.messages)]
+        self.restart_first = restart_first_spec(config) if config.restart_target else None
+        questions = [spec for spec in (*self.pack_specs, *self.load_custom_specs, self.restart_first)
+                     if spec and question_images(spec.messages)]
         self.images = image_data(message for spec in questions for message in spec.messages)
         for spec in questions:
             spec.prepare_images()
@@ -1192,7 +1194,7 @@ async def _target(run: _Run, target: Target, fixtures: dict, *, defer_attributio
                     restart["health_polls"] = []
                     ended = "time"  # which exit ended readiness: time, stop, or the probe's record
                     record = None
-                    chosen = restart_first_spec(config)
+                    chosen = run.restart_first
                     attempts = 0
                     while clock.monotonic() < ready_deadline:
                         if run.stop_reason(target.name):

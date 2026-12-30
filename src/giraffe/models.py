@@ -2320,9 +2320,17 @@ class RunConfig(Model):
         if self.request_pack is None:
             raise ValueError("request_pack is required for the selected request source")
 
+    def sent_pack_cases(self) -> list[RequestPackCase]:
+        """The saved questions this run sends: all of them in a check that uses them, or only the one after a restart."""
+        if self.request_source != "request_pack" or not self.request_pack:
+            return []
+        if {"load", "correctness"}.intersection(self.checks):
+            return self.request_pack.cases
+        return [case for case in self.request_pack.cases
+                if self.restart_target and case.fixture_id == self.restart_first_case]
+
     def validate_pack_images(self) -> None:
-        if (self.request_source == "request_pack" and self.request_pack
-                and {"load", "correctness"}.intersection(self.checks) and self.request_pack.images_omitted):
+        if any(images_omitted(message.content) for case in self.sent_pack_cases() for message in case.messages):
             raise PydanticCustomError("request_pack_images_omitted",
                 "These questions come from a saved run, which does not keep image data. "
                 "Load the original request pack (--request-pack FILE) before running them.",
