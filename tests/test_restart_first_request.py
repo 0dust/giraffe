@@ -571,13 +571,26 @@ assert.match(markup,/Another warning/);assert.doesNotMatch(markup,/AI judging ru
 """)
 
 
-@pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
-def test_the_browser_offers_the_same_choice_and_never_sends_a_hidden_one():
-    navigation_browser(r"""
-renderNew();
+# Every redraw and change event walks the whole setup form in the DOM fixture, so each test does few of them:
+# ``chosenIn`` reads the choice a run in that mode would send, without a change event.
+FIRST_CASE_FORM = r"""
 const form=()=>document.querySelector('#new-run-form'),select=()=>form().elements.restart_first_case;
 const chosen=()=>readForm(true).config.restart_first_case,mode=value=>change(form().elements.mode,value);
+const chosenIn=value=>{form().elements.mode.value=value;return chosen();};
 const ids=()=>Array.from(select().querySelectorAll('option'),option=>option.getAttribute('value')).join();
+"""
+SERVE_STARTUP = r"""
+const served=api,startup={...structuredClone(config),restart_first_case:'beta'};
+api=async (path,options)=>path==='/api/bootstrap'?{...structuredClone(state.bootstrap),config:startup}:path==='/api/baselines'?{baselines:[]}:served(path,options);
+initReticulate=()=>{};
+const open=async()=>{await init();renderNew();};
+"""
+
+
+@pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
+def test_the_browser_offers_the_same_choice_and_never_sends_a_hidden_one():
+    navigation_browser(FIRST_CASE_FORM + r"""
+renderNew();
 assert.equal(ids(),',alpha,beta');
 assert.equal(chosen(),null);
 mode('cold-start');assert.equal(document.querySelector('#restart-controls').hidden,false);assert.equal(chosen(),null);
@@ -586,41 +599,62 @@ assert.equal(portableConfig(readForm(true)).restart_first_case,'beta');
 // Hidden with the restart controls: nothing is sent, and the choice returns with them.
 mode('normal');assert.equal(chosen(),null);
 mode('cold-start');assert.equal(chosen(),'beta');
-// It survives a redraw of the page.
-captureFormDraft();renderNew();assert.equal(chosen(),'beta');
+""")
+
+
+@pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
+def test_the_browser_drops_a_choice_that_is_no_longer_offered():
+    navigation_browser(FIRST_CASE_FORM + r"""
+renderNew();form().elements.mode.value='cold-start';change(select(),'beta');assert.equal(chosen(),'beta');
 // Built-in questions, or removing the chosen one, leave the built-in readiness question.
 state.config.request_source='builtin';updateBounds();assert.equal(ids(),'');assert.equal(chosen(),null);
 state.config.request_source='request_pack';updateBounds();change(select(),'beta');
 state.config.request_pack.cases=state.config.request_pack.cases.filter(item=>item.fixture_id!=='beta');updateBounds();
 assert.equal(ids(),',alpha');assert.equal(chosen(),null);
+""")
+
+
+@pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
+def test_the_browser_restores_the_choice_of_a_setup():
+    navigation_browser(FIRST_CASE_FORM + SERVE_STARTUP + r"""
+renderNew();
 // An imported setup restores it; Run again starts from the running server and keeps the choice for a restart.
 const setup={...structuredClone(config),restart_target:'local',restart_first_case:'alpha'};
 state.jsonDraft=state.jsonBase;await applyConfig(JSON.stringify(setup),{importing:true});
 assert.equal(form().elements.mode.value,'cold-start');assert.equal(chosen(),'alpha');
-state.detail={config:setup};await rerun();renderNew();
-assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
-mode('cold-start');assert.equal(chosen(),'alpha');
+// It survives a redraw of the page.
+captureFormDraft();renderNew();assert.equal(chosen(),'alpha');
+state.detail={config:{...setup,restart_first_case:'beta'}};await rerun();renderNew();
+assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);assert.equal(chosenIn('cold-start'),'beta');
 // So does opening the UI with a configuration that names one.
-const served=api,startup={...structuredClone(config),restart_first_case:'beta'};
-api=async (path,options)=>path==='/api/bootstrap'?{...structuredClone(state.bootstrap),config:startup}:path==='/api/baselines'?{baselines:[]}:served(path,options);
-state.formMode='normal';state.formFirstCase=null;initReticulate=()=>{};await init();renderNew();
-assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
-mode('cold-start');assert.equal(chosen(),'beta');
-// A reload keeps the draft's own choice, including the built-in question, over that configuration.
+startup.restart_first_case='alpha';state.formMode='normal';state.formFirstCase=null;await open();
+assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);assert.equal(chosenIn('cold-start'),'alpha');
+""")
+
+
+@pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
+def test_a_browser_reload_keeps_the_choice_of_its_own_draft():
+    navigation_browser(FIRST_CASE_FORM + SERVE_STARTUP + r"""
 const store={};globalThis.sessionStorage={getItem:key=>store[key]??null,setItem:(key,value)=>{store[key]=value;},removeItem:key=>{delete store[key];}};
-for(const [choice,restarting] of [['alpha',true],['alpha',false],['',true],['',false]]){
- mode('cold-start');change(select(),choice);if(!restarting)mode('normal');
- saveDraft();state.formMode='normal';state.formFirstCase='stale';await init();renderNew();
- assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);
- mode('cold-start');assert.equal(chosen(),choice||null);
+await open();
+// A choice that is hidden when the draft is saved, and the built-in question, both win over that configuration.
+for(const [choice,savedIn] of [['alpha','normal'],['','cold-start']]){
+ change(select(),choice);form().elements.mode.value=savedIn;
+ saveDraft();state.formMode='normal';state.formFirstCase='stale';await open();
+ assert.equal(form().elements.mode.value,'normal');assert.equal(chosen(),null);assert.equal(chosenIn('cold-start'),choice||null);
 }
 // A draft of another configuration is dropped, with its choice.
-saveDraft();startup.restart_first_case='alpha';await init();renderNew();mode('cold-start');assert.equal(chosen(),'alpha');
-// The JSON shows a choice that waits for a restart, so applying another edit keeps it and removing it clears it.
-change(select(),'beta');mode('normal');switchConfigView('json');
+saveDraft();startup.restart_first_case='alpha';await open();assert.equal(chosenIn('cold-start'),'alpha');
+""")
+
+
+@pytest.mark.realtime(reason="drives the setup form in a Node subprocess")
+def test_the_json_view_shows_and_changes_a_choice_that_waits_for_a_restart():
+    navigation_browser(FIRST_CASE_FORM + r"""
+renderNew();change(select(),'beta');switchConfigView('json');
 const shown=JSON.parse(state.jsonDraft);assert.equal(shown.restart_target,null);assert.equal(shown.restart_first_case,'beta');
-await applyConfig(JSON.stringify({...shown,concurrency:7}));assert.equal(state.config.concurrency,7);mode('cold-start');assert.equal(chosen(),'beta');
-await applyConfig(JSON.stringify({...shown,restart_first_case:null}));mode('cold-start');assert.equal(chosen(),null);
+await applyConfig(JSON.stringify({...shown,concurrency:7}));assert.equal(state.config.concurrency,7);assert.equal(chosenIn('cold-start'),'beta');
+await applyConfig(JSON.stringify({...shown,restart_first_case:null}));assert.equal(chosenIn('cold-start'),null);
 """)
 
 
