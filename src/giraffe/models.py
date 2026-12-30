@@ -20,7 +20,7 @@ from pydantic_core import PydanticCustomError
 from pydantic import AfterValidator, BeforeValidator, TypeAdapter, ValidationError, StrictInt, field_validator, BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, StrictBool, ValidationInfo, field_serializer, model_serializer, model_validator, computed_field
 
 
-from . import __version__, states
+from . import __version__, reason_codes as rc, states
 from .caps import (MAX_SIMULTANEOUS_REQUESTS, MAX_ARRIVAL_REQUESTS, MAX_BURST_SIZE,
                    MAX_TRAFFIC_RATE, MAX_STAGES,
                    MAX_STAGE_SECONDS, MAX_SESSIONS, MAX_SIMULATED_USERS,
@@ -3315,7 +3315,7 @@ class RunReport(PersistedModel):
         if isinstance(selected, list):
             for check in self.checks:
                 if check.status == "skipped" and not check.required and not check.reasons and check.id not in selected:
-                    check.reasons = [Reason(code="not_selected")]
+                    check.reasons = [rc.reason("not_selected")]
         return self
 
     @model_validator(mode="after")
