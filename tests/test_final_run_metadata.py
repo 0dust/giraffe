@@ -405,20 +405,30 @@ def test_a_report_changed_while_writing_is_never_recorded(tmp_path, monkeypatch,
     assert storage.cleanup_plan(tmp_path, keep_latest=0)["candidates"] == []
 
 
-def test_an_unreadable_identity_never_loses_the_report(tmp_path, monkeypatch):
-    fstat = storage.os.fstat
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("call", ["fstat", "close"])
+def test_an_unreadable_identity_never_loses_the_report(tmp_path, monkeypatch, call, cleanup_fails):
+    fstat, original, fsync_directory = storage.os.fstat, getattr(storage.os, call), reporting.fsync_directory
     failed = []
 
     def failing(descriptor):
-        info = fstat(descriptor)
+        inode = fstat(descriptor).st_ino
+        result = original(descriptor)
         for path in (*tmp_path.glob("*/*/report.json.*.tmp"), *tmp_path.glob("*/*/report.json")):
-            if path.stat().st_ino == info.st_ino:
+            if path.stat().st_ino == inode:
                 failed.append(1)
                 raise OSError(errno.EIO, "I/O error")
-        return info
+        return result
+
+    def unsynced(directory):
+        if (web.Path(directory) / "report.json").exists():
+            raise OSError(errno.EIO, "I/O error")
+        fsync_directory(directory)
     stubbed(monkeypatch, partial_run)
     with monkeypatch.context() as patch:
-        patch.setattr(storage.os, "fstat", failing)
+        patch.setattr(storage.os, call, failing)
+        if cleanup_fails:
+            patch.setattr(reporting, "fsync_directory", unsynced)
         source = tmp_path / "config.json"
         source.write_text(json.dumps(values()))
         cli_run = tmp_path / "cli" / "run"
@@ -433,6 +443,9 @@ def test_an_unreadable_identity_never_loses_the_report(tmp_path, monkeypatch):
     for directory in (cli_run, web_run):
         meta = meta_of(directory)
         assert meta["state"] == states.RUN_COMPLETED and "report_identity" not in meta
+        if cleanup_fails:
+            assert meta["error_kind"] == states.ERROR_KIND_REPORT_CLEANUP
+        assert not (directory / "summary.json").exists()
         assert RunReport.model_validate_json((directory / "report.json").read_text()).run_id == "partial"
 
 

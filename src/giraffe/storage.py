@@ -1558,21 +1558,19 @@ REPORT_UNKNOWN: Final = "unknown"
 def _identity(path: Path | str, sha256: bytes | None = None) -> list[int] | None:
     try:
         descriptor = open_run_file(path)
+        try:
+            revision = _report_revision(os.fstat(descriptor))
+            if sha256 is not None:
+                digest = hashlib.sha256()
+                while chunk := os.read(descriptor, 1024 * 1024):
+                    digest.update(chunk)
+                if digest.digest() != sha256 or _report_revision(os.fstat(descriptor)) != revision:
+                    return None
+        finally:
+            os.close(descriptor)
     except (OSError, NotRegularFileError):
-        return None
-    try:
-        revision = _report_revision(os.fstat(descriptor))
-        if sha256 is not None:
-            digest = hashlib.sha256()
-            while chunk := os.read(descriptor, 1024 * 1024):
-                digest.update(chunk)
-            if digest.digest() != sha256 or _report_revision(os.fstat(descriptor)) != revision:
-                return None
-        return list(revision)
-    except OSError:
-        return None
-    finally:
-        os.close(descriptor)
+        return None  # any failure, closing included: the identity is optional, the report is not
+    return list(revision)
 
 
 def report_identity(path: Path | str) -> list[int] | None:
