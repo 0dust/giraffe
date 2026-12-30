@@ -255,11 +255,14 @@ def _reasoning_budget(record) -> bool:
     return reasoning_budget(record)
 
 
-def model_identity_warnings(config: RunConfig, records: list[RequestRecord]) -> list[str]:
+def model_identity_warnings(config: RunConfig, records: list[RequestRecord], *, every_name: bool = False) -> list[str]:
+    """Warn about reported models that weren't requested. ``every_name`` includes names that a later stream event
+    replaced, which saved records don't keep."""
     warnings = []
     for target in config.targets:
-        observed = sorted({r.observed_model for r in records
-                           if r.target == target.name and r.observed_model and r.observed_model != target.model})
+        observed = sorted({name for r in records if r.target == target.name
+                           for name in (r._observed_models if every_name else {r.observed_model})
+                           if name and name != target.model})
         if observed:
             warnings.append(f"Target {target.name} requested model {target.model!r}, but responses reported "
                             + ", ".join(repr(name[:256]) for name in observed[:8])
@@ -2327,6 +2330,27 @@ def _blocked_suite(run: _Run, started_at: str, summary: str, *, public_config: R
     return report
 
 
+def attach_memory_sampler(run: _Run, sampler: PhaseSampler) -> Callable[[], None]:
+    """Stop the run once sampled RAM growth passes max_memory_mb. The returned function applies queued samples."""
+    loop = asyncio.get_running_loop()
+    run.rss_at_start_bytes = sampler.initial_rss_bytes
+    samples = []
+
+    def consume_samples():
+        with sampler._lock:
+            pending, samples[:] = samples[:], []
+        for rss, unfinished in pending:
+            run.memory_sample(rss, unfinished)
+
+    def sampled(rss):
+        samples.append((rss, tuple(run.pending_checks)))
+        loop.call_soon_threadsafe(consume_samples)
+
+    with sampler._lock:
+        sampler.on_sample = sampled
+    return consume_samples
+
+
 async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, residency, starting_memory,
                      on_scale_down_control=None, preflight_counts=None) -> RunReport:
     """Run the built-in suite with one shared load budget and preserve partial evidence."""
@@ -2394,19 +2418,7 @@ async def _run_suite(config: RunConfig, *, progress, stop_event, sampler, reside
         if on_scale_down_control:
             on_scale_down_control(run.scale_down_control)
     run.preparation_residency = residency
-    loop = asyncio.get_running_loop()
-    run.rss_at_start_bytes = sampler.initial_rss_bytes
-    samples = []
-    def consume_samples():
-        with sampler._lock:
-            pending, samples[:] = samples[:], []
-        for rss, unfinished in pending:
-            run.memory_sample(rss, unfinished)
-    def sampled(rss):
-        samples.append((rss, tuple(run.pending_checks)))
-        loop.call_soon_threadsafe(consume_samples)
-    with sampler._lock:
-        sampler.on_sample = sampled
+    consume_samples = attach_memory_sampler(run, sampler)
     run.emit("run_started")
     sampler.sample()
     consume_samples()

@@ -670,6 +670,33 @@ def _main(argv: list[str] | None = None) -> int:
             else:
                 print(Terminal(sys.stdout).render(reply_score_lines(result)))
             return exit_code
+        if args.command == "compare-models":
+            from giraffe.measurement_text import paired_model_lines, paired_plan_lines
+            from giraffe.paired_models import MAX_ROUNDS, compare_models, comparison_config, comparison_plan
+
+            if not 1 <= args.rounds <= MAX_ROUNDS:
+                raise UsageError(f"--rounds must be from 1 to {MAX_ROUNDS} (got {args.rounds}).")
+            validation_input = load_configuration(args.config)
+            if args.request_pack_file is not None:
+                embed_request_pack_file(validation_input, args.request_pack_file)
+            config = comparison_config(validation_input)
+            if args.preview:
+                plan = comparison_plan(config, args.rounds)
+                if json_output:
+                    emit("preview", 0, request_plan=plan)
+                else:
+                    _print_wrapped(paired_plan_lines(plan))
+                return 0
+            result = asyncio.run(compare_models(
+                config, args.rounds, on_round=lambda number: _say(f"Round {number} of {args.rounds} finished."),
+                on_server_message=_target_server_said))
+            exit_code = (states.EXIT_CODE_CANCELLED if result["interrupted"]
+                         else 0 if result["status"] == "measured" else states.EXIT_CODES["inconclusive"])
+            if json_output:
+                emit("interrupted" if result["interrupted"] else result["status"], exit_code, report=result)
+            else:
+                _print_wrapped(paired_model_lines(result))
+            return exit_code
         if args.command == "mark-scale-down":
             from giraffe.scale_down_control import submit_marker
             result = submit_marker(args.run_dir, event_id=args.event_id, replica_id=args.replica_id,
@@ -1039,19 +1066,12 @@ def _main(argv: list[str] | None = None) -> int:
                     raise UsageError(f"--pair order must be AB or BA (got {order!r}); give the A report before the B report.")
             from giraffe.experiments import compare_pairs
             from giraffe.measurement_text import experiment_lines
-            from giraffe.terminal_summary import Terminal, wrap
 
             result = compare_pairs(pairs, target=args.target, point_id=args.point)
             if json_output:
                 emit("success", 0, **result)
             else:
-                term = Terminal(sys.stdout)
-                lines = []
-                for line in experiment_lines(result):
-                    content = line.lstrip(" ")
-                    indent = line[:len(line) - len(content)]
-                    lines.extend(wrap(content, term.width, indent, indent + "  ") if content else [""])
-                print(term.render(lines))
+                _print_wrapped(experiment_lines(result))
             return 0
         if args.command == "baseline":
             source = report_file(args.report)
@@ -1604,9 +1624,26 @@ def _server_said(message: str | None) -> None:
         _console().note([f"Server said: {message}"])
 
 
+def _target_server_said(target: str, message: str) -> None:
+    _console().note([f"{target}: Server said: {message}"])
+
+
 def _say(message: str) -> None:
     """A notice or error on the error stream, with text from servers and models neutralised."""
     _console().write(message.split("\n"))
+
+
+def _print_wrapped(lines: list[str]) -> None:
+    """Print a result at the terminal's width, keeping each line's indent."""
+    from giraffe.terminal_summary import Terminal, wrap
+
+    term = Terminal(sys.stdout)
+    wrapped = []
+    for line in lines:
+        content = line.lstrip(" ")
+        indent = line[:len(line) - len(content)]
+        wrapped.extend(wrap(content, term.width, indent, indent + "  ") if content else [""])
+    print(term.render(wrapped))
 
 
 def _progress_print(message):

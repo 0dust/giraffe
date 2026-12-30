@@ -301,3 +301,73 @@ def experiment_lines(result: dict) -> list[str]:
     if not summary["matched"]:
         lines.extend(("", "Comparative differences unavailable. Review the reasons for each pair."))
     return lines
+
+
+_PAIR_OUTCOMES = {"ok": "answered", "timeout": "timed out", "budget_exhausted": "reached max_output_tokens before answering",
+                  "warmup_failed": "skipped after a failed warm-up", "not_sent": "not sent",
+                  "not_dispatched": "could not be prepared"}
+
+
+def _pair_sides(report: dict) -> list[str]:
+    return [f"{side.upper()}: {report[side]['target']} ({report[side]['model']})" for side in ("a", "b")]
+
+
+def _count(value: int, singular: str, plural: str | None = None) -> str:
+    return f"{value} {singular if value == 1 else plural or singular + 's'}"
+
+
+def paired_plan_lines(plan: dict) -> list[str]:
+    cases = plan["cases"]
+    return [
+        "Model comparison preview. No traffic was sent.", *_pair_sides(plan),
+        f"{_count(plan['planned_total'], 'request')}: {_count(len(cases), 'case')} x {_count(plan['rounds'], 'round')} "
+        "x 2 models, each with a warm-up request first.",
+        "One request at a time. The model that goes first alternates by round and by case.",
+        "Cases: " + ", ".join(cases),
+        *(f"Warning: {warning}" for warning in plan["warnings"]),
+    ]
+
+
+def paired_model_lines(report: dict) -> list[str]:
+    requests = report["requests"]
+    lines = [
+        f"Model comparison: {report['status']}", *_pair_sides(report),
+        f"{_count(report['rounds'], 'round')} planned, {requests['sent']} of {requests['planned']} requests sent "
+        "(half are warm-ups, never measured).",
+        *report["reasons"], *(f"Warning: {warning}" for warning in report["warnings"]),
+    ]
+    for case in report["cases"]:
+        wins = case["wins"]
+        lines.extend(("", f"{case['case']}: {case['status']}"))
+        if case["median_ratio"] is None:
+            lines.append(f"  No complete pair in {_count(report['rounds'], 'round')}.")
+        else:
+            lines.append(f"  Median ratio {case['median_ratio']:.3g} over {_count(case['complete_pairs'], 'complete pair')} "
+                         f"({report['minimum_pairs']} needed)")
+            lines.append(f"  Faster: A {wins['a']}, B {wins['b']}" + (f", tied {wins['ties']}" if wins["ties"] else ""))
+        if count := case["same_model_pairs"]:
+            lines.append(f"  {_count(count, 'pair')} left out: the server reported the same model for both requests.")
+        if count := case["warmup_model_differs"]:
+            lines.append(f"  {_count(count, 'pair')} left out: the server reported another model for the warm-up.")
+        if count := case["one_reply_cut"]:
+            lines.append(f"  {_count(count, 'pair')} left out: only one reply was cut at the output limit.")
+        if count := case["both_replies_cut"]:
+            lines.append(f"  {_count(count, 'pair')} had both replies cut, so those times are to the output limit.")
+        lines.extend(f"  {side.upper()}: {_pair_side(case[side])}" for side in ("a", "b"))
+    lines.extend(("", f"Ratio is {report['ratio']}. Rounds repeat the same questions, so a prompt cache may serve later ones."))
+    return lines
+
+
+def _pair_side(side: dict) -> str:
+    parts = []
+    if side["median_ms"] is not None:
+        tokens = side["median_completion_tokens"]
+        parts = [f"{side['median_ms']:,.0f} ms median",
+                 "output tokens not reported" if tokens is None else f"{tokens:g} output tokens"]
+        if side["median_cached_prompt_tokens"] is not None:
+            parts.append(f"{side['median_cached_prompt_tokens']:g} cached prompt tokens")
+    if side["scored"] or side["outcomes"].get("ok"):
+        parts.append(f"{side['correct']} of {side['scored']} correct" if side["scored"] else "not scored")
+    parts.extend(f"{count} {_PAIR_OUTCOMES.get(outcome, outcome)}" for outcome, count in side["outcomes"].items()
+                 if outcome != "ok")
+    return ", ".join(parts)
