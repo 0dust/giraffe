@@ -1616,14 +1616,20 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     and meta.get("state") in states.RUN_OWNED_STATES):
                 return  # A delayed stop/status write cannot resurrect a finished job.
             states.check_run_transition(saved.get("state"), meta.get("state"))
-            # This write may be a late retry: the report the run published can be gone or changed.
-            if "report_identity" in meta and meta["report_identity"] != report_identity(directory / "report.json"):
-                meta = {key: value for key, value in meta.items() if key != "report_identity"}
             # Merge, never a whole-dict overwrite (R-a): fields another writer added
             # meanwhile (``giraffe report``, set_kept, recovery) survive. The web job
             # owns its error keys, so ones it no longer carries are removed.
             meta = {**{key: value for key, value in saved.items()
                        if not (key in states.RUN_ERROR_KEYS and key not in meta)}, **meta}
+            if "report_identity" in meta:
+                # This write may be a late retry: the report the run published can be gone, or
+                # replaced by one whose identity another writer already saved.
+                current = report_identity(directory / "report.json")
+                if meta["report_identity"] != current:
+                    if current is not None and saved.get("report_identity") == current:
+                        meta.update({key: saved[key] for key in ("report_identity", "run_id", "finished_at") if key in saved})
+                    else:
+                        del meta["report_identity"]
             if "latency_summary" in saved:
                 meta["latency_summary"] = saved["latency_summary"]
             if saved.get("heartbeat_at"):

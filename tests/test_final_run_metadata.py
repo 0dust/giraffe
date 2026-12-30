@@ -359,24 +359,38 @@ def test_finishing_a_run_never_parses_its_report(tmp_path, monkeypatch):
     assert_from_report(directory)
 
 
-def test_a_file_swapped_in_while_writing_is_never_recorded(tmp_path, monkeypatch):
-    """The temporary file's name is replaced before the rename: report.json is not what was written."""
-    fsync, fsync_directory = reporting.os.fsync, reporting.fsync_directory
-    swapped = []
+def swap_name(temporary, stream):
+    temporary.unlink()
+    temporary.write_text("{")
 
-    def swapping(descriptor):
+
+def overwrite_byte(temporary, stream):
+    reporting.os.pwrite(stream, b"x", 0)
+
+
+def truncate(temporary, stream):
+    reporting.os.ftruncate(stream, 1)
+
+
+@pytest.mark.parametrize("change", [swap_name, overwrite_byte, truncate])
+def test_a_report_changed_while_writing_is_never_recorded(tmp_path, monkeypatch, change):
+    """The published bytes are not the ones Giraffe wrote, so the kept journal stays protected."""
+    fsync, fsync_directory = reporting.os.fsync, reporting.fsync_directory
+    changed = []
+
+    def changing(descriptor):
         fsync(descriptor)
         for temporary in tmp_path.glob("*/report.json.*.tmp"):
-            temporary.unlink()
-            temporary.write_text("{")
-            swapped.append(1)
+            with temporary.open("r+b") as file:
+                change(temporary, file.fileno())
+            changed.append(1)
 
     def failing(directory):
-        if swapped and (web.Path(directory) / "report.json").exists():
+        if changed and (web.Path(directory) / "report.json").exists():
             raise OSError(errno.EIO, "I/O error")  # keeps the journal
         fsync_directory(directory)
     stubbed(monkeypatch, partial_run)
-    monkeypatch.setattr(reporting.os, "fsync", swapping)
+    monkeypatch.setattr(reporting.os, "fsync", changing)
     monkeypatch.setattr(reporting, "fsync_directory", failing)
 
     async def served():
@@ -384,32 +398,90 @@ def test_a_file_swapped_in_while_writing_is_never_recorded(tmp_path, monkeypatch
             return await saved_row(client, tmp_path)
     directory = asyncio.run(served())
     meta = meta_of(directory)
-    assert swapped and (directory / "evidence.jsonl").exists()
+    assert changed and storage.journal_intact(directory)
     assert (meta["state"], meta["error_kind"]) == (states.RUN_COMPLETED, states.ERROR_KIND_REPORT_CLEANUP)
     assert "report_identity" not in meta
     assert storage.report_ownership(directory, meta=meta) == storage.REPORT_NOT_OWNS
     assert storage.cleanup_plan(tmp_path, keep_latest=0)["candidates"] == []
 
 
-@pytest.mark.parametrize("removed", [True, False])
-def test_a_retried_final_write_checks_the_report_again(tmp_path, monkeypatch, removed):
-    original = storage._write_metadata
+def test_an_unreadable_identity_never_loses_the_report(tmp_path, monkeypatch):
+    fstat = storage.os.fstat
     failed = []
 
+    def failing(descriptor):
+        info = fstat(descriptor)
+        for path in (*tmp_path.glob("*/*/report.json.*.tmp"), *tmp_path.glob("*/*/report.json")):
+            if path.stat().st_ino == info.st_ino:
+                failed.append(1)
+                raise OSError(errno.EIO, "I/O error")
+        return info
+    stubbed(monkeypatch, partial_run)
+    with monkeypatch.context() as patch:
+        patch.setattr(storage.os, "fstat", failing)
+        source = tmp_path / "config.json"
+        source.write_text(json.dumps(values()))
+        cli_run = tmp_path / "cli" / "run"
+        assert main(["run", "--config", str(source), "--no-html", "--json", "--skip-preflight",
+                     "--output", str(cli_run)]) == states.EXIT_CODES["inconclusive"]
+
+        async def served():
+            async with browser(tmp_path / "web") as client:
+                return await saved_row(client, tmp_path / "web")
+        web_run = asyncio.run(served())
+    assert failed
+    for directory in (cli_run, web_run):
+        meta = meta_of(directory)
+        assert meta["state"] == states.RUN_COMPLETED and "report_identity" not in meta
+        assert RunReport.model_validate_json((directory / "report.json").read_text()).run_id == "partial"
+
+
+def remove(path):
+    path.unlink()
+    return None
+
+
+def replace_and_record(path):
+    """Another writer publishes a report and records it."""
+    another_publisher(path)
+    recorded = {"report_identity": storage.report_identity(path), "run_id": "another",
+                "finished_at": "2026-10-04T11:00:00+00:00"}
+    storage.update_metadata(path.parent, recorded)
+    return recorded
+
+
+@pytest.mark.parametrize("after_rename", [False, True])
+@pytest.mark.parametrize("change", [remove, replace_and_record, None])
+def test_a_retried_final_write_checks_the_report_again(tmp_path, monkeypatch, change, after_rename):
+    original = storage._write_metadata
+    failed, recorded = [], []
+
     def failing(directory, metadata):
-        if metadata.get("state") == states.RUN_COMPLETED and not failed:
-            failed.append(1)
-            if removed:
-                (directory / "report.json").unlink()
-            raise OSError(errno.ENOSPC, "No space left on device")
-        original(directory, metadata)
+        if metadata.get("state") != states.RUN_COMPLETED or failed:
+            return original(directory, metadata)
+        failed.append(1)
+        if after_rename:
+            original(directory, metadata)
+        if change is not None:
+            recorded.append(change(directory / "report.json"))
+        raise OSError(errno.EIO, "I/O error")
     stubbed(monkeypatch, partial_run)
     monkeypatch.setattr(storage, "_write_metadata", failing)
 
     async def served():
         async with browser(tmp_path) as client:
-            return await saved_row(client, tmp_path)
+            directory = await saved_row(client, tmp_path)
+            for _ in range(500):  # the second final write also saves the completion cursor
+                if "seq" in meta_of(directory):
+                    break
+                await asyncio.sleep(0.01)
+            return directory
     directory = asyncio.run(served())
     meta = meta_of(directory)
-    assert failed and meta["state"] == states.RUN_COMPLETED
-    assert ("report_identity" in meta) is not removed
+    assert failed and meta["state"] == states.RUN_COMPLETED and "seq" in meta
+    if change is remove:
+        assert "report_identity" not in meta
+    elif change is replace_and_record:
+        assert {key: meta[key] for key in recorded[0]} == recorded[0]
+    else:
+        assert_from_report(directory)

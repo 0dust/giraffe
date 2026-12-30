@@ -9,6 +9,7 @@ import ctypes
 import errno
 from datetime import datetime, timezone
 from functools import lru_cache
+import hashlib
 import json
 import logging
 import os
@@ -1554,25 +1555,37 @@ REPORT_NOT_OWNS: Final = "not_owns"
 REPORT_UNKNOWN: Final = "unknown"
 
 
-def file_identity(descriptor: int) -> list[int]:
-    """The identity (dev, ino, size, mtime_ns, ctime_ns) of an open file."""
-    return list(_report_revision(os.fstat(descriptor)))
-
-
-def report_identity(path: Path | str) -> list[int] | None:
-    """The ``file_identity`` of the regular file at ``path`` (a report.json Giraffe just wrote or
-    validated), as stored in ``.web.json`` ``report_identity``; None when it cannot be opened now
-    or is a link or other non-regular file."""
+def _identity(path: Path | str, sha256: bytes | None = None) -> list[int] | None:
     try:
         descriptor = open_run_file(path)
     except (OSError, NotRegularFileError):
         return None
     try:
-        return file_identity(descriptor)
+        revision = _report_revision(os.fstat(descriptor))
+        if sha256 is not None:
+            digest = hashlib.sha256()
+            while chunk := os.read(descriptor, 1024 * 1024):
+                digest.update(chunk)
+            if digest.digest() != sha256 or _report_revision(os.fstat(descriptor)) != revision:
+                return None
+        return list(revision)
     except OSError:
         return None
     finally:
         os.close(descriptor)
+
+
+def report_identity(path: Path | str) -> list[int] | None:
+    """The identity (dev, ino, size, mtime_ns, ctime_ns) of the regular file at ``path`` (a report.json
+    Giraffe just wrote or validated), as stored in ``.web.json`` ``report_identity``; None
+    when it cannot be opened now or is a link or other non-regular file."""
+    return _identity(path)
+
+
+def written_report_identity(path: Path | str, sha256: bytes) -> list[int] | None:
+    """``report_identity`` of ``path`` when it holds exactly the bytes hashed as they were written
+    (``sha256``); else None. Read in chunks: a report may be too large to hold twice."""
+    return _identity(path, sha256)
 
 
 def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
