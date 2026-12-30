@@ -50,9 +50,9 @@ from .models import (known_request_counts, unavailable_request_counts, CHECK_NAM
 from .prefill import saved_settings as _prefill_settings
 from .stats import median, percentile
 from .run_files import is_link, replace_run_file
-from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version, final_run_metadata,
-                      fsync_directory, is_baseline_path, journal_intact, open_run_file, report_identity,
-                      run_folder_lock, update_metadata, write_metadata)
+from .storage import (DEFAULT_LIMITS, JournalInUseOrChanged, evidence_lock, evidence_version, file_identity,
+                      final_run_metadata, fsync_directory, is_baseline_path, journal_intact, open_run_file,
+                      report_identity, run_folder_lock, update_metadata, write_metadata)
 from .workloads import WORKLOAD_CHECKS
 from .timing import TIMING_METRICS, qualify, threshold as timing_threshold
 from .traffic import load_rate_text
@@ -4998,12 +4998,12 @@ def _atomic_write_chunks(path: Path, chunks) -> list[int] | None:
                 file.write(chunk)
             file.flush()
             os.fsync(file.fileno())
-        written = report_identity(temporary)
+            written = file_identity(file.fileno())  # from the open file: its name may be replaced
         replace_run_file(temporary, path)
         temporary = None
         published = report_identity(path)
         # The rename itself may change ctime, the last field; the rest names the bytes written above.
-        if written is None or published is None or published[:-1] != written[:-1]:
+        if published is None or published[:-1] != written[:-1]:
             published = None
         try:
             fsync_directory(path.parent)

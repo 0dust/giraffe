@@ -92,7 +92,7 @@ from giraffe.storage import (DEFAULT_LIMITS, apply_cleanup, automatic_cleanup, c
                              Heartbeat, write_metadata, metadata_lock as storage_metadata_lock, FolderBusy,
                              run_folder_lock, take_run_folder_lock,
                              derived_run_metadata, update_metadata_if, run_lock, is_baseline_path,
-                             final_run_metadata, published_report_identity, report_revision_metadata,
+                             final_run_metadata, published_report_identity, report_identity, report_revision_metadata,
                              read_run_metadata, UnreadableMetadataError, publish_recovered_report, report_facts,
                              RecoverySelection, committing, select_recovery, validated_report_identity,
                              ReportFacts, ReportUnreadableError, open_run_file, NO_RECOVERY, recovery_attempts,
@@ -1616,6 +1616,9 @@ def create_app(runs_dir: Path = Path("runs"), defaults: dict | None = None, *,
                     and meta.get("state") in states.RUN_OWNED_STATES):
                 return  # A delayed stop/status write cannot resurrect a finished job.
             states.check_run_transition(saved.get("state"), meta.get("state"))
+            # This write may be a late retry: the report the run published can be gone or changed.
+            if "report_identity" in meta and meta["report_identity"] != report_identity(directory / "report.json"):
+                meta = {key: value for key, value in meta.items() if key != "report_identity"}
             # Merge, never a whole-dict overwrite (R-a): fields another writer added
             # meanwhile (``giraffe report``, set_kept, recovery) survive. The web job
             # owns its error keys, so ones it no longer carries are removed.

@@ -62,6 +62,16 @@ async def partial_run(configuration, **kwargs):
                      manifest={"config": configuration.model_dump(mode="json")})
 
 
+async def saved_row(client, root):
+    """A finished web run by its saved row; its page would read the report again."""
+    directory = root / await start(client, values())
+    for _ in range(500):
+        if meta_of(directory)["state"] not in states.RUN_OWNED_STATES:
+            break
+        await asyncio.sleep(0.01)
+    return directory
+
+
 def assert_from_report(directory):
     meta, saved = meta_of(directory), json.loads((directory / "report.json").read_text())
     assert (meta["run_id"], meta["finished_at"], meta["abort_reason"]) == (
@@ -257,13 +267,18 @@ def malformed(path):
     path.write_text(json.dumps(saved))
 
 
+def linked(path):
+    saved = path.rename(path.with_name("elsewhere.json"))
+    path.symlink_to(saved)
+
+
 def another_publisher(path):
     saved = json.loads(path.read_text())
     path.write_text(json.dumps({**saved, "run_id": "another", "finished_at": "2026-10-04T11:00:00+00:00"}))
 
 
-@pytest.mark.parametrize("replace", [cut, malformed, another_publisher, None],
-                         ids=["cut", "malformed", "another-publisher", "unchanged"])
+@pytest.mark.parametrize("replace", [cut, malformed, linked, another_publisher, None],
+                         ids=["cut", "malformed", "linked", "another-publisher", "unchanged"])
 @pytest.mark.parametrize("ending", ["cli-completed", "cli-interrupted", "web-completed", "web-cleanup-failed"])
 def test_a_replaced_report_is_never_recorded_as_this_runs(tmp_path, monkeypatch, ending, replace):
     """Only the report this run published is trusted unparsed; anything else keeps the journal protected."""
@@ -306,13 +321,7 @@ def test_a_replaced_report_is_never_recorded_as_this_runs(tmp_path, monkeypatch,
     else:
         async def served():
             async with browser(root) as client:
-                directory = root / await start(client, values())
-                # The saved row, not the run page: that one reads the changed report.
-                for _ in range(500):
-                    if meta_of(directory)["state"] not in states.RUN_OWNED_STATES:
-                        break
-                    await asyncio.sleep(0.01)
-                return directory
+                return await saved_row(client, root)
         directory = asyncio.run(served())
     assert replaced
     # The run's own outcome never depends on what happened to the file afterwards.
@@ -331,10 +340,10 @@ def test_a_replaced_report_is_never_recorded_as_this_runs(tmp_path, monkeypatch,
         return
     storage.report_facts.cache_clear()
     assert storage.report_ownership(directory, meta=meta) == (
-        storage.REPORT_NOT_OWNS if replace is cut else storage.REPORT_OWNS)
+        storage.REPORT_NOT_OWNS if replace in (cut, linked) else storage.REPORT_OWNS)
     # An unreadable report never lets cleanup take the only intact evidence.
     planned = [run["id"] for run in storage.cleanup_plan(root, keep_latest=0)["candidates"]]
-    assert planned == ([] if replace is cut else [directory.name])
+    assert planned == ([] if replace in (cut, linked) else [directory.name])
 
 
 def test_finishing_a_run_never_parses_its_report(tmp_path, monkeypatch):
@@ -348,3 +357,59 @@ def test_finishing_a_run_never_parses_its_report(tmp_path, monkeypatch):
     directory = tmp_path / "run"
     main(["run", "--config", str(source), "--no-html", "--json", "--skip-preflight", "--output", str(directory)])
     assert_from_report(directory)
+
+
+def test_a_file_swapped_in_while_writing_is_never_recorded(tmp_path, monkeypatch):
+    """The temporary file's name is replaced before the rename: report.json is not what was written."""
+    fsync, fsync_directory = reporting.os.fsync, reporting.fsync_directory
+    swapped = []
+
+    def swapping(descriptor):
+        fsync(descriptor)
+        for temporary in tmp_path.glob("*/report.json.*.tmp"):
+            temporary.unlink()
+            temporary.write_text("{")
+            swapped.append(1)
+
+    def failing(directory):
+        if swapped and (web.Path(directory) / "report.json").exists():
+            raise OSError(errno.EIO, "I/O error")  # keeps the journal
+        fsync_directory(directory)
+    stubbed(monkeypatch, partial_run)
+    monkeypatch.setattr(reporting.os, "fsync", swapping)
+    monkeypatch.setattr(reporting, "fsync_directory", failing)
+
+    async def served():
+        async with browser(tmp_path) as client:
+            return await saved_row(client, tmp_path)
+    directory = asyncio.run(served())
+    meta = meta_of(directory)
+    assert swapped and (directory / "evidence.jsonl").exists()
+    assert (meta["state"], meta["error_kind"]) == (states.RUN_COMPLETED, states.ERROR_KIND_REPORT_CLEANUP)
+    assert "report_identity" not in meta
+    assert storage.report_ownership(directory, meta=meta) == storage.REPORT_NOT_OWNS
+    assert storage.cleanup_plan(tmp_path, keep_latest=0)["candidates"] == []
+
+
+@pytest.mark.parametrize("removed", [True, False])
+def test_a_retried_final_write_checks_the_report_again(tmp_path, monkeypatch, removed):
+    original = storage._write_metadata
+    failed = []
+
+    def failing(directory, metadata):
+        if metadata.get("state") == states.RUN_COMPLETED and not failed:
+            failed.append(1)
+            if removed:
+                (directory / "report.json").unlink()
+            raise OSError(errno.ENOSPC, "No space left on device")
+        original(directory, metadata)
+    stubbed(monkeypatch, partial_run)
+    monkeypatch.setattr(storage, "_write_metadata", failing)
+
+    async def served():
+        async with browser(tmp_path) as client:
+            return await saved_row(client, tmp_path)
+    directory = asyncio.run(served())
+    meta = meta_of(directory)
+    assert failed and meta["state"] == states.RUN_COMPLETED
+    assert ("report_identity" in meta) is not removed

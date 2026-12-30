@@ -1554,21 +1554,25 @@ REPORT_NOT_OWNS: Final = "not_owns"
 REPORT_UNKNOWN: Final = "unknown"
 
 
+def file_identity(descriptor: int) -> list[int]:
+    """The identity (dev, ino, size, mtime_ns, ctime_ns) of an open file."""
+    return list(_report_revision(os.fstat(descriptor)))
+
+
 def report_identity(path: Path | str) -> list[int] | None:
-    """The identity (dev, ino, size, mtime_ns, ctime_ns) of the regular file at ``path`` (a report.json
-    Giraffe just wrote or validated), as stored in ``.web.json`` ``report_identity``; None
-    when it cannot be opened now."""
+    """The ``file_identity`` of the regular file at ``path`` (a report.json Giraffe just wrote or
+    validated), as stored in ``.web.json`` ``report_identity``; None when it cannot be opened now
+    or is a link or other non-regular file."""
     try:
         descriptor = open_run_file(path)
-    except OSError:
+    except (OSError, NotRegularFileError):
         return None
     try:
-        info = os.fstat(descriptor)
+        return file_identity(descriptor)
     except OSError:
         return None
     finally:
         os.close(descriptor)
-    return list(_report_revision(info))
 
 
 def validated_report_identity(path: Path | str, facts: Any) -> list[int] | None:
