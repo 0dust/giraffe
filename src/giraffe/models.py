@@ -778,6 +778,40 @@ class LogprobEvidence(PersistedModel):
     tokens: list[LogprobToken] = Field(default_factory=list)
 
 
+def tokens_sha256(sequence: list[str]) -> str:
+    return hashlib.sha256("\n".join(sequence).encode()).hexdigest()
+
+
+class AnswerTokens(PersistedModel):
+    """Which tokens the server reported for one reply; token_comparison.py defines the values."""
+    request_sha256: str = Field(description="Digest of the messages and the options that can change the reply.")
+    reason: Literal["temperature_not_zero", "request_failed", "reasoning_or_tool_call", "logprobs_not_requested",
+                    "logprobs_not_returned", "token_identity_missing", "token_count_missing", "token_data_incomplete"] | None = Field(
+        default=None, description="Why the tokens cannot be compared.")
+    identity: Literal["id", "bytes"] | None = None
+    count: int | None = Field(default=None, ge=0)
+    sha256: str | None = None
+    sha256_without_stop: str | None = Field(
+        default=None, description="Digest without the last token when that may be the stop token, else the same digest.")
+    text_sha256: str | None = Field(default=None, description="Digest of the answer text.")
+    sequence: list[str] | None = Field(default=None, repr=False,
+                                       description="Token identities in order. Kept only with the response text.")
+    quotes_image: bool = Field(
+        default=False, description="Whether the sequence was removed because the reply repeated image data.")
+
+    @model_validator(mode="after")
+    def evidence_or_reason(self):
+        evidence = (self.identity, self.count, self.sha256, self.sha256_without_stop, self.text_sha256)
+        if (None in evidence) if self.reason is None else (evidence != (None,) * 5 or self.sequence is not None):
+            raise ValueError("answer_tokens needs either the complete token evidence or the reason it is missing")
+        if self.sequence is not None and len(self.sequence) != self.count:
+            raise ValueError("answer_tokens count does not match its token sequence")
+        if self.sequence is not None and (self.sha256 != tokens_sha256(self.sequence) or self.sha256_without_stop not in {
+                self.sha256, tokens_sha256(self.sequence[:-1])}):
+            raise ValueError("answer_tokens digests do not match its token sequence")
+        return self
+
+
 DEFAULT_CONSISTENCY_OUTPUT_TOKENS = 192
 
 
@@ -2873,7 +2907,8 @@ class RequestRecord(PersistedModel):
                      "retry_after_seconds", "sent",
                      "requested_stream_logprobs", "requested_stream_usage", "answer_diff",
                      "forbidden_matches", "choice_diagnostic", "recall_diagnostic", "score_code",
-                     "error_code", "exception_class", "server_message", "reasoning_off"):
+                     "error_code", "exception_class", "server_message", "answer_tokens",
+                     "reasoning_off"):
             if getattr(self, name) is None:
                 result.pop(name, None)
         return result
@@ -3007,6 +3042,7 @@ class RequestRecord(PersistedModel):
     evaluation: EvaluationEvidence | None = None
     evaluation_error: str | None = None
     logprob_evidence: LogprobEvidence | None = None
+    answer_tokens: AnswerTokens | None = None
     tool_evaluation: ToolEvaluation | None = None
     tool_request_options: dict[str, Any] | None = None
     assistant_message: dict[str, Any] | None = None
