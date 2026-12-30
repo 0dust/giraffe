@@ -21,8 +21,9 @@ Where you see it: `report.json` `overall` and `checks[].status`, CLI JSON `outco
 | `4` | Usage or configuration error |
 | `130` | Cancelled (Ctrl+C) |
 
-- The verdict is `skipped` when every required check was skipped, and `inconclusive` when only some were: a required
-  check that did not run is missing evidence. Checks the run did not select are not required.
+- When nothing failed, blocked or stopped the run, the verdict is `skipped` if every required check was skipped and
+  `inconclusive` if only some were: a required check that did not run is missing evidence. Checks the run did not
+  select are not required.
 - A `skipped` overall verdict exits 2.
 - Exit 3 wins over the verdict when a required check is blocked or a target had a client error, so `outcome` can be `fail` with exit code 3.
 - A guard can block a valid configuration before the suite starts; no run report is written. The CLI JSON

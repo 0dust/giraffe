@@ -3308,6 +3308,17 @@ class RunReport(PersistedModel):
         return report
 
     @model_validator(mode="after")
+    def label_unselected_checks(self):
+        """Schema 8 reports saved before check reasons record the selection only in their configured check list."""
+        config = self.manifest.get("config")
+        selected = config.get("checks") if isinstance(config, dict) else None
+        if isinstance(selected, list):
+            for check in self.checks:
+                if check.status == "skipped" and not check.required and not check.reasons and check.id not in selected:
+                    check.reasons = [Reason(code="not_selected")]
+        return self
+
+    @model_validator(mode="after")
     def aggregate_performance(self, info: ValidationInfo):
         from .performance import PERFORMANCE_SCHEMA
 

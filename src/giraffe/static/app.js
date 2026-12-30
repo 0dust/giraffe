@@ -3357,7 +3357,10 @@ let experimentHistory=[];
 function savedAnalysisChoices() {
   const detail=state.detail;
   if(detail?.state!==RUN.COMPLETED||!detail.report||detail.report.observations?.interrupted)return {recheck:{},load:[]};
-  const checks=(detail.report.checks||[]).filter(row=>row.required!==false&&!unselectedCheck(row));
+  // The saved analysis API accepts only checks in the saved selection.
+  const selected=reportConfig(detail.report).checks;
+  const checks=(detail.report.checks||[]).filter(row=>row.required!==false&&!unselectedCheck(row)
+    &&(!Array.isArray(selected)||selected.includes(row.id)));
   const recheck={};
   for(const [id,label] of Object.entries(savedRecheckChecks)){
     const targets=[...new Set(checks.filter(row=>row.id===id&&row.status!=='skipped'

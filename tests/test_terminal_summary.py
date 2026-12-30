@@ -226,7 +226,6 @@ def test_unselected_checks_match_the_run_detail_page():
         "coded": (not_selected("load"), True),
         "coded, other wording": (not_selected("load", "Left out of this run."), True),
         "uncoded": (check("load", "skipped", "Not selected.", metrics={"points": [{"id": "one"}]}), False),
-        "another target": (check("load", "skipped", "Not selected for this target.", required=False), False),
         "not skipped": (check("load", "inconclusive", "Not selected."), False),
     }
     cases = []
@@ -247,9 +246,49 @@ for(const {{name,report,expected}} of cases){{
   assert.equal(html.includes('data-check="local:load"'),!expected,name);
   // Saved analyses offer a selected check that holds saved points, and never an unselected one.
   report.checks[1]={{...report.checks[1],required:true,metrics:{{points:[{{id:'one'}}]}}}};
-  assert.equal(savedAnalysisChoices().load.length,expected?0:1,name);
+  const listed=report.manifest.config.checks?.includes('load')??true;
+  assert.equal(savedAnalysisChoices().load.length,!expected&&listed?1:0,name);
+  // The recheck API refuses a check missing from the saved selection.
+  report.checks[1]={{...report.checks[1],id:'first_output',status:'pass',reasons:[]}};
+  for(const selected of [['access'],['access','first_output']]){{
+    report.manifest.config.checks=selected;
+    assert.equal('first_output' in savedAnalysisChoices().recheck,selected.includes('first_output'),name);
+  }}
 }}
 """)
+
+
+@pytest.mark.realtime(reason="renders the live and exported pages in a Node subprocess")
+def test_reports_saved_before_check_reasons_keep_their_unselected_checks(tmp_path, capsys):
+    from giraffe.web import create_app
+
+    rows = [check("access", "pass"), check("json", "skipped", "Left out of this run.", required=False),
+            check("scale_down", "skipped", "Not selected for this target.", required=False),
+            check("tools", "skipped", "Not selected."), check("gpu", "inconclusive", "No metrics.", required=False)]
+    value = report(rows, selected=["access", "scale_down"], overall="inconclusive").model_dump(mode="json")
+    for row in value["checks"]:
+        row.pop("reasons", None)
+    folder = tmp_path / "saved"
+    folder.mkdir()
+    (folder / "report.json").write_text(json.dumps(value))
+
+    summary = build_run_summary(RunReport.model_validate(value))
+    assert [check_id for check_id, _ in summary.unselected] == ["json"]
+    junit = tmp_path / "junit.xml"
+    assert main(["report", str(folder), "--html", "--junit", str(junit)]) == 0
+    capsys.readouterr()
+    assert {case.get("name") for case in ET.parse(junit).findall(".//testcase")} == {"access", "scale_down", "tools", "gpu"}
+    client = TestClient(create_app(tmp_path), base_url="http://localhost")
+    live = client.get("/api/runs/saved").json()
+    client.close()
+    pages = json.dumps({"live": live, "exported": page_payload((folder / "report.html").read_text())["detail"]})
+    run_render_checks(f"""
+for(const [name,page] of Object.entries({pages})){{
+  state.detail=page;renderDetail();
+  assert.match(document.querySelector('.check-count').textContent,/^4 checks · 3 need attention · 1 passed/,name);
+  assert.equal(document.querySelector('.checks-not-selected summary').textContent,'Not selected: JSON correctness',name);
+}}
+""", dom=True)
 
 
 def test_optional_measurements_only_when_unavailable(monkeypatch):
