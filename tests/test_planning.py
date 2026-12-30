@@ -200,6 +200,13 @@ def test_deadline_remedy_omits_minimum_when_the_estimate_fits_the_failed_cap():
     assert _deadline_guidance(configuration) == "Increase --max-duration (current 10 s) or select fewer checks."
 
 
+def test_deadline_hint_echoes_a_long_setting_exactly():
+    from giraffe.runner import _deadline_guidance
+
+    configuration = config(checks=["access"], request_timeout_seconds=10, max_duration_seconds=1234.5)
+    assert _deadline_guidance(configuration) == "Increase --max-duration (current 1,234.5 s) or select fewer checks."
+
+
 def test_context_unknown_timeout_bounds_and_sessions_include_fixed_pauses():
     result = plan(config(checks=["context"], samples=2, request_timeout_seconds=10))
     first = next(row["requests_per_target"] for row in result["rows"] if row["id"] == "context_first_batch")

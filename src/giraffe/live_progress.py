@@ -18,6 +18,7 @@ from rich.text import Text
 from . import clock, states
 from .conditions import condition_for, request_result_text, request_status
 from .display_format import elapsed, number
+from .message_content import content_text, image_count, images_label
 from .models import RequestRecord, RunConfig, RunReport
 from .summary_text import progress_stage_title
 from .terminal_summary import ProgressLines, Terminal, knee_progress_line
@@ -59,8 +60,9 @@ class FailureInspection:
             return [*lines, "Prompt and answer excerpts hidden by --retention none."]
         evaluation = record.evaluation
         if evaluation:
-            prompt = next((m.get("content") for m in reversed(evaluation.messages)
-                           if m.get("role") == "user" and isinstance(m.get("content"), str)), None)
+            content = next((m.get("content") for m in reversed(evaluation.messages) if m.get("role") == "user"), None)
+            images = image_count(content)
+            prompt = (f"[{images_label(images)}] " if images else "") + content_text(content)
             if prompt:
                 lines.append("Prompt  " + _excerpt(prompt))
             if evaluation.expected_provided:
@@ -439,7 +441,7 @@ class LiveProgress:
     def rerun_hint(self, source: Path, *, skip_preflight: bool) -> str | None:
         if not self.scored or not self.inspection:
             return None
-        from .report_export import display_path
+        from .report_export import ORIGINAL_QUESTIONS_FLAG, display_path
 
         check = self.inspection.check
         cmd = "giraffe run --from " + display_path(source)
@@ -447,6 +449,8 @@ class LiveProgress:
         if check and self._can_rerun_check(check):
             cmd += " --checks " + check
             label = "Rerun this check"
+        if self.config.request_source == "request_pack" and self.config.request_pack.has_images:
+            cmd += " " + ORIGINAL_QUESTIONS_FLAG
         if skip_preflight:
             cmd += " --skip-preflight"
         return f"{label}: {cmd}"

@@ -21,6 +21,9 @@ from . import host_memory, reason_codes as rc, states
 from .check_verdicts import target_engines
 from .client import no_response_failure
 from .conditions import request_status
+from .display_format import plain_number
+from .fixtures import remove_quoted_images
+from .message_content import text_chars
 from .models import PrefillBuildEvidence, PrefillEvidence, PrefillPromptCounts, RequestRecord, SHARED_BASELINE_EXCLUDED_WORKLOADS
 from .response_evaluation import timeout_exempt_scenario
 from .run_evidence import cancelled_by_stop
@@ -454,6 +457,10 @@ async def request(
     guard_admission = admission_deadline is not None and (budget_reserved or prepared_admission)
     guard_transport = ((rate_limit_control and observes_headers) or
                        (guard_admission and getattr(client, "_supports_dispatch_guard", False) is True))
+    sent_observer = getattr(client, "_supports_sent_observer", False) is True
+    # Guarded attempts start at hand-off. An unguarded identity request
+    # can own a slot before the client has prepared the HTTP request.
+    defer_condition_send = sent_observer and not guard_transport
     defer_attempt = admission_deadline is not None or guard_transport
     cooldown_target = target.name if rate_limit_control and not budget_reserved else None
     async with run.slot(slot_reserved, slot_deadline, cooldown_target, gateway_probe=gateway_probe) as admitted, _request_identity(run):
@@ -474,7 +481,7 @@ async def request(
             run.attempted += 1
         output_cap = spec.max_tokens if spec.max_tokens is not None else run.config.max_output_tokens
         request_parameters = {**(request_parameters or {}),
-            "input_chars": spec.input_chars or sum(len(str(message.get("content") or "")) for message in spec.messages),
+            "input_chars": spec.input_chars or sum(text_chars(message.get("content")) for message in spec.messages),
             "request_timeout_seconds": spec.request_timeout_seconds or run.config.request_timeout_seconds,
             "output_tokens": output_cap, "requested_input_tokens": spec.requested_input_tokens}
         condition, condition_id = run._request_condition(target, spec, request_parameters)
@@ -509,8 +516,8 @@ async def request(
         failure = None
         task = asyncio.current_task()
         cancellations = task.cancelling()
-        pending_start = None
-        start_progress_error = None
+        pending_start = pending_send = None
+        progress_error = None
         completed_before_progress = None
         overlap = 0
 
@@ -544,13 +551,17 @@ async def request(
                       requested_input_tokens=spec.requested_input_tokens,
                       condition_id=condition_id, condition_summary=dict(condition) if condition else None)
 
-        def emit_scheduled_start():
-            nonlocal pending_start, start_progress_error
-            pending_start = None
+        def emit_scheduled_progress(callback):
+            nonlocal pending_start, pending_send, progress_error
+            pending_start = pending_send = None
             try:
-                emit_start()
+                callback()
             except (Exception, asyncio.CancelledError) as exc:
-                start_progress_error = exc
+                progress_error = exc
+
+        def emit_send():
+            run.emit("condition_sent", target.name, spec.scenario,
+                     condition_id=condition_id, condition_summary=dict(condition))
 
         def request_budget():
             nonlocal timeout_override, intentional_deadline_applies, global_deadline, timeout
@@ -564,6 +575,11 @@ async def request(
             global_deadline = remaining <= min(request_timeout, timeout_override or request_timeout)
             timeout = max(.001, min(request_timeout, timeout_override or request_timeout, remaining))
             return timeout
+
+        def note_condition_sent():
+            condition["sent"] += 1
+            if condition["planned"] is not None:
+                condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
 
         def begin_attempt():
             nonlocal started, started_at, request_slot, budget_request_slot, token, pending_start
@@ -596,11 +612,10 @@ async def request(
                 run.counted_attempted += 1
                 _request_budget_slot.set((run, budget_request_slot))
             if condition is not None:
-                condition["sent"] += 1
+                if not defer_condition_send:
+                    note_condition_sent()
                 condition["started"] += 1
                 condition["running"] += 1
-                if condition["planned"] is not None:
-                    condition["not_sent"] = max(0, condition["planned"] - condition["sent"])
             run.counts[target.name] += 1
             run.active[key] += 1
             run.peak[key] = max(run.peak[key], run.active[key])
@@ -612,19 +627,24 @@ async def request(
                     # An admitted request enters transport before yielding to
                     # public progress. A synchronous observer cannot hold it
                     # past the checked admission boundary before dispatch.
-                    pending_start = task.get_loop().call_soon(emit_scheduled_start)
+                    pending_start = task.get_loop().call_soon(emit_scheduled_progress, emit_start)
                 else:
                     emit_start()
 
         def note_transport_sent():
-            nonlocal sent
+            nonlocal sent, pending_send
             already_sent = sent
             run.note_sent(target.name, budget_exemption)
             sent = True
             if not already_sent:
+                if condition is not None and defer_condition_send:
+                    note_condition_sent()
+                    # A deferred start already carries the send. Otherwise refresh
+                    # live and journal counts without blocking transport on progress.
+                    if run.progress and pending_start is None:
+                        pending_send = task.get_loop().call_soon(emit_scheduled_progress, emit_send)
                 host_memory.note_activity(run.host_tracker, target.name, started=True)
 
-        sent_observer = getattr(client, "_supports_sent_observer", False) is True
         if sent_observer and client.on_sent is not _observe_transport_sent:
             client.on_sent = _observe_transport_sent
         sent_observer_token = _transport_sent_callback.set(note_transport_sent)
@@ -732,19 +752,22 @@ async def request(
             if token is not None:
                 run.active[key] -= 1
                 overlap = run.inflight.finish(target.name, token)
+            if pending_send is not None:
+                # Immediate completions publish the same counts themselves.
+                pending_send.cancel()
             if pending_start is not None:
                 # An immediate transport result must still emit its start
                 # before the terminal progress event.
                 completed_before_progress = run._now(), (clock.monotonic()-run.start)*1000
                 pending_start.cancel()
-                emit_scheduled_start()
+                emit_scheduled_progress(emit_start)
         # The transport catches cancellation to preserve partial output. Restore
         # propagation here, after completing the record and its live condition.
         transport_interrupted = transport_cancel_requested and record.status == states.REQUEST_CANCELLED
         if task.cancelling() > cancellations and failure is None:
             failure = asyncio.CancelledError()
             record.status, record.valid = "cancelled", False
-        failure = failure or start_progress_error
+        failure = failure or progress_error
         if isinstance(failure, asyncio.CancelledError):
             failure.giraffe_record = record
         record.completed_at = completed_before_progress[0] if completed_before_progress else run._now()
@@ -832,7 +855,7 @@ async def request(
             # A child can finish cancellation before the suite can latch its
             # stop cause. Remember which sent requests that cancellation cut.
             run.host_requests_cut_by_cancellation[target.name] += 1
-        propagating_error = False
+        propagating_error = keep_record = False
         try:
             try:
                 record = score(spec, record)
@@ -841,6 +864,9 @@ async def request(
             except Exception as exc:
                 failure = failure or exc
             finally:
+                # Judges, live progress and every saved file use the record only after this step.
+                remove_quoted_images(record, run.images)
+                keep_record = True
                 run.records.append(record)
                 run._observe_placement(target, record)
                 _qualify_prefill(run, target, record)
@@ -914,6 +940,8 @@ async def request(
                     # without retaining any response or reasoning content.
                     request_snapshot.update(reasoning_stripped=True, error=record.error,
                                             error_code=record.error_code)
+                if record.tool_calls:
+                    request_snapshot["tool_calls_stripped"] = True
                 run.emit("request_completed", target.name, spec.scenario, status=record.status,
                           request_budget_exempt=budget_exempt, budget_request_slot=record._budget_request_slot,
                           condition_id=condition_id, condition_summary=dict(condition) if condition else None,
@@ -941,7 +969,8 @@ async def request(
                 logger.exception("Could not finalize terminal request %s", record.id)
             finally:
                 try:
-                    run.record_finished(record)
+                    if keep_record:
+                        run.record_finished(record)
                 except Exception:
                     logger.exception("Could not persist terminal request %s", record.id)
 
@@ -1073,7 +1102,7 @@ def check_endpoint_watchdog(run: _Run, target):
         since = health["first_attempt_seconds"]
     silence = clock.monotonic() - run.start - since if since is not None else 0
     if silence >= run.config.unresponsive_for_seconds:
-        health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {silence:.3g}s "
+        health["abort_reason"] = (f"Endpoint {target} unresponsive: no response for {plain_number(silence)}s "
             f"after {health['consecutive_failures']} consecutive failed requests")
         run.endpoint_abort_reasons[target] = rc.reason(
             "endpoint_unresponsive", silence_seconds=float(silence),

@@ -6,12 +6,12 @@
       "messages": [
         {
           "role": "user",
-          "content": "The returns policy accepts unopened items within 30 days of delivery. How many days is the return window? Reply with the number only."
+          "content": "The return window is 30 days from delivery. Replace [days] with the number and reply with only this sentence. You can return unopened items within [days] days of delivery."
         }
       ],
       "scorer": "exact",
-      "expected": "30",
-      "max_tokens": 16,
+      "expected": "You can return unopened items within 30 days of delivery.",
+      "max_tokens": 64,
       "options": {"temperature": 0}
     },
     {
@@ -19,7 +19,7 @@
       "messages": [
         {
           "role": "user",
-          "content": "Order A-104 has shipped. Return a JSON object with only the keys order_id and status. Use lowercase for the status."
+          "content": "Return a JSON object with only the keys order_id and status. Use A-104 for order_id and this exact customer message for status. Your order has shipped. Track it on your orders page."
         }
       ],
       "scorer": "json",
@@ -32,7 +32,7 @@
         "required": ["order_id", "status"],
         "additionalProperties": false
       },
-      "expected": {"order_id": "A-104", "status": "shipped"},
+      "expected": {"order_id": "A-104", "status": "Your order has shipped. Track it on your orders page."},
       "max_tokens": 64,
       "options": {"temperature": 0}
     },

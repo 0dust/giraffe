@@ -482,6 +482,77 @@ several answers. The report keeps the expected letter with the question
 and shows the detected letter when response retention permits it. The
 summary may still show that letter if storage limits remove the response body.
 
+### Images in saved questions
+
+A user message in a request pack or custom fixture file can hold a list of `text` and
+`image_url` parts, as in an OpenAI chat request:
+
+```json
+{
+  "fixture_id": "fruit",
+  "scorer": "contains",
+  "expected": "apple",
+  "messages": [{"role": "user", "content": [
+    {"type": "text", "text": "Which fruit is this?"},
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo..."}}
+  ]}]
+}
+```
+
+Giraffe sends the list unchanged: the same parts in the same order, with the optional
+text `detail` beside `url`. It scores the text reply as for any other question.
+
+- **Embed the image** as `data:image/<type>;base64,<data>`. Remote (`https://`) and file
+  URLs are refused, because the server would download the image during the measured
+  request and the content behind a URL can change between runs. Giraffe checks that the
+  data is valid base64. It does not open the image, so the server decides which types and
+  sizes it accepts.
+- **Size limit:** a request pack is limited to 1 MiB in total, and base64 adds a third.
+  That leaves about 750 KB for the image files of all cases together. A custom fixture
+  file (`custom_fixtures`) has no such limit.
+- **What is saved:** the type, size and SHA-256 of each image, as
+  `omitted:image/png;bytes=1234;sha256=...`. Except in the cases described here and under
+  **Scale-down limits**, the image data is not written to reports, the run journal or logs,
+  and is not shown in progress, results or by `giraffe validate` and `giraffe preview`. If the server quotes the image data in an error or an answer, or a
+  server or collector reports it as a name or an ID, Giraffe replaces it with
+  `[image data omitted 3f2a91c04b7e]` before saving it or sending it to a judge. The code is
+  the start of the SHA-256 of the replaced characters, so different names and IDs stay
+  different. Answers are scored as received. Each response is checked against every image of
+  the run, and only the matching characters are replaced. If the answer is another image,
+  a header of 20 or more characters that both share is replaced too, so a judge sees the
+  rest of that answer without it. Fragments shorter than 23 characters that do not follow
+  a data URL prefix may not be recognized. Files and commands you ask for that must run again keep the images:
+  `--save-config`, imported datasets, and in the UI the configuration export and
+  **Copy CLI** before a run.
+- **Scale-down limits:** two rare cases of the [scale-down check](#scale-down-continuity)
+  are not handled. Both need a deployment that puts the data of a submitted image in its IDs.
+  - *The removal marker contains such an ID in any field.* The marker is kept as entered, so
+    the image data appears in live progress, the run journal, a report recovered from it, and
+    the control files that stay in the run folder (`.scale-down-event.json` and
+    `.scale-down-status.json`, or `.web.json` for a run from the UI). The report of a run that
+    finishes normally does not contain it. If the marker's replica ID contains image data, it
+    also does not match the collector's cleaned ID, and all three results are inconclusive,
+    even if the removal broke answers. To avoid this, keep such IDs out of every marker field,
+    including the event ID. The replica ID is optional: the collector's evidence identifies
+    the replica.
+  - *The collector reports an ID that is longer than 256 characters after its image data is
+    replaced.* Each replacement text has 33 characters, so one or more short pieces of image
+    data can make the ID too long. The run then ends with exit code 4 and saves no JSON or HTML
+    report. To avoid this, use shorter IDs in the collector's export.
+- **Run again:** `giraffe run --from RUN_DIR` needs the original questions. For a request
+  pack, add `--request-pack FILE`. Custom fixtures are read again from their file, so keep
+  it in place and do not add the flag. Two runs count as the same workload only if their images are
+  identical.
+- **Sizes and tokens:** previews and results show the text characters and the number of
+  images. Giraffe does not estimate image tokens. Load test picks questions by input length.
+  Until the server has reported the token count of an image question in the same run, Load
+  test uses that question only when no question of known size fits the length. After that, it
+  picks the question by its reported size, like any other. The server's token counts decide
+  whether the length was met. To load-test images, use a file with only image questions.
+- **AI judges** see the text, the reference answer and the omitted form, not the image.
+  Write the reference answer or rubric so that it can be judged without the image.
+  Image data in a judge's own reply is removed before its vote is saved.
+
 ### Tool messages in saved questions
 
 A saved question can hold the tools offered to the model (case `tools`), assistant
@@ -522,8 +593,9 @@ Messages captured from an API load with these changes:
 - Anything that can change the prompt is kept and sent: a message `name`, the
   `developer` role, and empty tool-call `arguments`.
 - Content written as one text part (`[{"type": "text", "text": "..."}]`) becomes that
-  text. Several parts are refused, because servers join them differently. Combine them
-  into one text. Images and other parts are refused.
+  text. Several text parts are refused, because servers join them differently. Combine
+  them into one text. A list with [images](#images-in-saved-questions) is sent as it is.
+  Other parts, such as audio, are refused.
 
 Tool-check fixtures accept only plain system, user and assistant text. The credential check covers request
 settings and headers only, not tool definitions, tool-call arguments or messages.
@@ -1086,93 +1158,85 @@ start empty. Giraffe reads it after the run. If the file disappears or becomes
 unreadable, the report explains why the evidence is unavailable. Opening the
 saved report never reads the event file again.
 
-#### Creating the capture
+To create the file, follow [Capturing LMCache events](lmcache-capture.md).
 
-Giraffe expects JSON Lines from the MP server. To try this on a single worker,
-save the following as `capture.py` in a private directory. This example uses
-the [LMCache EventBus at f581e6f5](https://github.com/LMCache/LMCache/blob/f581e6f5/lmcache/v1/mp_observability/event_bus.py).
-It subscribes when the server starts its bus and writes only the fields needed
-to match requests. Keep the capture private because it contains session IDs.
+#### Reading the counts
 
-```python
-import json
-import sys
+| Example for a 1,000-token input | API cached | Engine hit | Retrieved from LMCache | In both | From L1 / L2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Warm engine cache | 960 | 960 | — | 0 | 0 / 0 |
+| Warm L1 with a 192-token tail | 960 | 0 | 960 | 0 | 960 / 0 |
+| Full chunks in L2 | 768 | 0 | 768 | 0 | 0 / 768 |
+| Engine holds part of a chunk | 768 | 320 | 512 | 64 | 512 / 0 |
+| Engine cached 512 tokens while the request waited | 768 | at least 512 | 256 | at least 0 | 256 / 0 |
 
-from lmcache.cli.main import main
-from lmcache.v1.mp_observability.event import EventType
-from lmcache.v1.mp_observability.event_bus import EventBus
+The cached tokens equal the engine hit plus the retrieved tokens minus the
+tokens in both. A dash means no matching retrieval.
 
-fields = {"prompt_tokens", "engine_hit_tokens", "apc_covered_tokens",
-          "hit_tokens", "l1_hit_tokens", "l2_hit_tokens", "request_hit_tokens",
-          "unfull_chunk_boundary", "num_tokens", "engine_id"}
-start = EventBus.start
+LMCache retrieves whole chunks, so a retrieval can repeat tokens the engine
+already held. In the fourth example the engine holds 320 tokens. LMCache
+retrieves 512 starting at token 256. The two ranges share 64 tokens, so the API
+sees 320 + 512 − 64 = 768 cached tokens.
 
-def record(event):
-    row = dict(ts=event.timestamp, type=event.event_type.value, session=event.session_id,
-               meta={k: v for k, v in event.metadata.items() if k in fields})
-    output.write(json.dumps(row) + "\n")
+vLLM must compute at least one token. When the whole prompt is cached, it can
+recompute the last token and report one fewer than this sum. Giraffe accepts
+that difference only when the retrieval reaches the end of the prompt.
 
-def start_capture(bus):
-    EventBus.start = start
-    for kind in (EventType.MP_LOOKUP_PREFETCH_END, EventType.MP_RETRIEVE_SUBMITTED,
-                 EventType.MP_RETRIEVE_END):
-        bus.subscribe(kind, record)
-    return start(bus)
+L1 and L2 describe the configured cache tiers and add up to the retrieved
+tokens. A partial last chunk always comes from L1. A filesystem adapter can hit
+the OS page cache, so L2 alone cannot prove a physical disk read.
 
-with open("events.jsonl", "x", encoding="utf-8", buffering=1) as output:
-    EventBus.start = start_capture
-    main(sys.argv[1:])
-```
+LMCache can find tokens that vLLM never retrieves because the engine already
+holds them. Giraffe then shows only the engine hit.
 
-In your LMCache environment run `python capture.py server` with your usual
-server arguments and observability enabled. Use a fresh directory per capture.
-Start vLLM as usual, then run Giraffe from another terminal with the path to
-that same file. The wrapper changes only this Python process.
+The engine hit is the count vLLM reported at the lookup. In a burst, vLLM can
+cache more of a shared prefix while a request waits. The retrieval then starts
+later, and Giraffe counts everything before it as an engine hit. In the last
+example the engine held nothing at the lookup, but the retrieval started at
+token 512.
 
-| Example for a 1,000-token input | API cached | Engine hint | L1 / L2 full chunks (tokens) | Retrieved |
-| --- | ---: | ---: | ---: | ---: |
-| Warm engine cache | 960 | 960 | 0 / 0 | — |
-| Warm L1 with a 192-token tail | 960 | 0 | 768 / 0 | 960 |
-| Full chunks in L2 | 768 | 0 | 0 / 768 | 768 |
-| Block-aligned engine hint | 992 | 832 | 0 / 0 | — |
+A retrieval starts at a whole chunk, so vLLM may have held a little more than
+that. The report therefore says "at least" for the engine hit and the tokens in
+both. The retrieved, L1 and L2 counts stay exact. vLLM's own split by source can
+still differ by less than one chunk per request.
 
-A dash means no matching retrieval event. The transfer total already includes
-the full chunks. Do not add 768 to 960. L1 and L2 describe the configured cache
-tiers. A filesystem adapter can hit the OS page cache, so L2 alone cannot prove
-a physical disk read.
+Newer LMCache versions include a partial last chunk in the L1 count. If both
+tiers had hits, a retrieval that starts later cannot then be split by tier.
+Giraffe leaves the source unavailable.
 
-When a transfer starts inside a prefix the engine already holds, Giraffe
-counts only the engine tokens before the transfer (`apc_covered_tokens`).
-For example, if the engine holds 320 tokens and LMCache retrieves 512 starting
-at token 256, the API sees 256 + 512 = 768 cached tokens. The two ranges
-overlap by 64 tokens. Without a transfer, all 320 engine tokens count.
+Sometimes the API reports more cached tokens than the engine hit and there is no
+retrieval. For example, vLLM can pass a hint of 832 for a request with 992
+cached tokens. Giraffe shows the 832 separately and leaves the source of the
+other 160 unknown, even if the lookup found tokens in LMCache. This requires
+both `apc_covered_tokens` and `request_hit_tokens` in the lookup event. These
+partial requests stay out of the table totals.
 
-In the last example vLLM passed a block-aligned count to the connector.
-Giraffe shows the hint of 832 separately and leaves the remaining 160 tokens
-unattributed. Partial requests stay out of the fully matched totals. Conflicting
-counts or ambiguous IDs leave the source unavailable. None of these observations
-affects test verdicts.
+Conflicting counts or ambiguous IDs leave the source unavailable. None of these
+observations affects test verdicts.
 
 #### Event format
 
 Supply one JSON object per line with a Unix timestamp in seconds (`ts`),
-`type`, `session` and `meta`. For example, the warm L1 case above could produce:
+`type`, `session` and `meta`. For example, the fourth row above could come from:
 
 ```jsonl
-{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":0,"l1_hit_tokens":768,"l2_hit_tokens":0,"hit_tokens":768,"unfull_chunk_boundary":960}}
-{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":960}}
+{"ts":1780000000.1,"type":"mp.lookup_prefetch.end","session":"chatcmpl-demo","meta":{"prompt_tokens":1000,"engine_hit_tokens":320,"apc_covered_tokens":256,"hit_tokens":512,"l1_hit_tokens":512,"l2_hit_tokens":0,"request_hit_tokens":768,"unfull_chunk_boundary":0}}
+{"ts":1780000000.2,"type":"mp.retrieve.end","session":"chatcmpl-demo","meta":{"num_tokens":512}}
 ```
 
 The capture must come from the server under test. Its clock must agree with
 the client's. Giraffe matches a unique response ID inside the request window,
 allowing the [eight hex digits vLLM can append](https://github.com/vllm-project/vllm/blob/c410543d9/vllm/v1/engine/input_processor.py).
-A submitted retrieval without a completion is incomplete. Partial hints require
-both `apc_covered_tokens` and `request_hit_tokens` to agree with the engine hint
-and no full-chunk hits or retrieval.
+A submitted retrieval without a completion is incomplete.
 
-The report retains counts and status codes only. An unreadable or malformed
-capture, a line over 16 KiB or a file over 16 MiB makes this observation
-unavailable.
+The file can cover many runs and has no size limit. Giraffe reads what was
+there when it opened the file. It skips lines that are not valid JSON objects
+or are over 16 KiB, and the report says how many. A last line that is still
+being written is not counted. If the file has unreadable lines and no LMCache
+events, the evidence is unavailable.
+
+`lmcache.mp.eager_prefetch` sends no engine hit with its lookup and is not
+supported. The report retains counts and status codes only.
 
 ### Sampled conversation traffic
 
@@ -1664,6 +1728,9 @@ GPU sample and the final `end` scrape, bounded by the run deadline; a shorter wi
 is inconclusive. No extra GPU `after` scrape is added: start, periodic and end
 scrapes all share `metrics_max_samples`, with a slot reserved for `end`. Constant pre-existing XID values are historical warnings;
 a new nonzero XID during observation fails.
+
+Giraffe does not collect GPU power or energy. The [GPU power investigation](gpu-power.md)
+compares available sources and explains when their readings could describe a run.
 
 Clock events are optional. To check them, uncomment `DCGM_EXP_CLOCK_EVENTS_COUNT` in
 the exporter's counters CSV. Each value counts DCGM samples with that `clock_event`

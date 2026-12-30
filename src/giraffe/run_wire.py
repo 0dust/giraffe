@@ -435,8 +435,9 @@ def _unused(*args, **kwargs):
     raise AssertionError("a report file on its own has no run folder to read")
 
 
-def saved_performance(report: RunReport, target: str | None = None, window: str | None = None) -> dict:
+def saved_performance(report: RunReport, target: str | None = None, window: str | None = None,
+                      measured: dict | None = None) -> dict:
     """`GET /api/runs/{id}/performance` for a saved report (raises ValueError for unknown selections)."""
     from giraffe.performance import build_performance
 
-    return build_performance(report, target=target, window=window)
+    return build_performance(report, target=target, window=window, measured=measured)

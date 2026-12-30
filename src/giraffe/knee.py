@@ -150,7 +150,7 @@ async def _measure(run, target, client, specs, level, points, count):
 
 async def execute(run, target, client):
     config, name = run.config, target.name
-    specs = requests(config, run.load_custom_specs)
+    specs = run.knee_specs
     points = []
     metrics = run.knee_results[name] = {"points": points, "knee": None}
     latest = {}

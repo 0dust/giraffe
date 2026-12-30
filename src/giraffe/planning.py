@@ -1421,10 +1421,13 @@ def _count_state(config: RunConfig | ConfigDraft, *,
                     f"{settings.max_tokens}-token output cap may exceed the {target.name} server's {window['value']:,}-token "
                     "context window. Giraffe skips a length only if its prepared prompt plus the output cap exceeds the window.")
 
+    # Only previews need file warnings. Counting requests must not reopen the fixture file.
+    if include_saved_warnings:
+        warnings.extend(image_warnings(config))
+
     load_plan = load_time_plan(config.load_test) if "load" in selected else {}
     load_warnings = []
     if load_plan:
-        # Only previews need file warnings. Counting requests must not reopen the fixture file.
         if include_saved_warnings:
             load_plan["saved_shape_warnings"] = saved_shape_warnings(config)
             load_warnings.extend({"fields": [], "msg": warning}
@@ -1814,6 +1817,31 @@ def count_plan(config: RunConfig | ConfigDraft, *,
             "conservative_requests_per_target": state["estimated_total"],
             "adaptive_estimates": state["adaptive_estimates"],
             **({"attribution_request_limit": attribution_limit} if attribution_limit is not None else {})}
+
+
+def image_warnings(config: RunConfig | ConfigDraft) -> list[str]:
+    """Say how many saved questions send images, and what their unknown size means for the plan."""
+    from giraffe.fixtures import custom_fixtures_used, load_custom_fixtures
+    from giraffe.question_stack import question_images
+
+    if (config.request_source == "request_pack" and config.request_pack
+            and {"load", "correctness", "knee"}.intersection(config.checks)):
+        count = sum(question_images(case.messages) > 0 for case in config.request_pack.cases)
+    elif custom_fixtures_used(config):
+        try:
+            count = sum(question_images(spec.messages) > 0 for spec in load_custom_fixtures(config.custom_fixtures))
+        except (OSError, ValueError):
+            return []  # The run reports a missing or invalid file itself.
+    else:
+        return []
+    if not count:
+        return []
+    message = (f"{count} saved question{'' if count == 1 else 's'} include{'s' if count == 1 else ''} images. "
+               "Prompt sizes and time estimates count text only; the server reports image tokens after a request.")
+    if "load" in config.checks or "multi_user" in config.checks:
+        message += (" Load traffic sends image questions only when no question of known size fits the input length. "
+                    "To load-test images, use a file with only image questions.")
+    return [message]
 
 
 def request_plan(config: RunConfig | ConfigDraft, *,

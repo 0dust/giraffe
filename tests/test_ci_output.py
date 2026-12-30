@@ -345,6 +345,23 @@ def test_step_summary_for_a_large_multi_user_run_stays_under_github_limit(tmp_pa
     assert "Conversation " not in text and "Turn 1:" not in text and "req-00-00-00" not in text
 
 
+@pytest.mark.parametrize("planned,planned_text", [(1200, "1,200"), (120.5, "120.5")])
+def test_multi_user_lines_use_readable_units_without_exponents(tmp_path, planned, planned_text):
+    value = _many_users_report()
+    window = value.checks[0].metrics["multi_user"]["windows"][0]
+    window.update(duration_seconds=1200, planned_duration_seconds=planned, users=window["users"][:2])
+    for user, first, completion in zip(window["users"], (850, None), (2780, 2780)):
+        user.update(output_tokens_per_second=1234, conversations=[],
+                    latency={"ready_first_answer_ms": {"p95": first}, "ready_completion_ms": {"p95": completion}})
+    path = tmp_path / "summary.md"
+    write_summary_md(value, path, None)
+    text = path.read_text()
+    assert f"- 32 users · 1,200 / {planned_text} planned seconds\n" in text
+    for user, timing in (("user-00", "850 ms / 2.78 s"), ("user-01", "unknown / 2.78 s")):
+        assert (f"{user} · steady · pass · 1,234 tok/s · 30/30 completed · 0 errors · "
+                f"ready first/completion p95 {timing} · complete\n") in text
+
+
 def test_step_summary_backstop_drops_whole_sections_from_the_end(tmp_path, monkeypatch):
     from giraffe import ci_output
     value = _many_users_report()

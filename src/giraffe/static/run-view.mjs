@@ -403,7 +403,8 @@ function renderInputMessage(message) {
   const calls=Array.isArray(message?.tool_calls)?message.tool_calls:[];
   const type=message?.role==='assistant'&&calls.length?'assistant_tool_call':message?.role;
   const heading=`${escape(INPUT_MESSAGE_LABELS[type] || message?.role)}${message?.role==='tool'?` · answers ${message.tool_call_id?`<code>${escape(message.tool_call_id)}</code>`:'no call'}`:''}`;
-  const text=typeof message?.content==='string'||!calls.length?`<div class="body-output"><pre>${escape(message?.content)}</pre></div>`:'';
+  const content=Array.isArray(message?.content)?message.content.map(part=>part.type==='text'?part.text:`[Image · ${part.image_url.url}]`).join('\n'):message?.content;
+  const text=typeof content==='string'||!calls.length?`<div class="body-output"><pre>${escape(content)}</pre></div>`:'';
   return `<h4 class="input-message">${heading}</h4>${text}${calls.length?`<div class="body-output"><pre>${escape(toolCallsText(calls))}</pre></div>`:''}`;
 }
 export function renderActualToolCalls(record) {
@@ -1066,8 +1067,8 @@ function requestIdentityContent(record,records) {
   return `${identity}${escape(requestIdentity(record,records))} · <span class="mono">${escape(record.id || (inProgress(requestStatus(record))?'Request ID pending':'Request ID not recorded'))}</span> · ${escape(statusLabels[requestStatus(record)] || record.status)} · ${requestTiming(record)}`;
 }
 function renderRequestContext(record,records) {
-  const condition=conditionInfo(record),p=condition.parameters,value=v=>Array.isArray(v)?v.map(n=>number(n)).join('–'):v==null?'Not recorded':number(v),chars=record.input_chars>0?record.input_chars:(p.input_chars ?? record.input_chars),tokens=record.requested_input_tokens ?? record.workload?.requested_input_tokens ?? (typeof chars==='number'?Math.ceil(chars/4):p.input_tokens_approx),cap=record.requested_max_tokens || p.output_tokens;
-  return `<p class="request-identity">${requestIdentityContent(record,records)}</p>${renderProbeReason(record)}<section class="request-sent"><h3>What was sent</h3><dl class="metrics-grid">${metric('Prompt size',`${value(chars)} characters · ~${value(tokens)} tokens`,'Approximate tokens; not server-reported usage')}${metric('Output cap',`${value(cap)} tokens`)}${metric('Concurrency',p.concurrency==null?'Not recorded':`${value(p.concurrency)} at once`)}${metric('Same prompt',(condition.summary?.planned===1||(condition.summary?.planned==null&&condition.summary?.started===1))?'Single request':p.same_prompt===true?'Yes · repeated across this test':p.same_prompt===false?(p.repetitions_per_prompt?`Different prompts · each repeated ${value(p.repetitions_per_prompt)} times`:'No · inputs vary across this test'):'Not recorded in this legacy report')}</dl>${record.evaluation?.messages?.some(message=>typeof message.content==='string'&&message.content.trim())?'<p><button type="button" class="text-button" data-action="request-input">View input messages</button></p>':''}</section><p class="hint request-internal"><small>Internal ID: <span class="mono">${escape(record.scenario || '')}${record.fixture_id?` · ${escape(record.fixture_id)}`:''}</span></small></p>`;
+  const condition=conditionInfo(record),p=condition.parameters,value=v=>Array.isArray(v)?v.map(n=>number(n)).join('–'):v==null?'Not recorded':number(v),chars=record.input_chars>0?record.input_chars:(p.input_chars ?? record.input_chars),tokens=record.requested_input_tokens ?? record.workload?.requested_input_tokens ?? (typeof chars==='number'?Math.ceil(chars/4):p.input_tokens_approx),cap=record.requested_max_tokens || p.output_tokens,images=(record.evaluation?.messages || []).flatMap(message=>Array.isArray(message.content)?message.content:[]).filter(part=>part.type==='image_url').length;
+  return `<p class="request-identity">${requestIdentityContent(record,records)}</p>${renderProbeReason(record)}<section class="request-sent"><h3>What was sent</h3><dl class="metrics-grid">${images?metric('Prompt size',`${number(record.input_chars)} characters · ${number(images)} ${images===1?'image':'images'}`,'Characters count text only. Image tokens are not estimated.'):metric('Prompt size',`${value(chars)} characters · ~${value(tokens)} tokens`,'Approximate tokens; not server-reported usage')}${metric('Output cap',`${value(cap)} tokens`)}${metric('Concurrency',p.concurrency==null?'Not recorded':`${value(p.concurrency)} at once`)}${metric('Same prompt',(condition.summary?.planned===1||(condition.summary?.planned==null&&condition.summary?.started===1))?'Single request':p.same_prompt===true?'Yes · repeated across this test':p.same_prompt===false?(p.repetitions_per_prompt?`Different prompts · each repeated ${value(p.repetitions_per_prompt)} times`:'No · inputs vary across this test'):'Not recorded in this legacy report')}</dl>${record.evaluation?.messages?.some(message=>Array.isArray(message.content)||typeof message.content==='string'&&message.content.trim())?'<p><button type="button" class="text-button" data-action="request-input">View input messages</button></p>':''}</section><p class="hint request-internal"><small>Internal ID: <span class="mono">${escape(record.scenario || '')}${record.fixture_id?` · ${escape(record.fixture_id)}`:''}</span></small></p>`;
 }
 function renderPhases(events) {
   const phases=[];
@@ -1308,7 +1309,8 @@ function inlineAnswerRequests(check,report) {
 }
 function responseSavingNote(record,report) {
   const text=record.output||'',calls=record.tool_calls||[],policy=reportConfig(report).retention||'failures';
-  if(text&&record.output_chars>[...text].length)return 'Response truncated';
+  // Text without its quoted image data is shorter than the response, but says so itself.
+  if(text&&!text.includes('[image data omitted ')&&record.output_chars>[...text].length)return 'Response truncated';
   if(text||calls.length)return '';
   if(['failed','timeout','timed_out'].includes(record.status)&&!(record.output_chars>0)){
     if(serverRejected(record))return errorWithServerMessage(record);
@@ -1534,6 +1536,7 @@ function renderBaselineSummary(report,absolute) {
     `vs baseline ${name}: ${number(rawRows.length)} measurements · ${number(rawRows.filter(row=>comparisonWarnings(row).length).length)} with warnings`)}</p>`:'';
   const run=reference?.run_id?(reference.run_id!==name?` · Run <code>${escape(reference.run_id)}</code>`:''):' · Run not recorded';
   const reason=summary?.reason||(baseline?.targets||[]).flatMap(target=>target.reasons||[]).join(' ')||'Summary unavailable for this report. Open the full comparison for recorded evidence.';
+  const explanation=[reason,...(summary?.load_levels||[])];
   const highlights=rows.map(row=>{
     const other=row.other_scopes>0?` · same result in ${escape(row.other_scopes)} other scope${row.other_scopes===1?'':'s'}`:'';
     const values=[['Baseline',row.baseline],['Current',row.current],['Observed change',row.change]];
@@ -1548,8 +1551,8 @@ function renderBaselineSummary(report,absolute) {
     <ul class="comparison-summary-rows">${highlights.join('')}</ul>
     ${summary.omitted_rows?`<p class="hint">${number(summary.omitted_rows)} more comparisons in the full report.</p>`:''}</details>`:'';
   return `<section class="comparison-summary" aria-labelledby="comparison-summary-title">
-    <h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${status==='inconclusive'?'':infoHelp('comparison-summary-reason','Baseline comparison',reason)}</h2>
-    ${status==='inconclusive'?`<p class="comparison-summary-reason">${escape(reason)}</p>`:''}
+    <h2 id="comparison-summary-title">Baseline comparison: <strong class="${escape(status)}">${escape(verdict)}</strong> ${status==='inconclusive'?'':infoHelp('comparison-summary-reason','Baseline comparison',explanation.join(' '))}</h2>
+    ${status==='inconclusive'?explanation.map(text=>`<p class="comparison-summary-reason">${escape(text)}</p>`).join(''):''}
     <div class="comparison-summary-verdicts"><p>Current acceptance: <strong>${escape(acceptance(summary?.current_acceptance||baseline?.acceptance?.current||absolute))}</strong></p><p>Reference acceptance: <strong>${escape(acceptance(reference?.acceptance))}</strong></p></div>
     ${summary?.improvement?`<p class="comparison-summary-reason">${escape(summary.improvement)} ${infoHelp('comparison-summary-improvement','Improvement','Named when the whole 95% interval is better by at least the regression threshold. It compares the responses in these two runs, does not show that the gain will repeat, and does not change the comparison verdict.')}</p>`:''}
     <div class="comparison-summary-reference">Reference: <strong>${escape(name)}</strong>${run} · ${timestamp?`<time datetime="${escape(when)}">${escape(timestamp)}</time>`:'Date not recorded'} ${infoHelp('comparison-summary-reference','Reference run','Saving a reference does not approve its acceptance result.')}</div>
@@ -1801,7 +1804,7 @@ function renderTests(records,{conditions=[],live=false,report=null}={}) {
   viewState.conditionViews.clear();
   for(const item of groups.values()){
     const {condition,records}=item,s=item.summary || {},started=s.started ?? s.sent ?? records.length,running=live?(s.running ?? records.filter(r=>r.status==='running').length):0,completed=s.completed ?? Math.max(0,started-running),failed=s.failed ?? records.filter(r=>requestOutcome(r)==='fail').length,planned=Object.hasOwn(s,'planned')?s.planned:null,passed=records.filter(r=>requestOutcome(r)==='pass').length;
-    const summary={...s,planned,planned_kind:s.planned_kind || (planned==null?'unknown':'exact'),started,running,completed,failed,not_started:s.not_started ?? s.not_sent ?? (planned==null?null:Math.max(0,planned-started))};
+    const summary={...s,planned,planned_kind:s.planned_kind || (planned==null?'unknown':'exact'),started,running,completed,failed,not_started:s.not_started ?? (planned==null?null:Math.max(0,planned-started))};
     const status=conditionStatus(s,{live,started,completed,failed,passed,verdict:s.load_point_result?.status || results.get(resultKey(item.target,condition.id))});
     const check=summary.check_id || condition.check || 'serving',name=conditionDisplayName(condition,summary),description=conditionDescription(condition,summary),checkName=catalogTitle(check);
     viewState.conditionViews.set(item.key,{...item,summary,status,name,description,checkName,live});
@@ -1836,8 +1839,10 @@ function renderConditionDialog() {
   const payload=d.payload,rows=payload?.rows || [],totals=payload?.totals || {},pages=payload?.pages || 1,page=d.page,total=payload?.total || 0;
   const statuses=[...new Set(['running','passed','failed','timed_out','not_started',...Object.keys(totals).filter(status=>totals[status]>0),...(d.filter!=='all'?[d.filter]:[])])];
   const focused=env.document.activeElement,inside=focused&&dialog.contains?.(focused),focusId=inside?focused.id:null,focusValue=inside&&focused.tagName==='INPUT'&&!d.clamped?focused.value:null,start=focused?.selectionStart,end=focused?.selectionEnd;
+  const notSent=view.summary.not_sent ?? view.summary.not_started;
   const reasons=view.summary.reasons || (view.summary.reason?[view.summary.reason]:[]),width=payload?.number_width || Math.max(4,String(view.summary.planned || view.summary.started || 0).length);
-  const html=`<div class="dialog-head"><div><span class="eyebrow">${escape((conditionStatusNames[view.status] || view.status).toUpperCase())}</span><h2 id="test-title">${escape(view.name)}</h2><p class="hint">${escape(view.checkName)} · ${escape(view.description)}${view.target?` · ${escape(view.target)}`:''}</p></div><button type="button" class="button ghost" data-condition-action="close" aria-label="Close test details">×</button></div><div class="dialog-body"><dl class="metrics-grid condition-counts">${conditionDialogCounts(view)}</dl><p class="hint condition-effective-limits">${escape(conditionLimits(view))}</p><details class="condition-plan-identity"><summary>${escape(conditionIdentity(view))} · plan identity</summary><p>${escape(view.summary.name || view.condition.label || view.name)}</p><code>${escape(view.condition.id)}</code><p class="hint">Each configured workload, traffic pattern and level is a separate condition.</p></details>${reasons.length?`<p class="hint condition-shortfall">${view.summary.not_started>0?`${number(view.summary.not_started)} not sent: `:''}${escape(reasons.join(' · '))}</p>`:''}<div class="request-tools"><h3>Requests</h3><label>Status <select id="condition-filter" aria-label="Request status">${requestFilterOptions(d.filter,statuses)}</select></label><label>Rows <select id="condition-page-size" aria-label="Rows per page">${[10,25,50].map(size=>`<option value="${size}"${size===d.size?' selected':''}>${size}</option>`).join('')}</select></label></div>${d.error?`<p class="notice warning" role="status">${escape(d.error)}</p>`:''}<div class="request-table-scroll"><table class="request-table" aria-label="Requests in this test"><thead><tr><th>Request</th><th>Status</th><th>Result</th></tr></thead><tbody>${rows.length?rows.map(row=>`<tr data-live-key="condition-request:${row.number}"><td>${row.request_id?`<button type="button" class="text-button request-link" data-condition-request="${escape(row.request_id)}">#${String(row.number).padStart(width,'0')}</button>`:`<span class="mono">#${String(row.number).padStart(width,'0')}</span>`}</td><td><span class="condition-request-state ${conditionStatusClass(row.status)}">${conditionStatusGlyphs[row.status] || '!'} ${escape(conditionStatusNames[row.status] || human(row.status))}</span></td><td>${escape(row.result_text)}</td></tr>`).join(''):`<tr><td colspan="3" class="empty-requests">${d.error?escape(d.error):!payload?'Loading requests…':d.filter!=='all'?'No requests match this status':'No requests recorded.'}</td></tr>`}</tbody></table></div><div class="request-pagination"><span class="hint" aria-live="polite">${payload?`${number(payload.range_start)}–${number(payload.range_end)} of ${number(total)} requests`:'Loading request page…'}</span><div class="page-controls"><button type="button" class="button ghost" data-condition-action="first" aria-label="First page"${page<=1?' disabled':''}>«</button><button type="button" class="button ghost" data-condition-action="prev" aria-label="Previous page"${page<=1?' disabled':''}>‹</button><label>Page <input id="condition-page-number" type="number" min="1" max="${pages}" value="${page}" aria-label="Page number"></label><span class="hint">of ${number(pages)}</span><button type="button" class="button ghost" data-condition-action="go">Go</button><button type="button" class="button ghost" data-condition-action="next" aria-label="Next page"${page>=pages?' disabled':''}>›</button><button type="button" class="button ghost" data-condition-action="last" aria-label="Last page"${page>=pages?' disabled':''}>»</button></div></div><p id="condition-page-error" class="hint" role="status">${escape(d.validation || '')}</p></div><div class="dialog-footer"><button type="button" class="button primary" data-condition-action="close">Back to tests</button></div>`;
+  const showShortfall=notSent>0 && (reasons.length || !['running','waiting'].includes(view.status));
+  const html=`<div class="dialog-head"><div><span class="eyebrow">${escape((conditionStatusNames[view.status] || view.status).toUpperCase())}</span><h2 id="test-title">${escape(view.name)}</h2><p class="hint">${escape(view.checkName)} · ${escape(view.description)}${view.target?` · ${escape(view.target)}`:''}</p></div><button type="button" class="button ghost" data-condition-action="close" aria-label="Close test details">×</button></div><div class="dialog-body"><dl class="metrics-grid condition-counts">${conditionDialogCounts(view)}</dl><p class="hint condition-effective-limits">${escape(conditionLimits(view))}</p><details class="condition-plan-identity"><summary>${escape(conditionIdentity(view))} · plan identity</summary><p>${escape(view.summary.name || view.condition.label || view.name)}</p><code>${escape(view.condition.id)}</code><p class="hint">Each configured workload, traffic pattern and level is a separate condition.</p></details>${showShortfall?`<p class="hint condition-shortfall">${number(notSent)} not sent</p>`:''}${reasons.length?`<p class="hint">${escape(reasons.join(' · '))}</p>`:''}<div class="request-tools"><h3>Requests</h3><label>Status <select id="condition-filter" aria-label="Request status">${requestFilterOptions(d.filter,statuses)}</select></label><label>Rows <select id="condition-page-size" aria-label="Rows per page">${[10,25,50].map(size=>`<option value="${size}"${size===d.size?' selected':''}>${size}</option>`).join('')}</select></label></div>${d.error?`<p class="notice warning" role="status">${escape(d.error)}</p>`:''}<div class="request-table-scroll"><table class="request-table" aria-label="Requests in this test"><thead><tr><th>Request</th><th>Status</th><th>Result</th></tr></thead><tbody>${rows.length?rows.map(row=>`<tr data-live-key="condition-request:${row.number}"><td>${row.request_id?`<button type="button" class="text-button request-link" data-condition-request="${escape(row.request_id)}">#${String(row.number).padStart(width,'0')}</button>`:`<span class="mono">#${String(row.number).padStart(width,'0')}</span>`}</td><td><span class="condition-request-state ${conditionStatusClass(row.status)}">${conditionStatusGlyphs[row.status] || '!'} ${escape(conditionStatusNames[row.status] || human(row.status))}</span></td><td>${escape(row.result_text)}</td></tr>`).join(''):`<tr><td colspan="3" class="empty-requests">${d.error?escape(d.error):!payload?'Loading requests…':d.filter!=='all'?'No requests match this status':'No requests recorded.'}</td></tr>`}</tbody></table></div><div class="request-pagination"><span class="hint" aria-live="polite">${payload?`${number(payload.range_start)}–${number(payload.range_end)} of ${number(total)} requests`:'Loading request page…'}</span><div class="page-controls"><button type="button" class="button ghost" data-condition-action="first" aria-label="First page"${page<=1?' disabled':''}>«</button><button type="button" class="button ghost" data-condition-action="prev" aria-label="Previous page"${page<=1?' disabled':''}>‹</button><label>Page <input id="condition-page-number" type="number" min="1" max="${pages}" value="${page}" aria-label="Page number"></label><span class="hint">of ${number(pages)}</span><button type="button" class="button ghost" data-condition-action="go">Go</button><button type="button" class="button ghost" data-condition-action="next" aria-label="Next page"${page>=pages?' disabled':''}>›</button><button type="button" class="button ghost" data-condition-action="last" aria-label="Last page"${page>=pages?' disabled':''}>»</button></div></div><p id="condition-page-error" class="hint" role="status">${escape(d.validation || '')}</p></div><div class="dialog-footer"><button type="button" class="button primary" data-condition-action="close">Back to tests</button></div>`;
   env.patch(dialog,html);
   // Native controls retain their values and caret while live patches update rows.
   const filter=$('#condition-filter'),size=$('#condition-page-size'),pageInput=$('#condition-page-number');if(filter)filter.value=d.filter;if(size)size.value=String(d.size);if(d.clamped&&pageInput)pageInput.value=String(d.page);
@@ -2124,10 +2129,13 @@ function lmcachePanel(rows) {
   const matched=rows.map(row=>row.lmcache_restore).filter(Boolean);
   const partial=rows.map(row=>row.lmcache_partial).filter(Boolean);
   const missing=rows.length-matched.length-partial.length;
-  let body=`<h3 class="performance-table-heading">LMCache restore evidence · selected requests</h3>
+  const skipped=rows.find(row=>row.lmcache_skipped_lines)?.lmcache_skipped_lines;
+  const help='The engine hit is the count vLLM reported at the lookup, or the tokens before the retrieval if vLLM cached more while the request waited. A retrieval starts at a whole chunk, so vLLM may have held more than that. Those counts say at least. LMCache retrieves whole chunks, so a retrieval can repeat tokens the engine already held. L1 and L2 add up to the retrieved tokens. An L2 hit alone cannot prove a physical disk read. Only fully matched requests are included in the table.';
+  let body=`<h3 class="performance-table-heading">LMCache restore evidence · selected requests ${infoHelp('lmcache-restore','LMCache restore evidence',help)}</h3>
     <p class="performance-caption">Matched ${number(matched.length)} of ${number(rows.length)} requests in full.
     Partial: ${number(partial.length)}. Unavailable: ${number(missing)}.
     Select a point on the cached-token chart to inspect one request.</p>`;
+  if(skipped)body+=notice(`${counted(skipped,'line')} in the LMCache event file could not be read. Requests recorded there may be missing evidence.`,'warning');
   if(partial.length){
     const hints=partial.reduce((total,x)=>total+x.engine_hint_tokens,0);
     const unknown=partial.reduce((total,x)=>total+x.unattributed_tokens,0);
@@ -2135,15 +2143,15 @@ function lmcachePanel(rows) {
       The engine hints cover ${number(hints)}. The source of the remaining ${number(unknown)} is unknown.</p>`;
   }
   if(matched.length){
-    const columns=[['engine_tokens','Engine hits'],['l1_full_tokens','L1 full chunks'],
-      ['l2_full_tokens','L2 full chunks'],['retrieved_tokens','Retrieved including tails']];
+    const columns=[['engine_tokens','Engine hit'],['retrieved_tokens','Retrieved from LMCache'],
+      ['overlap_tokens','In both'],['l1_tokens','From L1'],['l2_tokens','From L2']];
+    const grew=matched.some(row=>row.engine_grew),least=key=>grew&&['engine_tokens','overlap_tokens'].includes(key)?'at least ':'';
     const sum=key=>matched.reduce((total,row)=>total+(row[key]??0),0);
     body+=`<div class="metric-table"><table aria-label="Fully matched requests in tokens">
       <thead><tr>${columns.map(([,label])=>`<th scope="col">${label}</th>`).join('')}</tr></thead>
-      <tbody><tr>${columns.map(([key])=>`<td>${matched.some(row=>row[key]!=null)?number(sum(key))+' tokens':'—'}</td>`).join('')}</tr></tbody>
-      </table></div><p class="performance-caption">Only fully matched requests are included in this table.
-      L1 and L2 count full chunks. The retrieval total already includes those tokens and may also include a tail.
-      A dash means no matching transfer event. A filesystem hit alone cannot prove physical disk I/O.</p>`;
+      <tbody><tr>${columns.map(([key])=>`<td>${matched.some(row=>row[key]!=null)?least(key)+number(sum(key))+' tokens':'—'}</td>`).join('')}</tr></tbody>
+      </table></div><p class="performance-caption">Cached tokens = engine hit + retrieved − in both, minus one for each request where vLLM recomputes the last prompt token.
+      A dash means no matching retrieval.</p>`;
   }
   return `<div class="lmcache-evidence">${body}</div>`;
 }
@@ -2152,8 +2160,10 @@ function lmcacheInspection(row) {
   if(row.lmcache_error)return ' · '+row.lmcache_error;
   const hit=row.lmcache_restore, partial=row.lmcache_partial;
   if(hit){
-    const retrieval=hit.retrieved_tokens==null?'no matching transfer event':`retrieved ${number(hit.retrieved_tokens)} tokens`;
-    return ` · LMCache evidence: engine ${number(hit.engine_tokens)}, L1/L2 full chunks ${number(hit.l1_full_tokens)}/${number(hit.l2_full_tokens)}, ${retrieval}`;
+    const least=hit.engine_grew?'at least ':'';
+    const retrieval=hit.retrieved_tokens==null?'no matching retrieval'
+      :`retrieved from LMCache ${number(hit.retrieved_tokens)} (L1 ${number(hit.l1_tokens)}, L2 ${number(hit.l2_tokens)}), in both ${least}${number(hit.overlap_tokens)}`;
+    return ` · LMCache evidence in tokens: engine hit ${least}${number(hit.engine_tokens)}, ${retrieval}`;
   }
   if(partial)return ` · Engine hint: ${number(partial.engine_hint_tokens)} tokens. Source unknown for ${number(partial.unattributed_tokens)} tokens.`;
   const reasons={
@@ -2161,7 +2171,7 @@ function lmcacheInspection(row) {
     ambiguous_session:'The request ID or session is ambiguous.',
     missing_lookup:'No matching lookup was found.',
     invalid_window:'Event times do not match the request.',
-    incomplete_retrieval:'A transfer started without a matching completion.',
+    incomplete_retrieval:'A retrieval started without a matching completion.',
     inconsistent_counts:'Token counts disagree or are incomplete.',
   };
   return ' · LMCache evidence unavailable. '+(reasons[row.lmcache_unavailable]||'No unique match.');
